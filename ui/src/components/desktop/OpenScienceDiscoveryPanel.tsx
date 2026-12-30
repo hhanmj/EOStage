@@ -12,23 +12,29 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Download,
   FileText,
+  FolderOpen,
   Globe,
   AlertCircle,
+  Loader2,
   RefreshCw,
   MapPin,
+  ShieldCheck,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
-import { openExternalUrl, type Bbox } from "@/lib/bridge";
+import { openExternalUrl, revealLocalFile, type Bbox } from "@/lib/bridge";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import { explainMessageKey } from "@/shell/api/errorExplanations";
 import {
+  downloadOpenScienceFileToWorkspace,
   listStacIndexCatalogs,
   resolveOpenScienceRepoFiles,
   searchOpenScienceDatasets,
   type OpenScienceBbox,
   type OpenScienceDatasetHit,
+  type OpenScienceDownloadFileResult,
   type OpenScienceFileAsset,
   type OpenScienceInvoker,
   type OpenScienceSearchResponse,
@@ -103,9 +109,11 @@ export function sanitizeOpenScienceHttpsUrl(raw: string | null | undefined): str
 
 export function formatOpenScienceError(err: unknown): string {
   if (err instanceof Error) {
-    const withCode = err as Error & { code?: unknown; message_key?: unknown };
+    const withCode = err as Error & { code?: unknown; message_key?: unknown; context?: unknown };
     if (typeof withCode.code === "string" && withCode.code.trim()) {
-      return formatBridgeErrorValue(withCode);
+      const base = formatBridgeErrorValue(withCode);
+      const ctx = typeof withCode.context === "string" ? withCode.context.trim() : "";
+      return ctx && !base.includes(ctx) ? `${base} (${ctx})` : base;
     }
     const msg = err.message.trim();
     if (msg && msg !== "[object Object]") return msg;
@@ -118,14 +126,17 @@ export function formatOpenScienceError(err: unknown): string {
   }
   if (err && typeof err === "object") {
     const record = err as Record<string, unknown>;
+    const ctx = typeof record.context === "string" ? record.context.trim() : "";
     if (typeof record.code === "string" && record.code.trim()) {
-      return formatBridgeErrorValue(record);
+      const base = formatBridgeErrorValue(record);
+      return ctx && !base.includes(ctx) ? `${base} (${ctx})` : base;
     }
     if (typeof record.message_key === "string" && record.message_key.trim()) {
       const explained = explainMessageKey(record.message_key.trim());
-      if (explained) return explained;
+      if (explained) return ctx && !explained.includes(ctx) ? `${explained} (${ctx})` : explained;
     }
-    return formatBridgeErrorValue(record);
+    const base = formatBridgeErrorValue(record);
+    return ctx && !base.includes(ctx) ? `${base} (${ctx})` : base;
   }
   return formatBridgeErrorValue(err);
 }
@@ -220,6 +231,11 @@ export function OpenScienceDiscoveryPanel({
     Record<string, OpenScienceFileAsset[]>
   >({});
   const [filesErrorById, setFilesErrorById] = useState<Record<string, string>>({});
+  const [downloadingFileKeys, setDownloadingFileKeys] = useState<Record<string, boolean>>({});
+  const [downloadedFilesByKey, setDownloadedFilesByKey] = useState<
+    Record<string, OpenScienceDownloadFileResult>
+  >({});
+  const [downloadErrorByKey, setDownloadErrorByKey] = useState<Record<string, string>>({});
   const [copiedDoiId, setCopiedDoiId] = useState<string | null>(null);
 
   const isMountedRef = useRef(true);
@@ -227,6 +243,7 @@ export function OpenScienceDiscoveryPanel({
   const fileResolveGenRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
   const loadingFilesIdsRef = useRef<Record<string, boolean>>({});
+  const downloadingFileKeysRef = useRef<Record<string, boolean>>({});
   const lastAutoQueryRef = useRef<string>("");
   const validBbox = toOpenScienceBbox(workingBbox);
 
@@ -247,6 +264,10 @@ export function OpenScienceDiscoveryPanel({
     loadingFilesIdsRef.current = {};
     setResolvedFilesById({});
     setFilesErrorById({});
+    setDownloadingFileKeys({});
+    downloadingFileKeysRef.current = {};
+    setDownloadedFilesByKey({});
+    setDownloadErrorByKey({});
   }, []);
 
   const runSearch = useCallback(
@@ -394,6 +415,50 @@ export function OpenScienceDiscoveryPanel({
       if (!isMountedRef.current) return;
       setCopiedDoiId((prev) => (prev === hit.id ? null : prev));
     }, 1500);
+  };
+
+  const handleDownloadFileToProject = async (
+    hit: OpenScienceDatasetHit,
+    file: OpenScienceFileAsset,
+    fileIdx: number,
+    safeDownloadUrl: string,
+  ) => {
+    const fileKey = `${hit.id}::${fileIdx}`;
+    if (downloadingFileKeysRef.current[fileKey]) return;
+
+    const gen = fileResolveGenRef.current;
+    downloadingFileKeysRef.current[fileKey] = true;
+    setDownloadingFileKeys((prev) => ({ ...prev, [fileKey]: true }));
+    setDownloadErrorByKey((prev) => {
+      const next = { ...prev };
+      delete next[fileKey];
+      return next;
+    });
+
+    try {
+      const saved = await downloadOpenScienceFileToWorkspace(
+        {
+          download_url: safeDownloadUrl,
+          filename: file.name,
+          checksum: file.checksum ?? null,
+          expected_size_bytes: file.size_bytes ?? null,
+          dataset_id: hit.doi ?? hit.id,
+        },
+        invoker,
+      );
+      if (!isMountedRef.current || gen !== fileResolveGenRef.current) return;
+      setDownloadedFilesByKey((prev) => ({ ...prev, [fileKey]: saved }));
+    } catch (err) {
+      if (!isMountedRef.current || gen !== fileResolveGenRef.current) return;
+      setDownloadErrorByKey((prev) => ({ ...prev, [fileKey]: formatOpenScienceError(err) }));
+    } finally {
+      if (gen === fileResolveGenRef.current) {
+        delete downloadingFileKeysRef.current[fileKey];
+        if (isMountedRef.current) {
+          setDownloadingFileKeys((prev) => ({ ...prev, [fileKey]: false }));
+        }
+      }
+    }
   };
 
   const canSubmit = (query.trim().length > 0 || (useAoiBbox && Boolean(validBbox))) && !loading;
@@ -781,33 +846,131 @@ export function OpenScienceDiscoveryPanel({
                       filesList.map((file, fileIdx) => {
                         const fSize = formatByteSize(file.size_bytes);
                         const safeDownloadUrl = sanitizeOpenScienceHttpsUrl(file.download_url);
+                        const fileKey = `${hit.id}::${fileIdx}`;
+                        const isDownloading = Boolean(downloadingFileKeys[fileKey]);
+                        const savedFile = downloadedFilesByKey[fileKey];
+                        const fileDownloadErr = downloadErrorByKey[fileKey];
                         return (
                           <div
                             key={`${file.name}-${file.download_url}-${fileIdx}`}
-                            className="flex items-center justify-between gap-2 py-1 px-1.5 rounded hover:bg-sp-hover"
+                            className="flex flex-col gap-1 py-1 px-1.5 rounded hover:bg-sp-hover"
                           >
-                            <span className="font-mono text-xs text-sp-text truncate flex-1">
-                              {file.name}
-                            </span>
-                            <div className="flex items-center gap-2 shrink-0">
-                              {fSize && (
-                                <span className="text-xs text-sp-text-muted tabular-nums">
-                                  {fSize}
-                                </span>
-                              )}
-                              {safeDownloadUrl && (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono text-xs text-sp-text truncate flex-1">
+                                {file.name}
+                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {fSize && (
+                                  <span className="text-xs text-sp-text-muted tabular-nums">
+                                    {fSize}
+                                  </span>
+                                )}
+                                {safeDownloadUrl && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      data-testid={`open-science-file-project-download-${hit.id}-${fileIdx}`}
+                                      disabled={isDownloading}
+                                      onClick={() => {
+                                        void handleDownloadFileToProject(
+                                          hit,
+                                          file,
+                                          fileIdx,
+                                          safeDownloadUrl,
+                                        );
+                                      }}
+                                      className="h-6 px-2 rounded-[6px] border border-sp-line bg-sp-surface text-xs font-medium text-sp-text-secondary hover:bg-sp-selected hover:text-sp-text disabled:opacity-50 cursor-pointer inline-flex items-center gap-1 outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                                    >
+                                      {isDownloading ? (
+                                        <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                                      ) : (
+                                        <Download className="h-3 w-3 shrink-0" />
+                                      )}
+                                      <span>
+                                        {isDownloading
+                                          ? t("panels.catalogModal.openScienceDownloadingBtn")
+                                          : t("panels.catalogModal.openScienceDownloadToProjectBtn")}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-testid={`open-science-file-download-${hit.id}-${fileIdx}`}
+                                      title={t("panels.catalogModal.openScienceOpenExternalAria")}
+                                      aria-label={t("panels.catalogModal.openScienceOpenExternalAria")}
+                                      onClick={() => {
+                                        void openExternalUrl(safeDownloadUrl).catch(() => {});
+                                      }}
+                                      className="h-6 w-6 inline-flex items-center justify-center text-xs text-sp-text-secondary hover:text-sp-text cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded"
+                                    >
+                                      <ExternalLink className="h-3 w-3" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            {savedFile && (
+                              <div
+                                data-testid={`open-science-file-saved-${hit.id}-${fileIdx}`}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-sp-line bg-sp-success-bg px-2 py-1 text-xs text-sp-success-text"
+                              >
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <span
+                                    data-testid={`open-science-file-checksum-pill-${hit.id}-${fileIdx}`}
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs font-medium text-sp-success-text"
+                                  >
+                                    <ShieldCheck className="h-3 w-3 shrink-0" />
+                                    {savedFile.checksum_status === "verified_sha256"
+                                      ? t("panels.catalogModal.openScienceChecksumSha256")
+                                      : savedFile.checksum_status === "verified_md5"
+                                        ? t("panels.catalogModal.openScienceChecksumMd5")
+                                        : t("panels.catalogModal.openScienceChecksumUnverified")}
+                                  </span>
+                                  <span
+                                    className="truncate font-mono text-xs"
+                                    title={savedFile.saved_path}
+                                  >
+                                    {savedFile.relative_path}
+                                  </span>
+                                </div>
                                 <button
                                   type="button"
-                                  data-testid={`open-science-file-download-${hit.id}-${fileIdx}`}
+                                  data-testid={`open-science-file-open-folder-${hit.id}-${fileIdx}`}
                                   onClick={() => {
-                                    void openExternalUrl(safeDownloadUrl).catch(() => {});
+                                    void revealLocalFile(savedFile.saved_path)
+                                      .then((res) => {
+                                        if (!isMountedRef.current) return;
+                                        if (!res.ok && res.error) {
+                                          setDownloadErrorByKey((prev) => ({
+                                            ...prev,
+                                            [fileKey]: res.error ?? formatOpenScienceError(res),
+                                          }));
+                                        }
+                                      })
+                                      .catch((err) => {
+                                        if (!isMountedRef.current) return;
+                                        setDownloadErrorByKey((prev) => ({
+                                          ...prev,
+                                          [fileKey]: formatOpenScienceError(err),
+                                        }));
+                                      });
                                   }}
-                                  className="text-xs text-sp-text-secondary hover:text-sp-text underline cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary rounded"
+                                  className="inline-flex shrink-0 items-center gap-1 rounded border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
                                 >
-                                  <ExternalLink className="h-3 w-3" />
+                                  <FolderOpen className="h-3 w-3 shrink-0" />
+                                  <span>{t("panels.catalogModal.openScienceOpenInFolder")}</span>
                                 </button>
-                              )}
-                            </div>
+                              </div>
+                            )}
+
+                            {fileDownloadErr && (
+                              <div
+                                data-testid={`open-science-file-download-error-${hit.id}-${fileIdx}`}
+                                className="rounded-[6px] border border-sp-line bg-sp-warning-bg px-2 py-1 text-xs text-sp-warning-text break-words"
+                              >
+                                {fileDownloadErr}
+                              </div>
+                            )}
                           </div>
                         );
                       })

@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  downloadOpenScienceFileToWorkspace,
   listStacIndexCatalogs,
   resolveOpenScienceFiles,
   resolveOpenScienceRepoFiles,
   searchOpenScienceDatasets,
+  type OpenScienceDownloadFileResult,
   type OpenScienceFilesResponse,
   type OpenScienceSearchResponse,
 } from "./openScienceBridge.ts";
@@ -143,5 +145,43 @@ describe("openScienceBridge", () => {
       () => resolveOpenScienceFiles({ doi_or_id: "10.5281/zenodo.1" }),
       /desktop application host/i,
     );
+    await assert.rejects(
+      () =>
+        downloadOpenScienceFileToWorkspace({
+          download_url: "https://zenodo.org/records/1/files/a.tif",
+          filename: "a.tif",
+        }),
+      /desktop application host/i,
+    );
+  });
+
+  it("invokes open_science_download_file_to_workspace with typed request payload", async () => {
+    const captured: Array<{ command: string; args: Record<string, unknown> | undefined }> = [];
+    const mockResult: OpenScienceDownloadFileResult = {
+      workspace_id: "ws-1",
+      saved_path: "/ws/downloads/open_science/a.tif",
+      relative_path: "downloads/open_science/a.tif",
+      filename: "a.tif",
+      bytes_written: 128,
+      checksum_status: "verified_sha256",
+      computed_sha256: "a".repeat(64),
+      computed_md5: null,
+      expected_checksum: `sha256:${"a".repeat(64)}`,
+    };
+    const res = await downloadOpenScienceFileToWorkspace(
+      {
+        download_url: "https://zenodo.org/records/1/files/a.tif",
+        filename: "a.tif",
+        checksum: `sha256:${"a".repeat(64)}`,
+      },
+      async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        captured.push({ command, args });
+        return mockResult as T;
+      },
+    );
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0]?.command, "open_science_download_file_to_workspace");
+    assert.equal(res.checksum_status, "verified_sha256");
+    assert.equal(res.relative_path, "downloads/open_science/a.tif");
   });
 });

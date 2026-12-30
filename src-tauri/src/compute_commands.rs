@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use insar_agent::geo_compute::{verify_lineage_chain, LineageEntry};
+use insar_agent::lineage_export::{
+    export_workspace_lineage, write_export_bundle_to_dir, LineageExportBundle, LineageExportError,
+    LineageExportOptions, StandaloneReproManifest,
+};
 use insar_agent::session::StoreAccess;
 use insar_agent::TaskStore;
 use serde::{Deserialize, Serialize};
@@ -26,6 +30,7 @@ const MAX_QUICKLOOK_DIMENSION: u32 = 2048;
 const MAX_LINEAGE_LIMIT: usize = 200;
 const DEFAULT_LINEAGE_LIMIT: usize = 50;
 const MAX_SCRIPT_EMBED_BYTES: u64 = 512 * 1024; // 512 KiB
+const MAX_BUNDLE_COPY_SCRIPT_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB (matches lineage_export.rs)
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,6 +84,304 @@ pub struct ReproScriptSaveResult {
     pub cancelled: bool,
     pub destination: Option<String>,
     pub bytes_written: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineageBundleExportResult {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub workspace_id: String,
+    pub run_id: Option<String>,
+    pub out_dir: Option<String>,
+    pub prov_jsonld_path: Option<String>,
+    pub stac_processing_path: Option<String>,
+    pub repro_manifest_path: Option<String>,
+    pub mounts_example_path: Option<String>,
+    pub reproduce_py_path: Option<String>,
+    pub reproduce_sh_path: Option<String>,
+    pub copied_scripts: Vec<String>,
+    pub entry_count: usize,
+}
+
+fn map_lineage_export_error(err: LineageExportError) -> ShellError {
+    let code = match &err {
+        LineageExportError::NotFound(_) => "COMPUTE_LINEAGE_NOT_FOUND",
+        LineageExportError::ChainCorrupt(_) => "COMPUTE_LINEAGE_CORRUPT",
+        LineageExportError::PathEscape(_) => "COMPUTE_PATH_TRAVERSAL_REJECTED",
+        LineageExportError::ScriptIntegrityMismatch(_) => "COMPUTE_SCRIPT_SHA_MISMATCH",
+        LineageExportError::EmptySelection(_) => "COMPUTE_LINEAGE_EMPTY",
+        LineageExportError::Io(_) => "COMPUTE_EXPORT_FAILED",
+    };
+    compute_err(code, err.to_string())
+}
+
+fn validate_bundle_output_dir(raw: &str) -> Result<PathBuf, ShellError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('\0')
+    {
+        return Err(compute_err(
+            "COMPUTE_INVALID_PATH",
+            "output_dir must be a valid absolute directory path",
+        ));
+    }
+    if crate::local_file_actions::is_unc_or_device_path(trimmed) {
+        return Err(compute_err(
+            "COMPUTE_PATH_TRAVERSAL_REJECTED",
+            "output_dir must not use UNC or device path prefixes",
+        ));
+    }
+    let path = crate::local_file_actions::windows_display_path(Path::new(trimmed));
+    if !path.is_absolute() {
+        return Err(compute_err(
+            "COMPUTE_INVALID_PATH",
+            "output_dir must be an absolute path",
+        ));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir | Component::CurDir) {
+            return Err(compute_err(
+                "COMPUTE_PATH_TRAVERSAL_REJECTED",
+                "output_dir must not contain '.' or '..' traversal segments",
+            ));
+        }
+    }
+    if crate::local_file_actions::sensitive_reason(&path) {
+        return Err(compute_err(
+            "COMPUTE_PATH_TRAVERSAL_REJECTED",
+            "output_dir must not target a sensitive system or application directory",
+        ));
+    }
+    Ok(path)
+}
+
+fn build_bundle_child_dir_name(workspace_id: &str, run_id: Option<&str>) -> String {
+    let seq = ATOMIC_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    match run_id {
+        Some(rid) => format!("eostage-lineage-{workspace_id}-{rid}-{ts}-{seq}"),
+        None => format!("eostage-lineage-{workspace_id}-{ts}-{seq}"),
+    }
+}
+
+/// Confines caller-supplied IPC `output_dir` to authorized workbench export roots,
+/// rejects sensitive trees, and always isolates the export into a freshly named
+/// dedicated child subdirectory so no caller-supplied parent directory is ever
+/// written into directly or whitelisted in `VerifiedLocalOutputDirectories`.
+fn resolve_explicit_lineage_bundle_target_dir(
+    raw_output_dir: &str,
+    configured_export_root: Option<&str>,
+    workspace_id: &str,
+    run_id: Option<&str>,
+) -> Result<PathBuf, ShellError> {
+    let _ = validate_bundle_output_dir(raw_output_dir)?;
+    let authorized_parent = crate::local_file_actions::resolve_workbench_export_directory(
+        Some(raw_output_dir),
+        configured_export_root,
+    )
+    .map_err(|err| compute_err("COMPUTE_PATH_TRAVERSAL_REJECTED", err))?;
+    if crate::local_file_actions::sensitive_reason(&authorized_parent) {
+        return Err(compute_err(
+            "COMPUTE_PATH_TRAVERSAL_REJECTED",
+            "output_dir must not target a sensitive system or application directory",
+        ));
+    }
+    Ok(authorized_parent.join(build_bundle_child_dir_name(workspace_id, run_id)))
+}
+
+fn is_os_root_symlink_ancestor(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn canonicalize_nearest_existing_ancestor(path: &Path) -> Result<PathBuf, ShellError> {
+    // Walk existing path prefix checking for symlink components (excluding macOS /tmp,/var,/etc).
+    let mut walk = PathBuf::new();
+    let mut comps = path.components().peekable();
+    while let Some(comp) = comps.next() {
+        walk.push(comp.as_os_str());
+        let is_strict_ancestor = comps.peek().is_some();
+        if is_strict_ancestor && is_os_root_symlink_ancestor(&walk) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&walk) {
+            if meta.file_type().is_symlink() {
+                return Err(compute_err(
+                    "COMPUTE_PATH_TRAVERSAL_REJECTED",
+                    format!(
+                        "output_dir traverses forbidden symlink '{}'",
+                        walk.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cursor) {
+            let mut joined = canon;
+            for part in tail.iter().rev() {
+                joined.push(part);
+            }
+            return Ok(joined);
+        }
+        let Some(name) = cursor.file_name() else {
+            return Err(compute_err(
+                "COMPUTE_PATH_TRAVERSAL_REJECTED",
+                format!(
+                    "cannot resolve canonical ancestor for output_dir '{}'",
+                    path.display()
+                ),
+            ));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Err(compute_err(
+                "COMPUTE_PATH_TRAVERSAL_REJECTED",
+                format!(
+                    "cannot resolve canonical ancestor for output_dir '{}'",
+                    path.display()
+                ),
+            ));
+        };
+        cursor = parent;
+    }
+}
+
+fn enforce_not_inside_data_root(
+    target_dir: &Path,
+    data_root: Option<&Path>,
+) -> Result<(), ShellError> {
+    let Some(dr) = data_root else {
+        return Ok(());
+    };
+    let dr_canon = canonicalize_nearest_existing_ancestor(dr)?;
+    let target_canon = canonicalize_nearest_existing_ancestor(target_dir)?;
+    if target_canon == dr_canon || target_canon.starts_with(&dr_canon) {
+        return Err(compute_err(
+            "COMPUTE_PATH_TRAVERSAL_REJECTED",
+            "output_dir must not equal or reside inside the EOStage application data directory",
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies every referenced script in a lineage bundle (confinement, regular
+/// non-symlink file, <= 2 MiB, and exact SHA-256 match) BEFORE creating `out_dir`
+/// or opening any save dialog so rejection leaves zero partial files on disk.
+fn verify_bundle_scripts_preflight(
+    workspace_root: &Path,
+    bundle: &LineageExportBundle,
+) -> Result<(), ShellError> {
+    let mut checked = std::collections::BTreeSet::new();
+    for step in &bundle.repro_manifest.steps {
+        if !checked.insert(step.script_rel_path.clone()) {
+            continue;
+        }
+        let parts = validate_rel_path_segments(&step.script_rel_path, "script_rel_path")?;
+        let bytes = open_confined_regular_file(
+            workspace_root,
+            &parts,
+            MAX_BUNDLE_COPY_SCRIPT_BYTES,
+            "script artifact",
+        )?;
+        let actual_sha = insar_agent::geo_compute::sha256_hex(&bytes);
+        if !actual_sha.eq_ignore_ascii_case(&step.script_sha256) {
+            return Err(compute_err(
+                "COMPUTE_SCRIPT_SHA_MISMATCH",
+                format!(
+                    "script '{}' SHA-256 mismatch (expected {}, actual {actual_sha})",
+                    step.script_rel_path, step.script_sha256
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Core testable implementation of `compute_export_lineage_bundle`.
+///
+/// Validates identifiers, output path safety (including `data_root` exclusion),
+/// SHA-256 lineage hash chain, and every referenced script SHA-256 BEFORE
+/// creating `output_dir` or writing any bundle files, then delegates atomic
+/// bundle creation to `insar_agent::lineage_export::write_export_bundle_to_dir`.
+pub fn export_lineage_bundle_core(
+    workspace_id: &str,
+    workspace_root: &Path,
+    output_dir: &Path,
+    run_id: Option<&str>,
+    data_root: Option<&Path>,
+) -> Result<LineageBundleExportResult, ShellError> {
+    let ws_id = validate_identifier(workspace_id, "workspace_id")?;
+    let validated_run_id = match run_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rid) => Some(validate_identifier(rid, "run_id")?),
+        None => None,
+    };
+    let output_dir_str = output_dir
+        .to_str()
+        .ok_or_else(|| compute_err("COMPUTE_INVALID_PATH", "output_dir must be valid UTF-8"))?;
+    let validated_out_dir = validate_bundle_output_dir(output_dir_str)?;
+    let canonical_target = canonicalize_nearest_existing_ancestor(&validated_out_dir)?;
+    if crate::local_file_actions::sensitive_reason(&canonical_target) {
+        return Err(compute_err(
+            "COMPUTE_PATH_TRAVERSAL_REJECTED",
+            "output_dir resolves inside a sensitive system or application directory",
+        ));
+    }
+    enforce_not_inside_data_root(&validated_out_dir, data_root)?;
+    let options = LineageExportOptions {
+        run_id: validated_run_id.clone(),
+        ..LineageExportOptions::default()
+    };
+    let preflight_bundle =
+        export_workspace_lineage(workspace_root, &options).map_err(map_lineage_export_error)?;
+    verify_bundle_scripts_preflight(workspace_root, &preflight_bundle)?;
+    let written = write_export_bundle_to_dir(workspace_root, &validated_out_dir, &options)
+        .map_err(map_lineage_export_error)?;
+    let manifest_bytes = fs::read(&written.repro_manifest_path).map_err(|err| {
+        compute_err(
+            "COMPUTE_EXPORT_FAILED",
+            format!("failed to read exported repro_manifest.json: {err}"),
+        )
+    })?;
+    let manifest: StandaloneReproManifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|err| {
+            compute_err(
+                "COMPUTE_EXPORT_FAILED",
+                format!("exported repro_manifest.json invalid: {err}"),
+            )
+        })?;
+    let norm_path = |p: &Path| {
+        crate::local_file_actions::windows_display_path(p)
+            .to_string_lossy()
+            .into_owned()
+    };
+    Ok(LineageBundleExportResult {
+        ok: true,
+        cancelled: false,
+        workspace_id: ws_id,
+        run_id: validated_run_id,
+        out_dir: Some(norm_path(&written.out_dir)),
+        prov_jsonld_path: Some(norm_path(&written.prov_jsonld_path)),
+        stac_processing_path: Some(norm_path(&written.stac_processing_path)),
+        repro_manifest_path: Some(norm_path(&written.repro_manifest_path)),
+        mounts_example_path: Some(norm_path(&written.mounts_example_path)),
+        reproduce_py_path: Some(norm_path(&written.reproduce_py_path)),
+        reproduce_sh_path: Some(norm_path(&written.reproduce_sh_path)),
+        copied_scripts: written.copied_scripts,
+        entry_count: manifest.entries_count,
+    })
 }
 
 fn compute_err(code: &'static str, detail: impl Into<String>) -> ShellError {
@@ -954,6 +1257,133 @@ pub async fn compute_save_repro_script(
     })
 }
 
+#[tauri::command]
+pub async fn compute_export_lineage_bundle(
+    window: WebviewWindow,
+    workspace_id: String,
+    run_id: Option<String>,
+    output_dir: Option<String>,
+) -> Result<LineageBundleExportResult, ShellError> {
+    use tauri_plugin_dialog::DialogExt as _;
+
+    validate_application_window(&window)?;
+    let ws_id = validate_identifier(&workspace_id, "workspace_id")?;
+    let validated_run_id = match run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rid) => Some(validate_identifier(rid, "run_id")?),
+        None => None,
+    };
+    let app = window.app_handle().clone();
+    let configured_export_root = app
+        .try_state::<crate::application::ApplicationServiceState>()
+        .and_then(|s| crate::agent::default_agent_export_root(&s));
+    let explicit_out_dir = match output_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(resolve_explicit_lineage_bundle_target_dir(
+            raw,
+            configured_export_root.as_deref(),
+            &ws_id,
+            validated_run_id.as_deref(),
+        )?),
+        None => None,
+    };
+
+    let app_for_preflight = app.clone();
+    let ws_id_preflight = ws_id.clone();
+    let run_id_preflight = validated_run_id.clone();
+    let (workspace_root, data_root) = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_for_preflight.state::<AgentHostState>();
+        let data_root = state.application().data_root();
+        let (root, _) = state
+            .application()
+            .with_store(|store| resolve_workspace_root_and_scratch(store, &ws_id_preflight))
+            .map_err(agent_error)??;
+        let options = LineageExportOptions {
+            run_id: run_id_preflight,
+            ..LineageExportOptions::default()
+        };
+        // Fail closed before opening any folder picker dialog if lineage is
+        // missing, empty, fails SHA-256 chain verification, or any referenced
+        // script fails confinement / SHA-256 integrity checks.
+        let bundle = export_workspace_lineage(&root, &options).map_err(map_lineage_export_error)?;
+        verify_bundle_scripts_preflight(&root, &bundle)?;
+        Ok::<_, ShellError>((root, data_root))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+
+    let target_dir = if let Some(explicit) = explicit_out_dir {
+        explicit
+    } else {
+        let app_for_dialog = app.clone();
+        let window_for_dialog = window.clone();
+        let chosen = tauri::async_runtime::spawn_blocking(move || {
+            app_for_dialog
+                .dialog()
+                .file()
+                .set_parent(&window_for_dialog)
+                .blocking_pick_folder()
+        })
+        .await
+        .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?;
+
+        let Some(picked_fp) = chosen else {
+            return Ok(LineageBundleExportResult {
+                ok: true,
+                cancelled: true,
+                workspace_id: ws_id,
+                run_id: validated_run_id,
+                out_dir: None,
+                prov_jsonld_path: None,
+                stac_processing_path: None,
+                repro_manifest_path: None,
+                mounts_example_path: None,
+                reproduce_py_path: None,
+                reproduce_sh_path: None,
+                copied_scripts: Vec::new(),
+                entry_count: 0,
+            });
+        };
+        let picked_path = picked_fp
+            .into_path()
+            .map_err(|err| compute_err("COMPUTE_SAVE_INVALID_DESTINATION", err.to_string()))?;
+        if crate::local_file_actions::sensitive_reason(&picked_path) {
+            return Err(compute_err(
+                "COMPUTE_PATH_TRAVERSAL_REJECTED",
+                "selected export directory targets a sensitive system or application directory",
+            ));
+        }
+        picked_path.join(build_bundle_child_dir_name(
+            &ws_id,
+            validated_run_id.as_deref(),
+        ))
+    };
+
+    let app_for_record = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        export_lineage_bundle_core(
+            &ws_id,
+            &workspace_root,
+            &target_dir,
+            validated_run_id.as_deref(),
+            data_root.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+
+    if let Some(ref out_dir_str) = res.out_dir {
+        if let Some(verified_dirs) =
+            app_for_record.try_state::<crate::local_file_actions::VerifiedLocalOutputDirectories>()
+        {
+            verified_dirs.record(Path::new(out_dir_str));
+        }
+    }
+    Ok(res)
+}
+
 static ATOMIC_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn write_file_atomic(destination: &Path, bytes: &[u8]) -> Result<(), ShellError> {
@@ -1331,5 +1761,244 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_lineage_bundle_writes_prov_stac_repro_and_enforces_confinement_and_integrity() {
+        let root = temp_ws("bundle-export");
+        let out_parent = temp_ws("bundle-out");
+        let script_src = "print('reproducible science')\n";
+        let script_sha = insar_agent::geo_compute::sha256_hex(script_src.as_bytes());
+        fs::write(root.join("scripts/slope.py"), script_src).unwrap();
+
+        let lineage_path = root.join(".eostage/lineage.jsonl");
+        let make_entry = |id: &str, run_id: &str| LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: id.into(),
+            run_id: run_id.into(),
+            workspace_id: "ws-bundle".into(),
+            session_id: Some("sess-b".into()),
+            timestamp_utc: "2026-12-25T00:00:00Z".into(),
+            target_id: "local".into(),
+            inputs: vec![],
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/slope.py".into(),
+                sha256: script_sha.clone(),
+            },
+            args: vec!["--dem".into(), "cop30".into()],
+            env_fingerprint: EnvFingerprint {
+                kind: "conda".into(),
+                name: "geo-env".into(),
+                python_version: "3.11".into(),
+                key_packages: Default::default(),
+            },
+            exit_code: 0,
+            duration_ms: 88,
+            outputs: vec![],
+            prev_entry_sha256: String::new(),
+            code_runner_meta: None,
+        };
+        append_lineage_entry(&lineage_path, make_entry("lin-b1", "run-b1")).unwrap();
+        append_lineage_entry(&lineage_path, make_entry("lin-b2", "run-b2")).unwrap();
+
+        // 1. Full workspace PROV-O / STAC bundle export
+        let data_root = temp_ws("bundle-data-root");
+        let full_out = out_parent.join("full-bundle");
+        let full_res =
+            export_lineage_bundle_core("ws-bundle", &root, &full_out, None, Some(&data_root))
+                .unwrap();
+        assert!(full_res.ok);
+        assert!(!full_res.cancelled);
+        assert_eq!(full_res.entry_count, 2);
+        assert_eq!(full_res.copied_scripts, vec!["scripts/slope.py".to_owned()]);
+        assert!(Path::new(full_res.prov_jsonld_path.as_deref().unwrap()).is_file());
+        assert!(Path::new(full_res.stac_processing_path.as_deref().unwrap()).is_file());
+        assert!(Path::new(full_res.reproduce_py_path.as_deref().unwrap()).is_file());
+        assert!(Path::new(full_res.reproduce_sh_path.as_deref().unwrap()).is_file());
+        assert!(Path::new(full_res.repro_manifest_path.as_deref().unwrap()).is_file());
+        assert!(Path::new(full_res.mounts_example_path.as_deref().unwrap()).is_file());
+
+        // 2. Filtered single-run export
+        let single_out = out_parent.join("single-bundle");
+        let single_res = export_lineage_bundle_core(
+            "ws-bundle",
+            &root,
+            &single_out,
+            Some("run-b1"),
+            Some(&data_root),
+        )
+        .unwrap();
+        assert_eq!(single_res.entry_count, 1);
+        assert_eq!(single_res.run_id.as_deref(), Some("run-b1"));
+
+        // 3. Rejects relative path, traversal, data_root (exact & nested uncreated),
+        //    workspace overlap, and symlink output dir with zero side effects
+        assert_eq!(
+            export_lineage_bundle_core(
+                "ws-bundle",
+                &root,
+                Path::new("relative/out"),
+                None,
+                Some(&data_root),
+            )
+            .unwrap_err()
+            .code,
+            "COMPUTE_INVALID_PATH"
+        );
+        let traversal = out_parent.join("sub/../escape");
+        assert_eq!(
+            export_lineage_bundle_core("ws-bundle", &root, &traversal, None, Some(&data_root))
+                .unwrap_err()
+                .code,
+            "COMPUTE_PATH_TRAVERSAL_REJECTED"
+        );
+        assert_eq!(
+            export_lineage_bundle_core("ws-bundle", &root, &data_root, None, Some(&data_root))
+                .unwrap_err()
+                .code,
+            "COMPUTE_PATH_TRAVERSAL_REJECTED"
+        );
+        let nested_in_data_root = data_root.join("uncreated_sub/nested_bundle");
+        assert_eq!(
+            export_lineage_bundle_core(
+                "ws-bundle",
+                &root,
+                &nested_in_data_root,
+                None,
+                Some(&data_root),
+            )
+            .unwrap_err()
+            .code,
+            "COMPUTE_PATH_TRAVERSAL_REJECTED"
+        );
+        assert!(
+            !data_root.join("uncreated_sub").exists(),
+            "nested uncreated path inside data_root must not be created"
+        );
+        let inside_ws = root.join("nested-export");
+        assert_eq!(
+            export_lineage_bundle_core("ws-bundle", &root, &inside_ws, None, Some(&data_root))
+                .unwrap_err()
+                .code,
+            "COMPUTE_PATH_TRAVERSAL_REJECTED"
+        );
+        assert!(
+            !inside_ws.exists(),
+            "overlapping output dir must not be created"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_dir = out_parent.join("real-target");
+            fs::create_dir_all(&real_dir).unwrap();
+            let sym_out = out_parent.join("sym-target");
+            std::os::unix::fs::symlink(&real_dir, &sym_out).unwrap();
+            assert_eq!(
+                export_lineage_bundle_core("ws-bundle", &root, &sym_out, None, Some(&data_root))
+                    .unwrap_err()
+                    .code,
+                "COMPUTE_PATH_TRAVERSAL_REJECTED"
+            );
+        }
+
+        // 4. Rejects tampered script SHA-256 and corrupt lineage chain BEFORE creating out_dir
+        fs::write(root.join("scripts/slope.py"), "print('tampered')\n").unwrap();
+        let bad_sha_out = out_parent.join("bad-sha");
+        assert_eq!(
+            export_lineage_bundle_core("ws-bundle", &root, &bad_sha_out, None, Some(&data_root))
+                .unwrap_err()
+                .code,
+            "COMPUTE_SCRIPT_SHA_MISMATCH"
+        );
+        assert!(
+            !bad_sha_out.exists(),
+            "tampered script must fail before creating output directory or writing partial files"
+        );
+
+        fs::write(root.join("scripts/slope.py"), script_src).unwrap();
+        fs::write(&lineage_path, "{corrupt-json}\n").unwrap();
+        let corrupt_out = out_parent.join("bad-chain");
+        assert_eq!(
+            export_lineage_bundle_core("ws-bundle", &root, &corrupt_out, None, Some(&data_root))
+                .unwrap_err()
+                .code,
+            "COMPUTE_LINEAGE_CORRUPT"
+        );
+        assert!(
+            !corrupt_out.exists(),
+            "corrupt lineage must fail before creating output directory"
+        );
+
+        let _ = fs::remove_dir_all(&data_root);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&out_parent);
+    }
+
+    #[test]
+    fn explicit_lineage_bundle_output_dir_enforces_authorized_roots_and_child_isolation() {
+        let authorized_root = temp_ws("bundle-auth-root");
+        let outside_dir = temp_ws("bundle-outside");
+        let configured_str = authorized_root.to_string_lossy().to_string();
+
+        // Arbitrary directory outside authorized roots MUST be rejected.
+        let err_outside = resolve_explicit_lineage_bundle_target_dir(
+            &outside_dir.to_string_lossy(),
+            Some(&configured_str),
+            "ws-1",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_outside.code, "COMPUTE_PATH_TRAVERSAL_REJECTED");
+
+        // Sensitive system/application paths MUST be rejected.
+        #[cfg(unix)]
+        let sensitive_paths = [
+            "/Users/alice/.ssh",
+            "/Users/alice/Library/Application Support/EOStage",
+            "/private/etc/ssh",
+        ];
+        #[cfg(windows)]
+        let sensitive_paths = [
+            r"C:\Windows\System32\config",
+            r"C:\ProgramData\EOStage",
+            r"C:\Users\alice\.ssh",
+            r"C:\Users\alice\.aws",
+        ];
+        for sensitive in sensitive_paths {
+            assert_eq!(
+                validate_bundle_output_dir(sensitive).unwrap_err().code,
+                "COMPUTE_PATH_TRAVERSAL_REJECTED",
+                "expected sensitive path rejection for {sensitive}"
+            );
+        }
+
+        // Authorized parent is ALWAYS isolated into a newly named child subdirectory.
+        let resolved_child = resolve_explicit_lineage_bundle_target_dir(
+            &configured_str,
+            Some(&configured_str),
+            "ws-1",
+            Some("run-7"),
+        )
+        .unwrap();
+        let expected_parent = crate::local_file_actions::windows_display_path(
+            &fs::canonicalize(&authorized_root).unwrap(),
+        );
+        assert_ne!(resolved_child, expected_parent);
+        assert_eq!(resolved_child.parent(), Some(expected_parent.as_path()));
+        let child_name = resolved_child
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        assert!(
+            child_name.starts_with("eostage-lineage-ws-1-run-7-"),
+            "unexpected child dir name: {child_name}"
+        );
+        assert!(
+            !resolved_child.to_string_lossy().starts_with(r"\\?\"),
+            "normalized display path must not retain Windows verbatim prefix"
+        );
+
+        let _ = fs::remove_dir_all(&authorized_root);
+        let _ = fs::remove_dir_all(&outside_dir);
     }
 }

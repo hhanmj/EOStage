@@ -49,6 +49,7 @@ import type {
   QuicklookDataUrlView,
   ReproScriptExportView,
   ReproScriptSaveResult,
+  LineageBundleExportResult,
   SteerChannel,
   SteerItem,
   PinnedConstraint,
@@ -6130,6 +6131,16 @@ export function createTauriDesktopShellBridge(
         dependencies.invoke("compute_export_repro_script", { workspaceId, runId }) as Promise<ReproScriptExportView>,
       computeSaveReproScript: (workspaceId: string, runId: string) =>
         dependencies.invoke("compute_save_repro_script", { workspaceId, runId }) as Promise<ReproScriptSaveResult>,
+      computeExportLineageBundle: (
+        workspaceId: string,
+        runId?: string | null,
+        outputDir?: string | null,
+      ) =>
+        dependencies.invoke("compute_export_lineage_bundle", {
+          workspaceId,
+          runId: runId ?? null,
+          outputDir: outputDir ?? null,
+        }) as Promise<LineageBundleExportResult>,
       runSteer: (sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null) =>
         dependencies.invoke("agent_run_steer", { sessionId, runId, channel, text, optimisticId: optimisticId ?? null }) as Promise<SteerItem>,
       runSteerEnqueue: (sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null) =>

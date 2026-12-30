@@ -5887,7 +5887,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
         if (effectivePageRouteRef.current === "agent" && activeAgentSessionIdRef.current) {
           void handleAgentSyncWorkingAoiRef.current().catch(() => {});
-          return;
         }
         void syncWorkingAoiFromStoreRef.current().catch(() => {});
       }

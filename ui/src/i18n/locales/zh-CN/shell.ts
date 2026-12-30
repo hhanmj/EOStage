@@ -945,6 +945,7 @@ export const shell = {
     dragRecent: "最近",
     dragFolderFallback: "文件夹",
     dragMoveInto: "移入「{name}」",
+    viewAllInHistory: "在历史记录中查看全部 {total} 条",
   },
   about: {
     updateUnsupported: "当前运行环境暂不支持在线检查更新。",

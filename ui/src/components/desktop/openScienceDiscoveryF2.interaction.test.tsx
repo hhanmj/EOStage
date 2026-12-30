@@ -579,8 +579,16 @@ test("[P1-2][P1-3][P1-4][P2-3] OpenScienceDiscoveryPanel guards async races, She
     });
 
     const filesList = view.getByTestId("open-science-files-list-zenodo-1001");
-    const downloadBtns = filesList.querySelectorAll("button");
-    assert.equal(downloadBtns.length, 1, "only the safe HTTPS file should render a download button");
+    const externalBtns = filesList.querySelectorAll('[data-testid^="open-science-file-download-"]');
+    const projectDownloadBtns = filesList.querySelectorAll(
+      '[data-testid^="open-science-file-project-download-"]'
+    );
+    assert.equal(externalBtns.length, 1, "only the safe HTTPS file should render an external link button");
+    assert.equal(
+      projectDownloadBtns.length,
+      1,
+      "only the safe HTTPS file should render a Download to Project button"
+    );
 
     // [P1-3] Serialized Tauri ShellError plain object renders localized message, never "[object Object]"
     throwShellErrorNext = true;
@@ -937,4 +945,121 @@ test("DataSourceCatalogModal keeps left sidebar pure navigation and places inlin
   assert.equal(view.queryByTestId("catalog-scientific-facets-panel"), null);
   assert.equal(sidebarNav.querySelector('[data-testid="catalog-scientific-facets-toggle"]'), null);
   assert.equal(sidebarNav.querySelector('[data-testid="catalog-band-filter-group"]'), null);
+});
+
+test("OpenScienceDiscoveryPanel 1-click Download to Project shows spinner, SHA-256 verified badge, open-folder action, and inline error on failure", async () => {
+  const safeFileUrl = ["https", "//zenodo.org/records/5555/files/velocity.tif"].join(":");
+  const downloadCalls: Array<Record<string, unknown>> = [];
+  let failDownload = false;
+
+  const mockInvoker: OpenScienceInvoker = async <T,>(
+    command: string,
+    args?: Record<string, unknown>
+  ): Promise<T> => {
+    if (command === "open_science_search") {
+      return {
+        total: 1,
+        warnings: [],
+        per_source_status: [
+          { source: "zenodo", ok: true, hit_count: 1, total_available: 1, elapsed_ms: 15, error: null },
+        ],
+        hits: [
+          {
+            source: "zenodo",
+            id: "zenodo-5555",
+            doi: "10.5281/zenodo.5555",
+            title: "Tibetan Plateau Velocity Archive",
+            description: "Published LOS velocity field.",
+            authors: ["C. Scientist"],
+            publication_year: 2026,
+            publisher: "Zenodo",
+            license: "CC-BY-4.0",
+            landing_url: null,
+            bbox: null,
+            vertical_datum: null,
+            file_count: 1,
+            total_size_bytes: 2048,
+            files_loaded: true,
+            files: [
+              {
+                name: "velocity.tif",
+                download_url: safeFileUrl,
+                size_bytes: 2048,
+                checksum: "sha256:" + "a".repeat(64),
+                media_type: "image/tiff",
+              },
+            ],
+            keywords: [],
+          },
+        ],
+      } as T;
+    }
+    if (command === "open_science_download_file_to_workspace") {
+      downloadCalls.push((args?.request as Record<string, unknown>) ?? {});
+      if (failDownload) {
+        failDownload = false;
+        throw {
+          code: "OPEN_SCIENCE_CHECKSUM_MISMATCH",
+          message_key: "open_science.invalid_request",
+          context: "SHA-256 mismatch on velocity.tif",
+        };
+      }
+      return {
+        workspace_id: "ws-active",
+        saved_path: "/workspace/downloads/open_science/velocity.tif",
+        relative_path: "downloads/open_science/velocity.tif",
+        filename: "velocity.tif",
+        bytes_written: 2048,
+        checksum_status: "verified_sha256",
+        computed_sha256: "a".repeat(64),
+        computed_md5: null,
+        expected_checksum: "sha256:" + "a".repeat(64),
+      } as T;
+    }
+    throw new Error(`unexpected command: ${command}`);
+  };
+
+  const view = render(
+    <DataSourceCatalogModal
+      isOpen
+      initialCategory="open-science"
+      availableSources={SAMPLE_SOURCES}
+      activeResourceId="science.sentinel-1.slc.v1"
+      openScienceInvoker={mockInvoker}
+      onClose={() => {}}
+      onSelectSource={() => {}}
+    />
+  );
+
+  fireEvent.change(view.getByTestId("open-science-query-input"), {
+    target: { value: "tibetan velocity" },
+  });
+  await act(async () => {
+    fireEvent.click(view.getByTestId("open-science-search-submit-btn"));
+  });
+
+  fireEvent.click(view.getByTestId("open-science-files-toggle-zenodo-5555"));
+  const dlBtn = view.getByTestId("open-science-file-project-download-zenodo-5555-0");
+  await act(async () => {
+    fireEvent.click(dlBtn);
+  });
+
+  assert.equal(downloadCalls.length, 1);
+  assert.equal(downloadCalls[0]?.filename, "velocity.tif");
+  assert.equal(downloadCalls[0]?.download_url, safeFileUrl);
+  assert.equal(downloadCalls[0]?.checksum, "sha256:" + "a".repeat(64));
+
+  const savedBanner = view.getByTestId("open-science-file-saved-zenodo-5555-0");
+  assert.match(savedBanner.textContent ?? "", /downloads\/open_science\/velocity\.tif/);
+  const checksumPill = view.getByTestId("open-science-file-checksum-pill-zenodo-5555-0");
+  assert.match(checksumPill.textContent ?? "", /SHA-256/);
+  assert.ok(view.getByTestId("open-science-file-open-folder-zenodo-5555-0"));
+
+  // Re-download failure surfaces clear inline error without crashing
+  failDownload = true;
+  await act(async () => {
+    fireEvent.click(dlBtn);
+  });
+  const errEl = view.getByTestId("open-science-file-download-error-zenodo-5555-0");
+  assert.match(errEl.textContent ?? "", /SHA-256 mismatch|OPEN_SCIENCE_CHECKSUM_MISMATCH/);
 });

@@ -1027,6 +1027,9 @@ pub fn application_set_working_aoi(
 ) -> Result<ApplicationWorkingAoi, ShellError> {
     validate_application_window(&window)?;
     let aoi = state.set_working_aoi(&request).map_err(application_error)?;
+    // Best-effort non-fatal mirror into active V2 workspace spatial context
+    // after `set_working_aoi` releases the shared application store lock.
+    crate::workspace_commands::mirror_working_aoi_from_app(window.app_handle(), &aoi);
     crate::emit_host_event(
         window.app_handle(),
         "workbench:aoi-changed",
@@ -1047,6 +1050,9 @@ pub fn application_clear_working_aoi(
 ) -> Result<(), ShellError> {
     validate_application_window(&window)?;
     state.clear_working_aoi().map_err(application_error)?;
+    // Best-effort non-fatal clear of AOI fields on the active V2 workspace
+    // spatial context after `clear_working_aoi` releases the shared application store lock.
+    crate::workspace_commands::clear_working_aoi_from_app(window.app_handle());
     crate::emit_host_event(
         window.app_handle(),
         "workbench:aoi-changed",

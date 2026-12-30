@@ -96,6 +96,7 @@ export type WorkspaceSpatialUpdatePayload = {
   time_range?: [string, string] | null;
   active_basemap?: string | null;
   viewport_json?: string | null;
+  clear_aoi?: boolean;
 };
 
 export type WorkspaceCreatePayload = {
@@ -275,6 +276,22 @@ export type ReproScriptSaveResult = {
   cancelled: boolean;
   destination: string | null;
   bytes_written: number;
+};
+
+export type LineageBundleExportResult = {
+  ok: boolean;
+  cancelled: boolean;
+  workspace_id: string;
+  run_id: string | null;
+  out_dir: string | null;
+  prov_jsonld_path: string | null;
+  stac_processing_path: string | null;
+  repro_manifest_path: string | null;
+  mounts_example_path: string | null;
+  reproduce_py_path: string | null;
+  reproduce_sh_path: string | null;
+  copied_scripts: string[];
+  entry_count: number;
 };
 
 export type SteerChannel = "steer" | "aside" | "follow_up";

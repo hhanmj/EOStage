@@ -28,8 +28,10 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::agent::{agent_error, AgentHostState};
+use crate::application::ApplicationServiceState;
 use crate::commands::validate_application_window;
 use crate::error::ShellError;
+use insar_application_service::{ApplicationSetWorkingAoiRequest, ApplicationWorkingAoi};
 
 const ACTIVE_WORKSPACE_FILE: &str = "active_workspace_id";
 const MAX_DIR_PATH_LEN: usize = 4096;
@@ -105,6 +107,8 @@ pub struct WorkspaceSpatialUpdatePayload {
     pub active_basemap: Option<String>,
     #[serde(default)]
     pub viewport_json: Option<String>,
+    #[serde(default)]
+    pub clear_aoi: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -742,7 +746,7 @@ fn enrich_mount_view(mount: WorkspaceDataMount) -> WorkspaceDataMountView {
     }
 }
 
-fn read_active_workspace_id(data_root: Option<&Path>, store: &TaskStore) -> String {
+pub(crate) fn read_active_workspace_id(data_root: Option<&Path>, store: &TaskStore) -> String {
     if let Some(root) = data_root {
         let path = root.join(ACTIVE_WORKSPACE_FILE);
         if let Ok(raw) = fs::read_to_string(path) {
@@ -762,6 +766,359 @@ fn read_active_workspace_id(data_root: Option<&Path>, store: &TaskStore) -> Stri
         .get_default_workspace()
         .map(|w| w.workspace_id)
         .unwrap_or_else(|_| insar_agent::DEFAULT_WORKSPACE_ID.to_owned())
+}
+
+pub(crate) fn resolve_active_workspace_id_for_aoi(
+    store: &TaskStore,
+    data_root: Option<&Path>,
+    preferred_ws_id: Option<&str>,
+) -> Option<String> {
+    if let Some(pref) = preferred_ws_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if store
+            .get_workspace(pref)
+            .ok()
+            .flatten()
+            .is_some_and(|w| !w.archived)
+        {
+            return Some(pref.to_owned());
+        }
+    }
+    let persisted = read_active_workspace_id(data_root, store);
+    if store
+        .get_workspace(&persisted)
+        .ok()
+        .flatten()
+        .is_some_and(|w| !w.archived)
+    {
+        return Some(persisted);
+    }
+    None
+}
+
+fn parse_spatial_aoi_bbox(raw: &str) -> Option<[f64; 4]> {
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    let coords = if let Some(arr) = val.as_array() {
+        if arr.len() != 4 {
+            return None;
+        }
+        [
+            arr[0].as_f64()?,
+            arr[1].as_f64()?,
+            arr[2].as_f64()?,
+            arr[3].as_f64()?,
+        ]
+    } else {
+        let obj = val.as_object()?;
+        [
+            obj.get("west")?.as_f64()?,
+            obj.get("south")?.as_f64()?,
+            obj.get("east")?.as_f64()?,
+            obj.get("north")?.as_f64()?,
+        ]
+    };
+    if !coords.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [west, south, east, north] = coords;
+    if !(-180.0..=180.0).contains(&west)
+        || !(-180.0..=180.0).contains(&east)
+        || !(-90.0..=90.0).contains(&south)
+        || !(-90.0..=90.0).contains(&north)
+        || south > north
+        || (west == east && south == north)
+    {
+        return None;
+    }
+    Some(coords)
+}
+
+fn bbox_to_polygon_geojson(bbox: [f64; 4]) -> serde_json::Map<String, Value> {
+    let [west, south, east, north] = bbox;
+    let mut map = serde_json::Map::new();
+    map.insert("type".to_owned(), Value::String("Polygon".to_owned()));
+    map.insert(
+        "coordinates".to_owned(),
+        json!([[
+            [west, south],
+            [east, south],
+            [east, north],
+            [west, north],
+            [west, south]
+        ]]),
+    );
+    map
+}
+
+fn collect_coords_bounds(val: &Value, bounds: &mut Option<[f64; 4]>) {
+    if let Some(arr) = val.as_array() {
+        if arr.len() >= 2 {
+            if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                if x.is_finite() && y.is_finite() {
+                    *bounds = Some(match *bounds {
+                        None => [x, y, x, y],
+                        Some([w, s, e, n]) => [w.min(x), s.min(y), e.max(x), n.max(y)],
+                    });
+                    return;
+                }
+            }
+        }
+        for item in arr {
+            collect_coords_bounds(item, bounds);
+        }
+    }
+}
+
+fn extract_polygonal_geometry_map(raw: &str) -> Option<serde_json::Map<String, Value>> {
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = val.as_object()?;
+    let kind = obj.get("type").and_then(Value::as_str)?;
+    if matches!(kind, "Polygon" | "MultiPolygon") {
+        return Some(obj.clone());
+    }
+    if kind == "Feature" {
+        let geom = obj.get("geometry").and_then(Value::as_object)?;
+        let gkind = geom.get("type").and_then(Value::as_str)?;
+        if matches!(gkind, "Polygon" | "MultiPolygon") {
+            return Some(geom.clone());
+        }
+    }
+    None
+}
+
+fn spatial_context_has_aoi(ctx: Option<&WorkspaceSpatialContext>) -> bool {
+    let Some(c) = ctx else {
+        return false;
+    };
+    c.aoi_bbox_json
+        .as_deref()
+        .and_then(parse_spatial_aoi_bbox)
+        .is_some()
+        || c.aoi_geometry_json
+            .as_deref()
+            .and_then(extract_polygonal_geometry_map)
+            .is_some()
+}
+
+pub(crate) fn spatial_context_to_working_aoi_request(
+    workspace_name: &str,
+    ctx: &WorkspaceSpatialContext,
+) -> Option<ApplicationSetWorkingAoiRequest> {
+    let parsed_bbox = ctx
+        .aoi_bbox_json
+        .as_deref()
+        .and_then(parse_spatial_aoi_bbox);
+    let parsed_geom = ctx
+        .aoi_geometry_json
+        .as_deref()
+        .and_then(extract_polygonal_geometry_map);
+
+    let (bbox, geometry) = match (parsed_bbox, parsed_geom) {
+        (Some(b), Some(g)) => (b, g),
+        (Some(b), None) => (b, bbox_to_polygon_geojson(b)),
+        (None, Some(g)) => {
+            let mut bounds = None;
+            if let Some(coords) = g.get("coordinates") {
+                collect_coords_bounds(coords, &mut bounds);
+            }
+            let b = bounds?;
+            (b, g)
+        }
+        (None, None) => return None,
+    };
+
+    let display_name = if !ctx.aoi_name.trim().is_empty() {
+        ctx.aoi_name.trim().to_owned()
+    } else if !workspace_name.trim().is_empty() {
+        workspace_name.trim().to_owned()
+    } else {
+        "Workspace AOI".to_owned()
+    };
+
+    Some(ApplicationSetWorkingAoiRequest {
+        source_kind: "workspace_spatial_context".to_owned(),
+        geometry,
+        bbox: vec![bbox[0], bbox[1], bbox[2], bbox[3]],
+        crs: "EPSG:4326".to_owned(),
+        display_name,
+    })
+}
+
+/// Mirrors a Workbench `working_aoi` update into the active V2 workspace's
+/// `workspace_spatial_contexts` row (canonical bbox object with
+/// `west`, `south`, `east`, `north`, and `crs = "EPSG:4326"`, plus
+/// `aoi_geometry_json`), preserving existing `time_range_json`,
+/// `active_basemap`, `viewport_json`, and `extra_context_json` (`preferred_crs`).
+pub(crate) fn mirror_working_aoi_to_workspace_core(
+    store: &mut TaskStore,
+    data_root: Option<&Path>,
+    preferred_ws_id: Option<&str>,
+    aoi: &ApplicationWorkingAoi,
+) -> Result<Option<WorkspaceSpatialContext>, ShellError> {
+    let Some(ws_id) = resolve_active_workspace_id_for_aoi(store, data_root, preferred_ws_id) else {
+        return Ok(None);
+    };
+    let now = now_iso();
+    let existing = store
+        .get_workspace_spatial_context(&ws_id)
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
+
+    let bbox_wgs84 = if aoi.bbox.len() >= 4 && aoi.bbox[..4].iter().all(|v| v.is_finite()) {
+        Some([aoi.bbox[0], aoi.bbox[1], aoi.bbox[2], aoi.bbox[3]])
+    } else {
+        None
+    };
+    let aoi_geometry_json = if !aoi.geometry.is_empty() {
+        Some(Value::Object(aoi.geometry.clone()).to_string())
+    } else {
+        None
+    };
+    let payload = WorkspaceSpatialUpdatePayload {
+        aoi_name: aoi.display_name.trim().to_owned(),
+        bbox_wgs84,
+        aoi_geometry_json,
+        preferred_crs: None,
+        time_range: None,
+        active_basemap: None,
+        viewport_json: None,
+        clear_aoi: false,
+    };
+    let ctx = build_spatial_context_from_payload(&ws_id, &payload, existing.as_ref(), &now)?;
+    let saved = store
+        .save_workspace_spatial_context(&ctx)
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
+    if let Ok(Some(ws)) = store.get_workspace(&ws_id) {
+        if let Some(ref root) = ws.root_dir {
+            if validate_manifest_path_confinement(Path::new(root)).is_ok() {
+                let _ = store.write_workspace_manifest_for_workspace(&ws_id, &now);
+            }
+        }
+    }
+    Ok(Some(saved))
+}
+
+/// Clears AOI fields (`aoi_name`, `aoi_bbox_json`, `aoi_geometry_json`) on the
+/// active V2 workspace's `workspace_spatial_contexts` row while preserving
+/// `time_range_json`, `active_basemap`, `viewport_json`, and `extra_context_json`.
+pub(crate) fn clear_working_aoi_in_workspace_core(
+    store: &mut TaskStore,
+    data_root: Option<&Path>,
+    preferred_ws_id: Option<&str>,
+) -> Result<bool, ShellError> {
+    let Some(ws_id) = resolve_active_workspace_id_for_aoi(store, data_root, preferred_ws_id) else {
+        return Ok(false);
+    };
+    let existing = store
+        .get_workspace_spatial_context(&ws_id)
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
+    let Some(mut ctx) = existing else {
+        return Ok(false);
+    };
+    if ctx.aoi_name.is_empty() && ctx.aoi_bbox_json.is_none() && ctx.aoi_geometry_json.is_none() {
+        return Ok(false);
+    }
+    let now = now_iso();
+    ctx.aoi_name = String::new();
+    ctx.aoi_bbox_json = None;
+    ctx.aoi_geometry_json = None;
+    ctx.updated_at = now.clone();
+    store
+        .save_workspace_spatial_context(&ctx)
+        .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
+    if let Ok(Some(ws)) = store.get_workspace(&ws_id) {
+        if let Some(ref root) = ws.root_dir {
+            if validate_manifest_path_confinement(Path::new(root)).is_ok() {
+                let _ = store.write_workspace_manifest_for_workspace(&ws_id, &now);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Best-effort host-level mirror called from `application_set_working_aoi`
+/// after `set_working_aoi` has released the shared application store lock.
+pub(crate) fn mirror_working_aoi_from_app(app: &AppHandle, aoi: &ApplicationWorkingAoi) {
+    if let Some(agent_state) = app.try_state::<AgentHostState>() {
+        let data_root = agent_state.application().data_root();
+        let preferred_ws_id = agent_state
+            .host()
+            .ok()
+            .and_then(|h| h.active_workspace_id());
+        if let Ok(Ok(Some(_))) = agent_state.application().with_store(|store| {
+            mirror_working_aoi_to_workspace_core(
+                store,
+                data_root.as_deref(),
+                preferred_ws_id.as_deref(),
+                aoi,
+            )
+        }) {
+            if let Ok(host) = agent_state.host() {
+                host.bump_envelope_epoch();
+            }
+        }
+    }
+}
+
+/// Best-effort host-level clear called from `application_clear_working_aoi`
+/// after `clear_working_aoi` has released the shared application store lock.
+pub(crate) fn clear_working_aoi_from_app(app: &AppHandle) {
+    if let Some(agent_state) = app.try_state::<AgentHostState>() {
+        let data_root = agent_state.application().data_root();
+        let preferred_ws_id = agent_state
+            .host()
+            .ok()
+            .and_then(|h| h.active_workspace_id());
+        if let Ok(Ok(true)) = agent_state.application().with_store(|store| {
+            clear_working_aoi_in_workspace_core(
+                store,
+                data_root.as_deref(),
+                preferred_ws_id.as_deref(),
+            )
+        }) {
+            if let Ok(host) = agent_state.host() {
+                host.bump_envelope_epoch();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WorkspaceAoiSyncAction {
+    Set(ApplicationWorkingAoi),
+    Cleared,
+    Unchanged,
+}
+
+/// Synchronizes `working_aoi` when switching active V2 workspaces.
+///
+/// - If the target workspace has a saved spatial AOI, restores it into `working_aoi`.
+/// - If switching from a different workspace into a workspace without a saved AOI
+///   (and either the previous workspace had a saved AOI or the target is a non-default
+///   project), clears `working_aoi` so Project A's AOI never leaks into Project B.
+/// - Re-activating the same workspace or initial activation with no previous workspace
+///   preserves any existing legacy standalone `working_aoi`.
+pub(crate) fn sync_working_aoi_for_workspace_activation(
+    set_aoi: impl FnOnce(&ApplicationSetWorkingAoiRequest) -> Result<ApplicationWorkingAoi, String>,
+    clear_aoi: impl FnOnce() -> Result<(), String>,
+    prev_workspace_id: Option<&str>,
+    prev_workspace_had_aoi: bool,
+    target_workspace: &WorkspaceRecord,
+    target_spatial: Option<&WorkspaceSpatialContext>,
+) -> Result<WorkspaceAoiSyncAction, ShellError> {
+    if let Some(req) = target_spatial
+        .and_then(|ctx| spatial_context_to_working_aoi_request(&target_workspace.name, ctx))
+    {
+        let saved = set_aoi(&req).map_err(|err| ws_err("WORKSPACE_AOI_SYNC_FAILED", err))?;
+        return Ok(WorkspaceAoiSyncAction::Set(saved));
+    }
+
+    let switched_workspace =
+        prev_workspace_id.is_some_and(|prev| prev != target_workspace.workspace_id);
+    if switched_workspace && (prev_workspace_had_aoi || !target_workspace.is_default) {
+        clear_aoi().map_err(|err| ws_err("WORKSPACE_AOI_SYNC_FAILED", err))?;
+        return Ok(WorkspaceAoiSyncAction::Cleared);
+    }
+
+    Ok(WorkspaceAoiSyncAction::Unchanged)
 }
 
 fn write_active_workspace_id_atomic(
@@ -960,26 +1317,30 @@ fn build_spatial_context_from_payload(
     existing: Option<&WorkspaceSpatialContext>,
     updated_at: &str,
 ) -> Result<WorkspaceSpatialContext, ShellError> {
-    let aoi_bbox_json = match payload.bbox_wgs84 {
-        Some(bbox) => {
-            if !bbox.iter().all(|v| v.is_finite()) {
-                return Err(ws_err(
-                    "WORKSPACE_INVALID_SPATIAL",
-                    "bbox_wgs84 must be finite",
-                ));
+    let aoi_bbox_json = if payload.clear_aoi {
+        None
+    } else {
+        match payload.bbox_wgs84 {
+            Some(bbox) => {
+                if !bbox.iter().all(|v| v.is_finite()) {
+                    return Err(ws_err(
+                        "WORKSPACE_INVALID_SPATIAL",
+                        "bbox_wgs84 must be finite",
+                    ));
+                }
+                Some(
+                    json!({
+                        "west": bbox[0],
+                        "south": bbox[1],
+                        "east": bbox[2],
+                        "north": bbox[3],
+                        "crs": "EPSG:4326",
+                    })
+                    .to_string(),
+                )
             }
-            Some(
-                json!({
-                    "west": bbox[0],
-                    "south": bbox[1],
-                    "east": bbox[2],
-                    "north": bbox[3],
-                    "crs": "EPSG:4326",
-                })
-                .to_string(),
-            )
+            None => existing.and_then(|e| e.aoi_bbox_json.clone()),
         }
-        None => existing.and_then(|e| e.aoi_bbox_json.clone()),
     };
     let time_range_json = match payload.time_range {
         Some((ref start, ref end)) => {
@@ -1013,15 +1374,26 @@ fn build_spatial_context_from_payload(
         })
         .unwrap_or_else(|| DEFAULT_BASEMAP_ID.to_owned());
     let trimmed_name = payload.aoi_name.trim();
-    let aoi_name = if !trimmed_name.is_empty() {
+    let aoi_name = if payload.clear_aoi {
+        String::new()
+    } else if !trimmed_name.is_empty() {
         trimmed_name.to_owned()
     } else {
         existing.map(|e| e.aoi_name.clone()).unwrap_or_default()
     };
-    let aoi_geometry_json = payload
-        .aoi_geometry_json
-        .clone()
-        .or_else(|| existing.and_then(|e| e.aoi_geometry_json.clone()));
+    let aoi_geometry_json = if payload.clear_aoi {
+        None
+    } else if payload.aoi_geometry_json.is_some() {
+        payload.aoi_geometry_json.clone()
+    } else if payload.bbox_wgs84.is_some()
+        && existing.and_then(|e| e.aoi_bbox_json.as_ref()) != aoi_bbox_json.as_ref()
+    {
+        // When bbox_wgs84 is explicitly updated without a new geometry, clear
+        // the old polygon so it cannot stay paired with a mismatched bbox.
+        None
+    } else {
+        existing.and_then(|e| e.aoi_geometry_json.clone())
+    };
     let viewport_json = payload
         .viewport_json
         .clone()
@@ -1343,6 +1715,7 @@ pub fn create_workspace_core(
                         .map(|tr| (tr.start.clone(), tr.end.clone())),
                     active_basemap: None,
                     viewport_json: None,
+                    clear_aoi: false,
                 };
                 if let Ok(ctx) =
                     build_spatial_context_from_payload(&workspace_id, &imported, None, &now)
@@ -1766,6 +2139,36 @@ pub async fn workspace_v2_update(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+fn emit_workspace_aoi_sync_event(app: &tauri::AppHandle, aoi_sync: WorkspaceAoiSyncAction) {
+    match aoi_sync {
+        WorkspaceAoiSyncAction::Set(aoi) => {
+            crate::emit_host_event(
+                app,
+                "workbench:aoi-changed",
+                json!({
+                    "state": "present",
+                    "display_name": aoi.display_name,
+                    "bbox": aoi.bbox,
+                    "updated_by": "workspace",
+                }),
+            );
+        }
+        WorkspaceAoiSyncAction::Cleared => {
+            crate::emit_host_event(
+                app,
+                "workbench:aoi-changed",
+                json!({
+                    "state": "empty",
+                    "display_name": Value::Null,
+                    "bbox": Value::Null,
+                    "updated_by": "workspace",
+                }),
+            );
+        }
+        WorkspaceAoiSyncAction::Unchanged => {}
+    }
+}
+
 #[tauri::command]
 pub async fn workspace_v2_archive(
     window: WebviewWindow,
@@ -1775,42 +2178,76 @@ pub async fn workspace_v2_archive(
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     let emit_app = app.clone();
-    let (record, reset_to_default) = tauri::async_runtime::spawn_blocking(move || {
+    let (record, reset_to_default, aoi_sync) = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
         let data_root = state.application().data_root();
+        let preferred_ws_id = state.host().ok().and_then(|h| h.active_workspace_id());
         let now = now_iso();
         let target_archived = archived.unwrap_or(true);
-        let (rec, reset_default_id) = state
+        let (rec, reset_default, prev_had_aoi) = state
             .application()
             .with_store(|store| {
-                let was_active =
-                    read_active_workspace_id(data_root.as_deref(), store) == workspace_id;
+                let was_active = resolve_active_workspace_id_for_aoi(
+                    store,
+                    data_root.as_deref(),
+                    preferred_ws_id.as_deref(),
+                )
+                .as_deref()
+                    == Some(workspace_id.as_str());
+                let prev_had_aoi = store
+                    .get_workspace_spatial_context(&workspace_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|ctx| spatial_context_has_aoi(Some(&ctx)));
                 let rec = store
                     .archive_workspace(&workspace_id, target_archived, &now)
                     .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
-                let mut reset_id = None;
+                let mut reset_default = None;
                 if target_archived && was_active {
                     if let Ok(default_ws) = store.get_default_workspace() {
                         if let Some(root) = data_root.as_deref() {
                             let _ =
                                 write_active_workspace_id_atomic(root, &default_ws.workspace_id);
                         }
-                        reset_id = Some(default_ws.workspace_id);
+                        let default_spatial = store
+                            .get_workspace_spatial_context(&default_ws.workspace_id)
+                            .ok()
+                            .flatten();
+                        reset_default = Some((default_ws, default_spatial));
                     }
                 }
-                Ok::<_, ShellError>((rec, reset_id))
+                Ok::<_, ShellError>((rec, reset_default, prev_had_aoi))
             })
             .map_err(agent_error)??;
-        if reset_default_id.is_some() {
+        let mut reset_default_id = None;
+        let aoi_sync = if let Some((default_ws, default_spatial)) = reset_default {
+            reset_default_id = Some(default_ws.workspace_id.clone());
             if let Ok(host) = state.host() {
                 host.set_active_workspace_id(None);
             }
-        }
-        Ok::<_, ShellError>((rec, reset_default_id))
+            // Released `with_store` lock before updating `ApplicationServiceState`.
+            if let Some(app_service) = app.try_state::<ApplicationServiceState>() {
+                sync_working_aoi_for_workspace_activation(
+                    |req| app_service.set_working_aoi(req).map_err(|e| e.to_string()),
+                    || app_service.clear_working_aoi().map_err(|e| e.to_string()),
+                    Some(&workspace_id),
+                    prev_had_aoi || !rec.is_default,
+                    &default_ws,
+                    default_spatial.as_ref(),
+                )
+                .unwrap_or(WorkspaceAoiSyncAction::Unchanged)
+            } else {
+                WorkspaceAoiSyncAction::Unchanged
+            }
+        } else {
+            WorkspaceAoiSyncAction::Unchanged
+        };
+        Ok::<_, ShellError>((rec, reset_default_id, aoi_sync))
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
 
+    emit_workspace_aoi_sync_event(&emit_app, aoi_sync);
     if let Some(default_id) = reset_to_default {
         crate::emit_host_event(
             &emit_app,
@@ -1832,25 +2269,49 @@ pub async fn workspace_v2_delete(
 ) -> Result<(), ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let emit_app = app.clone();
+    let (reset_to_default, aoi_sync) = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
         let data_root = state.application().data_root();
-        state
+        let preferred_ws_id = state.host().ok().and_then(|h| h.active_workspace_id());
+        let (reset_default, prev_had_aoi, deleted_was_default) = state
             .application()
             .with_store(|store| {
-                let was_active =
-                    read_active_workspace_id(data_root.as_deref(), store) == workspace_id;
+                let was_active = resolve_active_workspace_id_for_aoi(
+                    store,
+                    data_root.as_deref(),
+                    preferred_ws_id.as_deref(),
+                )
+                .as_deref()
+                    == Some(workspace_id.as_str());
+                let deleted_was_default = store
+                    .get_workspace(&workspace_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|w| w.is_default);
+                let prev_had_aoi = store
+                    .get_workspace_spatial_context(&workspace_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|ctx| spatial_context_has_aoi(Some(&ctx)));
                 store
                     .delete_workspace(&workspace_id)
                     .map_err(|err| ws_err("WORKSPACE_STORE_ERROR", err.to_string()))?;
+                let mut reset_default = None;
                 if was_active {
-                    if let (Some(root), Ok(default_ws)) =
-                        (data_root.as_deref(), store.get_default_workspace())
-                    {
-                        let _ = write_active_workspace_id_atomic(root, &default_ws.workspace_id);
+                    if let Ok(default_ws) = store.get_default_workspace() {
+                        if let Some(root) = data_root.as_deref() {
+                            let _ =
+                                write_active_workspace_id_atomic(root, &default_ws.workspace_id);
+                        }
+                        let default_spatial = store
+                            .get_workspace_spatial_context(&default_ws.workspace_id)
+                            .ok()
+                            .flatten();
+                        reset_default = Some((default_ws, default_spatial));
                     }
                 }
-                Ok::<_, ShellError>(())
+                Ok::<_, ShellError>((reset_default, prev_had_aoi, deleted_was_default))
             })
             .map_err(agent_error)??;
         if let Ok(host) = state.host() {
@@ -1858,10 +2319,44 @@ pub async fn workspace_v2_delete(
                 host.set_active_workspace_id(None);
             }
         }
-        Ok::<_, ShellError>(())
+        let mut reset_default_id = None;
+        let aoi_sync = if let Some((default_ws, default_spatial)) = reset_default {
+            reset_default_id = Some(default_ws.workspace_id.clone());
+            // Released `with_store` lock before updating `ApplicationServiceState`.
+            if let Some(app_service) = app.try_state::<ApplicationServiceState>() {
+                sync_working_aoi_for_workspace_activation(
+                    |req| app_service.set_working_aoi(req).map_err(|e| e.to_string()),
+                    || app_service.clear_working_aoi().map_err(|e| e.to_string()),
+                    Some(&workspace_id),
+                    prev_had_aoi || !deleted_was_default,
+                    &default_ws,
+                    default_spatial.as_ref(),
+                )
+                .unwrap_or(WorkspaceAoiSyncAction::Unchanged)
+            } else {
+                WorkspaceAoiSyncAction::Unchanged
+            }
+        } else {
+            WorkspaceAoiSyncAction::Unchanged
+        };
+        Ok::<_, ShellError>((reset_default_id, aoi_sync))
     })
     .await
-    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+
+    emit_workspace_aoi_sync_event(&emit_app, aoi_sync);
+    if let Some(default_id) = reset_to_default {
+        crate::emit_host_event(
+            &emit_app,
+            "agent:workspace-sync",
+            json!({
+                "action": "workspace_selected",
+                "workspace_id": default_id,
+                "reason": "active_workspace_deleted",
+            }),
+        );
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1872,10 +2367,11 @@ pub async fn workspace_v2_select_active(
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     let emit_app = app.clone();
-    let detail = tauri::async_runtime::spawn_blocking(move || {
+    let (detail, aoi_sync) = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
         let data_root = state.application().data_root();
-        let detail = state
+        let preferred_ws_id = state.host().ok().and_then(|h| h.active_workspace_id());
+        let (detail, prev_ws_id, prev_had_aoi) = state
             .application()
             .with_store(|store| {
                 let ws = store
@@ -1893,19 +2389,47 @@ pub async fn workspace_v2_select_active(
                         "cannot activate an archived workspace",
                     ));
                 }
+                let prev_ws_id = resolve_active_workspace_id_for_aoi(
+                    store,
+                    data_root.as_deref(),
+                    preferred_ws_id.as_deref(),
+                );
+                let prev_had_aoi = prev_ws_id
+                    .as_deref()
+                    .and_then(|pid| store.get_workspace_spatial_context(pid).ok().flatten())
+                    .is_some_and(|ctx| spatial_context_has_aoi(Some(&ctx)));
                 if let Some(root) = data_root.as_deref() {
                     write_active_workspace_id_atomic(root, &workspace_id)?;
                 }
-                build_detail_view(store, data_root.as_deref(), &workspace_id, true)
+                let detail = build_detail_view(store, data_root.as_deref(), &workspace_id, true)?;
+                Ok::<_, ShellError>((detail, prev_ws_id, prev_had_aoi))
             })
             .map_err(agent_error)??;
         if let Ok(host) = state.host() {
             host.set_active_workspace_id(Some(detail.workspace.workspace_id.clone()));
         }
-        Ok::<_, ShellError>(detail)
+        // IMPORTANT: `with_store` lock is released above before invoking
+        // `ApplicationServiceState::{set_working_aoi,clear_working_aoi}` to
+        // prevent re-entering the shared `Mutex<TaskStore>`.
+        let aoi_sync = if let Some(app_service) = app.try_state::<ApplicationServiceState>() {
+            sync_working_aoi_for_workspace_activation(
+                |req| app_service.set_working_aoi(req).map_err(|e| e.to_string()),
+                || app_service.clear_working_aoi().map_err(|e| e.to_string()),
+                prev_ws_id.as_deref(),
+                prev_had_aoi,
+                &detail.workspace,
+                detail.spatial_context.as_ref(),
+            )
+            .unwrap_or(WorkspaceAoiSyncAction::Unchanged)
+        } else {
+            WorkspaceAoiSyncAction::Unchanged
+        };
+        Ok::<_, ShellError>((detail, aoi_sync))
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+
+    emit_workspace_aoi_sync_event(&emit_app, aoi_sync);
 
     crate::emit_host_event(
         &emit_app,
@@ -2016,10 +2540,13 @@ pub async fn workspace_v2_spatial_save(
 ) -> Result<WorkspaceSpatialContext, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let emit_app = app.clone();
+    let requested_clear_aoi = spatial.clear_aoi;
+    let (saved, aoi_sync) = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AgentHostState>();
+        let data_root = state.application().data_root();
         let preferred_ws_id = state.host().ok().and_then(|h| h.active_workspace_id());
-        let (saved, should_bump) = state
+        let (saved, should_bump, is_active, ws_name) = state
             .application()
             .with_store(|store| {
                 let saved = save_spatial_context_core(store, &workspace_id, &spatial)?;
@@ -2028,7 +2555,19 @@ pub async fn workspace_v2_spatial_save(
                     preferred_ws_id.as_deref(),
                     &workspace_id,
                 );
-                Ok::<_, ShellError>((saved, should_bump))
+                let active_id = resolve_active_workspace_id_for_aoi(
+                    store,
+                    data_root.as_deref(),
+                    preferred_ws_id.as_deref(),
+                );
+                let is_active = active_id.as_deref() == Some(workspace_id.as_str());
+                let ws_name = store
+                    .get_workspace(&workspace_id)
+                    .ok()
+                    .flatten()
+                    .map(|w| w.name)
+                    .unwrap_or_default();
+                Ok::<_, ShellError>((saved, should_bump, is_active, ws_name))
             })
             .map_err(agent_error)??;
         if should_bump {
@@ -2036,10 +2575,35 @@ pub async fn workspace_v2_spatial_save(
                 host.bump_envelope_epoch();
             }
         }
-        Ok::<_, ShellError>(saved)
+        // Released `with_store` lock before updating `ApplicationServiceState`.
+        let aoi_sync = if is_active {
+            if let Some(app_service) = app.try_state::<ApplicationServiceState>() {
+                if requested_clear_aoi {
+                    match app_service.clear_working_aoi() {
+                        Ok(_) => WorkspaceAoiSyncAction::Cleared,
+                        Err(_) => WorkspaceAoiSyncAction::Unchanged,
+                    }
+                } else if let Some(req) = spatial_context_to_working_aoi_request(&ws_name, &saved) {
+                    match app_service.set_working_aoi(&req) {
+                        Ok(aoi) => WorkspaceAoiSyncAction::Set(aoi),
+                        Err(_) => WorkspaceAoiSyncAction::Unchanged,
+                    }
+                } else {
+                    WorkspaceAoiSyncAction::Unchanged
+                }
+            } else {
+                WorkspaceAoiSyncAction::Unchanged
+            }
+        } else {
+            WorkspaceAoiSyncAction::Unchanged
+        };
+        Ok::<_, ShellError>((saved, aoi_sync))
     })
     .await
-    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+
+    emit_workspace_aoi_sync_event(&emit_app, aoi_sync);
+    Ok(saved)
 }
 
 /// RFC §2.1 canonical alias for `workspace_v2_spatial_save`.
@@ -2420,6 +2984,7 @@ mod tests {
                     time_range: Some(("2023-01-25".into(), "2023-02-20".into())),
                     active_basemap: None,
                     viewport_json: None,
+                    clear_aoi: false,
                 }),
                 initial_conda_env: None,
                 initial_mounts: vec![],
@@ -3022,6 +3587,7 @@ access = "read_only_mount"
                 time_range: None,
                 active_basemap: None,
                 viewport_json: None,
+                clear_aoi: false,
             },
         )
         .unwrap_err();
@@ -3088,6 +3654,7 @@ access = "read_only_mount"
                 time_range: None,
                 active_basemap: None,
                 viewport_json: None,
+                clear_aoi: false,
             },
         )
         .unwrap();
@@ -3101,6 +3668,290 @@ access = "read_only_mount"
         let extra: Value = serde_json::from_str(&saved.extra_context_json).unwrap();
         assert_eq!(extra["preferred_crs"], "EPSG:32648");
         assert_eq!(extra["track"], 128);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bidirectional_working_aoi_sync_mirrors_to_workspace_and_switches_projects_without_leak() {
+        let tmp = temp_dir("aoi-bidir-sync");
+        let data_root = tmp.join("data_root");
+        fs::create_dir_all(&data_root).unwrap();
+        let ws_a_dir = tmp.join("proj_linzhi");
+        let ws_b_dir = tmp.join("proj_mexico");
+        let ws_c_dir = tmp.join("proj_empty");
+        fs::create_dir_all(&ws_a_dir).unwrap();
+        fs::create_dir_all(&ws_b_dir).unwrap();
+        fs::create_dir_all(&ws_c_dir).unwrap();
+
+        let mut store = open_temp_store(&data_root);
+        let proj_a = create_workspace_core(
+            &mut store,
+            Some(&data_root),
+            WorkspaceCreatePayload {
+                name: "Linzhi Landslide".into(),
+                root_dir: ws_a_dir.to_string_lossy().into_owned(),
+                scratch_root: None,
+                default_target_id: None,
+                initial_spatial: Some(WorkspaceSpatialUpdatePayload {
+                    aoi_name: "Initial Linzhi".into(),
+                    bbox_wgs84: Some([94.0, 29.0, 95.0, 30.0]),
+                    aoi_geometry_json: None,
+                    preferred_crs: Some("EPSG:32646".into()),
+                    time_range: Some(("2025-01-01".into(), "2025-12-31".into())),
+                    active_basemap: Some("esri_world_imagery".into()),
+                    viewport_json: None,
+                    clear_aoi: false,
+                }),
+                initial_conda_env: None,
+                initial_mounts: vec![],
+            },
+        )
+        .unwrap();
+        let proj_b = create_workspace_core(
+            &mut store,
+            Some(&data_root),
+            WorkspaceCreatePayload {
+                name: "Mexico City Subsidence".into(),
+                root_dir: ws_b_dir.to_string_lossy().into_owned(),
+                scratch_root: None,
+                default_target_id: None,
+                initial_spatial: Some(WorkspaceSpatialUpdatePayload {
+                    aoi_name: "Mexico City".into(),
+                    bbox_wgs84: Some([-99.3, 19.2, -98.9, 19.6]),
+                    aoi_geometry_json: None,
+                    preferred_crs: Some("EPSG:32614".into()),
+                    time_range: None,
+                    active_basemap: None,
+                    viewport_json: None,
+                    clear_aoi: false,
+                }),
+                initial_conda_env: None,
+                initial_mounts: vec![],
+            },
+        )
+        .unwrap();
+        let proj_c = create_workspace_core(
+            &mut store,
+            Some(&data_root),
+            WorkspaceCreatePayload {
+                name: "Empty Project".into(),
+                root_dir: ws_c_dir.to_string_lossy().into_owned(),
+                scratch_root: None,
+                default_target_id: None,
+                initial_spatial: None,
+                initial_conda_env: None,
+                initial_mounts: vec![],
+            },
+        )
+        .unwrap();
+
+        // 1. Mirror Workbench Map AOI update into active Project A ("Linzhi")
+        write_active_workspace_id_atomic(&data_root, &proj_a.workspace.workspace_id).unwrap();
+        let linzhi_geom = bbox_to_polygon_geojson([94.2, 29.3, 94.8, 29.9]);
+        let linzhi_aoi = ApplicationWorkingAoi {
+            state: insar_application_service::ApplicationAoiState::Working,
+            source_kind: "manual_draw".into(),
+            geometry: linzhi_geom.clone(),
+            bbox: vec![94.2, 29.3, 94.8, 29.9],
+            crs: "EPSG:4326".into(),
+            display_name: "Linzhi Drawn AOI".into(),
+        };
+        let mirrored = mirror_working_aoi_to_workspace_core(
+            &mut store,
+            Some(&data_root),
+            Some(&proj_a.workspace.workspace_id),
+            &linzhi_aoi,
+        )
+        .unwrap()
+        .expect("active workspace spatial context must be updated");
+        assert_eq!(mirrored.aoi_name, "Linzhi Drawn AOI");
+        let bbox_obj: Value =
+            serde_json::from_str(mirrored.aoi_bbox_json.as_deref().unwrap()).unwrap();
+        assert_eq!(bbox_obj["west"], 94.2);
+        assert_eq!(bbox_obj["south"], 29.3);
+        assert_eq!(bbox_obj["east"], 94.8);
+        assert_eq!(bbox_obj["north"], 29.9);
+        assert_eq!(bbox_obj["crs"], "EPSG:4326");
+        assert!(mirrored.aoi_geometry_json.is_some());
+        // Must preserve existing basemap, time_range, and preferred_crs!
+        assert_eq!(mirrored.active_basemap, "esri_world_imagery");
+        assert!(mirrored.time_range_json.is_some());
+        let extra: Value = serde_json::from_str(&mirrored.extra_context_json).unwrap();
+        assert_eq!(extra["preferred_crs"], "EPSG:32646");
+
+        // 2. Switch Project A ("Linzhi") -> Project B ("Mexico City"): restores Mexico City AOI
+        let active_working = std::cell::RefCell::new(Some(linzhi_aoi.clone()));
+        let action_b = sync_working_aoi_for_workspace_activation(
+            |req| {
+                let saved = ApplicationWorkingAoi {
+                    state: insar_application_service::ApplicationAoiState::Working,
+                    source_kind: req.source_kind.clone(),
+                    geometry: req.geometry.clone(),
+                    bbox: req.bbox.clone(),
+                    crs: req.crs.clone(),
+                    display_name: req.display_name.clone(),
+                };
+                *active_working.borrow_mut() = Some(saved.clone());
+                Ok(saved)
+            },
+            || {
+                *active_working.borrow_mut() = None;
+                Ok(())
+            },
+            Some(&proj_a.workspace.workspace_id),
+            true,
+            &proj_b.workspace,
+            proj_b.spatial_context.as_ref(),
+        )
+        .unwrap();
+        assert!(matches!(action_b, WorkspaceAoiSyncAction::Set(_)));
+        {
+            let guard = active_working.borrow();
+            let restored_b = guard.as_ref().expect("Mexico City AOI restored");
+            assert_eq!(restored_b.display_name, "Mexico City");
+            assert_eq!(restored_b.bbox, vec![-99.3, 19.2, -98.9, 19.6]);
+            assert_eq!(
+                restored_b.geometry.get("type").and_then(Value::as_str),
+                Some("Polygon")
+            );
+        }
+
+        // 3. Switch Project B ("Mexico City") -> Project C (empty): clears AOI, zero leak!
+        let action_c = sync_working_aoi_for_workspace_activation(
+            |_| unreachable!("empty project must not set AOI"),
+            || {
+                *active_working.borrow_mut() = None;
+                Ok(())
+            },
+            Some(&proj_b.workspace.workspace_id),
+            true,
+            &proj_c.workspace,
+            proj_c.spatial_context.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(action_c, WorkspaceAoiSyncAction::Cleared);
+        assert!(
+            active_working.borrow().is_none(),
+            "switching to an empty project must not leak Project B AOI"
+        );
+
+        // 4. Legacy / same-workspace startup with empty target preserves standalone AOI
+        let standalone_aoi = linzhi_aoi.clone();
+        *active_working.borrow_mut() = Some(standalone_aoi.clone());
+        let action_legacy = sync_working_aoi_for_workspace_activation(
+            |_| unreachable!("should not overwrite"),
+            || unreachable!("should not clear standalone AOI on initial activation"),
+            None,
+            false,
+            &proj_c.workspace,
+            None,
+        )
+        .unwrap();
+        assert_eq!(action_legacy, WorkspaceAoiSyncAction::Unchanged);
+        assert_eq!(*active_working.borrow(), Some(standalone_aoi));
+
+        // 5. Clearing working AOI clears AOI columns on Project A while preserving basemap & extra
+        let cleared = clear_working_aoi_in_workspace_core(
+            &mut store,
+            Some(&data_root),
+            Some(&proj_a.workspace.workspace_id),
+        )
+        .unwrap();
+        assert!(cleared);
+        let after_clear = store
+            .get_workspace_spatial_context(&proj_a.workspace.workspace_id)
+            .unwrap()
+            .unwrap();
+        assert!(after_clear.aoi_name.is_empty());
+        assert!(after_clear.aoi_bbox_json.is_none());
+        assert!(after_clear.aoi_geometry_json.is_none());
+        assert_eq!(after_clear.active_basemap, "esri_world_imagery");
+        let after_extra: Value = serde_json::from_str(&after_clear.extra_context_json).unwrap();
+        assert_eq!(after_extra["preferred_crs"], "EPSG:32646");
+
+        // 6. Updating bbox_wgs84 without aoi_geometry_json clears stale polygon geometry
+        //    so spatial_context_to_working_aoi_request synthesizes a matching polygon
+        let re_mirrored = mirror_working_aoi_to_workspace_core(
+            &mut store,
+            Some(&data_root),
+            Some(&proj_a.workspace.workspace_id),
+            &linzhi_aoi,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(re_mirrored.aoi_geometry_json.is_some());
+        let updated_bbox = save_spatial_context_core(
+            &mut store,
+            &proj_a.workspace.workspace_id,
+            &WorkspaceSpatialUpdatePayload {
+                aoi_name: "Updated BBox Only".into(),
+                bbox_wgs84: Some([100.0, 25.0, 101.0, 26.0]),
+                aoi_geometry_json: None,
+                preferred_crs: None,
+                time_range: None,
+                active_basemap: None,
+                viewport_json: None,
+                clear_aoi: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            updated_bbox.aoi_geometry_json.is_none(),
+            "stale polygon must be cleared when bbox changes without explicit new geometry"
+        );
+        let req_updated =
+            spatial_context_to_working_aoi_request(&proj_a.workspace.name, &updated_bbox).unwrap();
+        assert_eq!(req_updated.bbox, vec![100.0, 25.0, 101.0, 26.0]);
+        assert_eq!(
+            req_updated.geometry["coordinates"][0][0],
+            json!([100.0, 25.0])
+        );
+
+        // Explicit clear_aoi clears AOI fields while preserving non-AOI spatial settings.
+        let cleared = save_spatial_context_core(
+            &mut store,
+            &proj_a.workspace.workspace_id,
+            &WorkspaceSpatialUpdatePayload {
+                aoi_name: String::new(),
+                bbox_wgs84: None,
+                aoi_geometry_json: None,
+                preferred_crs: None,
+                time_range: None,
+                active_basemap: None,
+                viewport_json: None,
+                clear_aoi: true,
+            },
+        )
+        .unwrap();
+        assert!(cleared.aoi_name.is_empty());
+        assert!(cleared.aoi_bbox_json.is_none());
+        assert!(cleared.aoi_geometry_json.is_none());
+        assert!(!spatial_context_has_aoi(Some(&cleared)));
+        assert_eq!(cleared.active_basemap, "esri_world_imagery");
+        assert!(cleared.time_range_json.is_some());
+
+        // Archiving/deleting an active project with an AOI and falling back to an empty
+        // default workspace clears the global working AOI.
+        let default_ws = store.get_default_workspace().unwrap();
+        let default_spatial = store
+            .get_workspace_spatial_context(&default_ws.workspace_id)
+            .unwrap();
+        let mut clear_called = false;
+        let fallback_action = sync_working_aoi_for_workspace_activation(
+            |_req| unreachable!("empty default workspace must clear working AOI"),
+            || {
+                clear_called = true;
+                Ok(())
+            },
+            Some(&proj_b.workspace.workspace_id),
+            true,
+            &default_ws,
+            default_spatial.as_ref(),
+        )
+        .unwrap();
+        assert!(clear_called);
+        assert!(matches!(fallback_action, WorkspaceAoiSyncAction::Cleared));
 
         let _ = fs::remove_dir_all(&tmp);
     }
