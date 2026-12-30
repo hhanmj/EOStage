@@ -1,0 +1,77 @@
+{
+  "schema_version": "eostage.owid_featured.v1",
+  "charts": [
+    {
+      "slug": "population",
+      "title": "Population",
+      "subtitle": "Historical and projected total population by country and region.",
+      "category": "demographics",
+      "keywords": ["population", "demographics", "urban", "exposure", "subsidence"],
+      "units": ["people"]
+    },
+    {
+      "slug": "urban-vs-rural-majority",
+      "title": "Do more people live in urban or rural areas?",
+      "subtitle": "Share of total population living in urban versus rural settlements.",
+      "category": "urbanization",
+      "keywords": ["urban", "rural", "urbanization", "cities", "land use", "subsidence"],
+      "units": ["%"]
+    },
+    {
+      "slug": "freshwater-withdrawals-as-a-share-of-internal-resources",
+      "title": "Freshwater withdrawals as a share of internal resources",
+      "subtitle": "Annual freshwater withdrawals as a percentage of internal renewable freshwater resources.",
+      "category": "hydrology",
+      "keywords": ["freshwater", "water", "groundwater", "aquifer", "withdrawal", "stress", "subsidence"],
+      "units": ["%"]
+    },
+    {
+      "slug": "annual-freshwater-withdrawals",
+      "title": "Annual freshwater withdrawals",
+      "subtitle": "Total annual freshwater withdrawals for agriculture, industry, and domestic uses.",
+      "category": "hydrology",
+      "keywords": ["freshwater", "water", "withdrawal", "irrigation", "groundwater", "aquifer"],
+      "units": ["cubic meters"]
+    },
+    {
+      "slug": "water-withdrawals-per-capita",
+      "title": "Water withdrawals per capita",
+      "subtitle": "Annual per-capita freshwater withdrawals across sectors.",
+      "category": "hydrology",
+      "keywords": ["water", "withdrawal", "per capita", "freshwater", "hydrology"],
+      "units": ["cubic meters"]
+    },
+    {
+      "slug": "annual-co2-emissions-per-country",
+      "title": "Annual CO2 emissions",
+      "subtitle": "Carbon dioxide emissions from fossil fuels and industry by country.",
+      "category": "climate",
+      "keywords": ["co2", "carbon", "emissions", "climate", "greenhouse"],
+      "units": ["tonnes"]
+    },
+    {
+      "slug": "sea-level-rise",
+      "title": "Sea level rise",
+      "subtitle": "Global mean sea level change from tide-gauge and satellite altimetry records.",
+      "category": "climate",
+      "keywords": ["sea level", "coastal", "altimetry", "tide gauge", "subsidence", "climate"],
+      "units": ["millimeters"]
+    },
+    {
+      "slug": "temperature-anomaly",
+      "title": "Temperature change relative to the pre-industrial period",
+      "subtitle": "Global average land-sea temperature anomaly relative to pre-industrial baseline.",
+      "category": "climate",
+      "keywords": ["temperature", "anomaly", "warming", "climate", "permafrost"],
+      "units": ["degrees Celsius"]
+    },
+    {
+      "slug": "share-of-land-area-used-for-agriculture",
+      "title": "Share of land area used for agriculture",
+      "subtitle": "Percentage of total land area used for cropland and grazing.",
+      "category": "land_use",
+      "keywords": ["agriculture", "land use", "cropland", "irrigation", "soil"],
+      "units": ["%"]
+    }
+  ]
+}

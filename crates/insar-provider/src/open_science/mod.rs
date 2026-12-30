@@ -1,17 +1,47 @@
+pub mod arcgis_feature;
+pub mod ckan;
+pub mod curated_picks;
 pub mod datacite;
 pub mod models;
+pub mod owid;
 pub mod repo_files;
 pub mod stac_index;
 
 use std::collections::HashMap;
 use std::time::Instant;
 
+use reqwest::header::{ACCEPT, LOCATION};
+use url::Url;
+
+use crate::declarative_catalog::security::{self, SecurityConfig};
+use crate::declarative_catalog::DeclarativeCatalogError;
+use crate::diagnostics::SecretScrubber;
+
+pub use arcgis_feature::{
+    clear_arcgis_metadata_cache, embedded_arcgis_layers, fetch_arcgis_layer_metadata,
+    query_arcgis_layer, search_arcgis_layers, validate_arcgis_layer_spec, ArcgisLayerServiceMeta,
+    MAX_ARCGIS_AOI_AREA_DEG2, MAX_ARCGIS_FEATURES, MAX_ARCGIS_PAGES, MAX_ARCGIS_PAGE_BYTES,
+    MAX_ARCGIS_TOTAL_BYTES, MAX_ARCGIS_TOTAL_VERTICES,
+};
+pub use ckan::{
+    ckan_inspect_package, embedded_ckan_portals, load_custom_ckan_portals_file, search_ckan,
+    validate_ckan_portal_spec,
+};
+pub use curated_picks::{embedded_curated_picks, search_curated_picks, validate_curated_pick};
 pub use datacite::search_datacite;
 pub use models::{
-    NormalizedSearchRequest, OpenScienceClientConfig, OpenScienceDatasetHit, OpenScienceError,
-    OpenScienceFileAsset, OpenScienceFilesRequest, OpenScienceFilesResponse,
-    OpenScienceSearchRequest, OpenScienceSearchResponse, OpenScienceSource,
-    OpenScienceSourceStatus,
+    canonicalize_format_token, canonicalize_resource_format, compute_remote_bboxes_for_aoi,
+    local_aoi_intersects_item, parse_aoi_geojson, ArcgisLayerQueryRequest, ArcgisLayerQueryResult,
+    ArcgisLayerRegistryFile, ArcgisLayerSpec, ArcgisLayerStyle, CkanPortalRegistryFile,
+    CkanPortalSpec, CuratedGeosciencePick, CuratedPicksRegistryFile, NormalizedSearchRequest,
+    OpenScienceClientConfig, OpenScienceDatasetHit, OpenScienceError, OpenScienceFileAsset,
+    OpenScienceFilesRequest, OpenScienceFilesResponse, OpenScienceSearchRequest,
+    OpenScienceSearchResponse, OpenScienceSource, OpenScienceSourceStatus, OwidChartMetadata,
+    OwidColumnSchema, OwidFeaturedEntry, OwidFeaturedRegistryFile, MAX_OWID_METADATA_BYTES,
+};
+pub use owid::{
+    embedded_owid_featured, owid_inspect_chart, owid_metadata_to_hit, owid_sidecar_json,
+    search_owid, validate_owid_slug,
 };
 pub use repo_files::{
     normalize_doi, resolve_repo_target, resolve_repository_files, route_doi_to_source,
@@ -26,6 +56,136 @@ pub(crate) struct SourceSearchOutcome {
     pub hits: Vec<OpenScienceDatasetHit>,
     pub total_available: Option<u64>,
     pub warning: Option<String>,
+}
+
+/// Hardened single-hop HTTP GET with DNS-resolved IP pinning, hop-by-hop redirect
+/// validation (`MAX_REDIRECT_HOPS = 5`), bounded streaming response caps, and
+/// zero-leakage error reporting.
+pub(crate) fn fetch_pinned_bounded_bytes(
+    initial_url: &Url,
+    allowed_hosts: &[String],
+    max_bytes: usize,
+    accept_header: &str,
+    source_label: &str,
+    config: &OpenScienceClientConfig,
+) -> Result<Vec<u8>, OpenScienceError> {
+    let scrubber = SecretScrubber::new();
+    let sec_cfg = SecurityConfig {
+        allow_loopback_http: config.allow_loopback_base_urls,
+        max_response_bytes: max_bytes,
+        timeout: config.per_source_timeout,
+        proxy_policy: config.proxy_policy,
+        resolve_dns: true,
+    };
+    let allow_unresolved_for_proxy = security::allow_unresolved_local_dns_for_proxy(&sec_cfg);
+    let effective_hosts = security::effective_allowed_hosts(initial_url.as_str(), allowed_hosts)
+        .map_err(|err| {
+            OpenScienceError::InvalidUrl(format!(
+                "ssrf_blocked: {}",
+                scrubber.scrub(&err.to_string())
+            ))
+        })?;
+
+    let mut current_validated = security::validate_url_with_policy_and_addrs(
+        initial_url.as_str(),
+        sec_cfg.allow_loopback_http,
+        &effective_hosts,
+        sec_cfg.resolve_dns,
+        allow_unresolved_for_proxy,
+    )
+    .map_err(|err| {
+        OpenScienceError::InvalidUrl(format!(
+            "ssrf_blocked: {}",
+            scrubber.scrub(&err.to_string())
+        ))
+    })?;
+
+    for hop in 0..=security::MAX_REDIRECT_HOPS {
+        let client =
+            security::build_pinned_hop_client(&sec_cfg, &current_validated).map_err(|err| {
+                OpenScienceError::Http(format!(
+                    "transport_error: failed to construct hardened HTTP client: {}",
+                    scrubber.scrub(&err.to_string())
+                ))
+            })?;
+
+        let response = client
+            .get(current_validated.url.clone())
+            .header(ACCEPT, accept_header)
+            .send()
+            .map_err(|err| {
+                if err.is_timeout() {
+                    OpenScienceError::Http(format!("timeout: {source_label} request timed out"))
+                } else {
+                    let clean = scrubber.scrub(&err.without_url().to_string());
+                    OpenScienceError::Http(format!(
+                        "transport_error: {source_label} request failed: {clean}"
+                    ))
+                }
+            })?;
+
+        let status = response.status();
+        let status_code = status.as_u16();
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            if hop >= security::MAX_REDIRECT_HOPS {
+                return Err(OpenScienceError::InvalidUrl(
+                    "ssrf_blocked: HTTP redirect limit exceeded".to_owned(),
+                ));
+            }
+            let location_raw = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|val| val.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    OpenScienceError::InvalidUrl(format!(
+                        "ssrf_blocked: HTTP {status_code} redirect missing Location header"
+                    ))
+                })?;
+            let next_url = current_validated.url.join(location_raw).map_err(|_| {
+                OpenScienceError::InvalidUrl(
+                    "ssrf_blocked: malformed redirect Location header".to_owned(),
+                )
+            })?;
+            let next_validated = security::redirect_target_allowed_with_policy_and_addrs(
+                Some(initial_url),
+                &next_url,
+                sec_cfg.allow_loopback_http,
+                &effective_hosts,
+                sec_cfg.resolve_dns,
+                allow_unresolved_for_proxy,
+            )
+            .map_err(|err| {
+                OpenScienceError::InvalidUrl(format!(
+                    "ssrf_blocked: {}",
+                    scrubber.scrub(&err.to_string())
+                ))
+            })?;
+            current_validated = next_validated;
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err(OpenScienceError::Http(format!(
+                "upstream_http_error: {source_label} returned HTTP {status_code}"
+            )));
+        }
+
+        return security::read_bounded_bytes(response, max_bytes).map_err(|err| match err {
+            DeclarativeCatalogError::ResponseTooLarge { .. } => OpenScienceError::Parse(format!(
+                "payload_too_large: {source_label} response exceeded {max_bytes} bytes"
+            )),
+            _ => OpenScienceError::Http(format!(
+                "transport_error: failed to read {source_label} response body"
+            )),
+        });
+    }
+
+    Err(OpenScienceError::InvalidUrl(
+        "ssrf_blocked: HTTP redirect limit exceeded".to_owned(),
+    ))
 }
 
 pub fn search_open_science(
@@ -212,6 +372,14 @@ fn query_single_source(
                 warning: None,
             })
         }
+        OpenScienceSource::Ckan => ckan::search_ckan_outcome(request, config),
+        OpenScienceSource::Owid => owid::search_owid_outcome(request, config),
+        OpenScienceSource::ArcgisFeature => {
+            arcgis_feature::search_arcgis_layers_outcome(request, config)
+        }
+        OpenScienceSource::CuratedPicks => {
+            curated_picks::search_curated_picks_outcome(request, config)
+        }
     };
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
@@ -338,6 +506,11 @@ fn hit_rank_score(hit: &OpenScienceDatasetHit, query_lc: &str, tokens: &[String]
     if hit.description.is_some() {
         score += 2;
     }
+    if let Some(ratio) = hit.overlap_ratio {
+        if ratio.is_finite() && ratio > 0.0 {
+            score = score.saturating_add((ratio.clamp(0.0, 1.0) * 15.0).round() as u32);
+        }
+    }
     score
 }
 
@@ -365,6 +538,26 @@ fn merge_hit(target: &mut OpenScienceDatasetHit, incoming: OpenScienceDatasetHit
     }
     if target.vertical_datum.is_none() && incoming.vertical_datum.is_some() {
         target.vertical_datum = incoming.vertical_datum;
+    }
+    if target.portal_id.is_none() && incoming.portal_id.is_some() {
+        target.portal_id = incoming.portal_id;
+    }
+    if target.footprint_geojson.is_none() && incoming.footprint_geojson.is_some() {
+        target.footprint_geojson = incoming.footprint_geojson;
+    }
+    if target.citation_text.is_none() && incoming.citation_text.is_some() {
+        target.citation_text = incoming.citation_text;
+    }
+    if target.units.is_none() && incoming.units.is_some() {
+        target.units = incoming.units;
+    }
+    if let Some(in_ratio) = incoming.overlap_ratio {
+        target.overlap_ratio = Some(
+            target
+                .overlap_ratio
+                .map(|cur| cur.max(in_ratio))
+                .unwrap_or(in_ratio),
+        );
     }
     for kw in incoming.keywords {
         if !target
@@ -779,5 +972,57 @@ pub(crate) mod tests {
             .is_some_and(|msg| msg.contains("license")));
         assert_eq!(license_resp.warnings.len(), 1);
         assert!(license_resp.warnings[0].contains("figshare"));
+    }
+
+    #[test]
+    fn fetch_pinned_bounded_bytes_enforces_max_redirect_hops() {
+        let mut responses = Vec::new();
+        for hop in 1..=7 {
+            responses.push(format!(
+                "HTTP/1.1 302 Found\r\nLocation: /hop-{hop}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ));
+        }
+        let (addr, handle) = serve_sequence(responses);
+        let config = OpenScienceClientConfig {
+            allow_loopback_base_urls: true,
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            per_source_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let url = Url::parse(&format!("http://{addr}/start")).expect("url");
+        let err = fetch_pinned_bounded_bytes(&url, &[], 1024, "application/json", "Test", &config)
+            .expect_err("must reject > 5 redirects");
+        let _ = handle.join();
+        assert!(matches!(err, OpenScienceError::InvalidUrl(_)));
+        assert!(err.to_string().contains("redirect limit"));
+    }
+
+    #[test]
+    fn federated_search_routes_phase2_sources_cleanly() {
+        let config = OpenScienceClientConfig {
+            allow_loopback_base_urls: true,
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            ..Default::default()
+        };
+        let response = search_open_science(
+            &OpenScienceSearchRequest {
+                query: "bridges".to_owned(),
+                sources: Some(vec![
+                    OpenScienceSource::ArcgisFeature,
+                    OpenScienceSource::CuratedPicks,
+                ]),
+                ..Default::default()
+            },
+            &config,
+        )
+        .expect("phase2 federated search");
+
+        assert_eq!(response.per_source_status.len(), 2);
+        assert!(response.per_source_status.iter().all(|s| s.ok));
+        assert!(response
+            .hits
+            .iter()
+            .any(|h| h.source == OpenScienceSource::ArcgisFeature
+                && h.portal_id.as_deref() == Some("ntad_bridges")));
     }
 }
