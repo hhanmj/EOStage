@@ -79,74 +79,144 @@ pub enum TileClipClassification {
     Boundary,
 }
 
+/// Per-polygon indexed edge set (one exterior ring plus all of its interior hole rings).
+#[derive(Clone, Debug)]
+struct IndexedPolygon {
+    bbox: [f64; 4], // [min_x, min_y, max_x, max_y]
+    edges: Vec<Edge>,
+}
+
+impl IndexedPolygon {
+    fn contains_point(&self, x: f64, y: f64) -> bool {
+        if x < self.bbox[0] || x > self.bbox[2] || y < self.bbox[1] || y > self.bbox[3] {
+            return false;
+        }
+        let mut inside = false;
+        for e in &self.edges {
+            if y < e.y_min || y > e.y_max {
+                continue;
+            }
+            if (e.y0 > y) != (e.y1 > y) {
+                let x_cross = e.x0 + (e.x1 - e.x0) * (y - e.y0) / (e.y1 - e.y0);
+                if x < x_cross {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+
+    fn classify_tile_bbox(&self, tile_bbox: [f64; 4]) -> TileClipClassification {
+        let [tx0, ty0, tx1, ty1] = tile_bbox;
+        if tx1 <= self.bbox[0] || tx0 >= self.bbox[2] || ty1 <= self.bbox[1] || ty0 >= self.bbox[3]
+        {
+            return TileClipClassification::Outside;
+        }
+        for e in &self.edges {
+            if segment_intersects_aabb(e, tx0, ty0, tx1, ty1) {
+                return TileClipClassification::Boundary;
+            }
+        }
+        let cx = 0.5 * (tx0 + tx1);
+        let cy = 0.5 * (ty0 + ty1);
+        if self.contains_point(cx, cy) {
+            TileClipClassification::InsideOpaque
+        } else {
+            TileClipClassification::Outside
+        }
+    }
+}
+
 /// Pre-indexed `EPSG:3857` MultiPolygon + inner-hole AOI clip mask.
+///
+/// Evaluates exact even-odd parity within each polygon (exterior ring + its interior hole rings)
+/// and union (`OR`) semantics across polygons so overlapping polygons in a GeoJSON
+/// `FeatureCollection` never XOR-punch unintended transparent holes while nested islands inside
+/// holes remain exact.
 #[derive(Clone, Debug)]
 pub struct AoiClipMask {
-    edges: Vec<Edge>,
+    polygons: Vec<IndexedPolygon>,
     bbox: [f64; 4], // [min_x, min_y, max_x, max_y]
 }
 
 impl AoiClipMask {
     /// Build an AOI clip mask from already-projected `EPSG:3857` polygons (exterior + hole rings).
     pub fn from_epsg3857_polygons(polygons: &[ProjectedPolygon]) -> Result<Self, BigTiffError> {
-        let mut edges = Vec::new();
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-
-        let mut push_ring = |ring: &[[f64; 2]]| -> Result<(), BigTiffError> {
-            if ring.len() < 3 {
-                return Ok(());
-            }
-            for pt in ring {
-                if !pt[0].is_finite() || !pt[1].is_finite() {
-                    return Err(BigTiffError::Geometry(
-                        "AOI ring contains non-finite coordinate".to_owned(),
-                    ));
-                }
-                min_x = min_x.min(pt[0]);
-                min_y = min_y.min(pt[1]);
-                max_x = max_x.max(pt[0]);
-                max_y = max_y.max(pt[1]);
-            }
-            let n = ring.len();
-            for i in 0..n {
-                let p0 = ring[i];
-                let p1 = ring[(i + 1) % n];
-                if (p0[0] - p1[0]).abs() == 0.0 && (p0[1] - p1[1]).abs() == 0.0 {
-                    continue;
-                }
-                edges.push(Edge {
-                    x0: p0[0],
-                    y0: p0[1],
-                    x1: p1[0],
-                    y1: p1[1],
-                    x_min: p0[0].min(p1[0]),
-                    x_max: p0[0].max(p1[0]),
-                    y_min: p0[1].min(p1[1]),
-                    y_max: p0[1].max(p1[1]),
-                });
-            }
-            Ok(())
-        };
+        let mut indexed = Vec::with_capacity(polygons.len());
+        let mut global_min_x = f64::INFINITY;
+        let mut global_min_y = f64::INFINITY;
+        let mut global_max_x = f64::NEG_INFINITY;
+        let mut global_max_y = f64::NEG_INFINITY;
 
         for poly in polygons {
+            let mut edges = Vec::new();
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+
+            let mut push_ring = |ring: &[[f64; 2]]| -> Result<(), BigTiffError> {
+                if ring.len() < 3 {
+                    return Ok(());
+                }
+                for pt in ring {
+                    if !pt[0].is_finite() || !pt[1].is_finite() {
+                        return Err(BigTiffError::Geometry(
+                            "AOI ring contains non-finite coordinate".to_owned(),
+                        ));
+                    }
+                    min_x = min_x.min(pt[0]);
+                    min_y = min_y.min(pt[1]);
+                    max_x = max_x.max(pt[0]);
+                    max_y = max_y.max(pt[1]);
+                }
+                let n = ring.len();
+                for i in 0..n {
+                    let p0 = ring[i];
+                    let p1 = ring[(i + 1) % n];
+                    if (p0[0] - p1[0]).abs() == 0.0 && (p0[1] - p1[1]).abs() == 0.0 {
+                        continue;
+                    }
+                    edges.push(Edge {
+                        x0: p0[0],
+                        y0: p0[1],
+                        x1: p1[0],
+                        y1: p1[1],
+                        x_min: p0[0].min(p1[0]),
+                        x_max: p0[0].max(p1[0]),
+                        y_min: p0[1].min(p1[1]),
+                        y_max: p0[1].max(p1[1]),
+                    });
+                }
+                Ok(())
+            };
+
             push_ring(&poly.exterior)?;
             for hole in &poly.interiors {
                 push_ring(hole)?;
             }
+
+            if !edges.is_empty() && min_x.is_finite() && max_x.is_finite() {
+                global_min_x = global_min_x.min(min_x);
+                global_min_y = global_min_y.min(min_y);
+                global_max_x = global_max_x.max(max_x);
+                global_max_y = global_max_y.max(max_y);
+                indexed.push(IndexedPolygon {
+                    bbox: [min_x, min_y, max_x, max_y],
+                    edges,
+                });
+            }
         }
 
-        if edges.is_empty() || !min_x.is_finite() || !max_x.is_finite() {
+        if indexed.is_empty() || !global_min_x.is_finite() || !global_max_x.is_finite() {
             return Err(BigTiffError::Geometry(
                 "AOI geometry contains no valid polygon rings".to_owned(),
             ));
         }
 
         Ok(Self {
-            edges,
-            bbox: [min_x, min_y, max_x, max_y],
+            polygons: indexed,
+            bbox: [global_min_x, global_min_y, global_max_x, global_max_y],
         })
     }
 
@@ -180,56 +250,50 @@ impl AoiClipMask {
         self.bbox
     }
 
-    /// Global even-odd point-in-polygon test in `EPSG:3857` meters (handles MultiPolygons and holes).
+    /// Union point-in-polygon test in `EPSG:3857` meters (per-polygon even-odd for holes,
+    /// logical OR across polygons).
     pub fn contains_point(&self, x: f64, y: f64) -> bool {
         if x < self.bbox[0] || x > self.bbox[2] || y < self.bbox[1] || y > self.bbox[3] {
             return false;
         }
-        let mut inside = false;
-        for e in &self.edges {
-            if y < e.y_min || y > e.y_max {
-                continue;
-            }
-            if (e.y0 > y) != (e.y1 > y) {
-                let x_cross = e.x0 + (e.x1 - e.x0) * (y - e.y0) / (e.y1 - e.y0);
-                if x < x_cross {
-                    inside = !inside;
-                }
-            }
-        }
-        inside
+        self.polygons.iter().any(|poly| poly.contains_point(x, y))
     }
 
     /// Classify a tile bounding box `[min_x, min_y, max_x, max_y]` in `EPSG:3857` meters.
     ///
-    /// By the Jordan curve theorem, if no polygon edge (exterior or interior hole) intersects
-    /// the tile rectangle, every point inside the rectangle has identical inside/outside parity,
-    /// so testing the tile center is exact for arbitrary MultiPolygons with nested holes/islands.
+    /// Evaluates union semantics across polygons: if any polygon completely covers the tile
+    /// (`InsideOpaque`), the union is `InsideOpaque`; otherwise `Boundary` if any polygon edge
+    /// intersects the tile, or `Outside` if all polygons exclude it.
     pub fn classify_tile_bbox(&self, tile_bbox: [f64; 4]) -> TileClipClassification {
         let [tx0, ty0, tx1, ty1] = tile_bbox;
         if tx1 <= self.bbox[0] || tx0 >= self.bbox[2] || ty1 <= self.bbox[1] || ty0 >= self.bbox[3]
         {
             return TileClipClassification::Outside;
         }
-        for e in &self.edges {
-            if segment_intersects_aabb(e, tx0, ty0, tx1, ty1) {
-                return TileClipClassification::Boundary;
+        let mut any_boundary = false;
+        for poly in &self.polygons {
+            match poly.classify_tile_bbox(tile_bbox) {
+                TileClipClassification::InsideOpaque => {
+                    return TileClipClassification::InsideOpaque;
+                }
+                TileClipClassification::Boundary => {
+                    any_boundary = true;
+                }
+                TileClipClassification::Outside => {}
             }
         }
-        let cx = 0.5 * (tx0 + tx1);
-        let cy = 0.5 * (ty0 + ty1);
-        if self.contains_point(cx, cy) {
-            TileClipClassification::InsideOpaque
+        if any_boundary {
+            TileClipClassification::Boundary
         } else {
             TileClipClassification::Outside
         }
     }
 
-    /// Rasterize the exact even-odd clip mask for a north-up tile whose top-left corner is
+    /// Rasterize the exact union-of-polygons clip mask for a north-up tile whose top-left corner is
     /// `(tile_left_x, tile_top_y)` with positive pixel resolution `pixel_res` meters/pixel.
     ///
     /// Writes `255` for inside pixels and `0` for outside/hole pixels into `mask_out`
-    /// (`width * height` bytes), and returns `(inside_count, total_pixels)`.
+    /// (`width * height` bytes), and returns the number of inside pixels.
     pub fn rasterize_tile_mask(
         &self,
         tile_left_x: f64,
@@ -248,7 +312,8 @@ impl AoiClipMask {
 
         let tile_right_x = tile_left_x + (width as f64) * pixel_res;
         let tile_bot_y = tile_top_y - (height as f64) * pixel_res;
-        match self.classify_tile_bbox([tile_left_x, tile_bot_y, tile_right_x, tile_top_y]) {
+        let tile_bbox = [tile_left_x, tile_bot_y, tile_right_x, tile_top_y];
+        match self.classify_tile_bbox(tile_bbox) {
             TileClipClassification::Outside => return 0,
             TileClipClassification::InsideOpaque => {
                 mask_out.fill(255);
@@ -262,75 +327,85 @@ impl AoiClipMask {
         let y_min = row_y_top.min(row_y_bot);
         let y_max = row_y_top.max(row_y_bot);
 
-        let band_edges: Vec<Edge> = self
-            .edges
-            .iter()
-            .copied()
-            .filter(|e| e.y_max >= y_min && e.y_min <= y_max && e.y0 != e.y1)
-            .collect();
-        if band_edges.is_empty() {
-            return 0;
-        }
-
+        let mut band_edges: Vec<Edge> = Vec::new();
         let mut crossings: Vec<f64> = Vec::with_capacity(32);
         let mut inside_count = 0usize;
 
-        for row in 0..height {
-            let y_center = tile_top_y - ((row as f64) + 0.5) * pixel_res;
-            crossings.clear();
-            for e in &band_edges {
-                if y_center < e.y_min || y_center > e.y_max {
-                    continue;
-                }
-                if (e.y0 > y_center) != (e.y1 > y_center) {
-                    let x_cross = e.x0 + (e.x1 - e.x0) * (y_center - e.y0) / (e.y1 - e.y0);
-                    if x_cross.is_finite() {
-                        crossings.push(x_cross);
-                    }
-                }
-            }
-            if crossings.len() < 2 {
+        for poly in &self.polygons {
+            if poly.classify_tile_bbox(tile_bbox) == TileClipClassification::Outside {
                 continue;
             }
-            crossings.sort_unstable_by(|a, b| a.total_cmp(b));
-            let row_slice = &mut mask_out[row * width..(row + 1) * width];
+            band_edges.clear();
+            band_edges.extend(
+                poly.edges
+                    .iter()
+                    .copied()
+                    .filter(|e| e.y_max >= y_min && e.y_min <= y_max && e.y0 != e.y1),
+            );
+            if band_edges.is_empty() {
+                continue;
+            }
 
-            for pair in crossings.chunks_exact(2) {
-                let x_even = pair[0];
-                let x_odd = pair[1];
-                if x_odd <= x_even || x_odd <= tile_left_x || x_even >= tile_right_x {
+            for row in 0..height {
+                let y_center = tile_top_y - ((row as f64) + 0.5) * pixel_res;
+                crossings.clear();
+                for e in &band_edges {
+                    if y_center < e.y_min || y_center > e.y_max {
+                        continue;
+                    }
+                    if (e.y0 > y_center) != (e.y1 > y_center) {
+                        let x_cross = e.x0 + (e.x1 - e.x0) * (y_center - e.y0) / (e.y1 - e.y0);
+                        if x_cross.is_finite() {
+                            crossings.push(x_cross);
+                        }
+                    }
+                }
+                if crossings.len() < 2 {
                     continue;
                 }
-                let mut start_col = (((x_even - tile_left_x) / pixel_res - 0.5).ceil().max(0.0)
-                    as usize)
-                    .min(width);
-                while start_col > 0
-                    && (tile_left_x + ((start_col as f64) - 0.5) * pixel_res) >= x_even
-                {
-                    start_col -= 1;
-                }
-                while start_col < width
-                    && (tile_left_x + ((start_col as f64) + 0.5) * pixel_res) < x_even
-                {
-                    start_col += 1;
-                }
+                crossings.sort_unstable_by(|a, b| a.total_cmp(b));
+                let row_slice = &mut mask_out[row * width..(row + 1) * width];
 
-                let mut end_col = (((x_odd - tile_left_x) / pixel_res - 0.5).floor() as isize + 1)
+                for pair in crossings.as_chunks::<2>().0 {
+                    let x_even = pair[0];
+                    let x_odd = pair[1];
+                    if x_odd <= x_even || x_odd <= tile_left_x || x_even >= tile_right_x {
+                        continue;
+                    }
+                    let mut start_col = (((x_even - tile_left_x) / pixel_res - 0.5).ceil().max(0.0)
+                        as usize)
+                        .min(width);
+                    while start_col > 0
+                        && (tile_left_x + ((start_col as f64) - 0.5) * pixel_res) >= x_even
+                    {
+                        start_col -= 1;
+                    }
+                    while start_col < width
+                        && (tile_left_x + ((start_col as f64) + 0.5) * pixel_res) < x_even
+                    {
+                        start_col += 1;
+                    }
+
+                    let mut end_col = (((x_odd - tile_left_x) / pixel_res - 0.5).floor() as isize
+                        + 1)
                     .clamp(0, width as isize) as usize;
-                while end_col < width
-                    && (tile_left_x + ((end_col as f64) + 0.5) * pixel_res) < x_odd
-                {
-                    end_col += 1;
-                }
-                while end_col > 0 && (tile_left_x + ((end_col as f64) - 0.5) * pixel_res) >= x_odd {
-                    end_col -= 1;
-                }
+                    while end_col < width
+                        && (tile_left_x + ((end_col as f64) + 0.5) * pixel_res) < x_odd
+                    {
+                        end_col += 1;
+                    }
+                    while end_col > 0
+                        && (tile_left_x + ((end_col as f64) - 0.5) * pixel_res) >= x_odd
+                    {
+                        end_col -= 1;
+                    }
 
-                if start_col < end_col {
-                    for slot in &mut row_slice[start_col..end_col] {
-                        if *slot == 0 {
-                            *slot = 255;
-                            inside_count += 1;
+                    if start_col < end_col {
+                        for slot in &mut row_slice[start_col..end_col] {
+                            if *slot == 0 {
+                                *slot = 255;
+                                inside_count += 1;
+                            }
                         }
                     }
                 }
@@ -362,7 +437,7 @@ impl AoiClipMask {
 /// Apply a per-pixel clip mask (`0` = transparent, nonzero = keep) to an RGBA8 buffer.
 /// Masked-out pixels are zeroed (`[0, 0, 0, 0]`) for optimal Deflate/LZW compression.
 pub fn apply_mask_to_rgba(rgba: &mut [u8], mask: &[u8]) {
-    for (px, &m) in rgba.chunks_exact_mut(4).zip(mask.iter()) {
+    for (px, &m) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter()) {
         if m == 0 {
             px[0] = 0;
             px[1] = 0;
@@ -625,5 +700,77 @@ mod tests {
         assert_eq!(tile_mask[200 * BIGTIFF_TILE_SIZE + 50], 255);
         // Pixel (200, 50) -> x=400.5, y=405.5 -> inside inner hole -> 0!
         assert_eq!(tile_mask[50 * BIGTIFF_TILE_SIZE + 200], 0);
+    }
+
+    #[test]
+    fn overlapping_polygons_union_preserves_overlap_and_respects_holes() {
+        // Polygon A: [0..600] x [0..600] with an inner hole [50..250] x [50..250].
+        let poly_a = ProjectedPolygon {
+            exterior: vec![
+                [0.0, 0.0],
+                [600.0, 0.0],
+                [600.0, 600.0],
+                [0.0, 600.0],
+                [0.0, 0.0],
+            ],
+            interiors: vec![vec![
+                [50.0, 50.0],
+                [250.0, 50.0],
+                [250.0, 250.0],
+                [50.0, 250.0],
+                [50.0, 50.0],
+            ]],
+        };
+        // Polygon B: [400..1000] x [0..600], overlapping Polygon A on [400..600] x [0..600].
+        let poly_b = ProjectedPolygon {
+            exterior: vec![
+                [400.0, 0.0],
+                [1000.0, 0.0],
+                [1000.0, 600.0],
+                [400.0, 600.0],
+                [400.0, 0.0],
+            ],
+            interiors: vec![],
+        };
+        // Polygon C: nested island [100..200] x [100..200] inside Polygon A's inner hole.
+        let poly_c = ProjectedPolygon {
+            exterior: vec![
+                [100.0, 100.0],
+                [200.0, 100.0],
+                [200.0, 200.0],
+                [100.0, 200.0],
+                [100.0, 100.0],
+            ],
+            interiors: vec![],
+        };
+
+        let mask = AoiClipMask::from_epsg3857_polygons(&[poly_a, poly_b, poly_c]).unwrap();
+
+        // Overlap region [400..600] x [0..600] must be INSIDE (union), never XOR-punched.
+        assert!(mask.contains_point(500.0, 300.0));
+        assert_eq!(
+            mask.classify_tile_bbox([420.0, 100.0, 580.0, 260.0]),
+            TileClipClassification::InsideOpaque
+        );
+        // Inner hole outside nested island is OUTSIDE.
+        assert!(!mask.contains_point(75.0, 75.0));
+        // Nested island inside inner hole is INSIDE.
+        assert!(mask.contains_point(150.0, 150.0));
+
+        // Rasterize a boundary tile straddling the overlap edge x=400..656, y=200..456:
+        // every pixel in [400..600] must be 255 (union of A and B).
+        let mut tile_mask = vec![0u8; BIGTIFF_TILE_PIXELS];
+        let count = mask.rasterize_tile_256(350.0, 456.0, 1.0, &mut tile_mask);
+        assert_eq!(count, BIGTIFF_TILE_PIXELS);
+        assert_eq!(tile_mask[100 * BIGTIFF_TILE_SIZE + 150], 255); // x=500.5 inside overlap!
+
+        // Rasterize tile covering hole + nested island [0..256] x [0..256].
+        let mut hole_tile = vec![0u8; BIGTIFF_TILE_PIXELS];
+        let hole_count = mask.rasterize_tile_256(0.0, 256.0, 1.0, &mut hole_tile);
+        assert!(hole_count > 0 && hole_count < BIGTIFF_TILE_PIXELS);
+        // y_center = 256 - (row + 0.5) -> row=180 => y=75.5, col=75 => x=75.5 (inside hole -> 0)
+        assert_eq!(hole_tile[180 * BIGTIFF_TILE_SIZE + 75], 0);
+        // row=105 => y=150.5, col=150 => x=150.5 (inside nested island -> 255)
+        assert_eq!(hole_tile[105 * BIGTIFF_TILE_SIZE + 150], 255);
     }
 }

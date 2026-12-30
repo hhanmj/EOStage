@@ -47,11 +47,30 @@ pub enum BigTiffError {
 
 /// Supported BigTIFF compression modes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum BigTiffCompression {
     #[default]
+    #[serde(
+        rename = "deflate",
+        alias = "DEFLATE",
+        alias = "Deflate",
+        alias = "zlib",
+        alias = "ZLIB"
+    )]
     Deflate,
+    #[serde(rename = "lzw", alias = "LZW", alias = "Lzw")]
     Lzw,
+    #[serde(
+        rename = "jpeg_75",
+        alias = "jpeg75",
+        alias = "jpeg",
+        alias = "jpg",
+        alias = "jpeg-75",
+        alias = "JPEG",
+        alias = "JPG",
+        alias = "JPEG_75",
+        alias = "JPEG75",
+        alias = "Jpeg75"
+    )]
     Jpeg75,
 }
 
@@ -420,6 +439,12 @@ pub fn lzw_encode_tiff(input: &[u8]) -> Vec<u8> {
     }
 
     writer.write_bits(omega, code_size);
+    // TIFF 6.0 §13 early-change: after reading the final `omega`, the decoder inserts
+    // entry `next_code - 1` and bumps its read width when `decoder.next_code` reaches
+    // 511 / 1023 / 2047 (which corresponds to `encoder.next_code` == 511 / 1023 / 2047).
+    if matches!(next_code, 511 | 1023 | 2047) {
+        code_size += 1;
+    }
     writer.write_bits(LZW_EOI_CODE, code_size);
     writer.finish()
 }
@@ -1164,7 +1189,7 @@ pub fn decode_jpeg_block_to_rgb(
         Ok(rgb)
     } else if decoded.len() == px * 4 {
         let mut rgb = Vec::with_capacity(px * 3);
-        for chunk in decoded.chunks_exact(4) {
+        for chunk in decoded.as_chunks::<4>().0 {
             rgb.extend_from_slice(&chunk[..3]);
         }
         Ok(rgb)
@@ -1235,7 +1260,7 @@ fn decode_png_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), BigTiffError>
                 return Err(BigTiffError::Codec("truncated RGB PNG frame".to_owned()));
             }
             let mut out = Vec::with_capacity(px * 4);
-            for c in raw.chunks_exact(3) {
+            for c in raw.as_chunks::<3>().0 {
                 out.extend_from_slice(&[c[0], c[1], c[2], 255]);
             }
             out
@@ -1245,7 +1270,7 @@ fn decode_png_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), BigTiffError>
                 return Err(BigTiffError::Codec("truncated GA PNG frame".to_owned()));
             }
             let mut out = Vec::with_capacity(px * 4);
-            for c in raw.chunks_exact(2) {
+            for c in raw.as_chunks::<2>().0 {
                 out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
             }
             out
@@ -1290,7 +1315,7 @@ fn decode_jpeg_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), BigTiffError
     let px = (w as usize) * (h as usize);
     let mut rgba = Vec::with_capacity(px * 4);
     if decoded.len() == px * 3 {
-        for c in decoded.chunks_exact(3) {
+        for c in decoded.as_chunks::<3>().0 {
             rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
         }
     } else if decoded.len() == px {
@@ -1299,7 +1324,7 @@ fn decode_jpeg_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), BigTiffError
         }
     } else if decoded.len() == px * 4 {
         // CMYK or RGBA fallback: treat first 3 channels as RGB with full opacity.
-        for c in decoded.chunks_exact(4) {
+        for c in decoded.as_chunks::<4>().0 {
             rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
         }
     } else {
@@ -1366,16 +1391,58 @@ pub fn resize_rgba_bilinear(
             let i11 = (y1 * sw + x1) * 4;
             let o = (dy * dw + dx) * 4;
 
-            for c in 0..4 {
-                let v = f64::from(src[i00 + c]) * (wx0 * wy0)
-                    + f64::from(src[i01 + c]) * (wx1 * wy0)
-                    + f64::from(src[i10 + c]) * (wx0 * wy1)
-                    + f64::from(src[i11 + c]) * (wx1 * wy1);
-                dst[o + c] = v.round().clamp(0.0, 255.0) as u8;
-            }
+            let px =
+                sample_bilinear_rgba_premultiplied(src, i00, i01, i10, i11, wx0, wx1, wy0, wy1);
+            dst[o..o + 4].copy_from_slice(&px);
         }
     }
     Ok(dst)
+}
+
+/// Alpha-premultiplied bilinear sample of four RGBA8 corners so transparent `[0, 0, 0, 0]`
+/// background pixels never bleed dark gray halos into adjacent opaque overlay glyphs.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sample_bilinear_rgba_premultiplied(
+    src: &[u8],
+    i00: usize,
+    i01: usize,
+    i10: usize,
+    i11: usize,
+    wx0: f64,
+    wx1: f64,
+    wy0: f64,
+    wy1: f64,
+) -> [u8; 4] {
+    let aw00 = (wx0 * wy0) * f64::from(src[i00 + 3]);
+    let aw01 = (wx1 * wy0) * f64::from(src[i01 + 3]);
+    let aw10 = (wx0 * wy1) * f64::from(src[i10 + 3]);
+    let aw11 = (wx1 * wy1) * f64::from(src[i11 + 3]);
+    let out_a = aw00 + aw01 + aw10 + aw11;
+    if out_a <= 1e-6 {
+        return [0, 0, 0, 0];
+    }
+    let r = (f64::from(src[i00]) * aw00
+        + f64::from(src[i01]) * aw01
+        + f64::from(src[i10]) * aw10
+        + f64::from(src[i11]) * aw11)
+        / out_a;
+    let g = (f64::from(src[i00 + 1]) * aw00
+        + f64::from(src[i01 + 1]) * aw01
+        + f64::from(src[i10 + 1]) * aw10
+        + f64::from(src[i11 + 1]) * aw11)
+        / out_a;
+    let b = (f64::from(src[i00 + 2]) * aw00
+        + f64::from(src[i01 + 2]) * aw01
+        + f64::from(src[i10 + 2]) * aw10
+        + f64::from(src[i11 + 2]) * aw11)
+        / out_a;
+    [
+        r.round().clamp(0.0, 255.0) as u8,
+        g.round().clamp(0.0, 255.0) as u8,
+        b.round().clamp(0.0, 255.0) as u8,
+        out_a.round().clamp(0.0, 255.0) as u8,
+    ]
 }
 
 /// Crop a child-tile quadrant from an ancestor overlay tile (when `z > overlay_max_zoom`)
@@ -1444,13 +1511,9 @@ pub fn crop_and_upsample_rgba_bilinear(
             let i11 = (y1 * sw + x1) * 4;
             let o = (dy * dw + dx) * 4;
 
-            for c in 0..4 {
-                let v = f64::from(src[i00 + c]) * (wx0 * wy0)
-                    + f64::from(src[i01 + c]) * (wx1 * wy0)
-                    + f64::from(src[i10 + c]) * (wx0 * wy1)
-                    + f64::from(src[i11 + c]) * (wx1 * wy1);
-                dst[o + c] = v.round().clamp(0.0, 255.0) as u8;
-            }
+            let px =
+                sample_bilinear_rgba_premultiplied(src, i00, i01, i10, i11, wx0, wx1, wy0, wy1);
+            dst[o..o + 4].copy_from_slice(&px);
         }
     }
     Ok(dst)
@@ -1466,7 +1529,12 @@ pub fn composite_overlay_rgba(base: &mut [u8], overlay: &[u8]) -> Result<(), Big
             overlay.len()
         )));
     }
-    for (b_px, o_px) in base.chunks_exact_mut(4).zip(overlay.chunks_exact(4)) {
+    for (b_px, o_px) in base
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(overlay.as_chunks::<4>().0.iter())
+    {
         let ov_a_u8 = o_px[3];
         if ov_a_u8 == 0 {
             continue;
@@ -1595,5 +1663,282 @@ mod tests {
         assert_eq!(base[1], 0);
         assert!((i32::from(base[2]) - 100).abs() <= 2);
         assert_eq!(base[3], 255);
+    }
+
+    fn simulate_lzw_final_state(input: &[u8]) -> (u16, usize) {
+        if input.is_empty() {
+            return (LZW_FIRST_CODE, 9);
+        }
+        let mut hash_keys = vec![0u32; LZW_HASH_SIZE];
+        let mut hash_vals = vec![0u16; LZW_HASH_SIZE];
+        let mut hash_gen = vec![0u32; LZW_HASH_SIZE];
+        let mut cur_gen: u32 = 1;
+        let mut next_code: u16 = LZW_FIRST_CODE;
+        let mut code_size: u32 = 9;
+        let mut omega: u16 = u16::from(input[0]);
+        let mut total_bits: usize = 9; // initial CLEAR
+
+        for &k in &input[1..] {
+            let key = (u32::from(omega) << 8) | u32::from(k);
+            let mut idx = ((key.wrapping_mul(2654435761)) >> 19) as usize & LZW_HASH_MASK;
+            let mut found = None;
+            loop {
+                if hash_gen[idx] != cur_gen {
+                    break;
+                }
+                if hash_keys[idx] == key {
+                    found = Some(hash_vals[idx]);
+                    break;
+                }
+                idx = (idx + 1) & LZW_HASH_MASK;
+            }
+            if let Some(code) = found {
+                omega = code;
+            } else {
+                total_bits += code_size as usize;
+                hash_gen[idx] = cur_gen;
+                hash_keys[idx] = key;
+                hash_vals[idx] = next_code;
+                next_code += 1;
+                if next_code == 512 {
+                    code_size = 10;
+                } else if next_code == 1024 {
+                    code_size = 11;
+                } else if next_code == 2048 {
+                    code_size = 12;
+                } else if next_code == LZW_MAX_ENCODER_CODE {
+                    total_bits += code_size as usize;
+                    cur_gen = cur_gen.wrapping_add(1);
+                    if cur_gen == 0 {
+                        hash_gen.fill(0);
+                        cur_gen = 1;
+                    }
+                    next_code = LZW_FIRST_CODE;
+                    code_size = 9;
+                }
+                omega = u16::from(k);
+            }
+        }
+        total_bits += code_size as usize; // final omega
+        if matches!(next_code, 511 | 1023 | 2047) {
+            code_size += 1;
+        }
+        total_bits += code_size as usize; // EOI
+        (next_code, total_bits % 8)
+    }
+
+    #[test]
+    fn lzw_early_change_eoi_boundary_roundtrips_all_thresholds_and_bit_alignments() {
+        let targets: &[u16] = &[
+            510, 511, 512, 1022, 1023, 1024, 2046, 2047, 2048, 4093, 4094,
+        ];
+        let mut covered = [[false; 8]; 11];
+
+        // One full LZW dictionary cycle (258..4094 + 12-bit CLEAR) advances total_bits by
+        // 43234 ≡ 2 (mod 8), so 4+ cycles cover all 4 parity-reachable bit alignments of
+        // `lzw_encode_tiff` for every threshold in `targets`. We additionally verify all 8 bit
+        // alignments `0..8` by prepending `0..8` 9-bit `CLEAR_CODE`s (`gcd(9, 8) == 1`).
+        let mut state: u32 = 0x9E37_79B9;
+        let mut stream = Vec::with_capacity(48_000);
+        for _ in 0..48_000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            stream.push((state >> 24) as u8);
+        }
+
+        let mut hash_keys = vec![0u32; LZW_HASH_SIZE];
+        let mut hash_vals = vec![0u16; LZW_HASH_SIZE];
+        let mut hash_gen = vec![0u32; LZW_HASH_SIZE];
+        let mut cur_gen: u32 = 1;
+        let mut next_code: u16 = LZW_FIRST_CODE;
+        let mut omega: u16 = u16::from(stream[0]);
+
+        let verify_all_8_alignments = |slice: &[u8], label_code: u16| {
+            let encoded = lzw_encode_tiff(slice);
+            let decoded = lzw_decode_tiff(&encoded, slice.len()).unwrap_or_else(|e| {
+                panic!(
+                    "LZW roundtrip failed at next_code={label_code}, len={}: {e}",
+                    slice.len()
+                )
+            });
+            assert_eq!(decoded, slice);
+
+            // Shift the entire bitstream by 1..=7 bits using leading 9-bit CLEAR codes (gcd(9,8)=1)
+            // so the final omega + EOI + padding lands on all 8 byte-boundary bit alignments.
+            for extra_clears in 1usize..8 {
+                let mut shifted = MsbBitWriter::with_capacity(encoded.len() + 12);
+                for _ in 0..extra_clears {
+                    shifted.write_bits(LZW_CLEAR_CODE, 9);
+                }
+                for &b in &encoded {
+                    shifted.write_bits(u16::from(b), 8);
+                }
+                let shifted_bytes = shifted.finish();
+                let dec_shifted =
+                    lzw_decode_tiff(&shifted_bytes, slice.len()).unwrap_or_else(|e| {
+                        panic!(
+                            "LZW shifted roundtrip failed at next_code={label_code}, extra_clears={extra_clears}: {e}"
+                        )
+                    });
+                assert_eq!(dec_shifted, slice);
+            }
+        };
+
+        for (pos, &k) in stream.iter().enumerate().skip(1) {
+            let key = (u32::from(omega) << 8) | u32::from(k);
+            let mut idx = ((key.wrapping_mul(2654435761)) >> 19) as usize & LZW_HASH_MASK;
+            let mut found = None;
+            loop {
+                if hash_gen[idx] != cur_gen {
+                    break;
+                }
+                if hash_keys[idx] == key {
+                    found = Some(hash_vals[idx]);
+                    break;
+                }
+                idx = (idx + 1) & LZW_HASH_MASK;
+            }
+            if let Some(code) = found {
+                omega = code;
+            } else {
+                hash_gen[idx] = cur_gen;
+                hash_keys[idx] = key;
+                hash_vals[idx] = next_code;
+                next_code += 1;
+                if next_code == LZW_MAX_ENCODER_CODE {
+                    if let Some(t_idx) = targets.iter().position(|&t| t == LZW_MAX_ENCODER_CODE) {
+                        let slice = &stream[..=pos];
+                        let (_, bit_align) = simulate_lzw_final_state(slice);
+                        if !covered[t_idx][bit_align] {
+                            verify_all_8_alignments(slice, LZW_MAX_ENCODER_CODE);
+                            covered[t_idx][bit_align] = true;
+                        }
+                    }
+                    cur_gen = cur_gen.wrapping_add(1);
+                    if cur_gen == 0 {
+                        hash_gen.fill(0);
+                        cur_gen = 1;
+                    }
+                    next_code = LZW_FIRST_CODE;
+                }
+                omega = u16::from(k);
+            }
+
+            if let Some(t_idx) = targets.iter().position(|&t| t == next_code) {
+                let slice = &stream[..=pos];
+                let (actual_next, bit_align) = simulate_lzw_final_state(slice);
+                if actual_next == next_code && !covered[t_idx][bit_align] {
+                    verify_all_8_alignments(slice, actual_next);
+                    covered[t_idx][bit_align] = true;
+                }
+            }
+
+            if covered
+                .iter()
+                .all(|row| row.iter().filter(|&&b| b).count() == 4)
+            {
+                break;
+            }
+        }
+
+        for (t_idx, &target) in targets.iter().enumerate() {
+            let hits = covered[t_idx].iter().filter(|&&b| b).count();
+            assert_eq!(
+                hits, 4,
+                "expected all 4 native parity bit alignments (each tested across 8 shifted alignments) for LZW next_code={target}"
+            );
+        }
+    }
+
+    #[test]
+    fn bigtiff_compression_serde_canonical_and_aliases() {
+        assert_eq!(
+            serde_json::to_string(&BigTiffCompression::Deflate).unwrap(),
+            "\"deflate\""
+        );
+        assert_eq!(
+            serde_json::to_string(&BigTiffCompression::Lzw).unwrap(),
+            "\"lzw\""
+        );
+        assert_eq!(
+            serde_json::to_string(&BigTiffCompression::Jpeg75).unwrap(),
+            "\"jpeg_75\""
+        );
+
+        for (raw, expected) in [
+            ("\"deflate\"", BigTiffCompression::Deflate),
+            ("\"DEFLATE\"", BigTiffCompression::Deflate),
+            ("\"zlib\"", BigTiffCompression::Deflate),
+            ("\"lzw\"", BigTiffCompression::Lzw),
+            ("\"LZW\"", BigTiffCompression::Lzw),
+            ("\"jpeg_75\"", BigTiffCompression::Jpeg75),
+            ("\"jpeg75\"", BigTiffCompression::Jpeg75),
+            ("\"jpeg\"", BigTiffCompression::Jpeg75),
+            ("\"jpg\"", BigTiffCompression::Jpeg75),
+            ("\"JPEG\"", BigTiffCompression::Jpeg75),
+            ("\"JPEG_75\"", BigTiffCompression::Jpeg75),
+            ("\"JPEG75\"", BigTiffCompression::Jpeg75),
+        ] {
+            let parsed: BigTiffCompression = serde_json::from_str(raw)
+                .unwrap_or_else(|e| panic!("failed to deserialize {raw}: {e}"));
+            assert_eq!(parsed, expected);
+        }
+    }
+
+    #[test]
+    fn premultiplied_bilinear_upsample_preserves_white_overlay_rgb_without_dark_halo() {
+        // 2x2 tile: left column opaque white [255,255,255,255], right column transparent [0,0,0,0].
+        let src = vec![
+            255, 255, 255, 255, 0, 0, 0, 0, // row 0
+            255, 255, 255, 255, 0, 0, 0, 0, // row 1
+        ];
+
+        let resized = resize_rgba_bilinear(&src, 2, 2, 8, 8).unwrap();
+        let mut saw_partial_alpha = false;
+        for px in resized.as_chunks::<4>().0 {
+            if px[3] > 0 {
+                assert_eq!(
+                    [px[0], px[1], px[2]],
+                    [255, 255, 255],
+                    "upsampled white glyph pixel with alpha={} must not darken to gray halo: {px:?}",
+                    px[3]
+                );
+                if px[3] < 255 {
+                    saw_partial_alpha = true;
+                }
+            } else {
+                assert_eq!(*px, [0, 0, 0, 0]);
+            }
+        }
+        assert!(
+            saw_partial_alpha,
+            "expected partial-alpha boundary pixels in upsampled overlay"
+        );
+
+        // Also test crop_and_upsample_rgba_bilinear (zoom_diff = 1, 4x4 source -> 8x8 quadrant).
+        let mut src4 = vec![0u8; 4 * 4 * 4];
+        for y in 0..4usize {
+            let i = (y * 4) * 4;
+            src4[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let upsampled = crop_and_upsample_rgba_bilinear(&src4, 4, 4, 0, 0, 1, 8, 8).unwrap();
+        let mut saw_crop_partial = false;
+        for px in upsampled.as_chunks::<4>().0 {
+            if px[3] > 0 {
+                assert_eq!(
+                    [px[0], px[1], px[2]],
+                    [255, 255, 255],
+                    "cropped+upsampled white overlay pixel must preserve pure white RGB: {px:?}"
+                );
+                if px[3] < 255 {
+                    saw_crop_partial = true;
+                }
+            } else {
+                assert_eq!(*px, [0, 0, 0, 0]);
+            }
+        }
+        assert!(
+            saw_crop_partial,
+            "expected partial-alpha boundary pixels in cropped+upsampled overlay"
+        );
     }
 }

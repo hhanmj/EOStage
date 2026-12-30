@@ -170,14 +170,14 @@ where
                             &mut child_rgba,
                         )?;
 
-                        let valid_cw =
-                            prev.width
-                                .saturating_sub(ctx * (BIGTIFF_TILE_SIZE as u32))
-                                .min(BIGTIFF_TILE_SIZE as u32) as usize;
-                        let valid_ch =
-                            prev.height
-                                .saturating_sub(cty * (BIGTIFF_TILE_SIZE as u32))
-                                .min(BIGTIFF_TILE_SIZE as u32) as usize;
+                        let valid_cw = u64::from(prev.width)
+                            .saturating_sub(u64::from(ctx) * (BIGTIFF_TILE_SIZE as u64))
+                            .min(BIGTIFF_TILE_SIZE as u64)
+                            as usize;
+                        let valid_ch = u64::from(prev.height)
+                            .saturating_sub(u64::from(cty) * (BIGTIFF_TILE_SIZE as u64))
+                            .min(BIGTIFF_TILE_SIZE as u64)
+                            as usize;
 
                         let dst_x_base = (qx as usize) * (BIGTIFF_TILE_SIZE / 2);
                         let dst_y_base = (qy as usize) * (BIGTIFF_TILE_SIZE / 2);
@@ -186,8 +186,8 @@ where
                             let sy0 = ly * 2;
                             let sy1 = sy0 + 1;
                             let dy = dst_y_base + ly;
-                            let abs_py = pty * (BIGTIFF_TILE_SIZE as u32) + (dy as u32);
-                            if abs_py >= plan.height {
+                            let abs_py = u64::from(pty) * (BIGTIFF_TILE_SIZE as u64) + (dy as u64);
+                            if abs_py >= u64::from(plan.height) {
                                 all_opaque = false;
                                 continue;
                             }
@@ -196,8 +196,9 @@ where
                                 let sx0 = lx * 2;
                                 let sx1 = sx0 + 1;
                                 let dx = dst_x_base + lx;
-                                let abs_px = ptx * (BIGTIFF_TILE_SIZE as u32) + (dx as u32);
-                                if abs_px >= plan.width {
+                                let abs_px =
+                                    u64::from(ptx) * (BIGTIFF_TILE_SIZE as u64) + (dx as u64);
+                                if abs_px >= u64::from(plan.width) {
                                     all_opaque = false;
                                     continue;
                                 }
@@ -260,9 +261,9 @@ where
                 }
 
                 // Also mark non-opaque if any part of this tile falls outside image bounds.
-                let tile_end_x = (ptx + 1) * (BIGTIFF_TILE_SIZE as u32);
-                let tile_end_y = (pty + 1) * (BIGTIFF_TILE_SIZE as u32);
-                if tile_end_x > plan.width || tile_end_y > plan.height {
+                let tile_end_x = (u64::from(ptx) + 1) * (BIGTIFF_TILE_SIZE as u64);
+                let tile_end_y = (u64::from(pty) + 1) * (BIGTIFF_TILE_SIZE as u64);
+                if tile_end_x > u64::from(plan.width) || tile_end_y > u64::from(plan.height) {
                     all_opaque = false;
                 }
 

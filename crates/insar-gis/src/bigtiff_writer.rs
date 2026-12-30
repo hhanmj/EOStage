@@ -220,8 +220,6 @@ pub struct BigTiffWriter {
     tile_byte_counts: Vec<u64>,
     mask_offsets: Option<Vec<u64>>,
     mask_byte_counts: Option<Vec<u64>>,
-    written_tiles: u64,
-    sparse_tiles: u64,
     scratch_mask: Vec<u8>,
     scratch_rgb: Vec<u8>,
     scratch_rgba: Vec<u8>,
@@ -297,8 +295,6 @@ impl BigTiffWriter {
             tile_byte_counts: vec![0u64; tile_count_usize],
             mask_offsets: has_mask.then(|| vec![0u64; tile_count_usize]),
             mask_byte_counts: has_mask.then(|| vec![0u64; tile_count_usize]),
-            written_tiles: 0,
-            sparse_tiles: 0,
             scratch_mask: vec![0u8; BIGTIFF_TILE_PIXELS],
             scratch_rgb: vec![0u8; BIGTIFF_TILE_PIXELS * 3],
             scratch_rgba: vec![0u8; BIGTIFF_TILE_PIXELS * 4],
@@ -325,7 +321,6 @@ impl BigTiffWriter {
             mo[idx] = 0;
             mc[idx] = 0;
         }
-        self.sparse_tiles += 1;
         Ok(())
     }
 
@@ -424,20 +419,16 @@ impl BigTiffWriter {
             return Ok(TileWriteOutcome::SkippedSparse);
         }
 
-        // Check if partial edge tile extends past image width/height.
-        let tile_end_x = (tile_col + 1) * (BIGTIFF_TILE_SIZE as u32);
-        let tile_end_y = (tile_row + 1) * (BIGTIFF_TILE_SIZE as u32);
-        if tile_end_x > self.spec.width || tile_end_y > self.spec.height {
-            let valid_w = self
-                .spec
-                .width
-                .saturating_sub(tile_col * (BIGTIFF_TILE_SIZE as u32))
-                .min(BIGTIFF_TILE_SIZE as u32) as usize;
-            let valid_h = self
-                .spec
-                .height
-                .saturating_sub(tile_row * (BIGTIFF_TILE_SIZE as u32))
-                .min(BIGTIFF_TILE_SIZE as u32) as usize;
+        // Check if partial edge tile extends past image width/height (u64 arithmetic avoids overflow).
+        let tile_end_x = (u64::from(tile_col) + 1) * (BIGTIFF_TILE_SIZE as u64);
+        let tile_end_y = (u64::from(tile_row) + 1) * (BIGTIFF_TILE_SIZE as u64);
+        if tile_end_x > u64::from(self.spec.width) || tile_end_y > u64::from(self.spec.height) {
+            let valid_w = u64::from(self.spec.width)
+                .saturating_sub(u64::from(tile_col) * (BIGTIFF_TILE_SIZE as u64))
+                .min(BIGTIFF_TILE_SIZE as u64) as usize;
+            let valid_h = u64::from(self.spec.height)
+                .saturating_sub(u64::from(tile_row) * (BIGTIFF_TILE_SIZE as u64))
+                .min(BIGTIFF_TILE_SIZE as u64) as usize;
             for y in 0..BIGTIFF_TILE_SIZE {
                 for x in 0..BIGTIFF_TILE_SIZE {
                     if x >= valid_w || y >= valid_h {
@@ -453,8 +444,7 @@ impl BigTiffWriter {
             all_opaque = false;
         }
 
-        let compressed_bytes: u64;
-        match self.spec.compression {
+        let compressed_bytes: u64 = match self.spec.compression {
             BigTiffCompression::Deflate => {
                 let encoded = encode_deflate_rgba_block(
                     &self.scratch_rgba,
@@ -464,7 +454,7 @@ impl BigTiffWriter {
                 let off = self.append_bytes(&encoded)?;
                 self.tile_offsets[idx] = off;
                 self.tile_byte_counts[idx] = encoded.len() as u64;
-                compressed_bytes = encoded.len() as u64;
+                encoded.len() as u64
             }
             BigTiffCompression::Lzw => {
                 let encoded = encode_lzw_rgba_block(
@@ -475,7 +465,7 @@ impl BigTiffWriter {
                 let off = self.append_bytes(&encoded)?;
                 self.tile_offsets[idx] = off;
                 self.tile_byte_counts[idx] = encoded.len() as u64;
-                compressed_bytes = encoded.len() as u64;
+                encoded.len() as u64
             }
             BigTiffCompression::Jpeg75 => {
                 for i in 0..BIGTIFF_TILE_PIXELS {
@@ -503,21 +493,17 @@ impl BigTiffWriter {
                 let mut total_written = encoded.len() as u64;
 
                 if self.mask_offsets.is_some() {
-                    let mask_off;
-                    let mask_len;
-                    if all_opaque {
+                    let (mask_off, mask_len) = if all_opaque {
                         let cached = all_opaque_256_mask_deflate();
-                        mask_off = self.append_bytes(cached)?;
-                        mask_len = cached.len() as u64;
+                        (self.append_bytes(cached)?, cached.len() as u64)
                     } else {
                         let mask_encoded = encode_1bit_mask_deflate(
                             &self.scratch_mask,
                             BIGTIFF_TILE_SIZE,
                             BIGTIFF_TILE_SIZE,
                         )?;
-                        mask_off = self.append_bytes(&mask_encoded)?;
-                        mask_len = mask_encoded.len() as u64;
-                    }
+                        (self.append_bytes(&mask_encoded)?, mask_encoded.len() as u64)
+                    };
                     if let (Some(mo), Some(mc)) =
                         (self.mask_offsets.as_mut(), self.mask_byte_counts.as_mut())
                     {
@@ -526,11 +512,10 @@ impl BigTiffWriter {
                     }
                     total_written += mask_len;
                 }
-                compressed_bytes = total_written;
+                total_written
             }
-        }
+        };
 
-        self.written_tiles += 1;
         Ok(TileWriteOutcome::Written { compressed_bytes })
     }
 
@@ -653,6 +638,13 @@ impl BigTiffWriter {
             .map(|m| m.len())
             .unwrap_or(current_end);
         let overview_levels = overviews.iter().map(|o| o.factor).collect();
+        let written_tiles = base_level
+            .tile_offsets
+            .iter()
+            .zip(base_level.tile_byte_counts.iter())
+            .filter(|(&off, &cnt)| off > 0 && cnt > 0)
+            .count() as u64;
+        let sparse_tiles = (base_level.tile_offsets.len() as u64).saturating_sub(written_tiles);
 
         Ok(BigTiffFinalizeReport {
             path: self.path,
@@ -660,8 +652,8 @@ impl BigTiffWriter {
             height: self.spec.height,
             tiles_x: self.tiles_x,
             tiles_y: self.tiles_y,
-            written_tiles: self.written_tiles,
-            sparse_tiles: self.sparse_tiles,
+            written_tiles,
+            sparse_tiles,
             overview_levels,
             has_transparency_mask: has_mask,
             compression: self.spec.compression,
@@ -1070,7 +1062,7 @@ pub fn inspect_bigtiff_structure(path: &Path) -> Result<BigTiffInspection, BigTi
         let mut tile_counts_loc: Option<(u64, [u8; 8])> = None;
         let mut has_epsg3857_geokeys = false;
 
-        for chunk in raw_entries.chunks_exact(20) {
+        for chunk in raw_entries.as_chunks::<20>().0 {
             let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
             let field_type = u16::from_le_bytes([chunk[2], chunk[3]]);
             let count = u64::from_le_bytes(chunk[4..12].try_into().unwrap());
@@ -1136,11 +1128,13 @@ pub fn inspect_bigtiff_structure(path: &Path) -> Result<BigTiffInspection, BigTi
                     file.seek(SeekFrom::Start(off))?;
                     file.read_exact(&mut gk_bytes)?;
                     let shorts: Vec<u16> = gk_bytes
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))
                         .collect();
                     if shorts.len() >= 8 {
-                        for key_chunk in shorts[4..].chunks_exact(4) {
+                        for key_chunk in shorts[4..].as_chunks::<4>().0 {
                             if key_chunk[0] == 3072 && key_chunk[3] == 3857 {
                                 has_epsg3857_geokeys = true;
                             }

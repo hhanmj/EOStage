@@ -457,6 +457,7 @@ fn bigtiff_500k_tile_scale_and_memory_budget_test() {
     assert_eq!(report.width, 256_000);
     assert_eq!(report.height, 128_000);
     assert_eq!(report.written_tiles, 5);
+    assert_eq!(report.sparse_tiles, 499_995);
 
     // Pure-Rust BigTIFF v43 64-bit structural verification across all 500,000 entries.
     let inspected = inspect_bigtiff_structure(&out_path).expect("inspect 500k BigTIFF");
@@ -490,7 +491,7 @@ fn bigtiff_pure_rust_encoded_tile_and_overlay_composite_roundtrip() {
     let out_path = dir.join("overlay_composite.tif");
 
     let mut base_rgb = vec![0u8; BIGTIFF_TILE_PIXELS * 3];
-    for p in base_rgb.chunks_exact_mut(3) {
+    for p in base_rgb.as_chunks_mut::<3>().0 {
         p[0] = 20;
         p[1] = 40;
         p[2] = 200;
@@ -570,6 +571,121 @@ fn bigtiff_adversarial_rejection_and_zero_side_effects() {
         disk_err.to_string().contains("XYZ_INSUFFICIENT_DISK_SPACE"),
         "unexpected error: {disk_err}"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bigtiff_lzw_eoi_next_code_2047_tile_with_pyramids_verifies_in_gdal() {
+    use insar_gis::bigtiff_codec::apply_horizontal_differencing;
+
+    // Construct a 256x256 RGBA tile whose horizontal-differenced LZW stream finishes with
+    // encoder next_code == 2047 (the P0-1 early-change EOI boundary that previously aborted Pass-2
+    // overview decoding).
+    fn encoder_final_next_code(input: &[u8]) -> u16 {
+        let mut keys = vec![0u32; 8192];
+        let mut vals = vec![0u16; 8192];
+        let mut gens = vec![0u32; 8192];
+        let mut cur_gen = 1u32;
+        let mut next_code = 258u16;
+        let mut omega = u16::from(input[0]);
+        for &k in &input[1..] {
+            let key = (u32::from(omega) << 8) | u32::from(k);
+            let mut idx = ((key.wrapping_mul(2654435761)) >> 19) as usize & 8191;
+            let mut found = None;
+            loop {
+                if gens[idx] != cur_gen {
+                    break;
+                }
+                if keys[idx] == key {
+                    found = Some(vals[idx]);
+                    break;
+                }
+                idx = (idx + 1) & 8191;
+            }
+            if let Some(code) = found {
+                omega = code;
+            } else {
+                gens[idx] = cur_gen;
+                keys[idx] = key;
+                vals[idx] = next_code;
+                next_code += 1;
+                if next_code == 4094 {
+                    cur_gen = cur_gen.wrapping_add(1);
+                    next_code = 258;
+                }
+                omega = u16::from(k);
+            }
+        }
+        next_code
+    }
+
+    // Fill the top `active_rows` with pseudo-random RGBA and the remaining rows with uniform solid
+    // color so tuning the tail prefix hits next_code == 2047 deterministically.
+    let mut tile_2047 = vec![0u8; BIGTIFF_TILE_PIXELS * 4];
+    let mut hit_2047 = false;
+    'search: for seed in 1u32..=200 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9);
+        let mut noise = vec![0u8; 4096 * 4];
+        for px in noise.as_chunks_mut::<4>().0 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            px[0] = (state >> 24) as u8;
+            px[1] = (state >> 16) as u8;
+            px[2] = (state >> 8) as u8;
+            px[3] = 255;
+        }
+        for active_px in (900usize..=2200).step_by(1) {
+            tile_2047.fill(0);
+            tile_2047[..active_px * 4].copy_from_slice(&noise[..active_px * 4]);
+            for px in tile_2047[active_px * 4..].as_chunks_mut::<4>().0 {
+                px[0] = 64;
+                px[1] = 128;
+                px[2] = 192;
+                px[3] = 255;
+            }
+            let pred =
+                apply_horizontal_differencing(&tile_2047, BIGTIFF_TILE_SIZE, BIGTIFF_TILE_SIZE, 4)
+                    .unwrap();
+            if encoder_final_next_code(&pred) == 2047 {
+                hit_2047 = true;
+                break 'search;
+            }
+        }
+    }
+    assert!(
+        hit_2047,
+        "failed to synthesize a 256x256 RGBA tile ending at LZW next_code == 2047"
+    );
+
+    let dir = fresh_temp_dir("lzw_eoi_2047");
+    let out_path = dir.join("lzw_eoi_2047_pyramids.tif");
+    let spec = BigTiffSpec::from_xyz_grid(12, 100, 101, 200, 201, BigTiffCompression::Lzw, true)
+        .expect("spec");
+    let mut writer = BigTiffWriter::create(&out_path, spec).expect("writer");
+    writer
+        .write_tile_rgba(0, 0, &tile_2047)
+        .expect("write 2047 tile");
+    // Leave (1,0), (0,1), (1,1) implicitly sparse to also verify P2-2 exact sparse accounting.
+    let report = writer
+        .finalize()
+        .expect("LZW tile ending at next_code==2047 must succeed Pass-2 overview generation");
+    assert_eq!(report.written_tiles, 1);
+    assert_eq!(report.sparse_tiles, 3);
+    assert_eq!(report.overview_levels, vec![2]);
+
+    let inspected = inspect_bigtiff_structure(&out_path).expect("inspect LZW 2047 BigTIFF");
+    assert_eq!(inspected.ifds.len(), 2);
+
+    if let (Some(gi), Some(gl)) = (
+        find_gdal_tool("gdalinfo"),
+        find_gdal_tool("gdallocationinfo"),
+    ) {
+        let info = run_gdalinfo_json(&gi, &out_path);
+        assert_eq!(info["metadata"]["IMAGE_STRUCTURE"]["COMPRESSION"], "LZW");
+        assert_eq!(info["bands"][0]["overviews"].as_array().unwrap().len(), 1);
+        let px_solid = run_gdallocationinfo_pixel(&gl, &out_path, 200, 200);
+        assert_eq!(px_solid, vec![64, 128, 192, 255]);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

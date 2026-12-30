@@ -6752,7 +6752,17 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
         } else {
             1
         };
-        let estimated_disk_bytes = (uncompressed_bytes / 2)
+        let base_disk_bytes = if effective_comp.is_none() {
+            uncompressed_bytes
+        } else {
+            uncompressed_bytes / 2
+        };
+        let with_pyramids_bytes = if build_pyramids && !is_native_cog {
+            base_disk_bytes.saturating_mul(135) / 100
+        } else {
+            base_disk_bytes
+        };
+        let estimated_disk_bytes = with_pyramids_bytes
             .saturating_mul(staging_disk_multiplier)
             .saturating_add(32 * 1024 * 1024);
         if let Ok(avail_bytes) = crate::bigtiff_writer::available_disk_bytes(parent_dir) {
