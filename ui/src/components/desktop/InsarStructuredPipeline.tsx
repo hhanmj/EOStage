@@ -23,6 +23,9 @@ import type {
 const NODE_SHORT_LABEL_KEYS: Record<string, MessageKey> = {
   l1_scene_pairing: "panels.insarPipeline.nodeScenePairing",
   l2_hyp3_cloud_jobs: "panels.insarPipeline.shortHyp3Jobs",
+  l1_pair_select: "panels.insarPipeline.shortDinsarPairSelect",
+  l2_hyp3_single_pair: "panels.insarPipeline.shortDinsarSinglePair",
+  l3_dinsar_map_qc: "panels.insarPipeline.shortDinsarMapQc",
   l1_external_import: "panels.insarPipeline.shortExternalImport",
   l2_stack_prepare: "panels.hyp3.pipelineShortWorkspacePrepare",
   l1_rslc_select: "panels.insarWorkbench.burstShortRslcSelect",
@@ -55,6 +58,7 @@ export interface InsarStructuredPipelineProps {
   onCancelPipeline: () => void;
   canRunPipeline: boolean;
   canCancelPipeline?: boolean;
+  hideRunPipelineButton?: boolean;
   totalOverridesCount?: number;
 }
 
@@ -132,6 +136,7 @@ export function InsarStructuredPipeline({
   onCancelPipeline,
   canRunPipeline,
   canCancelPipeline = true,
+  hideRunPipelineButton = false,
   totalOverridesCount = 0,
 }: InsarStructuredPipelineProps) {
   const { t } = useI18n();
@@ -263,7 +268,7 @@ export function InsarStructuredPipeline({
                 <span>{`${t("panels.insarPipeline.statusRunning")}…`}</span>
               </button>
             )
-          ) : (
+          ) : !hideRunPipelineButton ? (
             <button
               type="button"
               data-testid="insar-pipeline-quick-run-btn"
@@ -278,7 +283,7 @@ export function InsarStructuredPipeline({
                   : t("panels.insarWorkbench.runPipelineBtn")}
               </span>
             </button>
-          )}
+          ) : null}
         </div>
       </div>
 

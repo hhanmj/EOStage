@@ -9,6 +9,8 @@ import {
   Download,
   Eye,
   FolderOpen,
+  Loader2,
+  Map as MapIcon,
   RefreshCw,
   Search,
   XCircle,
@@ -53,6 +55,10 @@ export interface Hyp3JobsPanelProps {
   onOpenAccountSettings?: () => void;
   onDownloadCompleted?: () => void;
   onSendToInversion?: (batchName: string, jobs: Hyp3TrackedJob[]) => void;
+  /** Open a downloaded single-pair INSAR_GAMMA / INSAR_ISCE_BURST job directly on the D-InSAR map. */
+  onOpenDinsarMap?: (job: Hyp3TrackedJob, savedPath: string) => void | Promise<void>;
+  /** Job ID currently preparing for D-InSAR map visualization. */
+  openingDinsarJobId?: string | null;
   /** WS2: keep the parent-owned job list in sync after every local load / remote sync. */
   onJobsChange?: (jobs: Hyp3TrackedJob[]) => void;
   /** WS2: keep the parent-owned account/credits in sync after a remote sync. */
@@ -129,6 +135,8 @@ export function Hyp3JobsPanel({
   onOpenAccountSettings,
   onDownloadCompleted,
   onSendToInversion,
+  onOpenDinsarMap,
+  openingDinsarJobId = null,
   onJobsChange,
   onAccountChange,
   onDiagnoseFailedJob,
@@ -1173,6 +1181,36 @@ export function Hyp3JobsPanel({
                                             </button>
                                           ) : (
                                             <>
+                                              {isOnDisk &&
+                                                onOpenDinsarMap &&
+                                                (job.job_type === "INSAR_GAMMA" ||
+                                                  job.job_type === "INSAR_ISCE_BURST" ||
+                                                  job.job_type === "INSAR_ISCE_MULTI_BURST") &&
+                                                localRec?.saved_path && (
+                                                  <button
+                                                    type="button"
+                                                    data-testid={`hyp3-open-dinsar-map-${job.job_id}`}
+                                                    disabled={openingDinsarJobId === job.job_id}
+                                                    onClick={() =>
+                                                      void onOpenDinsarMap(
+                                                        tracked,
+                                                        localRec.saved_path,
+                                                      )
+                                                    }
+                                                    className="eo-settings-btn-primary h-7 px-2 text-xs whitespace-nowrap disabled:opacity-45"
+                                                  >
+                                                    {openingDinsarJobId === job.job_id ? (
+                                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                    ) : (
+                                                      <MapIcon className="w-3.5 h-3.5" strokeWidth={1.75} />
+                                                    )}
+                                                    <span>
+                                                      {openingDinsarJobId === job.job_id
+                                                        ? t("panels.hyp3.openingDinsarMapBtn")
+                                                        : t("panels.hyp3.openDinsarMapBtn")}
+                                                    </span>
+                                                  </button>
+                                                )}
                                               {isMintpyReady && onSendToInversion && (
                                                 <button
                                                   type="button"

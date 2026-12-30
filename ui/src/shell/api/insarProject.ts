@@ -6,7 +6,8 @@ export type InsarSopRecipeId =
   | "sop_01_local_dinsar"
   | "sop_02_local_sbas"
   | "sop_03_hyp3_mintpy_sbas"
-  | "sop_04_external_timeseries";
+  | "sop_04_external_timeseries"
+  | "sop_05_hyp3_dinsar";
 
 export type InsarL2EngineKind =
   | "rust_local"
@@ -759,7 +760,12 @@ export interface InsarProjectUpdatedEvent {
 
 export interface InsarMapOverlayReadyEvent {
   project_id: string;
-  source_kind: "local_burst_dinsar" | "local_sbas_mintpy" | "remote_hpc" | "remote_hpc_pullback";
+  source_kind:
+    | "local_burst_dinsar"
+    | "local_sbas_mintpy"
+    | "hyp3_dinsar"
+    | "remote_hpc"
+    | "remote_hpc_pullback";
   layer_kind: "los_displacement" | "wrapped_phase" | "coherence" | "velocity";
   run_id?: string | null;
   quicklook_path?: string | null;
