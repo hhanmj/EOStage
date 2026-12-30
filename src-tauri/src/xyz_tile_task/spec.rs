@@ -694,28 +694,6 @@ impl XyzTileTaskSpec {
             &resolved_date,
         );
 
-        // Validate optional explicit tile_cache_dir or default inside output_dir.
-        let tile_cache_dir = if let Some(raw_cache) = self
-            .tile_cache_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            validate_optional_absolute_output_path(Some(raw_cache), "XYZ_TILE_CACHE_DIR")?;
-            let path = PathBuf::from(raw_cache);
-            if path.components().any(|c| matches!(c, Component::ParentDir)) {
-                return Err(
-                    "XYZ_INVALID_CACHE_DIR: tile_cache_dir must not contain '..'".to_owned(),
-                );
-            }
-            check_no_symlink_ancestors_io(&path.join("probe.tmp"), "XYZ_TILE_CACHE_DIR")?;
-            path
-        } else {
-            output_dir
-                .join(".eostage_tile_cache")
-                .join(&resume_fingerprint[..16])
-        };
-
         let default_stem = format!(
             "{}_z{}-z{}_{}",
             sanitize_output_stem(&effective_source_key),
@@ -746,6 +724,30 @@ impl XyzTileTaskSpec {
                 }
             }
             None => output_dir.join(&stem),
+        };
+
+        // Validate optional explicit tile_cache_dir or default inside output_dir.
+        // Namespace the default cache directory by BOTH resume fingerprint and
+        // normalized output filename so distinct output targets in the same
+        // output_dir never share or wipe each other's live `tiles.sqlite`.
+        let tile_cache_dir = if let Some(raw_cache) = self
+            .tile_cache_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_optional_absolute_output_path(Some(raw_cache), "XYZ_TILE_CACHE_DIR")?;
+            let path = PathBuf::from(raw_cache);
+            if path.components().any(|c| matches!(c, Component::ParentDir)) {
+                return Err(
+                    "XYZ_INVALID_CACHE_DIR: tile_cache_dir must not contain '..'".to_owned(),
+                );
+            }
+            check_no_symlink_ancestors_io(&path.join("probe.tmp"), "XYZ_TILE_CACHE_DIR")?;
+            path
+        } else {
+            let cache_key = compute_tile_cache_dir_key(&resume_fingerprint, &output_path);
+            output_dir.join(".eostage_tile_cache").join(cache_key)
         };
 
         let display_name = self
@@ -1533,6 +1535,29 @@ pub fn compute_resume_fingerprint_extended(
         hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+/// Derive a short, deterministic cache directory name bound to both the tile
+/// request fingerprint and the target output filename (case-folded for
+/// macOS/Windows filesystems) so concurrent tasks writing different output
+/// names into the same directory never collide on `tiles.sqlite`.
+fn compute_tile_cache_dir_key(resume_fingerprint: &str, output_path: &Path) -> String {
+    let output_ident = output_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(b"xyz_tile_cache_dir_v2|");
+    hasher.update(resume_fingerprint.as_bytes());
+    hasher.update(b"|");
+    hasher.update(output_ident.as_bytes());
+    let digest = hasher.finalize();
+    let mut out_hex = String::with_capacity(8);
+    for b in &digest[..4] {
+        out_hex.push_str(&format!("{b:02x}"));
+    }
+    let fp_prefix = &resume_fingerprint[..resume_fingerprint.len().min(10)];
+    format!("{fp_prefix}_{out_hex}")
 }
 
 pub fn is_safe_existing_file(path: &Path) -> Result<bool, String> {
