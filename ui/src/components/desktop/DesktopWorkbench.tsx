@@ -448,7 +448,12 @@ import {
   setPreferredActiveResourceId,
 } from "@/lib/bridge";
 import { getDesktopShellBridge, type LocalPmTilesInfo } from "@/lib/desktopShellBridge";
-import { humanXyzSourceLabel, planXyzTileAsyncSubmission } from "@/lib/xyzTileSubmitPlanner";
+import {
+  humanXyzSourceLabel,
+  isGcj02PlannerSource,
+  planXyzTileAsyncSubmission,
+  requiresNativeGisRuntime,
+} from "@/lib/xyzTileSubmitPlanner";
 import {
   seedXyzTileProgress,
   subscribeXyzTilePhaseTransition,
@@ -7131,6 +7136,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             coordSys: toolOpts.xyzTileCoordSys,
             overlaySource: toolOpts.xyzTileOverlaySource,
             customUrl,
+            gridSplitMaxPx: toolOpts.xyzTileGridSplitMaxPx ?? null,
           });
           const supportsCustomOutputCrs =
             toolOpts.xyzTileStitchMosaic &&
@@ -7156,7 +7162,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           if (precheck.exceedsHardLimit) {
             setSearchError(
-              `预计共需 ${precheck.totalTiles.toLocaleString()} 张瓦片，已超出当前模式上限 ${precheck.maxTilesLimit.toLocaleString()} 张。请缩小研究区、调低层级、勾选按 AOI 多边形裁剪，或切换至 PMTiles / MBTiles 单文件模式（上限 2,000,000 张）。`,
+              `预计共需 ${precheck.totalTiles.toLocaleString()} 张瓦片，已超出当前模式上限 ${precheck.maxTilesLimit.toLocaleString()} 张。请缩小研究区、调低层级、勾选按 AOI 多边形裁剪、开启大区域分幅网格 + VRT 索引，或切换至 PMTiles / MBTiles 单文件模式（上限 2,000,000 张）。`,
             );
             finishCurrentSearchBusy();
             return false;
@@ -18532,6 +18538,53 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       setDownloadBusy(false);
                     }
                   };
+                  let needsNativeGis = false;
+                  let needsGcj02Rectify = false;
+                  for (const spec of asyncPlan.specs) {
+                    const isGcj02Spec = isGcj02PlannerSource(
+                      spec.source_key,
+                      spec.custom_url_template || "",
+                    );
+                    const rectifyGcj02 = Boolean(spec.rectify_gcj02);
+                    if (
+                      requiresNativeGisRuntime({
+                        format: spec.export_format,
+                        outputCrs: spec.output_crs,
+                        isGcj02Source: isGcj02Spec,
+                        rectifyGcj02,
+                      })
+                    ) {
+                      needsNativeGis = true;
+                      if (isGcj02Spec && rectifyGcj02) {
+                        needsGcj02Rectify = true;
+                      }
+                    }
+                  }
+                  if (needsNativeGis) {
+                    const ready = await ensureRuntimeComponentsReady(
+                      ["native-gis-runtime"],
+                      needsGcj02Rectify ? "xyz_gcj02_rectify" : "xyz_tile_stitch",
+                      {
+                        onInstalledContinue: () => {
+                          setDownloadConfirmationDraft(null);
+                          setDownloadDrawerOpen(true);
+                          const resumeDirToken = cleanOut
+                            ? beginOptimisticLastDownloadDir(cleanOut)
+                            : null;
+                          return runAsyncXyzSubmit(asyncPlan.specs, resumeDirToken, false);
+                        },
+                      },
+                    );
+                    if (!ready) {
+                      if (dedicatedOptimisticDirToken) {
+                        rollbackLastDownloadDirIfEpoch(
+                          dedicatedOptimisticDirToken.epoch,
+                          dedicatedOptimisticDirToken.previousDir,
+                        );
+                      }
+                      return;
+                    }
+                  }
                   setDownloadConfirmationDraft(null);
                   setDownloadDrawerOpen(true);
                   void runAsyncXyzSubmit(asyncPlan.specs, dedicatedOptimisticDirToken, false);

@@ -94,31 +94,84 @@ export function formatCustomTileHeadersText(headers: Record<string, string>): st
     .join("\n");
 }
 
-function normalizeOvitalPlaceholders(rawUrl: string): { url: string; error?: string } {
+const OVITAL_TOKEN_PATTERN = /\{\$(?:x|y|z|s|q|inv_y|tms_y|rev_y)\}/gi;
+
+export interface OvitalUrlDetectionResult {
+  detected: boolean;
+  convertedUrl: string;
+  tokensConverted: string[];
+  coordSys: "auto" | "wgs84" | "gcj02";
+  error: string | null;
+}
+
+function normalizeOvitalPlaceholders(rawUrl: string): {
+  url: string;
+  tokensConverted: string[];
+  error?: string;
+} {
   let out = rawUrl.trim();
   if (/^http:\/\//i.test(out)) {
-    return { url: "", error: "模板 URL 必须使用 https://（后端安全策略拒绝明文 http://）" };
+    return {
+      url: "",
+      tokensConverted: [],
+      error: "模板 URL 必须使用 https://（后端安全策略拒绝明文 http://）",
+    };
   }
   if (!/^https:\/\//i.test(out)) {
-    return { url: "", error: "模板 URL 必须以 https:// 开头" };
+    return { url: "", tokensConverted: [], error: "模板 URL 必须以 https:// 开头" };
   }
-  if (/\{\$?q\}/i.test(out)) {
-    return { url: "", error: "暂不支持 Bing QuadKey（{$q}）占位符，请使用含 {z}/{x}/{y} 的标准 XYZ/TMS 模板" };
-  }
+  const matchedTokens = Array.from(
+    new Set((out.match(OVITAL_TOKEN_PATTERN) ?? []).map((token) => token.toLowerCase())),
+  );
   out = out
     .replace(/\{\$x\}/gi, "{x}")
     .replace(/\{\$y\}/gi, "{y}")
     .replace(/\{\$z\}/gi, "{z}")
     .replace(/\{\$s\}/gi, "{s}")
+    .replace(/\{\$q\}/gi, "{q}")
     .replace(/\{\$(?:inv_y|tms_y|rev_y)\}/gi, "{-y}");
 
+  const hasQuadKey = /\{q\}/i.test(out);
   const hasX = /\{x\}/i.test(out);
   const hasY = /\{-?y\}/i.test(out);
   const hasZ = /\{z\}/i.test(out);
-  if (!hasX || !hasY || !hasZ) {
-    return { url: "", error: "模板 URL 缺少必需的 {z}、{x}、{y}（或 {-y}）坐标占位符" };
+  if (!hasQuadKey && (!hasX || !hasY || !hasZ)) {
+    return {
+      url: "",
+      tokensConverted: matchedTokens,
+      error: "模板 URL 缺少必需的 {z}、{x}、{y}（或 {-y} / {q}）坐标占位符",
+    };
   }
-  return { url: out };
+  return { url: out, tokensConverted: matchedTokens };
+}
+
+/**
+ * Inspect a raw custom XYZ URL input for Ovi (奥维) `{$x}`/`{$y}`/`{$z}`/`{$s}`/`{$q}`/`{$inv_y}`/`{$tms_y}`
+ * placeholders and produce a live conversion preview for 1-click application.
+ */
+export function detectAndConvertOvitalUrl(
+  rawUrl: string | null | undefined,
+): OvitalUrlDetectionResult {
+  const text = (rawUrl ?? "").trim();
+  if (!text || !OVITAL_TOKEN_PATTERN.test(text)) {
+    OVITAL_TOKEN_PATTERN.lastIndex = 0;
+    return {
+      detected: false,
+      convertedUrl: text,
+      tokensConverted: [],
+      coordSys: "auto",
+      error: null,
+    };
+  }
+  OVITAL_TOKEN_PATTERN.lastIndex = 0;
+  const norm = normalizeOvitalPlaceholders(text);
+  return {
+    detected: true,
+    convertedUrl: norm.url,
+    tokensConverted: norm.tokensConverted,
+    coordSys: norm.url ? detectOvitalCoordSys({}, norm.url) : "auto",
+    error: norm.error ?? null,
+  };
 }
 
 function detectOvitalCoordSys(obj: Record<string, unknown>, url: string): "auto" | "wgs84" | "gcj02" {

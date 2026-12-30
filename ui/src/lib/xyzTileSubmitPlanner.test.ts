@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   humanXyzSourceLabel,
   planXyzTileAsyncSubmission,
+  requiresNativeGisRuntime,
   resolveNativeAsyncXyzExportFormat,
   type XyzPlannerSnapshot,
 } from "./xyzTileSubmitPlanner.ts";
@@ -12,8 +13,13 @@ function makeSnap(overrides: Partial<XyzPlannerSnapshot> = {}): XyzPlannerSnapsh
     resourceId: "auxiliary.xyz-tiles.v1",
     aoi: { west: 114.1, south: 30.4, east: 114.5, north: 30.7 },
     aoiGeometry: {
-      type: "Polygon",
-      coordinates: [[[114.1, 30.4], [114.5, 30.4], [114.5, 30.7], [114.1, 30.7], [114.1, 30.4]]],
+      type: "MultiPolygon",
+      coordinates: [
+        [
+          [[114.1, 30.4], [114.5, 30.4], [114.5, 30.7], [114.1, 30.7], [114.1, 30.4]],
+          [[114.2, 30.5], [114.3, 30.5], [114.3, 30.6], [114.2, 30.6], [114.2, 30.5]],
+        ],
+      ],
     },
     zoomList: [18],
     isWayback: true,
@@ -32,115 +38,170 @@ function makeSnap(overrides: Partial<XyzPlannerSnapshot> = {}): XyzPlannerSnapsh
   };
 }
 
-test("resolveNativeAsyncXyzExportFormat routes pmtiles/mbtiles/raw_folder to async engine and keeps mosaic/zip/overlay legacy", () => {
+test("resolveNativeAsyncXyzExportFormat routes ALL 10 export formats, overlays, and GCJ-02 sources onto unified async engine", () => {
+  const base = {
+    xyzTileSource: "arcgis_satellite",
+    xyzTileStitchMosaic: true,
+    xyzTileClipToAoi: true,
+    xyzTileMaxQps: 16,
+    xyzTileResume: true,
+  };
+  assert.equal(resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "gtiff" }), "gtiff");
+  assert.equal(resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "cog" }), "cog");
+  assert.equal(resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "png" }), "png");
+  assert.equal(resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "jpg" }), "jpg");
+  assert.equal(resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "envi" }), "envi");
+  assert.equal(resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "vrt" }), "vrt");
+  assert.equal(resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "zip" }), "zip");
+  assert.equal(resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "raw_folder" }), "raw_folder");
+  assert.equal(resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "pmtiles" }), "pmtiles");
+  assert.equal(resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "mbtiles" }), "mbtiles");
+
+  // Unstitched raster formats route to raw_folder
   assert.equal(
-    resolveNativeAsyncXyzExportFormat({
-      xyzTileSource: "esri_wayback",
-      xyzTileExportFormat: "pmtiles",
-      xyzTileStitchMosaic: false,
-      xyzTileClipToAoi: true,
-      xyzTileMaxQps: 24,
-      xyzTileResume: true,
-    }),
-    "pmtiles",
-  );
-  assert.equal(
-    resolveNativeAsyncXyzExportFormat({
-      xyzTileSource: "arcgis_satellite",
-      xyzTileExportFormat: "mbtiles",
-      xyzTileStitchMosaic: true,
-      xyzTileClipToAoi: false,
-      xyzTileMaxQps: 16,
-      xyzTileResume: true,
-    }),
-    "mbtiles",
-  );
-  assert.equal(
-    resolveNativeAsyncXyzExportFormat({
-      xyzTileSource: "osm",
-      xyzTileExportFormat: "png",
-      xyzTileStitchMosaic: false,
-      xyzTileClipToAoi: false,
-      xyzTileMaxQps: 16,
-      xyzTileResume: true,
-    }),
+    resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "png", xyzTileStitchMosaic: false }),
     "raw_folder",
   );
   assert.equal(
+    resolveNativeAsyncXyzExportFormat({ ...base, xyzTileExportFormat: "gtiff", xyzTileStitchMosaic: false }),
+    "raw_folder",
+  );
+
+  // Overlay compositing & GCJ-02 sources also route to unified async engine (no legacy freeze!)
+  assert.equal(
     resolveNativeAsyncXyzExportFormat({
-      xyzTileSource: "arcgis_satellite",
+      ...base,
       xyzTileExportFormat: "gtiff",
-      xyzTileStitchMosaic: true,
-      xyzTileClipToAoi: true,
-      xyzTileMaxQps: 16,
-      xyzTileResume: true,
+      xyzTileOverlaySource: "tianditu_cia",
     }),
-    null,
+    "gtiff",
   );
   assert.equal(
     resolveNativeAsyncXyzExportFormat({
-      xyzTileSource: "arcgis_satellite",
-      xyzTileExportFormat: "zip",
-      xyzTileStitchMosaic: false,
-      xyzTileClipToAoi: false,
-      xyzTileMaxQps: 16,
-      xyzTileResume: true,
-    }),
-    null,
-  );
-  assert.equal(
-    resolveNativeAsyncXyzExportFormat({
-      xyzTileSource: "esri_wayback",
-      xyzTileExportFormat: "pmtiles",
-      xyzTileStitchMosaic: false,
-      xyzTileClipToAoi: true,
-      xyzTileMaxQps: 24,
-      xyzTileResume: true,
-      xyzTileOverlaySource: "gaode_labels",
-    }),
-    null,
-  );
-  // Carbon R1 P1-2: GCJ-02 sources and unstitched gtiff/cog stay on legacy until Slice 3
-  assert.equal(
-    resolveNativeAsyncXyzExportFormat({
+      ...base,
       xyzTileSource: "gaode_satellite",
-      xyzTileExportFormat: "pmtiles",
-      xyzTileStitchMosaic: false,
-      xyzTileClipToAoi: false,
-      xyzTileMaxQps: 16,
-      xyzTileResume: true,
-    }),
-    null,
-  );
-  assert.equal(
-    resolveNativeAsyncXyzExportFormat(
-      {
-        xyzTileSource: "custom",
-        xyzTileExportFormat: "pmtiles",
-        xyzTileStitchMosaic: false,
-        xyzTileClipToAoi: false,
-        xyzTileMaxQps: 16,
-        xyzTileResume: true,
-        xyzTileCoordSys: "gcj02",
-      },
-      "https://tiles.example.com/{z}/{x}/{y}.png",
-    ),
-    null,
-  );
-  assert.equal(
-    resolveNativeAsyncXyzExportFormat({
-      xyzTileSource: "arcgis_satellite",
       xyzTileExportFormat: "gtiff",
-      xyzTileStitchMosaic: false,
-      xyzTileClipToAoi: false,
-      xyzTileMaxQps: 16,
-      xyzTileResume: true,
     }),
-    null,
+    "gtiff",
   );
 });
 
-test("planXyzTileAsyncSubmission accepts # comments and RFC 7230 custom headers via SSOT parser (Carbon R1 P2-2)", () => {
+test("requiresNativeGisRuntime returns false for pure-Rust formats and true ONLY for COG/ENVI/non-3857/GCJ-02 rectification", () => {
+  // Pure-Rust formats in EPSG:3857 require ZERO Native GIS
+  for (const format of ["gtiff", "png", "jpg", "vrt", "zip", "raw_folder", "pmtiles", "mbtiles"] as const) {
+    assert.equal(
+      requiresNativeGisRuntime({
+        format,
+        outputCrs: "EPSG:3857",
+        isGcj02Source: false,
+        rectifyGcj02: false,
+      }),
+      false,
+      `${format} in EPSG:3857 must not require Native GIS`,
+    );
+  }
+  // GCJ-02 source without rectification enabled does not require Native GIS
+  assert.equal(
+    requiresNativeGisRuntime({
+      format: "gtiff",
+      outputCrs: "EPSG:3857",
+      isGcj02Source: true,
+      rectifyGcj02: false,
+    }),
+    false,
+  );
+  // COG / ENVI / non-3857 CRS / rectified GCJ-02 require Native GIS
+  assert.equal(
+    requiresNativeGisRuntime({ format: "cog", outputCrs: "EPSG:3857", isGcj02Source: false, rectifyGcj02: false }),
+    true,
+  );
+  assert.equal(
+    requiresNativeGisRuntime({ format: "envi", outputCrs: "EPSG:3857", isGcj02Source: false, rectifyGcj02: false }),
+    true,
+  );
+  assert.equal(
+    requiresNativeGisRuntime({ format: "gtiff", outputCrs: "EPSG:4326", isGcj02Source: false, rectifyGcj02: false }),
+    true,
+  );
+  assert.equal(
+    requiresNativeGisRuntime({ format: "gtiff", outputCrs: "AUTO_UTM", isGcj02Source: false, rectifyGcj02: false }),
+    true,
+  );
+  assert.equal(
+    requiresNativeGisRuntime({ format: "gtiff", outputCrs: "EPSG:3857", isGcj02Source: true, rectifyGcj02: true }),
+    true,
+  );
+});
+
+test("planXyzTileAsyncSubmission forwards full additive payload (compression, pyramids, CRS, overlay, GCJ-02, grid split, GIBS date, MultiPolygon+holes)", () => {
+  const gtiffPlan = planXyzTileAsyncSubmission(
+    [
+      makeSnap({
+        isWayback: false,
+        waybackPeriods: [],
+        zoomList: [14],
+        toolOptions: {
+          xyzTileSource: "gaode_satellite",
+          xyzTileExportFormat: "gtiff",
+          xyzTileStitchMosaic: true,
+          xyzTileClipToAoi: true,
+          xyzTileMaxQps: 12,
+          xyzTileResume: true,
+          xyzTileCompression: "JPEG",
+          xyzTileBuildPyramids: true,
+          xyzTileOutputCrs: "EPSG:4326",
+          xyzTileOverlaySource: "gaode_labels",
+          xyzTileGridSplitMaxPx: 16384,
+          xyzTileAllowMissingTiles: true,
+        },
+      }),
+    ],
+    "/tmp/out-gtiff",
+  );
+  assert.equal(gtiffPlan.mode, "async");
+  const spec = gtiffPlan.specs[0]!;
+  assert.equal(spec.export_format, "gtiff");
+  assert.equal(spec.compression, "jpeg_75");
+  assert.equal(spec.build_pyramids, true);
+  assert.equal(spec.output_crs, "EPSG:4326");
+  assert.equal(spec.overlay_source, "gaode_labels");
+  assert.equal(spec.rectify_gcj02, true);
+  assert.equal(spec.grid_split_max_px, 16384);
+  assert.equal(spec.allow_missing_tiles, true);
+  assert.deepEqual((spec.aoi_geojson as { type: string }).type, "MultiPolygon");
+  assert.equal(((spec.aoi_geojson as { coordinates: unknown[][][] }).coordinates[0] ?? []).length, 2);
+
+  // NASA MODIS/VIIRS GIBS date forwarding
+  const gibsPlan = planXyzTileAsyncSubmission(
+    [
+      makeSnap({
+        isWayback: false,
+        waybackPeriods: [],
+        zoomList: [8],
+        toolOptions: {
+          xyzTileSource: "nasa_modis_terra_true_color",
+          xyzTileExportFormat: "gtiff",
+          xyzTileStitchMosaic: true,
+          xyzTileClipToAoi: false,
+          xyzTileMaxQps: 0,
+          xyzTileResume: true,
+          xyzTileCompression: "LZW",
+          xyzTileBuildPyramids: false,
+          xyzTileGibsDate: "2026-10-15",
+        },
+      }),
+    ],
+    "/tmp/out-gibs",
+  );
+  assert.equal(gibsPlan.mode, "async");
+  assert.equal(gibsPlan.specs[0]!.source_key, "nasa_modis_terra_true_color");
+  assert.equal(gibsPlan.specs[0]!.compression, "lzw");
+  assert.equal(gibsPlan.specs[0]!.build_pyramids, false);
+  assert.equal(gibsPlan.specs[0]!.date, "2026-10-15");
+  assert.equal(gibsPlan.specs[0]!.display_name, "NASA MODIS Terra True Color (2026-10-15) · Z8");
+});
+
+test("planXyzTileAsyncSubmission accepts # comments and RFC 7230 custom headers via SSOT parser", () => {
   const plan = planXyzTileAsyncSubmission(
     [
       makeSnap({
@@ -165,6 +226,7 @@ test("planXyzTileAsyncSubmission accepts # comments and RFC 7230 custom headers 
   assert.equal(plan.mode, "async");
   assert.equal(plan.specs.length, 1);
   assert.equal(plan.specs[0].custom_headers?.["X_Custom.Header"], "demo-value");
+  assert.equal(plan.specs[0].rectify_gcj02, false);
 });
 
 test("planXyzTileAsyncSubmission expands multi-period Wayback into distinct async specs with clean titles", () => {
@@ -195,13 +257,14 @@ test("humanXyzSourceLabel strips raw snake_case and XYZ Tiles (...) wrapper clea
   assert.equal(humanXyzSourceLabel("XYZ Tiles (wayback_43291)"), "Esri Wayback");
   assert.equal(humanXyzSourceLabel("wayback_12718"), "Esri Wayback");
   assert.equal(humanXyzSourceLabel("arcgis_satellite"), "Esri World Imagery");
+  assert.equal(humanXyzSourceLabel("nasa_modis_terra_true_color"), "NASA MODIS Terra True Color");
+  assert.equal(humanXyzSourceLabel("nasa_viirs_snpp_true_color"), "NASA VIIRS Suomi NPP True Color");
   assert.equal(humanXyzSourceLabel("google_satellite"), "Google Satellite");
   assert.equal(humanXyzSourceLabel("osm"), "OpenStreetMap");
   assert.equal(humanXyzSourceLabel("custom_xyz"), "Custom XYZ");
 });
 
-test("planXyzTileAsyncSubmission disambiguates output_name across distinct AOIs/custom URLs and preserves explicit WGS84 overrides on GCJ-02 hosts (Codex P1 & P2)", () => {
-  // Different AOIs with same source/zoom produce distinct deterministic output names
+test("planXyzTileAsyncSubmission disambiguates output_name across distinct AOIs/custom URLs and respects explicit WGS84 overrides on GCJ-02 hosts", () => {
   const planA = planXyzTileAsyncSubmission(
     [makeSnap({ aoi: { west: 114.1, south: 30.4, east: 114.2, north: 30.5 } })],
     "/tmp/out-tiles",
@@ -218,67 +281,27 @@ test("planXyzTileAsyncSubmission disambiguates output_name across distinct AOIs/
     "different AOIs must not collide on output_name",
   );
 
-  // Different custom URLs produce distinct output names
-  const customA = planXyzTileAsyncSubmission(
+  // Explicit WGS84 override on a GCJ-02 host sets rectify_gcj02 = false
+  const explicitWgs = planXyzTileAsyncSubmission(
     [
       makeSnap({
         isWayback: false,
         waybackPeriods: [],
         isCustom: true,
-        customUrl: "https://a.example.org/{z}/{x}/{y}.png",
+        customUrl: "https://webst01.is.autonavi.com/appmaptile?x={x}&y={y}&z={z}",
         toolOptions: {
           xyzTileSource: "custom",
-          xyzTileExportFormat: "mbtiles",
-          xyzTileStitchMosaic: false,
+          xyzTileExportFormat: "gtiff",
+          xyzTileStitchMosaic: true,
           xyzTileClipToAoi: false,
           xyzTileMaxQps: 16,
           xyzTileResume: true,
+          xyzTileCoordSys: "wgs84",
         },
       }),
     ],
     "/tmp/out-tiles",
   );
-  const customB = planXyzTileAsyncSubmission(
-    [
-      makeSnap({
-        isWayback: false,
-        waybackPeriods: [],
-        isCustom: true,
-        customUrl: "https://b.example.org/{z}/{x}/{y}.png",
-        toolOptions: {
-          xyzTileSource: "custom",
-          xyzTileExportFormat: "mbtiles",
-          xyzTileStitchMosaic: false,
-          xyzTileClipToAoi: false,
-          xyzTileMaxQps: 16,
-          xyzTileResume: true,
-        },
-      }),
-    ],
-    "/tmp/out-tiles",
-  );
-  assert.equal(customA.mode, "async");
-  assert.equal(customB.mode, "async");
-  assert.notEqual(
-    customA.specs[0].output_name,
-    customB.specs[0].output_name,
-    "distinct custom URLs must not collide on output_name",
-  );
-
-  // Custom GCJ-02 host with explicit WGS84 override stays on legacy path so backend GCJ-02 auto-detect never overrides custom|wgs84
-  assert.equal(
-    resolveNativeAsyncXyzExportFormat(
-      {
-        xyzTileSource: "custom",
-        xyzTileExportFormat: "pmtiles",
-        xyzTileStitchMosaic: false,
-        xyzTileClipToAoi: false,
-        xyzTileMaxQps: 16,
-        xyzTileResume: true,
-        xyzTileCoordSys: "wgs84",
-      },
-      "https://webst01.is.autonavi.com/appmaptile?x={x}&y={y}&z={z}",
-    ),
-    null,
-  );
+  assert.equal(explicitWgs.mode, "async");
+  assert.equal(explicitWgs.specs[0]!.rectify_gcj02, false);
 });

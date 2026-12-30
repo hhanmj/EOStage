@@ -11,12 +11,29 @@
 import { useSyncExternalStore } from "react";
 import { subscribeDesktopHostEvent } from "./desktopHostEvents.ts";
 
-export type XyzExportFormat = "pmtiles" | "mbtiles" | "raw_folder" | "zip" | "gtiff";
+export type XyzExportFormat =
+  | "gtiff"
+  | "cog"
+  | "png"
+  | "jpg"
+  | "envi"
+  | "vrt"
+  | "zip"
+  | "raw_folder"
+  | "pmtiles"
+  | "mbtiles";
+
+export type TiffCompression = "deflate" | "lzw" | "jpeg_75";
 
 export type TileDownloadPhase =
   | "planning"
   | "downloading"
+  | "repairing_missing"
+  | "rectifying"
+  | "stitching"
+  | "building_overviews"
   | "packaging"
+  | "finalizing"
   | "completed"
   | "paused"
   | "cancelled"
@@ -33,6 +50,10 @@ export interface TileDownloadProgress {
   eta_seconds?: number | null;
   phase: TileDownloadPhase;
   message?: string | null;
+  stage_done?: number | null;
+  stage_total?: number | null;
+  cached_tiles?: number | null;
+  repaired_tiles?: number | null;
 }
 
 export interface XyzTileTaskSpec {
@@ -51,6 +72,15 @@ export interface XyzTileTaskSpec {
   resume?: boolean;
   custom_headers?: Record<string, string> | null;
   display_name?: string | null;
+  compression?: TiffCompression | null;
+  build_pyramids?: boolean;
+  output_crs?: string | null;
+  overlay_source?: string | null;
+  rectify_gcj02?: boolean;
+  grid_split_max_px?: number | null;
+  allow_missing_tiles?: boolean;
+  date?: string | null;
+  repair_missing_only?: boolean;
 }
 
 export interface SubmitXyzTileTaskResponse {
@@ -61,13 +91,20 @@ export interface SubmitXyzTileTaskResponse {
   output_path: string;
   export_format: XyzExportFormat;
   resume_fingerprint: string;
+  estimated_bytes?: number;
+  requires_native_gis?: boolean;
   progress?: TileDownloadProgress | null;
 }
 
 const MAX_PROGRESS_ENTRIES = 256;
 const TRANSITION_NOTIFY_PHASES: ReadonlySet<TileDownloadPhase> = new Set([
   "downloading",
+  "repairing_missing",
+  "rectifying",
+  "stitching",
+  "building_overviews",
   "packaging",
+  "finalizing",
   "completed",
   "paused",
   "cancelled",
@@ -127,6 +164,22 @@ export function ingestXyzTileProgress(progress: TileDownloadProgress): void {
         : null,
     phase: progress.phase,
     message: typeof progress.message === "string" && progress.message.trim() ? progress.message.trim() : null,
+    stage_done:
+      typeof progress.stage_done === "number" && Number.isFinite(progress.stage_done) && progress.stage_done >= 0
+        ? Math.floor(progress.stage_done)
+        : null,
+    stage_total:
+      typeof progress.stage_total === "number" && Number.isFinite(progress.stage_total) && progress.stage_total >= 0
+        ? Math.floor(progress.stage_total)
+        : null,
+    cached_tiles:
+      typeof progress.cached_tiles === "number" && Number.isFinite(progress.cached_tiles) && progress.cached_tiles >= 0
+        ? Math.floor(progress.cached_tiles)
+        : 0,
+    repaired_tiles:
+      typeof progress.repaired_tiles === "number" && Number.isFinite(progress.repaired_tiles) && progress.repaired_tiles >= 0
+        ? Math.floor(progress.repaired_tiles)
+        : 0,
   };
 
   if (progressByTaskId.has(normalized.task_id)) {
@@ -242,12 +295,24 @@ export interface TileProgressViewModel {
   doneTiles: number;
   totalTiles: number;
   failedTiles: number;
+  cachedTiles: number;
+  repairedTiles: number;
+  stageDone: number | null;
+  stageTotal: number | null;
   percent: number | null;
   isIndeterminate: boolean;
   bytesDownloaded: number;
   speedBps: number;
   etaSeconds: number | null;
 }
+
+const POST_DOWNLOAD_STAGE_PHASES: ReadonlySet<TileDownloadPhase> = new Set([
+  "rectifying",
+  "stitching",
+  "building_overviews",
+  "packaging",
+  "finalizing",
+]);
 
 /**
  * Reconcile 2 Hz live event telemetry against authoritative SQLite lifecycle status
@@ -285,27 +350,63 @@ export function resolveTileProgressViewModel(
     }
   }
 
-  const isPackaging = effectivePhase === "packaging" && taskStatus === "running";
+  const stageDone =
+    typeof progress.stage_done === "number" && Number.isFinite(progress.stage_done) && progress.stage_done >= 0
+      ? Math.floor(progress.stage_done)
+      : null;
+  const stageTotal =
+    typeof progress.stage_total === "number" && Number.isFinite(progress.stage_total) && progress.stage_total > 0
+      ? Math.floor(progress.stage_total)
+      : null;
+  const hasDeterminateStage = stageDone !== null && stageTotal !== null && stageTotal > 0;
+
+  const isPostDownloadStage =
+    POST_DOWNLOAD_STAGE_PHASES.has(effectivePhase) && taskStatus === "running";
   const isPlanning =
     effectivePhase === "planning" &&
     (taskStatus === "running" || taskStatus === "queued") &&
     doneTiles === 0;
-  const percent =
-    effectivePhase === "completed"
-      ? 100
-      : isPackaging || isPlanning
-        ? null
-        : Math.min(100, Math.round((doneTiles / progress.total_tiles) * 1000) / 10);
+  const isRepairing = effectivePhase === "repairing_missing" && taskStatus === "running";
 
-  const isActiveTransfer = taskStatus === "running" && effectivePhase === "downloading";
+  let percent: number | null;
+  let isIndeterminate: boolean;
+  if (effectivePhase === "completed") {
+    percent = 100;
+    isIndeterminate = false;
+  } else if (isPostDownloadStage) {
+    if (hasDeterminateStage) {
+      percent = Math.min(100, Math.round((stageDone / stageTotal) * 1000) / 10);
+      isIndeterminate = false;
+    } else {
+      percent = null;
+      isIndeterminate = true;
+    }
+  } else if (isPlanning) {
+    percent = null;
+    isIndeterminate = true;
+  } else if (isRepairing && hasDeterminateStage) {
+    percent = Math.min(100, Math.round((stageDone / stageTotal) * 1000) / 10);
+    isIndeterminate = false;
+  } else {
+    percent = Math.min(100, Math.round((doneTiles / progress.total_tiles) * 1000) / 10);
+    isIndeterminate = false;
+  }
+
+  const isActiveTransfer =
+    taskStatus === "running" &&
+    (effectivePhase === "downloading" || effectivePhase === "repairing_missing");
 
   return {
     effectivePhase,
     doneTiles: effectivePhase === "completed" ? progress.total_tiles : doneTiles,
     totalTiles: progress.total_tiles,
     failedTiles: effectiveFailedTiles,
+    cachedTiles: Math.max(0, Number(progress.cached_tiles) || 0),
+    repairedTiles: Math.max(0, Number(progress.repaired_tiles) || 0),
+    stageDone,
+    stageTotal,
     percent,
-    isIndeterminate: isPackaging || isPlanning,
+    isIndeterminate,
     bytesDownloaded: progress.bytes_downloaded,
     speedBps: isActiveTransfer ? progress.speed_bps : 0,
     etaSeconds: isActiveTransfer ? (progress.eta_seconds ?? null) : null,

@@ -7,12 +7,13 @@ export type XyzExportFormat =
   | "mbtiles"
   | "pmtiles"
   | "zip"
+  | "raw_folder"
   | "png"
   | "jpg"
   | "envi"
   | "vrt";
 
-export type XyzCompression = "NONE" | "DEFLATE" | "LZW" | "JPEG" | "WEBP";
+export type XyzCompression = "NONE" | "DEFLATE" | "LZW" | "JPEG" | "JPEG_75" | "WEBP";
 
 export interface XyzZoomTileSummary {
   zoom: number;
@@ -54,6 +55,7 @@ export interface XyzTileEstimate {
   exceedsHardLimit: boolean;
   exceedsSafeLimit: boolean;
   exceedsJpegDimensionLimit: boolean;
+  suggestsGridSplit: boolean;
   overlayActive: boolean;
   overlayDatumMismatch: boolean;
 }
@@ -77,16 +79,22 @@ export function isGcj02OverlaySource(overlaySource?: string | null): boolean {
   return (overlaySource || "").trim().toLowerCase() === "gaode_labels";
 }
 
-export const XYZ_MAX_TILES_MOSAIC = 50_000;
+export const XYZ_MAX_TILES_BIGTIFF = 500_000;
+export const XYZ_MAX_TILES_MOSAIC = XYZ_MAX_TILES_BIGTIFF;
+export const XYZ_MAX_TILES_PNG_JPG = 65_536;
 export const XYZ_MAX_TILES_ARCHIVE = 200_000;
 export const XYZ_MAX_TILES_SINGLE_ARCHIVE = 2_000_000;
 export const XYZ_JPEG_MAX_DIMENSION = 65_535;
-export const SAFE_TILE_LIMIT = XYZ_MAX_TILES_MOSAIC;
+export const SAFE_TILE_LIMIT = XYZ_MAX_TILES_BIGTIFF;
 
 export const XYZ_SOURCE_MAX_ZOOM: Record<string, number> = {
   nasa_blue_marble: 8,
   nasabluemarble: 8,
   blue_marble: 8,
+  nasa_modis_terra_true_color: 9,
+  nasa_modis_terra: 9,
+  nasa_viirs_snpp_true_color: 9,
+  nasa_viirs_snpp: 9,
   tianditu_terrain: 14,
   tiandituterrain: 14,
   tianditu_ter: 14,
@@ -215,14 +223,33 @@ export function getXyzSourceMaxZoom(source?: string | null): number {
   return XYZ_SOURCE_MAX_ZOOM[key] ?? 22;
 }
 
-export function getXyzMaxTilesLimit(exportFormat?: string | null, stitchMosaic = true): number {
+export function getXyzMaxTilesLimit(
+  exportFormat?: string | null,
+  stitchMosaic = true,
+  gridSplitMaxPx?: number | null,
+): number {
   const fmt = (exportFormat || "gtiff").trim().toLowerCase();
-  if (fmt === "pmtiles") {
+  if (fmt === "pmtiles" || fmt === "mbtiles") {
+    return XYZ_MAX_TILES_SINGLE_ARCHIVE;
+  }
+  if (fmt === "zip" || fmt === "raw_folder" || fmt === "raw") {
+    return XYZ_MAX_TILES_ARCHIVE;
+  }
+  if (stitchMosaic && (fmt === "png" || fmt === "jpg" || fmt === "jpeg")) {
+    return XYZ_MAX_TILES_PNG_JPG;
+  }
+  if (
+    stitchMosaic &&
+    (fmt === "gtiff" || fmt === "geotiff" || fmt === "tif" || fmt === "tiff") &&
+    typeof gridSplitMaxPx === "number" &&
+    Number.isFinite(gridSplitMaxPx) &&
+    gridSplitMaxPx >= 1024
+  ) {
     return XYZ_MAX_TILES_SINGLE_ARCHIVE;
   }
   const requiresRasterStitchOrVrt = stitchMosaic || fmt === "vrt";
-  if (fmt !== "mbtiles" && requiresRasterStitchOrVrt) {
-    return XYZ_MAX_TILES_MOSAIC;
+  if (requiresRasterStitchOrVrt) {
+    return XYZ_MAX_TILES_BIGTIFF;
   }
   return XYZ_MAX_TILES_ARCHIVE;
 }
@@ -629,17 +656,17 @@ function outputCompressionRatio(format: string, compression: string): number {
   const fmt = format.toLowerCase();
   const comp = compression.toUpperCase();
   if (fmt === "vrt") return 0.0005;
-  if (fmt === "mbtiles" || fmt === "pmtiles" || fmt === "zip") {
+  if (fmt === "mbtiles" || fmt === "pmtiles" || fmt === "zip" || fmt === "raw_folder" || fmt === "raw") {
     // Tile-archive formats store original compressed web tiles directly (+ small SQLite/PMTiles/ZIP index overhead)
     return 0;
   }
-  if (fmt === "jpg" || fmt === "jpeg" || comp === "JPEG" || comp === "WEBP") return 0.14;
+  if (fmt === "jpg" || fmt === "jpeg" || comp === "JPEG" || comp === "JPEG_75" || comp === "WEBP") return 0.18;
   if (fmt === "png") return 0.36;
   if (fmt === "envi") return 1.0;
-  // GeoTIFF / COG
+  // GeoTIFF / COG (pure-Rust BigTIFF / GDAL on-disk ratios)
   if (comp === "NONE") return 1.0;
-  if (comp === "DEFLATE") return 0.48;
-  if (comp === "LZW") return 0.58;
+  if (comp === "DEFLATE") return 0.55;
+  if (comp === "LZW") return 0.65;
   return 0.55;
 }
 
@@ -712,6 +739,7 @@ export function estimateXyzTilesForBbox(
     coordSys?: "auto" | "wgs84" | "gcj02";
     overlaySource?: string | null;
     customUrl?: string | null;
+    gridSplitMaxPx?: number | null;
   } = {},
 ): XyzTileEstimate | null {
   const normalizedBbox = normalizeEstimatorBbox(bbox);
@@ -742,7 +770,7 @@ export function estimateXyzTilesForBbox(
   const format = options.exportFormat ?? options.format ?? "gtiff";
   const fmt = format.toLowerCase();
   const stitchMosaic = options.stitchMosaic ?? true;
-  const maxTilesLimit = getXyzMaxTilesLimit(format, stitchMosaic);
+  const maxTilesLimit = getXyzMaxTilesLimit(format, stitchMosaic, options.gridSplitMaxPx);
   const compression = options.compression ?? "DEFLATE";
   const overviewMultiplier =
     options.includeOverviews && ["gtiff", "cog", "tif", "tiff"].includes(fmt)
@@ -860,8 +888,13 @@ export function estimateXyzTilesForBbox(
         : Math.min(128 * 1024 * 1024, Math.max(32 * 1024 * 1024, maxWidthPx * 256 * 3 * 2));
 
   const requiresRasterStitch =
-    stitchMosaic && fmt !== "mbtiles" && fmt !== "pmtiles" && fmt !== "vrt";
+    stitchMosaic && fmt !== "mbtiles" && fmt !== "pmtiles" && fmt !== "vrt" && fmt !== "zip" && fmt !== "raw_folder";
   const exceedsHardLimit = totalTiles > maxTilesLimit;
+  const suggestsGridSplit =
+    stitchMosaic &&
+    (fmt === "gtiff" || fmt === "geotiff" || fmt === "tif" || fmt === "tiff") &&
+    totalTiles > XYZ_MAX_TILES_BIGTIFF &&
+    !(typeof options.gridSplitMaxPx === "number" && options.gridSplitMaxPx >= 1024);
   const exceedsJpegDimensionLimit =
     requiresRasterStitch &&
     (fmt === "jpg" || fmt === "jpeg") &&
@@ -891,6 +924,7 @@ export function estimateXyzTilesForBbox(
     exceedsHardLimit,
     exceedsSafeLimit: exceedsHardLimit,
     exceedsJpegDimensionLimit,
+    suggestsGridSplit,
     overlayActive,
     overlayDatumMismatch,
   };

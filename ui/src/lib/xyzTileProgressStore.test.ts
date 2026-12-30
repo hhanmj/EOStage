@@ -140,3 +140,71 @@ test("formatTileSpeed and formatTileEtaSeconds format human-readable strings acr
   assert.equal(formatTileEtaSeconds(840, "en-US"), "~14m");
   assert.equal(formatTileEtaSeconds(4200, "zh-CN"), "约 1 小时 10 分钟");
 });
+
+test("resolveTileProgressViewModel handles extended XYZ phases (repairing_missing, stitching, building_overviews, finalizing) and stage/cache counters", () => {
+  const transitions: string[] = [];
+  const unsub = subscribeXyzTilePhaseTransition((p) => {
+    transitions.push(`${p.task_id}:${p.phase}`);
+  });
+  const base: TileDownloadProgress = {
+    task_id: "xyz-task-extended",
+    completed_tiles: 980,
+    skipped_tiles: 10,
+    total_tiles: 1000,
+    failed_tiles: 10,
+    cached_tiles: 200,
+    repaired_tiles: 4,
+    stage_done: 4,
+    stage_total: 10,
+    bytes_downloaded: 20_000_000,
+    speed_bps: 1_500_000,
+    eta_seconds: 6,
+    phase: "repairing_missing",
+    message: null,
+  };
+  ingestXyzTileProgress(base);
+  const repairVm = resolveTileProgressViewModel(getXyzTileProgress(base.task_id), "running");
+  assert.ok(repairVm);
+  assert.equal(repairVm.effectivePhase, "repairing_missing");
+  assert.equal(repairVm.cachedTiles, 200);
+  assert.equal(repairVm.repairedTiles, 4);
+  assert.equal(repairVm.stageDone, 4);
+  assert.equal(repairVm.stageTotal, 10);
+  assert.equal(repairVm.percent, 40);
+  assert.equal(repairVm.isIndeterminate, false);
+  assert.equal(repairVm.speedBps, 1_500_000);
+
+  ingestXyzTileProgress({
+    ...base,
+    failed_tiles: 0,
+    repaired_tiles: 10,
+    stage_done: 120,
+    stage_total: 240,
+    phase: "building_overviews",
+  });
+  const ovVm = resolveTileProgressViewModel(getXyzTileProgress(base.task_id), "running");
+  assert.ok(ovVm);
+  assert.equal(ovVm.effectivePhase, "building_overviews");
+  assert.equal(ovVm.percent, 50);
+  assert.equal(ovVm.isIndeterminate, false);
+  assert.equal(ovVm.speedBps, 0);
+
+  ingestXyzTileProgress({
+    ...base,
+    stage_done: null,
+    stage_total: null,
+    phase: "finalizing",
+  });
+  const finVm = resolveTileProgressViewModel(getXyzTileProgress(base.task_id), "running");
+  assert.ok(finVm);
+  assert.equal(finVm.effectivePhase, "finalizing");
+  assert.equal(finVm.isIndeterminate, true);
+  assert.equal(finVm.percent, null);
+
+  assert.deepEqual(transitions, [
+    "xyz-task-extended:repairing_missing",
+    "xyz-task-extended:building_overviews",
+    "xyz-task-extended:finalizing",
+  ]);
+  unsub();
+});

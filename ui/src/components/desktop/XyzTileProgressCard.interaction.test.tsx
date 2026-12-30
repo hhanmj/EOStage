@@ -203,3 +203,150 @@ test("DownloadTaskRow renders live 2 Hz tile telemetry without redundant single-
   fireEvent.click(view.getByRole("button", { name: /暂停/ }));
   assert.deepEqual(paused, [task.task_id]);
 });
+
+test("TaskCard and DownloadTaskRow render extended XYZ phases, cached/repaired counters, and 1-click Repair Missing Tiles action", async () => {
+  const invoked: Array<{ cmd: string; args: unknown }> = [];
+  const bridge = createTauriDesktopShellBridge(
+    {
+      invoke: async (cmd: string, args?: unknown) => {
+        invoked.push({ cmd, args });
+        if (cmd === "application_wayback_inspect_point_dates") {
+          return [
+            {
+              release_id: 43291,
+              release_date: "2026-10-29",
+              capture_date: "2026-08-15",
+              source_desc: "Maxar Vivid",
+              resolution_m: 0.3,
+            },
+          ];
+        }
+        return {
+          task_id: "geodata-xyz_tiles-repair-001",
+          revision: 3,
+          status: "running",
+          total_tiles: 500,
+          output_path: "/tmp/out/test.tif",
+          export_format: "gtiff",
+          resume_fingerprint: "xyz",
+        };
+      },
+    } as never,
+    "tauri://localhost",
+  );
+
+  await bridge.application.xyzTilesRepairMissing!({
+    task_id: "geodata-xyz_tiles-repair-001",
+    allow_missing_fallback: false,
+  });
+  assert.equal(invoked[0]?.cmd, "application_xyz_tiles_repair_missing");
+
+  const pointDates = await bridge.application.waybackInspectPointDates!({
+    lon: 114.3,
+    lat: 30.5,
+    zoom: 16,
+    release_ids: [43291],
+  });
+  assert.equal(invoked[1]?.cmd, "application_wayback_inspect_point_dates");
+  assert.equal(pointDates.length, 1);
+  assert.equal(pointDates[0]?.capture_date, "2026-08-15");
+
+  const repairedIds: string[] = [];
+  const task = makeXyzTask({
+    task_id: "geodata-xyz_tiles-repair-001",
+    status: "running",
+  });
+  const view = render(
+    <TaskCard
+      task={task}
+      onRepairMissingTiles={() => {
+        repairedIds.push(task.task_id);
+      }}
+    />,
+  );
+
+  act(() => {
+    ingestXyzTileProgress({
+      task_id: task.task_id,
+      completed_tiles: 490,
+      skipped_tiles: 0,
+      total_tiles: 500,
+      failed_tiles: 10,
+      cached_tiles: 120,
+      repaired_tiles: 4,
+      stage_done: 4,
+      stage_total: 10,
+      bytes_downloaded: 12 * 1024 * 1024,
+      speed_bps: 2 * 1024 * 1024,
+      eta_seconds: 8,
+      phase: "repairing_missing",
+      message: null,
+    });
+  });
+
+  await waitFor(() => {
+    const phaseText = view.getByTestId("task-card-tile-phase").textContent || "";
+    assert.ok(phaseText.includes("补全缺失瓦片中"));
+    assert.ok(phaseText.includes("4/10"));
+    assert.ok(view.container.textContent?.includes("已缓存 120"));
+    assert.ok(view.container.textContent?.includes("已补全 4"));
+  });
+  // While running, repair button is hidden
+  assert.equal(view.queryByTestId("task-repair-missing-tiles-btn"), null);
+
+  // Transition to building_overviews with stage progress
+  act(() => {
+    ingestXyzTileProgress({
+      task_id: task.task_id,
+      completed_tiles: 495,
+      skipped_tiles: 0,
+      total_tiles: 500,
+      failed_tiles: 5,
+      cached_tiles: 120,
+      repaired_tiles: 5,
+      stage_done: 32,
+      stage_total: 64,
+      bytes_downloaded: 12 * 1024 * 1024,
+      speed_bps: 0,
+      eta_seconds: null,
+      phase: "building_overviews",
+      message: null,
+    });
+  });
+  await waitFor(() => {
+    const phaseText = view.getByTestId("task-card-tile-phase").textContent || "";
+    assert.ok(phaseText.includes("正在构建多级金字塔"));
+    assert.ok(phaseText.includes("32/64"));
+  });
+
+  // When paused/failed with failed_tiles > 0, 1-click Repair Missing Tiles button appears and fires handler
+  view.rerender(
+    <TaskCard
+      task={makeXyzTask({ task_id: task.task_id, status: "paused" })}
+      onRepairMissingTiles={() => {
+        repairedIds.push(task.task_id);
+      }}
+    />,
+  );
+  await waitFor(() => {
+    assert.ok(view.getByTestId("task-repair-missing-tiles-btn"));
+  });
+  fireEvent.click(view.getByTestId("task-repair-missing-tiles-btn"));
+  assert.deepEqual(repairedIds, [task.task_id]);
+
+  // Verify DownloadTaskRow also renders the 1-click Repair Missing Tiles button when failed with missing tiles
+  const rowRepaired: string[] = [];
+  view.rerender(
+    <DownloadTaskRow
+      task={makeXyzTask({ task_id: task.task_id, status: "failed" })}
+      onRepairMissingTiles={() => {
+        rowRepaired.push(task.task_id);
+      }}
+    />,
+  );
+  await waitFor(() => {
+    assert.ok(view.getByTestId("task-repair-missing-tiles-btn"));
+  });
+  fireEvent.click(view.getByTestId("task-repair-missing-tiles-btn"));
+  assert.deepEqual(rowRepaired, [task.task_id]);
+});

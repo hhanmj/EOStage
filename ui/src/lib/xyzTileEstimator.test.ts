@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   XYZ_JPEG_MAX_DIMENSION,
   XYZ_MAX_TILES_ARCHIVE,
+  XYZ_MAX_TILES_BIGTIFF,
   XYZ_MAX_TILES_MOSAIC,
+  XYZ_MAX_TILES_PNG_JPG,
   XYZ_MAX_TILES_SINGLE_ARCHIVE,
   estimateXyzTilesForBbox,
   formatTileCount,
@@ -83,8 +85,10 @@ test("formatTileCount and formatXyzByteSize format KB, MB, and GB readably", () 
   assert.equal(formatXyzByteSize(2.35 * 1024 * 1024 * 1024), "2.35 GB");
 });
 
-test("xyzTileEstimator enforces per-source maxZoom, 50k/200k/2M limits, and JPEG 65535 px guard", () => {
+test("xyzTileEstimator enforces per-source maxZoom, 500k BigTIFF / 65536 PNG-JPG / 2M PMTiles-MBTiles ceilings, compression ratios, and JPEG 65535 px guard", () => {
   assert.equal(getXyzSourceMaxZoom("nasa_blue_marble"), 8);
+  assert.equal(getXyzSourceMaxZoom("nasa_modis_terra_true_color"), 9);
+  assert.equal(getXyzSourceMaxZoom("nasa_viirs_snpp_true_color"), 9);
   assert.equal(getXyzSourceMaxZoom("tianditu_terrain"), 14);
   assert.equal(getXyzSourceMaxZoom("tianditu_terrain_label"), 14);
   assert.equal(getXyzSourceMaxZoom("tianditu_terrain_labels"), 14);
@@ -126,16 +130,59 @@ test("xyzTileEstimator enforces per-source maxZoom, 50k/200k/2M limits, and JPEG
   assert.deepEqual(normalizeXyzZooms([20], 15, "tianditu_satellite"), [15]);
   assert.deepEqual(normalizeXyzZooms([18, 20], 15, "arcgis_satellite"), [18, 20]);
 
-  assert.equal(getXyzMaxTilesLimit("gtiff", true), XYZ_MAX_TILES_MOSAIC);
-  assert.equal(getXyzMaxTilesLimit("vrt", false), XYZ_MAX_TILES_MOSAIC);
-  assert.equal(getXyzMaxTilesLimit("mbtiles", true), XYZ_MAX_TILES_ARCHIVE);
+  assert.equal(XYZ_MAX_TILES_BIGTIFF, 500_000);
+  assert.equal(XYZ_MAX_TILES_MOSAIC, 500_000);
+  assert.equal(XYZ_MAX_TILES_PNG_JPG, 65_536);
+  assert.equal(getXyzMaxTilesLimit("gtiff", true), 500_000);
+  assert.equal(getXyzMaxTilesLimit("gtiff", true, 32768), 2_000_000);
+  assert.equal(getXyzMaxTilesLimit("cog", true), 500_000);
+  assert.equal(getXyzMaxTilesLimit("envi", true), 500_000);
+  assert.equal(getXyzMaxTilesLimit("vrt", false), 500_000);
+  assert.equal(getXyzMaxTilesLimit("png", true), 65_536);
+  assert.equal(getXyzMaxTilesLimit("jpg", true), 65_536);
+  assert.equal(getXyzMaxTilesLimit("mbtiles", true), XYZ_MAX_TILES_SINGLE_ARCHIVE);
   assert.equal(getXyzMaxTilesLimit("pmtiles", true), XYZ_MAX_TILES_SINGLE_ARCHIVE);
   assert.equal(getXyzMaxTilesLimit("pmtiles", false), XYZ_MAX_TILES_SINGLE_ARCHIVE);
   assert.equal(getXyzMaxTilesLimit("zip", false), XYZ_MAX_TILES_ARCHIVE);
-  assert.equal(getXyzMaxTilesLimit("zip", true), XYZ_MAX_TILES_MOSAIC);
+  assert.equal(getXyzMaxTilesLimit("raw_folder", false), XYZ_MAX_TILES_ARCHIVE);
 
-  // ~125k tiles at Z18: rejected under stitched GeoTIFF (50k) but accepted under MBTiles/PMTiles (2M)
+  // Compression ratios: JPEG 75 (~0.18x) < Deflate (~0.55x) < LZW (~0.65x); pyramids = x1.33
+  const ratioBox = { west: 117.2, south: 31.8, east: 117.3, north: 31.9 };
+  const jpegEst = estimateXyzTilesForBbox(ratioBox, [13], {
+    format: "gtiff",
+    compression: "JPEG_75",
+    includeOverviews: false,
+  });
+  const deflateEst = estimateXyzTilesForBbox(ratioBox, [13], {
+    format: "gtiff",
+    compression: "DEFLATE",
+    includeOverviews: false,
+  });
+  const deflatePyrEst = estimateXyzTilesForBbox(ratioBox, [13], {
+    format: "gtiff",
+    compression: "DEFLATE",
+    includeOverviews: true,
+  });
+  const lzwEst = estimateXyzTilesForBbox(ratioBox, [13], {
+    format: "gtiff",
+    compression: "LZW",
+    includeOverviews: false,
+  });
+  assert.ok(jpegEst && deflateEst && deflatePyrEst && lzwEst);
+  assert.ok(jpegEst.totalEstimatedOutputBytes < deflateEst.totalEstimatedOutputBytes);
+  assert.ok(deflateEst.totalEstimatedOutputBytes < lzwEst.totalEstimatedOutputBytes);
+  assert.equal(
+    Math.round(deflateEst.totalEstimatedOutputBytes * 1.33),
+    deflatePyrEst.totalEstimatedOutputBytes,
+  );
+
+  // ~125k tiles at Z18: rejected under PNG/JPG single image (65,536) but accepted under BigTIFF (500k) & MBTiles/PMTiles (2M)
   const midBbox = { west: 117.0, south: 31.6, east: 117.5, north: 32.0 };
+  const pngMid = estimateXyzTilesForBbox(midBbox, [18], {
+    source: "arcgis_satellite",
+    exportFormat: "png",
+    stitchMosaic: true,
+  });
   const gtiffMid = estimateXyzTilesForBbox(midBbox, [18], {
     source: "arcgis_satellite",
     exportFormat: "gtiff",
@@ -151,21 +198,34 @@ test("xyzTileEstimator enforces per-source maxZoom, 50k/200k/2M limits, and JPEG
     exportFormat: "pmtiles",
     stitchMosaic: true,
   });
-  assert.ok(gtiffMid && mbtMid && pmtMid);
+  assert.ok(pngMid && gtiffMid && mbtMid && pmtMid);
   assert.equal(gtiffMid.totalTiles, mbtMid.totalTiles);
   assert.equal(pmtMid.totalTiles, mbtMid.totalTiles);
   assert.equal(pmtMid.estimatedPeakMemoryBytes, 24 * 1024 * 1024);
-  assert.ok(gtiffMid.totalTiles > 50_000 && gtiffMid.totalTiles <= 200_000);
-  assert.equal(gtiffMid.exceedsHardLimit, true);
+  assert.ok(gtiffMid.totalTiles > 65_536 && gtiffMid.totalTiles <= 500_000);
+  assert.equal(pngMid.exceedsHardLimit, true);
+  assert.equal(gtiffMid.exceedsHardLimit, false);
+  assert.equal(gtiffMid.suggestsGridSplit, false);
   assert.equal(mbtMid.exceedsHardLimit, false);
   assert.equal(pmtMid.exceedsHardLimit, false);
 
-  // ~500k tiles fails ZIP/MBTiles (200k) but passes PMTiles single-archive (2M)
-  const largeBbox = { west: 116.5, south: 31.2, east: 117.5, north: 32.0 };
+  // ~750k tiles exceeds single BigTIFF (500k) -> suggestsGridSplit=true, passes when gridSplitMaxPx enabled or MBTiles/PMTiles (2M)
+  const largeBbox = { west: 116.4, south: 31.1, east: 117.6, north: 32.1 };
   const zipLarge = estimateXyzTilesForBbox(largeBbox, [18], {
     source: "tianditu_satellite",
     exportFormat: "zip",
     stitchMosaic: false,
+  });
+  const gtiffLarge = estimateXyzTilesForBbox(largeBbox, [18], {
+    source: "tianditu_satellite",
+    exportFormat: "gtiff",
+    stitchMosaic: true,
+  });
+  const gtiffSplitLarge = estimateXyzTilesForBbox(largeBbox, [18], {
+    source: "tianditu_satellite",
+    exportFormat: "gtiff",
+    stitchMosaic: true,
+    gridSplitMaxPx: 32768,
   });
   const mbtLarge = estimateXyzTilesForBbox(largeBbox, [18], {
     source: "tianditu_satellite",
@@ -177,11 +237,17 @@ test("xyzTileEstimator enforces per-source maxZoom, 50k/200k/2M limits, and JPEG
     exportFormat: "pmtiles",
     stitchMosaic: false,
   });
-  assert.ok(zipLarge && mbtLarge && pmtLarge);
+  assert.ok(zipLarge && gtiffLarge && gtiffSplitLarge && mbtLarge && pmtLarge);
   assert.equal(zipLarge.maxTilesLimit, 200_000);
   assert.equal(zipLarge.exceedsHardLimit, true);
-  assert.equal(mbtLarge.maxTilesLimit, 200_000);
-  assert.equal(mbtLarge.exceedsHardLimit, true);
+  assert.equal(gtiffLarge.maxTilesLimit, 500_000);
+  assert.equal(gtiffLarge.exceedsHardLimit, true);
+  assert.equal(gtiffLarge.suggestsGridSplit, true);
+  assert.equal(gtiffSplitLarge.maxTilesLimit, 2_000_000);
+  assert.equal(gtiffSplitLarge.exceedsHardLimit, false);
+  assert.equal(gtiffSplitLarge.suggestsGridSplit, false);
+  assert.equal(mbtLarge.maxTilesLimit, 2_000_000);
+  assert.equal(mbtLarge.exceedsHardLimit, false);
   assert.equal(pmtLarge.maxTilesLimit, 2_000_000);
   assert.equal(pmtLarge.exceedsHardLimit, false);
 
@@ -205,7 +271,7 @@ test("xyzTileEstimator enforces per-source maxZoom, 50k/200k/2M limits, and JPEG
   assert.equal(overZoom.maxZoom, 18);
   assert.equal(overZoom.exceedsSourceMaxZoom, true);
 
-  // Wide strip < 50k tiles but > 65,535 px triggers JPEG dimension guard
+  // Wide strip < 65,536 tiles but > 65,535 px triggers JPEG dimension guard
   const jpgStrip = estimateXyzTilesForBbox(
     { west: 117.0, south: 31.85, east: 117.45, north: 31.8505 },
     [18],
@@ -283,7 +349,8 @@ test("quadtree polygon-first estimation prunes non-rectangular AOIs, respects ho
   assert.equal(holedEst.clippedByPolygon, true);
   assert.ok(holedEst.savedPercentByClip >= 15);
 
-  // Narrow diagonal corridor: bbox > 50k tiles at Z18, but clipped polygon is far below 50k -> accepted!
+  // Narrow diagonal corridor: bbox > 65,536 tiles at Z18 (exceeds PNG single-image cap),
+  // but clipped polygon is far below 65,536 -> accepted!
   const corridorBbox = { west: 117.0, south: 31.5, east: 117.6, north: 32.1 };
   const corridorGeoJson = {
     type: "Polygon",
@@ -301,23 +368,23 @@ test("quadtree polygon-first estimation prunes non-rectangular AOIs, respects ho
   };
   const corridorUnclipped = estimateXyzTilesForBbox(corridorBbox, [18], {
     source: "arcgis_satellite",
-    exportFormat: "gtiff",
+    exportFormat: "png",
     stitchMosaic: true,
     clipToAoi: false,
     aoiGeometry: corridorGeoJson,
   });
   const corridorClipped = estimateXyzTilesForBbox(corridorBbox, [18], {
     source: "arcgis_satellite",
-    exportFormat: "gtiff",
+    exportFormat: "png",
     stitchMosaic: true,
     clipToAoi: true,
     aoiGeometry: corridorGeoJson,
   });
   assert.ok(corridorUnclipped && corridorClipped);
-  assert.ok(corridorUnclipped.totalTiles > 50_000);
+  assert.ok(corridorUnclipped.totalTiles > 65_536);
   assert.equal(corridorUnclipped.exceedsHardLimit, true);
   assert.equal(corridorClipped.clippedByPolygon, true);
-  assert.ok(corridorClipped.totalTiles < 50_000);
+  assert.ok(corridorClipped.totalTiles < 65_536);
   assert.equal(corridorClipped.exceedsHardLimit, false);
   assert.ok(corridorClipped.savedPercentByClip >= 80);
 

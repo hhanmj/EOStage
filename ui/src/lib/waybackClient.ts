@@ -1,7 +1,8 @@
 import { t } from "../i18n/index.ts";
-import { queryOpenGeodata } from "./bridge.ts";
+import { inspectWaybackPointDatesBridge, queryOpenGeodata } from "./bridge.ts";
 import type {
   WaybackProbeZoomResult,
+  WaybackReleaseCaptureInfo,
   WaybackScanStatusResponse,
   WaybackVersionsResponse,
 } from "./waybackLogic.ts";
@@ -71,4 +72,38 @@ export async function cancelWaybackScan(scanId: string): Promise<void> {
     dataset: "esri_wayback_scan_cancel",
     gee_params: { scan_id: scanId },
   }).catch(() => {});
+}
+
+export async function inspectWaybackPointDates(params: {
+  lon: number;
+  lat: number;
+  zoom: number;
+  releaseIds: readonly number[];
+}): Promise<WaybackReleaseCaptureInfo[]> {
+  const cleanIds = Array.from(
+    new Set(
+      params.releaseIds
+        .map((id) => Math.round(Number(id)))
+        .filter((id) => Number.isFinite(id) && id > 0),
+    ),
+  );
+  if (
+    !Number.isFinite(params.lon) ||
+    !Number.isFinite(params.lat) ||
+    !Number.isFinite(params.zoom) ||
+    cleanIds.length === 0
+  ) {
+    return [];
+  }
+  const zoom = Math.min(20, Math.max(1, Math.round(params.zoom)));
+  try {
+    return await inspectWaybackPointDatesBridge({
+      lon: params.lon,
+      lat: params.lat,
+      zoom,
+      release_ids: cleanIds,
+    });
+  } catch {
+    return [];
+  }
 }

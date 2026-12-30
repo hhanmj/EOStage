@@ -700,6 +700,8 @@ type ApplicationCommand =
   | "application_preview_all_match_task"
   | "application_create_all_match_task"
   | "application_xyz_tiles_submit_task"
+  | "application_xyz_tiles_repair_missing"
+  | "application_wayback_inspect_point_dates"
   | "application_task_action"
   | "application_task_overview"
   | "application_account_session_statuses"
@@ -4765,6 +4767,31 @@ export function createTauriDesktopShellBridge(
         return dependencies.invoke("application_xyz_tiles_submit_task", {
           spec,
         }) as Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
+      },
+      xyzTilesRepairMissing: async (request: {
+        task_id: string;
+        allow_missing_fallback?: boolean | null;
+      }): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse> => {
+        return dependencies.invoke("application_xyz_tiles_repair_missing", {
+          taskId: request.task_id,
+          allowMissingFallback: request.allow_missing_fallback ?? null,
+        }) as Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
+      },
+      waybackInspectPointDates: async (request: {
+        lon: number;
+        lat: number;
+        zoom: number;
+        release_ids: number[];
+      }): Promise<import("./waybackLogic.ts").WaybackReleaseCaptureInfo[]> => {
+        const res = await dependencies.invoke("application_wayback_inspect_point_dates", {
+          lon: request.lon,
+          lat: request.lat,
+          zoom: request.zoom,
+          releaseIds: request.release_ids,
+        });
+        return Array.isArray(res)
+          ? (res as import("./waybackLogic.ts").WaybackReleaseCaptureInfo[])
+          : [];
       },
       nisarSubsetSubmitBackground: async (request: any): Promise<any> => {
         return dependencies.invoke("application_nisar_subset_submit_background", { request });

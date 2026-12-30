@@ -11,6 +11,8 @@ export type RuntimeComponentPromptReason =
   | "local_dem_convert"
   | "optical_aoi_clip"
   | "vector_reproject"
+  | "xyz_tile_stitch"
+  | "xyz_gcj02_rectify"
   | "failed_task";
 
 const COMPONENT_PRIORITY: readonly RequiredRuntimeComponentId[] = [
@@ -116,7 +118,10 @@ export function detectMissingComponentsFromError(
 
   if (
     upper.includes("GIS_ENGINE_UNAVAILABLE") ||
+    upper.includes("GIS_RUNTIME_UNAVAILABLE") ||
     upper.includes("DEM_NATIVE_GIS_UNAVAILABLE") ||
+    upper.includes("XYZ_STITCH_UNAVAILABLE") ||
+    upper.includes("GCJ02_RECTIFICATION_UNAVAILABLE") ||
     (upper.includes("V3_STORE_READINESS_UNSUPPORTED") &&
       upper.includes("FORMAL_DEM_DOWNLOAD"))
   ) {

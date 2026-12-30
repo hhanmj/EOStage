@@ -1013,6 +1013,8 @@ export const shell = {
     reasonLocalDemConvert: "本地 DEM 高程基准转换与 SARscape 格式导出需要本地地理读写引擎及对应高程基准网格。",
     reasonOpticalAoiClip: "光学影像按研究区 AOI 裁剪、云掩膜处理与近同期镶嵌需要本地地理读写引擎。",
     reasonVectorReproject: "该矢量文件采用非 WGS84 投影坐标系，需要本地地理读写引擎进行实时坐标重投影。",
+    reasonXyzTileStitch: "导出 COG / ENVI 或将瓦片重投影至非 EPSG:3857 坐标系需要安装本地 Native GIS 引擎；默认 EPSG:3857 GeoTIFF / PNG / JPG / PMTiles / MBTiles 无需安装即可原生流式输出。",
+    reasonXyzGcj02Rectify: "对 GCJ-02 坐标系图源执行高精度 WGS84 纠偏重采样需要安装本地 Native GIS 引擎。",
     reasonFailedTask: "该任务执行失败是因为本机缺少所需的本地地理读写组件，安装后即可重试或继续使用对应功能。",
     reusableNote: "上方标注为安装后预计磁盘占用；本地组件在全功能模块间共享，安装后立即生效并可随时在「运行环境与工具」卸载释放空间。",
     downloadSizeTag: "约 {size}",

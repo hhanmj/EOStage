@@ -237,6 +237,10 @@ export function RuntimeComponentPromptModal({
         return t("shell.runtimeComponentPrompt.reasonOpticalAoiClip");
       case "vector_reproject":
         return t("shell.runtimeComponentPrompt.reasonVectorReproject");
+      case "xyz_tile_stitch":
+        return t("shell.runtimeComponentPrompt.reasonXyzTileStitch");
+      case "xyz_gcj02_rectify":
+        return t("shell.runtimeComponentPrompt.reasonXyzGcj02Rectify");
       case "failed_task":
       default:
         return t("shell.runtimeComponentPrompt.reasonFailedTask");

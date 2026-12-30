@@ -12635,6 +12635,54 @@ export async function convertMapGisFile(request: MapGisConvertRequest): Promise<
   return null;
 }
 
+export async function submitXyzTileTask(
+  spec: import("./xyzTileProgressStore.ts").XyzTileTaskSpec,
+): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse> {
+  const bridge = getDesktopShellBridge();
+  const fn = bridge?.application?.xyzTilesSubmitTask;
+  if (typeof fn !== "function") {
+    throw new Error("XYZ_TILE_BRIDGE_UNAVAILABLE: xyzTilesSubmitTask is not available");
+  }
+  return fn(spec);
+}
+
+export async function repairMissingXyzTiles(
+  taskId: string,
+  allowMissingFallback?: boolean | null,
+): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse> {
+  const bridge = getDesktopShellBridge();
+  const fn = bridge?.application?.xyzTilesRepairMissing;
+  if (typeof fn !== "function") {
+    throw new Error("XYZ_TILE_REPAIR_UNAVAILABLE: xyzTilesRepairMissing is not available");
+  }
+  return fn({
+    task_id: taskId,
+    allow_missing_fallback: allowMissingFallback ?? null,
+  });
+}
+
+export async function inspectWaybackPointDatesBridge(request: {
+  lon: number;
+  lat: number;
+  zoom: number;
+  release_ids: number[];
+}): Promise<import("./waybackLogic.ts").WaybackReleaseCaptureInfo[]> {
+  if (!isTauriDesktopHost()) {
+    return [];
+  }
+  const bridge = getDesktopShellBridge();
+  const fn = bridge?.application?.waybackInspectPointDates;
+  if (typeof fn !== "function") {
+    return [];
+  }
+  try {
+    const rows = await fn(request);
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function queryOpenGeodata(request: OpenGeodataQueryRequest): Promise<Json | null> {
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();
