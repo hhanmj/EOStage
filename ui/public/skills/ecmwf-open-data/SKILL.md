@@ -33,9 +33,13 @@ Note that `odpoint.py` requires Python 3.10+ and `earthkit` (`~/.venvs/ecmwf`); 
 
 ## Scripts
 
-In packaged EOStage builds, bundled scripts (`scripts/odcatalog.py`, `scripts/odpoint.py`, and `scripts/ecmwf_status.py`) are embedded in the binary rather than unpacked on disk. Before running a script, call `skill_read` on `ecmwf-open-data` for the needed `scripts/*.py` file, write it verbatim into the active workspace's `scripts/` directory via `workspace_fs`, and then execute it via `geo_compute` (`script_rel_path="scripts/..."`) or the local `~/.venvs/ecmwf` environment (for `odpoint.py`). Always write outputs into `Zone-W`, never inside the skill bundle; all scripts accept `--help` and `--json`.
+In packaged EOStage builds, bundled scripts (`scripts/odcatalog.py`, `scripts/odpoint.py`, and `scripts/ecmwf_status.py`) are embedded in the binary rather than unpacked on disk. Call `skill_read` on `ecmwf-open-data` to inspect or extract the required script source, and strictly distinguish online vs offline execution:
+- **Online execution (live ECMWF Open Data / AWS / Google / Azure fetches)**: Run `scripts/odcatalog.py`, `scripts/odpoint.py`, and `scripts/ecmwf_status.py` in a network-enabled local or ACP Python environment (`python3` or `~/.venvs/ecmwf/bin/python` for `odpoint.py`).
+- **Offline built-in `geo_compute` sandbox (`NetworkPolicy::Deny`)**: Built-in `geo_compute` blocks outbound network requests (`EOSTAGE_NETWORK_DENIED`), so never run live ECMWF network fetches inside `geo_compute`; only pass `script_content` + `script_rel_path` to `geo_compute` when plotting or post-processing already-downloaded local GRIB/JSON files inside `Zone-W`.
 
-| Need | Run (after materializing into workspace `scripts/`) |
+Always write outputs into `Zone-W`, never inside the skill bundle; all scripts accept `--help` and `--json`.
+
+| Need | Run (in an online local/ACP Python environment after extracting from `skill_read`) |
 |---|---|
 | Forecast or meteogram data at a place | `~/.venvs/ecmwf/bin/python scripts/odpoint.py --lat LAT --lon LON` |
 | Latest run, steps, URLs, fields in a run | `python3 scripts/odcatalog.py latest\|steps\|url\|fields` |
@@ -51,7 +55,7 @@ Open-Meteo) may then be used, named as the source.
 ```
 - [ ] 1. Coordinates: geocode the place (ask the user if ambiguous)
 - [ ] 2. Window: --next-hours N for "the next N hours/days" (or --steps 0-END from the run start)
-- [ ] 3. Materialize `scripts/odpoint.py` via `skill_read` -> `workspace_fs` into `scripts/odpoint.py`, then run (first use: create `~/.venvs/ecmwf`, see Dependencies):
+- [ ] 3. Extract `scripts/odpoint.py` via `skill_read` into your online local/ACP workspace `scripts/odpoint.py`, then run (first use: create `~/.venvs/ecmwf`, see Dependencies):
         ~/.venvs/ecmwf/bin/python scripts/odpoint.py --lat LAT --lon LON --next-hours 48 --tz ZONE --json > point.json
 - [ ] 4. Check: "series" non-empty and gridpoint distance_km small (<20 km on land)
 - [ ] 5. Answer in the user's local time; relay "note" once and the attribution
@@ -143,7 +147,7 @@ steps in full and follow the agent instruction, and never ask for passwords or k
 If ECMWF stays unreachable, another open source may be used as above, named as the source.
 
 If a service can't be reached, the report includes what ECMWF's own status service says
-(materialize `scripts/ecmwf_status.py` via `skill_read` -> `workspace_fs` and run `python3 scripts/ecmwf_status.py open-data` via `geo_compute`; the service name is `open-data`;
+(extract `scripts/ecmwf_status.py` via `skill_read` and run `python3 scripts/ecmwf_status.py open-data` in an online local/ACP Python environment — not inside the offline `geo_compute` sandbox; the service name is `open-data`;
 https://status.ecmwf.int). Say whether ECMWF
 reports an outage or maintenance, or that the problem is likely local (network, proxy).
 

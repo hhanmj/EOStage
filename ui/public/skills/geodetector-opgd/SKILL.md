@@ -6,7 +6,7 @@ compatibility: Requires Python 3.9+ with NumPy (SciPy optional for fast CDF acce
 allowed-tools:
   - geo_inspect
   - geo_compute
-  - workspace_fs
+  - skill_read
 metadata:
   author: EOStage
   version: "1.0.0"
@@ -25,12 +25,13 @@ Activate whenever a user wants to:
 
 ## Execution Protocol (`scripts/opgd_analysis.py`)
 
-In packaged EOStage builds, bundled skill scripts are embedded inside the application binary rather than unpacked on disk. Before running `geo_compute`, materialize the script into the active workspace's `scripts/` directory:
+In packaged EOStage builds, bundled skill scripts are embedded inside the application binary rather than unpacked on disk. To materialize and run `scripts/opgd_analysis.py` atomically inside the offline `geo_compute` sandbox:
 1. Call `skill_read` on `geodetector-opgd` for `scripts/opgd_analysis.py`.
-2. Write the verbatim script into `scripts/opgd_analysis.py` inside the active workspace via `workspace_fs`.
-3. Execute `scripts/opgd_analysis.py` via `geo_compute` (passing `script_rel_path="scripts/opgd_analysis.py"`) and write all deliverables to `Zone-W`:
+2. Call `geo_compute(workspace_id=..., script_rel_path="scripts/opgd_analysis.py", script_content=<verbatim source from skill_read>, args=[...])` directly — `geo_compute` atomically writes the script into the active workspace's `Zone-W` `scripts/` directory and executes it offline.
+3. Write all deliverables into `Zone-W` (e.g., `Zone-W/opgd_run` or `scratch/outputs/opgd_run`):
 
 ```bash
+# Equivalent CLI arguments passed via geo_compute args=[...]
 python3 scripts/opgd_analysis.py \
   --input Zone-R/subsidence_samples.csv \
   --target velocity_mm_yr \

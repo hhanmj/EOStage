@@ -5,7 +5,7 @@ license: GPL-3.0-or-later
 compatibility: Track 1 (archive_scene_count) needs Python 3.9+ stdlib and network access to Microsoft Planetary Computer STAC. Track 2 (clear_observation_count) requires an authorized CloudGEE runtime.
 allowed-tools:
   - geo_compute
-  - workspace_fs
+  - skill_read
 metadata:
   author: EOStage
   version: "1.0.0"
@@ -28,12 +28,13 @@ Activate when a user asks:
 
 ## Track 1: Credential-Free Annual `archive_scene_count` (MPC STAC)
 
-In packaged EOStage builds, bundled skill scripts are embedded inside the application binary rather than unpacked on disk. Materialize the script before executing:
-1. Call `skill_read` on `landsat-observation-availability` for `scripts/landsat_mpc_availability.py`.
-2. Write the verbatim script into `scripts/landsat_mpc_availability.py` inside the active workspace via `workspace_fs`.
-3. Run `scripts/landsat_mpc_availability.py` via `geo_compute` (passing `script_rel_path="scripts/landsat_mpc_availability.py"`, or local Python outside offline sandboxes) targeting anonymous Microsoft Planetary Computer STAC (`https://planetarycomputer.microsoft.com/api/stac/v1/search`, collection `landsat-c2-l2`):
+In packaged EOStage builds, bundled skill scripts are embedded inside the application binary rather than unpacked on disk. Call `skill_read` on `landsat-observation-availability` for `scripts/landsat_mpc_availability.py`, then choose the execution mode that matches network availability:
+- **Online execution (live MPC STAC queries)**: Run `scripts/landsat_mpc_availability.py` in a network-enabled local or ACP Python environment (targeting anonymous Microsoft Planetary Computer STAC `https://planetarycomputer.microsoft.com/api/stac/v1/search`, collection `landsat-c2-l2`).
+- **Offline built-in `geo_compute` sandbox (`NetworkPolicy::Deny`)**: Built-in `geo_compute` blocks outbound network calls (`EOSTAGE_NETWORK_DENIED`), so only use `geo_compute(workspace_id=..., script_rel_path="scripts/landsat_mpc_availability.py", script_content=<source>, args=[...])` when analyzing pre-fetched local STAC pages (e.g., `--stac-pages-json <local_file>`) or post-processing previously downloaded CSV/JSON outputs in `Zone-W`.
 
 ```bash
+# Run in an online local/ACP Python environment for live MPC STAC queries
+# (or in offline geo_compute with pre-fetched --stac-pages-json)
 python3 scripts/landsat_mpc_availability.py \
   --bbox 103.5 30.2 104.2 30.8 \
   --start-year 1984 \

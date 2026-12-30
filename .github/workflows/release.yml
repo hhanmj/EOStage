@@ -115,6 +115,9 @@ jobs:
       - name: Verify geodata_tools freeze gate
         run: python3 scripts/check_geodata_tools_freeze.py
 
+      - name: Fetch locked Cargo manifests for offline license audit
+        run: cargo fetch --locked
+
       - name: Audit distribution third-party licenses
         run: python3 scripts/audit_tauri_host_licenses.py --mode distribution
 
