@@ -4,7 +4,9 @@ import {
   buildInsarMapOverlayFromResult,
   createInsarMapGenerationTracker,
   formatInsarMetricNumber,
+  getInsarOverlayCapabilities,
   parseBoundsLatLonToBbox,
+  type InsarMapOverlayLayer,
 } from "./insarMapOverlay.ts";
 
 test("formatInsarMetricNumber keeps exact 0.0 finite and rejects null/NaN", () => {
@@ -73,6 +75,7 @@ test("buildInsarMapOverlayFromResult prefers EPSG:3857 warped overlay and attach
   });
   assert.equal(layer.overlayCrs, "EPSG:3857");
   assert.equal(layer.meanMmYr, 0);
+  assert.equal(layer.maxVelocityStdMmYr, 0.0);
   assert.equal(layer.provenance.engine, "MintPy");
   assert.equal(layer.provenance.engineVersion, "1.6.1");
   assert.equal(layer.provenance.timeseriesBaseSha8, "3d4a1f74");
@@ -120,4 +123,38 @@ test("createInsarMapGenerationTracker isolates pixel queries from full-reference
   tracker.resetOverlay();
   assert.equal(tracker.isRefApplyCurrent(refToken), false);
   assert.equal(tracker.isPixelQueryCurrent(px2), false);
+});
+
+test("getInsarOverlayCapabilities decouples hyp3_dinsar from local_burst_dinsar and MintPy SBAS", () => {
+  const hyp3DinsarCaps = getInsarOverlayCapabilities({
+    unit: "mm",
+    provenance: { sourceKind: "hyp3_dinsar" },
+  } as unknown as InsarMapOverlayLayer);
+  assert.equal(hyp3DinsarCaps.isSinglePair, true);
+  assert.equal(hyp3DinsarCaps.isHyp3Dinsar, true);
+  assert.equal(hyp3DinsarCaps.supportsTimeSeriesChart, false);
+  assert.equal(hyp3DinsarCaps.supportsPixelQuery, true);
+  assert.equal(hyp3DinsarCaps.supportsDisplayControls, true);
+  assert.equal(hyp3DinsarCaps.supportsRefRepick, true);
+
+  const localCaps = getInsarOverlayCapabilities({
+    unit: "mm",
+    provenance: { sourceKind: "local_burst_dinsar" },
+  } as unknown as InsarMapOverlayLayer);
+  assert.equal(localCaps.isSinglePair, true);
+  assert.equal(localCaps.isLocalBurstDinsar, true);
+  assert.equal(localCaps.supportsTimeSeriesChart, false);
+  assert.equal(localCaps.supportsPixelQuery, false);
+  assert.equal(localCaps.supportsDisplayControls, false);
+  assert.equal(localCaps.supportsRefRepick, false);
+
+  const mintpyCaps = getInsarOverlayCapabilities({
+    unit: "mm/yr",
+    provenance: { sourceKind: "hyp3" },
+  } as unknown as InsarMapOverlayLayer);
+  assert.equal(mintpyCaps.isSinglePair, false);
+  assert.equal(mintpyCaps.supportsTimeSeriesChart, true);
+  assert.equal(mintpyCaps.supportsPixelQuery, true);
+  assert.equal(mintpyCaps.supportsDisplayControls, true);
+  assert.equal(mintpyCaps.supportsRefRepick, true);
 });

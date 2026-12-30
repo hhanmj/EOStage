@@ -5535,7 +5535,11 @@ function WorkbenchMapComponent({
         url: insarLayer.pngDataUrl,
         opacity: insarLayer.opacity,
       });
-      const insarMarkers = buildInsarOverlayMarkerGeoJson(insarLayer, insarMapBinding?.pixelData ?? null);
+      const insarMarkers = buildInsarOverlayMarkerGeoJson(
+        insarLayer,
+        insarMapBinding?.pixelData ?? null,
+        insarMapBinding?.dinsarPixelData ?? null,
+      );
       if (insarMarkers) {
         externalVectors.push({
           id: `insar-markers-${insarLayer.id}`,
@@ -5935,6 +5939,7 @@ function WorkbenchMapComponent({
     activeLocalPmTiles, localPmTilesVisible,
     insarMapBinding?.layer,
     insarMapBinding?.pixelData,
+    insarMapBinding?.dinsarPixelData,
   ]);
 
   const registryRenderLayers = useMemo<RegistryMapLayerRecord[]>(() => {
@@ -6270,6 +6275,7 @@ function WorkbenchMapComponent({
           providerCrs={providerCrs}
           inspectMode={insarMapBinding.inspectMode}
           pixelData={insarMapBinding.pixelData}
+          dinsarPixelData={insarMapBinding.dinsarPixelData}
           queryingPixel={insarMapBinding.queryingPixel}
           inspectError={insarMapBinding.inspectError}
           compareReferenceLalo={insarMapBinding.compareReferenceLalo}

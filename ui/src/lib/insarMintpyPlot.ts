@@ -68,6 +68,32 @@ export const BATLOW_LEGEND_GRADIENT = getCrameriLegendGradient("batlow");
 
 export const OSLO_LEGEND_GRADIENT = getCrameriLegendGradient("oslo");
 
+export const GRAYC_LEGEND_GRADIENT =
+  "linear-gradient(90deg, rgb(0, 0, 0) 0%, rgb(64, 64, 64) 25%, rgb(128, 128, 128) 50%, rgb(191, 191, 191) 75%, rgb(255, 255, 255) 100%)";
+
+export const CLASSIC_FRINGE_LEGEND_GRADIENT =
+  "linear-gradient(90deg, rgb(255, 0, 0) 0%, rgb(255, 255, 0) 17%, rgb(0, 255, 0) 33%, rgb(0, 255, 255) 50%, rgb(0, 0, 255) 67%, rgb(255, 0, 255) 83%, rgb(255, 0, 0) 100%)";
+
+export function getDinsarColormapGradient(
+  raw?: string | null,
+  layerKind?: string | null,
+  stretchSpec?: InsarStretchSpec | null,
+): string {
+  const key = (raw ?? "").trim().toLowerCase();
+  if (key === "grayc" || key === "gray_c" || key === "gray") {
+    return GRAYC_LEGEND_GRADIENT;
+  }
+  if (key === "classic_fringe") {
+    return CLASSIC_FRINGE_LEGEND_GRADIENT;
+  }
+  if (!key) {
+    if (layerKind === "wrapped_phase") return ROMAO_LEGEND_GRADIENT;
+    if (layerKind === "coherence") return GRAYC_LEGEND_GRADIENT;
+    return getCrameriLegendGradient("vik");
+  }
+  return getVelocityColormapGradient(raw, stretchSpec);
+}
+
 /** Back-compat aliases locked 100% to Crameri `roma` / `vik_r` (no green-core turbo, no inverted RdBu). */
 export const TURBO_R_LEGEND_GRADIENT = ROMA_LEGEND_GRADIENT;
 export const JET_R_LEGEND_GRADIENT = ROMA_LEGEND_GRADIENT;

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, FolderPlus, Layers } from "lucide-react";
+import { ArrowRight, FolderOpen, FolderPlus, Layers, Loader2 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
-import { isTauriDesktopHost, type SceneRow } from "@/lib/bridge";
+import { isTauriDesktopHost, pickDirectory, pickOpenFile, type SceneRow } from "@/lib/bridge";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import {
@@ -43,6 +43,7 @@ import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
 import {
   InsarWorkbenchTopbar,
   type InsarWorkbenchBackgroundJobStatus,
+  type InsarWorkflowFamily,
 } from "./InsarWorkbenchTopbar";
 import { InsarAssetExplorer } from "./InsarAssetExplorer";
 import { InsarStructuredPipeline } from "./InsarStructuredPipeline";
@@ -136,6 +137,10 @@ export interface InsarStandardWorkbenchViewProps {
   onRequestPrepareWorkspace?: (stackId: string) => void;
   onRequestPushToMap?: (workspaceDir?: string | null) => Promise<void> | void;
   onPushLocalBurstToMap?: (layer: InsarMapOverlayLayer) => void;
+  onOpenLocalHyp3DinsarPair?: (inputPath: string) => void | Promise<void>;
+  openingLocalHyp3Pair?: boolean;
+  workflowFamily?: InsarWorkflowFamily;
+  onChangeWorkflowFamily?: (family: InsarWorkflowFamily) => void;
   backgroundJobStatus?: InsarWorkbenchBackgroundJobStatus | null;
   onCloudJobsNodeActiveChange?: (selected: boolean) => void;
 }
@@ -204,6 +209,10 @@ export function InsarStandardWorkbenchView({
   onRequestPrepareWorkspace,
   onRequestPushToMap,
   onPushLocalBurstToMap,
+  onOpenLocalHyp3DinsarPair,
+  openingLocalHyp3Pair = false,
+  workflowFamily,
+  onChangeWorkflowFamily,
   backgroundJobStatus = null,
   onCloudJobsNodeActiveChange,
 }: InsarStandardWorkbenchViewProps) {
@@ -246,6 +255,8 @@ export function InsarStandardWorkbenchView({
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [createProjectError, setCreateProjectError] = useState<string | null>(null);
+  const [dinsarImportOpen, setDinsarImportOpen] = useState(false);
+  const [dinsarImportPath, setDinsarImportPath] = useState("");
   const [burstPreflightBusyByProject, setBurstPreflightBusyByProject] = useState<
     Record<string, boolean>
   >({});
@@ -1763,6 +1774,8 @@ export function InsarStandardWorkbenchView({
         onChangeViewMode={(mode) => {
           if (mode === "classic_steps") onSwitchToClassicStep();
         }}
+        workflowFamily={workflowFamily}
+        onChangeWorkflowFamily={onChangeWorkflowFamily}
         earthdataReady={earthdataReady}
         creditsSummary={creditsSummary}
         mintpyReady={mintpyReady}
@@ -1917,6 +1930,17 @@ export function InsarStandardWorkbenchView({
                   <FolderPlus className="h-3.5 w-3.5 shrink-0" />
                   <span>{t("panels.insarWorkbench.createAdoptProject")}</span>
                 </button>
+                {onOpenLocalHyp3DinsarPair && (
+                  <button
+                    type="button"
+                    data-testid="insar-open-hyp3-pair-btn"
+                    onClick={() => setDinsarImportOpen((prev) => !prev)}
+                    className="eo-settings-btn-secondary h-8 px-3.5 text-xs whitespace-nowrap inline-flex items-center gap-1.5"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                    <span>{t("panels.hyp3.openLocalHyp3PairBtn")}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="insar-empty-open-steps-btn"
@@ -1927,6 +1951,70 @@ export function InsarStandardWorkbenchView({
                   <ArrowRight className="h-3.5 w-3.5 shrink-0" />
                 </button>
               </div>
+              {dinsarImportOpen && onOpenLocalHyp3DinsarPair && (
+                <div
+                  data-testid="insar-open-hyp3-pair-panel"
+                  className="mt-4 rounded-sp-md border border-sp-line bg-sp-canvas p-3 text-left space-y-2"
+                >
+                  <input
+                    type="text"
+                    data-testid="insar-open-hyp3-pair-input"
+                    value={dinsarImportPath}
+                    onChange={(e) => setDinsarImportPath(e.target.value)}
+                    placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
+                    className="eo-settings-input h-8 w-full px-2.5 font-mono text-xs"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="insar-open-hyp3-pair-browse-folder-btn"
+                        disabled={openingLocalHyp3Pair}
+                        onClick={async () => {
+                          if (!isTauriDesktopHost()) return;
+                          const picked = await pickDirectory(t("panels.hyp3.openLocalHyp3PairBtn"));
+                          if (picked?.ok && picked.path) {
+                            setDinsarImportPath(picked.path);
+                            void onOpenLocalHyp3DinsarPair(picked.path);
+                          }
+                        }}
+                        className="eo-settings-btn-secondary h-7 px-2 text-xs"
+                      >
+                        {t("panels.hyp3.openLocalHyp3PairBrowseFolder")}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="insar-open-hyp3-pair-browse-zip-btn"
+                        disabled={openingLocalHyp3Pair}
+                        onClick={async () => {
+                          if (!isTauriDesktopHost()) return;
+                          const picked = await pickOpenFile(
+                            t("panels.hyp3.openLocalHyp3PairBtn"),
+                            ["zip"],
+                          );
+                          if (picked?.ok && picked.path) {
+                            setDinsarImportPath(picked.path);
+                            void onOpenLocalHyp3DinsarPair(picked.path);
+                          }
+                        }}
+                        className="eo-settings-btn-secondary h-7 px-2 text-xs"
+                      >
+                        {t("panels.hyp3.openLocalHyp3PairBrowseZip")}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="insar-open-hyp3-pair-submit-btn"
+                      disabled={openingLocalHyp3Pair || !dinsarImportPath.trim()}
+                      onClick={() => void onOpenLocalHyp3DinsarPair(dinsarImportPath.trim())}
+                      className="eo-settings-btn-primary h-7 px-3 text-xs disabled:opacity-45"
+                    >
+                      {openingLocalHyp3Pair && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      <span>{t("panels.hyp3.openLocalHyp3PairSubmit")}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </main>
         ) : (

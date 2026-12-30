@@ -1,4 +1,7 @@
-import type { InsarMapOverlayLayer } from "./insarMapOverlay.ts";
+import {
+  getInsarOverlayCapabilities,
+  type InsarMapOverlayLayer,
+} from "./insarMapOverlay.ts";
 import {
   exportInsarQgisProject,
   type QgisExportResponse,
@@ -24,12 +27,9 @@ export function isLikelyAbsolutePath(path: string | null | undefined): boolean {
   return cleaned.startsWith("/") || /^[A-Za-z]:[\\/]/.test(cleaned);
 }
 
-function isSinglePairLocalLayer(layer: InsarMapOverlayLayer): boolean {
-  return (
-    layer.provenance.sourceKind === "rust_local" ||
-    layer.provenance.sourceKind === "local_burst_dinsar" ||
-    layer.unit === "mm"
-  );
+function isSinglePairLayer(layer: InsarMapOverlayLayer): boolean {
+  const caps = getInsarOverlayCapabilities(layer);
+  return caps.isSinglePair || layer.unit === "mm";
 }
 
 export function isNonDeformationAuxiliaryLayer(layer: InsarMapOverlayLayer): boolean {
@@ -37,7 +37,8 @@ export function isNonDeformationAuxiliaryLayer(layer: InsarMapOverlayLayer): boo
 }
 
 export function resolveInsarDeformationTifPath(layer: InsarMapOverlayLayer): string | null {
-  if (isNonDeformationAuxiliaryLayer(layer)) return null;
+  const caps = getInsarOverlayCapabilities(layer);
+  if (!caps.isHyp3Dinsar && isNonDeformationAuxiliaryLayer(layer)) return null;
   const explicit = stripWindowsVerbatimDiskPrefix(layer.deformationTifPath);
   if (explicit) return explicit;
   const activeFile = stripWindowsVerbatimDiskPrefix(layer.provenance.activeVelocityFile);
@@ -52,18 +53,26 @@ export function resolveInsarCoherenceTifPath(layer: InsarMapOverlayLayer): strin
   return cleaned || null;
 }
 
+export function resolveInsarWrappedPhaseTifPath(layer: InsarMapOverlayLayer): string | null {
+  const cleaned = stripWindowsVerbatimDiskPrefix(layer.wrappedPhaseTifPath);
+  return cleaned || null;
+}
+
 export function resolveInsarExportsDir(layer: InsarMapOverlayLayer): string | null {
-  const workspaceDir = stripWindowsVerbatimDiskPrefix(layer.workspaceDir);
+  const workspaceDir = stripWindowsVerbatimDiskPrefix(
+    layer.dinsarWorkspaceDir || layer.workspaceDir,
+  );
   if (!isLikelyAbsolutePath(workspaceDir)) return null;
   return joinPath(workspaceDir, "exports");
 }
 
 export function canExportInsarQgisBundle(layer: InsarMapOverlayLayer): boolean {
-  if (isNonDeformationAuxiliaryLayer(layer)) return false;
+  const caps = getInsarOverlayCapabilities(layer);
+  if (!caps.isHyp3Dinsar && isNonDeformationAuxiliaryLayer(layer)) return false;
   if (!resolveInsarExportsDir(layer)) return false;
   if (resolveInsarDeformationTifPath(layer)) return true;
   // MintPy velocity layers can materialize velocity.tif via insarMintpyExport on demand.
-  return !isSinglePairLocalLayer(layer);
+  return !isSinglePairLayer(layer);
 }
 
 export function resolveInsarSymmetricVmax(layer: InsarMapOverlayLayer): number {
@@ -74,13 +83,22 @@ export function resolveInsarSymmetricVmax(layer: InsarMapOverlayLayer): number {
   ) {
     return layer.vabsOverrideMmYr;
   }
+  const caps = getInsarOverlayCapabilities(layer);
+  if (
+    caps.isHyp3Dinsar &&
+    layer.dinsarStats?.display_vabs_mm != null &&
+    Number.isFinite(layer.dinsarStats.display_vabs_mm) &&
+    layer.dinsarStats.display_vabs_mm > 0
+  ) {
+    return layer.dinsarStats.display_vabs_mm;
+  }
   return Number.isFinite(layer.p98AbsMmYr) && layer.p98AbsMmYr > 0 ? layer.p98AbsMmYr : 20;
 }
 
 export function resolveInsarDeformationKind(
   layer: InsarMapOverlayLayer,
 ): "velocity_mm_yr" | "los_displacement_mm" {
-  return isSinglePairLocalLayer(layer) ? "los_displacement_mm" : "velocity_mm_yr";
+  return isSinglePairLayer(layer) ? "los_displacement_mm" : "velocity_mm_yr";
 }
 
 function sanitizeProjectSlug(raw: string): string {
@@ -100,7 +118,8 @@ export async function exportInsarQgisBundle(params: {
   mintpyExporter?: MintpyGeotiffExporter;
 }): Promise<QgisExportResponse> {
   const { layer, outputDir, invoker, mintpyExporter } = params;
-  if (isNonDeformationAuxiliaryLayer(layer)) {
+  const caps = getInsarOverlayCapabilities(layer);
+  if (!caps.isHyp3Dinsar && isNonDeformationAuxiliaryLayer(layer)) {
     throw new Error(
       "QGIS deformation export is only supported for velocity or LOS displacement layers.",
     );
@@ -117,7 +136,7 @@ export async function exportInsarQgisBundle(params: {
 
   const projectSlug = sanitizeProjectSlug(layer.stackId || layer.title || layer.id);
   let deformationTif = resolveInsarDeformationTifPath(layer);
-  if (!deformationTif && !isSinglePairLocalLayer(layer)) {
+  if (!deformationTif && !isSinglePairLayer(layer)) {
     const targetGeoTiff = joinPath(resolvedOutDir, `${projectSlug}_velocity.tif`);
     const exported = await (mintpyExporter ?? insarMintpyExport)({
       workspace_dir: stripWindowsVerbatimDiskPrefix(layer.workspaceDir),
@@ -137,12 +156,25 @@ export async function exportInsarQgisBundle(params: {
   }
 
   const hasValidAsymmetricBounds =
+    !isNonDeformationAuxiliaryLayer(layer) &&
     layer.stretchMode === "asymmetric" &&
     typeof layer.vminMmYr === "number" &&
     Number.isFinite(layer.vminMmYr) &&
     typeof layer.vmaxMmYr === "number" &&
     Number.isFinite(layer.vmaxMmYr) &&
     layer.vminMmYr < layer.vmaxMmYr;
+
+  const wrappedPhaseTif = resolveInsarWrappedPhaseTifPath(layer);
+  const resolvedDeformationColormap =
+    caps.isHyp3Dinsar && isNonDeformationAuxiliaryLayer(layer)
+      ? "vik"
+      : layer.colormap;
+  const wrappedPhaseColormap =
+    wrappedPhaseTif
+      ? layer.layerKind === "wrapped_phase" && layer.colormap
+        ? layer.colormap
+        : "romaO"
+      : undefined;
 
   return exportInsarQgisProject(
     {
@@ -151,7 +183,7 @@ export async function exportInsarQgisBundle(params: {
       output_dir: resolvedOutDir,
       deformation_tif: normalizedDeformationTif,
       deformation_kind: resolveInsarDeformationKind(layer),
-      ...(layer.colormap ? { colormap_id: layer.colormap } : {}),
+      ...(resolvedDeformationColormap ? { colormap_id: resolvedDeformationColormap } : {}),
       ...(hasValidAsymmetricBounds
         ? {
             deformation_v_min: layer.vminMmYr!,
@@ -161,6 +193,12 @@ export async function exportInsarQgisBundle(params: {
             deformation_v_max: resolveInsarSymmetricVmax(layer),
           }),
       coherence_tif: resolveInsarCoherenceTifPath(layer) ?? undefined,
+      ...(wrappedPhaseTif
+        ? {
+            wrapped_phase_tif: wrappedPhaseTif,
+            wrapped_phase_colormap_id: wrappedPhaseColormap,
+          }
+        : {}),
       reference_lat_lon:
         layer.referenceLat != null && layer.referenceLon != null
           ? [layer.referenceLat, layer.referenceLon]

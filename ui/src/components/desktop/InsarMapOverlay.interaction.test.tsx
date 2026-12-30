@@ -16,8 +16,14 @@ import {
 import {
   buildInsarMapOverlayFromLocalBurst,
   createInsarMapGenerationTracker,
+  getInsarOverlayCapabilities,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
+import {
+  buildHyp3DinsarOverlayLayer,
+  type Hyp3DinsarPairResult,
+  type Hyp3DinsarPixelQueryResult,
+} from "@/shell/api/insarDinsar";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
 
 const SAMPLE_LAYER: InsarMapOverlayLayer = {
@@ -600,21 +606,31 @@ test("Slice-2A M-1 & M-2: rust_local MintPy IPC guards, 2.0 mm / 1.0 rad colorba
     cleanup();
   }
 
-  // 3) DesktopWorkbench blocks MintPy pixel-query and ref-apply IPC on rust_local overlays.
+  // 3) DesktopWorkbench uses getInsarOverlayCapabilities to block MintPy IPC on rust_local while routing hyp3_dinsar cleanly.
   const desktopSrc = fs.readFileSync(
     path.resolve(process.cwd(), "src/components/desktop/DesktopWorkbench.tsx"),
     "utf8",
   );
-  assert.ok(desktopSrc.includes('setInsarMapInspectMode(isSinglePairLocal ? "off" : "query")'));
+  assert.ok(desktopSrc.includes('setInsarMapInspectMode(caps.supportsPixelQuery ? "query" : "off")'));
   const queryIdx = desktopSrc.indexOf("const queryInsarMapPixel = useCallback");
-  const querySlice = desktopSrc.slice(queryIdx, queryIdx + 500);
-  assert.ok(querySlice.includes('layer.provenance.sourceKind === "rust_local"'));
+  const querySlice = desktopSrc.slice(queryIdx, queryIdx + 650);
+  assert.ok(querySlice.includes("getInsarOverlayCapabilities(layer)"));
+  assert.ok(querySlice.includes("if (!caps.supportsPixelQuery)"));
+  assert.ok(querySlice.includes("insarDinsarQueryPixel"));
   const clickIdx = desktopSrc.indexOf("const handleInsarMapInspectClick = useCallback");
-  const clickSlice = desktopSrc.slice(clickIdx, clickIdx + 400);
-  assert.ok(clickSlice.includes('insarMapOverlay.provenance.sourceKind === "rust_local"'));
+  const clickSlice = desktopSrc.slice(clickIdx, clickIdx + 450);
+  assert.ok(clickSlice.includes("getInsarOverlayCapabilities(insarMapOverlay)"));
+  assert.ok(clickSlice.includes("if (!caps.supportsPixelQuery)"));
   const applyIdx = desktopSrc.indexOf("const handleInsarMapApplyFullRef = useCallback");
-  const applySlice = desktopSrc.slice(applyIdx, applyIdx + 400);
-  assert.ok(applySlice.includes('insarMapOverlay.provenance.sourceKind === "rust_local"'));
+  const applySlice = desktopSrc.slice(applyIdx, applyIdx + 500);
+  assert.ok(applySlice.includes("getInsarOverlayCapabilities(insarMapOverlay)"));
+  assert.ok(applySlice.includes("if (!caps.supportsRefRepick)"));
+
+  // Capability matrix sanity across all source kinds
+  assert.equal(getInsarOverlayCapabilities({ ...SAMPLE_LAYER, provenance: { ...SAMPLE_LAYER.provenance, sourceKind: "rust_local" } }).supportsPixelQuery, false);
+  assert.equal(getInsarOverlayCapabilities({ ...SAMPLE_LAYER, provenance: { ...SAMPLE_LAYER.provenance, sourceKind: "hyp3_dinsar" } }).supportsPixelQuery, true);
+  assert.equal(getInsarOverlayCapabilities({ ...SAMPLE_LAYER, provenance: { ...SAMPLE_LAYER.provenance, sourceKind: "hyp3_dinsar" } }).supportsTimeSeriesChart, false);
+  assert.equal(getInsarOverlayCapabilities(SAMPLE_LAYER).supportsTimeSeriesChart, true);
 });
 
 test("MintPy velocity map HUD heading preserves exact InSAR casing without uppercase transform", () => {
@@ -1212,6 +1228,171 @@ test("Carbon R1 P2-1: QGIS export card displays asymmetric [vmin, vmax] range in
     );
     assert.ok(metaText.includes("[-80.0, -10.0]"), `expected [-80.0, -10.0], got: ${metaText}`);
     assert.equal(metaText.includes("±-"), false, `must never render ±-, got: ${metaText}`);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+const SAMPLE_HYP3_DINSAR_RESULT: Hyp3DinsarPairResult = {
+  pair_id: "S1AA_20250101T001100_20250113T001100_VVP012_INT80_G_ueF_dingri",
+  workspace_dir: "/tmp/dinsar_dingri",
+  manifest_path: "/tmp/dinsar_dingri/dinsar_pair_manifest.json",
+  source_kind: "hyp3_dinsar",
+  active_layer_kind: "los_displacement",
+  colormap: "vik",
+  unit: "mm",
+  wrapped_source: "native_wrapped_tif",
+  fringe_scale: 1.0,
+  fringe_mm: 27.73288,
+  wavelength_mm: 55.465763,
+  applied_min_coherence: 0.25,
+  applied_water_mask: true,
+  overlay_png_path: "/tmp/dinsar_dingri/los_displacement_3857.png",
+  overlay_data_url: "data:image/png;base64,AAAA",
+  los_displacement_tif: "/tmp/dinsar_dingri/los_displacement_mm.tif",
+  wrapped_phase_tif: "/tmp/dinsar_dingri/wrapped_phase_rad.tif",
+  coherence_tif: "/tmp/dinsar_dingri/coherence.tif",
+  dem_tif: "/tmp/dinsar_dingri/dem.tif",
+  bounds_wgs84: [87.0, 28.1, 87.9, 29.1],
+  corners_wgs84: [
+    [87.0, 29.1],
+    [87.9, 29.1],
+    [87.9, 28.1],
+    [87.0, 28.1],
+  ],
+  width: 1200,
+  height: 900,
+  reference_lat: 28.51,
+  reference_lon: 87.62,
+  reference_row: 123,
+  reference_col: 456,
+  reference_date: "2025-01-01",
+  secondary_date: "2025-01-13",
+  pass_direction: "DESCENDING",
+  baseline_m: 42.5,
+  resolution_m: 80.0,
+  stats: {
+    min_mm: -1062.4,
+    max_mm: 758.2,
+    mean_mm: -18.5,
+    p2_mm: -412.0,
+    p98_mm: 288.0,
+    display_vabs_mm: 420.0,
+    median_coherence: 0.78,
+    valid_pixels: 540210,
+    total_pixels: 812000,
+    valid_ratio: 0.665,
+  },
+  alignment: {
+    rms_m: 0.12,
+    tested_pts: 25,
+    exact_roundtrip: 25,
+  },
+};
+
+const SAMPLE_DINSAR_PIXEL: Hyp3DinsarPixelQueryResult = {
+  status: "ok",
+  lat: 28.6012,
+  lon: 87.3815,
+  row: 341,
+  col: 512,
+  los_displacement_mm: -842.35,
+  unwrapped_phase_rad: 190.84,
+  wrapped_phase_rad: 2.34,
+  coherence: 0.812,
+  dem_m: 4312.5,
+  masked: false,
+  reference_lat: 28.51,
+  reference_lon: 87.62,
+};
+
+test("hyp3_dinsar overlay renders HyP3 D-InSAR badge, layer switcher, display controls, fringe scale, and single-pair pixel readout while hiding MintPy time-series SVG", () => {
+  const layer = buildHyp3DinsarOverlayLayer(SAMPLE_HYP3_DINSAR_RESULT);
+  const displayPatches: Array<Record<string, unknown>> = [];
+  const refApplies: Array<[number, number]> = [];
+  let inspectMode: "off" | "query" | "pick_reference" = "query";
+
+  const view = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer,
+      providerCrs: "WGS84",
+      inspectMode,
+      pixelData: null,
+      dinsarPixelData: SAMPLE_DINSAR_PIXEL,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+      onChangeInspectMode: (m) => {
+        inspectMode = m;
+      },
+      onChangeDisplayOptions: (patch) => {
+        displayPatches.push(patch as Record<string, unknown>);
+      },
+      onApplyReferenceToFullMap: (lat, lon) => {
+        refApplies.push([lat, lon]);
+      },
+    }),
+  );
+
+  try {
+    // Badge must say "HyP3 · D-InSAR" (never "Rust L2 · TOPS D-InSAR")
+    const badge = view.getByTestId("insar-map-engine-badge");
+    assert.equal(badge.textContent?.trim(), "HyP3 · D-InSAR");
+
+    // Layer switcher (LOS / Fringes / Coherence)
+    assert.ok(view.queryByTestId("insar-dinsar-layer-switcher") !== null);
+    fireEvent.click(view.getByTestId("insar-dinsar-layer-wrapped_phase"));
+    fireEvent.click(view.getByTestId("insar-dinsar-layer-coherence"));
+    fireEvent.click(view.getByTestId("insar-dinsar-layer-los_displacement"));
+    assert.deepEqual(
+      displayPatches.slice(0, 3).map((p) => p.layerKind),
+      ["wrapped_phase", "coherence", "los_displacement"],
+    );
+
+    // Coherence mask, water mask, and fringe scale controls
+    fireEvent.click(view.getByTestId("insar-dinsar-coh-0.4"));
+    assert.equal(displayPatches[displayPatches.length - 1].minSpatialCoh, 0.4);
+
+    fireEvent.click(view.getByTestId("insar-dinsar-water-mask-toggle"));
+    assert.equal(displayPatches[displayPatches.length - 1].applyWaterMask, false);
+
+    fireEvent.click(view.getByTestId("insar-dinsar-fringe-scale-0.25"));
+    assert.equal(displayPatches[displayPatches.length - 1].fringeScale, 0.25);
+
+    fireEvent.click(view.getByTestId("insar-dinsar-fringe-scale-0.5"));
+    assert.equal(displayPatches[displayPatches.length - 1].fringeScale, 0.5);
+
+    // Single-Pair Pixel Readout Card shows all 6 metrics and honestly hides MintPy SVG chart
+    assert.ok(view.queryByTestId("insar-dinsar-pixel-card") !== null);
+    assert.ok(view.getByTestId("insar-dinsar-pixel-los").textContent?.includes("-842.35"));
+    assert.ok(view.getByTestId("insar-dinsar-pixel-unw").textContent?.includes("190.84"));
+    assert.ok(view.getByTestId("insar-dinsar-pixel-wrap").textContent?.includes("2.34"));
+    assert.ok(view.getByTestId("insar-dinsar-pixel-coh").textContent?.includes("0.812"));
+    assert.ok(view.getByTestId("insar-dinsar-pixel-dem").textContent?.includes("4312.5"));
+    assert.ok(view.getByTestId("insar-dinsar-pixel-latlon").textContent?.includes("28.6012"));
+    assert.ok(view.queryByTestId("insar-map-pixel-timeseries-svg") === null);
+    assert.ok(view.queryByTestId("insar-map-fit-linear-btn") === null);
+
+    // Interactive Ref ★ re-zeroing
+    fireEvent.click(view.getByTestId("insar-dinsar-apply-ref-btn"));
+    assert.deepEqual(refApplies, [[28.6012, 87.3815]]);
+
+    fireEvent.click(view.getByTestId("insar-map-pick-ref-btn"));
+    assert.equal(inspectMode, "pick_reference");
+
+    // Marker GeoJSON includes both Ref ★ and single-pair queried pixel
+    const markers = buildInsarOverlayMarkerGeoJson(layer, null, SAMPLE_DINSAR_PIXEL) as {
+      features: Array<{ properties: { kind: string } }>;
+    };
+    assert.ok(markers !== null);
+    assert.equal(markers.features.length, 2);
+    assert.deepEqual(
+      markers.features.map((f) => f.properties.kind),
+      ["insar_reference", "insar_pixel"],
+    );
   } finally {
     view.unmount();
     cleanup();

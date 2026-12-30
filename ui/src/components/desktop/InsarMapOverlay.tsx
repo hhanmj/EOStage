@@ -29,9 +29,15 @@ import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import type { MapProviderCrs } from "@/lib/mapProviderGeometry";
 import {
   formatInsarMetricNumber,
+  getInsarOverlayCapabilities,
   type InsarMapInspectMode,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
+import type {
+  Hyp3DinsarLayerKind,
+  Hyp3DinsarPixelQueryResult,
+} from "@/shell/api/insarDinsar";
+import { SpSelect } from "@/components/ui/SpSelect";
 import {
   canExportInsarQgisBundle,
   exportInsarQgisBundle,
@@ -43,6 +49,7 @@ import {
   buildMintpyTimeSeriesGeometry,
   computeAsymmetricZeroPct,
   getColormapPolarityInfo,
+  getDinsarColormapGradient,
   getVelocityColormapGradient,
   isValidAsymmetricRange,
   MINTPY_PLOT_COLORS,
@@ -106,10 +113,23 @@ export const INSAR_MARKER_LABEL_STYLE: GlobeExternalVectorLabelStyle = {
  * Clean declarative overlay binding passed into `WorkbenchMap` so InSAR state
  * stays self-contained across MapLibre 2D flat and 3D globe projections.
  */
+export interface InsarMapOverlayDisplayPatch {
+  colormap?: InsarVelocityColormap;
+  minSpatialCoh?: number;
+  vabsOverrideMmYr?: number | null;
+  stretchMode?: InsarStretchMode;
+  vminOverrideMmYr?: number | null;
+  vmaxOverrideMmYr?: number | null;
+  layerKind?: Hyp3DinsarLayerKind;
+  applyWaterMask?: boolean;
+  fringeScale?: number;
+}
+
 export interface InsarMapOverlayBinding {
   layer: InsarMapOverlayLayer;
   inspectMode: InsarMapInspectMode;
   pixelData: MintpyPixelData | null;
+  dinsarPixelData?: Hyp3DinsarPixelQueryResult | null;
   queryingPixel: boolean;
   inspectError: string | null;
   compareReferenceLalo: string | null;
@@ -122,14 +142,7 @@ export interface InsarMapOverlayBinding {
   onChangeInspectMode?: (mode: InsarMapInspectMode) => void;
   onRemoveLayer?: () => void;
   onChangeFitModel?: (model: "linear" | "linear_seasonal") => void;
-  onChangeDisplayOptions?: (patch: {
-    colormap?: InsarVelocityColormap;
-    minSpatialCoh?: number;
-    vabsOverrideMmYr?: number | null;
-    stretchMode?: InsarStretchMode;
-    vminOverrideMmYr?: number | null;
-    vmaxOverrideMmYr?: number | null;
-  }) => void;
+  onChangeDisplayOptions?: (patch: InsarMapOverlayDisplayPatch) => void;
   onSetCompareReference?: (lat: number, lon: number) => void;
   onApplyReferenceToFullMap?: (lat: number, lon: number) => void;
   onResetReference?: () => void;
@@ -143,6 +156,7 @@ export interface InsarMapOverlayBinding {
 export function buildInsarOverlayMarkerGeoJson(
   layer: InsarMapOverlayLayer | null,
   pixelData: MintpyPixelData | null,
+  dinsarPixelData?: Hyp3DinsarPixelQueryResult | null,
 ): Record<string, unknown> | null {
   if (!layer || !layer.visible) return null;
   const features: Array<Record<string, unknown>> = [];
@@ -150,11 +164,15 @@ export function buildInsarOverlayMarkerGeoJson(
   const activeRefLat =
     pixelData?.status === "ok" && pixelData.compare_reference_applied && pixelData.reference_lat != null
       ? pixelData.reference_lat
-      : layer.referenceLat;
+      : dinsarPixelData?.status === "ok" && dinsarPixelData.reference_lat != null
+        ? dinsarPixelData.reference_lat
+        : layer.referenceLat;
   const activeRefLon =
     pixelData?.status === "ok" && pixelData.compare_reference_applied && pixelData.reference_lon != null
       ? pixelData.reference_lon
-      : layer.referenceLon;
+      : dinsarPixelData?.status === "ok" && dinsarPixelData.reference_lon != null
+        ? dinsarPixelData.reference_lon
+        : layer.referenceLon;
   if (
     activeRefLat != null &&
     activeRefLon != null &&
@@ -168,17 +186,28 @@ export function buildInsarOverlayMarkerGeoJson(
     });
   }
 
+  const activePixelLat =
+    pixelData && pixelData.status !== "out_of_bounds"
+      ? pixelData.lat
+      : dinsarPixelData && dinsarPixelData.status !== "out_of_bounds"
+        ? dinsarPixelData.lat
+        : null;
+  const activePixelLon =
+    pixelData && pixelData.status !== "out_of_bounds"
+      ? pixelData.lon
+      : dinsarPixelData && dinsarPixelData.status !== "out_of_bounds"
+        ? dinsarPixelData.lon
+        : null;
+
   if (
-    pixelData &&
-    pixelData.status !== "out_of_bounds" &&
-    pixelData.lat != null &&
-    pixelData.lon != null &&
-    Number.isFinite(pixelData.lat) &&
-    Number.isFinite(pixelData.lon)
+    activePixelLat != null &&
+    activePixelLon != null &&
+    Number.isFinite(activePixelLat) &&
+    Number.isFinite(activePixelLon)
   ) {
     features.push({
       type: "Feature",
-      geometry: { type: "Point", coordinates: [pixelData.lon, pixelData.lat] },
+      geometry: { type: "Point", coordinates: [activePixelLon, activePixelLat] },
       properties: { kind: "insar_pixel", label: "Pixel" },
     });
   }
@@ -200,6 +229,7 @@ export interface InsarMapHudAndInspectorProps {
     | void;
   inspectMode: InsarMapInspectMode;
   pixelData: MintpyPixelData | null;
+  dinsarPixelData?: Hyp3DinsarPixelQueryResult | null;
   queryingPixel: boolean;
   inspectError: string | null;
   compareReferenceLalo: string | null;
@@ -217,14 +247,7 @@ export interface InsarMapHudAndInspectorProps {
   onChangeInspectMode?: (mode: InsarMapInspectMode) => void;
   onRemoveLayer?: () => void;
   onChangeFitModel?: (model: "linear" | "linear_seasonal") => void;
-  onChangeDisplayOptions?: (patch: {
-    colormap?: InsarVelocityColormap;
-    minSpatialCoh?: number;
-    vabsOverrideMmYr?: number | null;
-    stretchMode?: InsarStretchMode;
-    vminOverrideMmYr?: number | null;
-    vmaxOverrideMmYr?: number | null;
-  }) => void;
+  onChangeDisplayOptions?: (patch: InsarMapOverlayDisplayPatch) => void;
   onSetCompareReference?: (lat: number, lon: number) => void;
   onApplyReferenceToFullMap?: (lat: number, lon: number) => void;
   onResetReference?: () => void;
@@ -235,6 +258,8 @@ function sourceDisplayLabel(kind: string, t: (key: any) => string): string {
   switch (kind) {
     case "hyp3":
       return t("panels.hyp3.manifestSourceHyp3");
+    case "hyp3_dinsar":
+      return t("panels.hyp3.manifestSourceHyp3Dinsar");
     case "local_dir":
       return t("panels.hyp3.manifestSourceLocal");
     case "licsar":
@@ -271,6 +296,7 @@ export function InsarMapHudAndInspector({
   onRevealExportPath,
   inspectMode,
   pixelData,
+  dinsarPixelData = null,
   queryingPixel,
   inspectError,
   compareReferenceLalo,
@@ -362,14 +388,29 @@ export function InsarMapHudAndInspector({
 
   const p98 = layer.p98AbsMmYr;
   const prov = layer.provenance;
-  const isSinglePairLocal =
-    prov.sourceKind === "rust_local" ||
-    prov.sourceKind === "local_burst_dinsar" ||
-    layer.unit === "mm";
+  const caps = getInsarOverlayCapabilities(layer);
+  const isHyp3Dinsar = caps.isHyp3Dinsar;
+  const isLocalBurst = caps.isLocalBurstDinsar;
+  const activeDinsarLayerKind: Hyp3DinsarLayerKind =
+    layer.dinsarActiveLayerKind === "wrapped_phase" ||
+    layer.dinsarActiveLayerKind === "coherence"
+      ? layer.dinsarActiveLayerKind
+      : layer.layerKind === "wrapped_phase" || layer.layerKind === "coherence"
+        ? layer.layerKind
+        : "los_displacement";
   const showInspector =
-    !isSinglePairLocal && Boolean(queryingPixel || inspectError || pixelData);
+    caps.supportsPixelQuery &&
+    Boolean(
+      queryingPixel ||
+        inspectError ||
+        (caps.supportsTimeSeriesChart ? pixelData : dinsarPixelData),
+    );
   const seriesGeo =
-    pixelData && pixelData.status === "ok" && pixelData.dates && pixelData.corrected_mm
+    caps.supportsTimeSeriesChart &&
+    pixelData &&
+    pixelData.status === "ok" &&
+    pixelData.dates &&
+    pixelData.corrected_mm
       ? buildMintpyTimeSeriesGeometry(
           {
             dates: pixelData.dates,
@@ -387,16 +428,37 @@ export function InsarMapHudAndInspector({
   const dstCrsLabel = providerCrs === "GCJ-02" ? "EPSG:3857/GCJ-02" : layer.overlayCrs;
   const cleanTitle = layer.title.replace(/\s*·\s*$/, "");
 
-  const resolvedColormap = normalizeVelocityColormap(layer.colormap);
-  const polarityInfo = getColormapPolarityInfo(resolvedColormap);
+  const rawDinsarColormap =
+    layer.colormap?.trim() ||
+    (activeDinsarLayerKind === "wrapped_phase"
+      ? "romaO"
+      : activeDinsarLayerKind === "coherence"
+        ? "grayC"
+        : "vik");
+  const resolvedColormap = isHyp3Dinsar
+    ? rawDinsarColormap
+    : normalizeVelocityColormap(layer.colormap);
+  const polarityInfo = getColormapPolarityInfo(
+    rawDinsarColormap === "grayC" || rawDinsarColormap === "classic_fringe"
+      ? "roma"
+      : resolvedColormap,
+  );
   const useAsymmetric =
+    !isHyp3Dinsar &&
     layer.stretchMode === "asymmetric" &&
     isValidAsymmetricRange(layer.vminMmYr, layer.vmaxMmYr);
   const zeroPct = useAsymmetric
     ? computeAsymmetricZeroPct(layer.vminMmYr, layer.vmaxMmYr)
     : null;
-  const colorbarGradient =
-    layer.layerKind === "wrapped_phase"
+  const colorbarGradient = isHyp3Dinsar
+    ? getDinsarColormapGradient(
+        rawDinsarColormap,
+        activeDinsarLayerKind,
+        useAsymmetric
+          ? { mode: "asymmetric", vmin: layer.vminMmYr, vmax: layer.vmaxMmYr }
+          : undefined,
+      )
+    : layer.layerKind === "wrapped_phase"
       ? ROMAO_LEGEND_GRADIENT
       : layer.layerKind === "coherence"
         ? OSLO_LEGEND_GRADIENT
@@ -406,6 +468,32 @@ export function InsarMapHudAndInspector({
               ? { mode: "asymmetric", vmin: layer.vminMmYr, vmax: layer.vmaxMmYr }
               : undefined,
           );
+
+  const dinsarFringeMm =
+    typeof layer.fringeMm === "number" && Number.isFinite(layer.fringeMm) && layer.fringeMm > 0
+      ? layer.fringeMm
+      : 27.73288 / (layer.fringeScale && layer.fringeScale > 0 ? layer.fringeScale : 1.0);
+  const dinsarFringeScale =
+    typeof layer.fringeScale === "number" && Number.isFinite(layer.fringeScale)
+      ? layer.fringeScale
+      : 1.0;
+  const dinsarMinCoh =
+    typeof layer.dinsarMinCoherence === "number" && Number.isFinite(layer.dinsarMinCoherence)
+      ? layer.dinsarMinCoherence
+      : typeof layer.minSpatialCoh === "number" && Number.isFinite(layer.minSpatialCoh)
+        ? layer.minSpatialCoh
+        : 0.25;
+  const dinsarWaterMask = layer.dinsarApplyWaterMask ?? true;
+
+  const dinsarColormapOptions = [
+    { value: "vik", label: "vik" },
+    { value: "roma", label: "roma" },
+    { value: "romaO", label: "romaO" },
+    { value: "bamO", label: "bamO" },
+    { value: "grayC", label: "grayC" },
+    { value: "batlow", label: "batlow" },
+    { value: "classic_fringe", label: t("panels.hyp3.dinsarColormapClassicFringe") },
+  ];
 
   const miniTickMin =
     layer.layerKind === "wrapped_phase"
@@ -437,10 +525,14 @@ export function InsarMapHudAndInspector({
       <div className="flex items-center justify-between gap-2 border-b border-sp-line pb-2">
         <div className="flex items-center gap-1.5 font-semibold text-sp-text min-w-0">
           <Crosshair className="h-3.5 w-3.5 text-sp-accent shrink-0" />
-          <span className="truncate">{t("panels.hyp3.mapInspectorTitle")}</span>
+          <span className="truncate">
+            {isHyp3Dinsar
+              ? t("panels.hyp3.dinsarInspectorTitle")
+              : t("panels.hyp3.mapInspectorTitle")}
+          </span>
         </div>
         <div className="flex items-center gap-1 shrink-0">
-          {pixelData?.status === "ok" && (
+          {caps.supportsTimeSeriesChart && pixelData?.status === "ok" && (
             <div
               role="tablist"
               aria-label={t("panels.hyp3.mapInspectorTitle")}
@@ -505,7 +597,9 @@ export function InsarMapHudAndInspector({
         </div>
       )}
 
-      {!queryingPixel && pixelData?.status === "out_of_bounds" && (
+      {!queryingPixel &&
+        ((caps.supportsTimeSeriesChart && pixelData?.status === "out_of_bounds") ||
+          (isHyp3Dinsar && dinsarPixelData?.status === "out_of_bounds")) && (
         <div
           data-testid="insar-map-query-oob"
           className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2.5 py-2 text-sp-warning-text"
@@ -514,19 +608,119 @@ export function InsarMapHudAndInspector({
         </div>
       )}
 
-      {!queryingPixel && pixelData?.status === "masked_nodata" && (
+      {!queryingPixel &&
+        ((caps.supportsTimeSeriesChart && pixelData?.status === "masked_nodata") ||
+          (isHyp3Dinsar && dinsarPixelData?.status === "masked_nodata")) && (
         <div
           data-testid="insar-map-query-masked"
           className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2.5 py-2 text-sp-warning-text"
         >
           {t("panels.hyp3.mapMaskedNotice")}
-          {pixelData.row != null && pixelData.col != null
-            ? ` (${pixelData.row}, ${pixelData.col})`
-            : ""}
+          {(() => {
+            const row = isHyp3Dinsar ? dinsarPixelData?.row : pixelData?.row;
+            const col = isHyp3Dinsar ? dinsarPixelData?.col : pixelData?.col;
+            return row != null && col != null ? ` (${row}, ${col})` : "";
+          })()}
         </div>
       )}
 
-      {pixelData && pixelData.status === "ok" && (
+      {isHyp3Dinsar && dinsarPixelData && dinsarPixelData.status === "ok" && (
+        <div data-testid="insar-dinsar-pixel-card" className="space-y-2">
+          <div className="grid grid-cols-2 gap-1.5 tabular-nums">
+            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+              <div className="text-xs text-sp-text-muted">{t("panels.hyp3.dinsarPixelLos")}</div>
+              <div
+                data-testid="insar-dinsar-pixel-los"
+                className="font-mono font-semibold text-sp-text"
+              >
+                {formatInsarMetricNumber(dinsarPixelData.los_displacement_mm, 2)} mm
+              </div>
+            </div>
+            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+              <div className="text-xs text-sp-text-muted">
+                {t("panels.hyp3.dinsarPixelUnwrapped")}
+              </div>
+              <div
+                data-testid="insar-dinsar-pixel-unw"
+                className="font-mono font-semibold text-sp-text"
+              >
+                {formatInsarMetricNumber(dinsarPixelData.unwrapped_phase_rad, 2)} rad
+              </div>
+            </div>
+            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+              <div className="text-xs text-sp-text-muted">
+                {t("panels.hyp3.dinsarPixelWrapped")}
+              </div>
+              <div
+                data-testid="insar-dinsar-pixel-wrap"
+                className="font-mono font-semibold text-sp-text"
+              >
+                {formatInsarMetricNumber(dinsarPixelData.wrapped_phase_rad, 2)} rad
+              </div>
+            </div>
+            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+              <div className="text-xs text-sp-text-muted">
+                {t("panels.hyp3.dinsarPixelCoherence")}
+              </div>
+              <div
+                data-testid="insar-dinsar-pixel-coh"
+                className="font-mono font-semibold text-sp-text"
+              >
+                {formatInsarMetricNumber(dinsarPixelData.coherence, 3)}
+              </div>
+            </div>
+            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+              <div className="text-xs text-sp-text-muted">{t("panels.hyp3.dinsarPixelDem")}</div>
+              <div
+                data-testid="insar-dinsar-pixel-dem"
+                className="font-mono font-semibold text-sp-text"
+              >
+                {dinsarPixelData.dem_m != null && Number.isFinite(dinsarPixelData.dem_m)
+                  ? `${formatInsarMetricNumber(dinsarPixelData.dem_m, 1)} m`
+                  : "—"}
+              </div>
+            </div>
+            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+              <div className="text-xs text-sp-text-muted">
+                {t("panels.hyp3.dinsarPixelLatLon")}
+              </div>
+              <div
+                data-testid="insar-dinsar-pixel-latlon"
+                className="font-mono font-semibold text-sp-text truncate"
+              >
+                {dinsarPixelData.lat.toFixed(4)}, {dinsarPixelData.lon.toFixed(4)}
+              </div>
+            </div>
+          </div>
+
+          {onApplyReferenceToFullMap && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <button
+                type="button"
+                data-testid="insar-dinsar-apply-ref-btn"
+                disabled={applyingFullRef}
+                onClick={() =>
+                  onApplyReferenceToFullMap(dinsarPixelData.lat, dinsarPixelData.lon)
+                }
+                className="eo-settings-btn-primary h-7 px-2.5 text-xs whitespace-nowrap disabled:opacity-45"
+              >
+                {applyingFullRef ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <GeodeticRefLockIcon className="h-3 w-3" />
+                )}
+                <span>
+                  {applyingFullRef
+                    ? t("panels.hyp3.mapApplyingFullRefBtn")
+                    : t("panels.hyp3.dinsarApplyRefBtn")}
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {caps.supportsTimeSeriesChart && pixelData && pixelData.status === "ok" && (
         <div className="space-y-2">
           {pixelData.compare_reference_applied && (
             <div
@@ -731,10 +925,12 @@ export function InsarMapHudAndInspector({
       collapsedClassName="w-auto max-w-full text-xs"
       belowCard={cardCollapsed ? null : inspectorNode}
       headerLeading={
-        isSinglePairLocal ? (
+        isLocalBurst || isHyp3Dinsar ? (
           <div className="flex flex-col gap-0.5 min-w-0">
             <span className="text-xs font-semibold tracking-wide text-sp-accent shrink-0">
-              {t("panels.hyp3.mapLayerHeadingLocal")}
+              {isHyp3Dinsar
+                ? t("panels.hyp3.mapLayerHeadingDinsar")
+                : t("panels.hyp3.mapLayerHeadingLocal")}
             </span>
             <span className="font-semibold text-sp-text leading-snug break-words" title={layer.title}>
               {cleanTitle}
@@ -875,16 +1071,19 @@ export function InsarMapHudAndInspector({
             {sourceDisplayLabel(prov.sourceKind, t)}
           </span>
           <span
+            data-testid="insar-map-engine-badge"
             className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono whitespace-nowrap truncate max-w-full"
             title={
-              isSinglePairLocal
+              isLocalBurst || isHyp3Dinsar
                 ? `${prov.engine} · ${prov.algorithm}`
                 : `${prov.engine}${prov.engineVersion ? ` ${prov.engineVersion}` : ""} · ${prov.algorithm}`
             }
           >
-            {isSinglePairLocal
+            {isLocalBurst
               ? "Rust L2 · TOPS D-InSAR"
-              : `${prov.engine}${prov.engineVersion ? ` ${prov.engineVersion}` : ""} · ${prov.algorithm}`}
+              : isHyp3Dinsar
+                ? "HyP3 · D-InSAR"
+                : `${prov.engine}${prov.engineVersion ? ` ${prov.engineVersion}` : ""} · ${prov.algorithm}`}
           </span>
           {prov.timeseriesBaseSha8 && (
             <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono whitespace-nowrap shrink-0">
@@ -914,6 +1113,52 @@ export function InsarMapHudAndInspector({
             className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2 py-1 text-xs text-sp-warning-text leading-snug"
           >
             {t("panels.hyp3.mapGcjNotice")}
+          </div>
+        )}
+
+        {/* HyP3 Single-Pair D-InSAR Sub-Layer Switcher */}
+        {isHyp3Dinsar && onChangeDisplayOptions && (
+          <div
+            role="tablist"
+            data-testid="insar-dinsar-layer-switcher"
+            aria-label={t("panels.hyp3.mapLayerHeadingDinsar")}
+            className="eo-segmented-track w-full"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeDinsarLayerKind === "los_displacement"}
+              data-active={activeDinsarLayerKind === "los_displacement"}
+              data-testid="insar-dinsar-layer-los_displacement"
+              onClick={() => onChangeDisplayOptions({ layerKind: "los_displacement" })}
+              className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
+            >
+              {t("panels.hyp3.dinsarLayerLos")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeDinsarLayerKind === "wrapped_phase"}
+              data-active={activeDinsarLayerKind === "wrapped_phase"}
+              data-testid="insar-dinsar-layer-wrapped_phase"
+              onClick={() => onChangeDisplayOptions({ layerKind: "wrapped_phase" })}
+              className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
+            >
+              {t("panels.hyp3.dinsarLayerWrapped", {
+                fringe: dinsarFringeMm.toFixed(1),
+              })}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeDinsarLayerKind === "coherence"}
+              data-active={activeDinsarLayerKind === "coherence"}
+              data-testid="insar-dinsar-layer-coherence"
+              onClick={() => onChangeDisplayOptions({ layerKind: "coherence" })}
+              className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
+            >
+              {t("panels.hyp3.dinsarLayerCoherence")}
+            </button>
           </div>
         )}
 
@@ -995,7 +1240,7 @@ export function InsarMapHudAndInspector({
                   <span>+{p98.toFixed(1)}</span>
                 </div>
               )}
-              {!isSinglePairLocal && (() => {
+              {!caps.isSinglePair && (() => {
                 const negKey = polarityInfo.negativeColorKey;
                 const posKey = polarityInfo.positiveColorKey;
                 const negLabel =
@@ -1047,7 +1292,146 @@ export function InsarMapHudAndInspector({
               })()}
             </>
           )}
-          {!isSinglePairLocal && onChangeDisplayOptions && (
+          {isHyp3Dinsar && onChangeDisplayOptions && (
+            <div
+              data-testid="insar-map-display-controls"
+              className="space-y-2 pt-1 text-xs"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="min-w-[130px] flex-1">
+                  <SpSelect
+                    data-testid="insar-dinsar-colormap-select"
+                    value={rawDinsarColormap}
+                    options={dinsarColormapOptions}
+                    onChange={(val) => onChangeDisplayOptions({ colormap: val })}
+                  />
+                </div>
+                <div
+                  role="tablist"
+                  aria-label={t("panels.hyp3.dinsarCoherenceMaskLabel")}
+                  className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
+                >
+                  {(
+                    [
+                      [0.0, "0", "0.0"],
+                      [0.25, "0.25", "0.25"],
+                      [0.4, "0.4", "0.40"],
+                    ] as const
+                  ).map(([val, slug, label]) => {
+                    const active = Math.abs(dinsarMinCoh - val) < 0.01;
+                    return (
+                      <button
+                        key={slug}
+                        type="button"
+                        role="tab"
+                        data-testid={`insar-dinsar-coh-${slug}`}
+                        aria-selected={active}
+                        onClick={() => onChangeDisplayOptions({ minSpatialCoh: val })}
+                        className={cn(
+                          "h-6 rounded-sp-sm px-1.5 font-mono tabular-nums cursor-pointer whitespace-nowrap",
+                          active
+                            ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
+                            : "text-sp-text-muted hover:text-sp-text",
+                        )}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 text-xs text-sp-text-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="insar-dinsar-water-mask-toggle"
+                    checked={dinsarWaterMask}
+                    onChange={(e) =>
+                      onChangeDisplayOptions({ applyWaterMask: e.target.checked })
+                    }
+                  />
+                  <span>{t("panels.hyp3.dinsarWaterMaskLabel")}</span>
+                </label>
+
+                <div className="flex items-center gap-1">
+                  <span className="text-xs text-sp-text-muted whitespace-nowrap">
+                    {t("panels.hyp3.dinsarFringeScaleLabel")}
+                  </span>
+                  <div
+                    role="tablist"
+                    aria-label={t("panels.hyp3.dinsarFringeScaleLabel")}
+                    className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
+                  >
+                    {(
+                      [
+                        [1.0, "1", "1×"],
+                        [0.5, "0.5", "0.5×"],
+                        [0.25, "0.25", "0.25×"],
+                      ] as const
+                    ).map(([val, slug, label]) => {
+                      const active = Math.abs(dinsarFringeScale - val) < 0.01;
+                      return (
+                        <button
+                          key={slug}
+                          type="button"
+                          role="tab"
+                          data-testid={`insar-dinsar-fringe-scale-${slug}`}
+                          aria-selected={active}
+                          onClick={() => onChangeDisplayOptions({ fringeScale: val })}
+                          className={cn(
+                            "h-6 rounded-sp-sm px-1.5 font-mono tabular-nums cursor-pointer whitespace-nowrap",
+                            active
+                              ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
+                              : "text-sp-text-muted hover:text-sp-text",
+                          )}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {activeDinsarLayerKind === "los_displacement" && (
+                <StretchRangeControl
+                  value={{
+                    mode:
+                      layer.vabsOverrideMmYr != null && layer.vabsOverrideMmYr > 0
+                        ? "symmetric"
+                        : "auto",
+                    vabs: layer.vabsOverrideMmYr ?? p98,
+                    vmin: -p98,
+                    vmax: p98,
+                  }}
+                  autoVabs={p98}
+                  unit={layer.unit || "mm"}
+                  zeroAnchored={true}
+                  testIdPrefix="insar-map-stretch"
+                  onChange={(next) => {
+                    if (next.mode === "auto") {
+                      onChangeDisplayOptions({
+                        stretchMode: "auto",
+                        vabsOverrideMmYr: null,
+                      });
+                    } else {
+                      const vabs =
+                        next.mode === "symmetric"
+                          ? (next.vabs ?? null)
+                          : Math.max(Math.abs(next.vmin ?? 0), Math.abs(next.vmax ?? 0)) || null;
+                      onChangeDisplayOptions({
+                        stretchMode: "symmetric",
+                        vabsOverrideMmYr: vabs,
+                      });
+                    }
+                  }}
+                />
+              )}
+            </div>
+          )}
+
+          {!caps.isSinglePair && onChangeDisplayOptions && (
             <div
               data-testid="insar-map-display-controls"
               className="space-y-1.5 pt-1 text-xs"
@@ -1139,7 +1523,7 @@ export function InsarMapHudAndInspector({
         </div>
 
         {/* Single-pair local D-InSAR has no multi-epoch timeseries.h5; show honest caption */}
-        {isSinglePairLocal ? (
+        {!caps.supportsPixelQuery ? (
           <div
             data-testid="insar-map-single-pair-caption"
             title={
@@ -1192,7 +1576,7 @@ export function InsarMapHudAndInspector({
                   }
                   className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
                 >
-                  {t("panels.hyp3.mapPickRefBtn")}
+                  {isHyp3Dinsar ? "Ref ★" : t("panels.hyp3.mapPickRefBtn")}
                 </button>
                 <button
                   type="button"
@@ -1211,8 +1595,12 @@ export function InsarMapHudAndInspector({
             {inspectMode !== "off" && (
               <div className="text-xs text-sp-text-muted leading-snug">
                 {inspectMode === "pick_reference"
-                  ? t("panels.hyp3.mapInspectHintPickRef")
-                  : t("panels.hyp3.mapInspectHintQuery")}
+                  ? isHyp3Dinsar
+                    ? t("panels.hyp3.dinsarInspectHintPickRef")
+                    : t("panels.hyp3.mapInspectHintPickRef")
+                  : isHyp3Dinsar
+                    ? t("panels.hyp3.dinsarInspectHintQuery")
+                    : t("panels.hyp3.mapInspectHintQuery")}
                 {compareReferenceLalo ? ` · Ref: ${compareReferenceLalo}` : ""}
               </div>
             )}

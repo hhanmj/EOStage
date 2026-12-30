@@ -301,6 +301,7 @@ export function InsarAssetExplorer({
   };
 
   const FALLBACK_SOP_OPTIONS: ReadonlyArray<{ value: InsarSopRecipeId; labelKey: MessageKey }> = [
+    { value: "sop_05_hyp3_dinsar", labelKey: "panels.insarSop.sop05Label" },
     { value: "sop_01_local_dinsar", labelKey: "panels.insarSop.sop01Label" },
     { value: "sop_02_local_sbas", labelKey: "panels.insarSop.sop02Label" },
     { value: "sop_03_hyp3_mintpy_sbas", labelKey: "panels.insarSop.sop03Label" },

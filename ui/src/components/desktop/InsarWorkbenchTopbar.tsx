@@ -12,6 +12,8 @@ import type {
 
 export type InsarWorkbenchViewMode = "workbench" | "classic_steps";
 
+export type InsarWorkflowFamily = "dinsar" | "sbas";
+
 const CREATE_PROJECT_OPTION_VALUE = "__create_new_project__";
 
 export interface InsarWorkbenchBackgroundJobStatus {
@@ -36,6 +38,8 @@ export interface InsarWorkbenchTopbarProps {
   activeRecipeEngineState?: InsarEngineSupportState | null;
   viewMode: InsarWorkbenchViewMode;
   onChangeViewMode: (mode: InsarWorkbenchViewMode) => void;
+  workflowFamily?: InsarWorkflowFamily;
+  onChangeWorkflowFamily?: (family: InsarWorkflowFamily) => void;
   earthdataReady: boolean;
   creditsSummary: string;
   mintpyReady: boolean;
@@ -48,17 +52,28 @@ export interface InsarWorkbenchTopbarProps {
 }
 
 export function sopRecipeSortOrder(recipeId: InsarSopRecipeId): number {
-  if (recipeId === "sop_03_hyp3_mintpy_sbas") return 0;
+  if (recipeId === "sop_05_hyp3_dinsar") return 0;
   if (recipeId === "sop_01_local_dinsar") return 1;
-  if (recipeId === "sop_02_local_sbas") return 2;
-  return 3;
+  if (recipeId === "sop_03_hyp3_mintpy_sbas") return 2;
+  if (recipeId === "sop_02_local_sbas") return 3;
+  return 4;
 }
 
 export function sopRecipeTierKey(recipeId: InsarSopRecipeId): MessageKey {
+  if (recipeId === "sop_05_hyp3_dinsar") return "panels.hyp3.sopTierRecommendedDinsar";
   if (recipeId === "sop_03_hyp3_mintpy_sbas") return "panels.hyp3.sopTierRecommendedHyp3";
   if (recipeId === "sop_01_local_dinsar") return "panels.hyp3.sopTierExperimentalLocalPair";
   if (recipeId === "sop_02_local_sbas") return "panels.hyp3.sopTierExperimentalLocalSbas";
   return "panels.hyp3.sopTierAdvancedExternal";
+}
+
+export function inferInsarWorkflowFamily(
+  recipeId: InsarSopRecipeId | null | undefined,
+): InsarWorkflowFamily {
+  if (recipeId === "sop_05_hyp3_dinsar" || recipeId === "sop_01_local_dinsar") {
+    return "dinsar";
+  }
+  return "sbas";
 }
 
 function l2EngineLabelKey(engine: InsarL2EngineKind, isPlanned: boolean): MessageKey {
@@ -90,6 +105,8 @@ export function InsarWorkbenchTopbar({
   activeRecipeEngineState = null,
   viewMode,
   onChangeViewMode,
+  workflowFamily,
+  onChangeWorkflowFamily,
   earthdataReady,
   creditsSummary,
   mintpyReady,
@@ -128,6 +145,25 @@ export function InsarWorkbenchTopbar({
   const isPlanned =
     activeRecipeEngineState === "planned_l2" ||
     (activeL2Engine === "rust_local" && !isLocalRustExecutableRecipe);
+
+  const effectiveFamily: InsarWorkflowFamily =
+    workflowFamily ?? inferInsarWorkflowFamily(activeRecipeId);
+
+  const handleSelectWorkflowFamily = (nextFamily: InsarWorkflowFamily) => {
+    onChangeWorkflowFamily?.(nextFamily);
+    if (availableRecipes.length > 0) {
+      const preferredIds: InsarSopRecipeId[] =
+        nextFamily === "dinsar"
+          ? ["sop_05_hyp3_dinsar", "sop_01_local_dinsar"]
+          : ["sop_03_hyp3_mintpy_sbas", "sop_02_local_sbas"];
+      const matched = preferredIds.find((id) =>
+        availableRecipes.some((r) => r.recipe_id === id),
+      );
+      if (matched && matched !== activeRecipeId) {
+        onSelectRecipe(matched);
+      }
+    }
+  };
 
   return (
     <header
@@ -181,6 +217,44 @@ export function InsarWorkbenchTopbar({
         </div>
 
         <span className="h-4 w-px bg-sp-divider shrink-0 hidden xl:inline-block" aria-hidden="true" />
+
+        <div
+          role="tablist"
+          aria-label={t("panels.hyp3.workflowFamilyAriaLabel")}
+          data-testid="insar-workflow-family-switch"
+          className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 shrink-0"
+        >
+          <button
+            type="button"
+            role="tab"
+            data-testid="insar-workflow-family-dinsar-btn"
+            aria-selected={effectiveFamily === "dinsar"}
+            onClick={() => handleSelectWorkflowFamily("dinsar")}
+            className={cn(
+              "h-6 rounded-sp-sm px-2 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer",
+              effectiveFamily === "dinsar"
+                ? "bg-sp-surface text-sp-text shadow-xs"
+                : "text-sp-text-secondary hover:text-sp-text",
+            )}
+          >
+            {t("panels.hyp3.workflowFamilyDinsar")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="insar-workflow-family-sbas-btn"
+            aria-selected={effectiveFamily === "sbas"}
+            onClick={() => handleSelectWorkflowFamily("sbas")}
+            className={cn(
+              "h-6 rounded-sp-sm px-2 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer",
+              effectiveFamily === "sbas"
+                ? "bg-sp-surface text-sp-text shadow-xs"
+                : "text-sp-text-secondary hover:text-sp-text",
+            )}
+          >
+            {t("panels.hyp3.workflowFamilySbas")}
+          </button>
+        </div>
 
         <div className="w-[184px] min-w-[132px] shrink">
           <SpSelect
