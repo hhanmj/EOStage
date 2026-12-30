@@ -3127,21 +3127,51 @@ fn eostage_cli_bin_name() -> &'static str {
 
 fn validate_appimage_env_path(appimage_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let raw = appimage_env?.to_str()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
-    let path = PathBuf::from(trimmed);
+    let path = PathBuf::from(raw);
     if !path.is_absolute() || !path.is_file() {
         return None;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = std::fs::metadata(&path).ok()?;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
     Some(strip_windows_verbatim_prefix(&path))
+}
+
+fn is_current_exe_in_appimage_mount(
+    current_exe: Option<&Path>,
+    appdir_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    let Some(exe) = current_exe else {
+        return false;
+    };
+    let clean_exe = strip_windows_verbatim_prefix(exe);
+    if let Some(appdir_raw) = appdir_env.and_then(|v| v.to_str()) {
+        if !appdir_raw.is_empty() && !appdir_raw.chars().any(char::is_control) {
+            let appdir_path = strip_windows_verbatim_prefix(Path::new(appdir_raw));
+            if appdir_path.is_absolute() && clean_exe.starts_with(&appdir_path) {
+                return true;
+            }
+        }
+    }
+    clean_exe.components().any(|comp| match comp {
+        std::path::Component::Normal(seg) => seg.to_str().is_some_and(|s| s.starts_with(".mount_")),
+        _ => false,
+    })
 }
 
 pub fn resolve_eostage_cli_status_with_appimage(
     current_exe: Option<&Path>,
     search_dirs: &[PathBuf],
     appimage_env: Option<&std::ffi::OsStr>,
+    appdir_env: Option<&std::ffi::OsStr>,
 ) -> EostageCliResolution {
     let bin_name = eostage_cli_bin_name();
     if let Some(exe) = current_exe {
@@ -3164,12 +3194,14 @@ pub fn resolve_eostage_cli_status_with_appimage(
             source: "search_dirs".to_owned(),
         };
     }
-    if let Some(appimage_path) = validate_appimage_env_path(appimage_env) {
-        return EostageCliResolution {
-            path: appimage_path.display().to_string(),
-            found: true,
-            source: "linux_appimage".to_owned(),
-        };
+    if is_current_exe_in_appimage_mount(current_exe, appdir_env) {
+        if let Some(appimage_path) = validate_appimage_env_path(appimage_env) {
+            return EostageCliResolution {
+                path: appimage_path.display().to_string(),
+                found: true,
+                source: "linux_appimage".to_owned(),
+            };
+        }
     }
     if let Some(exe) = current_exe {
         let clean_exe = strip_windows_verbatim_prefix(exe);
@@ -3193,10 +3225,16 @@ pub fn resolve_eostage_cli_status_with(
     search_dirs: &[PathBuf],
 ) -> EostageCliResolution {
     #[cfg(target_os = "linux")]
-    let appimage_env = std::env::var_os("APPIMAGE");
+    let (appimage_env, appdir_env) = (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"));
     #[cfg(not(target_os = "linux"))]
-    let appimage_env: Option<std::ffi::OsString> = None;
-    resolve_eostage_cli_status_with_appimage(current_exe, search_dirs, appimage_env.as_deref())
+    let (appimage_env, appdir_env): (Option<std::ffi::OsString>, Option<std::ffi::OsString>) =
+        (None, None);
+    resolve_eostage_cli_status_with_appimage(
+        current_exe,
+        search_dirs,
+        appimage_env.as_deref(),
+        appdir_env.as_deref(),
+    )
 }
 
 pub fn resolve_eostage_cli_status() -> EostageCliResolution {
@@ -5249,40 +5287,105 @@ while True:
         let tmp =
             std::env::temp_dir().join(format!("eostage-cli-appimage-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let mount_bin = tmp.join(".mount_EOStageXXXX/usr/bin");
+        let mount_root = tmp.join(".mount_EOStageXXXX");
+        let mount_bin = mount_root.join("usr/bin");
+        let custom_appdir = tmp.join("custom_appdir");
+        let custom_appdir_bin = custom_appdir.join("usr/bin");
+        let deb_bin = tmp.join("usr_bin_deb");
         let appimage_dir = tmp.join("Applications");
-        std::fs::create_dir_all(&mount_bin).unwrap();
-        std::fs::create_dir_all(&appimage_dir).unwrap();
+        for dir in [&mount_bin, &custom_appdir_bin, &deb_bin, &appimage_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
 
         let ephemeral_exe = mount_bin.join("eostage-desktop");
+        let appdir_exe = custom_appdir_bin.join("eostage-desktop");
+        let deb_exe = deb_bin.join("eostage-desktop");
         let appimage_file = appimage_dir.join("EOStage_0.2.0_amd64.AppImage");
+        let non_exec_appimage = appimage_dir.join("EOStage_non_exec.AppImage");
         std::fs::write(&ephemeral_exe, b"mock-exe").unwrap();
+        std::fs::write(&appdir_exe, b"mock-exe").unwrap();
+        std::fs::write(&deb_exe, b"mock-deb-exe").unwrap();
         std::fs::write(&appimage_file, b"mock-appimage").unwrap();
+        std::fs::write(&non_exec_appimage, b"mock-non-exec").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&appimage_file, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::set_permissions(&non_exec_appimage, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
 
-        // Valid APPIMAGE takes precedence over ephemeral current_exe path.
+        // 1. Valid executable APPIMAGE inside `.mount_` ancestor takes precedence over ephemeral current_exe.
         let res = resolve_eostage_cli_status_with_appimage(
             Some(&ephemeral_exe),
             &[],
             Some(appimage_file.as_os_str()),
+            None,
         );
         assert!(res.found);
         assert_eq!(res.source, "linux_appimage");
         assert_eq!(res.path, display_clean_path(&appimage_file));
 
-        // Invalid APPIMAGE values (relative, missing, control chars) safely fall back to current_exe.
+        // 2. Valid executable APPIMAGE inside explicit APPDIR prefix also resolves to linux_appimage.
+        let via_appdir = resolve_eostage_cli_status_with_appimage(
+            Some(&appdir_exe),
+            &[],
+            Some(appimage_file.as_os_str()),
+            Some(custom_appdir.as_os_str()),
+        );
+        assert!(via_appdir.found);
+        assert_eq!(via_appdir.source, "linux_appimage");
+        assert_eq!(via_appdir.path, display_clean_path(&appimage_file));
+
+        // 3. Non-AppImage `.deb` binary inheriting an external host APPIMAGE (e.g. Cursor terminal)
+        // must IGNORE APPIMAGE and stay on bundled_current_exe.
+        let deb_res = resolve_eostage_cli_status_with_appimage(
+            Some(&deb_exe),
+            &[],
+            Some(appimage_file.as_os_str()),
+            Some(mount_root.as_os_str()),
+        );
+        assert!(deb_res.found);
+        assert_eq!(deb_res.source, "bundled_current_exe");
+        assert_eq!(deb_res.path, display_clean_path(&deb_exe));
+
+        // 4. Invalid APPIMAGE values (untrimmed whitespace, control chars, relative, missing,
+        // non-executable on Unix) safely fall back to current_exe.
+        let padded = format!(" {} ", appimage_file.display());
+        let with_tab = format!("{}\t", appimage_file.display());
+        let with_esc = format!("{}\x1b", appimage_file.display());
         for bad in [
             "relative/EOStage.AppImage",
             "/nonexistent/EOStage.AppImage",
             "/tmp/bad\nline.AppImage",
+            padded.as_str(),
+            with_tab.as_str(),
+            with_esc.as_str(),
         ] {
             let fallback = resolve_eostage_cli_status_with_appimage(
                 Some(&ephemeral_exe),
                 &[],
                 Some(std::ffi::OsStr::new(bad)),
+                None,
             );
             assert!(fallback.found);
-            assert_eq!(fallback.source, "bundled_current_exe");
+            assert_eq!(
+                fallback.source, "bundled_current_exe",
+                "bad APPIMAGE must fall back: {bad:?}"
+            );
             assert_eq!(fallback.path, display_clean_path(&ephemeral_exe));
+        }
+        #[cfg(unix)]
+        {
+            let non_exec_res = resolve_eostage_cli_status_with_appimage(
+                Some(&ephemeral_exe),
+                &[],
+                Some(non_exec_appimage.as_os_str()),
+                None,
+            );
+            assert_eq!(non_exec_res.source, "bundled_current_exe");
+            assert_eq!(non_exec_res.path, display_clean_path(&ephemeral_exe));
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

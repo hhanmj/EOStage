@@ -309,6 +309,22 @@ fn scrub_home_prefixes(input: &str) -> String {
             }
         }
         if let Some(plen) = win_prefix_len {
+            let opening_quote = if i > 0 && matches!(chars[i - 1], '"' | '\'' | '`') {
+                Some(chars[i - 1])
+            } else {
+                None
+            };
+            let preceded_by_assignment = if i > 0 {
+                let mut back = i - 1;
+                while back > 0 && matches!(chars[back], ' ' | '\t') {
+                    back -= 1;
+                }
+                matches!(chars[back], '=' | ':')
+            } else {
+                false
+            };
+            let at_line_start = i == 0 || matches!(chars[i - 1], '\n' | '\r');
+
             let user_start = i + plen;
             let mut probe = user_start;
             let mut sep_end = None;
@@ -321,13 +337,64 @@ fn scrub_home_prefixes(input: &str) -> String {
                     }
                     break;
                 }
+                if let Some(q) = opening_quote {
+                    if c == q {
+                        if probe > user_start {
+                            let mut end_idx = probe;
+                            while end_idx > user_start && chars[end_idx - 1] == ' ' {
+                                end_idx -= 1;
+                            }
+                            if end_idx > user_start {
+                                sep_end = Some(end_idx);
+                            }
+                        }
+                        break;
+                    }
+                }
+                if matches!(c, '\n' | '\r') {
+                    if (preceded_by_assignment || at_line_start) && probe > user_start {
+                        let mut end_idx = probe;
+                        while end_idx > user_start && chars[end_idx - 1] == ' ' {
+                            end_idx -= 1;
+                        }
+                        if end_idx > user_start {
+                            sep_end = Some(end_idx);
+                        }
+                    }
+                    break;
+                }
                 if matches!(
                     c,
-                    '\t' | '\n' | '\r' | ':' | '=' | '"' | '\'' | '`' | ')' | ']' | ',' | ';'
+                    '\t' | ':' | '=' | '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';'
                 ) {
+                    if preceded_by_assignment
+                        && probe > user_start
+                        && matches!(c, ',' | ';' | ')' | ']' | '}')
+                    {
+                        let mut end_idx = probe;
+                        while end_idx > user_start && chars[end_idx - 1] == ' ' {
+                            end_idx -= 1;
+                        }
+                        if end_idx > user_start {
+                            sep_end = Some(end_idx);
+                        }
+                    }
                     break;
                 }
                 probe += 1;
+            }
+            if sep_end.is_none()
+                && probe == chars.len()
+                && probe > user_start
+                && (preceded_by_assignment || at_line_start)
+            {
+                let mut end_idx = probe;
+                while end_idx > user_start && chars[end_idx - 1] == ' ' {
+                    end_idx -= 1;
+                }
+                if end_idx > user_start {
+                    sep_end = Some(end_idx);
+                }
             }
             let user_end = if let Some(end_idx) = sep_end {
                 end_idx
@@ -3092,37 +3159,68 @@ mod tests {
     }
 
     #[test]
-    fn resolve_host_app_data_dir_prefers_application_state_then_env_then_tauri_fallback() {
+    fn resolve_host_app_data_dir_prefers_application_state_then_env_then_existing_store_then_tauri_fallback(
+    ) {
         let state_dir = PathBuf::from("/authoritative/EOStage/v3");
-        let env_dir = std::ffi::OsString::from("/override/EOStage");
+        let env_base = std::ffi::OsString::from("/override/EOStage");
+        let env_v3 = std::ffi::OsString::from("/override/EOStage/v3");
+        let existing_store_dir = PathBuf::from("/legacy/ScenePort/v3");
         let tauri_dir = PathBuf::from("/fallback/org.eostage.desktop");
 
+        // Tier 1: ApplicationServiceState authoritative v3 dir wins.
         assert_eq!(
             crate::application::resolve_host_app_data_dir_with(
                 Some(state_dir.clone()),
-                Some(env_dir.clone()),
+                Some(env_base.clone()),
+                Some(existing_store_dir.clone()),
                 Ok(tauri_dir.clone()),
             )
             .unwrap(),
             state_dir
         );
+        // Tier 2: EOSTAGE_APP_DATA_DIR appends `/v3` when not already ending in `v3`.
         assert_eq!(
             crate::application::resolve_host_app_data_dir_with(
                 None,
-                Some(env_dir),
+                Some(env_base),
+                Some(existing_store_dir.clone()),
                 Ok(tauri_dir.clone()),
             )
             .unwrap(),
-            PathBuf::from("/override/EOStage")
+            PathBuf::from("/override/EOStage/v3")
         );
+        // Tier 2: EOSTAGE_APP_DATA_DIR already ending in `v3` does NOT double-append `v3`.
+        assert_eq!(
+            crate::application::resolve_host_app_data_dir_with(
+                None,
+                Some(env_v3),
+                Some(existing_store_dir.clone()),
+                Ok(tauri_dir.clone()),
+            )
+            .unwrap(),
+            PathBuf::from("/override/EOStage/v3")
+        );
+        // Tier 3: existing store parent (`<base>/<Brand>/v3`) wins over Tauri `org.eostage.desktop`.
         assert_eq!(
             crate::application::resolve_host_app_data_dir_with(
                 None,
                 Some(std::ffi::OsString::new()),
+                Some(existing_store_dir.clone()),
                 Ok(tauri_dir.clone()),
             )
             .unwrap(),
-            tauri_dir
+            existing_store_dir
+        );
+        // Tier 4: Tauri fallback appends `/v3` to stay at v3 root.
+        assert_eq!(
+            crate::application::resolve_host_app_data_dir_with(
+                None,
+                None,
+                None,
+                Ok(tauri_dir.clone()),
+            )
+            .unwrap(),
+            tauri_dir.join("v3")
         );
     }
 
@@ -3201,6 +3299,8 @@ mod tests {
             r"failed at C:\Users\Alice Smith\AppData\Local\EOStage\v3\tasks.sqlite3",
             r#"{"path":"C:\\Users\\Alice Smith\\AppData\\Local\\EOStage\\v3\\tasks.sqlite3"}"#,
             r#"{\"path\":\"C:\\\\Users\\\\Alice Smith\\\\Documents\\\\run.py\"}"#,
+            r#"{"cwd":"C:\\Users\\Alice Smith"}"#,
+            r"USERPROFILE=C:\Users\Alice Smith",
             r#"{"path":"C:\\Users\\张三\\project\\run.py"}"#,
         ];
         for raw in cases {
@@ -3213,5 +3313,8 @@ mod tests {
             );
             assert!(scrubbed.contains("<drive>:/Users/<user>"), "{scrubbed}");
         }
+        // Unquoted mid-sentence prose after non-spaced Windows user must not be over-redacted.
+        let prose = scrub_home_prefixes(r"failed at C:\Users\Bob and quit");
+        assert_eq!(prose, "failed at <drive>:/Users/<user> and quit");
     }
 }

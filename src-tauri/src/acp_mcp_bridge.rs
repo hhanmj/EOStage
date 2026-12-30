@@ -1723,6 +1723,20 @@ fn sha256_hex_bytes(data: &[u8]) -> String {
     out
 }
 
+fn ensure_local_geo_compute_target(artifact: &ExecutableScriptArtifact) -> Result<(), String> {
+    match &artifact.target {
+        ScriptComputeTarget::LocalPythonGeoCompute { .. } => Ok(()),
+        ScriptComputeTarget::CloudGee { .. } => Err(
+            "CODE_RUNNER_CLOUD_GEE_UNSUPPORTED_IN_MCP: script targets Cloud GEE (Google Earth Engine) and cannot be executed inside offline local geo_compute via eostage_code_runner_run; execute it from the desktop Code Runner panel with GEE authentication instead"
+                .to_owned(),
+        ),
+        ScriptComputeTarget::CloudOpeneo { .. } => Err(
+            "CODE_RUNNER_CLOUD_OPENEO_UNSUPPORTED_IN_MCP: script targets Cloud openEO and cannot be executed inside offline local geo_compute via eostage_code_runner_run; execute it from the desktop Code Runner panel instead"
+                .to_owned(),
+        ),
+    }
+}
+
 fn pin_script_revision_from_store(
     workspace_root: &Path,
     args: &Map<String, Value>,
@@ -1735,6 +1749,7 @@ fn pin_script_revision_from_store(
     let store = CodeRunnerStore::from_workspace_root(workspace_root);
     let (artifact, snap, code, _history) = store.get_script(script_id, None)?;
     validate_script_artifact(&artifact)?;
+    ensure_local_geo_compute_target(&artifact)?;
     Ok((snap.version, sha256_hex_bytes(code.as_bytes())))
 }
 
@@ -2387,6 +2402,7 @@ impl McpHostBackend for TauriMcpHostBackend {
         let pinned_sha256 = args.get("__pinned_code_sha256").and_then(Value::as_str);
         let (artifact, snap, code, _history) = store.get_script(script_id, pinned_version)?;
         validate_script_artifact(&artifact)?;
+        ensure_local_geo_compute_target(&artifact)?;
         if let Some(expected_ver) = pinned_version {
             if snap.version != expected_ver {
                 return Err(format!(
@@ -3799,5 +3815,63 @@ mod tests {
         assert!(id_b.starts_with("unreg-work-"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn eostage_code_runner_run_rejects_cloud_gee_target_with_typed_error() {
+        let ws_root = std::env::temp_dir().join(format!(
+            "eostage-acp-cloud-gee-reject-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws_root);
+        std::fs::create_dir_all(ws_root.join("scripts/gee")).unwrap();
+
+        let store = CodeRunnerStore::from_workspace_root(&ws_root);
+        let now = chrono::Utc::now().to_rfc3339();
+        let gee_artifact = ExecutableScriptArtifact {
+            schema_version: 1,
+            script_id: "gee_ndvi".to_owned(),
+            title: "Cloud GEE NDVI".to_owned(),
+            session_id: "sess-gee".to_owned(),
+            origin_event_seq: None,
+            target: ScriptComputeTarget::CloudGee {
+                language: insar_agent::script_artifact::GeeScriptLanguage::Python,
+                project_id: Some("my-gee-project".to_owned()),
+                bbox: [102.0, 29.0, 103.0, 30.0],
+                scale_m: Some(30.0),
+            },
+            script_rel_path: "scripts/gee/gee_ndvi.py".to_owned(),
+            current_version: 1,
+            parameters: Vec::new(),
+            zone_r_inputs: Vec::new(),
+            zone_w_output: ScriptOutputZoneW {
+                workspace_id: "ws-gee".to_owned(),
+                output_rel_dir: "outputs/code_runs/gee_ndvi".to_owned(),
+                expected_layers: Vec::new(),
+            },
+            timeout_sec: 120,
+            created_at_utc: now.clone(),
+            updated_at_utc: now,
+            last_run_id: None,
+            last_run_status: None,
+        };
+        store
+            .save_revision(
+                gee_artifact,
+                "import ee\nprint('cloud gee')\n",
+                ScriptRevisionSource::AgentGenerated,
+                None,
+            )
+            .unwrap();
+
+        let args: Map<String, Value> =
+            serde_json::from_value(json!({ "script_id": "gee_ndvi" })).unwrap();
+        let err = pin_script_revision_from_store(&ws_root, &args).unwrap_err();
+        assert!(
+            err.contains("CODE_RUNNER_CLOUD_GEE_UNSUPPORTED_IN_MCP"),
+            "expected typed Cloud GEE rejection, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws_root);
     }
 }

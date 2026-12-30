@@ -246,12 +246,31 @@ fn scrub_user_home_paths(input: &str) -> String {
             (None, false)
         };
         if let Some(plen) = prefix_len {
+            let opening_quote = if i > 0 && matches!(chars[i - 1], '"' | '\'' | '`') {
+                Some(chars[i - 1])
+            } else {
+                None
+            };
+            let preceded_by_assignment = if i > 0 {
+                let mut back = i - 1;
+                while back > 0 && matches!(chars[back], ' ' | '\t') {
+                    back -= 1;
+                }
+                matches!(chars[back], '=' | ':')
+            } else {
+                false
+            };
+            let at_line_start = i == 0 || matches!(chars[i - 1], '\n' | '\r');
+
             out.push_str("<HOME>");
             i += plen;
             if is_windows_home {
-                // Windows usernames may contain spaces (e.g. `C:\Users\Alice Smith\AppData\...`).
-                // If a path separator follows within 64 chars without crossing delimiters or
-                // whitespace immediately before the separator, redact the full username segment.
+                // Windows usernames may contain spaces (e.g. `C:\Users\Alice Smith\AppData\...`,
+                // `{"cwd":"C:\\Users\\Alice Smith"}`, or `USERPROFILE=C:\Users\Alice Smith`).
+                // Redact the full spaced username when terminated by a path separator, or when
+                // inside matching quotes / assignment / standalone line without trailing slash,
+                // while keeping mid-sentence unquoted prose (`failed at C:\Users\Bob and ...`)
+                // from over-redacting subsequent words.
                 let mut probe = i;
                 let mut sep_end = None;
                 let max_probe = (i + 64).min(chars.len());
@@ -263,13 +282,64 @@ fn scrub_user_home_paths(input: &str) -> String {
                         }
                         break;
                     }
+                    if let Some(q) = opening_quote {
+                        if c == q {
+                            if probe > i {
+                                let mut end_idx = probe;
+                                while end_idx > i && chars[end_idx - 1] == ' ' {
+                                    end_idx -= 1;
+                                }
+                                if end_idx > i {
+                                    sep_end = Some(end_idx);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if matches!(c, '\n' | '\r') {
+                        if (preceded_by_assignment || at_line_start) && probe > i {
+                            let mut end_idx = probe;
+                            while end_idx > i && chars[end_idx - 1] == ' ' {
+                                end_idx -= 1;
+                            }
+                            if end_idx > i {
+                                sep_end = Some(end_idx);
+                            }
+                        }
+                        break;
+                    }
                     if matches!(
                         c,
-                        '\t' | '\n' | '\r' | ':' | '=' | '"' | '\'' | ')' | ']' | ',' | ';'
+                        '\t' | ':' | '=' | '"' | '\'' | '`' | ')' | ']' | '}' | ',' | ';'
                     ) {
+                        if preceded_by_assignment
+                            && probe > i
+                            && matches!(c, ',' | ';' | ')' | ']' | '}')
+                        {
+                            let mut end_idx = probe;
+                            while end_idx > i && chars[end_idx - 1] == ' ' {
+                                end_idx -= 1;
+                            }
+                            if end_idx > i {
+                                sep_end = Some(end_idx);
+                            }
+                        }
                         break;
                     }
                     probe += 1;
+                }
+                if sep_end.is_none()
+                    && probe == chars.len()
+                    && probe > i
+                    && (preceded_by_assignment || at_line_start)
+                {
+                    let mut end_idx = probe;
+                    while end_idx > i && chars[end_idx - 1] == ' ' {
+                        end_idx -= 1;
+                    }
+                    if end_idx > i {
+                        sep_end = Some(end_idx);
+                    }
                 }
                 if let Some(end_idx) = sep_end {
                     i = end_idx;
@@ -332,7 +402,101 @@ fn scrub_query_strings(input: &str) -> String {
 }
 
 fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=')
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=' | '~')
+}
+
+fn has_unmatched_open_bracket(prefix: &str, open: char, close: char) -> bool {
+    let mut depth = 0isize;
+    for c in prefix.chars() {
+        if c == open {
+            depth += 1;
+        } else if c == close && depth > 0 {
+            depth -= 1;
+        }
+    }
+    depth > 0
+}
+
+fn trim_outer_closing_delim(out: &str, chars: &[char], val_start: usize, mut end: usize) -> usize {
+    while end > val_start {
+        let pair = match chars[end - 1] {
+            ')' => Some(('(', ')')),
+            ']' => Some(('[', ']')),
+            '}' => Some(('{', '}')),
+            '>' => Some(('<', '>')),
+            _ => None,
+        };
+        let Some((open, close)) = pair else {
+            break;
+        };
+        let mut inner_depth = 0isize;
+        for &c in &chars[val_start..end] {
+            if c == open {
+                inner_depth += 1;
+            } else if c == close {
+                inner_depth -= 1;
+            }
+        }
+        if inner_depth < 0 && has_unmatched_open_bracket(out, open, close) {
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+    end
+}
+
+fn matches_bs_quote(chars: &[char], pos: usize, bs_count: usize) -> bool {
+    if pos + bs_count >= chars.len() {
+        return false;
+    }
+    for k in 0..bs_count {
+        if chars[pos + k] != '\\' {
+            return false;
+        }
+    }
+    chars[pos + bs_count] == '"'
+}
+
+fn consume_json_string_value(chars: &[char], start: usize, bs_count: usize) -> usize {
+    let mut probe = start + bs_count + 1;
+    if bs_count == 0 {
+        while probe < chars.len() {
+            if chars[probe] == '\\' && probe + 1 < chars.len() {
+                probe += 2;
+                continue;
+            }
+            if chars[probe] == '"' {
+                probe += 1;
+                break;
+            }
+            probe += 1;
+        }
+    } else {
+        while probe < chars.len() {
+            if matches!(chars[probe], '\r' | '\n') {
+                break;
+            }
+            if chars[probe] == '\\' {
+                let mut run = 0usize;
+                while probe + run < chars.len() && chars[probe + run] == '\\' {
+                    run += 1;
+                }
+                if probe + run < chars.len() && chars[probe + run] == '"' {
+                    if run == bs_count {
+                        probe += run + 1;
+                        break;
+                    }
+                    probe += run + 1;
+                    continue;
+                }
+                probe += run;
+                continue;
+            }
+            probe += 1;
+        }
+    }
+    probe
 }
 
 fn scrub_secrets_and_emails(input: &str) -> String {
@@ -384,39 +548,62 @@ fn scrub_secrets_and_emails(input: &str) -> String {
             }
         }
 
-        // Redact JSON-quoted secret fields:
-        // - string values: "access_token": "..." -> "access_token":"<redacted>"
-        // - array-of-string header values: "X-API-Key": ["..."] -> "X-API-Key":["<redacted>"]
-        if chars[i] == '"' {
-            let mut matched_json_key: Option<usize> = None;
+        // Redact JSON-quoted and escaped-JSON-quoted secret fields:
+        // - string values: "access_token": "..." / \"X-API-Key\":\"...\"
+        // - array-of-string header values: "X-API-Key": ["..."] / \"X-API-Key\":[\"...\" ]
+        let json_bs_count = if chars[i] == '"' {
+            Some(0usize)
+        } else if chars[i] == '\\' {
+            let mut bs = 0usize;
+            while i + bs < chars.len() && chars[i + bs] == '\\' && bs < 4 {
+                bs += 1;
+            }
+            if i + bs < chars.len() && chars[i + bs] == '"' && (bs == 1 || bs == 3) {
+                Some(bs)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(bs_count) = json_bs_count {
+            let key_start = i + bs_count + 1;
+            let mut matched_json_key_end: Option<usize> = None;
             for jkey in [
-                "\"access_token\"",
-                "\"refresh_token\"",
-                "\"session_token\"",
-                "\"id_token\"",
-                "\"api_key\"",
-                "\"apikey\"",
-                "\"password\"",
-                "\"passwd\"",
-                "\"client_secret\"",
-                "\"private_key\"",
-                "\"secret\"",
-                "\"proxy-authorization\"",
-                "\"authorization\"",
-                "\"set-cookie\"",
-                "\"cookie\"",
-                "\"x-api-key\"",
-                "\"x-goog-api-key\"",
-                "\"x-auth-token\"",
-                "\"token\"",
+                "access_token",
+                "refresh_token",
+                "session_token",
+                "id_token",
+                "api_key",
+                "apikey",
+                "password",
+                "passwd",
+                "client_secret",
+                "private_key",
+                "secret",
+                "proxy-authorization",
+                "authorization",
+                "set-cookie",
+                "cookie",
+                "x-api-key",
+                "x-goog-api-key",
+                "x-auth-token",
+                "token",
             ] {
-                if lower.starts_with(jkey) {
-                    matched_json_key = Some(jkey.len());
+                let klen = jkey.len();
+                if key_start + klen + bs_count < chars.len()
+                    && chars[key_start..key_start + klen]
+                        .iter()
+                        .zip(jkey.chars())
+                        .all(|(a, b)| a.to_ascii_lowercase() == b)
+                    && matches_bs_quote(&chars, key_start + klen, bs_count)
+                {
+                    matched_json_key_end = Some(key_start + klen + bs_count + 1);
                     break;
                 }
             }
-            if let Some(jklen) = matched_json_key {
-                let mut probe = i + jklen;
+            if let Some(key_end) = matched_json_key_end {
+                let mut probe = key_end;
                 while probe < chars.len() && matches!(chars[probe], ' ' | '\t' | '\n' | '\r') {
                     probe += 1;
                 }
@@ -444,43 +631,21 @@ fn scrub_secrets_and_emails(input: &str) -> String {
                             probe += 1;
                         }
                     }
-                    if probe < chars.len() && chars[probe] == '"' {
-                        probe += 1;
-                        while probe < chars.len() {
-                            if chars[probe] == '\\' && probe + 1 < chars.len() {
-                                probe += 2;
-                                continue;
-                            }
-                            if chars[probe] == '"' {
-                                probe += 1;
-                                break;
-                            }
-                            probe += 1;
-                        }
+                    let key_slice: String = chars[i..key_end].iter().collect();
+                    let bs_prefix = "\\".repeat(bs_count);
+                    if matches_bs_quote(&chars, probe, bs_count) {
+                        probe = consume_json_string_value(&chars, probe, bs_count);
                         if saw_redacted_sentinel {
                             // If upstream SecretScrubber replaced the opening `[` of a JSON
                             // array with `[REDACTED]`, consume any remaining elements up to `]`.
                             let mut tail = probe;
                             let mut closed_orphan_array = false;
-                            let mut in_str = false;
                             while tail < chars.len() {
-                                let c = chars[tail];
-                                if in_str {
-                                    if c == '\\' && tail + 1 < chars.len() {
-                                        tail += 2;
-                                        continue;
-                                    }
-                                    if c == '"' {
-                                        in_str = false;
-                                    }
-                                    tail += 1;
+                                if matches_bs_quote(&chars, tail, bs_count) {
+                                    tail = consume_json_string_value(&chars, tail, bs_count);
                                     continue;
                                 }
-                                match c {
-                                    '"' => {
-                                        in_str = true;
-                                        tail += 1;
-                                    }
+                                match chars[tail] {
                                     ']' => {
                                         tail += 1;
                                         closed_orphan_array = true;
@@ -491,40 +656,26 @@ fn scrub_secrets_and_emails(input: &str) -> String {
                                 }
                             }
                             if closed_orphan_array {
-                                out.push_str(&rem[..jklen]);
-                                out.push_str(":[\"<redacted>\"]");
+                                out.push_str(&key_slice);
+                                out.push_str(&format!(":[{bs_prefix}\"<redacted>{bs_prefix}\"]"));
                                 i = tail;
                                 continue;
                             }
                         }
-                        out.push_str(&rem[..jklen]);
-                        out.push_str(":\"<redacted>\"");
+                        out.push_str(&key_slice);
+                        out.push_str(&format!(":{bs_prefix}\"<redacted>{bs_prefix}\""));
                         i = probe;
                         continue;
                     } else if probe < chars.len() && chars[probe] == '[' {
-                        out.push_str(&rem[..jklen]);
-                        out.push_str(":[\"<redacted>\"]");
+                        out.push_str(&key_slice);
+                        out.push_str(&format!(":[{bs_prefix}\"<redacted>{bs_prefix}\"]"));
                         probe += 1;
-                        let mut in_str = false;
                         while probe < chars.len() {
-                            let c = chars[probe];
-                            if in_str {
-                                if c == '\\' && probe + 1 < chars.len() {
-                                    probe += 2;
-                                    continue;
-                                }
-                                if c == '"' {
-                                    in_str = false;
-                                }
-                                probe += 1;
+                            if matches_bs_quote(&chars, probe, bs_count) {
+                                probe = consume_json_string_value(&chars, probe, bs_count);
                                 continue;
                             }
-                            if c == '"' {
-                                in_str = true;
-                                probe += 1;
-                                continue;
-                            }
-                            if c == ']' {
+                            if chars[probe] == ']' {
                                 probe += 1;
                                 break;
                             }
@@ -731,14 +882,10 @@ fn scrub_secrets_and_emails(input: &str) -> String {
                     continue;
                 }
                 let val_start = probe;
-                while probe < chars.len()
-                    && !matches!(
-                        chars[probe],
-                        ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ',' | ';' | ')' | ']' | '}'
-                    )
-                {
+                while probe < chars.len() && !matches!(chars[probe], ' ' | '\t' | '\r' | '\n') {
                     probe += 1;
                 }
+                probe = trim_outer_closing_delim(&out, &chars, val_start, probe);
                 if probe > val_start {
                     let val_str: String = chars[val_start..probe].iter().collect();
                     if val_str != "<redacted>" && val_str != "[REDACTED]" {
@@ -790,15 +937,36 @@ fn scrub_secrets_and_emails(input: &str) -> String {
                 let q = chars[i];
                 i += 1;
                 while i < chars.len() && chars[i] != q {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 2;
+                        continue;
+                    }
                     i += 1;
                 }
                 if i < chars.len() {
                     i += 1;
                 }
             } else {
-                while i < chars.len() && is_token_char(chars[i]) {
+                let val_start = i;
+                // Skip leading `[REDACTED]` inserted by an earlier pass so any trailing
+                // special-character suffix (e.g. `#123` or `!@#$;,)`) is also consumed.
+                if i + 10 <= chars.len()
+                    && chars[i..i + 10]
+                        .iter()
+                        .zip("[REDACTED]".chars())
+                        .all(|(a, b)| *a == b)
+                {
+                    i += 10;
+                }
+                while i < chars.len()
+                    && !matches!(
+                        chars[i],
+                        '&' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | '<' | '>'
+                    )
+                {
                     i += 1;
                 }
+                i = trim_outer_closing_delim(&out, &chars, val_start, i);
             }
             continue;
         }
@@ -1831,6 +1999,48 @@ mod tests {
                 "Multiline netrc password",
                 "machine urs.earthdata.nasa.gov\npassword\n  multilineNetrcSecret55",
                 &["multilineNetrcSecret55"],
+            ),
+            (
+                "Nested escaped JSON sensitive headers and password",
+                r#"{\"headers\":{\"X-API-Key\":\"SYNTH_API_KEY_VAL\",\"X-Goog-Api-Key\":\"SYNTH_GOOG_VAL\",\"Cookie\":\"sid=SYNTH_COOKIE_VAL\",\"Set-Cookie\":\"sid=\\\"SYNTH_SETCOOKIE_VAL\\\"; HttpOnly\",\"Proxy-Authorization\":\"NTLM SYNTH_NTLM_VAL\"},\"password\":\"SYNTH_PWD_VAL\"}"#,
+                &[
+                    "SYNTH_API_KEY_VAL",
+                    "SYNTH_GOOG_VAL",
+                    "SYNTH_COOKIE_VAL",
+                    "SYNTH_SETCOOKIE_VAL",
+                    "SYNTH_NTLM_VAL",
+                    "SYNTH_PWD_VAL",
+                ],
+            ),
+            (
+                "Unquoted netrc password with punctuation",
+                "machine urs.earthdata.nasa.gov login user password SYNTH_HEAD;SYNTH_TAIL",
+                &["SYNTH_HEAD", "SYNTH_TAIL"],
+            ),
+            (
+                "Unquoted netrc password leading delimiter",
+                "machine urs.earthdata.nasa.gov login user password )SYNTH_LEAD_DELIM",
+                &["SYNTH_LEAD_DELIM"],
+            ),
+            (
+                "Bearer token containing tilde",
+                "Authorization: Bearer tokHead~tokTail12345",
+                &["tokHead", "tokTail12345"],
+            ),
+            (
+                "Unquoted key=value password with special characters",
+                concat!("auth ", "password", "=", "SYNTH!PASS#123!@$;,) done"),
+                &["SYNTH", "PASS", "123"],
+            ),
+            (
+                "Trailing-slash-free quoted JSON Windows spaced home dir",
+                r#"{"cwd":"C:\\Users\\Alice Smith"}"#,
+                &["Alice", "Smith"],
+            ),
+            (
+                "Trailing-slash-free env Windows spaced home dir at EOL",
+                r"USERPROFILE=C:\Users\Alice Smith",
+                &["Alice", "Smith"],
             ),
         ];
 
