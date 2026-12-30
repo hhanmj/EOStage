@@ -610,7 +610,7 @@ pub fn extension_tools() -> Vec<ToolDescription> {
                     "project_id": { "type": "string", "maxLength": 128 },
                     "name": { "type": "string", "maxLength": 128 },
                     "root_dir": { "type": "string", "maxLength": 1024 },
-                    "active_recipe_id": { "type": "string", "enum": ["sop_01_local_dinsar", "sop_02_local_sbas", "sop_03_hyp3_mintpy_sbas", "sop_04_external_timeseries"] },
+                    "active_recipe_id": { "type": "string", "enum": ["sop_01_local_dinsar", "sop_02_local_sbas", "sop_03_hyp3_mintpy_sbas", "sop_04_external_timeseries", "sop_05_hyp3_dinsar"] },
                     "active_l2_engine": { "type": "string", "enum": ["rust_local", "hyp3_cloud", "external_ingest"] },
                     "param_overrides": { "type": "object" },
                     "dem_path": { "type": "string" },
@@ -7319,6 +7319,59 @@ mod tests {
             })
         )
         .is_some());
+
+        // insar_project_create_or_configure schema, validation, and execution must accept sop_05_hyp3_dinsar.
+        let create_schema = extension_tools()
+            .into_iter()
+            .find(|t| t.name == "insar_project_create_or_configure")
+            .expect("insar_project_create_or_configure tool schema");
+        let recipe_enum = create_schema.parameters["properties"]["active_recipe_id"]["enum"]
+            .as_array()
+            .expect("active_recipe_id enum array");
+        assert!(
+            recipe_enum
+                .iter()
+                .any(|v| v.as_str() == Some("sop_05_hyp3_dinsar")),
+            "active_recipe_id schema enum must include sop_05_hyp3_dinsar"
+        );
+
+        let sop05_root = base.join("sop05_via_assistant");
+        fs::create_dir_all(&sop05_root).unwrap();
+        let sop05_input = json!({
+            "name": "Sop05AssistantProj",
+            "root_dir": sop05_root.to_string_lossy().into_owned(),
+            "active_recipe_id": "sop_05_hyp3_dinsar",
+            "active_l2_engine": "hyp3_cloud"
+        });
+        assert!(validate_input("insar_project_create_or_configure", &sop05_input).is_none());
+        let created_res = execute(
+            "insar_project_create_or_configure",
+            &sop05_input,
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(created_res["ok"], true, "expected ok: {created_res}");
+        let sop05_pid = created_res["project_id"]
+            .as_str()
+            .expect("created project_id");
+        let sop05_insp = inspect_project_readonly(
+            &rt.project_state,
+            &rt.ifg_state,
+            &data_dir,
+            &InsarProjectInspectRequest {
+                project_id: Some(sop05_pid.to_owned()),
+                root_dir: None,
+            },
+        )
+        .expect("inspect created SOP-05 project");
+        assert_eq!(
+            sop05_insp.manifest.active_recipe_id,
+            InsarSopRecipeId::Sop05Hyp3Dinsar
+        );
+        assert_eq!(
+            sop05_insp.manifest.active_l2_engine,
+            InsarL2EngineKind::Hyp3Cloud
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

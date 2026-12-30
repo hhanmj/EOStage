@@ -8386,22 +8386,94 @@ def _dinsar_resolve_colormap_lut(
 
 
 def _dinsar_save_rgba_png_atomic(out_png_path: Path, rgba_u8: Any) -> None:
+    import struct
     import uuid
+    import zlib
+    import numpy as np
 
+    arr = np.ascontiguousarray(rgba_u8, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] != 4:
+        raise WorkerError("DINSAR_PNG_ENCODE_FAILED", f"Expected (H, W, 4) RGBA uint8 array, got {arr.shape}")
+    h, w, _ = arr.shape
+    raw_scanlines = np.empty((h, 1 + w * 4), dtype=np.uint8)
+    raw_scanlines[:, 0] = 0
+    raw_scanlines[:, 1:] = arr.reshape(h, w * 4)
+    compressed = zlib.compress(raw_scanlines.tobytes(), level=6)
+
+    def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type)
+        crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+        return struct.pack("!I", len(data)) + chunk_type + data + struct.pack("!I", crc)
+
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", compressed)
+        + _png_chunk(b"IEND", b"")
+    )
     out_png_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_png = out_png_path.parent / f".{out_png_path.stem}.{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp.png"
-    try:
-        from PIL import Image
-
-        Image.fromarray(rgba_u8, mode="RGBA").save(str(tmp_png), format="PNG", compress_level=6)
-    except ImportError:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
-        plt.imsave(str(tmp_png), rgba_u8.astype("float32") / 255.0)
+    tmp_png.write_bytes(png_bytes)
     os.replace(tmp_png, out_png_path)
+
+
+def _dinsar_is_macos_system_root_symlink(path: Path) -> bool:
+    if sys.platform != "darwin":
+        return False
+    expected = {
+        "/var": ("private/var", "/private/var"),
+        "/tmp": ("private/tmp", "/private/tmp"),
+        "/etc": ("private/etc", "/private/etc"),
+    }.get(str(path))
+    if expected is None:
+        return False
+    try:
+        target = os.readlink(str(path))
+        return target in expected
+    except OSError:
+        return False
+
+
+def _dinsar_validate_safe_path(
+    raw_path: str | Path,
+    *,
+    label: str,
+    allowed_root: Path | None = None,
+    expect_dir: bool = False,
+) -> Path:
+    s_raw = str(raw_path).strip()
+    if not s_raw or any(ord(c) < 32 for c in s_raw):
+        raise WorkerError("DINSAR_UNSAFE_PATH", f"{label} is empty or contains control characters")
+    p = Path(s_raw)
+    if not p.is_absolute():
+        raise WorkerError("DINSAR_UNSAFE_PATH", f"{label} must be an absolute path: {s_raw}")
+    if ".." in p.parts:
+        raise WorkerError("DINSAR_UNSAFE_PATH", f"{label} must not contain parent traversal ('..'): {s_raw}")
+    accum = Path(p.parts[0])
+    for part in p.parts[1:]:
+        accum = accum / part
+        if accum.is_symlink() and not _dinsar_is_macos_system_root_symlink(accum):
+            raise WorkerError("DINSAR_UNSAFE_PATH", f"{label} traverses or targets a symlink: {accum}")
+    if p.is_symlink():
+        raise WorkerError("DINSAR_UNSAFE_PATH", f"{label} must not be a symlink: {p}")
+    if expect_dir:
+        if not p.is_dir():
+            raise WorkerError("DINSAR_UNSAFE_PATH", f"{label} is not a directory: {p}")
+    else:
+        if not p.is_file():
+            raise WorkerError("DINSAR_UNSAFE_PATH", f"{label} is not a regular file: {p}")
+    if allowed_root is not None:
+        canon_root = allowed_root.resolve()
+        canon_target = p.resolve()
+        try:
+            canon_target.relative_to(canon_root)
+        except ValueError as exc:
+            raise WorkerError(
+                "DINSAR_UNSAFE_PATH",
+                f"{label} escapes allowed root {canon_root}: {canon_target}",
+            ) from exc
+    return p
 
 
 def _dinsar_render_3857_overlay(
@@ -8629,37 +8701,92 @@ def mode_dinsar_prepare_pair(cfg: dict[str, Any]) -> dict[str, Any]:
     sources_path = workspace_dir / DINSAR_SOURCES_FILENAME
 
     if render_only:
-        if not manifest_path.is_file():
+        if manifest_path.is_symlink() or not manifest_path.is_file():
             raise WorkerError(
                 "DINSAR_MANIFEST_MISSING",
-                f"Workspace does not contain {DINSAR_MANIFEST_FILENAME}: {workspace_dir}",
+                f"Workspace does not contain valid {DINSAR_MANIFEST_FILENAME}: {workspace_dir}",
             )
-        if not sources_path.is_file():
+        if sources_path.is_symlink() or not sources_path.is_file():
             raise WorkerError(
                 "DINSAR_SOURCES_MISSING",
-                f"Workspace does not contain {DINSAR_SOURCES_FILENAME}: {workspace_dir}",
+                f"Workspace does not contain valid {DINSAR_SOURCES_FILENAME}: {workspace_dir}",
             )
         sources = json.loads(sources_path.read_text(encoding="utf-8"))
         pair_id = str(sources["pair_id"])
         meta = dict(sources["metadata"])
-        unw_tif_path = Path(sources["unw_phase_tif"])
-        corr_tif_path = Path(sources["corr_tif"])
-        native_wrapped_path = Path(sources["native_wrapped_tif"]) if sources.get("native_wrapped_tif") else None
-        water_mask_path = Path(sources["water_mask_tif"]) if sources.get("water_mask_tif") else None
-        dem_tif_str = sources.get("dem_tif")
+        pair_root_raw = sources.get("pair_root")
+        pair_root_path = (
+            _dinsar_validate_safe_path(pair_root_raw, label="pair_root", expect_dir=True)
+            if pair_root_raw
+            else None
+        )
+        unw_tif_path = _dinsar_validate_safe_path(
+            sources["unw_phase_tif"], label="unw_phase_tif", allowed_root=pair_root_path
+        )
+        corr_tif_path = _dinsar_validate_safe_path(
+            sources["corr_tif"], label="corr_tif", allowed_root=pair_root_path
+        )
+        native_wrapped_path = (
+            _dinsar_validate_safe_path(
+                sources["native_wrapped_tif"], label="native_wrapped_tif", allowed_root=pair_root_path
+            )
+            if sources.get("native_wrapped_tif")
+            else None
+        )
+        water_mask_path = (
+            _dinsar_validate_safe_path(
+                sources["water_mask_tif"], label="water_mask_tif", allowed_root=pair_root_path
+            )
+            if sources.get("water_mask_tif")
+            else None
+        )
+        dem_tif_str = (
+            str(
+                _dinsar_validate_safe_path(
+                    sources["dem_tif"], label="dem_tif", allowed_root=pair_root_path
+                )
+            )
+            if sources.get("dem_tif")
+            else None
+        )
     else:
-        pair_dir = Path(str(cfg["pair_dir"]))
+        pair_dir = _dinsar_validate_safe_path(cfg["pair_dir"], label="pair_dir", expect_dir=True)
         discovered = _dinsar_discover_pair_files(pair_dir)
         pair_id = discovered["pair_id"]
         txt_path = Path(discovered["metadata_txt"]) if discovered.get("metadata_txt") else None
         meta = _dinsar_parse_hyp3_metadata(txt_path, pair_id)
-        unw_tif_path = Path(discovered["unw_phase_tif"])
-        corr_tif_path = Path(discovered["corr_tif"])
-        native_wrapped_path = Path(discovered["native_wrapped_tif"]) if discovered.get("native_wrapped_tif") else None
-        water_mask_path = Path(discovered["water_mask_tif"]) if discovered.get("water_mask_tif") else None
-        dem_tif_str = discovered.get("dem_tif")
+        unw_tif_path = _dinsar_validate_safe_path(
+            discovered["unw_phase_tif"], label="unw_phase_tif", allowed_root=pair_dir
+        )
+        corr_tif_path = _dinsar_validate_safe_path(
+            discovered["corr_tif"], label="corr_tif", allowed_root=pair_dir
+        )
+        native_wrapped_path = (
+            _dinsar_validate_safe_path(
+                discovered["native_wrapped_tif"], label="native_wrapped_tif", allowed_root=pair_dir
+            )
+            if discovered.get("native_wrapped_tif")
+            else None
+        )
+        water_mask_path = (
+            _dinsar_validate_safe_path(
+                discovered["water_mask_tif"], label="water_mask_tif", allowed_root=pair_dir
+            )
+            if discovered.get("water_mask_tif")
+            else None
+        )
+        dem_tif_str = (
+            str(
+                _dinsar_validate_safe_path(
+                    discovered["dem_tif"], label="dem_tif", allowed_root=pair_dir
+                )
+            )
+            if discovered.get("dem_tif")
+            else None
+        )
         sources = {
             "pair_id": pair_id,
+            "pair_root": str(pair_dir.resolve()),
             "unw_phase_tif": str(unw_tif_path),
             "corr_tif": str(corr_tif_path),
             "native_wrapped_tif": str(native_wrapped_path) if native_wrapped_path else None,
@@ -8669,6 +8796,12 @@ def mode_dinsar_prepare_pair(cfg: dict[str, Any]) -> dict[str, Any]:
             "metadata_txt": discovered.get("metadata_txt"),
             "metadata": meta,
             "ref_phase_rad": 0.0,
+            "custom_ref_active": False,
+            "reference_lat": meta.get("reference_lat"),
+            "reference_lon": meta.get("reference_lon"),
+            "reference_row": None,
+            "reference_col": None,
+            "layer_colormaps": dict(DINSAR_DEFAULT_COLORMAPS),
         }
 
     unw_arr, gt, proj_wkt, width, height = _dinsar_read_geotiff(unw_tif_path)
@@ -8686,6 +8819,7 @@ def mode_dinsar_prepare_pair(cfg: dict[str, Any]) -> dict[str, Any]:
             water_arr = w_arr
 
     ref_phase_rad = 0.0
+    custom_ref_active = False
     reference_lat: float | None = meta.get("reference_lat")
     reference_lon: float | None = meta.get("reference_lon")
     reference_row: int | None = None
@@ -8706,10 +8840,29 @@ def mode_dinsar_prepare_pair(cfg: dict[str, Any]) -> dict[str, Any]:
                 f"Reference point ({r_lat:.6f}, {r_lon:.6f}) at pixel ({rr}, {rc}) has NoData unwrapped phase",
             )
         ref_phase_rad = ref_val
+        custom_ref_active = True
         reference_lat = r_lat
         reference_lon = r_lon
         reference_row = rr
         reference_col = rc
+    elif render_only and bool(sources.get("custom_ref_active", False)):
+        saved_phase = sources.get("ref_phase_rad")
+        if saved_phase is not None and math.isfinite(float(saved_phase)):
+            ref_phase_rad = float(saved_phase)
+        custom_ref_active = True
+        reference_lat = sources.get("reference_lat")
+        reference_lon = sources.get("reference_lon")
+        reference_row = sources.get("reference_row")
+        reference_col = sources.get("reference_col")
+        if (reference_row is None or reference_col is None) and reference_lat is not None and reference_lon is not None:
+            try:
+                rr, rc = _dinsar_lalo_to_row_col_gdal(float(reference_lat), float(reference_lon), gt, proj_wkt)
+                if 0 <= rr < height and 0 <= rc < width:
+                    reference_row = rr
+                    reference_col = rc
+            except Exception:
+                reference_row = None
+                reference_col = None
     elif reference_lat is not None and reference_lon is not None:
         try:
             rr, rc = _dinsar_lalo_to_row_col_gdal(reference_lat, reference_lon, gt, proj_wkt)
@@ -8840,18 +8993,34 @@ def mode_dinsar_prepare_pair(cfg: dict[str, Any]) -> dict[str, Any]:
             ssot_path=colormap_ssot_path,
         )
 
+    saved_layer_cmaps = dict(DINSAR_DEFAULT_COLORMAPS)
+    if isinstance(sources.get("layer_colormaps"), dict):
+        for k, v in sources["layer_colormaps"].items():
+            if k in DINSAR_VALID_LAYERS and isinstance(v, str) and v.strip():
+                saved_layer_cmaps[k] = v.strip()
+
+    # Always refresh all 3 lightweight <=1024px EPSG:3857 PNG overlays so sibling
+    # artifacts on disk stay strictly synchronized with manifest, masks, and Ref ★.
     active_render: dict[str, Any] | None = None
-    if render_only:
-        active_render = _render_layer(layer_kind, req_colormap)
-    else:
-        for kind in DINSAR_VALID_LAYERS:
-            cmap_for_kind = req_colormap if kind == layer_kind else None
-            rendered = _render_layer(kind, cmap_for_kind)
-            if kind == layer_kind:
-                active_render = rendered
+    for kind in DINSAR_VALID_LAYERS:
+        cmap_for_kind = (
+            req_colormap
+            if (kind == layer_kind and req_colormap is not None and str(req_colormap).strip())
+            else saved_layer_cmaps.get(kind)
+        )
+        rendered = _render_layer(kind, cmap_for_kind)
+        saved_layer_cmaps[kind] = rendered["colormap"]
+        if kind == layer_kind:
+            active_render = rendered
 
     assert active_render is not None
     sources["ref_phase_rad"] = float(ref_phase_rad)
+    sources["custom_ref_active"] = bool(custom_ref_active)
+    sources["reference_lat"] = reference_lat
+    sources["reference_lon"] = reference_lon
+    sources["reference_row"] = reference_row
+    sources["reference_col"] = reference_col
+    sources["layer_colormaps"] = saved_layer_cmaps
     _dinsar_write_atomic_json(sources_path, sources)
 
     fringe_mm = round(DINSAR_HALF_WAVELENGTH_MM / fringe_scale, 5)
@@ -8970,16 +9139,24 @@ def mode_dinsar_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
     from osgeo import gdal
 
     gdal.UseExceptions()
-    workspace_dir = Path(str(cfg["workspace_dir"]))
+    workspace_dir = _dinsar_validate_safe_path(cfg["workspace_dir"], label="workspace_dir", expect_dir=True)
     manifest_path = workspace_dir / DINSAR_MANIFEST_FILENAME
-    if not manifest_path.is_file():
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         raise WorkerError(
             "DINSAR_MANIFEST_MISSING",
-            f"Workspace does not contain {DINSAR_MANIFEST_FILENAME}: {workspace_dir}",
+            f"Workspace does not contain valid {DINSAR_MANIFEST_FILENAME}: {workspace_dir}",
         )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     sources_path = workspace_dir / DINSAR_SOURCES_FILENAME
+    if sources_path.is_symlink():
+        raise WorkerError("DINSAR_UNSAFE_PATH", f"{DINSAR_SOURCES_FILENAME} must not be a symlink")
     sources = json.loads(sources_path.read_text(encoding="utf-8")) if sources_path.is_file() else {}
+    pair_root_raw = sources.get("pair_root")
+    pair_root_path = (
+        _dinsar_validate_safe_path(pair_root_raw, label="pair_root", expect_dir=True)
+        if pair_root_raw
+        else None
+    )
 
     lat = float(cfg["lat"])
     lon = float(cfg["lon"])
@@ -9000,12 +9177,43 @@ def mode_dinsar_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
         else bool(cfg.get("apply_water_mask"))
     )
 
-    los_path = Path(manifest.get("los_displacement_tif") or (workspace_dir / "los_displacement_mm.tif"))
-    wrap_path = Path(manifest.get("wrapped_phase_tif") or (workspace_dir / "wrapped_phase_rad.tif"))
-    coh_path = Path(manifest.get("coherence_tif") or (workspace_dir / "coherence.tif"))
-    unw_adj_path = workspace_dir / "unwrapped_phase_rad.tif"
-    dem_path = Path(manifest["dem_tif"]) if manifest.get("dem_tif") else None
-    water_mask_path = Path(sources["water_mask_tif"]) if sources.get("water_mask_tif") else None
+    # Strictly anchor workspace-generated rasters to workspace_dir/<fixed_name> (ignoring any tampered manifest paths).
+    los_path = _dinsar_validate_safe_path(
+        workspace_dir / "los_displacement_mm.tif",
+        label="los_displacement_mm.tif",
+        allowed_root=workspace_dir,
+    )
+    wrap_candidate = workspace_dir / "wrapped_phase_rad.tif"
+    wrap_path = (
+        _dinsar_validate_safe_path(wrap_candidate, label="wrapped_phase_rad.tif", allowed_root=workspace_dir)
+        if wrap_candidate.exists() or wrap_candidate.is_symlink()
+        else None
+    )
+    coh_candidate = workspace_dir / "coherence.tif"
+    coh_path = (
+        _dinsar_validate_safe_path(coh_candidate, label="coherence.tif", allowed_root=workspace_dir)
+        if coh_candidate.exists() or coh_candidate.is_symlink()
+        else None
+    )
+    unw_candidate = workspace_dir / "unwrapped_phase_rad.tif"
+    unw_adj_path = (
+        _dinsar_validate_safe_path(unw_candidate, label="unwrapped_phase_rad.tif", allowed_root=workspace_dir)
+        if unw_candidate.exists() or unw_candidate.is_symlink()
+        else None
+    )
+
+    dem_raw = sources.get("dem_tif") or manifest.get("dem_tif")
+    dem_path = (
+        _dinsar_validate_safe_path(dem_raw, label="dem_tif", allowed_root=pair_root_path)
+        if dem_raw
+        else None
+    )
+    water_raw = sources.get("water_mask_tif")
+    water_mask_path = (
+        _dinsar_validate_safe_path(water_raw, label="water_mask_tif", allowed_root=pair_root_path)
+        if water_raw
+        else None
+    )
 
     ds_los = gdal.Open(str(los_path), gdal.GA_ReadOnly)
     if ds_los is None:
@@ -9041,17 +9249,17 @@ def mode_dinsar_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
         }
 
     los_val = _dinsar_read_single_pixel(los_path, row, col)
-    wrap_val = _dinsar_read_single_pixel(wrap_path, row, col) if wrap_path.is_file() else None
-    coh_val = _dinsar_read_single_pixel(coh_path, row, col) if coh_path.is_file() else None
+    wrap_val = _dinsar_read_single_pixel(wrap_path, row, col) if wrap_path is not None else None
+    coh_val = _dinsar_read_single_pixel(coh_path, row, col) if coh_path is not None else None
     unw_val = (
         _dinsar_read_single_pixel(unw_adj_path, row, col)
-        if unw_adj_path.is_file()
+        if unw_adj_path is not None
         else (los_val / DINSAR_PHASE_TO_LOS_MM if los_val is not None else None)
     )
-    dem_val = _dinsar_read_pixel_at_lalo(dem_path, lat, lon) if (dem_path is not None and dem_path.is_file()) else None
+    dem_val = _dinsar_read_pixel_at_lalo(dem_path, lat, lon) if dem_path is not None else None
 
     water_masked = False
-    if apply_water_mask and water_mask_path is not None and water_mask_path.is_file():
+    if apply_water_mask and water_mask_path is not None:
         w_val = _dinsar_read_single_pixel(water_mask_path, row, col)
         if w_val is not None and w_val == 0.0:
             water_masked = True

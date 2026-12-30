@@ -773,12 +773,221 @@ pub(crate) fn extract_hyp3_zip_safely(
     extract_res
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    let expected_target = match path.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    fs::read_link(path)
+        .map(|target| {
+            let s = target.to_string_lossy();
+            s == expected_target || s == format!("/{expected_target}")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_system_root_symlink(_path: &Path) -> bool {
+    false
+}
+
+fn reject_symlinked_ancestors(label: &str, path: &Path) -> Result<(), ShellError> {
+    let mut accum = PathBuf::new();
+    for comp in path.components() {
+        accum.push(comp.as_os_str());
+        if let Ok(md) = fs::symlink_metadata(&accum) {
+            if md.file_type().is_symlink() && !is_macos_system_root_symlink(&accum) {
+                return Err(err(
+                    "DINSAR_UNSAFE_PATH",
+                    format!("{label} must not traverse or target a symlinked path."),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_dinsar_input_path(
+    raw: &str,
+    data_root: Option<&Path>,
+) -> Result<(PathBuf, bool), ShellError> {
+    let input_path = normalize_and_validate_abs_path("input_path", raw)?;
+    reject_symlinked_ancestors("input_path", &input_path)?;
+
+    let input_meta = fs::symlink_metadata(&input_path).map_err(|e| {
+        err(
+            "DINSAR_INPUT_NOT_FOUND",
+            format!("input_path is not accessible: {e}"),
+        )
+    })?;
+    if input_meta.file_type().is_symlink() {
+        return Err(err(
+            "DINSAR_UNSAFE_PATH",
+            "Refusing to open symlinked input_path.",
+        ));
+    }
+    let is_zip = input_meta.is_file()
+        && input_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip && !input_meta.is_dir() {
+        return Err(err(
+            "DINSAR_INVALID_INPUT",
+            "input_path must be an existing HyP3 pair directory or .zip archive.",
+        ));
+    }
+
+    // Enforce OS system/credential directory and EOStage data_root vault containment
+    // on both pair directories and the parent directory of ZIP archives.
+    let dir_to_check = if is_zip {
+        input_path.parent().ok_or_else(|| {
+            err(
+                "DINSAR_UNSAFE_PATH",
+                "input_path ZIP archive has no parent directory.",
+            )
+        })?
+    } else {
+        input_path.as_path()
+    };
+    validate_output_dir_path_with_root("input_path", &dir_to_check.to_string_lossy(), data_root)
+        .map_err(|e| {
+            err(
+                "DINSAR_UNSAFE_PATH",
+                e.context.unwrap_or_else(|| {
+                    "input_path points to a protected or unsafe path.".to_owned()
+                }),
+            )
+        })?;
+    Ok((input_path, is_zip))
+}
+
+fn validate_existing_workspace_dir(
+    raw: &str,
+    data_root: Option<&Path>,
+) -> Result<PathBuf, ShellError> {
+    let ws_path = normalize_and_validate_abs_path("workspace_dir", raw)?;
+    validate_output_dir_path_with_root("workspace_dir", &ws_path.to_string_lossy(), data_root)
+        .map_err(|e| {
+            err(
+                "DINSAR_UNSAFE_PATH",
+                e.context.unwrap_or_else(|| {
+                    "workspace_dir points to a protected or symlinked path.".to_owned()
+                }),
+            )
+        })?;
+    let ws_meta = fs::symlink_metadata(&ws_path).map_err(|e| {
+        err(
+            "DINSAR_WORKSPACE_NOT_FOUND",
+            format!("workspace_dir not accessible: {e}"),
+        )
+    })?;
+    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
+        return Err(err(
+            "DINSAR_UNSAFE_PATH",
+            "workspace_dir must be a non-symlink directory.",
+        ));
+    }
+    let manifest_path = ws_path.join(DINSAR_MANIFEST_FILENAME);
+    let m_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
+        err(
+            "DINSAR_MANIFEST_MISSING",
+            format!(
+                "workspace_dir does not contain {DINSAR_MANIFEST_FILENAME}: {}",
+                ws_path.display()
+            ),
+        )
+    })?;
+    if m_meta.file_type().is_symlink() || !m_meta.is_file() {
+        return Err(err(
+            "DINSAR_MANIFEST_MISSING",
+            "dinsar_pair_manifest.json must be a regular non-symlink file.",
+        ));
+    }
+    fs::canonicalize(&ws_path).map_err(|e| {
+        err(
+            "DINSAR_IO_ERROR",
+            format!("Failed to canonicalize workspace_dir: {e}"),
+        )
+    })
+}
+
+fn is_path_segment_under_appdir(segment: &str, appdir: &str) -> bool {
+    let seg = segment.trim().trim_end_matches('/');
+    let prefix = appdir.trim().trim_end_matches('/');
+    if seg.is_empty() || prefix.is_empty() {
+        return false;
+    }
+    seg == prefix
+        || seg
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Strips Linux AppImage `$APPDIR` entries from a colon-delimited `PATH` string
+/// when either `APPIMAGE` or `APPDIR` is active, returning `None` if no change
+/// is needed.
+pub(crate) fn strip_appdir_from_path_str(
+    raw_path: &str,
+    appimage: Option<&str>,
+    appdir: Option<&str>,
+) -> Option<String> {
+    let has_appimage = appimage.is_some_and(|v| !v.trim().is_empty());
+    let clean_appdir = appdir
+        .map(|v| v.trim().trim_end_matches('/'))
+        .filter(|v| !v.is_empty());
+    if !has_appimage && clean_appdir.is_none() {
+        return None;
+    }
+    let prefix = clean_appdir?;
+    let mut kept = Vec::new();
+    let mut stripped_any = false;
+    for seg in raw_path.split(':') {
+        if seg.is_empty() {
+            continue;
+        }
+        if is_path_segment_under_appdir(seg, prefix) {
+            stripped_any = true;
+        } else {
+            kept.push(seg);
+        }
+    }
+    if !stripped_any {
+        return None;
+    }
+    Some(kept.join(":"))
+}
+
+fn apply_non_conda_path_scrub(cmd: &mut Command) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let raw_path = std::env::var("PATH").ok();
+    let appimage = std::env::var("APPIMAGE").ok();
+    let appdir = std::env::var("APPDIR").ok();
+    if let Some(ref path_str) = raw_path {
+        if let Some(cleaned) =
+            strip_appdir_from_path_str(path_str, appimage.as_deref(), appdir.as_deref())
+        {
+            if cleaned.is_empty() {
+                cmd.env_remove("PATH");
+            } else {
+                cmd.env("PATH", cleaned);
+            }
+        }
+    }
+}
+
 fn probe_python_has_gdal(env_prefix: Option<&Path>, python_path: &Path) -> bool {
     let mut cmd = Command::new(python_path);
     if let Some(prefix) = env_prefix {
         configure_isolated_conda_command(&mut cmd, prefix, python_path);
     } else {
         apply_sanitized_subprocess_env(&mut cmd, Some(python_path));
+        apply_non_conda_path_scrub(&mut cmd);
         cmd.env("PYTHONNOUSERSITE", "1");
     }
     cmd.arg("-s")
@@ -867,7 +1076,28 @@ fn resolve_python_for_dinsar(
 
 fn which_in_path(bin_name: &str) -> Result<PathBuf, ()> {
     let path_var = std::env::var_os("PATH").ok_or(())?;
+    let active_appdir = if cfg!(target_os = "linux") {
+        let has_appimage = std::env::var("APPIMAGE")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        let appdir = std::env::var("APPDIR")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_owned())
+            .filter(|v| !v.is_empty());
+        if has_appimage || appdir.is_some() {
+            appdir
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     for dir in std::env::split_paths(&path_var) {
+        if let Some(ref prefix) = active_appdir {
+            if is_path_segment_under_appdir(&dir.to_string_lossy(), prefix) {
+                continue;
+            }
+        }
         let cand = dir.join(bin_name);
         if cand.is_file() {
             return Ok(cand);
@@ -916,6 +1146,7 @@ fn run_dinsar_worker_json(
         configure_isolated_conda_command(&mut cmd, prefix, &python_path);
     } else {
         apply_sanitized_subprocess_env(&mut cmd, Some(&python_path));
+        apply_non_conda_path_scrub(&mut cmd);
         cmd.env("PYTHONNOUSERSITE", "1");
         cmd.env("PYTHONUNBUFFERED", "1");
         cmd.env("MPLBACKEND", "Agg");
@@ -978,6 +1209,8 @@ fn run_dinsar_worker_json(
             "DINSAR_SOURCES_MISSING" => "DINSAR_SOURCES_MISSING",
             "DINSAR_GRID_MISMATCH" => "DINSAR_GRID_MISMATCH",
             "DINSAR_INVALID_COORD" => "DINSAR_INVALID_COORD",
+            "DINSAR_UNSAFE_PATH" => "DINSAR_UNSAFE_PATH",
+            "DINSAR_PNG_ENCODE_FAILED" => "DINSAR_PNG_ENCODE_FAILED",
             _ => "DINSAR_WORKER_ERROR",
         };
         let msg = val
@@ -1027,37 +1260,13 @@ pub fn prepare_hyp3_pair_sync(
     req: &Hyp3DinsarPrepareRequest,
 ) -> Result<Hyp3DinsarPairResult, ShellError> {
     // Validate EVERY input before creating any directory or touching disk.
-    let input_path = normalize_and_validate_abs_path("input_path", &req.input_path)?;
     let layer_kind = validate_dinsar_layer_kind(req.layer_kind.as_deref())?;
     let min_coherence = validate_min_coherence(req.min_coherence)?;
     let apply_water_mask = req.apply_water_mask.unwrap_or(true);
     let fringe_scale = validate_fringe_scale(req.fringe_scale)?;
     let stretch_vabs_mm = validate_stretch_vabs_mm(req.stretch_vabs_mm)?;
     let custom_ref = validate_optional_ref_point(req.ref_lat, req.ref_lon)?;
-
-    let input_meta = fs::symlink_metadata(&input_path).map_err(|e| {
-        err(
-            "DINSAR_INPUT_NOT_FOUND",
-            format!("input_path is not accessible: {e}"),
-        )
-    })?;
-    if input_meta.file_type().is_symlink() {
-        return Err(err(
-            "DINSAR_UNSAFE_PATH",
-            "Refusing to open symlinked input_path.",
-        ));
-    }
-    let is_zip = input_meta.is_file()
-        && input_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-    if !is_zip && !input_meta.is_dir() {
-        return Err(err(
-            "DINSAR_INVALID_INPUT",
-            "input_path must be an existing HyP3 pair directory or .zip archive.",
-        ));
-    }
+    let (input_path, is_zip) = validate_dinsar_input_path(&req.input_path, data_root)?;
 
     let mut rust_meta: Option<Hyp3TextMetadata> = None;
     if !is_zip {
@@ -1168,51 +1377,16 @@ pub fn prepare_hyp3_pair_sync(
 
 pub fn render_overlay_sync(
     app_data_dir: &Path,
+    data_root: Option<&Path>,
     req: &Hyp3DinsarRenderRequest,
 ) -> Result<Hyp3DinsarPairResult, ShellError> {
-    let ws_path = normalize_and_validate_abs_path("workspace_dir", &req.workspace_dir)?;
     let layer_kind = validate_dinsar_layer_kind(req.layer_kind.as_deref())?;
     let min_coherence = validate_min_coherence(req.min_coherence)?;
     let apply_water_mask = req.apply_water_mask.unwrap_or(true);
     let fringe_scale = validate_fringe_scale(req.fringe_scale)?;
     let stretch_vabs_mm = validate_stretch_vabs_mm(req.stretch_vabs_mm)?;
     let custom_ref = validate_optional_ref_point(req.ref_lat, req.ref_lon)?;
-
-    let ws_meta = fs::symlink_metadata(&ws_path).map_err(|e| {
-        err(
-            "DINSAR_WORKSPACE_NOT_FOUND",
-            format!("workspace_dir not accessible: {e}"),
-        )
-    })?;
-    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
-        return Err(err(
-            "DINSAR_UNSAFE_PATH",
-            "workspace_dir must be a non-symlink directory.",
-        ));
-    }
-    let manifest_path = ws_path.join(DINSAR_MANIFEST_FILENAME);
-    let m_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
-        err(
-            "DINSAR_MANIFEST_MISSING",
-            format!(
-                "workspace_dir does not contain {DINSAR_MANIFEST_FILENAME}: {}",
-                ws_path.display()
-            ),
-        )
-    })?;
-    if m_meta.file_type().is_symlink() || !m_meta.is_file() {
-        return Err(err(
-            "DINSAR_MANIFEST_MISSING",
-            "dinsar_pair_manifest.json must be a regular non-symlink file.",
-        ));
-    }
-
-    let canon_ws = fs::canonicalize(&ws_path).map_err(|e| {
-        err(
-            "DINSAR_IO_ERROR",
-            format!("Failed to canonicalize workspace_dir: {e}"),
-        )
-    })?;
+    let canon_ws = validate_existing_workspace_dir(&req.workspace_dir, data_root)?;
 
     let cfg = serde_json::json!({
         "render_only": true,
@@ -1238,48 +1412,13 @@ pub fn render_overlay_sync(
 
 pub fn query_pixel_sync(
     app_data_dir: &Path,
+    data_root: Option<&Path>,
     req: &Hyp3DinsarPixelQueryRequest,
 ) -> Result<Hyp3DinsarPixelQueryResult, ShellError> {
-    let ws_path = normalize_and_validate_abs_path("workspace_dir", &req.workspace_dir)?;
     validate_wgs84_coord(req.lat, req.lon)?;
     let min_coherence = validate_min_coherence(req.min_coherence)?;
     let apply_water_mask = req.apply_water_mask.unwrap_or(true);
-
-    let ws_meta = fs::symlink_metadata(&ws_path).map_err(|e| {
-        err(
-            "DINSAR_WORKSPACE_NOT_FOUND",
-            format!("workspace_dir not accessible: {e}"),
-        )
-    })?;
-    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
-        return Err(err(
-            "DINSAR_UNSAFE_PATH",
-            "workspace_dir must be a non-symlink directory.",
-        ));
-    }
-    let manifest_path = ws_path.join(DINSAR_MANIFEST_FILENAME);
-    let m_meta = fs::symlink_metadata(&manifest_path).map_err(|_| {
-        err(
-            "DINSAR_MANIFEST_MISSING",
-            format!(
-                "workspace_dir does not contain {DINSAR_MANIFEST_FILENAME}: {}",
-                ws_path.display()
-            ),
-        )
-    })?;
-    if m_meta.file_type().is_symlink() || !m_meta.is_file() {
-        return Err(err(
-            "DINSAR_MANIFEST_MISSING",
-            "dinsar_pair_manifest.json must be a regular non-symlink file.",
-        ));
-    }
-
-    let canon_ws = fs::canonicalize(&ws_path).map_err(|e| {
-        err(
-            "DINSAR_IO_ERROR",
-            format!("Failed to canonicalize workspace_dir: {e}"),
-        )
-    })?;
+    let canon_ws = validate_existing_workspace_dir(&req.workspace_dir, data_root)?;
 
     let cfg = serde_json::json!({
         "workspace_dir": canon_ws.to_string_lossy(),
@@ -1329,9 +1468,14 @@ pub async fn insar_dinsar_render_overlay(
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     let data_dir = resolve_app_data_dir(&app.state::<ApplicationServiceState>());
-    tauri::async_runtime::spawn_blocking(move || render_overlay_sync(&data_dir, &request))
-        .await
-        .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+    let data_root = app
+        .try_state::<crate::agent::AgentHostState>()
+        .and_then(|s| s.application().data_root());
+    tauri::async_runtime::spawn_blocking(move || {
+        render_overlay_sync(&data_dir, data_root.as_deref(), &request)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -1342,9 +1486,14 @@ pub async fn insar_dinsar_query_pixel(
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     let data_dir = resolve_app_data_dir(&app.state::<ApplicationServiceState>());
-    tauri::async_runtime::spawn_blocking(move || query_pixel_sync(&data_dir, &request))
-        .await
-        .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+    let data_root = app
+        .try_state::<crate::agent::AgentHostState>()
+        .and_then(|s| s.application().data_root());
+    tauri::async_runtime::spawn_blocking(move || {
+        query_pixel_sync(&data_dir, data_root.as_deref(), &request)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[cfg(test)]
@@ -1507,6 +1656,7 @@ Longitude of the reference point (WGS84): 87.620000
         fs::create_dir_all(&empty_ws).expect("mkdir");
         let err_render = render_overlay_sync(
             &app_data,
+            None,
             &Hyp3DinsarRenderRequest {
                 workspace_dir: empty_ws.to_string_lossy().into_owned(),
                 ..Default::default()
@@ -1517,6 +1667,7 @@ Longitude of the reference point (WGS84): 87.620000
 
         let err_query = query_pixel_sync(
             &app_data,
+            None,
             &Hyp3DinsarPixelQueryRequest {
                 workspace_dir: empty_ws.to_string_lossy().into_owned(),
                 lat: 28.6,
@@ -1572,6 +1723,7 @@ Longitude of the reference point (WGS84): 87.620000
 
         let err_coord = query_pixel_sync(
             &app_data,
+            None,
             &Hyp3DinsarPixelQueryRequest {
                 workspace_dir: dir.to_string_lossy().into_owned(),
                 lat: 95.0,
@@ -1583,6 +1735,137 @@ Longitude of the reference point (WGS84): 87.620000
         assert_eq!(err_coord.code, "DINSAR_INVALID_COORD");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_data_root_vault_paths_across_prepare_render_and_query() {
+        let dir = make_tmp_dir("vault_guard");
+        let app_data = dir.join("app_data");
+        let vault_root = dir.join("eostage_vault");
+        let vault_pair = vault_root.join("pair_inside_vault");
+        let vault_ws = vault_root.join("ws_inside_vault");
+        fs::create_dir_all(&app_data).expect("mkdir");
+        fs::create_dir_all(&vault_pair).expect("mkdir");
+        fs::create_dir_all(&vault_ws).expect("mkdir");
+        fs::write(vault_ws.join(DINSAR_MANIFEST_FILENAME), b"{}").expect("write");
+
+        let err_prep = prepare_hyp3_pair_sync(
+            &app_data,
+            Some(&vault_root),
+            &Hyp3DinsarPrepareRequest {
+                input_path: vault_pair.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_prep.code, "DINSAR_UNSAFE_PATH");
+
+        let err_render = render_overlay_sync(
+            &app_data,
+            Some(&vault_root),
+            &Hyp3DinsarRenderRequest {
+                workspace_dir: vault_ws.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_render.code, "DINSAR_UNSAFE_PATH");
+
+        let err_query = query_pixel_sync(
+            &app_data,
+            Some(&vault_root),
+            &Hyp3DinsarPixelQueryRequest {
+                workspace_dir: vault_ws.to_string_lossy().into_owned(),
+                lat: 28.6,
+                lon: 87.38,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_query.code, "DINSAR_UNSAFE_PATH");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_ancestors_for_input_path_and_workspace_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_tmp_dir("sym_ancestor");
+        let app_data = dir.join("app_data");
+        let real_parent = dir.join("real_parent");
+        let real_pair = real_parent.join("pair");
+        let real_ws = real_parent.join("ws");
+        fs::create_dir_all(&app_data).expect("mkdir");
+        fs::create_dir_all(&real_pair).expect("mkdir");
+        fs::create_dir_all(&real_ws).expect("mkdir");
+        fs::write(real_ws.join(DINSAR_MANIFEST_FILENAME), b"{}").expect("write");
+
+        let link_parent = dir.join("link_parent");
+        symlink(&real_parent, &link_parent).expect("symlink");
+
+        let err_prep = prepare_hyp3_pair_sync(
+            &app_data,
+            None,
+            &Hyp3DinsarPrepareRequest {
+                input_path: link_parent.join("pair").to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_prep.code, "DINSAR_UNSAFE_PATH");
+
+        let err_render = render_overlay_sync(
+            &app_data,
+            None,
+            &Hyp3DinsarRenderRequest {
+                workspace_dir: link_parent.join("ws").to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_render.code, "DINSAR_UNSAFE_PATH");
+
+        let err_query = query_pixel_sync(
+            &app_data,
+            None,
+            &Hyp3DinsarPixelQueryRequest {
+                workspace_dir: link_parent.join("ws").to_string_lossy().into_owned(),
+                lat: 28.6,
+                lon: 87.38,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_query.code, "DINSAR_UNSAFE_PATH");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strips_linux_appimage_appdir_entries_from_fallback_path() {
+        let raw = "/tmp/.mount_EOStag123/usr/bin:/usr/local/bin:/tmp/.mount_EOStag123/bin:/usr/bin";
+        // No-op when neither APPIMAGE nor APPDIR is set.
+        assert_eq!(strip_appdir_from_path_str(raw, None, None), None);
+        // Active AppImage strips all segments under APPDIR while preserving host directories.
+        assert_eq!(
+            strip_appdir_from_path_str(
+                raw,
+                Some("/home/user/EOStage.AppImage"),
+                Some("/tmp/.mount_EOStag123/"),
+            ),
+            Some("/usr/local/bin:/usr/bin".to_owned())
+        );
+        // Only AppImage entries yields empty cleaned string.
+        assert_eq!(
+            strip_appdir_from_path_str(
+                "/tmp/.mount_EOStag123/usr/bin",
+                Some("/home/user/EOStage.AppImage"),
+                Some("/tmp/.mount_EOStag123"),
+            ),
+            Some(String::new())
+        );
     }
 
     #[test]

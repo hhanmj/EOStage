@@ -14,7 +14,6 @@ from pathlib import Path
 
 import numpy as np
 from osgeo import gdal, osr
-from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SSOT_PATH = REPO_ROOT / "contracts" / "colormaps" / "crameri-v8.0.1.json"
@@ -156,7 +155,7 @@ class TestHyp3DinsarWorker(unittest.TestCase):
             ws_dir = root / "ws"
             info = _build_synthetic_hyp3_pair(pair_dir, include_wrapped=False)
 
-            # Block mintpy import in a clean subprocess to prove zero mintpy dependency!
+            # Block mintpy, PIL, and matplotlib in a clean subprocess to prove pure GDAL + NumPy + stdlib execution!
             cfg_path = root / "cfg.json"
             cfg_path.write_text(
                 json.dumps(
@@ -174,7 +173,12 @@ class TestHyp3DinsarWorker(unittest.TestCase):
                 encoding="utf-8",
             )
             block_code = (
-                "import sys; sys.modules['mintpy'] = None; "
+                "import sys; "
+                "sys.modules['mintpy'] = None; "
+                "sys.modules['PIL'] = None; "
+                "sys.modules['PIL.Image'] = None; "
+                "sys.modules['matplotlib'] = None; "
+                "sys.modules['matplotlib.pyplot'] = None; "
                 f"sys.argv = ['worker', '--mode', 'dinsar_prepare_pair', '--config', {str(cfg_path)!r}]; "
                 "import importlib.util; "
                 f"spec = importlib.util.spec_from_file_location('w', {str(WORKER_PATH)!r}); "
@@ -337,10 +341,16 @@ class TestHyp3DinsarWorker(unittest.TestCase):
             self.assertGreater(res_25["stats"]["valid_pixels"], res_40["stats"]["valid_pixels"])
 
             # Rendered PNG must contain transparent (alpha == 0) pixels for masked regions
-            # and opaque (alpha == 255) pixels for valid land regions.
-            rgba = np.asarray(Image.open(res_40["overlay_png_path"]).convert("RGBA"))
-            self.assertTrue(np.any(rgba[..., 3] == 0), "masked pixels must have alpha=0")
-            self.assertTrue(np.any(rgba[..., 3] == 255), "valid pixels must have alpha=255")
+            # and opaque (alpha == 255) pixels for valid land regions (read purely via GDAL, zero PIL).
+            png_ds = gdal.Open(res_40["overlay_png_path"], gdal.GA_ReadOnly)
+            self.assertIsNotNone(png_ds)
+            assert png_ds is not None
+            rgba_bands = np.asarray(png_ds.ReadAsArray(), dtype=np.uint8)
+            png_ds = None
+            self.assertEqual(rgba_bands.shape[0], 4, "overlay PNG must be 4-band RGBA")
+            alpha = rgba_bands[3]
+            self.assertTrue(np.any(alpha == 0), "masked pixels must have alpha=0")
+            self.assertTrue(np.any(alpha == 255), "valid pixels must have alpha=255")
 
             # Coherence layer renders with default grayC colormap.
             res_coh = WORKER.mode_dinsar_prepare_pair(
@@ -521,6 +531,98 @@ class TestHyp3DinsarWorker(unittest.TestCase):
                 {"workspace_dir": str(ws_dir), "lat": lat_10_20, "lon": lon_10_20}
             )
             self.assertAlmostEqual(q_10_20["los_displacement_mm"], +WAVELENGTH_MM, places=3)
+
+            # [P1-1] Subsequent render_only=True with ref_lat=None, ref_lon=None (e.g. switching layer_kind)
+            # MUST preserve the persisted custom Ref ★ calibration instead of resetting to native ref.
+            los_png_before = (ws_dir / "los_displacement_3857.png").read_bytes()
+            res_switch = WORKER.mode_dinsar_prepare_pair(
+                {
+                    "render_only": True,
+                    "workspace_dir": str(ws_dir),
+                    "layer_kind": "wrapped_phase",
+                    "colormap": "romaO",
+                    "min_coherence": 0.40,
+                    "apply_water_mask": True,
+                    "fringe_scale": 0.25,
+                    "ref_lat": None,
+                    "ref_lon": None,
+                    "colormap_ssot_path": str(SSOT_PATH),
+                }
+            )
+            self.assertEqual(res_switch["reference_row"], 10)
+            self.assertEqual(res_switch["reference_col"], 10)
+            self.assertAlmostEqual(res_switch["reference_lat"], new_ref_lat, places=6)
+            self.assertAlmostEqual(res_switch["reference_lon"], new_ref_lon, places=6)
+            q_after_switch = WORKER.mode_dinsar_query_pixel(
+                {"workspace_dir": str(ws_dir), "lat": new_ref_lat, "lon": new_ref_lon}
+            )
+            self.assertEqual(q_after_switch["status"], "ok")
+            self.assertAlmostEqual(q_after_switch["los_displacement_mm"], 0.0, places=4)
+
+            # [P2-2] Sibling los_displacement_3857.png must ALSO refresh when min_coherence tightens
+            # during render_only=True for wrapped_phase so on-disk artifacts never drift.
+            los_png_after = (ws_dir / "los_displacement_3857.png").read_bytes()
+            self.assertNotEqual(los_png_before, los_png_after)
+
+    def test_rejects_tampered_manifest_and_symlinked_or_escaped_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pair_dir = root / "pair"
+            ws_dir = root / "ws"
+            outside_file = root / "outside_secret.tif"
+            info = _build_synthetic_hyp3_pair(pair_dir)
+            gt = info["gt"]
+
+            WORKER.mode_dinsar_prepare_pair(
+                {
+                    "pair_dir": str(pair_dir),
+                    "workspace_dir": str(ws_dir),
+                    "layer_kind": "los_displacement",
+                    "colormap_ssot_path": str(SSOT_PATH),
+                }
+            )
+            # Write a dummy GeoTIFF outside pair_dir & workspace_dir.
+            _write_geotiff(outside_file, np.zeros((4, 4), dtype=np.float32), gt, epsg=32645)
+
+            # 1. Tampering los_displacement_tif in manifest must be ignored (anchored strictly to workspace_dir).
+            manifest_path = ws_dir / "dinsar_pair_manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["los_displacement_tif"] = str(outside_file)
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            lat_10_10, lon_10_10 = _pixel_center_wgs84(10, 10, gt)
+            q_anchored = WORKER.mode_dinsar_query_pixel(
+                {"workspace_dir": str(ws_dir), "lat": lat_10_10, "lon": lon_10_10}
+            )
+            self.assertEqual(q_anchored["status"], "ok")
+            self.assertAlmostEqual(q_anchored["los_displacement_mm"], -HALF_WAVELENGTH_MM, places=3)
+
+            # 2. Tampering .dinsar_sources.json to point outside pair_root must fail closed.
+            sources_path = ws_dir / ".dinsar_sources.json"
+            orig_sources = json.loads(sources_path.read_text(encoding="utf-8"))
+            bad_sources = dict(orig_sources)
+            bad_sources["unw_phase_tif"] = str(outside_file)
+            sources_path.write_text(json.dumps(bad_sources), encoding="utf-8")
+            with self.assertRaises(WORKER.WorkerError) as cm_escape:
+                WORKER.mode_dinsar_prepare_pair(
+                    {
+                        "render_only": True,
+                        "workspace_dir": str(ws_dir),
+                        "layer_kind": "los_displacement",
+                        "colormap_ssot_path": str(SSOT_PATH),
+                    }
+                )
+            self.assertEqual(cm_escape.exception.code, "DINSAR_UNSAFE_PATH")
+
+            # 3. Symlinked workspace raster must be rejected by mode_dinsar_query_pixel.
+            sources_path.write_text(json.dumps(orig_sources), encoding="utf-8")
+            los_path = ws_dir / "los_displacement_mm.tif"
+            los_path.unlink()
+            los_path.symlink_to(outside_file)
+            with self.assertRaises(WORKER.WorkerError) as cm_sym:
+                WORKER.mode_dinsar_query_pixel(
+                    {"workspace_dir": str(ws_dir), "lat": lat_10_10, "lon": lon_10_10}
+                )
+            self.assertEqual(cm_sym.exception.code, "DINSAR_UNSAFE_PATH")
 
     def test_missing_required_files_raise_expected_error_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
