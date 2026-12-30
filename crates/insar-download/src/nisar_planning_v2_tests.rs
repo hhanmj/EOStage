@@ -17298,3 +17298,360 @@ fn planning_401_retry_respects_bootstrap_ledger_request_budget_for_range_and_pre
         assert_eq!(server.finish().len(), 2);
     }
 }
+
+#[test]
+fn production_worker_nisar_v2_concurrent_401_refresh_preserves_parallel_workers_and_direct_url() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    let case = route_fixture(
+        "prod-worker-nisar-v2-parallel-refresh",
+        NisarSubsetFrequency::A,
+    );
+    let source = Arc::new(fs::read(&case.source_path).unwrap());
+    let intent = route_prepared_intent(&case, NisarSubsetFrequency::A, &["HH", "HV"]);
+    let work = route_ready_work(&case, &intent);
+    assert_eq!(
+        work.item.provider_id,
+        insar_provider::catalog::NISAR_PROVIDER_ID,
+        "fixture must exercise the real NASA/ASF NISAR_PROVIDER_ID"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let direct_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let direct_addr = direct_listener.local_addr().unwrap();
+    direct_listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let stop_direct_bg = Arc::clone(&stop);
+    let planning_done = Arc::new(AtomicBool::new(false));
+    let planning_done_bg = Arc::clone(&planning_done);
+    let planning_done_hook = Arc::clone(&planning_done);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let fresh_direct_hits = Arc::new(AtomicUsize::new(0));
+    let expired_401_count = Arc::new(AtomicUsize::new(0));
+    let in_flight_bg = Arc::clone(&in_flight);
+    let max_in_flight_bg = Arc::clone(&max_in_flight);
+    let fresh_direct_hits_bg = Arc::clone(&fresh_direct_hits);
+    let expired_401_count_bg = Arc::clone(&expired_401_count);
+    let source_bg = Arc::clone(&source);
+    let source_direct_bg = Arc::clone(&source);
+
+    let direct_server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !stop_direct_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+            match direct_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let source_bg = Arc::clone(&source_direct_bg);
+                    let in_flight_bg = Arc::clone(&in_flight_bg);
+                    let max_in_flight_bg = Arc::clone(&max_in_flight_bg);
+                    let fresh_direct_hits_bg = Arc::clone(&fresh_direct_hits_bg);
+                    thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let mut req_buf = Vec::with_capacity(2048);
+                        let mut tmp = [0u8; 1024];
+                        while req_buf.len() < 16_384 {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req_buf.extend_from_slice(&tmp[..n]);
+                                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req_str = String::from_utf8_lossy(&req_buf);
+                        let mut start = 0usize;
+                        let mut end = source_bg.len() - 1;
+                        let mut auth_header = String::new();
+                        for line in req_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("range") {
+                                    if let Some(spec) = v.trim().strip_prefix("bytes=") {
+                                        if let Some((a, b)) = spec.split_once('-') {
+                                            if let Ok(s) = a.parse::<usize>() {
+                                                start = s;
+                                                end = b
+                                                    .parse::<usize>()
+                                                    .unwrap_or(source_bg.len() - 1)
+                                                    .min(source_bg.len() - 1);
+                                            }
+                                        }
+                                    }
+                                } else if k.trim().eq_ignore_ascii_case("authorization") {
+                                    auth_header = v.trim().to_owned();
+                                }
+                            }
+                        }
+                        assert!(
+                            auth_header.is_empty(),
+                            "cross-origin direct URL must not carry Authorization header"
+                        );
+                        fresh_direct_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let cur = in_flight_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight_bg.fetch_max(cur, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(40));
+                        let slice = &source_bg[start..=end];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: {ROUTE_ETAG}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            source_bg.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(slice);
+                        in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let source_bg = Arc::clone(&source_bg);
+                    let planning_done_bg = Arc::clone(&planning_done_bg);
+                    let expired_401_count_bg = Arc::clone(&expired_401_count_bg);
+                    thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let mut req_buf = Vec::with_capacity(2048);
+                        let mut tmp = [0u8; 1024];
+                        while req_buf.len() < 16_384 {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req_buf.extend_from_slice(&tmp[..n]);
+                                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req_str = String::from_utf8_lossy(&req_buf);
+                        let mut start = 0usize;
+                        let mut end = source_bg.len() - 1;
+                        let mut auth_header = String::new();
+                        for line in req_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("range") {
+                                    if let Some(spec) = v.trim().strip_prefix("bytes=") {
+                                        if let Some((a, b)) = spec.split_once('-') {
+                                            if let Ok(s) = a.parse::<usize>() {
+                                                start = s;
+                                                end = b
+                                                    .parse::<usize>()
+                                                    .unwrap_or(source_bg.len() - 1)
+                                                    .min(source_bg.len() - 1);
+                                            }
+                                        }
+                                    }
+                                } else if k.trim().eq_ignore_ascii_case("authorization") {
+                                    auth_header = v.trim().to_owned();
+                                }
+                            }
+                        }
+                        if !planning_done_bg.load(Ordering::Acquire)
+                            && auth_header == "Bearer tok-stale"
+                        {
+                            // Stage 1 metadata planning succeeds with initial stale token.
+                            let slice = &source_bg[start..=end];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nETag: {ROUTE_ETAG}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                source_bg.len(),
+                                slice.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(slice);
+                            return;
+                        }
+                        if auth_header == "Bearer tok-stale" {
+                            // Stage 2 science phase rejects expired bearer with 401 -> triggers refresh!
+                            expired_401_count_bg.fetch_add(1, Ordering::SeqCst);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            return;
+                        }
+                        if auth_header == "Bearer tok-fresh" {
+                            // Refreshed token redirects to cross-origin direct Range URL (no query
+                            // for LoopbackFixture) so SharedDirectRangeUrl is populated on retry.
+                            let location = format!("http://{direct_addr}/direct-fresh/scene.h5");
+                            let header = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            return;
+                        }
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    struct RotatingEarthdataRouteResolver {
+        url: String,
+        source_size: u64,
+        checksum: String,
+        resolve_calls: Arc<AtomicUsize>,
+    }
+    impl AssetResolver for RotatingEarthdataRouteResolver {
+        fn resolver_id(&self) -> &'static str {
+            "earthdata_https"
+        }
+        fn supported_schemes(&self) -> &'static [AssetAccessScheme] {
+            &[AssetAccessScheme::EarthdataHttps]
+        }
+        fn can_resolve(&self, descriptor: &AssetAccessDescriptor) -> bool {
+            descriptor.scheme == AssetAccessScheme::EarthdataHttps
+        }
+        fn resolve(
+            &self,
+            _reference: &insar_core::StableAssetReference,
+            _descriptor: &AssetAccessDescriptor,
+            _context: &ResolveContext<'_>,
+        ) -> Result<ResolvedAsset, ResolveError> {
+            let call = self.resolve_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let token = if call <= 1 { "tok-stale" } else { "tok-fresh" };
+            let mut asset = ResolvedAsset::new(&self.url, ResolvedMethod::Get)?
+                .with_expected_size(Some(self.source_size))
+                .with_checksum(Some(ResolvedChecksum::new("SHA256", &self.checksum)?))
+                .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::LoopbackFixture);
+            asset
+                .set_bearer_authorization_for_test(token)
+                .map_err(|_| ResolveError::failed())?;
+            Ok(asset)
+        }
+        fn plan_shadow(
+            &self,
+            _frozen: &FrozenAssetAccess,
+            _context: &ShadowResolveContext<'_>,
+        ) -> Result<ShadowAccessIntent, ResolveError> {
+            Err(ResolveError::failed())
+        }
+    }
+
+    let resolve_calls = Arc::new(AtomicUsize::new(0));
+    let source_url = format!("http://{addr}/{}", case.request.source.file_name);
+    let checksum = case.request.source.checksum.as_ref().unwrap().value.clone();
+    let mut registry = AssetResolverRegistry::new();
+    registry
+        .register(Arc::new(RotatingEarthdataRouteResolver {
+            url: source_url,
+            source_size: case.request.source.expected_size_bytes,
+            checksum,
+            resolve_calls: Arc::clone(&resolve_calls),
+        }))
+        .unwrap();
+    let runtime = ResolverExecutionRuntime::with_dependencies(
+        registry,
+        Arc::new(RouteCredentials),
+        Arc::new(RouteClock),
+    );
+    let options = TransferOptions {
+        max_attempts: 1,
+        backoff: Duration::ZERO,
+        timeout: Duration::from_secs(5),
+        chunk_size: 64 * 1024,
+        ..TransferOptions::default()
+    };
+    let transfer =
+        Arc::new(HttpTransfer::new_with_proxy_policy(options, ProxyPolicy::Direct).unwrap());
+    let backend: Arc<dyn crate::TransferBackend> = transfer.clone();
+    let worker = Arc::new(
+        ProductionDownloadWorker::new(options)
+            .unwrap()
+            .with_resolver_runtime_and_transfer(runtime, backend)
+            .with_nisar_subset_v2_http_for_test(transfer)
+            .with_nisar_subset_v2_after_planning_hook_for_test(Arc::new(move |_| {
+                planning_done_hook.store(true, Ordering::Release);
+            }))
+            .with_nisar_subset_v2_science_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO))
+            .with_nisar_subset_v2_parallel_workers_for_test(4),
+    );
+
+    let database = case._root.0.join("nisar-v2-parallel-refresh.sqlite");
+    let mut store = TaskStore::open(&database).unwrap();
+    seed_scheduler_task(&mut store, &work);
+    resume_scheduler_task(&mut store, &work);
+    let store: SharedTaskStore = Arc::new(Mutex::new(store));
+    let scheduler =
+        DownloadScheduler::start_with_store(Arc::clone(&store), worker, Duration::from_millis(25));
+    scheduler.wake();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let final_status = loop {
+        let task = store
+            .lock()
+            .unwrap()
+            .load_task_record(&work.task.task_id)
+            .unwrap()
+            .unwrap();
+        if matches!(
+            task.runtime.status,
+            TaskLifecycleStatus::Completed | TaskLifecycleStatus::Failed
+        ) {
+            break task.runtime.status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "NISAR V2 concurrent refresh task did not complete in time"
+        );
+        wait_for_route_progress();
+    };
+    scheduler.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = server.join();
+    let _ = direct_server.join();
+
+    let snapshot = store
+        .lock()
+        .unwrap()
+        .load_download_snapshot(&work.task.task_id)
+        .unwrap();
+    assert_eq!(
+        final_status,
+        TaskLifecycleStatus::Completed,
+        "NISAR V2 science task must recover from 401 via refresh_earthdata_nisar_remote_subset; results={:?}",
+        snapshot.results
+    );
+    assert!(
+        expired_401_count.load(Ordering::SeqCst) >= 1,
+        "science range workers must have observed initial 401 with stale token"
+    );
+    assert_eq!(
+        resolve_calls.load(Ordering::SeqCst),
+        2,
+        "concurrent 401 across 4 workers must trigger exactly 1 single-flight refresh (1 initial + 1 refresh)"
+    );
+    assert!(
+        fresh_direct_hits.load(Ordering::SeqCst) >= 2,
+        "refreshed token must route through fresh direct URL cached in SharedDirectRangeUrl"
+    );
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) >= 2,
+        "with_auth_refresh_hook must preserve parallel Range workers (got max_in_flight={})",
+        max_in_flight.load(Ordering::SeqCst)
+    );
+}

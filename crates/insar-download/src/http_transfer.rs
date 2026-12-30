@@ -1434,6 +1434,12 @@ impl SharedDirectRangeUrl {
         }
     }
 
+    pub(crate) fn invalidate_current(&self) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.direct_url = None;
+        state.generation = state.generation.saturating_add(1);
+    }
+
     fn record_direct_hit(&self) {
         self.direct_url_hits.fetch_add(1, Ordering::Relaxed);
     }
@@ -3255,7 +3261,7 @@ impl HttpTransfer {
     }
 
     #[cfg(feature = "nisar-subset-production")]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn send_resolved_exact_range_once_with_request_gate(
         &self,
         asset: &ResolvedAsset,
@@ -3277,6 +3283,7 @@ impl HttpTransfer {
     }
 
     #[cfg(feature = "nisar-subset-production")]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_resolved_exact_range_once_with_request_gate_and_bearer(
         &self,

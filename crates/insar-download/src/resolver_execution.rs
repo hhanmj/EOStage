@@ -2546,4 +2546,317 @@ mod tests {
         );
         assert_eq!(refreshed.remote_validator().content_length, Some(4096));
     }
+
+    #[test]
+    fn usgs_v2_advisory_size_mismatch_multi_segment_403_refresh_resumes_without_dl002() {
+        use super::*;
+        use crate::{
+            AuthRefreshBudget, HttpTransfer, RefreshDecision, RefreshEvaluation, RefreshReason,
+            RemoteValidator, ResolvedMethod, TransferOptions,
+        };
+        use insar_core::{AssetAccessDescriptor, AssetAccessScheme, FrozenAssetAccess};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        // Real USGS D806 condition: frozen advisory expected_size (40_000) differs
+        // from the actual S3 Content-Range total length (64_000).
+        const ADVISORY_SIZE: u64 = 40_000;
+        const ACTUAL_SIZE: usize = 64_000;
+        let payload: Vec<u8> = (0..ACTUAL_SIZE)
+            .map(|i| ((i * 29 + 11) % 251) as u8)
+            .collect();
+
+        // 1) Direct evaluate_refresh assertions for remote_response_size_is_authoritative():
+        let mut eligible = usgs_eligible_fixture();
+        eligible.frozen_access.expected_size_bytes = Some(ADVISORY_SIZE);
+        let prev_asset = ResolvedAsset::new(
+            "https://landsatlook.usgs.gov/bundle?sig=1",
+            ResolvedMethod::Get,
+        )
+        .unwrap()
+        .with_expected_size(Some(ADVISORY_SIZE))
+        .with_remote_response_size_authority();
+        let next_asset = ResolvedAsset::new(
+            "https://landsatlook.usgs.gov/bundle?sig=2",
+            ResolvedMethod::Get,
+        )
+        .unwrap()
+        .with_expected_size(Some(ADVISORY_SIZE))
+        .with_remote_response_size_authority();
+        let prior_validator = RemoteValidator {
+            etag: Some("\"usgs-d806-v2\"".to_owned()),
+            last_modified: None,
+            content_length: Some(ACTUAL_SIZE as u64),
+        };
+
+        // Even when completed_bytes (48_000) > advisory expected_size (40_000), refresh MUST
+        // succeed and resume using authoritative prior_response_validator.content_length (64_000).
+        let mut budget = AuthRefreshBudget::default();
+        let decision = evaluate_refresh(RefreshEvaluation {
+            reason: RefreshReason::Unauthorized,
+            permit: budget.try_consume().unwrap(),
+            previous_reference: &eligible.frozen_access.reference,
+            refreshed_reference: &eligible.frozen_access.reference,
+            previous: &prev_asset,
+            refreshed: &next_asset,
+            completed_bytes: 48_000,
+            prior_response_validator: Some(&prior_validator),
+            clock: &SystemClock,
+        })
+        .expect(
+            "advisory size mismatch must not fail with DL002 when remote size is authoritative",
+        );
+        assert_eq!(decision, RefreshDecision::ResumeFrom { offset: 48_000 });
+
+        // Still fails closed if completed_bytes exceeds actual authoritative Content-Length (64_000).
+        let mut budget_over = AuthRefreshBudget::default();
+        assert!(evaluate_refresh(RefreshEvaluation {
+            reason: RefreshReason::Unauthorized,
+            permit: budget_over.try_consume().unwrap(),
+            previous_reference: &eligible.frozen_access.reference,
+            refreshed_reference: &eligible.frozen_access.reference,
+            previous: &prev_asset,
+            refreshed: &next_asset,
+            completed_bytes: (ACTUAL_SIZE as u64) + 1,
+            prior_response_validator: Some(&prior_validator),
+            clock: &SystemClock,
+        })
+        .is_err());
+
+        // Still fails closed if frozen advisory expected_size itself drifts across refresh.
+        let drifted_asset = ResolvedAsset::new(
+            "https://landsatlook.usgs.gov/bundle?sig=3",
+            ResolvedMethod::Get,
+        )
+        .unwrap()
+        .with_expected_size(Some(ADVISORY_SIZE + 1))
+        .with_remote_response_size_authority();
+        let mut budget_drift = AuthRefreshBudget::default();
+        assert!(evaluate_refresh(RefreshEvaluation {
+            reason: RefreshReason::Unauthorized,
+            permit: budget_drift.try_consume().unwrap(),
+            previous_reference: &eligible.frozen_access.reference,
+            refreshed_reference: &eligible.frozen_access.reference,
+            previous: &prev_asset,
+            refreshed: &drifted_asset,
+            completed_bytes: 16_000,
+            prior_response_validator: Some(&prior_validator),
+            clock: &SystemClock,
+        })
+        .is_err());
+
+        // 2) Full end-to-end execute_resolver_authoritative multi-segment 403 refresh resume:
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let call1_segments = Arc::new(AtomicUsize::new(0));
+        let call1_segments_bg = Arc::clone(&call1_segments);
+        let call2_hits = Arc::new(AtomicUsize::new(0));
+        let call2_hits_bg = Arc::clone(&call2_hits);
+        let payload_bg = payload.clone();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let call1_segments_bg = Arc::clone(&call1_segments_bg);
+                        let call2_hits_bg = Arc::clone(&call2_hits_bg);
+                        let payload_bg = payload_bg.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut req_buf = Vec::with_capacity(1024);
+                            let mut tmp = [0u8; 1024];
+                            while req_buf.len() < 8192 {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        req_buf.extend_from_slice(&tmp[..n]);
+                                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let req_str = String::from_utf8_lossy(&req_buf);
+                            let req_line = req_str.lines().next().unwrap_or("");
+                            let mut start = 0usize;
+                            let mut end = payload_bg.len() - 1;
+                            let mut is_range = false;
+                            for line in req_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("range") {
+                                        if let Some(spec) = v.trim().strip_prefix("bytes=") {
+                                            if let Some((a, b)) = spec.split_once('-') {
+                                                if let Ok(s) = a.parse::<usize>() {
+                                                    start = s;
+                                                    end = b
+                                                        .parse::<usize>()
+                                                        .unwrap_or(payload_bg.len() - 1)
+                                                        .min(payload_bg.len() - 1);
+                                                    is_range = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Allow initial bytes=0-0 discovery probe and first 3 segments on call-1
+                            // (48_000 bytes > ADVISORY_SIZE 40_000), then expire with 403 on call-1.
+                            if req_line.contains("/call-1/") && !(start == 0 && end == 0) {
+                                let served = call1_segments_bg.fetch_add(1, Ordering::SeqCst);
+                                if served >= 3 {
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                    return;
+                                }
+                            }
+                            if req_line.contains("/call-2/") {
+                                call2_hits_bg.fetch_add(1, Ordering::SeqCst);
+                            }
+                            if is_range && start <= end {
+                                let slice = &payload_bg[start..=end];
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nETag: \"usgs-d806-v2\"\r\nConnection: close\r\n\r\n",
+                                    slice.len(),
+                                    payload_bg.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes());
+                                let _ = stream.write_all(slice);
+                            } else {
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"usgs-d806-v2\"\r\nConnection: close\r\n\r\n",
+                                    payload_bg.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes());
+                                let _ = stream.write_all(&payload_bg);
+                            }
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        struct NoCreds;
+        impl crate::CredentialProvider for NoCreds {
+            fn resolve(
+                &self,
+                _profile: &str,
+            ) -> Result<crate::CredentialMaterial, crate::CredentialProviderError> {
+                Err(crate::CredentialProviderError::Missing)
+            }
+        }
+        struct AdvisoryUsgsV2Resolver {
+            base_url: String,
+            calls: AtomicUsize,
+        }
+        impl crate::AssetResolver for AdvisoryUsgsV2Resolver {
+            fn resolver_id(&self) -> &'static str {
+                crate::USGS_LANDSAT_C2_L2_RESOLVER_ID_V2
+            }
+            fn supported_schemes(&self) -> &'static [AssetAccessScheme] {
+                &[AssetAccessScheme::UsgsM2m]
+            }
+            fn can_resolve(&self, descriptor: &AssetAccessDescriptor) -> bool {
+                descriptor.scheme == AssetAccessScheme::UsgsM2m
+                    && descriptor.resolver_id == self.resolver_id()
+            }
+            fn resolve(
+                &self,
+                _reference: &insar_core::StableAssetReference,
+                _descriptor: &AssetAccessDescriptor,
+                _context: &ResolveContext<'_>,
+            ) -> Result<ResolvedAsset, ResolveError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(ResolvedAsset::new(
+                    &format!("{}/call-{n}/LC09_L2SP.tar", self.base_url),
+                    ResolvedMethod::Get,
+                )?
+                .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::LoopbackFixture)
+                .with_expected_size(Some(ADVISORY_SIZE))
+                .with_remote_response_size_authority())
+            }
+            fn plan_shadow(
+                &self,
+                _frozen: &FrozenAssetAccess,
+                _context: &crate::asset_resolver::ShadowResolveContext<'_>,
+            ) -> Result<crate::asset_resolver::ShadowAccessIntent, ResolveError> {
+                Err(ResolveError::failed())
+            }
+        }
+
+        let resolver = Arc::new(AdvisoryUsgsV2Resolver {
+            base_url: format!("http://{addr}"),
+            calls: AtomicUsize::new(0),
+        });
+        let mut registry = AssetResolverRegistry::new();
+        registry
+            .register(Arc::clone(&resolver) as Arc<dyn crate::AssetResolver>)
+            .unwrap();
+        let network_policy = ProviderNetworkPolicy::system();
+        let usgs = Arc::new(
+            insar_provider::usgs_m2m::UsgsM2mSession::authenticated_for_tests(network_policy)
+                .unwrap(),
+        );
+        let runtime = ResolverExecutionRuntime::with_dependencies_and_sessions(
+            registry,
+            Arc::new(NoCreds),
+            Arc::new(SystemClock),
+            network_policy,
+            None,
+            Some(usgs),
+            None,
+        );
+        let transfer = HttpTransfer::new_without_system_proxy(TransferOptions {
+            max_attempts: 2,
+            backoff: Duration::from_millis(5),
+            timeout: Duration::from_secs(5),
+            ..TransferOptions::default()
+        })
+        .unwrap()
+        .with_per_file_segments(4)
+        .with_segment_threshold_bytes(16 * 1024);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("LC09_L2SP_D806.tar");
+        let result = runtime
+            .execute_resolver_authoritative(
+                &transfer,
+                &eligible,
+                "t-usgs-advisory",
+                "i-usgs-advisory",
+                dest.clone(),
+                &|| false,
+                &|| false,
+                &mut |_| {},
+            )
+            .expect(
+                "USGS V2 advisory size mismatch must refresh on 403 and complete without DL002",
+            );
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+
+        assert_eq!(result.outcome, insar_core::DownloadOutcome::Completed);
+        assert_eq!(
+            resolver.calls.load(Ordering::SeqCst),
+            2,
+            "resolver must have been invoked twice (initial + 403 refresh)"
+        );
+        assert!(
+            call2_hits.load(Ordering::SeqCst) >= 1,
+            "refreshed sig=call-2 URL must have served remaining segment bytes"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
 }
