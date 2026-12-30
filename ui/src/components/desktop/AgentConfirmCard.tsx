@@ -57,7 +57,35 @@ function asNonEmptyString(val: unknown): string | null {
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
 }
 
-function extractSnapshotFilterBadges(snapshot: Record<string, unknown>): string[] {
+function isSarManifestContext(
+  rec: Record<string, unknown>,
+  snapshot: Record<string, unknown>
+): boolean {
+  const sig = [
+    asNonEmptyString(rec.product_family),
+    asNonEmptyString(rec.dataset),
+    asNonEmptyString(rec.platform),
+    asNonEmptyString(rec.instrument),
+    asNonEmptyString(rec.scene_id),
+    asNonEmptyString(rec.item_id),
+    asNonEmptyString(rec.title),
+    asNonEmptyString(snapshot.resource_id),
+    asNonEmptyString(snapshot.source_label),
+    asNonEmptyString(snapshot.dataset),
+  ]
+    .filter(Boolean)
+    .join(" ");
+  if (!sig) return false;
+  if (/sentinel[-_ ]?2|\bs2[a-c]\b|landsat|\blc0[89]\b|\bhls\b|modis|viirs|enmap|swot/i.test(sig)) {
+    return false;
+  }
+  return /sentinel[-_ ]?1|\bs1[a-d]\b|nisar|\bsar\b|alos|palsar|terrasar|radarsat|cosmo/i.test(sig);
+}
+
+function extractSnapshotFilterBadges(
+  snapshot: Record<string, unknown>,
+  t: ReturnType<typeof useI18n>["t"]
+): string[] {
   const badges: string[] = [];
   const rawFilters =
     (snapshot.query_filters && typeof snapshot.query_filters === "object"
@@ -83,42 +111,48 @@ function extractSnapshotFilterBadges(snapshot: Record<string, unknown>): string[
           ? rawFilters.cloud_max
           : null;
   if (cloud !== null && Number.isFinite(cloud)) {
-    badges.push(`云量 ≤ ${cloud}%`);
+    badges.push(t("agent.confirm.filterCloudMax", { cloud }));
   }
 
   const productType = asNonEmptyString(rawFilters.product_type);
-  if (productType) badges.push(`产品 ${productType}`);
+  if (productType) badges.push(t("agent.confirm.filterProduct", { value: productType }));
 
   const platformList = Array.isArray(rawFilters.platforms)
     ? rawFilters.platforms.map(asNonEmptyString).filter(Boolean)
     : asNonEmptyString(rawFilters.platform)
       ? [asNonEmptyString(rawFilters.platform)!]
       : [];
-  if (platformList.length > 0) badges.push(`平台 ${platformList.join("/")}`);
+  if (platformList.length > 0) {
+    badges.push(t("agent.confirm.filterPlatform", { value: platformList.join("/") }));
+  }
 
   const pols = Array.isArray(rawFilters.polarizations)
     ? rawFilters.polarizations.map(asNonEmptyString).filter(Boolean)
     : asNonEmptyString(rawFilters.polarization)
       ? [asNonEmptyString(rawFilters.polarization)!]
       : [];
-  if (pols.length > 0) badges.push(`极化 ${pols.join("+")}`);
+  if (pols.length > 0) {
+    badges.push(t("agent.confirm.filterPolarization", { value: pols.join("+") }));
+  }
 
   const beams = Array.isArray(rawFilters.beam_modes)
     ? rawFilters.beam_modes.map(asNonEmptyString).filter(Boolean)
     : asNonEmptyString(rawFilters.beam_mode)
       ? [asNonEmptyString(rawFilters.beam_mode)!]
       : [];
-  if (beams.length > 0) badges.push(`模式 ${beams.join("/")}`);
+  if (beams.length > 0) {
+    badges.push(t("agent.confirm.filterMode", { value: beams.join("/") }));
+  }
 
   const freq = asNonEmptyString(rawFilters.frequency);
-  if (freq) badges.push(`频段 ${freq}`);
+  if (freq) badges.push(t("agent.confirm.filterFrequency", { value: freq }));
 
   const relOrbit = rawFilters.relative_orbit;
   if (
     (typeof relOrbit === "number" && Number.isFinite(relOrbit)) ||
     (typeof relOrbit === "string" && relOrbit.trim().length > 0)
   ) {
-    badges.push(`相对轨道 ${relOrbit}`);
+    badges.push(t("agent.confirm.filterRelativeOrbit", { value: String(relOrbit) }));
   }
 
   const path = rawFilters.path ?? rawFilters.wrs_path;
@@ -126,8 +160,8 @@ function extractSnapshotFilterBadges(snapshot: Record<string, unknown>): string[
   if (path !== undefined && path !== null && String(path).trim()) {
     badges.push(
       rowVal !== undefined && rowVal !== null && String(rowVal).trim()
-        ? `条带 ${path}/${rowVal}`
-        : `条带 Path ${path}`
+        ? t("agent.confirm.filterSwathPathRow", { path: String(path), row: String(rowVal) })
+        : t("agent.confirm.filterSwathPath", { path: String(path) })
     );
   }
   const frame = rawFilters.frame;
@@ -137,7 +171,10 @@ function extractSnapshotFilterBadges(snapshot: Record<string, unknown>): string[
   return badges;
 }
 
-function extractManifestItems(snapshot: Record<string, unknown>): ConfirmManifestItem[] {
+function extractManifestItems(
+  snapshot: Record<string, unknown>,
+  t: ReturnType<typeof useI18n>["t"]
+): ConfirmManifestItem[] {
   const rawList = Array.isArray(snapshot.selected_items_preview)
     ? snapshot.selected_items_preview
     : Array.isArray(snapshot.selected_items)
@@ -169,7 +206,11 @@ function extractManifestItems(snapshot: Record<string, unknown>): ConfirmManifes
       asNonEmptyString(rec.date);
     const orbit =
       asNonEmptyString(rec.orbit_direction) ??
-      (typeof rec.relative_orbit === "number" ? `Track ${rec.relative_orbit}` : undefined);
+      (typeof rec.relative_orbit === "number"
+        ? isSarManifestContext(rec, snapshot)
+          ? `Track ${rec.relative_orbit}`
+          : t("agent.confirm.manifestRelativeOrbit", { orbit: rec.relative_orbit })
+        : undefined);
     const cloudPct =
       typeof rec.cloud_cover === "number" && Number.isFinite(rec.cloud_cover)
         ? rec.cloud_cover
@@ -366,11 +407,11 @@ export function AgentConfirmCard({
     snapshotDisplayName ??
     (snapshotResourceId ? mappedSourceName(snapshotResourceId, sourceNames) : null) ??
     (trimmedSourceLabel || t("agent.unknown"));
-  const manifestItems = useMemo(() => extractManifestItems(snapshotRecord), [snapshotRecord]);
+  const manifestItems = useMemo(() => extractManifestItems(snapshotRecord, t), [snapshotRecord, t]);
   const allConditionBadges = useMemo(() => {
     const combined = [
       ...proj.conditionBadges,
-      ...extractSnapshotFilterBadges(snapshotRecord),
+      ...extractSnapshotFilterBadges(snapshotRecord, t),
       ...extraConditionBadges,
     ];
     const seen = new Set<string>();
@@ -382,7 +423,7 @@ export function AgentConfirmCard({
       out.push(clean);
     }
     return out;
-  }, [proj.conditionBadges, snapshotRecord, extraConditionBadges]);
+  }, [proj.conditionBadges, snapshotRecord, extraConditionBadges, t]);
   const effectiveEstimatedSizeZh = useMemo(() => {
     if (isNisarProduct) {
       if (includeNisarSubset && nisarSubsetEstBytes !== null) {
@@ -761,7 +802,7 @@ export function AgentConfirmCard({
 
         {manifestItems.length > 0 && (
           <>
-            <dt className="text-sp-text-muted whitespace-nowrap">已选清单</dt>
+            <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.manifestLabel")}</dt>
             <dd className="m-0 text-sp-text flex flex-col gap-1.5">
               <button
                 type="button"
@@ -778,8 +819,8 @@ export function AgentConfirmCard({
                 />
                 <span>
                   {manifestExpanded
-                    ? `收起已选清单（${manifestItems.length} 景）`
-                    : `展开查看已选清单（${manifestItems.length} 景）`}
+                    ? t("agent.confirm.manifestCollapse", { count: manifestItems.length })
+                    : t("agent.confirm.manifestExpand", { count: manifestItems.length })}
                 </span>
               </button>
               {manifestExpanded && (
@@ -800,12 +841,12 @@ export function AgentConfirmCard({
                           m.date ? m.date.slice(0, 10) : null,
                           m.orbit,
                           m.cloudPct !== null && m.cloudPct !== undefined
-                            ? `云量 ${Math.round(m.cloudPct)}%`
+                            ? t("agent.confirm.manifestCloudPct", { pct: Math.round(m.cloudPct) })
                             : null,
                           m.sizeBytes ? formatByteSize(m.sizeBytes) : null,
                         ]
                           .filter(Boolean)
-                          .join(" · ") || "已选中"}
+                          .join(" · ") || t("agent.confirm.manifestSelected")}
                       </span>
                     </div>
                   ))}

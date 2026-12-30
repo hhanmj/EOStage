@@ -1108,7 +1108,7 @@ export function NisarMultiLevelSubsetModal({
               {instantEstimate.hasNoOverlap && (
                 <div className="flex items-start gap-1.5 text-xs text-sp-warning-text">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                  <span>当前 AOI 与景边界足迹未检测到重叠，请在地图上重绘覆盖该景影像的区域。</span>
+                  <span>当前 AOI 与景边界范围未检测到重叠，请在地图上重绘覆盖该景影像的区域。</span>
                 </div>
               )}
               {activeRslcPreflightSummary && (

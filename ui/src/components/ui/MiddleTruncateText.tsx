@@ -92,11 +92,11 @@ export function MiddleTruncateText({
   return (
     <span
       aria-label={text}
-      className={cn("inline-flex min-w-0 max-w-full items-baseline", className)}
+      className={cn("inline-flex min-w-0 max-w-full overflow-hidden items-baseline", className)}
       title={title ?? text}
     >
       <span className="min-w-0 truncate">{head}</span>
-      <span className="shrink-0 whitespace-nowrap">{tail}</span>
+      <span className="min-w-0 shrink-0 max-w-full truncate whitespace-nowrap">{tail}</span>
     </span>
   );
 }

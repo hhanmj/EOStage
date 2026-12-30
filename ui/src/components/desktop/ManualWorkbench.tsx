@@ -428,6 +428,8 @@ export interface ManualWorkbenchProps {
   onMapTerrainEnabledChange?: (enabled: boolean) => void;
   mapPlaceLabelMode?: PlaceLabelMode;
   onMapPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
+  mapWorldBoundaryEnabled?: boolean;
+  onMapWorldBoundaryEnabledChange?: (enabled: boolean) => void;
   /** When true, panel toggle icons are rendered in DesktopTitlebar instead of the local top strip. */
   panelTogglesInTitlebar?: boolean;
   /** Reports current left/right panel toggle state & callbacks to the host titlebar. */
@@ -611,6 +613,8 @@ export function ManualWorkbench({
   onMapTerrainEnabledChange,
   mapPlaceLabelMode,
   onMapPlaceLabelModeChange,
+  mapWorldBoundaryEnabled,
+  onMapWorldBoundaryEnabledChange,
   panelTogglesInTitlebar = false,
   onPanelTogglesChange,
 }: ManualWorkbenchProps) {
@@ -1951,6 +1955,8 @@ export function ManualWorkbench({
       onTerrainEnabledChange={onMapTerrainEnabledChange}
       placeLabelMode={mapPlaceLabelMode}
       onPlaceLabelModeChange={onMapPlaceLabelModeChange}
+      worldBoundaryEnabled={mapWorldBoundaryEnabled}
+      onWorldBoundaryEnabledChange={onMapWorldBoundaryEnabledChange}
       onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
       insarMapBinding={insarMapBinding}
       extraFootprintLayers={syncedAgentLayers}

@@ -2399,7 +2399,7 @@ export function InsarInversionTab({
         }
       }
       if (lat == null || lon == null) {
-        throw new Error("缺少 WGS84 坐标以查询过境天气");
+        throw new Error(t("panels.hyp3.transitWeatherMissingCoords"));
       }
       const report = await insarCheckTransitWeather({
         latitude: lat,

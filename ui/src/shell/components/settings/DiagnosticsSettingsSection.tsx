@@ -67,7 +67,7 @@ function sanitizeRecordForBundle(rec: SanitizedDiagnosticRecord): SanitizedDiagn
 }
 
 export function DiagnosticsSettingsSection() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [state, setState] = useState<DiagnosticsState>({
     enabled: false,
     total_count: 0,
@@ -146,7 +146,21 @@ export function DiagnosticsSettingsSection() {
     setStatusMessage(null);
     try {
       const res = await uploadDiagnosticReports();
-      setStatusMessage(res.message_zh);
+      const localizedStatus =
+        locale === "zh-CN" && res.message_zh
+          ? res.message_zh
+          : res.attempted === 0
+            ? t("settings.diagnostics.uploadNonePendingStatus")
+            : res.failed > 0
+              ? t("settings.diagnostics.uploadPartialFailedStatus", {
+                  uploaded: res.uploaded,
+                  failed: res.failed,
+                })
+              : t("settings.diagnostics.uploadCompleteStatus", {
+                  uploaded: res.uploaded,
+                  attempted: res.attempted,
+                });
+      setStatusMessage(localizedStatus);
       await refreshState();
       if (viewerOpen) {
         setRecords(await listDiagnosticReports());
