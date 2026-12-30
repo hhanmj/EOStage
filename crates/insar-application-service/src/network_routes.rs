@@ -1618,4 +1618,169 @@ mod tests {
             ProviderNetworkPolicy::system()
         );
     }
+
+    #[test]
+    fn get_network_settings_auto_migrates_legacy_mode_auto_system_and_preserves_new_all_system_preset(
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "insar-network-smart-split-migration-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("tasks.sqlite3");
+        let _store = insar_store::TaskStore::open(&store_path).unwrap();
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&store_path),
+        );
+        let settings_path = root.join("network-settings.json");
+
+        // 1. Legacy configs without `source_overrides`, empty `proxy_url`, and
+        //    `"auto"` / `"system"` mode auto-migrate cleanly to Smart Split.
+        for legacy_json in [
+            r#"{"mode": "auto", "proxy_url": ""}"#,
+            r#"{"mode": "system", "proxy_url": ""}"#,
+            r#"{"proxy_mode": "auto", "proxy_url": ""}"#,
+            r#"{"proxy_mode": "system", "proxy_enabled": true, "proxy_url": ""}"#,
+            r#"{"global_mode": "system", "proxy_enabled": true, "proxy_url": ""}"#,
+            r#"{"global_mode": "auto", "proxy_url": ""}"#,
+        ] {
+            std::fs::write(&settings_path, legacy_json).unwrap();
+            let migrated = service.get_network_settings().unwrap();
+            assert_eq!(
+                migrated.effective_global_mode(),
+                insar_core::GlobalProxyMode::Direct,
+                "legacy json {legacy_json} must migrate to Direct (Smart Split)"
+            );
+            assert_eq!(
+                insar_core::detect_network_scene_preset(&migrated),
+                Some(insar_core::NetworkScenePreset::SmartSplit),
+                "legacy json {legacy_json} must resolve to SmartSplit preset"
+            );
+            for direct_ch in [
+                insar_core::NetworkSourceChannel::Earthdata,
+                insar_core::NetworkSourceChannel::Cdse,
+                insar_core::NetworkSourceChannel::UsgsM2m,
+            ] {
+                assert_eq!(
+                    service.channel_proxy_policy(direct_ch),
+                    insar_core::ProxyPolicy::Direct,
+                    "legacy json {legacy_json} must route {direct_ch:?} Direct"
+                );
+            }
+            for system_ch in [
+                insar_core::NetworkSourceChannel::Gee,
+                insar_core::NetworkSourceChannel::Bhoonidhi,
+                insar_core::NetworkSourceChannel::PublicData,
+            ] {
+                assert_eq!(
+                    service.channel_proxy_policy(system_ch),
+                    insar_core::ProxyPolicy::System,
+                    "legacy json {legacy_json} must keep {system_ch:?} System"
+                );
+            }
+        }
+
+        // 2. Explicit new-UI "All System Proxy" preset (`global_mode: "system"` + `source_overrides`)
+        //    MUST be preserved as AllSystem across all channels.
+        let all_system_json = r#"{
+            "proxy_enabled": true,
+            "proxy_url": "",
+            "global_mode": "system",
+            "source_overrides": {
+                "gee": "follow_global",
+                "bhoonidhi": "follow_global",
+                "public_data": "follow_global",
+                "earthdata": "follow_global",
+                "cdse": "follow_global",
+                "usgs_m2m": "follow_global",
+                "dem": "follow_global",
+                "gacos": "follow_global",
+                "mpc": "follow_global",
+                "comet_licsar": "follow_global"
+            }
+        }"#;
+        std::fs::write(&settings_path, all_system_json).unwrap();
+        let all_system = service.get_network_settings().unwrap();
+        assert_eq!(
+            all_system.effective_global_mode(),
+            insar_core::GlobalProxyMode::System
+        );
+        assert_eq!(
+            insar_core::detect_network_scene_preset(&all_system),
+            Some(insar_core::NetworkScenePreset::AllSystem)
+        );
+        for ch in insar_core::NetworkSourceChannel::ALL {
+            assert_eq!(
+                service.channel_proxy_policy(ch),
+                insar_core::ProxyPolicy::System,
+                "explicit AllSystem preset must keep {ch:?} System"
+            );
+        }
+
+        // 3. Legacy explicit manual proxy with `mode: "manual"` preserves Manual for all channels.
+        std::fs::write(
+            &settings_path,
+            r#"{"mode": "manual", "proxy_url": "http://127.0.0.1:7897"}"#,
+        )
+        .unwrap();
+        let legacy_manual = service.get_network_settings().unwrap();
+        assert_eq!(
+            legacy_manual.effective_global_mode(),
+            insar_core::GlobalProxyMode::Manual
+        );
+        let expected_manual = insar_core::ProxyPolicy::Manual(
+            insar_core::ManualProxy::new("127.0.0.1", 7897).unwrap(),
+        );
+        for ch in insar_core::NetworkSourceChannel::ALL {
+            assert_eq!(service.channel_proxy_policy(ch), expected_manual);
+        }
+
+        // 4. Legacy explicit direct with `mode: "direct"` or `proxy_mode: "direct"` preserves AllDirect.
+        for direct_json in [
+            r#"{"mode": "direct", "proxy_url": ""}"#,
+            r#"{"proxy_mode": "direct"}"#,
+        ] {
+            std::fs::write(&settings_path, direct_json).unwrap();
+            let direct = service.get_network_settings().unwrap();
+            assert_eq!(
+                insar_core::detect_network_scene_preset(&direct),
+                Some(insar_core::NetworkScenePreset::AllDirect)
+            );
+            for ch in insar_core::NetworkSourceChannel::ALL {
+                assert_eq!(
+                    service.channel_proxy_policy(ch),
+                    insar_core::ProxyPolicy::Direct
+                );
+            }
+        }
+
+        // 5. Explicit `proxy_enabled: true` + `source_overrides` (no `global_mode`) preserves System.
+        std::fs::write(
+            &settings_path,
+            r#"{"proxy_enabled": true, "proxy_url": "", "source_overrides": {"earthdata": "follow_global"}}"#,
+        )
+        .unwrap();
+        let explicit_enabled_with_overrides = service.get_network_settings().unwrap();
+        assert_eq!(
+            explicit_enabled_with_overrides.effective_global_mode(),
+            insar_core::GlobalProxyMode::System
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Earthdata),
+            insar_core::ProxyPolicy::System
+        );
+
+        // 6. `deny_unknown_fields` still rejects unknown garbage keys alongside `mode`/`proxy_mode`.
+        std::fs::write(
+            &settings_path,
+            r#"{"mode": "auto", "totally_unknown_field": true}"#,
+        )
+        .unwrap();
+        assert!(service.get_network_settings().is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -83,7 +83,7 @@ fn parse_url_ip(url: &Url) -> Option<IpAddr> {
     stripped.parse::<IpAddr>().ok()
 }
 
-fn host_equals_normalized(a: &Url, b: &Url) -> bool {
+pub(crate) fn host_equals_normalized(a: &Url, b: &Url) -> bool {
     match (parse_url_ip(a), parse_url_ip(b)) {
         (Some(ia), Some(ib)) => ia == ib,
         (None, None) => match (a.host_str(), b.host_str()) {
@@ -128,18 +128,23 @@ fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
         || o0 >= 240
 }
 
+fn is_disallowed_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_unique_local()
+        || v6.is_unicast_link_local()
+        || v6.is_multicast()
+        || is_documentation
+        || v6.to_ipv4_mapped().is_some_and(is_disallowed_ipv4)
+}
+
 pub(crate) fn is_disallowed_non_public_host(url: &Url) -> bool {
     if let Some(ip) = parse_url_ip(url) {
         return match ip {
             IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-            IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_unique_local()
-                    || v6.is_unicast_link_local()
-                    || v6.is_multicast()
-                    || v6.to_ipv4_mapped().is_some_and(is_disallowed_ipv4)
-            }
+            IpAddr::V6(v6) => is_disallowed_ipv6(v6),
         };
     }
     let Some(d) = url.host_str() else {
@@ -212,13 +217,38 @@ pub(crate) fn is_bhoonidhi_host(url: &Url) -> bool {
 pub(crate) fn is_ip_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => !is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => !is_disallowed_ipv6(v6),
+    }
+}
+
+pub(crate) fn is_allowed_upstream_proxy_ip(ip: IpAddr, allow_private_upstream: bool) -> bool {
+    if ip.is_loopback() || is_ip_public(ip) {
+        return true;
+    }
+    if let IpAddr::V6(v6) = ip {
+        if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()) {
+            return true;
+        }
+    }
+    if !allow_private_upstream {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let [o0, o1, ..] = v4.octets();
+            // Explicitly allow RFC 1918 LAN/campus/WSL2 and RFC 6598 CGNAT/Tailscale
+            // proxy addresses when configured via Manual/System proxy policy, while
+            // continuing to reject link-local cloud metadata (169.254.0.0/16),
+            // unspecified (0.0.0.0/8), broadcast, multicast, documentation, TUN fake-IP,
+            // and reserved ranges.
+            v4.is_private() || (o0 == 100 && (64..=127).contains(&o1))
+        }
         IpAddr::V6(v6) => {
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local()
-                || v6.is_multicast()
-                || v6.to_ipv4_mapped().is_some_and(is_disallowed_ipv4))
+            v6.is_unique_local()
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    let [o0, o1, ..] = v4.octets();
+                    v4.is_private() || (o0 == 100 && (64..=127).contains(&o1))
+                })
         }
     }
 }
@@ -597,6 +627,45 @@ impl reqwest::dns::Resolve for SsrfPinnedDnsResolver {
     }
 }
 
+/// Connect-time `reqwest::dns::Resolve` wrapper that pins a single already-validated
+/// upstream proxy hostname to its validated `SocketAddr`s (supporting RFC 1918 /
+/// RFC 6598 / IPv6 ULA campus, LAN, WSL2, or Tailscale proxy hostnames without DNS
+/// rebinding TOCTOU) while delegating every other hostname to the strict fail-closed
+/// `SsrfPinnedDnsResolver`.
+pub(crate) struct ProxyScopedDnsResolver {
+    proxy_host: String,
+    proxy_addrs: Vec<SocketAddr>,
+    inner: Arc<SsrfPinnedDnsResolver>,
+}
+
+impl ProxyScopedDnsResolver {
+    pub(crate) fn new(
+        proxy_host: &str,
+        proxy_addrs: Vec<SocketAddr>,
+        inner: Arc<SsrfPinnedDnsResolver>,
+    ) -> Self {
+        Self {
+            proxy_host: normalized_domain(proxy_host.trim_matches(['[', ']'])),
+            proxy_addrs,
+            inner,
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for ProxyScopedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = normalized_domain(name.as_str().trim_matches(['[', ']']));
+        if !self.proxy_host.is_empty() && host == self.proxy_host && !self.proxy_addrs.is_empty() {
+            let addrs = self.proxy_addrs.clone();
+            return Box::pin(async move {
+                let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                Ok(iter)
+            });
+        }
+        self.inner.resolve(name)
+    }
+}
+
 fn encode_base64_standard(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -727,8 +796,9 @@ impl Drop for IpPinnedConnectProxyGuard {
     }
 }
 
-pub(crate) fn validate_upstream_proxy_url_with<F>(
+pub(crate) fn validate_upstream_proxy_url_with_resolver<F>(
     upstream_proxy_url: &str,
+    allow_private_upstream: bool,
     resolver: F,
 ) -> Result<(Url, Vec<SocketAddr>), ProxyBridgeError>
 where
@@ -739,6 +809,18 @@ where
             kind: ProxyPolicyRejectionKind::InvalidProxyUrl,
             message: "INVALID_PROXY_URL".to_owned(),
         })?;
+    let scheme = parsed_proxy.scheme().to_ascii_lowercase();
+    if !matches!(
+        scheme.as_str(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        return Err(ProxyBridgeError::PolicyRejected {
+            kind: ProxyPolicyRejectionKind::UnpinnableProxyScheme,
+            message: format!(
+                "SSRF_REJECTED_UNPINNABLE_PROXY_SCHEME: unsupported proxy scheme {scheme}"
+            ),
+        });
+    }
     let up_host = parsed_proxy
         .host_str()
         .unwrap_or("")
@@ -767,26 +849,112 @@ where
     };
     if up_addrs
         .iter()
-        .any(|sa| !sa.ip().is_loopback() && !is_ip_public(sa.ip()))
+        .any(|sa| !is_allowed_upstream_proxy_ip(sa.ip(), allow_private_upstream))
     {
         return Err(ProxyBridgeError::PolicyRejected {
             kind: ProxyPolicyRejectionKind::ForbiddenProxyIp,
-            message: "SSRF_REJECTED_FORBIDDEN_PROXY_IP: proxy host resolves to internal address"
+            message: "SSRF_REJECTED_FORBIDDEN_PROXY_IP: proxy host resolves to forbidden address"
                 .to_owned(),
         });
     }
     Ok((parsed_proxy, up_addrs))
 }
 
+#[cfg(test)]
+pub(crate) fn validate_upstream_proxy_url_with<F>(
+    upstream_proxy_url: &str,
+    resolver: F,
+) -> Result<(Url, Vec<SocketAddr>), ProxyBridgeError>
+where
+    F: FnOnce(&str, u16, Duration) -> Result<Vec<SocketAddr>, String>,
+{
+    validate_upstream_proxy_url_with_resolver(upstream_proxy_url, false, resolver)
+}
+
+pub(crate) fn validate_upstream_proxy_url_with_options(
+    upstream_proxy_url: &str,
+    allow_private_upstream: bool,
+) -> Result<(Url, Vec<SocketAddr>), ProxyBridgeError> {
+    validate_upstream_proxy_url_with_resolver(
+        upstream_proxy_url,
+        allow_private_upstream,
+        system_resolve_host_bounded,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn validate_upstream_proxy_url(
     upstream_proxy_url: &str,
 ) -> Result<(Url, Vec<SocketAddr>), ProxyBridgeError> {
-    validate_upstream_proxy_url_with(upstream_proxy_url, system_resolve_host_bounded)
+    validate_upstream_proxy_url_with_options(upstream_proxy_url, false)
 }
 
 impl IpPinnedConnectProxyGuard {
+    #[cfg(test)]
     pub(crate) fn spawn(
         upstream_proxy_url: &str,
+        expected_host: &str,
+        expected_port: u16,
+        pinned_addrs: &[SocketAddr],
+        timeout_secs: u64,
+    ) -> Result<(Self, String), ProxyBridgeError> {
+        Self::spawn_with_options(
+            upstream_proxy_url,
+            expected_host,
+            expected_port,
+            pinned_addrs,
+            timeout_secs,
+            false,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_with_options(
+        upstream_proxy_url: &str,
+        expected_host: &str,
+        expected_port: u16,
+        pinned_addrs: &[SocketAddr],
+        timeout_secs: u64,
+        allow_private_upstream: bool,
+    ) -> Result<(Self, String), ProxyBridgeError> {
+        if pinned_addrs.is_empty() {
+            return Err(ProxyBridgeError::PolicyRejected {
+                kind: ProxyPolicyRejectionKind::EmptyPinnedAddrs,
+                message: "SSRF_REJECTED_EMPTY_PINNED_ADDRS".to_owned(),
+            });
+        }
+        // Check scheme before DNS lookup so unpinnable schemes (e.g. socks5://
+        // with an unreachable hostname) fail closed immediately without retrying.
+        let prelim = Url::parse(upstream_proxy_url.trim()).map_err(|_| {
+            ProxyBridgeError::PolicyRejected {
+                kind: ProxyPolicyRejectionKind::InvalidProxyUrl,
+                message: "INVALID_PROXY_URL".to_owned(),
+            }
+        })?;
+        let prelim_scheme = prelim.scheme().to_ascii_lowercase();
+        if prelim_scheme != "http" {
+            return Err(ProxyBridgeError::PolicyRejected {
+                kind: ProxyPolicyRejectionKind::UnpinnableProxyScheme,
+                message: format!(
+                    "SSRF_REJECTED_UNPINNABLE_PROXY_SCHEME: HTTP CONNECT IP-pinning requires an http:// proxy, got {prelim_scheme}"
+                ),
+            });
+        }
+        let (parsed_proxy, up_addrs) =
+            validate_upstream_proxy_url_with_options(upstream_proxy_url, allow_private_upstream)?;
+        Self::spawn_validated(
+            parsed_proxy,
+            up_addrs,
+            expected_host,
+            expected_port,
+            pinned_addrs,
+            timeout_secs,
+        )
+    }
+
+    pub(crate) fn spawn_validated(
+        parsed_proxy: Url,
+        up_addrs: Vec<SocketAddr>,
         expected_host: &str,
         expected_port: u16,
         pinned_addrs: &[SocketAddr],
@@ -798,7 +966,6 @@ impl IpPinnedConnectProxyGuard {
                 message: "SSRF_REJECTED_EMPTY_PINNED_ADDRS".to_owned(),
             });
         }
-        let (parsed_proxy, up_addrs) = validate_upstream_proxy_url(upstream_proxy_url)?;
         let scheme = parsed_proxy.scheme().to_ascii_lowercase();
         if scheme != "http" {
             return Err(ProxyBridgeError::PolicyRejected {
@@ -1785,16 +1952,227 @@ mod tests {
         stop_proxy.store(true, Ordering::Release);
         let _ = proxy_thread.join();
 
+        // Active HTTP proxy delegates DNS when local DNS fails transiently on a valid public host.
         assert_eq!(
             res.outcome,
             insar_core::DownloadOutcome::Completed,
-            "transient DNS timeout on attempt 1 must retry and complete on attempt 2: {:?}",
+            "transient local DNS timeout under active HTTP proxy must delegate to proxy and complete: {:?}",
             res.failure
         );
-        assert_eq!(res.attempt_count, 2);
-        assert_eq!(dns_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(res.attempt_count, 1);
+        assert_eq!(dns_calls.load(Ordering::SeqCst), 1);
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
+
+    #[test]
+    fn lan_campus_wsl2_tailscale_upstream_proxies_are_allowed_while_metadata_and_bad_schemes_fail_closed(
+    ) {
+        use crate::{HttpTransfer, TransferOptions, TransferRequest};
+        use insar_core::ManualProxy;
+        use std::sync::atomic::AtomicUsize;
+
+        let pinned_ip: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let host = "dy4owt9f80bz7.cloudfront.net";
+
+        // 1. RFC 1918 LAN/campus/WSL2, RFC 6598 CGNAT/Tailscale, and IPv6 ULA upstream proxies
+        //    are accepted with `allow_private_upstream = true` (both http:// bridge and https/socks validation).
+        for allowed_proxy in [
+            "http://192.168.1.10:7890",
+            "http://10.0.0.5:7890",
+            "http://172.16.0.5:8080",
+            "http://100.64.1.2:7890",
+            "http://[fd00::1]:7890",
+            "http://[::ffff:127.0.0.1]:7890",
+            "http://[::ffff:192.168.1.10]:7890",
+        ] {
+            let (_guard, bridge_url) = IpPinnedConnectProxyGuard::spawn_with_options(
+                allowed_proxy,
+                host,
+                443,
+                &[pinned_ip],
+                10,
+                true,
+            )
+            .unwrap_or_else(|e| {
+                panic!("LAN/campus/Tailscale proxy {allowed_proxy} must be accepted: {e}")
+            });
+            assert!(bridge_url.starts_with("http://eostage-pin:"));
+        }
+
+        for non_http_allowed in [
+            "https://192.168.1.10:8443",
+            "https://100.64.1.2:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://192.168.1.10:1080",
+            "socks5://10.0.0.5:1080",
+            "socks4a://100.64.1.2:1080",
+        ] {
+            assert!(
+                validate_upstream_proxy_url_with_options(non_http_allowed, true).is_ok(),
+                "non-http LAN/loopback proxy {non_http_allowed} must pass upstream IP validation"
+            );
+        }
+
+        // 2. Link-local cloud metadata, unspecified, broadcast, multicast, documentation,
+        //    TUN fake-IP, and reserved proxy IPs remain strictly blocked even with `allow_private_upstream = true`.
+        for forbidden_proxy in [
+            "http://169.254.169.254:80",
+            "http://[::ffff:169.254.169.254]:80",
+            "http://[fe80::1]:8080",
+            "http://0.0.0.0:8080",
+            "http://[::]:8080",
+            "http://224.0.0.1:8080",
+            "http://255.255.255.255:8080",
+            "http://192.0.2.1:8080",
+            "http://198.18.1.1:8080",
+            "http://240.0.0.1:8080",
+            "http://[2001:db8::1]:8080",
+            "https://169.254.169.254:443",
+            "socks5://169.254.169.254:1080",
+        ] {
+            let err = validate_upstream_proxy_url_with_options(forbidden_proxy, true).expect_err(
+                &format!("forbidden proxy {forbidden_proxy} must fail closed"),
+            );
+            assert!(
+                matches!(
+                    err,
+                    ProxyBridgeError::PolicyRejected {
+                        kind: ProxyPolicyRejectionKind::ForbiddenProxyIp,
+                        ..
+                    }
+                ),
+                "unexpected error for {forbidden_proxy}: {err:?}"
+            );
+        }
+
+        // 3. Unpinnable / unsupported proxy schemes fail closed immediately BEFORE DNS lookup
+        //    in both `validate_upstream_proxy_url_with_options` and `IpPinnedConnectProxyGuard`.
+        for bad_scheme_proxy in ["ftp://127.0.0.1:21", "ftp://unresolvable.proxy.invalid:21"] {
+            assert!(
+                matches!(
+                    validate_upstream_proxy_url_with_options(bad_scheme_proxy, true),
+                    Err(ProxyBridgeError::PolicyRejected {
+                        kind: ProxyPolicyRejectionKind::UnpinnableProxyScheme,
+                        ..
+                    })
+                ),
+                "unsupported scheme {bad_scheme_proxy} must fail closed immediately as UnpinnableProxyScheme"
+            );
+        }
+        assert!(matches!(
+            IpPinnedConnectProxyGuard::spawn_with_options(
+                "socks5://unresolvable.proxy.invalid:1080",
+                host,
+                443,
+                &[pinned_ip],
+                10,
+                true,
+            ),
+            Err(ProxyBridgeError::PolicyRejected {
+                kind: ProxyPolicyRejectionKind::UnpinnableProxyScheme,
+                ..
+            })
+        ));
+
+        // 3b. ProxyScopedDnsResolver resolves a validated LAN/campus proxy hostname to its
+        //     pinned private IP while keeping target hostnames strictly fail-closed on private IPs.
+        {
+            use reqwest::dns::Resolve as _;
+            let inner = Arc::new(SsrfPinnedDnsResolver::with_resolver(Arc::new(
+                move |_, _, _| Ok(vec!["10.0.0.5:443".parse().unwrap()]),
+            )));
+            let scoped = ProxyScopedDnsResolver::new(
+                "proxy.campus.invalid",
+                vec!["10.0.0.5:8443".parse().unwrap()],
+                inner,
+            );
+            let proxy_name: reqwest::dns::Name = "proxy.campus.invalid".parse().unwrap();
+            let resolved_proxy: Vec<SocketAddr> = poll_ready_once(scoped.resolve(proxy_name))
+                .expect("validated proxy hostname must resolve to pinned LAN IP")
+                .collect();
+            assert_eq!(resolved_proxy, vec!["10.0.0.5:8443".parse().unwrap()]);
+
+            let target_name: reqwest::dns::Name = host.parse().unwrap();
+            assert!(
+                poll_ready_once(scoped.resolve(target_name)).is_err(),
+                "target hostname resolving to private IP must stay fail-closed even under ProxyScopedDnsResolver"
+            );
+        }
+
+        // 4. End-to-end: metadata proxy (169.254.169.254) fails closed EVEN when local DNS
+        //    fails transiently, with truthful proxy diagnostic (never false `redirect_rejected same_url=true`).
+        let tmp = tempfile::tempdir().unwrap();
+        let timeout_resolver = Arc::new(SsrfPinnedDnsResolver::with_resolver(Arc::new(
+            move |_, _, _| Err("dns lookup timed out".to_owned()),
+        )));
+        let transfer_meta = HttpTransfer::new_with_proxy_policy(
+            TransferOptions {
+                max_attempts: 2,
+                backoff: Duration::from_millis(5),
+                timeout: Duration::from_secs(3),
+                ..TransferOptions::default()
+            },
+            ProxyPolicy::Manual(ManualProxy::new("169.254.169.254", 80).unwrap()),
+        )
+        .unwrap()
+        .with_dns_resolver_for_test(timeout_resolver);
+        let req_meta = TransferRequest::new(
+            "t-meta-proxy",
+            "i-meta-proxy",
+            "https://dy4owt9f80bz7.cloudfront.net/S1A_IW_SLC__1SDV_TEST.zip",
+            tmp.path().join("meta.zip"),
+            None,
+        )
+        .unwrap();
+        let res_meta = transfer_meta.download(&req_meta, &|| false, &|| false, &mut |_| {});
+        assert_eq!(res_meta.outcome, insar_core::DownloadOutcome::Failed);
+        assert_eq!(res_meta.attempt_count, 1);
+        let fail_meta = res_meta.failure.expect("metadata proxy failure");
+        assert_eq!(fail_meta.code, "DL005");
+        assert!(!fail_meta.retryable);
+        assert!(fail_meta.reason_zh.contains("forbidden_proxy_ip"));
+        assert!(!fail_meta.reason_zh.contains("重定向目标主机"));
+        assert!(!fail_meta.reason_zh.contains("same_url=true"));
+
+        // 5. Direct mode (Smart Split default for ASF/CDSE/USGS) retries transient DNS timeouts
+        //    across `max_attempts` with truthful `network_cause=dns` diagnostic.
+        let direct_dns_calls = Arc::new(AtomicUsize::new(0));
+        let direct_dns_calls_cl = Arc::clone(&direct_dns_calls);
+        let direct_timeout_resolver = Arc::new(SsrfPinnedDnsResolver::with_resolver(Arc::new(
+            move |_, _, _| {
+                direct_dns_calls_cl.fetch_add(1, Ordering::SeqCst);
+                Err("dns lookup timed out".to_owned())
+            },
+        )));
+        let transfer_direct = HttpTransfer::new_with_proxy_policy(
+            TransferOptions {
+                max_attempts: 2,
+                backoff: Duration::from_millis(5),
+                timeout: Duration::from_secs(3),
+                ..TransferOptions::default()
+            },
+            ProxyPolicy::Direct,
+        )
+        .unwrap()
+        .with_dns_resolver_for_test(direct_timeout_resolver);
+        let req_direct = TransferRequest::new(
+            "t-direct-dns",
+            "i-direct-dns",
+            "https://dy4owt9f80bz7.cloudfront.net/S1A_IW_SLC__1SDV_TEST.zip",
+            tmp.path().join("direct_dns.zip"),
+            None,
+        )
+        .unwrap();
+        let res_direct = transfer_direct.download(&req_direct, &|| false, &|| false, &mut |_| {});
+        assert_eq!(res_direct.outcome, insar_core::DownloadOutcome::Failed);
+        assert_eq!(res_direct.attempt_count, 2);
+        assert_eq!(direct_dns_calls.load(Ordering::SeqCst), 2);
+        let fail_direct = res_direct.failure.expect("direct transient DNS failure");
+        assert_eq!(fail_direct.code, "DL005");
+        assert!(fail_direct.retryable);
+        assert!(fail_direct.reason_zh.contains("network_cause=dns"));
+        assert!(!fail_direct.reason_zh.contains("重定向目标主机"));
     }
 
     #[test]

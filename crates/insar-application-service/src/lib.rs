@@ -1240,6 +1240,10 @@ struct ApplicationNetworkSettingsWire {
     #[serde(default)]
     global_mode: Option<insar_core::GlobalProxyMode>,
     #[serde(default)]
+    mode: Option<insar_core::GlobalProxyMode>,
+    #[serde(default)]
+    proxy_mode: Option<insar_core::GlobalProxyMode>,
+    #[serde(default)]
     source_overrides: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     #[serde(default = "default_cache_enabled")]
     cache_enabled: bool,
@@ -1259,9 +1263,10 @@ impl<'de> serde::Deserialize<'de> for ApplicationNetworkSettings {
         D: serde::Deserializer<'de>,
     {
         let wire = ApplicationNetworkSettingsWire::deserialize(deserializer)?;
+        let explicit_global_mode = wire.global_mode.or(wire.mode).or(wire.proxy_mode);
         let (resolved_mode, mut source_overrides) =
             insar_core::resolve_legacy_or_v2_network_mode_and_overrides(
-                wire.global_mode,
+                explicit_global_mode,
                 wire.source_overrides.is_some(),
                 wire.proxy_enabled,
                 &wire.proxy_url,
