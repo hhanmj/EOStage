@@ -1630,4 +1630,195 @@ mod tests {
             ProviderNetworkPolicy::system()
         );
     }
+
+    #[test]
+    fn get_network_settings_migrates_legacy_mode_and_two_field_auto_to_smart_split_and_preserves_new_ui_all_system(
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "insar-network-smart-split-upgrade-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("tasks.sqlite3");
+        let _store = insar_store::TaskStore::open(&store_path).unwrap();
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&store_path),
+        );
+        let settings_path = root.join("network-settings.json");
+
+        // 1. Legacy v0.1.0-beta.1 / v0.1.2 / v0.1.3 / early-v0.1.4 upgrade payloads
+        //    (no source_overrides, empty proxy_url) -> automatic Smart Split while preserving sidecar fields.
+        for (label, raw) in [
+            (
+                "legacy two-field default with tianditu_token",
+                r#"{"proxy_enabled":true,"proxy_url":"","cache_enabled":true,"cache_dir":"","cache_limit_mb":2048,"tianditu_token":"tk-preserve","asf_ssl_verify":true}"#,
+            ),
+            (
+                "legacy mode=auto",
+                r#"{"mode":"auto","proxy_url":"","tianditu_token":"tk-preserve"}"#,
+            ),
+            (
+                "legacy mode=system",
+                r#"{"mode":"system","proxy_enabled":true,"proxy_url":"","tianditu_token":"tk-preserve"}"#,
+            ),
+            (
+                "legacy proxy_mode=auto",
+                r#"{"proxy_mode":"auto","proxy_url":"","tianditu_token":"tk-preserve"}"#,
+            ),
+            (
+                "legacy proxy_mode=system",
+                r#"{"proxy_mode":"system","proxy_enabled":true,"proxy_url":"","tianditu_token":"tk-preserve"}"#,
+            ),
+            (
+                "legacy global_mode=auto without overrides",
+                r#"{"global_mode":"auto","proxy_url":"","tianditu_token":"tk-preserve"}"#,
+            ),
+            (
+                "legacy two-field with empty source_overrides",
+                r#"{"proxy_enabled":true,"proxy_url":"","source_overrides":{},"tianditu_token":"tk-preserve"}"#,
+            ),
+        ] {
+            std::fs::write(&settings_path, raw).unwrap();
+            let loaded = service.get_network_settings().unwrap_or_else(|e| {
+                panic!("{label} should deserialize cleanly: {e:?}");
+            });
+            assert_eq!(
+                loaded.effective_global_mode(),
+                insar_core::GlobalProxyMode::Direct,
+                "{label} must upgrade to GlobalProxyMode::Direct"
+            );
+            assert_eq!(
+                insar_core::detect_network_scene_preset(&loaded),
+                Some(insar_core::NetworkScenePreset::SmartSplit),
+                "{label} must activate SmartSplit preset"
+            );
+            assert_eq!(loaded.tianditu_token, "tk-preserve");
+            assert_eq!(
+                service.channel_proxy_policy(insar_core::NetworkSourceChannel::Earthdata),
+                insar_core::ProxyPolicy::Direct
+            );
+            assert_eq!(
+                service.channel_proxy_policy(insar_core::NetworkSourceChannel::Cdse),
+                insar_core::ProxyPolicy::Direct
+            );
+            assert_eq!(
+                service.channel_proxy_policy(insar_core::NetworkSourceChannel::UsgsM2m),
+                insar_core::ProxyPolicy::Direct
+            );
+            assert_eq!(
+                service.channel_proxy_policy(insar_core::NetworkSourceChannel::Gee),
+                insar_core::ProxyPolicy::System
+            );
+            assert_eq!(
+                service.channel_proxy_policy(insar_core::NetworkSourceChannel::Bhoonidhi),
+                insar_core::ProxyPolicy::System
+            );
+            assert_eq!(
+                service.channel_proxy_policy(insar_core::NetworkSourceChannel::PublicData),
+                insar_core::ProxyPolicy::System
+            );
+            assert_eq!(
+                service.channel_proxy_policy(insar_core::NetworkSourceChannel::CometLicsar),
+                insar_core::ProxyPolicy::System
+            );
+        }
+
+        // 2. New-UI explicit "All System Proxy" (saved via save_network_settings or raw v2 JSON) -> PRESERVED.
+        let (all_sys_mode, all_sys_overrides) =
+            insar_core::preset_mode_and_overrides(insar_core::NetworkScenePreset::AllSystem);
+        service
+            .save_network_settings(&crate::ApplicationNetworkSettings {
+                proxy_enabled: true,
+                proxy_url: String::new(),
+                global_mode: Some(all_sys_mode),
+                source_overrides: all_sys_overrides,
+                ..Default::default()
+            })
+            .unwrap();
+        let reloaded_all_sys = service.get_network_settings().unwrap();
+        assert_eq!(
+            reloaded_all_sys.effective_global_mode(),
+            insar_core::GlobalProxyMode::System
+        );
+        assert_eq!(
+            insar_core::detect_network_scene_preset(&reloaded_all_sys),
+            Some(insar_core::NetworkScenePreset::AllSystem)
+        );
+        for ch in insar_core::NetworkSourceChannel::ALL {
+            assert_eq!(
+                service.channel_proxy_policy(ch),
+                insar_core::ProxyPolicy::System,
+                "explicit new-UI AllSystem must keep {ch:?} on System proxy"
+            );
+        }
+
+        // Explicit v2 global_mode="system" without source_overrides also preserves AllSystem
+        std::fs::write(
+            &settings_path,
+            br#"{"global_mode":"system","proxy_enabled":true,"proxy_url":""}"#,
+        )
+        .unwrap();
+        let v2_system = service.get_network_settings().unwrap();
+        assert_eq!(
+            v2_system.effective_global_mode(),
+            insar_core::GlobalProxyMode::System
+        );
+        assert_eq!(
+            insar_core::detect_network_scene_preset(&v2_system),
+            Some(insar_core::NetworkScenePreset::AllSystem)
+        );
+
+        // 3. Explicit legacy direct (`mode="direct"`) -> preserves AllDirect across ALL channels
+        std::fs::write(&settings_path, br#"{"mode":"direct","proxy_url":""}"#).unwrap();
+        let legacy_dir = service.get_network_settings().unwrap();
+        assert_eq!(
+            insar_core::detect_network_scene_preset(&legacy_dir),
+            Some(insar_core::NetworkScenePreset::AllDirect)
+        );
+        for ch in insar_core::NetworkSourceChannel::ALL {
+            assert_eq!(
+                service.channel_proxy_policy(ch),
+                insar_core::ProxyPolicy::Direct
+            );
+        }
+
+        // 4. Explicit legacy manual (`proxy_mode="manual"` + non-empty proxy_url) -> preserves Manual across ALL channels
+        std::fs::write(
+            &settings_path,
+            br#"{"proxy_mode":"manual","proxy_url":"http://127.0.0.1:7897"}"#,
+        )
+        .unwrap();
+        let legacy_man = service.get_network_settings().unwrap();
+        assert_eq!(
+            legacy_man.effective_global_mode(),
+            insar_core::GlobalProxyMode::Manual
+        );
+        let expected_manual = insar_core::ProxyPolicy::Manual(
+            insar_core::ManualProxy::new("127.0.0.1", 7897).unwrap(),
+        );
+        for ch in insar_core::NetworkSourceChannel::ALL {
+            assert_eq!(service.channel_proxy_policy(ch), expected_manual);
+        }
+
+        // 5. Invalid legacy mode value must still fail closed
+        std::fs::write(&settings_path, br#"{"mode":"bogus_value","proxy_url":""}"#).unwrap();
+        assert!(
+            service.get_network_settings().is_err(),
+            "corrupt/invalid legacy mode value must fail closed"
+        );
+        std::fs::write(
+            &settings_path,
+            br#"{"mode":"auto","proxy_mode":"bogus_value","proxy_url":""}"#,
+        )
+        .unwrap();
+        assert!(
+            service.get_network_settings().is_err(),
+            "invalid proxy_mode alongside valid mode must still fail closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

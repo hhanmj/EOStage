@@ -311,6 +311,21 @@ pub fn detect_network_scene_preset<S: NetworkProxySettingsView + ?Sized>(
     None
 }
 
+/// Parses a persisted proxy mode string (`direct`/`none`, `system`/`auto`,
+/// `manual`/`custom`) case-insensitively.
+pub fn parse_global_proxy_mode_str(raw: &str) -> Option<GlobalProxyMode> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("direct") || trimmed.eq_ignore_ascii_case("none") {
+        Some(GlobalProxyMode::Direct)
+    } else if trimmed.eq_ignore_ascii_case("system") || trimmed.eq_ignore_ascii_case("auto") {
+        Some(GlobalProxyMode::System)
+    } else if trimmed.eq_ignore_ascii_case("manual") || trimmed.eq_ignore_ascii_case("custom") {
+        Some(GlobalProxyMode::Manual)
+    } else {
+        None
+    }
+}
+
 /// Resolves `(global_mode, source_overrides)` for fresh/v2 configs and legacy
 /// two-field (`proxy_enabled`, `proxy_url`) configs without forcing legacy
 /// explicit `direct` or explicit `manual` users onto `system` overrides.
@@ -323,9 +338,68 @@ pub fn resolve_legacy_or_v2_network_mode_and_overrides(
     GlobalProxyMode,
     BTreeMap<NetworkSourceChannel, SourceProxyOverride>,
 ) {
+    resolve_persisted_network_mode_and_overrides(
+        explicit_global_mode,
+        None,
+        has_explicit_overrides,
+        proxy_enabled,
+        proxy_url,
+    )
+}
+
+/// Resolves `(global_mode, source_overrides)` while distinguishing v2
+/// `global_mode` (saved by the per-channel Smart Split UI) from legacy
+/// `mode` / `proxy_mode` and legacy two-field (`proxy_enabled`, `proxy_url`)
+/// schemas:
+///
+/// - Explicit v2 `global_mode` (including new-UI "All System Proxy") is always
+///   preserved.
+/// - Legacy `mode` / `proxy_mode` = `auto` / `system` with no non-empty
+///   `source_overrides` and empty `proxy_url` automatically upgrades to Smart
+///   Split (`GlobalProxyMode::Direct` + `default_source_overrides()`), so
+///   ASF/CDSE/USGS/DEM/GACOS/MPC connect directly while GEE/Bhoonidhi/
+///   PublicData/COMET-LiCSAR stay on System proxy.
+/// - Legacy `mode` / `proxy_mode` = `direct` / `none` (or `proxy_enabled: false`)
+///   with no `source_overrides` preserves explicit All Direct across all channels.
+/// - Legacy `mode` / `proxy_mode` = `manual` / `custom` (or non-empty `proxy_url`
+///   with `proxy_enabled != Some(false)`) preserves explicit Manual across all
+///   channels.
+pub fn resolve_persisted_network_mode_and_overrides(
+    explicit_global_mode: Option<GlobalProxyMode>,
+    legacy_mode: Option<GlobalProxyMode>,
+    has_explicit_overrides: bool,
+    proxy_enabled: Option<bool>,
+    proxy_url: &str,
+) -> (
+    GlobalProxyMode,
+    BTreeMap<NetworkSourceChannel, SourceProxyOverride>,
+) {
     let has_manual_url = !proxy_url.trim().is_empty();
     if let Some(mode) = explicit_global_mode {
         return (mode, default_source_overrides());
+    }
+    if let Some(mode) = legacy_mode {
+        if has_explicit_overrides {
+            return (mode, default_source_overrides());
+        }
+        return match mode {
+            // Legacy auto/system without source_overrides and empty proxy_url
+            // -> upgrade cleanly to Smart Split.
+            GlobalProxyMode::System if !has_manual_url => {
+                (GlobalProxyMode::Direct, default_source_overrides())
+            }
+            GlobalProxyMode::System => (GlobalProxyMode::System, default_source_overrides()),
+            // Legacy explicit direct -> preserve All Direct across all channels.
+            GlobalProxyMode::Direct => (
+                GlobalProxyMode::Direct,
+                all_follow_global_source_overrides(),
+            ),
+            // Legacy explicit manual -> preserve All Manual across all channels.
+            GlobalProxyMode::Manual => (
+                GlobalProxyMode::Manual,
+                all_follow_global_source_overrides(),
+            ),
+        };
     }
     if has_explicit_overrides {
         let mode = match (proxy_enabled, has_manual_url) {
@@ -631,29 +705,36 @@ impl ParsedNetworkProxyFile {
             raw_proxy_url.to_owned()
         };
 
-        let explicit_mode = doc
+        let raw_global_mode = doc
             .get("global_mode")
-            .or_else(|| doc.get("mode"))
+            .and_then(|v| v.as_str())
+            .map(str::trim);
+        let raw_legacy_mode = doc
+            .get("mode")
             .or_else(|| doc.get("proxy_mode"))
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .and_then(|raw| {
-                if raw.eq_ignore_ascii_case("direct") || raw.eq_ignore_ascii_case("none") {
-                    Some(GlobalProxyMode::Direct)
-                } else if raw.eq_ignore_ascii_case("system") || raw.eq_ignore_ascii_case("auto") {
-                    Some(GlobalProxyMode::System)
-                } else if raw.eq_ignore_ascii_case("manual") || raw.eq_ignore_ascii_case("custom") {
-                    Some(GlobalProxyMode::Manual)
-                } else {
-                    None
-                }
-            });
+            .map(str::trim);
+        let raw_overrides = doc.get("source_overrides").and_then(|v| v.as_object());
+        let has_explicit_overrides = raw_overrides.is_some_and(|map| !map.is_empty());
+
+        // New UI only ever writes `"direct" | "system" | "manual"` under `global_mode`;
+        // legacy `"auto"` spelling without `source_overrides` is treated as legacy mode.
+        let (explicit_global_mode, legacy_mode) = match raw_global_mode {
+            Some(raw) if raw.eq_ignore_ascii_case("auto") && !has_explicit_overrides => {
+                (None, Some(GlobalProxyMode::System))
+            }
+            Some(raw) => (
+                parse_global_proxy_mode_str(raw),
+                raw_legacy_mode.and_then(parse_global_proxy_mode_str),
+            ),
+            None => (None, raw_legacy_mode.and_then(parse_global_proxy_mode_str)),
+        };
 
         let proxy_enabled = doc.get("proxy_enabled").and_then(|v| v.as_bool());
-        let raw_overrides = doc.get("source_overrides").and_then(|v| v.as_object());
-        let (global_mode, mut source_overrides) = resolve_legacy_or_v2_network_mode_and_overrides(
-            explicit_mode,
-            raw_overrides.is_some(),
+        let (global_mode, mut source_overrides) = resolve_persisted_network_mode_and_overrides(
+            explicit_global_mode,
+            legacy_mode,
+            has_explicit_overrides,
             proxy_enabled,
             &proxy_url,
         );
@@ -1362,6 +1443,161 @@ mod tests {
                 ResolvedProxyPolicy::System,
                 "{raw_url} must inherit System proxy under SmartSplit even when global default is Direct"
             );
+        }
+    }
+
+    #[test]
+    fn legacy_mode_auto_system_without_overrides_migrates_to_smart_split_while_preserving_explicit_v2_and_manual_direct(
+    ) {
+        // 1. Legacy payloads (no source_overrides, empty proxy_url) -> automatic Smart Split
+        for (label, payload) in [
+            ("mode=auto", serde_json::json!({ "mode": "auto" })),
+            (
+                "mode=system empty url",
+                serde_json::json!({ "mode": "system", "proxy_url": "" }),
+            ),
+            (
+                "proxy_mode=auto",
+                serde_json::json!({ "proxy_mode": "auto", "proxy_enabled": true, "proxy_url": "" }),
+            ),
+            (
+                "proxy_mode=system",
+                serde_json::json!({ "proxy_mode": "system" }),
+            ),
+            (
+                "legacy global_mode=auto no overrides",
+                serde_json::json!({ "global_mode": "auto", "proxy_url": "" }),
+            ),
+            (
+                "legacy two-field with empty source_overrides",
+                serde_json::json!({ "proxy_enabled": true, "proxy_url": "", "source_overrides": {} }),
+            ),
+        ] {
+            let parsed = ParsedNetworkProxyFile::from_json_value(&payload);
+            assert_eq!(
+                parsed.global_proxy_mode(),
+                GlobalProxyMode::Direct,
+                "{label} must upgrade global_mode to Direct (Smart Split)"
+            );
+            assert_eq!(
+                detect_network_scene_preset(&parsed),
+                Some(NetworkScenePreset::SmartSplit),
+                "{label} must resolve to SmartSplit preset"
+            );
+            for ch in [
+                NetworkSourceChannel::Earthdata,
+                NetworkSourceChannel::Cdse,
+                NetworkSourceChannel::UsgsM2m,
+                NetworkSourceChannel::Dem,
+                NetworkSourceChannel::Gacos,
+                NetworkSourceChannel::Mpc,
+            ] {
+                assert_eq!(
+                    resolve_channel_proxy(&parsed, ch),
+                    ResolvedProxyPolicy::Direct,
+                    "{label}: {ch:?} must be Direct under Smart Split"
+                );
+            }
+            for ch in [
+                NetworkSourceChannel::Gee,
+                NetworkSourceChannel::Bhoonidhi,
+                NetworkSourceChannel::PublicData,
+                NetworkSourceChannel::CometLicsar,
+            ] {
+                assert_eq!(
+                    resolve_channel_proxy(&parsed, ch),
+                    ResolvedProxyPolicy::System,
+                    "{label}: {ch:?} must stay System under Smart Split"
+                );
+            }
+        }
+
+        // 2. Explicit new-UI "All System Proxy" (with source_overrides OR explicit global_mode="system") -> PRESERVED
+        for (label, payload) in [
+            (
+                "new-UI all_system preset with overrides",
+                serde_json::json!({
+                    "proxy_enabled": true,
+                    "proxy_url": "",
+                    "global_mode": "system",
+                    "source_overrides": {
+                        "gee": "follow_global",
+                        "bhoonidhi": "follow_global",
+                        "public_data": "follow_global",
+                        "earthdata": "follow_global",
+                        "cdse": "follow_global",
+                        "usgs_m2m": "follow_global",
+                        "dem": "follow_global",
+                        "gacos": "follow_global",
+                        "mpc": "follow_global",
+                        "comet_licsar": "follow_global"
+                    }
+                }),
+            ),
+            (
+                "new-UI explicit global_mode=system",
+                serde_json::json!({ "global_mode": "system", "proxy_enabled": true, "proxy_url": "" }),
+            ),
+            (
+                "legacy mode=system with explicit source_overrides",
+                serde_json::json!({
+                    "mode": "system",
+                    "proxy_url": "",
+                    "source_overrides": { "earthdata": "follow_global" }
+                }),
+            ),
+        ] {
+            let parsed = ParsedNetworkProxyFile::from_json_value(&payload);
+            assert_eq!(
+                parsed.global_proxy_mode(),
+                GlobalProxyMode::System,
+                "{label} must stay GlobalProxyMode::System"
+            );
+            assert_eq!(
+                detect_network_scene_preset(&parsed),
+                Some(NetworkScenePreset::AllSystem),
+                "{label} must keep AllSystem preset"
+            );
+            for ch in NetworkSourceChannel::ALL {
+                assert_eq!(
+                    resolve_channel_proxy(&parsed, ch),
+                    ResolvedProxyPolicy::System,
+                    "{label}: {ch:?} must stay System"
+                );
+            }
+        }
+
+        // 3. Explicit legacy direct (`mode=direct` / `proxy_mode=direct`) -> ALL channels stay Direct
+        for payload in [
+            serde_json::json!({ "mode": "direct" }),
+            serde_json::json!({ "proxy_mode": "direct", "proxy_enabled": false, "proxy_url": "" }),
+        ] {
+            let parsed = ParsedNetworkProxyFile::from_json_value(&payload);
+            assert_eq!(
+                detect_network_scene_preset(&parsed),
+                Some(NetworkScenePreset::AllDirect)
+            );
+            for ch in NetworkSourceChannel::ALL {
+                assert_eq!(
+                    resolve_channel_proxy(&parsed, ch),
+                    ResolvedProxyPolicy::Direct
+                );
+            }
+        }
+
+        // 4. Explicit legacy manual (`mode=manual` / `proxy_mode=manual` + non-empty proxy_url) -> ALL channels stay Manual
+        for payload in [
+            serde_json::json!({ "mode": "manual", "proxy_url": "http://127.0.0.1:7897" }),
+            serde_json::json!({ "proxy_mode": "manual", "proxy_enabled": true, "proxy_url": "http://127.0.0.1:7897" }),
+        ] {
+            let parsed = ParsedNetworkProxyFile::from_json_value(&payload);
+            assert_eq!(parsed.global_proxy_mode(), GlobalProxyMode::Manual);
+            for ch in NetworkSourceChannel::ALL {
+                assert_eq!(
+                    resolve_channel_proxy(&parsed, ch),
+                    ResolvedProxyPolicy::Manual("http://127.0.0.1:7897".to_owned())
+                );
+            }
         }
     }
 }

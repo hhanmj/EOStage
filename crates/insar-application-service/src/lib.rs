@@ -1242,7 +1242,11 @@ struct ApplicationNetworkSettingsWire {
     #[serde(default)]
     proxy_url: String,
     #[serde(default)]
-    global_mode: Option<insar_core::GlobalProxyMode>,
+    global_mode: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    proxy_mode: Option<String>,
     #[serde(default)]
     source_overrides: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     #[serde(default = "default_cache_enabled")]
@@ -1263,10 +1267,43 @@ impl<'de> serde::Deserialize<'de> for ApplicationNetworkSettings {
         D: serde::Deserializer<'de>,
     {
         let wire = ApplicationNetworkSettingsWire::deserialize(deserializer)?;
+        let has_explicit_overrides = wire
+            .source_overrides
+            .as_ref()
+            .is_some_and(|map| !map.is_empty());
+
+        let parse_mode_field =
+            |field: &str, raw: &str| -> Result<insar_core::GlobalProxyMode, D::Error> {
+                insar_core::parse_global_proxy_mode_str(raw).ok_or_else(|| {
+                    serde::de::Error::custom(format!("invalid {field} proxy mode: {raw}"))
+                })
+            };
+
+        let parsed_mode = match wire.mode.as_deref() {
+            Some(raw) => Some(parse_mode_field("mode", raw)?),
+            None => None,
+        };
+        let parsed_proxy_mode = match wire.proxy_mode.as_deref() {
+            Some(raw) => Some(parse_mode_field("proxy_mode", raw)?),
+            None => None,
+        };
+        let parsed_legacy = parsed_mode.or(parsed_proxy_mode);
+
+        // New UI only writes `"direct" | "system" | "manual"` under `global_mode`;
+        // legacy `"auto"` spelling without `source_overrides` is treated as legacy mode.
+        let (explicit_global_mode, legacy_mode) = match wire.global_mode.as_deref() {
+            Some(raw) if raw.trim().eq_ignore_ascii_case("auto") && !has_explicit_overrides => {
+                (None, Some(insar_core::GlobalProxyMode::System))
+            }
+            Some(raw) => (Some(parse_mode_field("global_mode", raw)?), parsed_legacy),
+            None => (None, parsed_legacy),
+        };
+
         let (resolved_mode, mut source_overrides) =
-            insar_core::resolve_legacy_or_v2_network_mode_and_overrides(
-                wire.global_mode,
-                wire.source_overrides.is_some(),
+            insar_core::resolve_persisted_network_mode_and_overrides(
+                explicit_global_mode,
+                legacy_mode,
+                has_explicit_overrides,
                 wire.proxy_enabled,
                 &wire.proxy_url,
             );
