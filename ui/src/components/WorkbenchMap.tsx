@@ -366,6 +366,11 @@ const BASEMAP_LABEL_KEYS: Record<MapProviderKey, Parameters<typeof translateNow>
   arcgisSatellite: "panels.map.basemapLabelArcgisSatellite",
   arcgisTopo: "panels.map.basemapLabelArcgisTopo",
   arcgisStreet: "panels.map.basemapLabelArcgisStreet",
+  arcgisHillshade: "panels.map.basemapLabelArcgisHillshade",
+  arcgisHillshadeDark: "panels.map.basemapLabelArcgisHillshadeDark",
+  arcgisLightGray: "panels.map.basemapLabelArcgisLightGray",
+  arcgisDarkGray: "panels.map.basemapLabelArcgisDarkGray",
+  arcgisOcean: "panels.map.basemapLabelArcgisOcean",
   openTopoMap: "panels.map.basemapLabelOpenTopoMap",
   googleSatellite: "panels.map.basemapLabelGoogleSatellite",
   googleMap: "panels.map.basemapLabelGoogleMap",
@@ -376,10 +381,13 @@ const BASEMAP_LABEL_KEYS: Record<MapProviderKey, Parameters<typeof translateNow>
   tiandituVector: "panels.map.basemapLabelTiandituVector",
   tiandituTerrain: "panels.map.basemapLabelTiandituTerrain",
   eoxSentinel2: "panels.map.basemapLabelEoxSentinel2",
+  eoxBlackMarble: "panels.map.basemapLabelEoxBlackMarble",
   nasaBlueMarble: "panels.map.basemapLabelNasaBlueMarble",
 };
 
 const BASEMAP_CATEGORY_NOTE_KEYS: Partial<Record<MapProviderKey, Parameters<typeof translateNow>[0]>> = {
+  cartoLight: "panels.map.categoryNoteCartoLightDeprecated",
+  cartoDark: "panels.map.categoryNoteCartoDarkDeprecated",
   googleSatellite: "panels.map.categoryNoteProxyRequired",
   googleMap: "panels.map.categoryNoteProxyRequired",
   googleHybrid: "panels.map.categoryNoteProxyRequired",
@@ -394,6 +402,11 @@ const BASEMAP_SHORT_DESC_KEYS: Record<MapProviderKey, Parameters<typeof translat
   arcgisSatellite: "panels.map.basemapDescArcgisSatellite",
   arcgisTopo: "panels.map.basemapDescArcgisTopo",
   arcgisStreet: "panels.map.basemapDescArcgisStreet",
+  arcgisHillshade: "panels.map.basemapDescArcgisHillshade",
+  arcgisHillshadeDark: "panels.map.basemapDescArcgisHillshadeDark",
+  arcgisLightGray: "panels.map.basemapDescArcgisLightGray",
+  arcgisDarkGray: "panels.map.basemapDescArcgisDarkGray",
+  arcgisOcean: "panels.map.basemapDescArcgisOcean",
   openTopoMap: "panels.map.basemapDescOpenTopoMap",
   googleSatellite: "panels.map.basemapDescGoogleSatellite",
   googleMap: "panels.map.basemapDescGoogleMap",
@@ -404,6 +417,7 @@ const BASEMAP_SHORT_DESC_KEYS: Record<MapProviderKey, Parameters<typeof translat
   tiandituVector: "panels.map.basemapDescTiandituVector",
   tiandituTerrain: "panels.map.basemapDescTiandituTerrain",
   eoxSentinel2: "panels.map.basemapDescEoxSentinel2",
+  eoxBlackMarble: "panels.map.basemapDescEoxBlackMarble",
   nasaBlueMarble: "panels.map.basemapDescNasaBlueMarble",
 };
 
@@ -446,6 +460,7 @@ const ANNOTATION_PREFERENCE_KEY_BY_ROLE: Record<
   imageAnnotation: "image",
   vectorAnnotation: "vector",
   terrainAnnotation: "terrain",
+  boundaryAnnotation: "boundary",
 };
 
 const PLACE_LABEL_OPTIONS: ReadonlyArray<{
@@ -458,7 +473,7 @@ const PLACE_LABEL_OPTIONS: ReadonlyArray<{
   { mode: "terrain", labelKey: "panels.map.placeLabelsTerrain" },
 ];
 
-const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Record<MapProviderKey, string> = {
+const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Partial<Record<MapProviderKey, string>> = {
   osm: "osm",
   cartoLight: "carto_light",
   cartoDark: "carto_dark",
@@ -1838,6 +1853,9 @@ export interface WorkbenchMapProps {
   /** Controlled Tianditu place-label mode (falls back to internal state when omitted). */
   placeLabelMode?: PlaceLabelMode;
   onPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
+  /** Controlled Tianditu global boundary (`ibo_w`) overlay toggle (falls back to internal state when omitted). */
+  worldBoundaryEnabled?: boolean;
+  onWorldBoundaryEnabledChange?: (enabled: boolean) => void;
   /** Override top offset class for the declutter same-frame stack popover (e.g. top-14 to clear Agent top toggle bar). */
   stackPopoverTopClass?: string;
   /** Suppresses framebuffer resizing while a splitter or sidebar is moving. */
@@ -2053,6 +2071,8 @@ function WorkbenchMapComponent({
   onTerrainEnabledChange,
   placeLabelMode: placeLabelModeProp,
   onPlaceLabelModeChange,
+  worldBoundaryEnabled: worldBoundaryEnabledProp,
+  onWorldBoundaryEnabledChange,
   stackPopoverTopClass = "top-2",
   resizeSuspended = false,
   extraFootprintLayers = [],
@@ -2495,13 +2515,24 @@ function WorkbenchMapComponent({
     },
     [placeLabelModeProp, onPlaceLabelModeChange],
   );
+  const [uncontrolledWorldBoundary, setUncontrolledWorldBoundary] = useState<boolean>(false);
+  const worldBoundaryEnabled = worldBoundaryEnabledProp ?? uncontrolledWorldBoundary;
+  const setWorldBoundaryEnabled = useCallback(
+    (next: boolean) => {
+      if (worldBoundaryEnabledProp === undefined) setUncontrolledWorldBoundary(next);
+      onWorldBoundaryEnabledChange?.(next);
+    },
+    [worldBoundaryEnabledProp, onWorldBoundaryEnabledChange],
+  );
+  const effectiveWorldBoundaryEnabled = Boolean(worldBoundaryEnabled && hasTiandituToken);
   const annotationPreference = useMemo<AnnotationOverlayPreference>(
     () => ({
       image: placeLabelMode === "image",
       vector: placeLabelMode === "vector",
       terrain: placeLabelMode === "terrain",
+      boundary: effectiveWorldBoundaryEnabled,
     }),
-    [placeLabelMode],
+    [placeLabelMode, effectiveWorldBoundaryEnabled],
   );
   const effectiveAnnotations = useMemo(
     () => effectiveAnnotationOverlays(annotationPreference, effectiveLayerKey === "googleHybrid"),
@@ -3363,6 +3394,7 @@ function WorkbenchMapComponent({
       if (!isLayerEffectivelyVisible(gisWorkspace, layer)) continue;
       const cont = layer.legend.continuous;
       if (cont && isValidPalette(cont.palette) && Number.isFinite(cont.min) && Number.isFinite(cont.max)) {
+        const geeFallback = layer.source.geeLayerId ? geeById.get(layer.source.geeLayerId) : undefined;
         entries.push({
           id: layer.source.geeLayerId ?? layer.id,
           title: formatCleanSwipeLayerTitle(layer.title),
@@ -3370,6 +3402,8 @@ function WorkbenchMapComponent({
           min: cont.min,
           max: cont.max,
           unit: cont.unit || undefined,
+          colormapId: cont.colormapId ?? geeFallback?.colormapId ?? undefined,
+          zeroAnchored: cont.zeroAnchored ?? geeFallback?.zeroAnchored ?? undefined,
         });
         continue;
       }
@@ -3389,6 +3423,8 @@ function WorkbenchMapComponent({
             min: geeLayer.visMin,
             max: geeLayer.visMax,
             unit: geeLayer.unit || undefined,
+            colormapId: geeLayer.colormapId ?? undefined,
+            zeroAnchored: geeLayer.zeroAnchored ?? undefined,
           });
         }
       }
@@ -3590,6 +3626,8 @@ function WorkbenchMapComponent({
               max: geeLayer.visMax,
               unit: geeLayer.unit,
               palette: geeLayer.palette,
+              ...(geeLayer.colormapId ? { colormapId: geeLayer.colormapId } : {}),
+              ...(geeLayer.zeroAnchored !== undefined ? { zeroAnchored: geeLayer.zeroAnchored } : {}),
             },
           },
           source: {
@@ -3730,9 +3768,10 @@ function WorkbenchMapComponent({
       legend: {},
       source: {},
     });
-    const labelsOn = MAP_ANNOTATION_PROVIDERS.some((annotation) =>
-      effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]],
-    );
+    const labelsOn = MAP_ANNOTATION_PROVIDERS.some((annotation) => {
+      const prefKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
+      return Boolean(prefKey && effectiveAnnotations[prefKey]);
+    });
     inputs.push({
       id: "system:place-labels",
       kind: "place_labels",
@@ -4543,7 +4582,8 @@ function WorkbenchMapComponent({
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
     }
     for (const annotation of MAP_ANNOTATION_PROVIDERS) {
-      const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
+      const prefKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
+      const enabled = Boolean(prefKey && effectiveAnnotations[prefKey]);
       if (enabled && hasTiandituToken && annotation.attribution) {
         const cleaned = clean(annotation.attribution);
         if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
@@ -5762,6 +5802,7 @@ function WorkbenchMapComponent({
         }}
         terrainEnabled={terrainEnabled}
         placeLabelMode={effectivePlaceLabelMode}
+        worldBoundaryEnabled={effectiveWorldBoundaryEnabled}
         drawMode={editingVertices ? "edit" : drawMode}
         drawActive={drawDisabled ? false : (editingVertices || drawActive)}
         isVisible={isVisible}
@@ -6732,6 +6773,29 @@ function WorkbenchMapComponent({
                   );
                 })}
               </div>
+              {hasTiandituToken && (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={effectiveWorldBoundaryEnabled}
+                  data-testid="gis-world-boundary-toggle"
+                  data-active={effectiveWorldBoundaryEnabled ? "true" : "false"}
+                  onClick={() => setWorldBoundaryEnabled(!worldBoundaryEnabled)}
+                  className={cn(
+                    "mt-1.5 flex h-7 w-full items-center justify-between gap-2 rounded-sp-sm border px-2 text-xs transition-colors cursor-pointer",
+                    effectiveWorldBoundaryEnabled
+                      ? "border-sp-accent-fill bg-sp-accent-fill font-medium text-sp-accent-ink"
+                      : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                  )}
+                >
+                  <span className="truncate">{t("panels.map.annotationLabelTiandituWorldBoundary")}</span>
+                  <span className="shrink-0 text-[11px] opacity-85">
+                    {effectiveWorldBoundaryEnabled
+                      ? t("panels.map.annotationShown")
+                      : t("panels.map.annotationHidden")}
+                  </span>
+                </button>
+              )}
             </div>
             <div className="border-t border-sp-line/70" aria-hidden="true" />
             <div className="flex flex-col gap-1">

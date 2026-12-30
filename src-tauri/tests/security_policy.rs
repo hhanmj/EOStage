@@ -197,6 +197,11 @@ fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<Str
             "arcgisSatellite",
             "arcgisTopo",
             "arcgisStreet",
+            "arcgisHillshade",
+            "arcgisHillshadeDark",
+            "arcgisLightGray",
+            "arcgisDarkGray",
+            "arcgisOcean",
             "openTopoMap",
             "googleSatellite",
             "googleMap",
@@ -207,6 +212,7 @@ fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<Str
             "tiandituVector",
             "tiandituTerrain",
             "eoxSentinel2",
+            "eoxBlackMarble",
             "nasaBlueMarble",
         ])
     );
@@ -274,6 +280,7 @@ fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<Str
             "tiandituImageLabels",
             "tiandituVectorLabels",
             "tiandituTerrainLabels",
+            "tiandituWorldBoundary",
         ])
     );
     for overlay in overlays {
@@ -303,7 +310,7 @@ fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<Str
     }
     assert_eq!(enabled_external_origins, enabled_map_external_origins());
     // MapLibre WebGL fetches raster tiles via `connect-src` and decodes images
-    // under `img-src`; keep both directives aligned with all 17 basemaps, all 3
+    // under `img-src`; keep both directives aligned with all 23 basemaps, all 4
     // annotation layers, and the local `gcj02://` protocol.
     assert!(sources["img-src"].is_superset(&enabled_external_origins));
     assert!(sources["connect-src"].is_superset(&enabled_external_origins));

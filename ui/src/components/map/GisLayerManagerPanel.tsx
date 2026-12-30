@@ -88,6 +88,7 @@ import {
 } from "@/lib/mapLayers/mapLayerRegistry";
 import type { MapLayerBlendMode, MapLayerRecord as RegistryMapLayerRecord } from "@/lib/mapLayers/types";
 import {
+  buildContinuousLegendVisual,
   formatColorbarTickValue,
   normalizePaletteColor,
   stripStaticDemReducerSuffix,
@@ -491,8 +492,17 @@ function LayerLegendStrip({
     Number.isFinite(continuous.min) &&
     Number.isFinite(continuous.max)
   ) {
-    const normalizedPalette = continuous.palette.map((c) => normalizePaletteColor(c));
-    const gradient = `linear-gradient(90deg, ${normalizedPalette.join(", ")})`;
+    const layerMeta = layer as {
+      colormapId?: string | null;
+      zeroAnchored?: boolean;
+    };
+    const visual = buildContinuousLegendVisual({
+      palette: continuous.palette.map((c) => normalizePaletteColor(c)),
+      min: continuous.min,
+      max: continuous.max,
+      colormapId: continuous.colormapId ?? layerMeta.colormapId ?? null,
+      zeroAnchored: continuous.zeroAnchored ?? layerMeta.zeroAnchored,
+    });
     return (
       <div
         data-testid="gis-layer-legend"
@@ -506,11 +516,30 @@ function LayerLegendStrip({
           <span className="tabular-nums text-sp-text-muted">{Math.round(layer.opacity * 100)}%</span>
         </div>
         <div
-          className="h-2 w-full rounded-full border border-sp-line/60"
-          style={{ background: gradient, opacity: Math.max(0.15, layer.opacity) }}
-        />
-        <div className="mt-1 flex items-center justify-between text-xs tabular-nums text-sp-text-muted">
+          data-testid="gis-layer-legend-gradient"
+          data-zero-pct={visual.zeroPct !== null ? visual.zeroPct.toFixed(2) : undefined}
+          className="relative h-2 w-full rounded-full border border-sp-line/60"
+          style={{ background: visual.gradientCss, opacity: Math.max(0.15, layer.opacity) }}
+        >
+          {visual.isZeroAnchored && visual.zeroPct !== null && (
+            <span
+              data-testid="gis-layer-legend-zero-marker"
+              className="pointer-events-none absolute top-0 bottom-0 w-px bg-sp-text/75"
+              style={{ left: `${visual.zeroPct}%` }}
+            />
+          )}
+        </div>
+        <div className="relative mt-1 flex items-center justify-between text-xs tabular-nums text-sp-text-muted">
           <span>{formatColorbarTickValue(continuous.min)}</span>
+          {visual.isZeroAnchored && visual.zeroPct !== null && visual.zeroPct >= 10 && visual.zeroPct <= 90 && (
+            <span
+              data-testid="gis-layer-legend-zero-tick"
+              className="absolute top-0 -translate-x-1/2"
+              style={{ left: `${visual.zeroPct}%` }}
+            >
+              0
+            </span>
+          )}
           <span>{formatColorbarTickValue(continuous.max)}</span>
         </div>
       </div>

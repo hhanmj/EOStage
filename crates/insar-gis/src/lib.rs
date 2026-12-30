@@ -52,10 +52,11 @@ pub use process_tree::{run_command_in_process_tree, ProcessTreeController, Proce
 #[cfg(not(unix))]
 pub use stream_ops::NonUnixDirPublishLockGuard;
 pub use stream_ops::{
-    authorize_loopback_bridge_prefix, encode_rgba_png_bytes, normalize_gdal_source_string,
-    warp_gcj02_tiles_to_wgs84_tile_rgba, AuthorizedLoopbackBridgeGuard,
-    GlobalMemoryBudgetReservation, RasterPixelProbeRequest, RasterProcessRequest,
-    ReservedByteBuffer, GLOBAL_PEAK_MEMORY_BUDGET_BYTES, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+    authorize_loopback_bridge_prefix, encode_rgba_png_bytes, infer_single_band_scientific_style,
+    normalize_gdal_source_string, warp_gcj02_tiles_to_wgs84_tile_rgba,
+    AuthorizedLoopbackBridgeGuard, GlobalMemoryBudgetReservation, RasterPixelProbeRequest,
+    RasterPreviewRenderOutput, RasterProcessRequest, ReservedByteBuffer, SingleBandScientificStyle,
+    GLOBAL_PEAK_MEMORY_BUDGET_BYTES, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
 };
 pub use vector_ops::VectorProcessRequest;
 
@@ -955,6 +956,17 @@ impl NativeGisEngine {
         stream_ops::render_raster_preview_png(runtime, raster_path, max_dim)
     }
 
+    pub fn render_raster_preview_png_with_meta(
+        &self,
+        raster_path: &Path,
+        max_dim: u32,
+    ) -> Result<RasterPreviewRenderOutput, NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        stream_ops::render_raster_preview_png_with_meta(runtime, raster_path, max_dim)
+    }
+
     pub fn precheck_optical_aoi_coverage(
         &self,
         request: &OpticalPrecheckRequest,
@@ -1549,6 +1561,15 @@ impl LazyNativeGisEngine {
     ) -> Result<(Vec<u8>, [f64; 4]), NativeGisError> {
         self.engine()?
             .render_raster_preview_png(raster_path, max_dim)
+    }
+
+    pub fn render_raster_preview_png_with_meta(
+        &self,
+        raster_path: &Path,
+        max_dim: u32,
+    ) -> Result<RasterPreviewRenderOutput, NativeGisError> {
+        self.engine()?
+            .render_raster_preview_png_with_meta(raster_path, max_dim)
     }
 
     pub fn precheck_optical_aoi_coverage(

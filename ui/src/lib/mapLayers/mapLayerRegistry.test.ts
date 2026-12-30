@@ -1108,6 +1108,58 @@ describe("gee: shell normalization (Slice I2-A R1 P1-1)", () => {
     );
   });
 
+  it("forwards colormapId, stretchVmin, and stretchVmax on local_file raster layers for colorbar legend rendering", () => {
+    registerLayer("manual", {
+      id: "local-gis:/data/los_velocity.tif",
+      sourceKind: "local_file",
+      localSubkind: "local_raster",
+      localPath: "/data/los_velocity.tif",
+      title: "los_velocity.tif",
+      renderKind: "raster_image",
+      renderSpec: {
+        renderKind: "raster_image",
+        imageUrl: "data:image/png;base64,AA==",
+        bounds: [116.8, 31.5, 117.6, 32.2],
+      },
+      bbox: [116.8, 31.5, 117.6, 32.2],
+      colormapId: "roma",
+      stretchVmin: -42.5,
+      stretchVmax: 42.5,
+      legend: {
+        continuous: {
+          min: -42.5,
+          max: 42.5,
+          palette: ["#7e1700", "#c1eac3", "#033198"],
+        },
+      },
+    });
+
+    const initial = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[
+      "local-gis:/data/los_velocity.tif"
+    ];
+    assert.ok(initial && initial.sourceKind === "local_file");
+    assert.equal(initial.colormapId, "roma");
+    assert.equal(initial.stretchVmin, -42.5);
+    assert.equal(initial.stretchVmax, 42.5);
+    assert.equal(initial.legend.continuous?.min, -42.5);
+    assert.equal(initial.legend.continuous?.max, 42.5);
+
+    const updated = updateLayer("manual", "local-gis:/data/los_velocity.tif", {
+      colormapId: "batlowW",
+      stretchVmin: 100,
+      stretchVmax: 2400,
+    });
+    assert.equal(updated, true);
+
+    const after = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[
+      "local-gis:/data/los_velocity.tif"
+    ];
+    assert.ok(after && after.sourceKind === "local_file");
+    assert.equal(after.colormapId, "batlowW");
+    assert.equal(after.stretchVmin, 100);
+    assert.equal(after.stretchVmax, 2400);
+  });
+
   it("upsertInsarOverlayInMapLayerRegistry creates, updates in place, and removes cleanly", () => {
     resetMapLayerRegistryForTest();
     const created = upsertInsarOverlayInMapLayerRegistry("manual", {

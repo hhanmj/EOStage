@@ -22,7 +22,13 @@ import {
   normalizeDroppedGisPaths,
   pushLocalGisResultToMapLayer,
   requiresDeferredVectorAoiResolution,
+  resolveCrameriPaletteStops,
 } from "../../lib/localGisDrop";
+import {
+  getMapLayerRegistrySnapshot,
+  selectWorkspaceBucket,
+} from "../../lib/mapLayers/mapLayerRegistry";
+import { CRAMERI_BASE_STOPS } from "../../lib/crameriColormaps";
 import { useNativeVectorDropTarget } from "../../lib/vectorDropImport";
 import {
   fromWireAttachments,
@@ -902,4 +908,90 @@ test("deferred polygon vector layers require on-demand AOI resolution instead of
     }),
     false,
   );
+});
+
+test("pushLocalGisResultToMapLayer forwards Crameri colormap_id and stretch bounds into MapLayerRegistry colorbar legend", () => {
+  const romaStops = resolveCrameriPaletteStops("roma");
+  assert.deepEqual(romaStops, [...CRAMERI_BASE_STOPS.roma]);
+  assert.deepEqual(resolveCrameriPaletteStops("oslo_r"), [...CRAMERI_BASE_STOPS.oslo].reverse());
+  assert.deepEqual(resolveCrameriPaletteStops("gdal_palette"), []);
+  assert.deepEqual(resolveCrameriPaletteStops(null), []);
+
+  const velRes: Extract<DesktopLocalGisInspectResult, { ok: true }> = {
+    ...SAMPLE_RASTER_RESULT,
+    path: "D:/data/los_velocity.tif",
+    file_name: "los_velocity.tif",
+    colormap_id: "roma",
+    stretch_vmin: -42.5,
+    stretch_vmax: 42.5,
+    zero_anchored: true,
+  };
+  const pushedVel = pushLocalGisResultToMapLayer(velRes, "manual");
+  assert.equal(pushedVel.ok, true);
+  if (pushedVel.ok) {
+    assert.equal(pushedVel.layer.colormapId, "roma");
+    assert.equal(pushedVel.layer.stretchVmin, -42.5);
+    assert.equal(pushedVel.layer.stretchVmax, 42.5);
+    assert.equal(pushedVel.layer.zeroAnchored, true);
+    assert.equal(pushedVel.layer.visMin, -42.5);
+    assert.equal(pushedVel.layer.visMax, 42.5);
+    assert.deepEqual(pushedVel.layer.palette, [...CRAMERI_BASE_STOPS.roma]);
+  }
+  const velRec = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[
+    "local-gis:D:/data/los_velocity.tif"
+  ];
+  assert.ok(velRec && velRec.sourceKind === "local_file");
+  assert.equal(velRec.colormapId, "roma");
+  assert.equal(velRec.stretchVmin, -42.5);
+  assert.equal(velRec.stretchVmax, 42.5);
+  assert.equal(velRec.zeroAnchored, true);
+  assert.equal(velRec.legend.continuous?.colormapId, "roma");
+  assert.equal(velRec.legend.continuous?.zeroAnchored, true);
+  assert.equal(velRec.legend.continuous?.min, -42.5);
+  assert.equal(velRec.legend.continuous?.max, 42.5);
+  assert.deepEqual(velRec.legend.continuous?.palette, [...CRAMERI_BASE_STOPS.roma]);
+
+  // Asymmetric coastal topo-bathy DEM (oleron) preserves zeroAnchored=true and exact asymmetric bounds
+  const coastalDemRes: Extract<DesktopLocalGisInspectResult, { ok: true }> = {
+    ...SAMPLE_RASTER_RESULT,
+    path: "D:/data/coastal_oleron_dem.tif",
+    file_name: "coastal_oleron_dem.tif",
+    colormap_id: "oleron",
+    stretch_vmin: -250,
+    stretch_vmax: 1400,
+    zero_anchored: true,
+  };
+  const pushedCoastal = pushLocalGisResultToMapLayer(coastalDemRes, "manual");
+  assert.equal(pushedCoastal.ok, true);
+  const coastalRec = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[
+    "local-gis:D:/data/coastal_oleron_dem.tif"
+  ];
+  assert.ok(coastalRec && coastalRec.sourceKind === "local_file");
+  assert.equal(coastalRec.colormapId, "oleron");
+  assert.equal(coastalRec.zeroAnchored, true);
+  assert.equal(coastalRec.legend.continuous?.colormapId, "oleron");
+  assert.equal(coastalRec.legend.continuous?.zeroAnchored, true);
+  assert.equal(coastalRec.legend.continuous?.min, -250);
+  assert.equal(coastalRec.legend.continuous?.max, 1400);
+
+  // Categorical GDAL palette rasters keep empty continuous legend so RasterColorbarLegendCard is not misleading.
+  const palRes: Extract<DesktopLocalGisInspectResult, { ok: true }> = {
+    ...SAMPLE_RASTER_RESULT,
+    path: "D:/data/worldcover.tif",
+    file_name: "worldcover.tif",
+    colormap_id: "gdal_palette",
+    stretch_vmin: null,
+    stretch_vmax: null,
+  };
+  const pushedPal = pushLocalGisResultToMapLayer(palRes, "manual");
+  assert.equal(pushedPal.ok, true);
+  if (pushedPal.ok) {
+    assert.equal(pushedPal.layer.colormapId, "gdal_palette");
+    assert.deepEqual(pushedPal.layer.palette, []);
+  }
+  const palRec = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[
+    "local-gis:D:/data/worldcover.tif"
+  ];
+  assert.ok(palRec && palRec.sourceKind === "local_file");
+  assert.equal(palRec.legend.continuous, undefined);
 });

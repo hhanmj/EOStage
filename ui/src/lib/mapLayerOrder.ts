@@ -21,6 +21,7 @@ export type AnnotationOverlayPreference = {
   image: boolean;
   vector: boolean;
   terrain: boolean;
+  boundary?: boolean;
 };
 
 export function effectiveAnnotationOverlays(
@@ -28,7 +29,12 @@ export function effectiveAnnotationOverlays(
   baseLayerContainsLabels: boolean,
 ): AnnotationOverlayPreference {
   if (!baseLayerContainsLabels) return { ...preference };
-  return { image: false, vector: false, terrain: false };
+  return {
+    image: false,
+    vector: false,
+    terrain: false,
+    ...(preference.boundary !== undefined ? { boundary: preference.boundary } : {}),
+  };
 }
 
 export type MapSummaryBbox = {

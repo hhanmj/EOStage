@@ -493,6 +493,10 @@ fn inspect_raster_file(
     let mut can_map_preview = false;
     let mut map_preview_reason: Option<String> = None;
     let mut preview_data_url: Option<String> = None;
+    let mut colormap_id: Option<String> = None;
+    let mut stretch_vmin: Option<f64> = None;
+    let mut stretch_vmax: Option<f64> = None;
+    let mut zero_anchored: Option<bool> = None;
 
     if request.render_preview {
         if !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
@@ -509,12 +513,17 @@ fn inspect_raster_file(
                 .max_preview_dim
                 .unwrap_or(DEFAULT_MAX_PREVIEW_DIM)
                 .clamp(MIN_PREVIEW_DIM, MAX_PREVIEW_DIM);
-            match active_engine.render_raster_preview_png(path, max_dim) {
-                Ok((png_bytes, bbox)) => {
-                    if valid_wgs84_bbox(bbox) && !png_bytes.is_empty() {
-                        let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+            match active_engine.render_raster_preview_png_with_meta(path, max_dim) {
+                Ok(rendered) => {
+                    if valid_wgs84_bbox(rendered.wgs84_bbox) && !rendered.png_bytes.is_empty() {
+                        let encoded =
+                            base64::engine::general_purpose::STANDARD.encode(&rendered.png_bytes);
                         preview_data_url = Some(format!("data:image/png;base64,{encoded}"));
-                        wgs84_bbox = Some(bbox);
+                        wgs84_bbox = Some(rendered.wgs84_bbox);
+                        colormap_id = rendered.colormap_id;
+                        stretch_vmin = rendered.stretch_vmin.filter(|v| v.is_finite());
+                        stretch_vmax = rendered.stretch_vmax.filter(|v| v.is_finite());
+                        zero_anchored = Some(rendered.zero_anchored);
                         can_map_preview = true;
                     } else {
                         map_preview_reason = Some(
@@ -567,6 +576,10 @@ fn inspect_raster_file(
         "crs": crs,
         "wgs84_bbox": wgs84_bbox,
         "preview_data_url": preview_data_url,
+        "colormap_id": colormap_id,
+        "stretch_vmin": stretch_vmin,
+        "stretch_vmax": stretch_vmax,
+        "zero_anchored": zero_anchored,
         "vector_geojson": Value::Null,
         "aoi_geometry": Value::Null,
         "metadata": {
@@ -2310,6 +2323,38 @@ mod tests {
             elapsed < std::time::Duration::from_millis(500),
             "438-polygon LakeSP zip took {elapsed:?} (expected < 500ms in debug mode)"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raster_inspection_payload_exposes_colormap_and_stretch_fields() {
+        let dir = temp_dir("raster-meta-fields");
+        let tif_path = dir.join("los_velocity_test.tif");
+        fs::write(&tif_path, b"not-a-real-tif").unwrap();
+
+        let service = liveness_service();
+        let engine = LazyNativeGisEngine::unavailable();
+        let res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: tif_path.to_string_lossy().into_owned(),
+                render_preview: false,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["kind"], "raster");
+        let obj = res.as_object().expect("raster response object");
+        assert!(obj.contains_key("colormap_id"));
+        assert!(obj.contains_key("stretch_vmin"));
+        assert!(obj.contains_key("stretch_vmax"));
+        assert!(obj.contains_key("zero_anchored"));
+        assert!(res["colormap_id"].is_null());
+        assert!(res["stretch_vmin"].is_null());
+        assert!(res["stretch_vmax"].is_null());
+        assert!(res["zero_anchored"].is_null());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -8,6 +8,7 @@ import {
   buildGlobeMapStyle,
   GLOBE_PLACE_LABEL_LAYER_IDS,
   GLOBE_SKY,
+  GLOBE_WORLD_BOUNDARY_LAYER_ID,
   TERRAIN_ATTRIBUTION,
   TERRAIN_SOURCE_ID,
   TERRAIN_TILE_URL,
@@ -36,6 +37,7 @@ export interface SharedMapLibreViewProps {
   cartoFallbackActive?: boolean;
   projection?: MapLibreProjectionType;
   placeLabelMode?: PlaceLabelMode;
+  worldBoundaryEnabled?: boolean;
   terrainEnabled?: boolean;
   minTerrainZoom?: number;
   allowGcj02Protocol?: boolean;
@@ -65,6 +67,7 @@ export function SharedMapLibreView({
   cartoFallbackActive = false,
   projection = "mercator",
   placeLabelMode = "off",
+  worldBoundaryEnabled = false,
   terrainEnabled = false,
   minTerrainZoom,
   allowGcj02Protocol = false,
@@ -92,6 +95,7 @@ export function SharedMapLibreView({
   const minTerrainZoomRef = useRef(minTerrainZoom);
   const basemapVisibleRef = useRef(basemapVisible);
   const placeLabelModeRef = useRef<PlaceLabelMode>(placeLabelMode);
+  const worldBoundaryEnabledRef = useRef<boolean>(worldBoundaryEnabled);
   const basemapKeyRef = useRef(basemapKey);
   const onMapReadyRef = useRef(onMapReady);
   const onBeforeStyleReloadRef = useRef(onBeforeStyleReload);
@@ -106,6 +110,7 @@ export function SharedMapLibreView({
   minTerrainZoomRef.current = minTerrainZoom;
   basemapVisibleRef.current = basemapVisible;
   placeLabelModeRef.current = placeLabelMode;
+  worldBoundaryEnabledRef.current = worldBoundaryEnabled;
   basemapKeyRef.current = basemapKey;
   onMapReadyRef.current = onMapReady;
   onBeforeStyleReloadRef.current = onBeforeStyleReload;
@@ -191,6 +196,7 @@ export function SharedMapLibreView({
               tiandituToken,
               cartoFallbackActive,
               placeLabelMode: placeLabelModeRef.current,
+              worldBoundaryEnabled: worldBoundaryEnabledRef.current,
               projection: projectionRef.current,
               allowGcj02Protocol,
             }),
@@ -306,6 +312,7 @@ export function SharedMapLibreView({
         tiandituToken,
         cartoFallbackActive,
         placeLabelMode: placeLabelModeRef.current,
+        worldBoundaryEnabled: worldBoundaryEnabledRef.current,
         projection: projectionRef.current,
         allowGcj02Protocol,
       }),
@@ -329,7 +336,14 @@ export function SharedMapLibreView({
       if (!mapApi.getLayer(layerId)) continue;
       mapApi.setLayoutProperty(layerId, "visibility", effectiveMode === mode ? "visible" : "none");
     }
-  }, [mapApi, styleVersion, placeLabelMode, basemapKey]);
+    if (mapApi.getLayer(GLOBE_WORLD_BOUNDARY_LAYER_ID)) {
+      mapApi.setLayoutProperty(
+        GLOBE_WORLD_BOUNDARY_LAYER_ID,
+        "visibility",
+        worldBoundaryEnabled ? "visible" : "none",
+      );
+    }
+  }, [mapApi, styleVersion, placeLabelMode, worldBoundaryEnabled, basemapKey]);
 
   useEffect(() => {
     if (!mapApi || !styleVersion || !styleReadyRef.current) return;
