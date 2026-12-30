@@ -22,8 +22,17 @@ use crate::atomic_io::{compute_file_artifact, write_synced_file, StagingDir};
 use crate::error::BurstL2Error;
 use crate::geocode::{write_mercator_overlay_pngs, GeocodedProduct};
 use crate::goldstein::{apply_goldstein_filter_cancellable, GoldsteinConfig};
+use crate::nisar_gslc_stream::{
+    stream_stage1_ifg_and_goldstein, write_decimated_utm_mercator_pngs, ComplexGridReader,
+    FileSeekComplexReader, Stage1OutputPaths,
+};
 use crate::tiff_out::{
     is_valid_utm_epsg, write_projected_float32_geotiff, write_projected_u8_geotiff,
+    ProjectedGeoTiffReader, StreamingProjectedGeoTiffWriter, StreamingTiffOptions,
+};
+use crate::tiled_unwrap::{
+    create_default_backend, run_tiled_unwrap_to_geotiffs, TiledUnwrapConfig,
+    TiledUnwrapOutputPaths, TiledUnwrapperBackend, TILE_CHECKPOINT_DIR_NAME,
 };
 use crate::types::{ArtifactEntry, StageProgress};
 use crate::unwrap::{unwrap_phase_2d, UnwrapConfig, UnwrapMethod, UnwrapQcReport};
@@ -35,6 +44,7 @@ pub const NISAR_GSLC_SPACING_TOL: f64 = 1e-6;
 pub const NISAR_GSLC_ORIGIN_REL_TOL: f64 = 1e-3;
 pub const NISAR_GSLC_WAVELENGTH_TOL: f64 = 1e-6;
 pub const NISAR_GSLC_SCHEMA_VERSION: u32 = 1;
+pub const NISAR_GSLC_STREAM_SCHEMA_VERSION: u32 = 2;
 pub const NISAR_GSLC_QC_FILENAME: &str = "gslc_ifg_qc.json";
 pub const NISAR_GSLC_PAIR_DONE_FILENAME: &str = "pair_done.json";
 pub const NISAR_GSLC_SBAS_QC_FILENAME: &str = "nisar_sbas_qc.json";
@@ -249,6 +259,12 @@ pub struct NisarGslcIfgRequest {
     /// congruent grid across all N epochs in `mintpy_ready/`).
     #[serde(default)]
     pub target_window: Option<GslcOverlapWindow>,
+    /// Enables `O(W)` chunked streaming + tile-parallel phase unwrapping (removes 64M-pixel cap).
+    #[serde(default)]
+    pub streaming_mode: bool,
+    /// Optional tile-parallel unwrap configuration used when `streaming_mode` is active.
+    #[serde(default)]
+    pub tiled_unwrap: Option<TiledUnwrapConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,6 +297,10 @@ pub struct NisarGslcSbasRequest {
     pub resume_skip_valid: bool,
     #[serde(default)]
     pub overwrite: bool,
+    #[serde(default)]
+    pub streaming_mode: bool,
+    #[serde(default)]
+    pub tiled_unwrap: Option<TiledUnwrapConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,6 +340,26 @@ pub struct NisarGslcQcReport {
     pub warnings: Vec<String>,
     pub total_elapsed_ms: u64,
     pub artifacts: Vec<ArtifactEntry>,
+    #[serde(default)]
+    pub streaming_mode: bool,
+    #[serde(default)]
+    pub tile_grid: Option<[usize; 2]>,
+    #[serde(default)]
+    pub tile_size: Option<usize>,
+    #[serde(default)]
+    pub tile_overlap: Option<usize>,
+    #[serde(default)]
+    pub unwrapper_backend: Option<String>,
+    #[serde(default)]
+    pub seam_closure_loops_checked: usize,
+    #[serde(default)]
+    pub seam_closure_residuals: usize,
+    #[serde(default)]
+    pub seam_max_phase_jump_rad: f64,
+    #[serde(default)]
+    pub tiles_resumed: usize,
+    #[serde(default)]
+    pub peak_rss_mb: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -476,7 +516,7 @@ fn is_os_root_symlink(p: &Path) -> bool {
         )
 }
 
-fn check_no_symlink_ancestors(path: &Path, label: &str) -> Res {
+pub(crate) fn check_no_symlink_ancestors(path: &Path, label: &str) -> Res {
     let mut cur = Some(path);
     while let Some(p) = cur {
         if p.as_os_str().is_empty() {
@@ -618,6 +658,23 @@ pub fn compute_overlap_window(
     m: &GslcGridMeta,
     s: &GslcGridMeta,
 ) -> Result<GslcOverlapWindow, GslcValidationError> {
+    compute_overlap_window_impl(m, s, true)
+}
+
+/// Computes the exact integer-pixel aligned overlap window without the legacy 64M-pixel cap,
+/// for use by the `O(W)` streaming + tile-parallel NISAR GSLC pipeline.
+pub fn compute_overlap_window_streaming(
+    m: &GslcGridMeta,
+    s: &GslcGridMeta,
+) -> Result<GslcOverlapWindow, GslcValidationError> {
+    compute_overlap_window_impl(m, s, false)
+}
+
+fn compute_overlap_window_impl(
+    m: &GslcGridMeta,
+    s: &GslcGridMeta,
+    enforce_64m_cap: bool,
+) -> Result<GslcOverlapWindow, GslcValidationError> {
     use NisarGslcErrorCode as E;
     let fail = |c, msg| Err(GslcValidationError::new(c, msg));
     if !is_valid_utm_epsg(m.epsg) || m.epsg != s.epsg {
@@ -646,10 +703,14 @@ pub fn compute_overlap_window(
     if m.width == 0 || m.height == 0 || s.width == 0 || s.height == 0 {
         return fail(E::LowOverlap, "zero grid dimension");
     }
-    if checked_pixels(m.width, m.height, "master").is_err()
-        || checked_pixels(s.width, s.height, "secondary").is_err()
-    {
-        return fail(E::LowOverlap, "grid dimensions exceed pixel limit");
+    if enforce_64m_cap {
+        if checked_pixels(m.width, m.height, "master").is_err()
+            || checked_pixels(s.width, s.height, "secondary").is_err()
+        {
+            return fail(E::LowOverlap, "grid dimensions exceed pixel limit");
+        }
+    } else if m.width.checked_mul(m.height).is_none() || s.width.checked_mul(s.height).is_none() {
+        return fail(E::LowOverlap, "grid dimensions overflow pixel count");
     }
     let (dx, dy) = (m.dx, -m.dy);
     let rx = (s.origin_x - m.origin_x) / dx;
@@ -700,6 +761,23 @@ pub fn validate_gslc_grid_pair(
     m: &GslcGridMeta,
     s: &GslcGridMeta,
 ) -> Result<GslcOverlapWindow, GslcValidationError> {
+    validate_gslc_grid_pair_impl(m, s, true)
+}
+
+/// Fail-closed grid and radar consistency gate for streaming full-frame NISAR L2 GSLC pairs
+/// (no 64M-pixel cap).
+pub fn validate_gslc_grid_pair_streaming(
+    m: &GslcGridMeta,
+    s: &GslcGridMeta,
+) -> Result<GslcOverlapWindow, GslcValidationError> {
+    validate_gslc_grid_pair_impl(m, s, false)
+}
+
+fn validate_gslc_grid_pair_impl(
+    m: &GslcGridMeta,
+    s: &GslcGridMeta,
+    enforce_64m_cap: bool,
+) -> Result<GslcOverlapWindow, GslcValidationError> {
     use NisarGslcErrorCode as E;
     let fail = |c, msg| Err(GslcValidationError::new(c, msg));
     if !is_valid_utm_epsg(m.epsg) || m.epsg != s.epsg {
@@ -735,7 +813,7 @@ pub fn validate_gslc_grid_pair(
             "master and secondary radar wavelengths do not match",
         );
     }
-    compute_overlap_window(m, s)
+    compute_overlap_window_impl(m, s, enforce_64m_cap)
 }
 
 fn lock_overlap_to_target(
@@ -743,6 +821,7 @@ fn lock_overlap_to_target(
     s: &GslcGridMeta,
     pair_ov: GslcOverlapWindow,
     tw: GslcOverlapWindow,
+    enforce_64m_cap: bool,
 ) -> Res<GslcOverlapWindow> {
     if tw.epsg != pair_ov.epsg
         || tw.width == 0
@@ -756,7 +835,11 @@ fn lock_overlap_to_target(
     {
         return Err(inv("target_window grid metadata does not match pair grid"));
     }
-    checked_pixels(tw.width, tw.height, "target_window")?;
+    if enforce_64m_cap {
+        checked_pixels(tw.width, tw.height, "target_window")?;
+    } else if tw.width.checked_mul(tw.height).is_none() {
+        return Err(BurstL2Error::ArithmeticOverflow("target_window".into()));
+    }
     let resolve_offset = |g: &GslcGridMeta, label: &str| -> Res<(usize, usize)> {
         let rx = (tw.origin_x - g.origin_x) / pair_ov.dx;
         let ry = (g.origin_y - tw.origin_y) / pair_ov.dy_abs;
@@ -834,23 +917,36 @@ pub fn preflight_nisar_gslc_pair(req: &NisarGslcIfgRequest) -> Res<NisarGslcPref
     req.unwrap.validate()?;
     let m = GslcGridMeta::load_from_json(&req.master_meta_json)?;
     let s = GslcGridMeta::load_from_json(&req.secondary_meta_json)?;
-    let mn = checked_pixels(m.width, m.height, "master")?;
-    let sn = checked_pixels(s.width, s.height, "secondary")?;
-    let m_exp = mn
-        .checked_mul(8)
-        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("master bytes".into()))?;
-    let s_exp = sn
-        .checked_mul(8)
-        .ok_or_else(|| BurstL2Error::ArithmeticOverflow("secondary bytes".into()))?;
-    validate_complex_bin_file(&req.master_complex_bin, m_exp as u64, "master_complex_bin")?;
-    validate_complex_bin_file(
-        &req.secondary_complex_bin,
-        s_exp as u64,
-        "secondary_complex_bin",
-    )?;
-    let pair_ov = validate_gslc_grid_pair(&m, &s)?;
+    let use_stream = req.streaming_mode || req.tiled_unwrap.is_some();
+    if let Some(ref tc) = req.tiled_unwrap {
+        tc.validate()?;
+    }
+    let m_exp = if use_stream {
+        (m.width as u64)
+            .checked_mul(m.height as u64)
+            .and_then(|n| n.checked_mul(8))
+            .ok_or_else(|| BurstL2Error::ArithmeticOverflow("master bytes".into()))?
+    } else {
+        checked_pixels(m.width, m.height, "master")?
+            .checked_mul(8)
+            .ok_or_else(|| BurstL2Error::ArithmeticOverflow("master bytes".into()))? as u64
+    };
+    let s_exp = if use_stream {
+        (s.width as u64)
+            .checked_mul(s.height as u64)
+            .and_then(|n| n.checked_mul(8))
+            .ok_or_else(|| BurstL2Error::ArithmeticOverflow("secondary bytes".into()))?
+    } else {
+        checked_pixels(s.width, s.height, "secondary")?
+            .checked_mul(8)
+            .ok_or_else(|| BurstL2Error::ArithmeticOverflow("secondary bytes".into()))?
+            as u64
+    };
+    validate_complex_bin_file(&req.master_complex_bin, m_exp, "master_complex_bin")?;
+    validate_complex_bin_file(&req.secondary_complex_bin, s_exp, "secondary_complex_bin")?;
+    let pair_ov = validate_gslc_grid_pair_impl(&m, &s, !use_stream)?;
     let ov = match req.target_window {
-        Some(tw) => lock_overlap_to_target(&m, &s, pair_ov, tw)?,
+        Some(tw) => lock_overlap_to_target(&m, &s, pair_ov, tw, !use_stream)?,
         None => pair_ov,
     };
     let (ow, oh) = (ov.width / req.multilook_x, ov.height / req.multilook_y);
@@ -908,6 +1004,48 @@ pub fn run_nisar_gslc_pair_cancellable(
     progress: Option<&dyn Fn(StageProgress)>,
     cancel: Option<&AtomicBool>,
 ) -> Res<NisarGslcPairResult> {
+    if req.streaming_mode || req.tiled_unwrap.is_some() {
+        let m_meta = GslcGridMeta::load_from_json(&req.master_meta_json)?;
+        let s_meta = GslcGridMeta::load_from_json(&req.secondary_meta_json)?;
+        let inputs = [
+            req.master_meta_json.as_path(),
+            req.master_complex_bin.as_path(),
+            req.secondary_meta_json.as_path(),
+            req.secondary_complex_bin.as_path(),
+        ];
+        let mut tiled_cfg = req
+            .tiled_unwrap
+            .clone()
+            .unwrap_or_else(|| TiledUnwrapConfig {
+                unwrap: req.unwrap,
+                ..Default::default()
+            });
+        tiled_cfg.unwrap = req.unwrap;
+        let backend = create_default_backend(tiled_cfg.backend);
+        let mut m_reader = FileSeekComplexReader::open_with_meta(m_meta, &req.master_complex_bin)?;
+        let mut s_reader =
+            FileSeekComplexReader::open_with_meta(s_meta, &req.secondary_complex_bin)?;
+        return run_nisar_gslc_pair_streaming_with_readers(
+            &mut m_reader,
+            &mut s_reader,
+            &NisarGslcStreamingParams {
+                output_dir: req.output_dir.clone(),
+                protected_inputs: inputs.iter().map(|p| p.to_path_buf()).collect(),
+                multilook_x: req.multilook_x,
+                multilook_y: req.multilook_y,
+                coherence_window: req.coherence_window,
+                goldstein: req.goldstein,
+                tiled_unwrap: tiled_cfg,
+                export_mintpy_compat: req.export_mintpy_compat,
+                overwrite: req.overwrite,
+                target_window: req.target_window,
+                tiff_options: StreamingTiffOptions::default(),
+            },
+            backend.as_ref(),
+            progress,
+            cancel,
+        );
+    }
     let t0 = Instant::now();
     check_cancelled(cancel)?;
     emit(progress, "validate_grid", 0.05);
@@ -1077,6 +1215,16 @@ pub fn run_nisar_gslc_pair_cancellable(
         warnings,
         total_elapsed_ms: t0.elapsed().as_millis() as u64,
         artifacts,
+        streaming_mode: false,
+        tile_grid: None,
+        tile_size: None,
+        tile_overlap: None,
+        unwrapper_backend: None,
+        seam_closure_loops_checked: 0,
+        seam_closure_residuals: 0,
+        seam_max_phase_jump_rad: 0.0,
+        tiles_resumed: 0,
+        peak_rss_mb: read_peak_rss_mb(),
     };
     let jb = serde_json::to_vec_pretty(&qc_report).map_err(|e| inv(e.to_string()))?;
     write_synced_file(&sdir.join(NISAR_GSLC_QC_FILENAME), &jb)?;
@@ -1089,6 +1237,636 @@ pub fn run_nisar_gslc_pair_cancellable(
         qc_json_path,
         qc_report,
     })
+}
+
+/// Parameters for executing the `O(W)` chunked streaming & tile-parallel NISAR L2 GSLC
+/// interferometry pipeline over arbitrary [`ComplexGridReader`] sources (e.g., HDF5 strip pipes
+/// or `FileSeekComplexReader`).
+#[derive(Debug, Clone)]
+pub struct NisarGslcStreamingParams {
+    pub output_dir: PathBuf,
+    pub protected_inputs: Vec<PathBuf>,
+    pub multilook_x: usize,
+    pub multilook_y: usize,
+    pub coherence_window: [usize; 2],
+    pub goldstein: GoldsteinConfig,
+    pub tiled_unwrap: TiledUnwrapConfig,
+    pub export_mintpy_compat: bool,
+    pub overwrite: bool,
+    pub target_window: Option<GslcOverlapWindow>,
+    pub tiff_options: StreamingTiffOptions,
+}
+
+fn dir_contains_only_tile_checkpoints(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut saw_ckpt = false;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if name == TILE_CHECKPOINT_DIR_NAME {
+            saw_ckpt = true;
+        } else {
+            return false;
+        }
+    }
+    saw_ckpt
+}
+
+fn read_peak_rss_mb() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let kb = rest.split_whitespace().next()?.parse::<f64>().ok()?;
+                return Some((kb / 1024.0 * 10.0).round() / 10.0);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn compute_streaming_tile_fingerprint(
+    m: &GslcGridMeta,
+    s: &GslcGridMeta,
+    ov: GslcOverlapWindow,
+    p: &NisarGslcStreamingParams,
+    lam: f64,
+    backend_id: &str,
+) -> String {
+    let raw = format!(
+        "v2|{}|{}|{}|{}|{:016x}|{:016x}|{:016x}|{:016x}|{}x{}|ml={}x{}|cw={:?}|g={:?}|u={:?}|t={}x{}|b={backend_id}|lam={:016x}|m_acq={}|s_acq={}|m_id={:?}|s_id={:?}",
+        ov.epsg,
+        m.frequency,
+        m.polarization,
+        m.pass_direction,
+        ov.origin_x.to_bits(),
+        ov.origin_y.to_bits(),
+        ov.dx.to_bits(),
+        ov.dy_abs.to_bits(),
+        ov.width,
+        ov.height,
+        p.multilook_x,
+        p.multilook_y,
+        p.coherence_window,
+        p.goldstein,
+        p.tiled_unwrap.unwrap,
+        p.tiled_unwrap.tile_size,
+        p.tiled_unwrap.tile_overlap,
+        lam.to_bits(),
+        m.acq_time_utc,
+        s.acq_time_utc,
+        m.granule_id,
+        s.granule_id,
+    );
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Runs the full 3-stage `O(W)` chunked streaming + tile-parallel NISAR L2 GSLC pipeline
+/// directly from any pair of [`ComplexGridReader`] sources without loading full scenes into RAM.
+pub fn run_nisar_gslc_pair_streaming_with_readers(
+    master: &mut dyn ComplexGridReader,
+    secondary: &mut dyn ComplexGridReader,
+    params: &NisarGslcStreamingParams,
+    backend: &dyn TiledUnwrapperBackend,
+    progress: Option<&dyn Fn(StageProgress)>,
+    cancel: Option<&AtomicBool>,
+) -> Res<NisarGslcPairResult> {
+    let t0 = Instant::now();
+    check_cancelled(cancel)?;
+    emit(progress, "validate_grid", 0.05);
+
+    if params.multilook_x == 0 || params.multilook_y == 0 {
+        return Err(inv("multilook_x and multilook_y must be >= 1"));
+    }
+    validate_coherence_window(params.coherence_window)?;
+    params.goldstein.validate()?;
+    params.tiled_unwrap.validate()?;
+
+    let resuming_ckpt_dir = params.tiled_unwrap.resume_skip_valid
+        && !params.overwrite
+        && params.output_dir.is_dir()
+        && dir_contains_only_tile_checkpoints(&params.output_dir);
+    let input_refs: Vec<&Path> = params
+        .protected_inputs
+        .iter()
+        .map(PathBuf::as_path)
+        .collect();
+    check_safe_output_dir(
+        &params.output_dir,
+        &input_refs,
+        params.overwrite || resuming_ckpt_dir,
+        false,
+    )?;
+
+    let m_meta = master.meta().clone();
+    let s_meta = secondary.meta().clone();
+    let pair_ov = validate_gslc_grid_pair_streaming(&m_meta, &s_meta)?;
+    let ov = match params.target_window {
+        Some(tw) => lock_overlap_to_target(&m_meta, &s_meta, pair_ov, tw, false)?,
+        None => pair_ov,
+    };
+    let ow = ov.width / params.multilook_x;
+    let oh = ov.height / params.multilook_y;
+    if ow == 0 || oh == 0 {
+        return Err(inv("multilooked overlap dimensions must be >= 1"));
+    }
+    let lam = resolve_wavelength(&m_meta, &s_meta)?;
+    let t1 = parse_iso8601_utc(&m_meta.acq_time_utc)?.2;
+    let t2 = parse_iso8601_utc(&s_meta.acq_time_utc)?.2;
+    let dt = (t2 - t1) as f64 / 86_400.0;
+    if dt == 0.0 {
+        return Err(inv(
+            "zero temporal baseline: master and secondary have identical acquisition timestamp",
+        ));
+    }
+    let sc = [
+        ov.dx * (params.multilook_x as f64),
+        ov.dy_abs * (params.multilook_y as f64),
+    ];
+    let x1 = ov.origin_x + (ow as f64) * sc[0];
+    let y1 = ov.origin_y - (oh as f64) * sc[1];
+    let wgs84_bbox = compute_utm_wgs84_bbox(ov.epsg, ov.origin_x, x1, ov.origin_y, y1)?;
+    let mut warnings = Vec::new();
+    if ov.overlap_ratio < 0.80 {
+        warnings.push(format!(
+            "PARTIAL_GSLC_OVERLAP ({:.1}%)",
+            ov.overlap_ratio * 100.0
+        ));
+    }
+
+    check_cancelled(cancel)?;
+    let staging = StagingDir::create_sibling(&params.output_dir, "nisar_gslc_stream")?;
+    let sdir = staging.path();
+
+    // Stage 1: O(W) streaming interferogram + ring-buffer coherence + strip Goldstein.
+    emit(progress, "interferogram", 0.25);
+    let wph_tif = sdir.join("wrapped_phase_utm.tif");
+    let coh_tif = sdir.join("coherence_utm.tif");
+    let amp_tif = sdir.join("amplitude_db_utm.tif");
+    let filt_tif = params
+        .goldstein
+        .enabled
+        .then(|| sdir.join("filtered_phase_utm.tif"));
+
+    let st1 = stream_stage1_ifg_and_goldstein(
+        master,
+        secondary,
+        ov,
+        params.multilook_x,
+        params.multilook_y,
+        params.coherence_window,
+        params.goldstein,
+        &Stage1OutputPaths {
+            wrapped_phase_tif: &wph_tif,
+            coherence_tif: &coh_tif,
+            amplitude_db_tif: &amp_tif,
+            filtered_phase_tif: filt_tif.as_deref(),
+        },
+        params.tiff_options,
+        cancel,
+    )?;
+    check_cancelled(cancel)?;
+
+    // Stage 2 + 3a/3b: Overlapped tile-parallel phase unwrapping, atomic checkpoints & seam stitching.
+    emit(progress, "unwrap", 0.55);
+    let phase_for_unwrap = filt_tif.as_deref().unwrap_or(&wph_tif);
+    let ckpt_dir = params.output_dir.join(TILE_CHECKPOINT_DIR_NAME);
+    let fp_sha =
+        compute_streaming_tile_fingerprint(&m_meta, &s_meta, ov, params, lam, backend.backend_id());
+    let unw_tif = sdir.join("unwrapped_phase_utm.tif");
+    let los_tif = sdir.join("los_displacement_mm_utm.tif");
+    let cc_tif = sdir.join("conncomp_utm.tif");
+
+    let tiled = run_tiled_unwrap_to_geotiffs(
+        phase_for_unwrap,
+        &coh_tif,
+        ov,
+        sc,
+        lam,
+        &params.tiled_unwrap,
+        backend,
+        &ckpt_dir,
+        &fp_sha,
+        &TiledUnwrapOutputPaths {
+            unwrapped_phase_tif: &unw_tif,
+            los_displacement_tif: &los_tif,
+            conncomp_tif: &cc_tif,
+        },
+        params.tiff_options,
+        false, // cleaned up only after staging commit succeeds
+        cancel,
+    )?;
+    warnings.extend(tiled.warnings.clone());
+    check_cancelled(cancel)?;
+
+    // Stage 3c: Decimated <=2048px WebMercator PNG previews directly from UTM GeoTIFFs.
+    emit(progress, "export_geotiff", 0.85);
+    write_decimated_utm_mercator_pngs(
+        sdir,
+        ov.epsg,
+        ov.origin_x,
+        ov.origin_y,
+        sc,
+        wgs84_bbox,
+        &los_tif,
+        phase_for_unwrap,
+        &coh_tif,
+        tiled.unwrap_qc.los_robust_clip_abs_mm,
+        cancel,
+    )?;
+
+    let mut names: Vec<String> = vec![
+        "wrapped_phase_utm.tif".into(),
+        "coherence_utm.tif".into(),
+        "amplitude_db_utm.tif".into(),
+        "unwrapped_phase_utm.tif".into(),
+        "los_displacement_mm_utm.tif".into(),
+    ];
+    if filt_tif.is_some() {
+        names.push("filtered_phase_utm.tif".into());
+    }
+    names.extend(
+        [
+            "conncomp_utm.tif",
+            "los_displacement_map_3857.png",
+            "wrapped_phase_map_3857.png",
+            "coherence_map_3857.png",
+        ]
+        .map(String::from),
+    );
+
+    // Stage 3d: Streaming MintPy-ready export (100% backward-compatible layout & WAVELENGTH).
+    let (mp_stem, mp_dir) = if params.export_mintpy_compat {
+        let st = mintpy_stem(&m_meta, &s_meta, dt)?;
+        let mp = sdir.join("mintpy_compat").join(&st);
+        fs::create_dir_all(&mp).map_err(ioe("create mintpy_compat"))?;
+        let files = write_nisar_mintpy_compat_pair_streaming(
+            &mp,
+            &st,
+            &m_meta,
+            &s_meta,
+            ov,
+            params.multilook_x,
+            params.multilook_y,
+            lam,
+            &unw_tif,
+            &coh_tif,
+            &cc_tif,
+            tiled.unwrap_qc.unwrap_method.as_str(),
+            params.tiff_options,
+            cancel,
+        )?;
+        names.extend(files.into_iter().map(|f| format!("mintpy_compat/{st}/{f}")));
+        let md = params.output_dir.join("mintpy_compat").join(&st);
+        (Some(st), Some(md))
+    } else {
+        (None, None)
+    };
+
+    let mut artifacts = Vec::with_capacity(names.len());
+    for r in &names {
+        artifacts.push(compute_file_artifact(&sdir.join(r), r)?);
+    }
+
+    let pass = norm_tag(&m_meta.pass_direction, 0).unwrap_or("ASCENDING");
+    let qc_report = NisarGslcQcReport {
+        schema_version: NISAR_GSLC_STREAM_SCHEMA_VERSION,
+        epsg: ov.epsg,
+        origin_m: [ov.origin_x, ov.origin_y],
+        pixel_scale_m: sc,
+        output_shape: [oh, ow],
+        multilook: Some([params.multilook_x, params.multilook_y]),
+        overlap_ratio: ov.overlap_ratio,
+        wavelength_m: lam,
+        pass_direction: pass.into(),
+        frequency: norm_tag(&m_meta.frequency, 1).unwrap_or("A").into(),
+        polarization: norm_tag(&m_meta.polarization, 2).unwrap_or("HH").into(),
+        master_date: m_meta.compact_date()?,
+        secondary_date: s_meta.compact_date()?,
+        temporal_baseline_days: dt,
+        wgs84_bbox,
+        valid_pixel_ratio: st1.valid_pixel_ratio,
+        mean_coherence: st1.mean_coherence,
+        goldstein_mean_alpha: st1.goldstein_mean_alpha,
+        unwrap_qc: tiled.unwrap_qc,
+        mintpy_pair_stem: mp_stem,
+        warnings,
+        total_elapsed_ms: t0.elapsed().as_millis() as u64,
+        artifacts,
+        streaming_mode: true,
+        tile_grid: Some(tiled.tile_grid),
+        tile_size: Some(tiled.tile_size),
+        tile_overlap: Some(tiled.tile_overlap),
+        unwrapper_backend: Some(tiled.unwrapper_backend),
+        seam_closure_loops_checked: tiled.seam_closure_loops_checked,
+        seam_closure_residuals: tiled.seam_closure_residuals,
+        seam_max_phase_jump_rad: tiled.seam_max_phase_jump_rad,
+        tiles_resumed: tiled.tiles_resumed,
+        peak_rss_mb: read_peak_rss_mb(),
+    };
+    let jb = serde_json::to_vec_pretty(&qc_report).map_err(|e| inv(e.to_string()))?;
+    write_synced_file(&sdir.join(NISAR_GSLC_QC_FILENAME), &jb)?;
+
+    // Commit staged outputs atomically (which also replaces any `.tile_checkpoints/` dir).
+    staging.commit_to(
+        &params.output_dir,
+        params.overwrite || resuming_ckpt_dir || ckpt_dir.exists(),
+    )?;
+    // Ensure no checkpoint dir remains after commit.
+    if let Ok(md) = fs::symlink_metadata(&ckpt_dir) {
+        if !md.file_type().is_symlink() && md.is_dir() {
+            let _ = fs::remove_dir_all(&ckpt_dir);
+        }
+    }
+
+    emit(progress, "done", 1.0);
+    let qc_json_path = params.output_dir.join(NISAR_GSLC_QC_FILENAME);
+    Ok(NisarGslcPairResult {
+        output_dir: params.output_dir.clone(),
+        mintpy_pair_dir: mp_dir,
+        qc_json_path,
+        qc_report,
+    })
+}
+
+/// Streams a MintPy-ready UTM pair directory in `O(W)` RAM directly from on-disk UTM
+/// GeoTIFF/BigTIFFs, preserving the exact `write_nisar_mintpy_compat_pair` contract.
+#[allow(clippy::too_many_arguments)]
+pub fn write_nisar_mintpy_compat_pair_streaming(
+    dir: &Path,
+    stem: &str,
+    m: &GslcGridMeta,
+    s: &GslcGridMeta,
+    o: GslcOverlapWindow,
+    ml_x: usize,
+    ml_y: usize,
+    lam: f64,
+    unw_tif: &Path,
+    coh_tif: &Path,
+    cc_tif: &Path,
+    unw_label: &str,
+    tiff_opts: StreamingTiffOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<String>, BurstL2Error> {
+    let (w, h) = (o.width / ml_x, o.height / ml_y);
+    if w == 0 || h == 0 {
+        return Err(inv("MintPy dimensions must be non-zero"));
+    }
+    let sc = [o.dx * ml_x as f64, o.dy_abs * ml_y as f64];
+    let mut r_unw = ProjectedGeoTiffReader::open(unw_tif)?;
+    let mut r_coh = ProjectedGeoTiffReader::open(coh_tif)?;
+    let mut r_cc = ProjectedGeoTiffReader::open(cc_tif)?;
+    if (r_unw.width(), r_unw.height()) != (w, h)
+        || (r_coh.width(), r_coh.height()) != (w, h)
+        || (r_cc.width(), r_cc.height()) != (w, h)
+    {
+        return Err(inv("MintPy streaming input GeoTIFF dimensions mismatch"));
+    }
+
+    let desc = norm_tag(&m.pass_direction, 0) == Some("DESCENDING");
+    let (th, ph) = match m.look_vector_enu {
+        Some([e, n_v, u]) if (e * e + n_v * n_v + u * u).sqrt() > 1e-6 => {
+            let l = (e * e + n_v * n_v + u * u).sqrt();
+            ((u / l).clamp(-1.0, 1.0).asin() as f32, n_v.atan2(e) as f32)
+        }
+        _ => {
+            let inc = m.incidence_deg.unwrap_or(38.0).clamp(15.0, 65.0);
+            let az = if desc { -12.0_f64 } else { 168.0 };
+            ((90.0 - inc).to_radians() as f32, az.to_radians() as f32)
+        }
+    };
+
+    let unw_nm = format!("{stem}_unw_phase_clip.tif");
+    let corr_nm = format!("{stem}_corr_clip.tif");
+    let lt_nm = format!("{stem}_lv_theta_clip.tif");
+    let lp_nm = format!("{stem}_lv_phi_clip.tif");
+    let dem_nm = format!("{stem}_dem_clip.tif");
+    let cc_nm = format!("{stem}_conncomp_clip.tif");
+
+    let mut w_unw = StreamingProjectedGeoTiffWriter::create_float32(
+        &dir.join(&unw_nm),
+        w,
+        h,
+        o.epsg,
+        o.origin_x,
+        o.origin_y,
+        sc[0],
+        sc[1],
+        tiff_opts,
+    )?;
+    let mut w_corr = StreamingProjectedGeoTiffWriter::create_float32(
+        &dir.join(&corr_nm),
+        w,
+        h,
+        o.epsg,
+        o.origin_x,
+        o.origin_y,
+        sc[0],
+        sc[1],
+        tiff_opts,
+    )?;
+    let mut w_lt = StreamingProjectedGeoTiffWriter::create_float32(
+        &dir.join(&lt_nm),
+        w,
+        h,
+        o.epsg,
+        o.origin_x,
+        o.origin_y,
+        sc[0],
+        sc[1],
+        tiff_opts,
+    )?;
+    let mut w_lp = StreamingProjectedGeoTiffWriter::create_float32(
+        &dir.join(&lp_nm),
+        w,
+        h,
+        o.epsg,
+        o.origin_x,
+        o.origin_y,
+        sc[0],
+        sc[1],
+        tiff_opts,
+    )?;
+    let mut w_dem = StreamingProjectedGeoTiffWriter::create_float32(
+        &dir.join(&dem_nm),
+        w,
+        h,
+        o.epsg,
+        o.origin_x,
+        o.origin_y,
+        sc[0],
+        sc[1],
+        tiff_opts,
+    )?;
+    let mut w_cc = StreamingProjectedGeoTiffWriter::create_u8(
+        &dir.join(&cc_nm),
+        w,
+        h,
+        o.epsg,
+        o.origin_x,
+        o.origin_y,
+        sc[0],
+        sc[1],
+        tiff_opts,
+    )?;
+
+    let batch_rows = (262_144 / w.max(1)).clamp(1, 256);
+    let mut lt_buf = Vec::new();
+    let mut lp_buf = Vec::new();
+    let mut dem_buf = Vec::new();
+    let mut r0 = 0usize;
+    while r0 < h {
+        check_cancelled(cancel)?;
+        let r1 = (r0 + batch_rows).min(h);
+        let unw_b = r_unw.read_f32_window(r0, r1, 0, w)?;
+        let coh_b = r_coh.read_f32_window(r0, r1, 0, w)?;
+        let cc_b = r_cc.read_u8_window(r0, r1, 0, w)?;
+        let npx = (r1 - r0) * w;
+        lt_buf.clear();
+        lp_buf.clear();
+        lt_buf.reserve(npx);
+        lp_buf.reserve(npx);
+        for &c in &coh_b {
+            if c.is_finite() {
+                lt_buf.push(th);
+                lp_buf.push(ph);
+            } else {
+                lt_buf.push(f32::NAN);
+                lp_buf.push(f32::NAN);
+            }
+        }
+        dem_buf.resize(npx, 0.0f32);
+        w_unw.write_f32_rows(&unw_b)?;
+        w_corr.write_f32_rows(&coh_b)?;
+        w_lt.write_f32_rows(&lt_buf)?;
+        w_lp.write_f32_rows(&lp_buf)?;
+        w_dem.write_f32_rows(&dem_buf)?;
+        w_cc.write_u8_rows(&cc_b)?;
+        r0 = r1;
+    }
+    let _ = w_unw.finish()?;
+    let _ = w_corr.finish()?;
+    let _ = w_lt.finish()?;
+    let _ = w_lp.finish()?;
+    let _ = w_dem.finish()?;
+    let _ = w_cc.finish()?;
+
+    let mut out = vec![unw_nm, corr_nm, lt_nm, lp_nm, dem_nm, cc_nm];
+    write_nisar_mintpy_sidecars(dir, stem, m, s, o, ml_x, ml_y, lam, unw_label, &mut out)?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_nisar_mintpy_sidecars(
+    dir: &Path,
+    stem: &str,
+    m: &GslcGridMeta,
+    s: &GslcGridMeta,
+    o: GslcOverlapWindow,
+    ml_x: usize,
+    ml_y: usize,
+    lam: f64,
+    unw_label: &str,
+    out: &mut Vec<String>,
+) -> Result<(), BurstL2Error> {
+    let (w, h) = (o.width / ml_x, o.height / ml_y);
+    let sc = [o.dx * ml_x as f64, o.dy_abs * ml_y as f64];
+    let desc = norm_tag(&m.pass_direction, 0) == Some("DESCENDING");
+    let (m_date, _, _, utc_s) = parse_iso8601_utc(&m.acq_time_utc)?;
+    let s_date = s.compact_date()?;
+    let date12 = format!("{m_date}-{s_date}");
+    let utm_zone = utm_zone_label(o.epsg)?;
+    let hdg = m.heading_deg.unwrap_or(if desc { -168.0 } else { -12.0 });
+    let gn = |g: &GslcGridMeta| {
+        let ts = g.compact_timestamp().unwrap_or_default();
+        g.granule_id
+            .clone()
+            .unwrap_or_else(|| format!("NISAR_L2_PR_GSLC_{ts}"))
+    };
+    let (txt_n, tm, ts, epsg) = (
+        format!("{stem}.txt"),
+        m.track.unwrap_or(0),
+        s.track.unwrap_or(0),
+        o.epsg,
+    );
+    let txt = format!(
+        "Reference Granule: {}\nSecondary Granule: {}\nReference Orbit Number: {tm}\n\
+Secondary Orbit Number: {ts}\nBaseline: 0.000\nUTC time: {utc_s:.6}\nHeading: {hdg:.6}\n\
+Spacecraft height: 747000.000\nEarth radius at nadir: 6371000.000\n\
+Slant range near: 850000.000\nRadar wavelength: {lam:.7}\nEPSG: {epsg}\n\
+Range looks: {ml_x}\nAzimuth looks: {ml_y}\nUnwrapping type: {unw_label}\n\
+DEM source: {DEM_SOURCE_PLACEHOLDER}\n",
+        gn(m),
+        gn(s),
+    );
+    write_synced_file(&dir.join(&txt_n), txt.as_bytes())?;
+    out.push(txt_n);
+
+    let pass_dir = if desc { "DESCENDING" } else { "ASCENDING" };
+    let rsc_n = format!("{stem}_unw_phase_clip.tif.rsc");
+    let rsc = format!(
+        "WIDTH                 {w}\n\
+LENGTH                {h}\n\
+X_FIRST               {:.6}\n\
+Y_FIRST               {:.6}\n\
+X_STEP                {:.6}\n\
+Y_STEP                -{:.6}\n\
+X_UNIT                meters\n\
+Y_UNIT                meters\n\
+EPSG                  {epsg}\n\
+UTM_ZONE              {utm_zone}\n\
+PLATFORM              NISAR\n\
+SENSOR                NISAR\n\
+ORBIT_DIRECTION       {pass_dir}\n\
+CENTER_LINE_UTC       {utc_s:.6}\n\
+WAVELENGTH            {lam:.7}\n\
+DATE12                {date12}\n\
+ALOOKS                {ml_y}\n\
+RLOOKS                {ml_x}\n\
+DEM_SOURCE            {DEM_SOURCE_PLACEHOLDER}\n",
+        o.origin_x, o.origin_y, sc[0], sc[1],
+    );
+    write_synced_file(&dir.join(&rsc_n), rsc.as_bytes())?;
+    out.push(rsc_n);
+
+    let meta_n = format!("{stem}_nisar_mintpy_meta.json");
+    let meta_json = serde_json::json!({
+        "schema_version": NISAR_GSLC_SCHEMA_VERSION,
+        "platform": "NISAR",
+        "sensor": "NISAR",
+        "pass_direction": pass_dir,
+        "center_line_utc": utc_s,
+        "lv_angle_convention": "hyp3_enu_elevation_radians",
+        "wavelength_m": lam,
+        "epsg": epsg,
+        "utm_zone": utm_zone,
+        "x_first": o.origin_x,
+        "y_first": o.origin_y,
+        "x_step": sc[0],
+        "y_step": -sc[1],
+        "width": w,
+        "length": h,
+        "date12": date12,
+        "range_looks": ml_x,
+        "azimuth_looks": ml_y,
+        "dem_source": DEM_SOURCE_PLACEHOLDER,
+    });
+    let meta_bytes = serde_json::to_vec_pretty(&meta_json).map_err(|e| inv(e.to_string()))?;
+    write_synced_file(&dir.join(&meta_n), &meta_bytes)?;
+    out.push(meta_n);
+    Ok(())
 }
 
 fn utm_zone_label(epsg: u32) -> Res<String> {
@@ -1409,6 +2187,8 @@ pub fn run_nisar_gslc_sbas_cancellable(
                 export_mintpy_compat: mp_on,
                 overwrite: req.overwrite || req.resume_skip_valid,
                 target_window: Some(g),
+                streaming_mode: req.streaming_mode,
+                tiled_unwrap: req.tiled_unwrap.clone(),
             };
             let res = run_nisar_gslc_pair_cancellable(&preq, None, cancel)?;
             check_cancelled(cancel)?;
@@ -1840,7 +2620,7 @@ fn compute_utm_wgs84_bbox(epsg: u32, x0: f64, x1: f64, y_top: f64, y_bot: f64) -
 }
 
 /// Inverse Transverse Mercator from WGS84 UTM (`32601..=32660` / `32701..=32760`) to `(lat, lon)` deg.
-fn utm_to_wgs84(epsg: u32, e_m: f64, n_m: f64) -> Res<(f64, f64)> {
+pub(crate) fn utm_to_wgs84(epsg: u32, e_m: f64, n_m: f64) -> Res<(f64, f64)> {
     if !e_m.is_finite() || !n_m.is_finite() {
         return Err(inv("non-finite UTM coordinates"));
     }
@@ -1885,7 +2665,7 @@ fn utm_to_wgs84(epsg: u32, e_m: f64, n_m: f64) -> Res<(f64, f64)> {
 }
 
 /// Forward 6th-order Transverse Mercator from WGS84 `(lat, lon)` deg to UTM `(easting, northing)` m.
-fn wgs84_to_utm(epsg: u32, lat_deg: f64, lon_deg: f64) -> Res<(f64, f64)> {
+pub(crate) fn wgs84_to_utm(epsg: u32, lat_deg: f64, lon_deg: f64) -> Res<(f64, f64)> {
     if !lat_deg.is_finite() || !lon_deg.is_finite() || !(-85.0..=85.0).contains(&lat_deg) {
         return Err(inv("invalid WGS84 coordinates for UTM projection"));
     }
@@ -2194,6 +2974,63 @@ fn parse_iso8601_utc(raw: &str) -> Res<(String, String, i64, f64)> {
     let ts = format!("{d8}T{uh:02}{um:02}{us:02}");
     let utc_s = (utc_sod as f64) + frac + if sec == 60 { 1.0 } else { 0.0 };
     Ok((d8, ts, epoch_secs, utc_s))
+}
+
+#[cfg(test)]
+pub(crate) struct IfgParityRef {
+    pub wph: Vec<f32>,
+    pub coh: Vec<f32>,
+    pub amp_db: Vec<f32>,
+    pub ml_c: Vec<Complex32>,
+    pub valid_ratio: f64,
+    pub mean_coh: f64,
+}
+
+#[cfg(test)]
+pub(crate) fn compute_ifg_reference_for_parity(
+    m_meta: &GslcGridMeta,
+    m_data: &[Complex32],
+    s_meta: &GslcGridMeta,
+    s_data: &[Complex32],
+    ml_x: usize,
+    ml_y: usize,
+    cw: [usize; 2],
+) -> Res<IfgParityRef> {
+    let ov = compute_overlap_window(m_meta, s_meta)?;
+    let ml = GslcExtractedLayer {
+        meta: m_meta.clone(),
+        complex_data: m_data.to_vec(),
+    };
+    let sl = GslcExtractedLayer {
+        meta: s_meta.clone(),
+        complex_data: s_data.to_vec(),
+    };
+    let req = NisarGslcIfgRequest {
+        master_meta_json: PathBuf::new(),
+        master_complex_bin: PathBuf::new(),
+        secondary_meta_json: PathBuf::new(),
+        secondary_complex_bin: PathBuf::new(),
+        output_dir: PathBuf::new(),
+        multilook_x: ml_x,
+        multilook_y: ml_y,
+        coherence_window: cw,
+        goldstein: GoldsteinConfig::default(),
+        unwrap: UnwrapConfig::default(),
+        export_mintpy_compat: false,
+        overwrite: true,
+        target_window: None,
+        streaming_mode: false,
+        tiled_unwrap: None,
+    };
+    let p = compute_ifg(&ml, &sl, ov, &req, None)?;
+    Ok(IfgParityRef {
+        wph: p.wph,
+        coh: p.coh,
+        amp_db: p.amp_db,
+        ml_c: p.ml_c,
+        valid_ratio: p.valid_ratio,
+        mean_coh: p.mean_coh,
+    })
 }
 
 #[cfg(test)]
@@ -2919,6 +3756,101 @@ mod tests {
             canonical_epoch_meta_sha256(&raw1).unwrap(),
             canonical_epoch_meta_sha256(&mv_changed.to_string()).unwrap()
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn streaming_mode_end_to_end_matches_mintpy_contract_and_v2_qc_schema() {
+        let tmp = tmp_dir("stream_e2e");
+        let (w, h) = (128usize, 128usize);
+        let mut s1 = Vec::with_capacity(w * h);
+        let mut s2 = Vec::with_capacity(w * h);
+        let mut phi_t = Vec::with_capacity(w * h);
+        for r in 0..h {
+            for c in 0..w {
+                let p0 = 0.25 * (r as f64) - 0.17 * (c as f64);
+                let pt = 0.09 * (r as f64) + 0.07 * (c as f64);
+                phi_t.push(pt);
+                s1.push(c32(p0));
+                s2.push(c32(p0 - pt));
+            }
+        }
+        let m = stage(&tmp, "m", &meta(w, h, "2026-01-12T01:23:45Z"), &s1);
+        let s = stage(&tmp, "s", &meta(w, h, "2026-01-24T01:23:45Z"), &s2);
+        let mut req = req_for(&m, &s, tmp.join("out_stream"));
+        req.goldstein.enabled = true;
+        req.goldstein.patch_size = 32;
+        req.goldstein.overlap = 16;
+        req.streaming_mode = true;
+        let mut tc = TiledUnwrapConfig::for_small_grid_test(64, 16);
+        tc.unwrap = req.unwrap;
+        req.tiled_unwrap = Some(tc);
+
+        let res = run_nisar_gslc_pair(&req, None).unwrap();
+        let qc = &res.qc_report;
+        assert_eq!(qc.schema_version, NISAR_GSLC_STREAM_SCHEMA_VERSION);
+        assert!(qc.streaming_mode);
+        assert_eq!(qc.tile_grid, Some([2, 2]));
+        assert_eq!(qc.tile_size, Some(64));
+        assert_eq!(qc.tile_overlap, Some(16));
+        assert_eq!(qc.unwrapper_backend.as_deref(), Some("rust_mcf_tile"));
+        assert_eq!(qc.seam_closure_residuals, 0);
+        assert!(qc.seam_closure_loops_checked >= 1);
+        assert!(qc.seam_max_phase_jump_rad < 1e-3);
+        assert!(qc.unwrap_qc.re_wrapped_rmse_rad < 1e-6);
+
+        // Verify backward-compatible MintPy contract (WAVELENGTH = 0.2384035, PLATFORM = NISAR).
+        let mp_dir = res.mintpy_pair_dir.as_ref().unwrap();
+        let stem = qc.mintpy_pair_stem.as_ref().unwrap();
+        let rsc_text =
+            fs::read_to_string(mp_dir.join(format!("{stem}_unw_phase_clip.tif.rsc"))).unwrap();
+        assert!(rsc_text.contains("WAVELENGTH            0.2384035"));
+        assert!(rsc_text.contains("PLATFORM              NISAR"));
+        assert!(res
+            .output_dir
+            .join("los_displacement_map_3857.png")
+            .is_file());
+        assert!(res.output_dir.join("wrapped_phase_map_3857.png").is_file());
+        assert!(res.output_dir.join("coherence_map_3857.png").is_file());
+        assert!(!res.output_dir.join(TILE_CHECKPOINT_DIR_NAME).exists());
+
+        // Verify phase recovery RMSE < 0.05 rad.
+        let mut r_unw =
+            ProjectedGeoTiffReader::open(&res.output_dir.join("unwrapped_phase_utm.tif")).unwrap();
+        let unw = r_unw.read_f32_window(0, h, 0, w).unwrap();
+        let valid: Vec<usize> = (0..w * h).filter(|&i| unw[i].is_finite()).collect();
+        assert_eq!(valid.len(), w * h);
+        let off =
+            valid.iter().map(|&i| unw[i] as f64 - phi_t[i]).sum::<f64>() / (valid.len() as f64);
+        let rmse = (valid
+            .iter()
+            .map(|&i| (unw[i] as f64 - (phi_t[i] + off)).powi(2))
+            .sum::<f64>()
+            / (valid.len() as f64))
+            .sqrt();
+        assert!(rmse < 0.05, "streaming pair RMSE={rmse:.5}");
+
+        // Verify v1 JSON without v2 fields still deserializes cleanly via #[serde(default)].
+        let mut v1_val = serde_json::to_value(qc).unwrap();
+        let obj = v1_val.as_object_mut().unwrap();
+        for k in [
+            "streaming_mode",
+            "tile_grid",
+            "tile_size",
+            "tile_overlap",
+            "unwrapper_backend",
+            "seam_closure_loops_checked",
+            "seam_closure_residuals",
+            "seam_max_phase_jump_rad",
+            "tiles_resumed",
+            "peak_rss_mb",
+        ] {
+            obj.remove(k);
+        }
+        let parsed_v1: NisarGslcQcReport = serde_json::from_value(v1_val).unwrap();
+        assert!(!parsed_v1.streaming_mode);
+        assert_eq!(parsed_v1.tile_grid, None);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -880,5 +880,172 @@ class NisarGslcMintpyLoaderTests(unittest.TestCase):
             self.assertTrue(all(p["pair_dir"].parent == aligned for p in pairs_aligned))
 
 
+class NisarGslcStreamStripsTests(unittest.TestCase):
+    """Tests for chunk-aligned HDF5 strip streaming (--mode stream-strips)."""
+
+    def test_compute_chunk_aligned_strip_rows_alignment_and_32mib_cap(self) -> None:
+        mod = _load_extractor_module()
+        # width=1024 -> 8 KiB/row; 32 MiB -> max 4096 rows; chunk_h=512, ml_y=3 -> lcm=1536 -> 3072 rows
+        self.assertEqual(
+            mod.compute_chunk_aligned_strip_rows(1024, 512, multilook_y=3),
+            3072,
+        )
+        # width=24000 -> 192 KiB/row; 32 MiB -> max 174 rows; chunk_h=512 > 174, ml_y=2 -> 174 rows (2*87)
+        rows_24k = mod.compute_chunk_aligned_strip_rows(24_000, 512, multilook_y=2)
+        self.assertEqual(rows_24k % 2, 0)
+        self.assertLessEqual(rows_24k * 24_000 * 8, 32 * 1024 * 1024)
+        # Narrow custom strip byte budget: 64 KiB cap with width=256 (2 KiB/row -> max 32 rows)
+        rows_cap = mod.compute_chunk_aligned_strip_rows(
+            256, 16, multilook_y=2, max_strip_bytes=64 * 1024
+        )
+        self.assertEqual(rows_cap, 32)
+        self.assertLessEqual(rows_cap * 256 * 8, 64 * 1024)
+
+    @staticmethod
+    def _parse_stream_bytes(raw: bytes) -> tuple[dict, list[tuple[int, int, int, bytes]], tuple[int, int]]:
+        pos = 0
+        assert raw[:8] == b"EOGSLC01", f"bad magic: {raw[:8]!r}"
+        pos += 8
+        ftype, meta_len = struct.unpack_from("<BI", raw, pos)
+        pos += 5
+        assert ftype == 0x01
+        meta = json.loads(raw[pos : pos + meta_len].decode("utf-8"))
+        pos += meta_len
+
+        strips: list[tuple[int, int, int, bytes]] = []
+        eof_info: tuple[int, int] | None = None
+        while pos < len(raw):
+            ftype = raw[pos]
+            pos += 1
+            if ftype == 0x02:
+                rel_r, nr, nc, plen = struct.unpack_from("<IIII", raw, pos)
+                pos += 16
+                payload = raw[pos : pos + plen]
+                assert len(payload) == plen
+                pos += plen
+                strips.append((rel_r, nr, nc, payload))
+            elif ftype == 0x03:
+                tot_rows, tot_bytes = struct.unpack_from("<IQ", raw, pos)
+                pos += 12
+                eof_info = (tot_rows, tot_bytes)
+                break
+            else:
+                raise AssertionError(f"unexpected frame type: {ftype:#x}")
+        assert eof_info is not None and pos == len(raw)
+        return meta, strips, eof_info
+
+    @unittest.skipUnless(HAS_H5PY_NUMPY, "h5py and numpy are required for HDF5 stream tests")
+    def test_stream_strips_cli_chunk_aligned_window_compound_and_fill_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h5_path = Path(tmp) / "gslc_stream.h5"
+            w, h = 96, 80
+            compound_dt = np.dtype([("r", "<f4"), ("i", "<f4")])
+            arr = np.zeros((h, w), dtype=compound_dt)
+            yy, xx = np.mgrid[0:h, 0:w]
+            arr["r"] = (xx * 0.25 + yy * 0.5).astype(np.float32)
+            arr["i"] = (-xx * 0.125 + yy * 0.75).astype(np.float32)
+            arr[12, 18]["r"] = -9999.0
+            arr[12, 18]["i"] = -9999.0
+            fv = np.array((-9999.0, -9999.0), dtype=compound_dt)
+            _write_synthetic_gslc_h5(
+                h5_path, width=w, height=h, pol_data={"HH": arr}, fill_value=fv
+            )
+
+            # Inspect with --allow-large bypasses tiny --max-pixels cap.
+            rc_allow, out_allow = _run_cli(
+                [
+                    "--mode",
+                    "inspect",
+                    "--input",
+                    str(h5_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                    "--max-pixels",
+                    "100",
+                    "--allow-large",
+                ]
+            )
+            self.assertEqual(rc_allow, 0, msg=str(out_allow))
+            self.assertEqual(out_allow["width"], w)
+            self.assertEqual(out_allow["chunk_shape"], [16, 16])
+
+            # Stream subwindow [8:72, 10:90] (64x80) with max_strip_bytes=64KiB and multilook_y=2.
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--mode",
+                    "stream-strips",
+                    "--input",
+                    str(h5_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                    "--multilook-y",
+                    "2",
+                    "--max-strip-bytes",
+                    str(64 * 1024),
+                    "--row-start",
+                    "8",
+                    "--row-end",
+                    "72",
+                    "--col-start",
+                    "10",
+                    "--col-end",
+                    "90",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", errors="replace"))
+            meta, strips, (tot_rows, tot_bytes) = self._parse_stream_bytes(proc.stdout)
+            self.assertEqual(meta["mode"], "stream-strips")
+            self.assertEqual((meta["width"], meta["height"]), (80, 64))
+            self.assertEqual((tot_rows, tot_bytes), (64, 64 * 80 * 8))
+            self.assertGreaterEqual(len(strips), 1)
+            for _rel_r, nr, nc, payload in strips:
+                self.assertEqual(nc, 80)
+                self.assertLessEqual(len(payload), 64 * 1024)
+                self.assertEqual(len(payload), nr * nc * 8)
+
+            # Reconstruct and verify pixel-exact equality + _FillValue -> NaN masking.
+            joined = b"".join(p for _, _, _, p in strips)
+            got = np.frombuffer(joined, dtype=np.dtype("<c8")).reshape((64, 80))
+            self.assertTrue(np.isnan(got[12 - 8, 18 - 10].real))
+            self.assertTrue(np.isnan(got[12 - 8, 18 - 10].imag))
+            exp_slice = arr[8:72, 10:90]
+            exp = exp_slice["r"] + 1j * exp_slice["i"]
+            mask = np.ones((64, 80), dtype=bool)
+            mask[12 - 8, 18 - 10] = False
+            np.testing.assert_array_equal(got[mask], exp[mask])
+
+            # Symlink rejection in stream-strips mode fails closed before emitting magic.
+            link_path = Path(tmp) / "sym.h5"
+            os.symlink(h5_path, link_path)
+            proc_sym = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--mode",
+                    "stream-strips",
+                    "--input",
+                    str(link_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_sym.returncode, 0)
+            self.assertFalse(proc_sym.stdout.startswith(b"EOGSLC01"))
+            err_payload = json.loads(proc_sym.stderr.decode("utf-8").strip())
+            self.assertEqual(err_payload["error_code"], "NISAR_GSLC_INVALID_AOI")
+
+
 if __name__ == "__main__":
     unittest.main()
