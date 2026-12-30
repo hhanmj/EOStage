@@ -586,12 +586,16 @@ export function AdminRegionSearch({
       setUndo(previous);
       setNotice("replaced");
       setBookmarksOpen(false);
+      setDraft(null);
+      setCandidates([]);
+      setHistoryOpen(false);
+      onPreviewGeometry(null);
     } catch (reason) {
       if (mounted.current && applyVersion === applyVersionRef.current && startEpoch === errorEpochRef.current) {
         setError(reason instanceof Error ? reason.message : t("mapWorkbench.admin.replaceFailed"));
       }
     }
-  }, [cancelPendingSearch, onReplaceAoi, t]);
+  }, [cancelPendingSearch, onPreviewGeometry, onReplaceAoi, t]);
 
   const handleApplyHistory = useCallback(async (item: AoiHistoryItem) => {
     cancelPendingSearch();

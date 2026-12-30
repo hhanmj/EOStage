@@ -313,6 +313,31 @@ function extractPositions(geojson: unknown): [number, number][] {
   return out;
 }
 
+const MAX_POLAR_LAT_OVERSHOOT_DEG = 90.5;
+const MAX_VALID_LON_DEG = 360;
+
+function clampLatitudeDeg(lat: number): number {
+  return Math.max(-90, Math.min(90, lat));
+}
+
+function sanitizeFocusBbox(bbox: Bbox): Bbox | null {
+  if (![bbox.west, bbox.east, bbox.south, bbox.north].every(Number.isFinite)) {
+    return null;
+  }
+  if (
+    Math.abs(bbox.south) > MAX_POLAR_LAT_OVERSHOOT_DEG ||
+    Math.abs(bbox.north) > MAX_POLAR_LAT_OVERSHOOT_DEG ||
+    Math.abs(bbox.west) > MAX_VALID_LON_DEG ||
+    Math.abs(bbox.east) > MAX_VALID_LON_DEG
+  ) {
+    return null;
+  }
+  const south = clampLatitudeDeg(bbox.south);
+  const north = clampLatitudeDeg(bbox.north);
+  if (south >= north) return null;
+  return { ...bbox, south, north };
+}
+
 /**
  * Computes the camera focus command for an AOI or scene footprint, preserving
  * EOStage's no-auto-north-reset (`bearing`), handling dateline wrap, and using
@@ -328,11 +353,12 @@ export function computeSceneFocusCamera(opts: {
   reducedMotion?: boolean;
 }): SceneFocusCommand | null {
   const { bbox, geojson, currentBearing, width, maxZoom = 13, padding = 40, reducedMotion = false } = opts;
-  const resolved = resolveSceneFocusBbox({ footprint_bbox: bbox, footprint_geojson: geojson }) ?? bbox;
-  if (![resolved.west, resolved.east, resolved.south, resolved.north].every(Number.isFinite)) {
+  const fromResolver = resolveSceneFocusBbox({ footprint_bbox: bbox, footprint_geojson: geojson });
+  const resolved =
+    (fromResolver ? sanitizeFocusBbox(fromResolver) : null) ?? sanitizeFocusBbox(bbox);
+  if (!resolved) {
     return null;
   }
-  if (resolved.south >= resolved.north) return null;
 
   const span = computeBboxSpanDeg(resolved);
   const duration = reducedMotion ? 0 : 300;
@@ -350,7 +376,15 @@ export function computeSceneFocusCamera(opts: {
 
   // Wide AOIs (>90° span) or antimeridian-crossing bboxes fly to their spherical centroid.
   if (span.lonSpan > SPHERICAL_FLYTO_SPAN_DEG || span.latSpan > SPHERICAL_FLYTO_SPAN_DEG || span.crossesAntimeridian) {
-    const geomPts = geojson ? extractPositions(geojson) : [];
+    const geomPts = (geojson ? extractPositions(geojson) : [])
+      .filter(
+        ([lon, lat]) =>
+          Number.isFinite(lon) &&
+          Number.isFinite(lat) &&
+          Math.abs(lat) <= MAX_POLAR_LAT_OVERSHOOT_DEG &&
+          Math.abs(lon) <= MAX_VALID_LON_DEG,
+      )
+      .map(([lon, lat]): [number, number] => [lon, clampLatitudeDeg(lat)]);
     const fallbackPts: [number, number][] = span.crossesAntimeridian
       ? [
           [resolved.west, resolved.south],
@@ -366,7 +400,8 @@ export function computeSceneFocusCamera(opts: {
           [(resolved.west + resolved.east) / 2, resolved.north],
           [resolved.west, resolved.north],
         ];
-    const center = computeSphericalCentroid(geomPts.length > 0 ? geomPts : fallbackPts) ?? [0, 0];
+    const rawCenter = computeSphericalCentroid(geomPts.length > 0 ? geomPts : fallbackPts) ?? [0, 0];
+    const center: [number, number] = [rawCenter[0], clampLatitudeDeg(rawCenter[1])];
     const dominantSpan = Math.max(span.lonSpan, span.latSpan * 1.4, 1);
     const effectiveWidth = Math.max(256, width || 640);
     const zoom = Math.max(0.5, Math.min(maxZoom, Math.log2((360 * effectiveWidth) / (256 * dominantSpan)) - 0.8));

@@ -5,7 +5,11 @@ import {
   type OptimisticLastDownloadDirToken,
 } from "@/lib/lastDownloadDir";
 import { isContinentalPassSpan } from "@/lib/asfFullSceneTask";
-import { peekResultBatchViewState } from "@/lib/resultBatchViewStateStore";
+import {
+  agentBatchViewKey,
+  agentMergedBatchViewKey,
+  peekResultBatchViewState,
+} from "@/lib/resultBatchViewStateStore";
 import { taskCardSizeLine } from "@/shell/api/taskCardLogic";
 import { formatRunStarted } from "@/shell/api/agentRunBadges";
 import {
@@ -2556,17 +2560,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
         (b) => b.batchId === effectiveBatchCollection.activeFilter
       )
     ) {
-      return effectiveBatchCollection.activeFilter;
+      return agentBatchViewKey(activeSessionId, effectiveBatchCollection.activeFilter);
     }
     if (effectiveBatchCollection.batches.length === 1) {
-      return effectiveBatchCollection.batches[0].batchId;
+      return agentBatchViewKey(activeSessionId, effectiveBatchCollection.batches[0].batchId);
     }
     if (effectiveBatchCollection.batches.length >= 2) {
       // Dedicated merged-tab key so the "全部" tab never collides with or clobbers
       // the latest single batch's grouping/collapse/sort/scroll state.
-      return `agent-all:${activeSessionId || "draft"}`;
+      return agentMergedBatchViewKey(activeSessionId);
     }
-    return effectiveActiveBatchId;
+    return effectiveActiveBatchId
+      ? agentBatchViewKey(activeSessionId, effectiveActiveBatchId)
+      : null;
   }, [
     effectiveBatchCollection.activeFilter,
     effectiveBatchCollection.batches,
@@ -4119,20 +4125,33 @@ function saveStoredSessionDraft(key: string, value: string): void {
     runId: string | null;
   }>({ open: false, workspaceId: null, runId: null });
   const activeWorkspaceV2Id = activeWorkspaceV2?.workspace.workspace_id ?? null;
+  const activeWorkspaceV2IdRef = useRef<string | null>(activeWorkspaceV2Id);
+  activeWorkspaceV2IdRef.current = activeWorkspaceV2Id;
+  const acpHistoryReqSeqRef = useRef<number>(0);
 
   const refreshAcpHistory = useCallback(async () => {
     if (isFixtureMode || !isRealDesktop) return;
+    const reqSeq = ++acpHistoryReqSeqRef.current;
+    const reqWorkspaceId = activeWorkspaceV2Id;
     setAcpHistoryLoading(true);
     try {
       const list = await acpHistoryList({
-        ...(activeWorkspaceV2Id ? { workspaceId: activeWorkspaceV2Id } : {}),
+        ...(reqWorkspaceId ? { workspaceId: reqWorkspaceId } : {}),
         limit: 50,
       });
+      if (
+        acpHistoryReqSeqRef.current !== reqSeq ||
+        activeWorkspaceV2IdRef.current !== reqWorkspaceId
+      ) {
+        return;
+      }
       setAcpHistoryItems(Array.isArray(list) ? list : []);
     } catch {
       /* Keep existing list on transient refresh failure */
     } finally {
-      setAcpHistoryLoading(false);
+      if (acpHistoryReqSeqRef.current === reqSeq) {
+        setAcpHistoryLoading(false);
+      }
     }
   }, [activeWorkspaceV2Id, isFixtureMode, isRealDesktop]);
 
@@ -4146,8 +4165,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
   );
   const codeRunnerScriptsRef = useRef<ExecutableScriptArtifact[]>([]);
   codeRunnerScriptsRef.current = sessionScripts;
-  const activeWorkspaceV2IdRef = useRef<string | null>(activeWorkspaceV2Id);
-  activeWorkspaceV2IdRef.current = activeWorkspaceV2Id;
   const inlineCodeRunnerScriptRef = useRef<InlineCodeRunnerScriptOverride | null>(null);
   inlineCodeRunnerScriptRef.current = inlineCodeRunnerScript;
   const codeRunnerScriptRegistryRef = useRef<
@@ -4299,13 +4316,22 @@ function saveStoredSessionDraft(key: string, value: string): void {
         return;
       }
       if (!activeWorkspaceV2Id || eventWsId !== activeWorkspaceV2Id) return;
-      void codeRunnerListScripts(activeWorkspaceV2Id, toBackendSessionIdForAcp(activeSessionId))
+      const reqWsId = activeWorkspaceV2Id;
+      const reqSessionId = activeSessionId;
+      const reqWorkspaceRootDir = activeWorkspaceRootDir;
+      void codeRunnerListScripts(reqWsId, toBackendSessionIdForAcp(reqSessionId))
         .then((list) => {
           if (!Array.isArray(list)) return;
+          if (
+            activeWorkspaceV2IdRef.current !== reqWsId ||
+            activeSessionIdRef.current !== reqSessionId
+          ) {
+            return;
+          }
           setSessionScripts(list);
           const matched = list.find((s) => s.script_id === event.script_id);
           if (matched) {
-            handleCodeRunnerArtifactUpdated(matched, event, eventWsId, activeWorkspaceRootDir);
+            handleCodeRunnerArtifactUpdated(matched, event, eventWsId, reqWorkspaceRootDir);
           }
         })
         .catch(() => {});

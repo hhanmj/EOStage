@@ -799,3 +799,84 @@ test("InsarRemoteComputePanel lets user switch between multiple reconciled jobs 
   fireEvent.click(view.getByTestId("remote-job-cancel-btn"));
   await waitFor(() => assert.deepEqual(cancelledTokens, ["tok-job-newest"]));
 });
+
+test("P1-12: InsarRemoteComputePanel invalidates preflight digest on ANY buildSpec input change (including AOI prop) and resets zoneWRunDir on project switch", async () => {
+  let resolveSlowPreflight: ((v: RemotePreflightResponse) => void) | null = null;
+  let preflightCalls = 0;
+
+  const profileB: RemoteSshProfileRecord = {
+    ...SAMPLE_PROFILE,
+    profile_id: "hpc-01",
+    default_zone_w_root: "/scratch/insar",
+  };
+
+  setRemoteComputeTestAdapterForTests({
+    listProfiles: async () => [profileB],
+    listJobs: async () => ({ jobs: [], reconcile_warnings: [] }),
+    preflight: async () => {
+      preflightCalls += 1;
+      if (preflightCalls === 1) {
+        return SAMPLE_PREFLIGHT;
+      }
+      return await new Promise<RemotePreflightResponse>((resolve) => {
+        resolveSlowPreflight = resolve;
+      });
+    },
+  });
+
+  const view = render(
+    <InsarRemoteComputePanel
+      projectId="proj-alpha"
+      projectRoot="/tmp/proj-alpha"
+      projectAoiBbox={[-118.4, 34.1, -117.6, 34.9]}
+    />,
+  );
+
+  await waitFor(() => {
+    const zoneW = view.getByTestId("remote-panel-zone-w-run") as HTMLInputElement;
+    assert.ok(zoneW.value.includes("/proj-alpha/"), `expected proj-alpha zoneWRunDir, got ${zoneW.value}`);
+  });
+
+  // 1. Run preflight -> confirm card renders
+  fireEvent.click(view.getByTestId("remote-panel-preflight-btn"));
+  await waitFor(() => view.getByTestId("remote-submit-confirm-card"));
+
+  // 2. Parent changes projectAoiBbox (a buildSpec() input!) -> stale preflightResult MUST clear immediately
+  view.rerender(
+    <InsarRemoteComputePanel
+      projectId="proj-alpha"
+      projectRoot="/tmp/proj-alpha"
+      projectAoiBbox={[-119.0, 35.0, -118.0, 36.0]}
+    />,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("remote-submit-confirm-card") === null);
+  });
+
+  // 3. Start an in-flight preflight, edit zoneWRunDir mid-flight -> stale response discarded & button not stuck busy
+  fireEvent.click(view.getByTestId("remote-panel-preflight-btn"));
+  await waitFor(() => assert.equal(preflightCalls, 2));
+  const zoneWInput = view.getByTestId("remote-panel-zone-w-run") as HTMLInputElement;
+  fireEvent.change(zoneWInput, { target: { value: "/scratch/insar/proj-alpha/edited-dir" } });
+  resolveSlowPreflight?.(SAMPLE_PREFLIGHT);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(view.queryByTestId("remote-submit-confirm-card") === null);
+  assert.equal((view.getByTestId("remote-panel-preflight-btn") as HTMLButtonElement).disabled, false);
+
+  // 4. Switch projectId while panel remains mounted -> zoneWRunDir resets cleanly to proj-beta (no proj-alpha leak)
+  view.rerender(
+    <InsarRemoteComputePanel
+      projectId="proj-beta"
+      projectRoot="/tmp/proj-beta"
+      projectAoiBbox={[-119.0, 35.0, -118.0, 36.0]}
+    />,
+  );
+  await waitFor(() => {
+    const nextZoneW = view.getByTestId("remote-panel-zone-w-run") as HTMLInputElement;
+    assert.ok(
+      nextZoneW.value.includes("/proj-beta/"),
+      `expected proj-beta zoneWRunDir after project switch, got ${nextZoneW.value}`,
+    );
+    assert.equal(nextZoneW.value.includes("proj-alpha"), false);
+  });
+});

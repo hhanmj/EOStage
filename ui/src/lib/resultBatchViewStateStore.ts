@@ -66,6 +66,8 @@ export interface ResultBatchViewState {
   sortBy?: SortKey;
   sortDir?: "asc" | "desc";
   collapsedGroupKeys: string[];
+  hiddenGroupKeys?: string[];
+  soloGroupKey?: string | null;
   filterText?: string;
   scrollTop?: number;
   checkedSceneIds: string[];
@@ -78,6 +80,8 @@ export interface ResultBatchViewStatePatch {
   sortBy?: SortKey;
   sortDir?: "asc" | "desc";
   collapsedGroupKeys?: readonly string[];
+  hiddenGroupKeys?: readonly string[];
+  soloGroupKey?: string | null;
   filterText?: string;
   scrollTop?: number;
   checkedSceneIds?: readonly string[];
@@ -92,6 +96,39 @@ const DEFAULT_VIEW_STATE: ResultBatchViewState = {
 
 function normalizeBatchId(batchId: string | null | undefined): string {
   return typeof batchId === "string" ? batchId.trim() : "";
+}
+
+/**
+ * Surface-namespaced view-state key for Map Workbench so edits or Agent session
+ * deletion can never collide across surfaces sharing a raw backend `batchId`.
+ */
+export function workbenchBatchViewKey(batchId: string | null | undefined): string {
+  const key = normalizeBatchId(batchId);
+  if (!key) return "";
+  if (key.startsWith("workbench:")) return key;
+  return `workbench:${key}`;
+}
+
+/**
+ * Surface-namespaced view-state key for a specific Agent session batch.
+ */
+export function agentBatchViewKey(
+  sessionId: string | null | undefined,
+  batchId: string | null | undefined,
+): string {
+  const key = normalizeBatchId(batchId);
+  if (!key) return "";
+  if (key.startsWith("agent:") || key.startsWith("agent-all:")) return key;
+  const sid = normalizeBatchId(sessionId) || "draft";
+  return `agent:${sid}:${key}`;
+}
+
+/**
+ * Dedicated merged-tab view-state key for an Agent session's "all" tab.
+ */
+export function agentMergedBatchViewKey(sessionId: string | null | undefined): string {
+  const sid = normalizeBatchId(sessionId) || "draft";
+  return `agent-all:${sid}`;
 }
 
 function dedupeStrings(values: readonly string[] | undefined): string[] {
@@ -113,6 +150,10 @@ function cloneViewState(state: ResultBatchViewState): ResultBatchViewState {
     ...(state.sortBy !== undefined ? { sortBy: state.sortBy } : {}),
     ...(state.sortDir !== undefined ? { sortDir: state.sortDir } : {}),
     collapsedGroupKeys: [...state.collapsedGroupKeys],
+    ...(state.hiddenGroupKeys && state.hiddenGroupKeys.length > 0
+      ? { hiddenGroupKeys: [...state.hiddenGroupKeys] }
+      : {}),
+    ...(state.soloGroupKey ? { soloGroupKey: state.soloGroupKey } : {}),
     ...(state.filterText !== undefined ? { filterText: state.filterText } : {}),
     ...(state.scrollTop !== undefined ? { scrollTop: state.scrollTop } : {}),
     checkedSceneIds: [...state.checkedSceneIds],
@@ -180,6 +221,19 @@ class ResultBatchViewStateStore {
     const key = normalizeBatchId(batchId);
     if (!key) return null;
     const prev = this.entries.get(key) ?? cloneViewState(DEFAULT_VIEW_STATE);
+    const nextHiddenGroupKeys =
+      patch.hiddenGroupKeys !== undefined
+        ? dedupeStrings(patch.hiddenGroupKeys)
+        : prev.hiddenGroupKeys
+          ? [...prev.hiddenGroupKeys]
+          : [];
+    const nextSoloGroupKey =
+      patch.soloGroupKey !== undefined
+        ? typeof patch.soloGroupKey === "string" && patch.soloGroupKey.trim().length > 0
+          ? patch.soloGroupKey.trim()
+          : null
+        : (prev.soloGroupKey ?? null);
+
     const next: ResultBatchViewState = {
       groupMode: patch.groupMode ?? prev.groupMode,
       ...(patch.sortBy !== undefined
@@ -196,6 +250,8 @@ class ResultBatchViewStateStore {
         patch.collapsedGroupKeys !== undefined
           ? dedupeStrings(patch.collapsedGroupKeys)
           : [...prev.collapsedGroupKeys],
+      ...(nextHiddenGroupKeys.length > 0 ? { hiddenGroupKeys: nextHiddenGroupKeys } : {}),
+      ...(nextSoloGroupKey ? { soloGroupKey: nextSoloGroupKey } : {}),
       ...(patch.filterText !== undefined
         ? { filterText: patch.filterText }
         : prev.filterText !== undefined
@@ -225,6 +281,8 @@ class ResultBatchViewStateStore {
       prev.filterText === next.filterText &&
       prev.scrollTop === next.scrollTop &&
       prev.userToggledGroups === next.userToggledGroups &&
+      (prev.soloGroupKey ?? null) === (next.soloGroupKey ?? null) &&
+      arraysEqual(prev.hiddenGroupKeys ?? [], next.hiddenGroupKeys ?? []) &&
       arraysEqual(prev.collapsedGroupKeys, next.collapsedGroupKeys) &&
       arraysEqual(prev.checkedSceneIds, next.checkedSceneIds);
 
@@ -248,11 +306,38 @@ class ResultBatchViewStateStore {
     return cloneViewState(cloned);
   }
 
+  pruneCheckedIds(batchId: string | null | undefined, idsToRemove: readonly string[]): boolean {
+    const key = normalizeBatchId(batchId);
+    if (!key || idsToRemove.length === 0) return false;
+    const prev = this.entries.get(key);
+    if (!prev || prev.checkedSceneIds.length === 0) return false;
+    const removeSet = new Set(idsToRemove);
+    const nextIds = prev.checkedSceneIds.filter((id) => !removeSet.has(id));
+    if (nextIds.length === prev.checkedSceneIds.length) return false;
+    this.touch(key, { ...prev, checkedSceneIds: nextIds });
+    this.emit();
+    return true;
+  }
+
   delete(batchId: string | null | undefined): boolean {
     const key = normalizeBatchId(batchId);
     if (!key) return false;
     const removed = this.entries.delete(key);
     if (removed) this.emit();
+    return removed;
+  }
+
+  deleteByPrefix(prefix: string): number {
+    const cleanPrefix = normalizeBatchId(prefix);
+    if (!cleanPrefix) return 0;
+    let removed = 0;
+    for (const key of Array.from(this.entries.keys())) {
+      if (key.startsWith(cleanPrefix)) {
+        this.entries.delete(key);
+        removed += 1;
+      }
+    }
+    if (removed > 0) this.emit();
     return removed;
   }
 
@@ -324,6 +409,29 @@ export function setResultBatchCheckedIds(
   singletonStore.update(batchId, { checkedSceneIds: list });
 }
 
+export function pruneResultBatchCheckedIds(
+  batchId: string | null | undefined,
+  idsToRemove: readonly string[],
+): boolean {
+  return singletonStore.pruneCheckedIds(batchId, idsToRemove);
+}
+
+export function setResultBatchGroupMapVisibility(
+  batchId: string | null | undefined,
+  visibility: {
+    hiddenGroupKeys: ReadonlySet<string> | readonly string[];
+    soloGroupKey: string | null;
+  },
+): void {
+  const hidden = Array.isArray(visibility.hiddenGroupKeys)
+    ? visibility.hiddenGroupKeys
+    : Array.from(visibility.hiddenGroupKeys);
+  singletonStore.update(batchId, {
+    hiddenGroupKeys: hidden,
+    soloGroupKey: visibility.soloGroupKey ?? null,
+  });
+}
+
 export function setResultBatchScrollTop(
   batchId: string | null | undefined,
   scrollTop: number,
@@ -347,6 +455,10 @@ export function copyResultBatchViewState(
 
 export function removeResultBatchViewState(batchId: string | null | undefined): boolean {
   return singletonStore.delete(batchId);
+}
+
+export function removeResultBatchViewStatesByPrefix(prefix: string): number {
+  return singletonStore.deleteByPrefix(prefix);
 }
 
 export function subscribeResultBatchViewState(listener: () => void): () => void {

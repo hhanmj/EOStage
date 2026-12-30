@@ -71,6 +71,7 @@ import {
   setResultBatchScrollTop,
   setResultBatchSort,
   subscribeResultBatchViewState,
+  workbenchBatchViewKey,
 } from "@/lib/resultBatchViewStateStore";
 import type { WorkbenchMultiSourceBatch } from "@/shell/api/workbenchAgentHandoff";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
@@ -743,13 +744,15 @@ export function ManualWorkbench({
       }));
   }, [hasMultiSourceBatches, multiSourceBatches, activeMultiSourceBatch]);
 
-  // Canonical batch key for SSOT per-batch view-state persistence (grouping, collapse, sort, filter, scroll).
-  const activeBatchViewKey = (
+  // Surface-namespaced batch key for SSOT per-batch view-state persistence
+  // (grouping, collapse, orbit Eye/Solo visibility, sort, filter, scroll).
+  const rawActiveBatchId = (
     activeMultiSourceBatch?.batchId ??
     activeSourceView?.batch_id ??
     batchDelivery?.batchId ??
     ""
   ).trim();
+  const activeBatchViewKey = workbenchBatchViewKey(rawActiveBatchId);
 
   const viewStoreVersion = useSyncExternalStore(
     subscribeResultBatchViewState,
@@ -1523,7 +1526,9 @@ export function ManualWorkbench({
     mapBaseScenes: filteredScenes,
     supportsStackGrouping,
     supportsTrackGrouping,
-    visibilityResetKey: `${activeResourceId}::${shownBatchId ?? ""}::${activeQuickFilter}`,
+    visibilityResetKey: activeBatchViewKey
+      ? activeQuickFilter
+      : `${activeResourceId}::${shownBatchId ?? ""}::${activeQuickFilter}`,
     isSearching: Boolean(searching || isSearching),
     autoExpandSceneId: selectedSceneId,
   });

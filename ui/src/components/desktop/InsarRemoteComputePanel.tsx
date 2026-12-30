@@ -238,6 +238,12 @@ export function InsarRemoteComputePanel({
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
+  const preflightReqSeqRef = useRef(0);
+  const preflightSpecSigRef = useRef<string | null>(null);
+  const currentSpecSigRef = useRef<string>("");
+  const prevProjectIdRef = useRef<string>(effectiveProjectId);
+  const effectiveProjectIdRef = useRef<string>(effectiveProjectId);
+  effectiveProjectIdRef.current = effectiveProjectId;
   const runIdRef = useRef(runId);
   runIdRef.current = runId;
 
@@ -247,6 +253,38 @@ export function InsarRemoteComputePanel({
       mountedRef.current = false;
     };
   }, []);
+
+  // Reset per-project form & preflight state if projectId switches while panel remains mounted.
+  useEffect(() => {
+    if (prevProjectIdRef.current === effectiveProjectId) return;
+    prevProjectIdRef.current = effectiveProjectId;
+    preflightReqSeqRef.current += 1;
+    preflightSpecSigRef.current = null;
+    const nextRunId = makeRunId();
+    runIdRef.current = nextRunId;
+    setRunId(nextRunId);
+    setSelectedProfileId(remoteComputeBinding?.profile_id?.trim() || "");
+    setEngine(resolveBindingEngine(remoteComputeBinding) ?? "isce2_tops_stack");
+    setZoneRSlcDir(remoteComputeBinding?.zone_r_slc_dir?.trim() || "");
+    setZoneRDemPath(remoteComputeBinding?.zone_r_dem_path?.trim() || "");
+    const rawRoot =
+      remoteComputeBinding?.remote_work_root?.trim() ||
+      remoteComputeBinding?.zone_w_run_dir?.trim() ||
+      "";
+    setZoneWRunDir(
+      rawRoot
+        ? deriveFreshRemoteRunDir(rawRoot, nextRunId, remoteComputeBinding?.last_run_id)
+        : "",
+    );
+    setSlurmPartition(remoteComputeBinding?.slurm_partition?.trim() || "");
+    setPreflightBusy(false);
+    setPreflightResult(null);
+    setSubmittedHandle(null);
+    setLatestPoll(null);
+    setPullbackReceipt(null);
+    setCancelConfirmArmed(false);
+    setErrorState(null);
+  }, [effectiveProjectId, remoteComputeBinding]);
 
   useEffect(() => {
     setCancelConfirmArmed(false);
@@ -457,6 +495,21 @@ export function InsarRemoteComputePanel({
     zoneWRunDir,
   ]);
 
+  const currentSpecSig = useMemo(() => JSON.stringify(buildSpec()), [buildSpec]);
+  currentSpecSigRef.current = currentSpecSig;
+
+  // Invalidate any cached or in-flight preflight whenever ANY buildSpec() input changes
+  // (paths, AOI, Slurm resources, Dolphin params, profile defaults, or project switch) so
+  // a stale plan_digest_sha256 can never be submitted.
+  useEffect(() => {
+    preflightReqSeqRef.current += 1;
+    setPreflightBusy(false);
+    if (preflightSpecSigRef.current !== null && preflightSpecSigRef.current !== currentSpecSig) {
+      preflightSpecSigRef.current = null;
+      setPreflightResult(null);
+    }
+  }, [currentSpecSig]);
+
   const estimate = useMemo(
     () =>
       estimateRemoteResources(
@@ -502,32 +555,51 @@ export function InsarRemoteComputePanel({
       setErrorState({ kind: "validation", text: t("panels.insarRemote.validationPathsRequired") });
       return;
     }
+    const spec = buildSpec();
+    const specSig = JSON.stringify(spec);
+    const preflightSeq = ++preflightReqSeqRef.current;
     setPreflightBusy(true);
     try {
-      const resp = await preflightRemoteCompute(buildSpec());
-      if (!mountedRef.current) return;
+      const resp = await preflightRemoteCompute(spec);
+      if (
+        !mountedRef.current ||
+        preflightReqSeqRef.current !== preflightSeq ||
+        currentSpecSigRef.current !== specSig
+      ) {
+        return;
+      }
+      preflightSpecSigRef.current = specSig;
       setPreflightResult(resp);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || preflightReqSeqRef.current !== preflightSeq) return;
       setErrorState({ kind: "raw", err });
     } finally {
-      if (mountedRef.current) setPreflightBusy(false);
+      if (mountedRef.current && preflightReqSeqRef.current === preflightSeq) {
+        setPreflightBusy(false);
+      }
     }
   };
 
   const handleConfirmSubmit = async () => {
     if (!preflightResult || !preflightResult.preflight.passed) return;
+    const spec = buildSpec();
+    const specSig = JSON.stringify(spec);
+    if (preflightSpecSigRef.current !== specSig) {
+      preflightSpecSigRef.current = null;
+      setPreflightResult(null);
+      return;
+    }
+    const capturedProjectId = effectiveProjectIdRef.current;
     setErrorState(null);
     setSubmitBusy(true);
     try {
-      const spec = buildSpec();
       const submittedRunId = spec.run_id;
       const handle = await submitRemoteComputeJob({
         spec,
         plan: preflightResult.plan,
         expectedPlanDigestSha256: preflightResult.plan.plan_digest_sha256,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || effectiveProjectIdRef.current !== capturedProjectId) return;
 
       saveJobSpecSnapshot(handle.client_submission_token, {
         engine: handle.engine ?? spec.engine,
@@ -571,6 +643,7 @@ export function InsarRemoteComputePanel({
         ];
       });
       setActiveToken(handle.client_submission_token);
+      preflightSpecSigRef.current = null;
       setPreflightResult(null);
 
       // Roll a fresh runId for the next submission and keep default zoneWRunDir in sync.
