@@ -469,22 +469,32 @@ def _write_stream_error_frame(out: BinaryIO, code: str, message: str) -> None:
     out.flush()
 
 
-def _extract_fill_value(dset: Any) -> Optional[Tuple[float, float]]:
+def _extract_fill_value(dset: Any, np_mod: Any = None) -> Optional[Tuple[float, float]]:
     if "_FillValue" not in dset.attrs:
         return None
     raw = dset.attrs["_FillValue"]
     try:
-        if hasattr(raw, "dtype") and raw.dtype.names and len(raw.dtype.names) == 2:
-            r_val = float(raw[raw.dtype.names[0]])
-            i_val = float(raw[raw.dtype.names[1]])
+        if np_mod is None:
+            import numpy as np_mod  # type: ignore
+        arr = np_mod.asarray(raw)
+        if arr.size == 0:
+            return None
+        dt = arr.dtype
+        if dt.names and len(dt.names) == 2:
+            elem = arr.reshape(-1)[0]
+            r_val = float(elem[dt.names[0]])
+            i_val = float(elem[dt.names[1]])
+        elif arr.size == 2 and not np_mod.issubdtype(dt, np_mod.complexfloating):
+            flat = arr.reshape(-1)
+            r_val = float(flat[0])
+            i_val = float(flat[1])
         else:
-            if hasattr(raw, "item"):
-                raw = raw.item()
-            if isinstance(raw, complex):
-                r_val, i_val = float(raw.real), float(raw.imag)
+            elem = arr.reshape(-1)[0].item()
+            if isinstance(elem, complex):
+                r_val, i_val = float(elem.real), float(elem.imag)
             else:
-                r_val, i_val = float(raw), 0.0
-    except (TypeError, ValueError):
+                r_val, i_val = float(elem), 0.0
+    except (TypeError, ValueError, IndexError):
         return None
     if math.isfinite(r_val) and math.isfinite(i_val) and (r_val != 0.0 or i_val != 0.0):
         return r_val, i_val
@@ -908,7 +918,7 @@ def run_nisar_gslc(
 
         if mode == "stream-strips":
             out_buf = stream_out if stream_out is not None else sys.stdout.buffer
-            fill_value = _extract_fill_value(dset)
+            fill_value = _extract_fill_value(dset, np)
             # Validate dtype before emitting binary magic so unsupported dtypes fail cleanly.
             probe_slab = dset[row_start : row_start + 1, col_start : col_start + 1]
             _ = _slab_to_complex64_le(probe_slab, np, fill_value=fill_value)
@@ -947,7 +957,7 @@ def run_nisar_gslc(
             _assert_inside_output_dir(out_dir_path, bin_target)
             _assert_inside_output_dir(out_dir_path, meta_target)
 
-            fill_value = _extract_fill_value(dset)
+            fill_value = _extract_fill_value(dset, np)
             strip_rows = compute_strip_rows(width)
 
             tmp_bin: Optional[Path] = None

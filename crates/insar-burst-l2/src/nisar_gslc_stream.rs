@@ -1200,6 +1200,10 @@ pub struct Stage1StreamSummary {
     pub goldstein_mean_alpha: f64,
     pub goldstein_patch_count: usize,
     pub any_bigtiff: bool,
+    /// Inline SHA-256 of the pixel payload used as Phase Unwrap input (`filtered_phase` or `wrapped_phase`).
+    pub phase_for_unwrap_sha256: String,
+    /// Inline SHA-256 of the `coherence_utm.tif` pixel payload.
+    pub coherence_sha256: String,
 }
 
 /// Output paths written directly during Stage 1 streaming interferogram formation.
@@ -1382,7 +1386,11 @@ pub fn stream_stage1_ifg_and_goldstein(
     let any_bigtiff = s_wph.is_bigtiff
         || s_coh.is_bigtiff
         || s_amp.is_bigtiff
-        || s_filt.is_some_and(|s| s.is_bigtiff);
+        || s_filt.as_ref().is_some_and(|s| s.is_bigtiff);
+    let phase_for_unwrap_sha256 = s_filt
+        .as_ref()
+        .map(|s| s.payload_sha256.clone())
+        .unwrap_or_else(|| s_wph.payload_sha256.clone());
 
     Ok(Stage1StreamSummary {
         width: ow,
@@ -1392,6 +1400,8 @@ pub fn stream_stage1_ifg_and_goldstein(
         goldstein_mean_alpha,
         goldstein_patch_count,
         any_bigtiff,
+        phase_for_unwrap_sha256,
+        coherence_sha256: s_coh.payload_sha256,
     })
 }
 

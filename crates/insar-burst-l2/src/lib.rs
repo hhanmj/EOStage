@@ -68,7 +68,8 @@ pub use mcf::{McfConfig, McfUnwrapper, MCF_FALLBACK_WARNING};
 pub use nisar_gslc::{
     compute_overlap_window, compute_overlap_window_streaming, preflight_nisar_gslc_pair,
     preflight_nisar_gslc_sbas, run_nisar_gslc_pair, run_nisar_gslc_pair_streaming_with_readers,
-    run_nisar_gslc_sbas, validate_gslc_grid_pair, validate_gslc_grid_pair_streaming,
+    run_nisar_gslc_sbas, stage_mintpy_pair_atomic, validate_gslc_grid_pair,
+    validate_gslc_grid_pair_streaming, verify_completed_sbas_pair, write_atomic_file_synced,
     write_nisar_mintpy_compat_pair, write_nisar_mintpy_compat_pair_streaming, GslcExtractedLayer,
     GslcGridMeta, GslcOverlapWindow, GslcValidationError, NisarGslcEpochInput, NisarGslcErrorCode,
     NisarGslcIfgRequest, NisarGslcPairResult, NisarGslcPreflightReport, NisarGslcQcReport,
@@ -120,13 +121,14 @@ pub use tiff_out::{
     BIGTIFF_AUTO_THRESHOLD_BYTES, DEFAULT_STREAMING_ROWS_PER_STRIP,
 };
 pub use tiled_unwrap::{
-    build_tile_grid, compute_tiled_worker_count, create_default_backend,
-    run_tiled_unwrap_to_geotiffs, solve_seam_graph, tile_checkpoint_paths,
-    validate_tile_checkpoint, Isce3IcuTileBackend, RustMcfTileBackend, SeamEdge, SeamSolveResult,
-    SnaphuTileBackend, TileBounds, TileCheckpointManifest, TileCheckpointPaths, TileUnwrapOutput,
-    TiledUnwrapConfig, TiledUnwrapOutputPaths, TiledUnwrapSummary, TiledUnwrapperBackend,
-    TiledUnwrapperKind, DEFAULT_RAM_BUDGET_MB, DEFAULT_TILE_OVERLAP, DEFAULT_TILE_SIZE,
-    TILE_CHECKPOINT_DIR_NAME, TILE_SEAM_CLOSURE_RESIDUAL_WARNING,
+    build_tile_grid, compute_effective_tile_fingerprint, compute_tiled_worker_count,
+    create_default_backend, hash_file_sha256, run_tiled_unwrap_to_geotiffs, solve_seam_graph,
+    tile_checkpoint_paths, validate_tile_checkpoint, Isce3IcuTileBackend, RustMcfTileBackend,
+    SeamEdge, SeamSolveResult, SnaphuTileBackend, TileBounds, TileCheckpointManifest,
+    TileCheckpointPaths, TileUnwrapOutput, TiledUnwrapConfig, TiledUnwrapOutputPaths,
+    TiledUnwrapSummary, TiledUnwrapperBackend, TiledUnwrapperKind, DEFAULT_RAM_BUDGET_MB,
+    DEFAULT_TILE_OVERLAP, DEFAULT_TILE_SIZE, TILE_CHECKPOINT_DIR_NAME,
+    TILE_SEAM_CLOSURE_RESIDUAL_WARNING,
 };
 pub use tops_ramp::TopsRampParams;
 pub use types::{

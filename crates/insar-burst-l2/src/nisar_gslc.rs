@@ -24,15 +24,15 @@ use crate::geocode::{write_mercator_overlay_pngs, GeocodedProduct};
 use crate::goldstein::{apply_goldstein_filter_cancellable, GoldsteinConfig};
 use crate::nisar_gslc_stream::{
     stream_stage1_ifg_and_goldstein, write_decimated_utm_mercator_pngs, ComplexGridReader,
-    FileSeekComplexReader, Stage1OutputPaths,
+    FileSeekComplexReader, Stage1OutputPaths, Stage1StreamSummary,
 };
 use crate::tiff_out::{
     is_valid_utm_epsg, write_projected_float32_geotiff, write_projected_u8_geotiff,
     ProjectedGeoTiffReader, StreamingProjectedGeoTiffWriter, StreamingTiffOptions,
 };
 use crate::tiled_unwrap::{
-    create_default_backend, run_tiled_unwrap_to_geotiffs, TiledUnwrapConfig,
-    TiledUnwrapOutputPaths, TiledUnwrapperBackend, TILE_CHECKPOINT_DIR_NAME,
+    compute_effective_tile_fingerprint, create_default_backend, run_tiled_unwrap_to_geotiffs,
+    TiledUnwrapConfig, TiledUnwrapOutputPaths, TiledUnwrapperBackend, TILE_CHECKPOINT_DIR_NAME,
 };
 use crate::types::{ArtifactEntry, StageProgress};
 use crate::unwrap::{unwrap_phase_2d, UnwrapConfig, UnwrapMethod, UnwrapQcReport};
@@ -1040,6 +1040,7 @@ pub fn run_nisar_gslc_pair_cancellable(
                 overwrite: req.overwrite,
                 target_window: req.target_window,
                 tiff_options: StreamingTiffOptions::default(),
+                overlap_ratio_override: None,
             },
             backend.as_ref(),
             progress,
@@ -1255,6 +1256,9 @@ pub struct NisarGslcStreamingParams {
     pub overwrite: bool,
     pub target_window: Option<GslcOverlapWindow>,
     pub tiff_options: StreamingTiffOptions,
+    /// Optional true global/pair overlap ratio when callers pre-crop streaming HDF5 readers
+    /// to an overlap window prior to invoking this function.
+    pub overlap_ratio_override: Option<f64>,
 }
 
 fn dir_contains_only_tile_checkpoints(dir: &Path) -> bool {
@@ -1297,10 +1301,11 @@ fn compute_streaming_tile_fingerprint(
     ov: GslcOverlapWindow,
     p: &NisarGslcStreamingParams,
     lam: f64,
+    st1: &Stage1StreamSummary,
     backend_id: &str,
-) -> String {
-    let raw = format!(
-        "v2|{}|{}|{}|{}|{:016x}|{:016x}|{:016x}|{:016x}|{}x{}|ml={}x{}|cw={:?}|g={:?}|u={:?}|t={}x{}|b={backend_id}|lam={:016x}|m_acq={}|s_acq={}|m_id={:?}|s_id={:?}",
+) -> Res<String> {
+    let base = format!(
+        "v3|{}|{}|{}|{}|{:016x}|{:016x}|{:016x}|{:016x}|{}x{}|ml={}x{}|cw={:?}|g={:?}|lam={:016x}|m_acq={}|s_acq={}|m_id={:?}|s_id={:?}",
         ov.epsg,
         m.frequency,
         m.polarization,
@@ -1315,22 +1320,19 @@ fn compute_streaming_tile_fingerprint(
         p.multilook_y,
         p.coherence_window,
         p.goldstein,
-        p.tiled_unwrap.unwrap,
-        p.tiled_unwrap.tile_size,
-        p.tiled_unwrap.tile_overlap,
         lam.to_bits(),
         m.acq_time_utc,
         s.acq_time_utc,
         m.granule_id,
         s.granule_id,
     );
-    let digest = Sha256::digest(raw.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    compute_effective_tile_fingerprint(
+        &base,
+        &st1.phase_for_unwrap_sha256,
+        &st1.coherence_sha256,
+        &p.tiled_unwrap,
+        backend_id,
+    )
 }
 
 /// Runs the full 3-stage `O(W)` chunked streaming + tile-parallel NISAR L2 GSLC pipeline
@@ -1398,11 +1400,15 @@ pub fn run_nisar_gslc_pair_streaming_with_readers(
     let x1 = ov.origin_x + (ow as f64) * sc[0];
     let y1 = ov.origin_y - (oh as f64) * sc[1];
     let wgs84_bbox = compute_utm_wgs84_bbox(ov.epsg, ov.origin_x, x1, ov.origin_y, y1)?;
+    let effective_overlap_ratio = match params.overlap_ratio_override {
+        Some(r) if r.is_finite() && (0.0..=1.0).contains(&r) => r.min(ov.overlap_ratio),
+        _ => ov.overlap_ratio,
+    };
     let mut warnings = Vec::new();
-    if ov.overlap_ratio < 0.80 {
+    if effective_overlap_ratio < 0.80 {
         warnings.push(format!(
             "PARTIAL_GSLC_OVERLAP ({:.1}%)",
-            ov.overlap_ratio * 100.0
+            effective_overlap_ratio * 100.0
         ));
     }
 
@@ -1443,8 +1449,29 @@ pub fn run_nisar_gslc_pair_streaming_with_readers(
     emit(progress, "unwrap", 0.55);
     let phase_for_unwrap = filt_tif.as_deref().unwrap_or(&wph_tif);
     let ckpt_dir = params.output_dir.join(TILE_CHECKPOINT_DIR_NAME);
-    let fp_sha =
-        compute_streaming_tile_fingerprint(&m_meta, &s_meta, ov, params, lam, backend.backend_id());
+    let mut effective_tiled_cfg = params.tiled_unwrap.clone();
+    if params.overwrite {
+        effective_tiled_cfg.resume_skip_valid = false;
+        check_no_symlink_ancestors(&ckpt_dir, "tile checkpoint dir")?;
+        if let Ok(md) = fs::symlink_metadata(&ckpt_dir) {
+            if md.file_type().is_symlink() || !md.file_type().is_dir() {
+                return Err(inv(format!(
+                    "tile checkpoint dir '{}' must be a real non-symlink directory",
+                    ckpt_dir.display()
+                )));
+            }
+            fs::remove_dir_all(&ckpt_dir).map_err(ioe("purge stale tile checkpoints"))?;
+        }
+    }
+    let fp_sha = compute_streaming_tile_fingerprint(
+        &m_meta,
+        &s_meta,
+        ov,
+        params,
+        lam,
+        &st1,
+        backend.backend_id(),
+    )?;
     let unw_tif = sdir.join("unwrapped_phase_utm.tif");
     let los_tif = sdir.join("los_displacement_mm_utm.tif");
     let cc_tif = sdir.join("conncomp_utm.tif");
@@ -1455,7 +1482,7 @@ pub fn run_nisar_gslc_pair_streaming_with_readers(
         ov,
         sc,
         lam,
-        &params.tiled_unwrap,
+        &effective_tiled_cfg,
         backend,
         &ckpt_dir,
         &fp_sha,
@@ -1548,7 +1575,7 @@ pub fn run_nisar_gslc_pair_streaming_with_readers(
         pixel_scale_m: sc,
         output_shape: [oh, ow],
         multilook: Some([params.multilook_x, params.multilook_y]),
-        overlap_ratio: ov.overlap_ratio,
+        overlap_ratio: effective_overlap_ratio,
         wavelength_m: lam,
         pass_direction: pass.into(),
         frequency: norm_tag(&m_meta.frequency, 1).unwrap_or("A").into(),
@@ -2048,6 +2075,96 @@ pub fn run_nisar_gslc_sbas(
     run_nisar_gslc_sbas_cancellable(req, progress, None)
 }
 
+/// Verifies whether a completed SBAS pair directory and its `mintpy_ready/<pair_stem>`
+/// export are intact (non-symlink regular files, exact marker match, exact byte lengths,
+/// and exact SHA-256 digests on every recorded artifact and all 9 MintPy files).
+pub fn verify_completed_sbas_pair(
+    pair_dir: &Path,
+    mintpy_ready_dir: &Path,
+    pair_stem: &str,
+    expected_marker: &str,
+    export_mintpy_compat: bool,
+) -> Option<NisarGslcQcReport> {
+    if check_no_symlink_ancestors(pair_dir, "pair_dir").is_err() {
+        return None;
+    }
+    let done_p = pair_dir.join(NISAR_GSLC_PAIR_DONE_FILENAME);
+    if !is_regular_non_symlink_file(&done_p)
+        || fs::read_to_string(&done_p).ok().as_deref() != Some(expected_marker)
+    {
+        return None;
+    }
+    let qc_path = pair_dir.join(NISAR_GSLC_QC_FILENAME);
+    let qc = is_regular_non_symlink_file(&qc_path)
+        .then(|| fs::read_to_string(&qc_path).ok())
+        .flatten()
+        .and_then(|v| serde_json::from_str::<NisarGslcQcReport>(&v).ok())?;
+    let arts_ok = !qc.artifacts.is_empty()
+        && qc
+            .artifacts
+            .iter()
+            .all(|a| verify_artifact_entry(&pair_dir.join(&a.rel_path), a.bytes, &a.sha256));
+    if !arts_ok {
+        return None;
+    }
+    if export_mintpy_compat {
+        let mp_dst = mintpy_ready_dir.join(pair_stem);
+        if check_no_symlink_ancestors(&mp_dst, "mintpy_ready pair dir").is_err() {
+            return None;
+        }
+        let dir_ok = fs::symlink_metadata(&mp_dst)
+            .map(|md| !md.file_type().is_symlink() && md.file_type().is_dir())
+            .unwrap_or(false);
+        if !dir_ok {
+            return None;
+        }
+        let req_mp_files = [
+            format!("{pair_stem}_unw_phase_clip.tif"),
+            format!("{pair_stem}_unw_phase_clip.tif.rsc"),
+            format!("{pair_stem}_corr_clip.tif"),
+            format!("{pair_stem}_conncomp_clip.tif"),
+            format!("{pair_stem}_dem_clip.tif"),
+            format!("{pair_stem}_lv_theta_clip.tif"),
+            format!("{pair_stem}_lv_phi_clip.tif"),
+            format!("{pair_stem}_nisar_mintpy_meta.json"),
+            format!("{pair_stem}.txt"),
+        ];
+        let mp_ok = req_mp_files.iter().all(|f| {
+            let rel = format!("mintpy_compat/{pair_stem}/{f}");
+            qc.artifacts
+                .iter()
+                .find(|a| a.rel_path == rel)
+                .is_some_and(|a| {
+                    a.bytes > 0 && verify_artifact_entry(&mp_dst.join(f), a.bytes, &a.sha256)
+                })
+        });
+        if !mp_ok {
+            return None;
+        }
+    }
+    Some(qc)
+}
+
+/// Atomically stages a completed MintPy pair directory into `dst_mp_dir` via a sibling
+/// temporary directory and atomic rename (rejecting symlinks on ancestors and destination).
+pub fn stage_mintpy_pair_atomic(src_mp_dir: &Path, dst_mp_dir: &Path) -> Res {
+    check_no_symlink_ancestors(dst_mp_dir, "mintpy_ready pair dir")?;
+    let mp_stage = StagingDir::create_sibling(dst_mp_dir, "nisar_mp")?;
+    for e in fs::read_dir(src_mp_dir).map_err(ioe("read mp"))?.flatten() {
+        let src = e.path();
+        if is_regular_non_symlink_file(&src) {
+            fs::copy(&src, mp_stage.path().join(e.file_name())).map_err(ioe("copy mp"))?;
+        }
+    }
+    mp_stage.commit_to(dst_mp_dir, true)
+}
+
+/// Atomically writes `bytes` to `path` via sibling temp file + `sync_all` + `rename`.
+pub fn write_atomic_file_synced(path: &Path, bytes: &[u8]) -> Res {
+    check_no_symlink_ancestors(path, "atomic output file")?;
+    write_atomic_file(path, bytes)
+}
+
 /// Runs multi-pair NISAR L2 GSLC SBAS interferometry with cooperative cancellation.
 pub fn run_nisar_gslc_sbas_cancellable(
     req: &NisarGslcSbasRequest,
@@ -2116,56 +2233,8 @@ pub fn run_nisar_gslc_sbas_cancellable(
         let fp: String = h16[..16].iter().map(|b| format!("{b:02x}")).collect();
         let marker = format!("{}|{fp}", p.pair_stem);
         let can_resume = req.resume_skip_valid && !req.overwrite;
-        let cached = if can_resume
-            && is_regular_non_symlink_file(&done_p)
-            && fs::read_to_string(&done_p).ok().as_deref() == Some(&marker)
-        {
-            let qc_path = pdir.join(NISAR_GSLC_QC_FILENAME);
-            let qc_opt = is_regular_non_symlink_file(&qc_path)
-                .then(|| fs::read_to_string(&qc_path).ok())
-                .flatten()
-                .and_then(|v| serde_json::from_str::<NisarGslcQcReport>(&v).ok());
-            qc_opt.filter(|qc| {
-                let arts_ok = !qc.artifacts.is_empty()
-                    && qc.artifacts.iter().all(|a| {
-                        verify_artifact_entry(&pdir.join(&a.rel_path), a.bytes, &a.sha256)
-                    });
-                let mp_ok = if mp_on {
-                    let mp_dst = mp_root.join(&p.pair_stem);
-                    let dir_ok = fs::symlink_metadata(&mp_dst)
-                        .map(|md| !md.file_type().is_symlink() && md.file_type().is_dir())
-                        .unwrap_or(false);
-                    let req_mp_files = [
-                        format!("{}_unw_phase_clip.tif", p.pair_stem),
-                        format!("{}_unw_phase_clip.tif.rsc", p.pair_stem),
-                        format!("{}_corr_clip.tif", p.pair_stem),
-                        format!("{}_conncomp_clip.tif", p.pair_stem),
-                        format!("{}_dem_clip.tif", p.pair_stem),
-                        format!("{}_lv_theta_clip.tif", p.pair_stem),
-                        format!("{}_lv_phi_clip.tif", p.pair_stem),
-                        format!("{}_nisar_mintpy_meta.json", p.pair_stem),
-                        format!("{}.txt", p.pair_stem),
-                    ];
-                    dir_ok
-                        && req_mp_files.iter().all(|f| {
-                            let rel = format!("mintpy_compat/{}/{f}", p.pair_stem);
-                            qc.artifacts
-                                .iter()
-                                .find(|a| a.rel_path == rel)
-                                .is_some_and(|a| {
-                                    a.bytes > 0
-                                        && verify_artifact_entry(
-                                            &mp_dst.join(f),
-                                            a.bytes,
-                                            &a.sha256,
-                                        )
-                                })
-                        })
-                } else {
-                    true
-                };
-                arts_ok && mp_ok
-            })
+        let cached = if can_resume {
+            verify_completed_sbas_pair(&pdir, &mp_root, &p.pair_stem, &marker, mp_on)
         } else {
             None
         };
@@ -2194,16 +2263,7 @@ pub fn run_nisar_gslc_sbas_cancellable(
             check_cancelled(cancel)?;
             if let Some(ref mp) = res.mintpy_pair_dir {
                 let dst = mp_root.join(&p.pair_stem);
-                check_no_symlink_ancestors(&dst, "mintpy_ready pair dir")?;
-                let mp_stage = StagingDir::create_sibling(&dst, "nisar_mp")?;
-                for e in fs::read_dir(mp).map_err(ioe("read mp"))?.flatten() {
-                    let src = e.path();
-                    if is_regular_non_symlink_file(&src) {
-                        fs::copy(&src, mp_stage.path().join(e.file_name()))
-                            .map_err(ioe("copy mp"))?;
-                    }
-                }
-                mp_stage.commit_to(&dst, true)?;
+                stage_mintpy_pair_atomic(mp, &dst)?;
             }
             write_atomic_file(&done_p, marker.as_bytes())?;
             done_n += 1;
@@ -3851,6 +3911,166 @@ mod tests {
         let parsed_v1: NisarGslcQcReport = serde_json::from_value(v1_val).unwrap();
         assert!(!parsed_v1.streaming_mode);
         assert_eq!(parsed_v1.tile_grid, None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn streaming_checkpoint_invalidates_on_modified_input_data_and_overwrite_true() {
+        use crate::nisar_gslc_stream::InMemoryComplexReader;
+        use crate::tiled_unwrap::{RustMcfTileBackend, TileBounds, TileUnwrapOutput};
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tmp_dir("stream_ckpt_inval");
+        let (w, h) = (128usize, 128usize);
+        let mm = meta(w, h, "2026-01-12T01:23:45Z");
+        let sm = meta(w, h, "2026-01-24T01:23:45Z");
+
+        let make_pair = |slope: f64| -> (Vec<Complex32>, Vec<Complex32>) {
+            let mut s1 = Vec::with_capacity(w * h);
+            let mut s2 = Vec::with_capacity(w * h);
+            for r in 0..h {
+                for c in 0..w {
+                    let p0 = 0.25 * (r as f64) - 0.17 * (c as f64);
+                    let pt = slope * (r as f64) + 0.05 * (c as f64);
+                    s1.push(c32(p0));
+                    s2.push(c32(p0 - pt));
+                }
+            }
+            (s1, s2)
+        };
+
+        struct CancelAfterOneBackend {
+            done: AtomicUsize,
+            cancel: AtomicBool,
+        }
+        impl TiledUnwrapperBackend for CancelAfterOneBackend {
+            fn backend_id(&self) -> &'static str {
+                "rust_mcf_tile"
+            }
+            fn unwrap_tile(
+                &self,
+                tile: &TileBounds,
+                wrapped_phase: &[f32],
+                coherence: &[f32],
+                wavelength_m: f64,
+                cfg: &UnwrapConfig,
+            ) -> Res<TileUnwrapOutput> {
+                let res = RustMcfTileBackend.unwrap_tile(
+                    tile,
+                    wrapped_phase,
+                    coherence,
+                    wavelength_m,
+                    cfg,
+                )?;
+                if self.done.fetch_add(1, Ordering::SeqCst) + 1 >= 1 {
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(res)
+            }
+        }
+
+        let (m1, s1) = make_pair(0.08);
+        let (m2, s2) = make_pair(-0.08); // Same grid + timestamps, opposite ramp!
+        let out_dir = tmp.join("out_inval");
+        let mut tiled = TiledUnwrapConfig::for_small_grid_test(64, 16);
+        tiled.ram_budget_mb = 512; // 1 worker
+        tiled.unwrap.min_component_pixels = 32;
+        tiled.resume_skip_valid = true;
+
+        // 1. Seed a partial checkpoint under `out_dir/.tile_checkpoints` from Run 1 (`slope = +0.08`).
+        let cancel_b = CancelAfterOneBackend {
+            done: AtomicUsize::new(0),
+            cancel: AtomicBool::new(false),
+        };
+        let params_r1 = NisarGslcStreamingParams {
+            output_dir: out_dir.clone(),
+            protected_inputs: vec![],
+            multilook_x: 1,
+            multilook_y: 1,
+            coherence_window: [5, 5],
+            goldstein: GoldsteinConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            tiled_unwrap: tiled.clone(),
+            export_mintpy_compat: false,
+            overwrite: false,
+            target_window: None,
+            tiff_options: StreamingTiffOptions::default(),
+            overlap_ratio_override: None,
+        };
+        let mut r_m1 = InMemoryComplexReader::new(mm.clone(), &m1).unwrap();
+        let mut r_s1 = InMemoryComplexReader::new(sm.clone(), &s1).unwrap();
+        let err = run_nisar_gslc_pair_streaming_with_readers(
+            &mut r_m1,
+            &mut r_s1,
+            &params_r1,
+            &cancel_b,
+            None,
+            Some(&cancel_b.cancel),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("NISAR_GSLC_CANCELLED"));
+        assert!(out_dir.join(TILE_CHECKPOINT_DIR_NAME).is_dir());
+
+        // 2. Run 2 uses MODIFIED complex data (`slope = -0.08`) with identical metadata & `overwrite=false`:
+        //    Stage-1 raster SHA-256 differs, so ZERO stale checkpoints may be reused!
+        let mut r_m2 = InMemoryComplexReader::new(mm.clone(), &m2).unwrap();
+        let mut r_s2 = InMemoryComplexReader::new(sm.clone(), &s2).unwrap();
+        let res_mod = run_nisar_gslc_pair_streaming_with_readers(
+            &mut r_m2,
+            &mut r_s2,
+            &params_r1,
+            &RustMcfTileBackend,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            res_mod.qc_report.tiles_resumed, 0,
+            "modified complex data must invalidate stale checkpoints"
+        );
+        assert!(res_mod.qc_report.unwrap_qc.re_wrapped_rmse_rad < 1e-6);
+
+        // 3. Re-seed a partial checkpoint from Run 1 (`slope = +0.08`), then run IDENTICAL inputs
+        //    with `overwrite: true`: stale checkpoints MUST be purged and `tiles_resumed == 0`!
+        let out_ov = tmp.join("out_overwrite");
+        let cancel_b2 = CancelAfterOneBackend {
+            done: AtomicUsize::new(0),
+            cancel: AtomicBool::new(false),
+        };
+        let mut params_ov = params_r1.clone();
+        params_ov.output_dir = out_ov.clone();
+        let mut r_m1a = InMemoryComplexReader::new(mm.clone(), &m1).unwrap();
+        let mut r_s1a = InMemoryComplexReader::new(sm.clone(), &s1).unwrap();
+        let _ = run_nisar_gslc_pair_streaming_with_readers(
+            &mut r_m1a,
+            &mut r_s1a,
+            &params_ov,
+            &cancel_b2,
+            None,
+            Some(&cancel_b2.cancel),
+        )
+        .unwrap_err();
+        assert!(out_ov.join(TILE_CHECKPOINT_DIR_NAME).is_dir());
+
+        params_ov.overwrite = true;
+        let mut r_m1b = InMemoryComplexReader::new(mm, &m1).unwrap();
+        let mut r_s1b = InMemoryComplexReader::new(sm, &s1).unwrap();
+        let res_ov = run_nisar_gslc_pair_streaming_with_readers(
+            &mut r_m1b,
+            &mut r_s1b,
+            &params_ov,
+            &RustMcfTileBackend,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            res_ov.qc_report.tiles_resumed, 0,
+            "overwrite=true must purge stale checkpoints and skip resume"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

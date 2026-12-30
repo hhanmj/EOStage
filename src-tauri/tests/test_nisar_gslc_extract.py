@@ -1046,6 +1046,73 @@ class NisarGslcStreamStripsTests(unittest.TestCase):
             err_payload = json.loads(proc_sym.stderr.decode("utf-8").strip())
             self.assertEqual(err_payload["error_code"], "NISAR_GSLC_INVALID_AOI")
 
+    @unittest.skipUnless(HAS_H5PY_NUMPY, "h5py and numpy are required for HDF5 1D FillValue test")
+    def test_extract_and_stream_mask_1d_shape1_compound_fill_value_under_numpy2(self) -> None:
+        """Regression test for F-05: 1-element shape=(1,) compound _FillValue under NumPy 2.x."""
+        with tempfile.TemporaryDirectory() as tmp:
+            h5_path = Path(tmp) / "gslc_1d_fv.h5"
+            w, h = 24, 16
+            compound_dt = np.dtype([("r", "<f4"), ("i", "<f4")])
+            arr = np.zeros((h, w), dtype=compound_dt)
+            arr["r"] = 2.0
+            arr["i"] = -1.0
+            arr[3, 5]["r"] = -9999.0
+            arr[3, 5]["i"] = -9999.0
+            # Explicit 1D shape=(1,) compound _FillValue attribute (common in ISCE3/netCDF4 HDF5).
+            fv_1d = np.array([(-9999.0, -9999.0)], dtype=compound_dt)
+            self.assertEqual(fv_1d.shape, (1,))
+            _write_synthetic_gslc_h5(
+                h5_path, width=w, height=h, pol_data={"HH": arr}, fill_value=fv_1d
+            )
+
+            # 1. Verify stream-strips masks (-9999, -9999) to (NaN, NaN).
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--mode",
+                    "stream-strips",
+                    "--input",
+                    str(h5_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", errors="replace"))
+            _meta, strips, _eof = self._parse_stream_bytes(proc.stdout)
+            got = np.frombuffer(b"".join(p for _, _, _, p in strips), dtype=np.dtype("<c8")).reshape(
+                (h, w)
+            )
+            self.assertTrue(np.isnan(got[3, 5].real) and np.isnan(got[3, 5].imag))
+            self.assertEqual(complex(got[0, 0]), complex(2.0, -1.0))
+
+            # 2. Verify extract mode also masks (-9999, -9999) to (NaN, NaN).
+            out_dir = Path(tmp) / "out_extract"
+            rc, out = _run_cli(
+                [
+                    "--mode",
+                    "extract",
+                    "--input",
+                    str(h5_path),
+                    "--frequency",
+                    "A",
+                    "--polarization",
+                    "HH",
+                    "--output-dir",
+                    str(out_dir),
+                ]
+            )
+            self.assertEqual(rc, 0, msg=str(out))
+            got_ext = np.frombuffer(
+                (out_dir / "complex_f32.bin").read_bytes(), dtype=np.dtype("<c8")
+            ).reshape((h, w))
+            self.assertTrue(np.isnan(got_ext[3, 5].real) and np.isnan(got_ext[3, 5].imag))
+            self.assertEqual(complex(got_ext[0, 0]), complex(2.0, -1.0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::atomic_io::compute_file_artifact;
 use crate::error::BurstL2Error;
+use crate::mcf::MCF_FALLBACK_WARNING;
 use crate::nisar_gslc::{check_no_symlink_ancestors, utm_to_wgs84, GslcOverlapWindow};
 use crate::tiff_out::{
     ProjectedGeoTiffReader, StreamingProjectedGeoTiffWriter, StreamingTiffOptions,
@@ -466,6 +468,35 @@ pub struct TileCheckpointManifest {
     #[serde(default)]
     pub valid_2x2_cells: u64,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+/// Computes a deterministic SHA-256 tile-checkpoint fingerprint binding input raster
+/// digests (`phase_sha256`, `coherence_sha256`), the full [`TiledUnwrapConfig`]
+/// (including all seam-stitching thresholds), the backend ID, and caller metadata.
+pub fn compute_effective_tile_fingerprint(
+    base_fingerprint: &str,
+    phase_sha256: &str,
+    coherence_sha256: &str,
+    cfg: &TiledUnwrapConfig,
+    backend_id: &str,
+) -> Result<String, BurstL2Error> {
+    let mut cfg_for_hash = cfg.clone();
+    // `resume_skip_valid` and `ram_budget_mb` do not alter tile mathematical outputs.
+    cfg_for_hash.resume_skip_valid = true;
+    cfg_for_hash.ram_budget_mb = DEFAULT_RAM_BUDGET_MB;
+    let cfg_json = serde_json::to_string(&cfg_for_hash)
+        .map_err(|e| inv(format!("serialize tiled cfg: {e}")))?;
+    let raw = format!(
+        "tile_ckpt_v2|base={base_fingerprint}|phase={phase_sha256}|coh={coherence_sha256}|backend={backend_id}|cfg={cfg_json}"
+    );
+    Ok(sha256_hex(raw.as_bytes()))
+}
+
+/// Computes the SHA-256 hex digest of an on-disk regular file.
+pub fn hash_file_sha256(path: &Path) -> Result<String, BurstL2Error> {
+    Ok(compute_file_artifact(path, "")?.sha256)
 }
 
 /// Paths for a tile's three checkpoint files.
@@ -644,6 +675,7 @@ fn save_tile_checkpoint(
         residue_count: out.residue_count,
         valid_2x2_cells: out.valid_2x2_cells,
         elapsed_ms,
+        warning: out.warning.clone(),
     };
     let done_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| inv(e.to_string()))?;
     write_atomic_synced(&paths.done_json, &done_bytes)?;
@@ -1187,9 +1219,10 @@ pub fn run_tiled_unwrap_to_geotiffs(
                         validate_tile_checkpoint(checkpoint_dir, tile, config_fingerprint_sha256)?
                     {
                         resumed_counter.fetch_add(1, Ordering::Relaxed);
+                        let restored_warning = existing.warning.clone();
                         return Ok(TileRunMeta {
                             manifest: existing,
-                            warning: None,
+                            warning: restored_warning,
                         });
                     }
                 }
@@ -1229,18 +1262,28 @@ pub fn run_tiled_unwrap_to_geotiffs(
     for tm in &tile_metas {
         total_residues = total_residues.saturating_add(tm.manifest.residue_count);
         total_valid_2x2 = total_valid_2x2.saturating_add(tm.manifest.valid_2x2_cells);
-        if let Some(ref w) = tm.warning {
+        if tm.warning.as_deref() == Some(MCF_FALLBACK_WARNING)
+            || (cfg.unwrap.method == UnwrapMethod::Mcf
+                && tm.manifest.unwrapper_used == "rust_quality_guided_flood_fill")
+        {
             any_qgff_fallback = true;
+        }
+        if let Some(ref w) = tm.warning {
             if !warnings.contains(w) {
                 warnings.push(w.clone());
             }
         }
     }
+    if any_qgff_fallback && !warnings.iter().any(|w| w == MCF_FALLBACK_WARNING) {
+        warnings.push(MCF_FALLBACK_WARNING.to_string());
+    }
 
-    // Stage 3a: Extract overlap seam edges directly from checkpoints + coherence GeoTIFF.
+    // Stage 3a: Extract strictly primary (u_cc == 1 && v_cc == 1) seam edges AND
+    // per-component overlap links for globally unique secondary `conncomp` reconciliation.
     check_cancelled(cancel)?;
     let mut coh_reader = ProjectedGeoTiffReader::open(coherence_utm_tif)?;
     let mut seam_edges: Vec<SeamEdge> = Vec::new();
+    let mut comp_links: Vec<ComponentSeamLink> = Vec::new();
     for tr in 0..n_ty {
         for tc in 0..n_tx {
             let u = tr * n_tx + tc;
@@ -1249,7 +1292,7 @@ pub fn run_tiled_unwrap_to_geotiffs(
             if tc + 1 < n_tx {
                 let v = tr * n_tx + (tc + 1);
                 let tv = &tiles[v];
-                if let Some(edge) = extract_overlap_seam_edge(
+                let ext = extract_overlap_seam_and_links(
                     checkpoint_dir,
                     &mut coh_reader,
                     tu,
@@ -1259,15 +1302,17 @@ pub fn run_tiled_unwrap_to_geotiffs(
                     tv.pad_c0,
                     tu.pad_c1,
                     cfg,
-                )? {
+                )?;
+                if let Some(edge) = ext.primary_seam {
                     seam_edges.push(edge);
                 }
+                comp_links.extend(ext.component_links);
             }
             // Bottom neighbor (tr + 1, tc)
             if tr + 1 < n_ty {
                 let v = (tr + 1) * n_tx + tc;
                 let tv = &tiles[v];
-                if let Some(edge) = extract_overlap_seam_edge(
+                let ext = extract_overlap_seam_and_links(
                     checkpoint_dir,
                     &mut coh_reader,
                     tu,
@@ -1277,9 +1322,11 @@ pub fn run_tiled_unwrap_to_geotiffs(
                     tu.core_c0,
                     tu.core_c1,
                     cfg,
-                )? {
+                )?;
+                if let Some(edge) = ext.primary_seam {
                     seam_edges.push(edge);
                 }
+                comp_links.extend(ext.component_links);
             }
         }
     }
@@ -1294,9 +1341,15 @@ pub fn run_tiled_unwrap_to_geotiffs(
         height,
     )?;
 
-    // Solve global integer 2*pi cycle offsets & cycle-closure audit.
+    // Solve global integer 2*pi cycle offsets & cycle-closure audit strictly on primary seams.
     let seam_sol = solve_seam_graph(n_tiles, root_tile, &seam_edges);
     warnings.extend(seam_sol.warnings.clone());
+
+    // Build globally unique non-colliding `conncomp` labels + per-component cycle shifts
+    // across `(tile_id, local_cc)` so disconnected islands never merge into `out_cc = 1`
+    // and unrelated islands across distinct tiles never collide on `out_cc = 2`.
+    let global_cc =
+        build_global_component_map(checkpoint_dir, &tiles, root_tile, &seam_sol, &comp_links)?;
 
     let mut phase_reader = ProjectedGeoTiffReader::open(phase_utm_tif)?;
     let ref_wrap_val = phase_reader
@@ -1367,7 +1420,6 @@ pub fn run_tiled_unwrap_to_geotiffs(
     let mut los_sum = 0.0f64;
     let mut los_min = f64::INFINITY;
     let mut los_max = f64::NEG_INFINITY;
-    let mut max_cc_seen = 0u8;
     let mut seam_max_phase_jump_rad = 0.0f64;
 
     // Keep previous bottom row of tile-row `tr - 1` (just 1 row = O(W)) to audit horizontal seams.
@@ -1420,9 +1472,6 @@ pub fn run_tiled_unwrap_to_geotiffs(
                 let lc0 = t.core_c0 - t.pad_c0;
                 let cw = t.core_width();
                 let pw = t.pad_width();
-                let k_shift = TWO_PI * (seam_sol.tile_cycle_offsets[tid] as f64);
-                let in_root_comp = seam_sol.tile_component_ids[tid] == 0;
-                let comp_extra = (seam_sol.tile_component_ids[tid].min(250)) as u8;
 
                 let unw_off = ((lr as u64) * (pw as u64) + (lc0 as u64)) * 4;
                 unw_files[tc]
@@ -1454,21 +1503,16 @@ pub fn run_tiled_unwrap_to_geotiffs(
                     if cc == 0 || !phi_local.is_finite() {
                         continue;
                     }
+                    let out_cc = global_cc.label_for(tid, cc);
+                    if out_cc == 0 {
+                        continue;
+                    }
+                    let k_shift = TWO_PI * (global_cc.cycle_offset_for(tid, cc) as f64);
                     let u_f64 = (phi_local as f64) + k_shift - phi_global_ref;
                     let los_f64 = phase_to_los_mm(u_f64, wavelength_m);
                     row_unw[gc] = u_f64 as f32;
                     row_los[gc] = los_f64 as f32;
-                    let out_cc = if cc == 1 && in_root_comp {
-                        1u8
-                    } else if in_root_comp {
-                        cc
-                    } else {
-                        cc.saturating_add(comp_extra).clamp(2, 255)
-                    };
                     row_cc[gc] = out_cc;
-                    if out_cc > max_cc_seen {
-                        max_cc_seen = out_cc;
-                    }
                     unw_valid_count += 1;
                     if out_cc == 1 {
                         main_comp_count += 1;
@@ -1599,10 +1643,14 @@ pub fn run_tiled_unwrap_to_geotiffs(
     } else {
         cfg.unwrap.method
     };
-    let unwrapper_name = tile_metas
-        .first()
-        .map(|tm| tm.manifest.unwrapper_used.clone())
-        .unwrap_or_else(|| backend.backend_id().to_string());
+    let unwrapper_name = if any_qgff_fallback {
+        "rust_quality_guided_flood_fill".to_string()
+    } else {
+        tile_metas
+            .first()
+            .map(|tm| tm.manifest.unwrapper_used.clone())
+            .unwrap_or_else(|| backend.backend_id().to_string())
+    };
 
     let unwrap_qc = UnwrapQcReport {
         unwrapper: unwrapper_name,
@@ -1610,7 +1658,7 @@ pub fn run_tiled_unwrap_to_geotiffs(
         unwrapped_valid_ratio,
         residue_count: total_residues,
         residue_density,
-        connected_components: max_cc_seen as usize,
+        connected_components: global_cc.distinct_components,
         main_component_ratio,
         re_wrapped_rmse_rad,
         reference_pixel: ref_pixel,
@@ -1647,8 +1695,235 @@ pub fn run_tiled_unwrap_to_geotiffs(
     })
 }
 
+/// Overlap link between two non-primary or cross-labeled local connected components
+/// `(tile_u, u_cc)` and `(tile_v, v_cc)` across an adjacent tile overlap strip.
+#[derive(Debug, Clone)]
+struct ComponentSeamLink {
+    u_key: (usize, u8),
+    v_key: (usize, u8),
+    k_u_to_v: i64,
+    weight: f64,
+}
+
+struct OverlapExtraction {
+    primary_seam: Option<SeamEdge>,
+    component_links: Vec<ComponentSeamLink>,
+}
+
+struct GlobalComponentMap {
+    labels: BTreeMap<(usize, u8), u8>,
+    cycle_offsets: BTreeMap<(usize, u8), i64>,
+    distinct_components: usize,
+}
+
+impl GlobalComponentMap {
+    fn label_for(&self, tile_id: usize, local_cc: u8) -> u8 {
+        self.labels.get(&(tile_id, local_cc)).copied().unwrap_or(0)
+    }
+
+    fn cycle_offset_for(&self, tile_id: usize, local_cc: u8) -> i64 {
+        self.cycle_offsets
+            .get(&(tile_id, local_cc))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// Builds globally unique `conncomp` labels (`1..=255`) and exact per-component `2*pi`
+/// integer shifts across `(tile_id, local_cc)` pairs.
+///
+/// Guarantees:
+/// 1. Only tiles connected to `root_tile` via strictly primary (`u_cc == 1 && v_cc == 1`)
+///    seams receive global `out_cc = 1`.
+/// 2. Secondary islands spanning a tile seam (e.g., `(tile 0, cc = 2)` overlapping
+///    `(tile 1, cc = 1)` where tile 1 is disconnected from the mainland) are stitched into
+///    one shared non-`1` component ID with continuous integer `2*pi` offset.
+/// 3. Unrelated disconnected islands in different tiles receive distinct global IDs
+///    (never colliding on `2`, clamping >255 to `255`), and `distinct_components` reports
+///    the true count of distinct global components present in tile cores.
+fn build_global_component_map(
+    ckpt_dir: &Path,
+    tiles: &[TileBounds],
+    root_tile: usize,
+    seam_sol: &SeamSolveResult,
+    comp_links: &[ComponentSeamLink],
+) -> Result<GlobalComponentMap, BurstL2Error> {
+    let mut core_counts: BTreeMap<(usize, u8), u64> = BTreeMap::new();
+    for t in tiles {
+        let paths = tile_checkpoint_paths(ckpt_dir, t.tr, t.tc);
+        let lr0 = t.core_r0 - t.pad_r0;
+        let lr1 = t.core_r1 - t.pad_r0;
+        let lc0 = t.core_c0 - t.pad_c0;
+        let lc1 = t.core_c1 - t.pad_c0;
+        let core_cc = read_tile_u8_subrect(&paths.cc_bin, t.pad_width(), lr0, lr1, lc0, lc1)?;
+        for &cc in &core_cc {
+            if cc > 0 {
+                *core_counts.entry((t.tile_id, cc)).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut key_to_idx: BTreeMap<(usize, u8), usize> = BTreeMap::new();
+    let mut idx_to_key: Vec<(usize, u8)> = Vec::new();
+    let mut intern = |k: (usize, u8)| -> usize {
+        if let Some(&id) = key_to_idx.get(&k) {
+            id
+        } else {
+            let id = idx_to_key.len();
+            key_to_idx.insert(k, id);
+            idx_to_key.push(k);
+            id
+        }
+    };
+
+    for &k in core_counts.keys() {
+        intern(k);
+    }
+    for link in comp_links {
+        intern(link.u_key);
+        intern(link.v_key);
+    }
+    for t in tiles {
+        if seam_sol.tile_component_ids.get(t.tile_id).copied() == Some(0)
+            && core_counts.contains_key(&(t.tile_id, 1))
+        {
+            intern((t.tile_id, 1));
+        }
+    }
+    let root_primary_key = (root_tile, 1u8);
+    let root_primary_idx = key_to_idx.get(&root_primary_key).copied();
+
+    let n_nodes = idx_to_key.len();
+    let mut uf = UnionFind::new(n_nodes);
+
+    // 1. Identify strictly primary root-connected `(tile_id, 1)` nodes.
+    let mut is_root_primary_node = vec![false; n_nodes];
+    if let Some(root_idx) = root_primary_idx {
+        is_root_primary_node[root_idx] = true;
+        for t in tiles {
+            if seam_sol.tile_component_ids.get(t.tile_id).copied() == Some(0) {
+                if let Some(&ni) = key_to_idx.get(&(t.tile_id, 1)) {
+                    uf.union(root_idx, ni);
+                    is_root_primary_node[ni] = true;
+                }
+            }
+        }
+    }
+
+    // 2. Union secondary / non-root components connected across overlap strips via Kruskal MWST,
+    //    strictly prohibiting any merge into the root primary mainland component!
+    let mut link_order: Vec<usize> = (0..comp_links.len()).collect();
+    link_order.sort_by(|&a, &b| {
+        comp_links[b]
+            .weight
+            .total_cmp(&comp_links[a].weight)
+            .then_with(|| comp_links[a].u_key.cmp(&comp_links[b].u_key))
+            .then_with(|| comp_links[a].v_key.cmp(&comp_links[b].v_key))
+    });
+    let mut sec_tree_adj: Vec<Vec<(usize, i64)>> = vec![Vec::new(); n_nodes];
+    for &li in &link_order {
+        let link = &comp_links[li];
+        let (Some(&ui), Some(&vi)) = (key_to_idx.get(&link.u_key), key_to_idx.get(&link.v_key))
+        else {
+            continue;
+        };
+        if is_root_primary_node[ui] || is_root_primary_node[vi] {
+            continue;
+        }
+        if uf.union(ui, vi) {
+            sec_tree_adj[ui].push((vi, link.k_u_to_v));
+            sec_tree_adj[vi].push((ui, -link.k_u_to_v));
+        }
+    }
+
+    // 3. Group all core-present nodes by their Union-Find representative.
+    let root_rep = root_primary_idx.map(|ri| uf.find(ri));
+    let mut group_members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut group_core_px: BTreeMap<usize, u64> = BTreeMap::new();
+    for (idx, &key) in idx_to_key.iter().enumerate() {
+        let rep = uf.find(idx);
+        group_members.entry(rep).or_default().push(idx);
+        if let Some(&cnt) = core_counts.get(&key) {
+            *group_core_px.entry(rep).or_insert(0) += cnt;
+        }
+    }
+
+    let mut non_root_groups: Vec<(usize, u64, (usize, u8))> = Vec::new();
+    for (&rep, &px) in &group_core_px {
+        if px == 0 || Some(rep) == root_rep {
+            continue;
+        }
+        let min_key = group_members
+            .get(&rep)
+            .and_then(|m| m.iter().map(|&i| idx_to_key[i]).min())
+            .unwrap_or((usize::MAX, u8::MAX));
+        non_root_groups.push((rep, px, min_key));
+    }
+    non_root_groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+
+    let mut labels: BTreeMap<(usize, u8), u8> = BTreeMap::new();
+    let mut cycle_offsets: BTreeMap<(usize, u8), i64> = BTreeMap::new();
+    let mut distinct_components = 0usize;
+
+    // Assign global label `1` and exact primary MWST/L1 cycle shifts to root primary group.
+    if let Some(rrep) = root_rep {
+        if group_core_px.get(&rrep).copied().unwrap_or(0) > 0 {
+            distinct_components += 1;
+            if let Some(members) = group_members.get(&rrep) {
+                for &mi in members {
+                    let key = idx_to_key[mi];
+                    labels.insert(key, 1u8);
+                    let k_off = seam_sol.tile_cycle_offsets.get(key.0).copied().unwrap_or(0);
+                    cycle_offsets.insert(key, k_off);
+                }
+            }
+        }
+    }
+
+    // Assign globally unique labels `2..=255` and BFS-propagated exact 2*pi shifts to each
+    // secondary / disconnected component equivalence class.
+    for (rank, (rep, _px, _min_key)) in non_root_groups.into_iter().enumerate() {
+        distinct_components += 1;
+        let label = (rank + 2).min(255) as u8;
+        let Some(members) = group_members.get(&rep) else {
+            continue;
+        };
+        let mut sorted_members = members.clone();
+        sorted_members.sort_by_key(|&i| idx_to_key[i]);
+        let mut visited = BTreeMap::new();
+        for &anchor in &sorted_members {
+            if visited.contains_key(&anchor) {
+                continue;
+            }
+            visited.insert(anchor, 0i64);
+            let mut q = VecDeque::new();
+            q.push_back(anchor);
+            while let Some(u) = q.pop_front() {
+                let ku = visited.get(&u).copied().unwrap_or(0);
+                for &(v, k_uv) in &sec_tree_adj[u] {
+                    if let std::collections::btree_map::Entry::Vacant(e) = visited.entry(v) {
+                        e.insert(ku.saturating_add(k_uv));
+                        q.push_back(v);
+                    }
+                }
+            }
+        }
+        for (&mi, &k_off) in &visited {
+            let key = idx_to_key[mi];
+            labels.insert(key, label);
+            cycle_offsets.insert(key, k_off);
+        }
+    }
+
+    Ok(GlobalComponentMap {
+        labels,
+        cycle_offsets,
+        distinct_components,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-fn extract_overlap_seam_edge(
+fn extract_overlap_seam_and_links(
     ckpt_dir: &Path,
     coh_reader: &mut ProjectedGeoTiffReader,
     tu: &TileBounds,
@@ -1658,9 +1933,12 @@ fn extract_overlap_seam_edge(
     ov_c0: usize,
     ov_c1: usize,
     cfg: &TiledUnwrapConfig,
-) -> Result<Option<SeamEdge>, BurstL2Error> {
+) -> Result<OverlapExtraction, BurstL2Error> {
     if ov_r0 >= ov_r1 || ov_c0 >= ov_c1 {
-        return Ok(None);
+        return Ok(OverlapExtraction {
+            primary_seam: None,
+            component_links: Vec::new(),
+        });
     }
     let pu = tile_checkpoint_paths(ckpt_dir, tu.tr, tu.tc);
     let pv = tile_checkpoint_paths(ckpt_dir, tv.tr, tv.tc);
@@ -1698,8 +1976,9 @@ fn extract_overlap_seam_edge(
     )?;
     let coh = coh_reader.read_f32_window(ov_r0, ov_r1, ov_c0, ov_c1)?;
 
+    // Strictly separate primary `(1, 1)` seam observations from non-primary `(u_cc, v_cc)` pairs.
     let mut primary_obs: Vec<(f64, f64)> = Vec::new();
-    let mut fallback_obs: Vec<(f64, f64)> = Vec::new();
+    let mut secondary_obs: BTreeMap<(u8, u8), Vec<(f64, f64)>> = BTreeMap::new();
     for i in 0..coh.len() {
         let g = coh[i] as f64;
         if !g.is_finite() || g < cfg.seam_coherence_min {
@@ -1710,65 +1989,92 @@ fn extract_overlap_seam_edge(
         if !phi_u.is_finite() || !phi_v.is_finite() {
             continue;
         }
+        let uc = u_cc[i];
+        let vc = v_cc[i];
+        if uc == 0 || vc == 0 {
+            continue;
+        }
         let delta = (phi_u as f64) - (phi_v as f64);
         let w = (g * g).max(1e-6);
-        if u_cc[i] == 1 && v_cc[i] == 1 {
+        if uc == 1 && vc == 1 {
             primary_obs.push((delta, w));
-        } else if u_cc[i] > 0 && v_cc[i] > 0 {
-            fallback_obs.push((delta, w));
+        } else {
+            secondary_obs.entry((uc, vc)).or_default().push((delta, w));
         }
     }
 
-    let (obs, used_fallback) = if !primary_obs.is_empty() {
-        (primary_obs, false)
-    } else if !fallback_obs.is_empty() {
-        (fallback_obs, true)
+    let primary_seam = if let Some(med_delta) = weighted_median_f64(primary_obs.clone()) {
+        let k_u_to_v = (med_delta / TWO_PI).round() as i64;
+        let target_shift = (k_u_to_v as f64) * TWO_PI;
+        let mut inlier_count = 0usize;
+        let mut w_raw = 0.0f64;
+        let mut residuals: Vec<(f64, f64)> = Vec::with_capacity(primary_obs.len());
+        for &(delta, w) in &primary_obs {
+            let r = (delta - target_shift).abs();
+            residuals.push((r, w));
+            if r < cfg.seam_inlier_threshold_rad {
+                inlier_count += 1;
+                w_raw += w;
+            }
+        }
+        let total_obs = primary_obs.len();
+        let inlier_fraction = (inlier_count as f64) / (total_obs.max(1) as f64);
+        let strong = inlier_count >= cfg.seam_min_inlier_count
+            && inlier_fraction >= cfg.seam_min_inlier_fraction;
+        let weight = if strong {
+            w_raw.max(1e-6)
+        } else {
+            (w_raw * 1e-3).max(1e-9)
+        };
+        let median_residual_rad = weighted_median_f64(residuals).unwrap_or(0.0);
+        Some(SeamEdge {
+            u: tu.tile_id,
+            v: tv.tile_id,
+            u_tile: [tu.tr, tu.tc],
+            v_tile: [tv.tr, tv.tc],
+            k_u_to_v,
+            weight,
+            inlier_count,
+            total_obs,
+            inlier_fraction,
+            strong,
+            median_residual_rad,
+        })
     } else {
-        return Ok(None);
+        None
     };
 
-    let Some(med_delta) = weighted_median_f64(obs.clone()) else {
-        return Ok(None);
-    };
-    let k_u_to_v = (med_delta / TWO_PI).round() as i64;
-    let target_shift = (k_u_to_v as f64) * TWO_PI;
-
-    let mut inlier_count = 0usize;
-    let mut w_raw = 0.0f64;
-    let mut residuals: Vec<(f64, f64)> = Vec::with_capacity(obs.len());
-    for &(delta, w) in &obs {
-        let r = (delta - target_shift).abs();
-        residuals.push((r, w));
-        if r < cfg.seam_inlier_threshold_rad {
-            inlier_count += 1;
-            w_raw += w;
+    let min_sec_inliers = cfg.seam_min_inlier_count.clamp(4, 16);
+    let mut component_links = Vec::new();
+    for ((uc, vc), obs) in secondary_obs {
+        let Some(med_delta) = weighted_median_f64(obs.clone()) else {
+            continue;
+        };
+        let k_u_to_v = (med_delta / TWO_PI).round() as i64;
+        let target_shift = (k_u_to_v as f64) * TWO_PI;
+        let mut inlier_count = 0usize;
+        let mut w_raw = 0.0f64;
+        for &(delta, w) in &obs {
+            if (delta - target_shift).abs() < cfg.seam_inlier_threshold_rad {
+                inlier_count += 1;
+                w_raw += w;
+            }
+        }
+        let inlier_fraction = (inlier_count as f64) / (obs.len().max(1) as f64);
+        if inlier_count >= min_sec_inliers && inlier_fraction >= cfg.seam_min_inlier_fraction {
+            component_links.push(ComponentSeamLink {
+                u_key: (tu.tile_id, uc),
+                v_key: (tv.tile_id, vc),
+                k_u_to_v,
+                weight: w_raw.max(1e-6),
+            });
         }
     }
-    let total_obs = obs.len();
-    let inlier_fraction = (inlier_count as f64) / (total_obs.max(1) as f64);
-    let strong = !used_fallback
-        && inlier_count >= cfg.seam_min_inlier_count
-        && inlier_fraction >= cfg.seam_min_inlier_fraction;
-    let weight = if strong {
-        w_raw.max(1e-6)
-    } else {
-        (w_raw * 1e-3).max(1e-9)
-    };
-    let median_residual_rad = weighted_median_f64(residuals).unwrap_or(0.0);
 
-    Ok(Some(SeamEdge {
-        u: tu.tile_id,
-        v: tv.tile_id,
-        u_tile: [tu.tr, tu.tc],
-        v_tile: [tv.tr, tv.tc],
-        k_u_to_v,
-        weight,
-        inlier_count,
-        total_obs,
-        inlier_fraction,
-        strong,
-        median_residual_rad,
-    }))
+    Ok(OverlapExtraction {
+        primary_seam,
+        component_links,
+    })
 }
 
 fn select_global_reference_pixel(
@@ -2229,6 +2535,247 @@ mod tests {
         assert_eq!(summary.seam_closure_residuals, 0);
         assert!(summary.unwrap_qc.re_wrapped_rmse_rad < 1e-6);
         assert!(!ckpt_dir.exists(), "checkpoint dir cleaned after commit");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn coastal_mainland_offshore_island_and_distant_island_never_merge_or_collide() {
+        let tmp = tmp_dir("coastal_islands");
+        let (w, h) = (128usize, 128usize);
+        let mut wph = vec![f32::NAN; w * h];
+        let mut coh = vec![0.05f32; w * h];
+
+        for r in 0..h {
+            for c in 0..w {
+                let idx = r * w + c;
+                // 1. Coastal mainland spanning tile [0,0] and tile [1,0] (r=2..120, c=2..36).
+                if (2..120).contains(&r) && (2..36).contains(&c) {
+                    wph[idx] = wrap_principal(0.02 * (r as f64) + 0.01 * (c as f64)) as f32;
+                    coh[idx] = 0.95;
+                }
+                // 2. Offshore island straddling tile [0,0] (local cc=2) and tile [0,1] (local cc=1),
+                //    separated from mainland by water channel c=36..52.
+                if (10..48).contains(&r) && (52..118).contains(&c) {
+                    wph[idx] = wrap_principal(0.04 * (c as f64)) as f32;
+                    coh[idx] = 0.90;
+                }
+                // 3. Distant southern island strictly inside tile [1,0] (local cc=2).
+                if (84..120).contains(&r) && (42..60).contains(&c) {
+                    wph[idx] = wrap_principal(-0.03 * (r as f64)) as f32;
+                    coh[idx] = 0.85;
+                }
+                // 4. Separate southeastern island strictly inside tile [1,1] (local cc=1).
+                if (84..120).contains(&r) && (80..120).contains(&c) {
+                    wph[idx] = wrap_principal(0.05 * (r as f64)) as f32;
+                    coh[idx] = 0.85;
+                }
+            }
+        }
+
+        let phase_tif = tmp.join("wrapped.tif");
+        let coh_tif = tmp.join("coh.tif");
+        write_projected_float32_geotiff(
+            &phase_tif,
+            w,
+            h,
+            &wph,
+            32_645,
+            500_000.0,
+            3_400_000.0,
+            20.0,
+            20.0,
+        )
+        .unwrap();
+        write_projected_float32_geotiff(
+            &coh_tif,
+            w,
+            h,
+            &coh,
+            32_645,
+            500_000.0,
+            3_400_000.0,
+            20.0,
+            20.0,
+        )
+        .unwrap();
+
+        let mut cfg = TiledUnwrapConfig::for_small_grid_test(64, 16);
+        cfg.unwrap.min_component_pixels = 32;
+        cfg.unwrap.reference_pixel = Some([20, 20]); // Anchored on mainland in tile [0, 0]
+        let ckpt_dir = tmp.join(TILE_CHECKPOINT_DIR_NAME);
+        let unw_tif = tmp.join("unw.tif");
+        let los_tif = tmp.join("los.tif");
+        let cc_tif = tmp.join("cc.tif");
+        let summary = run_tiled_unwrap_to_geotiffs(
+            &phase_tif,
+            &coh_tif,
+            dummy_overlap(w, h),
+            [20.0, 20.0],
+            NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
+            &cfg,
+            &RustMcfTileBackend,
+            &ckpt_dir,
+            "fp_coastal",
+            &TiledUnwrapOutputPaths {
+                unwrapped_phase_tif: &unw_tif,
+                los_displacement_tif: &los_tif,
+                conncomp_tif: &cc_tif,
+            },
+            StreamingTiffOptions::default(),
+            true,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(summary.unwrap_qc.connected_components, 4);
+        let mut r_cc = ProjectedGeoTiffReader::open(&cc_tif).unwrap();
+        let cc = r_cc.read_u8_window(0, h, 0, w).unwrap();
+
+        // Mainland pixels across tile [0,0] and tile [1,0] share global label 1.
+        assert_eq!(cc[20 * w + 20], 1);
+        assert_eq!(cc[90 * w + 20], 1);
+
+        // Offshore island western tip (tile [0,0] local cc=2) and eastern body (tile [0,1] local cc=1)
+        // MUST share one non-1 global label and NEVER be merged into mainland out_cc=1!
+        let offshore_west = cc[25 * w + 56];
+        let offshore_east = cc[25 * w + 90];
+        assert!(
+            offshore_west >= 2,
+            "offshore west must not be 1 or 0: {offshore_west}"
+        );
+        assert_eq!(
+            offshore_west, offshore_east,
+            "offshore island must share one stitched global label across tile seam"
+        );
+
+        // Distant southern island (tile [1,0] local cc=2) and southeastern island (tile [1,1] local cc=1)
+        // MUST NOT collide with offshore island or each other!
+        let south_island = cc[100 * w + 50];
+        let se_island = cc[100 * w + 100];
+        assert!(south_island >= 2 && se_island >= 2);
+        assert_ne!(south_island, offshore_west);
+        assert_ne!(se_island, offshore_west);
+        assert_ne!(south_island, se_island);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resumed_partial_mcf_fallback_preserves_warning_and_unwrapper_metadata() {
+        let tmp = tmp_dir("resume_fallback_meta");
+        let (w, h) = (128usize, 64usize);
+        let (_phi_true, wph, coh) = make_synthetic_ramp(w, h);
+        let phase_tif = tmp.join("wrapped.tif");
+        let coh_tif = tmp.join("coh.tif");
+        write_projected_float32_geotiff(
+            &phase_tif,
+            w,
+            h,
+            &wph,
+            32_645,
+            500_000.0,
+            3_400_000.0,
+            20.0,
+            20.0,
+        )
+        .unwrap();
+        write_projected_float32_geotiff(
+            &coh_tif,
+            w,
+            h,
+            &coh,
+            32_645,
+            500_000.0,
+            3_400_000.0,
+            20.0,
+            20.0,
+        )
+        .unwrap();
+
+        struct PartialFallbackBackend;
+        impl TiledUnwrapperBackend for PartialFallbackBackend {
+            fn backend_id(&self) -> &'static str {
+                "rust_mcf_tile"
+            }
+            fn unwrap_tile(
+                &self,
+                tile: &TileBounds,
+                wrapped_phase: &[f32],
+                coherence: &[f32],
+                wavelength_m: f64,
+                cfg: &UnwrapConfig,
+            ) -> Result<TileUnwrapOutput, BurstL2Error> {
+                let mut out = RustMcfTileBackend.unwrap_tile(
+                    tile,
+                    wrapped_phase,
+                    coherence,
+                    wavelength_m,
+                    cfg,
+                )?;
+                // Tile [0,0] stays MCF; tile [0,1] simulates an MCF->QGFF budget fallback.
+                if tile.tc == 1 {
+                    out.unwrapper_used = "rust_quality_guided_flood_fill".to_string();
+                    out.warning = Some(MCF_FALLBACK_WARNING.to_string());
+                }
+                Ok(out)
+            }
+        }
+
+        let mut cfg = TiledUnwrapConfig::for_small_grid_test(64, 16);
+        cfg.unwrap.method = UnwrapMethod::Mcf;
+        cfg.unwrap.min_component_pixels = 32;
+        let ckpt_dir = tmp.join(TILE_CHECKPOINT_DIR_NAME);
+        let out_paths = TiledUnwrapOutputPaths {
+            unwrapped_phase_tif: &tmp.join("unw.tif"),
+            los_displacement_tif: &tmp.join("los.tif"),
+            conncomp_tif: &tmp.join("cc.tif"),
+        };
+
+        // Run 1 (fresh): keep checkpoints to exercise resume.
+        let s1 = run_tiled_unwrap_to_geotiffs(
+            &phase_tif,
+            &coh_tif,
+            dummy_overlap(w, h),
+            [20.0, 20.0],
+            NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
+            &cfg,
+            &PartialFallbackBackend,
+            &ckpt_dir,
+            "fp_fb_v1",
+            &out_paths,
+            StreamingTiffOptions::default(),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(s1.tiles_computed, 2);
+        assert!(s1.warnings.iter().any(|w| w == MCF_FALLBACK_WARNING));
+        assert_eq!(s1.unwrap_qc.unwrap_method, UnwrapMethod::QualityGuided);
+        assert_eq!(s1.unwrap_qc.unwrapper, "rust_quality_guided_flood_fill");
+
+        // Run 2 (full resume): ALL 2 tiles resumed from checkpoints -> warning & unwrapper MUST persist!
+        let s2 = run_tiled_unwrap_to_geotiffs(
+            &phase_tif,
+            &coh_tif,
+            dummy_overlap(w, h),
+            [20.0, 20.0],
+            NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
+            &cfg,
+            &PartialFallbackBackend,
+            &ckpt_dir,
+            "fp_fb_v1",
+            &out_paths,
+            StreamingTiffOptions::default(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(s2.tiles_resumed, 2);
+        assert_eq!(s2.tiles_computed, 0);
+        assert!(s2.warnings.iter().any(|w| w == MCF_FALLBACK_WARNING));
+        assert_eq!(s2.unwrap_qc.unwrap_method, UnwrapMethod::QualityGuided);
+        assert_eq!(s2.unwrap_qc.unwrapper, "rust_quality_guided_flood_fill");
 
         let _ = fs::remove_dir_all(&tmp);
     }

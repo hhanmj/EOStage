@@ -2,6 +2,8 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 use crate::error::BurstL2Error;
 
 /// Automatic BigTIFF upgrade threshold (`3.5 GiB` = `3_758_096_384` bytes),
@@ -69,7 +71,7 @@ impl Default for StreamingTiffOptions {
 }
 
 /// Summary returned upon finishing a streaming GeoTIFF/BigTIFF write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamingTiffSummary {
     pub width: usize,
     pub height: usize,
@@ -77,6 +79,8 @@ pub struct StreamingTiffSummary {
     pub total_bytes: u64,
     pub rows_per_strip: usize,
     pub strip_count: usize,
+    /// Streaming SHA-256 hex digest of all written pixel payload bytes (`O(1)` RAM).
+    pub payload_sha256: String,
 }
 
 /// Precomputed deterministic byte layout for a projected UTM Classic TIFF or BigTIFF.
@@ -259,6 +263,7 @@ pub struct StreamingProjectedGeoTiffWriter {
     layout: ProjectedGeoTiffLayout,
     rows_written: usize,
     row_scratch: Vec<u8>,
+    payload_hasher: Sha256,
 }
 
 impl StreamingProjectedGeoTiffWriter {
@@ -360,6 +365,7 @@ impl StreamingProjectedGeoTiffWriter {
             layout,
             rows_written: 0,
             row_scratch: Vec::with_capacity(scratch_cap),
+            payload_hasher: Sha256::new(),
         })
     }
 
@@ -412,6 +418,7 @@ impl StreamingProjectedGeoTiffWriter {
             for &val in row {
                 self.row_scratch.extend_from_slice(&val.to_le_bytes());
             }
+            self.payload_hasher.update(&self.row_scratch);
             self.writer
                 .write_all(&self.row_scratch)
                 .map_err(|e| BurstL2Error::io("write streaming Float32 GeoTIFF row", e))?;
@@ -444,6 +451,7 @@ impl StreamingProjectedGeoTiffWriter {
                 self.rows_written, self.layout.height
             )));
         }
+        self.payload_hasher.update(rows);
         self.writer
             .write_all(rows)
             .map_err(|e| BurstL2Error::io("write streaming UInt8 GeoTIFF rows", e))?;
@@ -466,6 +474,12 @@ impl StreamingProjectedGeoTiffWriter {
             .get_ref()
             .sync_all()
             .map_err(|e| BurstL2Error::io("sync streaming GeoTIFF", e))?;
+        let digest = self.payload_hasher.finalize();
+        let mut payload_sha256 = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(payload_sha256, "{b:02x}");
+        }
         Ok(StreamingTiffSummary {
             width: self.layout.width,
             height: self.layout.height,
@@ -473,6 +487,7 @@ impl StreamingProjectedGeoTiffWriter {
             total_bytes: self.layout.total_file_bytes,
             rows_per_strip: self.layout.rows_per_strip,
             strip_count: self.layout.strip_count,
+            payload_sha256,
         })
     }
 }
