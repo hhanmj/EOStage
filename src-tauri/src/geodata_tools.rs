@@ -48,6 +48,10 @@ pub(crate) fn with_geodata_cancel_scope<R>(
     f()
 }
 
+fn current_geodata_cancel_flag() -> Option<Arc<AtomicBool>> {
+    GEODATA_CANCEL_SCOPE.with(|slot| slot.borrow().clone())
+}
+
 pub(crate) fn is_geodata_cancelled(explicit: Option<&AtomicBool>) -> bool {
     if explicit.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
         return true;
@@ -73,6 +77,9 @@ fn sleep_cancellable(total: Duration, context_tag: &str) -> Result<(), String> {
         std::thread::sleep(slice);
     }
 }
+
+#[path = "comet_licsar.rs"]
+mod comet_licsar;
 
 #[path = "geo_vector_agent.rs"]
 pub(crate) mod geo_vector_agent;
@@ -138,6 +145,8 @@ pub struct OpenGeodataQueryRequest {
     pub osm_tag: Option<String>,
     #[serde(default)]
     pub dem_product: Option<String>,
+    #[serde(default)]
+    pub product_type: Option<String>,
     #[serde(default)]
     pub iso3: Option<String>,
     #[serde(default)]
@@ -1931,6 +1940,20 @@ fn resolve_geodata_proxy_setting_for_url(
     target_url: &reqwest::Url,
     honor_loopback: bool,
 ) -> Result<(bool, bool, Option<String>), String> {
+    resolve_geodata_proxy_setting_for_url_and_channel(
+        app_data_dir,
+        target_url,
+        None,
+        honor_loopback,
+    )
+}
+
+fn resolve_geodata_proxy_setting_for_url_and_channel(
+    app_data_dir: &Path,
+    target_url: &reqwest::Url,
+    explicit_channel: Option<insar_core::NetworkSourceChannel>,
+    honor_loopback: bool,
+) -> Result<(bool, bool, Option<String>), String> {
     let mut loopback_tls_bypass =
         honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
     let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
@@ -1941,7 +1964,8 @@ fn resolve_geodata_proxy_setting_for_url(
         return Ok((true, true, None));
     }
 
-    let channel = insar_core::NetworkSourceChannel::from_url(target_url);
+    let channel =
+        explicit_channel.or_else(|| insar_core::NetworkSourceChannel::from_url(target_url));
     let effective_mode = effective_mode_for_geodata(&parsed, channel);
     if let Some(proxy_url) = validated_manual_proxy_from_parsed(&parsed, effective_mode)? {
         return Ok((false, false, Some(proxy_url)));
@@ -14191,339 +14215,6 @@ fn item_matches_track_frame(item: &Value, req_track: Option<u32>, req_frame: Opt
     true
 }
 
-fn licsar_frame_matches(frame_id: &str, req_frame: &str) -> bool {
-    let f_trim = req_frame.trim();
-    if frame_id.eq_ignore_ascii_case(f_trim) {
-        return true;
-    }
-    let f_up = f_trim.to_ascii_uppercase();
-    frame_id
-        .to_ascii_uppercase()
-        .split('_')
-        .any(|seg| seg == f_up)
-}
-
-struct VerifiedLicsarScene {
-    item_id: String,
-    track: i32,
-    frame_id: String,
-    pair: Option<String>,
-    datetime_iso: String,
-    frame_bbox: [f64; 4],
-    polygon_ring: Vec<[f64; 2]>,
-    tif_url: String,
-    browse_png_url: Option<String>,
-    preview_data_url: Option<String>,
-    product_type: String,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_licsar_verified_scenes(
-    candidate_tracks: &[i32],
-    bbox: [f64; 4],
-    cy: f64,
-    req_frame: Option<&str>,
-    requested_item_tag: Option<&str>,
-    kw_sub_product: Option<&str>,
-    start_ymd: Option<&str>,
-    end_ymd: &str,
-    end_dt: &str,
-    exact_aoi: Option<&insar_provider::catalog::PreparedCatalogueAoi>,
-    max_scenes: usize,
-    fetch_text_retry: &dyn Fn(&str) -> Result<String, String>,
-    fetch_preview_data_url: &dyn Fn(&str) -> Option<String>,
-) -> (Vec<VerifiedLicsarScene>, String) {
-    let [min_lon, min_lat, max_lon, max_lat] = bbox;
-    let mut verified_scenes: Vec<VerifiedLicsarScene> = Vec::new();
-    let mut primary_endpoint = String::new();
-
-    for &track in candidate_tracks.iter().take(6) {
-        let public_track_url = format!(
-            "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/"
-        );
-        if primary_endpoint.is_empty() {
-            primary_endpoint = public_track_url.clone();
-        }
-        let Ok(track_html) = fetch_text_retry(&public_track_url) else {
-            continue;
-        };
-        let prefix = format!("{track:03}");
-        let mut frame_candidates: Vec<(f64, String)> = Vec::new();
-        for part in track_html.split("href=\"") {
-            if let Some(end_q) = part.find('"') {
-                let link = part[..end_q].trim_end_matches('/');
-                if link.starts_with(&prefix)
-                    && link.len() >= 15
-                    && (link.contains('A') || link.contains('D'))
-                {
-                    let exact_requested_frame =
-                        requested_item_tag.is_some_and(|tag| tag.contains(link));
-                    let approx_lat_diff = if exact_requested_frame {
-                        -1.0
-                    } else {
-                        link.split('_')
-                            .nth(1)
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .map(|colat100| ((90.0 - colat100 / 100.0) - cy).abs())
-                            .unwrap_or(90.0)
-                    };
-                    if !frame_candidates.iter().any(|(_, f)| f == link) {
-                        frame_candidates.push((approx_lat_diff, link.to_owned()));
-                    }
-                }
-            }
-        }
-        frame_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        if let Some(f_filter) = req_frame {
-            frame_candidates.retain(|(_, fid)| licsar_frame_matches(fid, f_filter));
-        }
-
-        // Apply exact polygon filtering BEFORE per-track frame cap (3) and scene cap (max_scenes)
-        // so bbox-only false hits cannot starve genuine intersecting frames.
-        let mut accepted_frames_for_track = 0usize;
-        for (_, frame_id) in frame_candidates {
-            if accepted_frames_for_track >= 3 || verified_scenes.len() >= max_scenes {
-                break;
-            }
-            let poly_url = format!(
-                "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}-poly.txt"
-            );
-            let Ok(poly_txt) = fetch_text_retry(&poly_url) else {
-                continue;
-            };
-            let mut ring: Vec<[f64; 2]> = Vec::new();
-            let mut f_min_lon = f64::INFINITY;
-            let mut f_max_lon = f64::NEG_INFINITY;
-            let mut f_min_lat = f64::INFINITY;
-            let mut f_max_lat = f64::NEG_INFINITY;
-            for line in poly_txt.lines() {
-                let mut nums = line.split_whitespace();
-                if let (Some(lon_s), Some(lat_s)) = (nums.next(), nums.next()) {
-                    if let (Ok(lon), Ok(lat)) = (lon_s.parse::<f64>(), lat_s.parse::<f64>()) {
-                        f_min_lon = f_min_lon.min(lon);
-                        f_max_lon = f_max_lon.max(lon);
-                        f_min_lat = f_min_lat.min(lat);
-                        f_max_lat = f_max_lat.max(lat);
-                        ring.push([lon, lat]);
-                    }
-                }
-            }
-            if ring.len() < 3 {
-                continue;
-            }
-            if ring.first() != ring.last() {
-                if let Some(&first_pt) = ring.first() {
-                    ring.push(first_pt);
-                }
-            }
-            let intersects = f_max_lon >= min_lon
-                && f_min_lon <= max_lon
-                && f_max_lat >= min_lat
-                && f_min_lat <= max_lat;
-            if !intersects {
-                continue;
-            }
-            if let Some(aoi) = exact_aoi {
-                let frame_geom = json!({
-                    "type": "Polygon",
-                    "coordinates": [ring.clone()]
-                });
-                let Some(geom_obj) = frame_geom.as_object() else {
-                    continue;
-                };
-                if insar_core::validated_polygonal_geojson(geom_obj).is_none()
-                    || !aoi.intersects_footprint(geom_obj)
-                {
-                    continue;
-                }
-            }
-            let frame_bbox = [f_min_lon, f_min_lat, f_max_lon, f_max_lat];
-            let meta_mli_png = format!(
-                "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}.geo.mli.png"
-            );
-
-            let want_meta_dem = kw_sub_product
-                .map(|s| {
-                    s.to_ascii_uppercase().contains("DEM") || s.to_ascii_uppercase().contains("HGT")
-                })
-                .unwrap_or(false);
-            let mut added_for_frame = 0usize;
-            if !want_meta_dem {
-                let ifg_index_url = format!(
-                    "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products.public/{track}/{frame_id}/interferograms/"
-                );
-                if let Ok(ifg_html) = fetch_text_retry(&ifg_index_url) {
-                    let mut pairs: Vec<String> = Vec::new();
-                    for p in ifg_html.split("href=\"") {
-                        if let Some(eq) = p.find('"') {
-                            let entry = p[..eq].trim_end_matches('/');
-                            if entry.len() == 17
-                                && entry.as_bytes().get(8) == Some(&b'_')
-                                && entry.chars().all(|c| c.is_ascii_digit() || c == '_')
-                            {
-                                pairs.push(entry.to_owned());
-                            }
-                        }
-                    }
-                    pairs.sort();
-                    pairs.dedup();
-                    let mut candidate_pairs: Vec<String> = Vec::new();
-                    if let Some(tag) = requested_item_tag {
-                        for pr in &pairs {
-                            if tag.ends_with(pr) {
-                                candidate_pairs.push(pr.clone());
-                            }
-                        }
-                    }
-                    let filtered_by_date: Vec<String> = pairs
-                        .iter()
-                        .filter(|pr| {
-                            let sec = &pr[9..17];
-                            let after_start = start_ymd.map(|s| sec >= s).unwrap_or(true);
-                            let before_end = sec <= end_ymd;
-                            after_start && before_end
-                        })
-                        .cloned()
-                        .collect();
-                    let source_pool = if !filtered_by_date.is_empty() {
-                        &filtered_by_date
-                    } else {
-                        &pairs
-                    };
-                    for pr in source_pool.iter().rev().take(2) {
-                        if !candidate_pairs.contains(pr) {
-                            candidate_pairs.push(pr.clone());
-                        }
-                    }
-                    let pref_upper = kw_sub_product.unwrap_or("").to_ascii_uppercase();
-                    let explicit_unw_only = pref_upper.contains("UNW")
-                        && !pref_upper.contains("COH")
-                        && !pref_upper.contains("CC");
-
-                    for pair in candidate_pairs {
-                        let pair_dir = format!("{ifg_index_url}{pair}/");
-                        let Ok(pair_html) = fetch_text_retry(&pair_dir) else {
-                            continue;
-                        };
-                        let mut tifs: Vec<String> = Vec::new();
-                        let mut pngs: Vec<String> = Vec::new();
-                        for p in pair_html.split("href=\"") {
-                            if let Some(eq) = p.find('"') {
-                                let fn_entry = &p[..eq];
-                                if !fn_entry.contains('/') {
-                                    if fn_entry.ends_with(".tif") {
-                                        tifs.push(fn_entry.to_owned());
-                                    } else if fn_entry.ends_with(".png") {
-                                        pngs.push(fn_entry.to_owned());
-                                    }
-                                }
-                            }
-                        }
-                        let preferred_tif = if explicit_unw_only {
-                            tifs.iter()
-                                .find(|f| f.ends_with(".geo.unw.tif"))
-                                .or_else(|| tifs.iter().find(|f| f.ends_with(".geo.cc.tif")))
-                                .or_else(|| tifs.first())
-                        } else {
-                            tifs.iter()
-                                .find(|f| f.ends_with(".geo.cc.tif"))
-                                .or_else(|| tifs.iter().find(|f| f.ends_with(".geo.unw.tif")))
-                                .or_else(|| tifs.first())
-                        };
-                        let Some(tif_fn) = preferred_tif else {
-                            continue;
-                        };
-                        let preferred_png = if tif_fn.contains("unw") {
-                            pngs.iter()
-                                .find(|f| f.ends_with(".geo.unw.png"))
-                                .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.diff_pha.png")))
-                                .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.cc.png")))
-                                .or_else(|| pngs.first())
-                        } else {
-                            pngs.iter()
-                                .find(|f| f.ends_with(".geo.cc.png"))
-                                .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.unw.png")))
-                                .or_else(|| pngs.first())
-                        };
-                        let browse_png_url = preferred_png
-                            .map(|f| format!("{pair_dir}{f}"))
-                            .unwrap_or_else(|| meta_mli_png.clone());
-                        let preview_data_url =
-                            fetch_preview_data_url(&browse_png_url).or_else(|| {
-                                if browse_png_url != meta_mli_png {
-                                    fetch_preview_data_url(&meta_mli_png)
-                                } else {
-                                    None
-                                }
-                            });
-                        let ptype = if tif_fn.contains("unw") {
-                            "GEOCODED_UNW_GEOTIFF"
-                        } else if tif_fn.contains("cc") {
-                            "GEOCODED_COHERENCE_GEOTIFF"
-                        } else {
-                            "GEOCODED_IFG_GEOTIFF"
-                        };
-                        let sec_dt = format!(
-                            "{}-{}-{}T00:00:00Z",
-                            &pair[9..13],
-                            &pair[13..15],
-                            &pair[15..17]
-                        );
-                        verified_scenes.push(VerifiedLicsarScene {
-                            item_id: format!("LiCSAR_{frame_id}_{pair}"),
-                            track,
-                            frame_id: frame_id.clone(),
-                            pair: Some(pair),
-                            datetime_iso: sec_dt,
-                            frame_bbox,
-                            polygon_ring: ring.clone(),
-                            tif_url: format!("{pair_dir}{tif_fn}"),
-                            browse_png_url: Some(browse_png_url),
-                            preview_data_url,
-                            product_type: ptype.to_owned(),
-                        });
-                        added_for_frame += 1;
-                        if verified_scenes.len() >= max_scenes {
-                            break;
-                        }
-                    }
-                }
-            }
-            if added_for_frame == 0 && verified_scenes.len() < max_scenes {
-                let hgt_url = format!(
-                    "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}.geo.hgt.tif"
-                );
-                let preview_data_url = fetch_preview_data_url(&meta_mli_png);
-                verified_scenes.push(VerifiedLicsarScene {
-                    item_id: format!("LiCSAR_{frame_id}"),
-                    track,
-                    frame_id,
-                    pair: None,
-                    datetime_iso: format!("{end_dt}T00:00:00Z"),
-                    frame_bbox,
-                    polygon_ring: ring,
-                    tif_url: hgt_url,
-                    browse_png_url: Some(meta_mli_png),
-                    preview_data_url,
-                    product_type: "GEOCODED_HGT_GEOTIFF".to_owned(),
-                });
-                added_for_frame += 1;
-            }
-            if added_for_frame > 0 {
-                accepted_frames_for_track += 1;
-            }
-            if verified_scenes.len() >= max_scenes {
-                break;
-            }
-        }
-        if verified_scenes.len() >= max_scenes {
-            break;
-        }
-    }
-
-    (verified_scenes, primary_endpoint)
-}
-
 pub(crate) fn infer_orbit_direction_from_granule_id(granule_id: &str) -> Option<&'static str> {
     let upper = granule_id.trim().to_ascii_uppercase();
     if upper.is_empty() {
@@ -17690,6 +17381,32 @@ fn build_ssrf_guarded_hop_client_with_resolver<F>(
 where
     F: Fn(&str, u16, Duration) -> Option<Vec<std::net::SocketAddr>>,
 {
+    build_ssrf_guarded_hop_client_with_resolver_and_channel(
+        app_data_dir,
+        parsed_url,
+        None,
+        host_allowlist_fn,
+        allow_debug_loopback,
+        timeout_secs,
+        cookie_jar,
+        resolver_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ssrf_guarded_hop_client_with_resolver_and_channel<F>(
+    app_data_dir: &Path,
+    parsed_url: &reqwest::Url,
+    explicit_channel: Option<insar_core::NetworkSourceChannel>,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
+    allow_debug_loopback: bool,
+    timeout_secs: u64,
+    cookie_jar: Option<std::sync::Arc<reqwest::cookie::Jar>>,
+    resolver_fn: F,
+) -> Result<GuardedHopClient, String>
+where
+    F: Fn(&str, u16, Duration) -> Option<Vec<std::net::SocketAddr>>,
+{
     let url_str = parsed_url.as_str();
     let is_loopback_test =
         allow_debug_loopback && is_configured_debug_loopback_url(app_data_dir, url_str);
@@ -17743,7 +17460,12 @@ where
         builder = builder.cookie_provider(jar);
     }
     let (loopback_tls_bypass, _force_direct, effective_proxy_opt) =
-        resolve_geodata_proxy_setting_for_url(app_data_dir, parsed_url, is_loopback_test)?;
+        resolve_geodata_proxy_setting_for_url_and_channel(
+            app_data_dir,
+            parsed_url,
+            explicit_channel,
+            is_loopback_test,
+        )?;
     if loopback_tls_bypass {
         builder = builder.tls_built_in_root_certs(false);
     }
@@ -17841,6 +17563,35 @@ fn execute_ssrf_guarded_request_with_headers(
     timeout_secs: u64,
     context_tag: &str,
 ) -> Result<reqwest::blocking::Response, String> {
+    execute_ssrf_guarded_request_with_headers_and_channel(
+        app_data_dir,
+        method,
+        raw_url,
+        None,
+        bearer_token,
+        range_header,
+        custom_headers,
+        host_allowlist_fn,
+        allow_debug_loopback,
+        timeout_secs,
+        context_tag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_ssrf_guarded_request_with_headers_and_channel(
+    app_data_dir: &Path,
+    method: reqwest::Method,
+    raw_url: &str,
+    explicit_channel: Option<insar_core::NetworkSourceChannel>,
+    bearer_token: Option<&str>,
+    range_header: Option<&str>,
+    custom_headers: Option<&[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
+    allow_debug_loopback: bool,
+    timeout_secs: u64,
+    context_tag: &str,
+) -> Result<reqwest::blocking::Response, String> {
     let mut current_url = raw_url.trim().to_owned();
     let initial_host = reqwest::Url::parse(&current_url)
         .ok()
@@ -17855,13 +17606,15 @@ fn execute_ssrf_guarded_request_with_headers(
             let safe_err = redact_tile_url_secrets(&e.to_string());
             format!("{context_tag}_INVALID_URL ({safe_url}): {safe_err}")
         })?;
-        let hop = build_ssrf_guarded_hop_client(
+        let hop = build_ssrf_guarded_hop_client_with_resolver_and_channel(
             app_data_dir,
             &parsed,
+            explicit_channel,
             host_allowlist_fn,
             allow_debug_loopback,
             timeout_secs,
             None,
+            resolve_geodata_host_bounded,
         )?;
         let mut rb = hop.client.request(method.clone(), parsed.clone());
         if let Some(tok) = bearer_token {
@@ -17923,6 +17676,30 @@ pub(crate) fn execute_ssrf_guarded_get(
         None,
         host_allowlist_fn,
         allow_debug_loopback,
+        timeout_secs,
+        context_tag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_ssrf_guarded_get_for_channel(
+    app_data_dir: &Path,
+    raw_url: &str,
+    explicit_channel: insar_core::NetworkSourceChannel,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
+    timeout_secs: u64,
+    context_tag: &str,
+) -> Result<reqwest::blocking::Response, String> {
+    execute_ssrf_guarded_request_with_headers_and_channel(
+        app_data_dir,
+        reqwest::Method::GET,
+        raw_url,
+        Some(explicit_channel),
+        None,
+        None,
+        None,
+        host_allowlist_fn,
+        false,
         timeout_secs,
         context_tag,
     )
@@ -25684,387 +25461,38 @@ pub fn execute_open_geodata_query_with_progress(
                     "items": items,
                 }))
             } else {
-                // Real COMET LiCSAR discovery, browse quicklook preview, & GeoTIFF download on JASMIN
-                let min_lon = bbox[0].min(bbox[2]);
-                let min_lat = bbox[1].min(bbox[3]);
-                let max_lon = bbox[0].max(bbox[2]);
-                let max_lat = bbox[1].max(bbox[3]);
-                let cy = (min_lat + max_lat) * 0.5;
+                let req_orbit = parse_orbit_filter_token(req.keyword.as_deref());
                 let start_dt_opt = req
                     .start_date
                     .as_deref()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .or(kw_start_date.as_deref());
-                let end_dt = req
+                let explicit_end_opt = req
                     .end_date
                     .as_deref()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .or(kw_end_date.as_deref())
-                    .or(kw_start_date.as_deref())
-                    .unwrap_or("2026-12-31");
-                let start_ymd = start_dt_opt.map(|s| s.replace('-', ""));
-                let end_ymd = end_dt.replace('-', "");
-                let requested_item_tag = req
-                    .osm_tag
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-
-                let fetch_text_retry = |url: &str| -> Result<String, String> {
-                    let mut last_e = String::new();
-                    for _ in 0..3 {
-                        match execute_ssrf_guarded_get(
-                            app_data_dir,
-                            url,
-                            None,
-                            None,
-                            Some(is_trusted_builtin_geodata_host),
-                            false,
-                            30,
-                            "COMET_LICSAR_HTML",
-                        ) {
-                            Ok(r) if r.status().is_success() => {
-                                match read_text_response_bounded(r, 16 * 1024 * 1024, "COMET_LICSAR_HTML") {
-                                    Ok(t) => return Ok(t),
-                                    Err(e) => last_e = e,
-                                }
-                            }
-                            Ok(r) => last_e = format!("HTTP {}", r.status()),
-                            Err(e) => last_e = e,
-                        }
-                    }
-                    Err(format!("{url} ({last_e})"))
-                };
-
-                // 1. Discover real Sentinel-1 relative orbit tracks intersecting the AOI via NASA ASF CMR
-                let mut candidate_tracks: Vec<i32> = Vec::new();
-                if let Some(explicit_t) = req_track {
-                    candidate_tracks.push(explicit_t as i32);
-                } else {
-                    if let Some(code_track) = req
-                        .code
-                        .as_deref()
-                        .and_then(|c| c.trim().parse::<i32>().ok())
-                        .filter(|t| (1..=175).contains(t))
-                    {
-                        candidate_tracks.push(code_track);
-                    }
-                    if let Some(tag) = requested_item_tag {
-                        let stripped = tag.strip_prefix("LiCSAR_").unwrap_or(tag);
-                        if stripped.len() >= 3 {
-                            if let Ok(tag_track) = stripped[..3].parse::<i32>() {
-                                if (1..=175).contains(&tag_track)
-                                    && !candidate_tracks.contains(&tag_track)
-                                {
-                                    candidate_tracks.push(tag_track);
-                                }
-                            }
-                        }
-                    }
-                    let cmr_url = format!(
-                        "https://cmr.earthdata.nasa.gov/search/granules.umm_json?short_name=SENTINEL-1A_SLC&bounding_box={min_lon},{min_lat},{max_lon},{max_lat}&page_size=40"
-                    );
-                    if let Ok(cmr_resp) = execute_ssrf_guarded_get(
-                        app_data_dir,
-                        &cmr_url,
-                        None,
-                        None,
-                        Some(is_trusted_stac_host),
-                        false,
-                        30,
-                        "COMET_CMR",
-                    ) {
-                        if cmr_resp.status().is_success() {
-                            if let Ok(cmr_json) =
-                                read_json_response_bounded(cmr_resp, MAX_JSON_METADATA_BYTES, "COMET_CMR")
-                            {
-                                if let Some(arr) = cmr_json["items"].as_array() {
-                                    for it in arr {
-                                        if let Some(attrs) =
-                                            it["umm"]["AdditionalAttributes"].as_array()
-                                        {
-                                            for attr in attrs {
-                                                if attr["Name"].as_str() == Some("PATH_NUMBER") {
-                                                    if let Some(v_str) = attr["Values"]
-                                                        .as_array()
-                                                        .and_then(|vs| vs.first())
-                                                        .and_then(|v| v.as_str())
-                                                    {
-                                                        if let Ok(t) = v_str.trim().parse::<i32>() {
-                                                            if (1..=175).contains(&t)
-                                                                && !candidate_tracks.contains(&t)
-                                                            {
-                                                                candidate_tracks.push(t);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if candidate_tracks.is_empty() {
-                    return Err(
-                        "LICSAR_TRACK_DISCOVERY_FAILED: 无法从 ASF CMR 检索覆盖当前 AOI 的 Sentinel-1 真实相对轨道号 (PATH_NUMBER)"
-                            .to_owned(),
-                    );
-                }
-
-                // 2. Query JASMIN LiCSAR track directories & verify real frame footprints + real browse quicklooks
-                let exact_aoi = req
-                    .aoi_geojson
-                    .as_ref()
-                    .and_then(Value::as_object)
-                    .and_then(insar_provider::catalog::PreparedCatalogueAoi::from_geojson);
-                let max_scenes = if should_download && requested_item_tag.is_some() {
-                    3
-                } else if should_download {
-                    4
-                } else {
-                    6
-                };
-                let (mut verified_scenes, primary_endpoint) = collect_licsar_verified_scenes(
-                    &candidate_tracks,
-                    bbox,
-                    cy,
-                    req_frame.as_deref(),
-                    requested_item_tag,
-                    kw_sub_product.as_deref(),
-                    start_ymd.as_deref(),
-                    &end_ymd,
-                    end_dt,
-                    exact_aoi.as_ref(),
-                    max_scenes,
-                    &fetch_text_retry,
-                    &|url| fetch_allowlisted_preview_data_url(app_data_dir, url).ok(),
-                );
-
-                let licsar_bbox_tag = bbox_cache_tag(bbox);
-                let mut items = Vec::new();
-                for vs in &verified_scenes {
-                    let tif_filename = vs
-                        .tif_url
-                        .rsplit('/')
-                        .next()
-                        .filter(|s| s.ends_with(".tif"))
-                        .unwrap_or("licsar_product.tif");
-                    let safe_frame = safe_canonical_asset_stem(&vs.frame_id, "frame");
-                    let safe_tif_fn = safe_canonical_asset_stem(tif_filename, "licsar_product.tif");
-                    let expected_out_name =
-                        format!("LiCSAR_{safe_frame}_{licsar_bbox_tag}_{safe_tif_fn}");
-                    let existing_local = has_explicit_out_dir
-                        .then(|| out_dir.join(&expected_out_name))
-                        .and_then(|p| existing_valid_science_file_bytes(&p).map(|sz| (p, sz)));
-                    let licsar_orbit_dir = if vs.frame_id.contains('A') {
-                        Some("ASCENDING")
-                    } else if vs.frame_id.contains('D') {
-                        Some("DESCENDING")
-                    } else {
-                        None
-                    };
-                    items.push(json!({
-                        "id": vs.item_id,
-                        "title": expected_out_name,
-                        "datetime": vs.datetime_iso,
-                        "frame_id": vs.frame_id,
-                        "pair": vs.pair,
-                        "track": vs.track,
-                        "flight_direction": licsar_orbit_dir,
-                        "product_type": vs.product_type,
-                        "href": vs.tif_url,
-                        "browse_url": vs.browse_png_url,
-                        "thumbnail_url": vs.preview_data_url,
-                        "preview_url": vs.preview_data_url,
-                        "already_downloaded": existing_local.is_some(),
-                        "local_file_path": existing_local.as_ref().map(|(p, _)| p.to_string_lossy().to_string()),
-                        "size_bytes": existing_local.as_ref().map(|(_, sz)| *sz),
-                        "bbox": vs.frame_bbox,
-                        "geometry": {
-                            "type": "Polygon",
-                            "coordinates": [vs.polygon_ring]
-                        }
-                    }));
-                }
-                filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
-                verified_scenes.retain(|vs| {
-                    items
-                        .iter()
-                        .any(|it| it["id"].as_str() == Some(vs.item_id.as_str()))
-                });
-
-                let mut downloaded_file: Option<String> = None;
-                let mut downloaded_bytes: u64 = 0;
-                let mut already_exists = false;
-                let mut target_item_id_out: Option<String> = None;
-                if should_download {
-                    let chosen_vs = if let Some(tag) = requested_item_tag {
-                        verified_scenes
-                            .iter()
-                            .find(|vs| {
-                                vs.item_id == tag
-                                    || vs.frame_id == tag
-                                    || tag == format!("LiCSAR_{}", vs.frame_id)
-                            })
-                            .ok_or_else(|| {
-                                format!(
-                                    "LICSAR_TARGET_NOT_FOUND: 未在当前检索结果中找到目标 LiCSAR Frame ({tag})"
-                                )
-                            })?
-                    } else {
-                        verified_scenes.first().ok_or_else(|| {
-                            "LICSAR_NO_INTERSECTING_FRAMES: JASMIN 公共归档中未找到真实边界覆盖当前 AOI 的 LiCSAR Frame"
-                                .to_owned()
-                        })?
-                    };
-                    target_item_id_out = Some(chosen_vs.item_id.clone());
-                    let tif_filename = chosen_vs
-                        .tif_url
-                        .rsplit('/')
-                        .next()
-                        .filter(|s| s.ends_with(".tif"))
-                        .unwrap_or("licsar_product.tif");
-                    let safe_frame = safe_canonical_asset_stem(&chosen_vs.frame_id, "frame");
-                    let safe_tif_fn = safe_canonical_asset_stem(tif_filename, "licsar_product.tif");
-                    let out_file = out_dir.join(format!(
-                        "LiCSAR_{safe_frame}_{licsar_bbox_tag}_{safe_tif_fn}"
-                    ));
-
-                    if let Some(existing_len) = existing_valid_science_file_bytes(&out_file) {
-                        already_exists = true;
-                        downloaded_bytes = existing_len;
-                        downloaded_file = Some(out_file.to_string_lossy().to_string());
-                    } else {
-                        let raw_dl_file = out_dir.join(format!("{safe_frame}.licsar_raw.tif"));
-                        let done = crate::direct_download_bridge::download_direct_validated(
-                            crate::direct_download_bridge::DirectBridgeParams {
-                                app_data_dir,
-                                url: &chosen_vs.tif_url,
-                                dest: &raw_dl_file,
-                                domain_profile: insar_download::DomainProfile::CometLicsar,
-                                max_bytes: MAX_SCIENCE_DOWNLOAD_BYTES,
-                                expected_size: None,
-                                checksum: None,
-                                strict_part_context: false,
-                                allow_loopback: false,
-                                timeout_secs: 300,
-                                context_tag: "LICSAR_GEOTIFF_DOWNLOAD",
-                                host_allowlist_fn: Some(is_trusted_builtin_geodata_host),
-                                cancel_flag: None,
-                            },
-                            &insar_download::TransferAuth::None,
-                            |f, _| {
-                                validate_tiff_ifd_structure_from_file(f).map(|_| ()).map_err(|err| {
-                                    format!(
-                                        "LICSAR_INVALID_TIFF_STRUCTURE: 下载的 LiCSAR 文件未通过 GeoTIFF IFD 结构校验 ({err})"
-                                    )
-                                })
-                            },
-                        )
-                        .map_err(|err| {
-                            if err.cancelled || err.paused {
-                                if err.cancelled {
-                                    let _ = fs::remove_file(&raw_dl_file);
-                                }
-                                return crate::direct_download_bridge::format_direct_error(
-                                    "LICSAR_GEOTIFF_DOWNLOAD",
-                                    err,
-                                );
-                            }
-                            let _ = fs::remove_file(&raw_dl_file);
-                            if err.code == "VALIDATION_FAILED" {
-                                err.reason_zh
-                            } else {
-                                format!(
-                                    "LICSAR_GEOTIFF_DOWNLOAD_FAILED: 无法从 JASMIN 下载真实 GeoTIFF ({}): {}",
-                                    chosen_vs.tif_url,
-                                    err.reason_zh
-                                )
-                            }
-                        })?;
-                        downloaded_bytes = done.bytes_written;
-                        let raw_file = open_file_readonly_nofollow(&raw_dl_file, "LICSAR_DOWNLOAD")?;
-                        let raw_dev_ino = file_dev_ino(&raw_file);
-                        #[cfg(not(unix))]
-                        drop(raw_file);
-
-                        let engine = discover_native_gis_engine();
-                        let mut clipped_local = false;
-                        if engine.is_discovered() {
-                            let clip_tmp = make_unique_tmp_path(&out_dir, &chosen_vs.frame_id, "clip.tif");
-                            let proc_req = RasterProcessRequest {
-                                sources: vec![raw_dl_file.to_string_lossy().to_string()],
-                                output_path: clip_tmp.clone(),
-                                operation: "clip".to_owned(),
-                                crop_bbox: Some(bbox),
-                                band_a: Some(1),
-                                ..Default::default()
-                            };
-                            if let Ok(proc_res) = engine.process_raster_window(&proc_req) {
-                                if proc_res["ok"] == true && clip_tmp.is_file() {
-                                    if let Ok(written) = validate_and_promote_temp_file(
-                                        &clip_tmp,
-                                        &out_file,
-                                        "LICSAR_CLIP",
-                                        |f| validate_tiff_ifd_structure_from_file(f).map(|_| ()),
-                                    ) {
-                                        downloaded_bytes = written;
-                                        clipped_local = true;
-                                    }
-                                }
-                            }
-                            if !clipped_local {
-                                let _ = fs::remove_file(&clip_tmp);
-                            }
-                        }
-                        if clipped_local {
-                            #[cfg(unix)]
-                            drop(raw_file);
-                            let _ = fs::remove_file(&raw_dl_file);
-                        } else {
-                            atomic_replace_verified_file(
-                                &raw_dl_file,
-                                &out_file,
-                                raw_dev_ino,
-                                "LICSAR_DOWNLOAD",
-                            )?;
-                            #[cfg(unix)]
-                            drop(raw_file);
-                        }
-                        downloaded_file = Some(out_file.to_string_lossy().to_string());
-                    }
-                }
-
-                let primary_track = verified_scenes
-                    .first()
-                    .map(|f| f.track)
-                    .unwrap_or_else(|| candidate_tracks[0]);
-                let mut out_json = json!({
-                    "ok": true,
-                    "dataset": "comet_licsar",
-                    "track": primary_track,
-                    "candidate_tracks": candidate_tracks,
-                    "live_query_endpoint": primary_endpoint,
-                    "count": items.len(),
-                    "already_exists": already_exists,
-                    "target_item_id": target_item_id_out,
-                    "downloaded_file": downloaded_file,
-                    "downloaded_path": downloaded_file,
-                    "downloaded_bytes": downloaded_bytes,
-                    "items": items,
-                });
-                if let Some(ref dl_s) = downloaded_file {
-                    attach_raster_preview_fields(&mut out_json, Path::new(dl_s));
-                } else if let Some(first_vs) = verified_scenes.first() {
-                    if let Some(ref pdata) = first_vs.preview_data_url {
-                        out_json["preview_data_url"] = json!(pdata);
-                        out_json["mosaic_bbox"] = json!(first_vs.frame_bbox);
-                    }
-                }
-                Ok(out_json)
+                    .or(kw_start_date.as_deref());
+                let has_date_filter = start_dt_opt.is_some() || explicit_end_opt.is_some();
+                let end_dt = explicit_end_opt.unwrap_or("2026-12-31");
+                comet_licsar::execute_comet_licsar_query(
+                    app_data_dir,
+                    req,
+                    comet_licsar::LicsarQueryParams {
+                        bbox,
+                        req_track,
+                        req_frame: req_frame.as_deref(),
+                        req_orbit,
+                        explicit_product_type: req.product_type.as_deref(),
+                        kw_sub_product: kw_sub_product.as_deref(),
+                        start_date: start_dt_opt,
+                        end_date: end_dt,
+                        has_date_filter,
+                        should_download,
+                        has_explicit_out_dir,
+                        out_dir: &out_dir,
+                    },
+                )
             }
         }
         "ionospheric_ionex" | "igs_gim" => {
@@ -41122,68 +40550,6 @@ files = [\n\
     }
 
     #[test]
-    fn licsar_filters_exact_aoi_before_frame_and_scene_caps() {
-        // Concave L-shaped polygon over [110, 18]..[112, 20] with NE notch [111, 19]..[112, 20].
-        let concave_aoi = json!({
-            "type": "Polygon",
-            "coordinates": [[
-                [110.0, 18.0], [112.0, 18.0], [112.0, 19.0],
-                [111.0, 19.0], [111.0, 20.0], [110.0, 20.0], [110.0, 18.0]
-            ]]
-        });
-        let prepared = insar_provider::catalog::PreparedCatalogueAoi::from_geojson(
-            concave_aoi.as_object().unwrap(),
-        )
-        .expect("prepared concave AOI");
-
-        // 7 bbox-only notch false-hit frames (> per-track cap 3 and > max_scenes 6)
-        // precede 1 genuine intersecting frame in the L arm.
-        let mut frame_links = String::new();
-        for idx in 0..7 {
-            let fid = format!("042A_{:05}_131313", 7100 - idx);
-            frame_links.push_str(&format!("<a href=\"{fid}/\">{fid}/</a>\n"));
-        }
-        let genuine_fid = "042A_07000_131313";
-        frame_links.push_str(&format!("<a href=\"{genuine_fid}/\">{genuine_fid}/</a>\n"));
-
-        let fetch_text = move |url: &str| -> Result<String, String> {
-            if url.ends_with("/LiCSAR_products/42/") {
-                return Ok(frame_links.clone());
-            }
-            if url.contains(genuine_fid) && url.ends_with("-poly.txt") {
-                return Ok(
-                    "110.2 18.2\n110.8 18.2\n110.8 18.8\n110.2 18.8\n110.2 18.2\n".to_owned(),
-                );
-            }
-            if url.ends_with("-poly.txt") {
-                // Inside NE notch [111, 19]..[112, 20]: bbox intersects, exact polygon does NOT.
-                return Ok(
-                    "111.2 19.2\n111.8 19.2\n111.8 19.8\n111.2 19.8\n111.2 19.2\n".to_owned(),
-                );
-            }
-            Err("no interferograms in unit test".to_owned())
-        };
-
-        let (scenes, _) = collect_licsar_verified_scenes(
-            &[42],
-            [110.0, 18.0, 112.0, 20.0],
-            19.0,
-            None,
-            None,
-            None,
-            None,
-            "20240630",
-            "2024-06-30",
-            Some(&prepared),
-            6,
-            &fetch_text,
-            &|_| None,
-        );
-        assert_eq!(scenes.len(), 1);
-        assert_eq!(scenes[0].frame_id, genuine_fid);
-    }
-
-    #[test]
     fn open_dem_tiles_antimeridian_narrow_polygon_splits_windows() {
         let tmp = std::env::temp_dir().join(format!(
             "test_dem_antimeridian_{}_{}",
@@ -43239,13 +42605,22 @@ files = [\n\
         let evil_disk_stem = safe_canonical_asset_stem(raw_evil_id, "granule");
         assert!(!evil_disk_stem.contains("..") && !evil_disk_stem.contains('/'));
 
-        assert!(licsar_frame_matches("040D_05742_131313", "05742"));
-        assert!(licsar_frame_matches(
+        assert!(comet_licsar::licsar_frame_matches(
+            "040D_05742_131313",
+            "05742"
+        ));
+        assert!(comet_licsar::licsar_frame_matches(
             "040D_05742_131313",
             "040D_05742_131313"
         ));
-        assert!(!licsar_frame_matches("040D_05742_131313", "574"));
-        assert!(!licsar_frame_matches("040D_05742_131313", "99999"));
+        assert!(!comet_licsar::licsar_frame_matches(
+            "040D_05742_131313",
+            "574"
+        ));
+        assert!(!comet_licsar::licsar_frame_matches(
+            "040D_05742_131313",
+            "99999"
+        ));
 
         // 3. IGS GIM bare single date + ESA center search succeeds without AOI requirement or disk writes
         let igs_res = execute_open_geodata_query(

@@ -24,6 +24,12 @@ license: Apache-2.0
 |---|---|
 | 检查训练与测试是否共享独立采样单元 | [audit-group-overlap.md](references/audit-group-overlap.md) |
 
+## Known Limitations
+
+- Spatial block cross-validation reduces autocorrelation leakage, but choosing block sizes smaller than the spatial autocorrelation range of the target variable can still overestimate transfer accuracy.
+- Temporal holdouts do not isolate spatial domain shift, and spatial holdouts do not capture inter-annual climate or sensor-calibration drift.
+- Transfer metrics cannot guarantee reliability under unseen land-cover classes or covariate combinations outside the training support (extrapolation).
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required; the evaluation design uses labels and predictions the user already holds.

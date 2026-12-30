@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowRight, FolderPlus, Layers } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { isTauriDesktopHost, type SceneRow } from "@/lib/bridge";
@@ -37,7 +38,10 @@ import {
 } from "@/shell/api/insarProject";
 import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
-import { InsarWorkbenchTopbar } from "./InsarWorkbenchTopbar";
+import {
+  InsarWorkbenchTopbar,
+  type InsarWorkbenchBackgroundJobStatus,
+} from "./InsarWorkbenchTopbar";
 import { InsarAssetExplorer } from "./InsarAssetExplorer";
 import { InsarStructuredPipeline } from "./InsarStructuredPipeline";
 import { InsarNodeInspector } from "./InsarNodeInspector";
@@ -94,6 +98,16 @@ export interface InsarStandardWorkbenchViewProps {
   velocityStretchMode?: "auto" | "symmetric" | "asymmetric";
   velocityVminOverride?: number | null;
   velocityVmaxOverride?: number | null;
+  requestedVelocityColormap?: InsarVelocityColormap;
+  requestedVelocityStretchMode?: "auto" | "symmetric" | "asymmetric";
+  requestedVelocityVabsOverride?: number | null;
+  requestedVelocityVminOverride?: number | null;
+  requestedVelocityVmaxOverride?: number | null;
+  condaEnvPath?: string | null;
+  referenceLat?: number | null;
+  referenceLon?: number | null;
+  activeVelocityFile?: string | null;
+  deformationTifPath?: string | null;
   onChangeVelocityDisplay?: (patch: InsarVelocityDisplayPatch) => void;
   logsTail: readonly string[];
   logsByStep: ReadonlyArray<{ step: string; line: string }>;
@@ -119,6 +133,8 @@ export interface InsarStandardWorkbenchViewProps {
   onRequestPrepareWorkspace?: (stackId: string) => void;
   onRequestPushToMap?: (workspaceDir?: string | null) => Promise<void> | void;
   onPushLocalBurstToMap?: (layer: InsarMapOverlayLayer) => void;
+  backgroundJobStatus?: InsarWorkbenchBackgroundJobStatus | null;
+  onCloudJobsNodeActiveChange?: (selected: boolean) => void;
 }
 
 const DEFAULT_FALLBACK_NODE_ID = "l2_stack_prepare";
@@ -156,6 +172,16 @@ export function InsarStandardWorkbenchView({
   velocityStretchMode = "auto",
   velocityVminOverride = null,
   velocityVmaxOverride = null,
+  requestedVelocityColormap,
+  requestedVelocityStretchMode,
+  requestedVelocityVabsOverride,
+  requestedVelocityVminOverride,
+  requestedVelocityVmaxOverride,
+  condaEnvPath = null,
+  referenceLat = null,
+  referenceLon = null,
+  activeVelocityFile = null,
+  deformationTifPath = null,
   onChangeVelocityDisplay,
   logsTail,
   logsByStep,
@@ -174,6 +200,8 @@ export function InsarStandardWorkbenchView({
   onRequestPrepareWorkspace,
   onRequestPushToMap,
   onPushLocalBurstToMap,
+  backgroundJobStatus = null,
+  onCloudJobsNodeActiveChange,
 }: InsarStandardWorkbenchViewProps) {
   const { t } = useI18n();
   const [projects, setProjects] = useState<InsarProjectIndexEntry[]>([]);
@@ -1227,6 +1255,14 @@ export function InsarStandardWorkbenchView({
     );
   }, [activeRecipe, selectedNodeId]);
 
+  const isCloudJobsNodeSelected = activeNode?.node_id === "l2_hyp3_cloud_jobs";
+  useEffect(() => {
+    onCloudJobsNodeActiveChange?.(active && isCloudJobsNodeSelected);
+    return () => {
+      onCloudJobsNodeActiveChange?.(false);
+    };
+  }, [active, isCloudJobsNodeSelected, onCloudJobsNodeActiveChange]);
+
   const staleNodeIds = useMemo(() => {
     if (!activeRecipe || !inspection) return new Set<string>();
     return computePipelineNodeStaleSet(
@@ -1631,6 +1667,7 @@ export function InsarStandardWorkbenchView({
         onToggleAssistant={onToggleAssistant}
         onOpenAccountSettings={onOpenAccountSettings}
         onOpenRuntimeSettings={onOpenRuntimeSettings}
+        backgroundJobStatus={backgroundJobStatus}
       />
 
       {/* L1 -> L2 -> L3 Flat Segmented Pipeline Strip */}
@@ -1693,34 +1730,36 @@ export function InsarStandardWorkbenchView({
       />
 
       {/* Compact <1080px Inspector | Viewport Switch */}
-      <div className="min-[1080px]:hidden shrink-0 border-b border-sp-divider bg-sp-canvas/50 px-3 py-1 flex items-center gap-2 text-xs">
-        <button
-          type="button"
-          data-testid="insar-mobile-tab-inspector"
-          onClick={() => setMobilePane("inspector")}
-          className={cn(
-            "h-6 rounded-sp-sm px-2.5 font-medium cursor-pointer",
-            mobilePane === "inspector"
-              ? "bg-sp-surface text-sp-text border border-sp-line"
-              : "text-sp-text-secondary",
-          )}
-        >
-          {t("panels.insarWorkbench.mobileTabInspector")}
-        </button>
-        <button
-          type="button"
-          data-testid="insar-mobile-tab-viewport"
-          onClick={() => setMobilePane("viewport")}
-          className={cn(
-            "h-6 rounded-sp-sm px-2.5 font-medium cursor-pointer",
-            mobilePane === "viewport"
-              ? "bg-sp-surface text-sp-text border border-sp-line"
-              : "text-sp-text-secondary",
-          )}
-        >
-          {t("panels.insarWorkbench.mobileTabViewport")}
-        </button>
-      </div>
+      {inspection && (
+        <div className="min-[1080px]:hidden shrink-0 border-b border-sp-divider bg-sp-canvas/50 px-3 py-1 flex items-center gap-2 text-xs">
+          <button
+            type="button"
+            data-testid="insar-mobile-tab-inspector"
+            onClick={() => setMobilePane("inspector")}
+            className={cn(
+              "h-6 rounded-sp-sm px-2.5 font-medium cursor-pointer",
+              mobilePane === "inspector"
+                ? "bg-sp-surface text-sp-text border border-sp-line"
+                : "text-sp-text-secondary",
+            )}
+          >
+            {t("panels.insarWorkbench.mobileTabInspector")}
+          </button>
+          <button
+            type="button"
+            data-testid="insar-mobile-tab-viewport"
+            onClick={() => setMobilePane("viewport")}
+            className={cn(
+              "h-6 rounded-sp-sm px-2.5 font-medium cursor-pointer",
+              mobilePane === "viewport"
+                ? "bg-sp-surface text-sp-text border border-sp-line"
+                : "text-sp-text-secondary",
+            )}
+          >
+            {t("panels.insarWorkbench.mobileTabViewport")}
+          </button>
+        </div>
+      )}
 
       {/* Main 3-Pane Split Body */}
       <div className="relative flex-1 min-h-0 flex overflow-hidden">
@@ -1746,6 +1785,48 @@ export function InsarStandardWorkbenchView({
           createProjectError={createProjectError}
         />
 
+        {!inspection ? (
+          <main
+            data-testid="insar-workbench-empty-state"
+            className="flex-1 min-w-0 h-full overflow-y-auto flex items-center justify-center p-6 bg-sp-canvas/30"
+          >
+            <div className="w-full max-w-md rounded-sp-lg border border-sp-line bg-sp-surface px-6 py-7 text-center shadow-xs">
+              <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center rounded-sp-md border border-sp-line bg-sp-canvas text-sp-text-secondary">
+                <Layers className="h-5 w-5" strokeWidth={1.75} />
+              </div>
+              <h2 className="text-sm font-semibold text-sp-text">
+                {t("panels.insarWorkbench.emptyStateTitle")}
+              </h2>
+              <p className="mt-2 text-xs leading-relaxed text-sp-text-secondary">
+                {t("panels.insarWorkbench.emptyStateDesc")}
+              </p>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  data-testid="insar-empty-create-project-btn"
+                  onClick={() => {
+                    setCreateProjectError(null);
+                    setCreateDialogOpen(true);
+                  }}
+                  className="eo-settings-btn-primary h-8 px-3.5 text-xs whitespace-nowrap inline-flex items-center gap-1.5"
+                >
+                  <FolderPlus className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t("panels.insarWorkbench.createAdoptProject")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="insar-empty-open-steps-btn"
+                  onClick={() => onSwitchToClassicStep()}
+                  className="eo-settings-btn-secondary h-8 px-3.5 text-xs whitespace-nowrap inline-flex items-center gap-1.5"
+                >
+                  <span>{t("panels.insarWorkbench.openDetailStepBtn")}</span>
+                  <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+                </button>
+              </div>
+            </div>
+          </main>
+        ) : (
+          <>
         {/* Desktop >=1080px shows Inspector + Viewport side by side; <1080px switches cleanly */}
         <div
           className={cn(
@@ -1871,6 +1952,16 @@ export function InsarStandardWorkbenchView({
             velocityStretchMode={velocityStretchMode}
             velocityVminOverride={velocityVminOverride}
             velocityVmaxOverride={velocityVmaxOverride}
+            requestedVelocityColormap={requestedVelocityColormap}
+            requestedVelocityStretchMode={requestedVelocityStretchMode}
+            requestedVelocityVabsOverride={requestedVelocityVabsOverride}
+            requestedVelocityVminOverride={requestedVelocityVminOverride}
+            requestedVelocityVmaxOverride={requestedVelocityVmaxOverride}
+            condaEnvPath={condaEnvPath}
+            referenceLat={referenceLat}
+            referenceLon={referenceLon}
+            activeVelocityFile={activeVelocityFile}
+            deformationTifPath={deformationTifPath}
             onChangeVelocityDisplay={onChangeVelocityDisplay}
             logs={
               isSop01Local
@@ -1908,6 +1999,8 @@ export function InsarStandardWorkbenchView({
             onPushToMap={isSop01Local ? handlePushLocalBurstOverlay : onRequestPushToMap}
           />
         </div>
+          </>
+        )}
       </div>
     </div>
   );

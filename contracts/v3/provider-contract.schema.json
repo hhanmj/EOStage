@@ -6991,6 +6991,16 @@
         "recommended": {
           "type": "boolean",
           "default": false
+        },
+        "description_zh": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 200,
+          "default": null,
+          "description": "Optional muted scientific caveat or auth-tier explanation rendered below label_zh."
         }
       }
     },

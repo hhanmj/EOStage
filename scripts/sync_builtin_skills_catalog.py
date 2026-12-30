@@ -222,6 +222,12 @@ BUNDLE_ALL_TEXT_IDS = {
     "radar-satellite-analysis",
     "dem-datum-conversion",
     "s1-precise-orbit",
+    "spatial-data-preflight",
+    "geodata-license-provenance",
+    "landsat-observation-availability",
+    "geodetector-opgd",
+    "zarr-dask-datacube",
+    "uncertainty-and-units",
 }
 
 PARTIAL_METADATA_OVERRIDES: dict[str, dict] = {
@@ -616,6 +622,7 @@ def build_synced_outputs(
     # 3. Refresh bundledFileContents from disk & regenerate the catalog/payload TS sources
     manifest["generatedAt"] = "2026-11-20T18:20:00Z"
     manifest["totalSkills"] = len(manifest["skills"])
+    manifest["skillCount"] = len(manifest["skills"])
 
     ts_packages: list[dict] = []
     ts_payloads: dict[str, dict] = {}
@@ -632,7 +639,7 @@ def build_synced_outputs(
                 rel = fmeta["path"]
                 if rel == "SKILL.md":
                     continue
-                if rel.endswith((".md", ".txt", ".yaml", ".py")):
+                if rel.endswith((".md", ".txt", ".yaml", ".py", ".mplstyle")):
                     content = (skill_dir / rel).read_text(encoding="utf-8")
                     assert_clean_skill_text(f"{sid}/{rel}", content)
                     bundled[rel] = content
@@ -687,6 +694,21 @@ def check_sync(
     errors: list[str] = []
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest_skills = [s for s in manifest.get("skills", []) if isinstance(s, dict)]
+    expected_skill_count = len(manifest_skills)
+    total_skills = manifest.get("totalSkills")
+    skill_count = manifest.get("skillCount")
+    if total_skills != expected_skill_count:
+        errors.append(
+            f"manifest.json: totalSkills ({total_skills!r}) != len(skills) ({expected_skill_count})"
+        )
+    if skill_count != expected_skill_count:
+        errors.append(
+            f"manifest.json: skillCount ({skill_count!r}) != len(skills) ({expected_skill_count})"
+        )
+    if skill_count != total_skills:
+        errors.append(
+            f"manifest.json: skillCount ({skill_count!r}) != totalSkills ({total_skills!r})"
+        )
     manifest_ids = {s.get("id") for s in manifest_skills if isinstance(s.get("id"), str)}
     disk_ids = {
         p.name
@@ -801,7 +823,7 @@ def check_sync(
             rel = fmeta["path"]
             if rel == "SKILL.md" or rel in bundled:
                 continue
-            bundled_expected = sid in BUNDLE_ALL_TEXT_IDS and rel.endswith((".md", ".txt", ".yaml", ".py"))
+            bundled_expected = sid in BUNDLE_ALL_TEXT_IDS and rel.endswith((".md", ".txt", ".yaml", ".py", ".mplstyle"))
             if fmeta.get("kind") == "license" or bundled_expected:
                 errors.append(
                     f"geoscienceSkillsPayloads.ts:{sid}: disk file not bundled in payload: {rel!r}"

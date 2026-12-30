@@ -24,6 +24,12 @@ license: Apache-2.0
 |---|---|
 | 检查预览与交付是否被混为同一成功状态 | [check-workbench-states.md](references/check-workbench-states.md) |
 
+## Known Limitations
+
+- State-contract specifications define behavioral boundaries and acceptance gates, not runtime performance benchmarks or visual layout aesthetics.
+- Separating preview success from physical disk delivery prevents false completion claims, but still requires real end-to-end verification against actual provider responses and local storage.
+- Abstract workflow contracts cannot substitute for dataset-specific physical constraints such as vertical datums, orbital timing, or cloud-mask validity.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required; the output is a requirement, state-contract and acceptance document only.

@@ -59,9 +59,25 @@ export interface Hyp3JobsPanelProps {
   onAccountChange?: (account: Hyp3AccountAndCosts | null) => void;
   /** Open the docked InSAR Assistant to diagnose a failed HyP3 job. */
   onDiagnoseFailedJob?: (job: Hyp3TrackedJob) => void;
+  /** Reports whether this panel's foreground 15s remote polling interval is currently active. */
+  onPollingActiveChange?: (polling: boolean) => void;
 }
 
 type JobFilter = "all" | "active" | "succeeded" | "failed";
+
+function mergeTrackedJobs(
+  existing: readonly Hyp3TrackedJob[],
+  incoming: readonly Hyp3TrackedJob[],
+): Hyp3TrackedJob[] {
+  const byKey = new Map<string, Hyp3TrackedJob>();
+  for (const item of existing) {
+    byKey.set(`${item.deployment}:${item.job.job_id}`, item);
+  }
+  for (const item of incoming) {
+    byKey.set(`${item.deployment}:${item.job.job_id}`, item);
+  }
+  return Array.from(byKey.values());
+}
 
 export function Hyp3JobsPanel({
   active,
@@ -73,6 +89,7 @@ export function Hyp3JobsPanel({
   onJobsChange,
   onAccountChange,
   onDiagnoseFailedJob,
+  onPollingActiveChange,
 }: Hyp3JobsPanelProps) {
   const { t } = useI18n();
   const [readiness, setReadiness] = useState<Hyp3EarthdataReadiness>("missing");
@@ -82,6 +99,8 @@ export function Hyp3JobsPanel({
   });
   const activeDeployment = deployment ?? prefs.deployment;
   const [jobs, setJobs] = useState<Hyp3TrackedJob[]>([]);
+  const jobsRef = useRef<Hyp3TrackedJob[]>([]);
+  jobsRef.current = jobs;
   const [activeDownloads, setActiveDownloads] = useState<Hyp3DownloadProgress[]>([]);
   const [userProfile, setUserProfile] = useState<Hyp3UserProfile | null>(null);
   const [filter, setFilter] = useState<JobFilter>("all");
@@ -181,9 +200,22 @@ export function Hyp3JobsPanel({
           hyp3SyncJobs(targetDeployment, effectiveName),
           hyp3RefreshAccountAndCosts(targetDeployment).catch(() => null),
         ]);
-        setJobs(syncRes.jobs);
+        if (effectiveName !== null) {
+          // Project-filtered sync returns only the matching subset from backend;
+          // fetch the full persisted store and merge incoming updates so other
+          // running batches stay tracked by the parent and background monitor.
+          const fullSnap = await hyp3GetState().catch(() => null);
+          const mergedJobs = mergeTrackedJobs(
+            fullSnap?.jobs ?? jobsRef.current,
+            syncRes.jobs,
+          );
+          setJobs(mergedJobs);
+          reportJobs(mergedJobs);
+        } else {
+          setJobs(syncRes.jobs);
+          reportJobs(syncRes.jobs);
+        }
         setSyncTruncated(Boolean(syncRes.truncated));
-        reportJobs(syncRes.jobs);
         if (accountRes) {
           setUserProfile(accountRes.user);
           onAccountChange?.(accountRes);
@@ -216,16 +248,26 @@ export function Hyp3JobsPanel({
     [activeDownloads]
   );
 
+  const isRemotePollingActive =
+    active && readiness === "ready" && hasNonTerminalJobs && !unauthorizedStopped;
+
+  useEffect(() => {
+    onPollingActiveChange?.(isRemotePollingActive);
+    return () => {
+      onPollingActiveChange?.(false);
+    };
+  }, [isRemotePollingActive, onPollingActiveChange]);
+
   // 15s smart remote polling ONLY while mounted/active, Earthdata ready, non-terminal jobs exist, and not 401
   useEffect(() => {
-    if (!active || readiness !== "ready" || !hasNonTerminalJobs || unauthorizedStopped) {
+    if (!isRemotePollingActive) {
       return;
     }
     const timer = window.setInterval(() => {
       void handleSync(activeDeployment);
     }, 15000);
     return () => window.clearInterval(timer);
-  }, [active, handleSync, hasNonTerminalJobs, activeDeployment, readiness, unauthorizedStopped]);
+  }, [isRemotePollingActive, handleSync, activeDeployment]);
 
   // Fast 1s local state refresh ONLY while a file download is actively streaming
   useEffect(() => {

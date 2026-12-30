@@ -134,6 +134,12 @@ Other models use other range factors; prefer passing the model object.
 - **Deliverables:** prediction surface, uncertainty surface, variogram and parameters, validation table, sampling-support mask, and method limitations.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before relying on package APIs or defaults and record the checked date.
 
+## Known Limitations
+
+- Ordinary and Universal Kriging assume second-order stationarity (or a modeled trend) and reliable empirical variogram estimation; sparse or heavily clustered samples (<30–50 points) yield unstable range and sill parameters.
+- Kriging smooths local extremes by construction and cannot reconstruct sharp physical discontinuities such as fault scarps, cliffs, or abrupt land-cover boundaries without external covariates.
+- Computing variogram lags in geographic degrees (`EPSG:4326`) distorts east-west distances away from the equator and invalidates anisotropy and range estimates.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required; all interpolation runs on sample values the user provides or has loaded locally.

@@ -23,6 +23,12 @@ description: "Long-term 30m land cover transition matrix and hazard exposure ana
 
 转移矩阵计算代码与 InSAR 建成区沉降暴露统计见 [references/whu-clcd-transition-matrix.md](references/whu-clcd-transition-matrix.md)。
 
+## Known Limitations
+
+- WHU CLCD is a 30 m annual national product for China (1985–present); small linear features, narrow mountain roads, and sub-30 m rural settlements are mixed or omitted at 30 m resolution.
+- Spectral confusion between barren rock, alpine scree, dry riverbeds, and impervious urban surfaces can introduce false transitions in arid or steep mountainous regions.
+- Categorical class codes (`1..9`) must never be resampled with bilinear or cubic interpolation; area totals must be computed in an equal-area projection and validated against independent samples for accuracy-adjusted area.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required: the WHU CLCD product is published on a public Zenodo record and the desktop CLCD tooling downloads it without any login; local CLCD or WorldCover rasters and InSAR fields need none.

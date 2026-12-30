@@ -62,9 +62,9 @@ BLOCK_SCALAR_RE = re.compile(r"^([|>])([+-]?\d*|\d*[+-]?)$")
 CJK_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
 PYTHON_SHEBANG_RE = re.compile(r"^#!.*\bpython[0-9.]*\b")
 
-# Fail-closed baseline: the repository ships 29 bundled skills. A sparse checkout,
+# Fail-closed baseline: the repository ships 35 bundled skills. A sparse checkout,
 # path refactor or accidental deletion must never turn the gate green with fewer.
-MIN_BUILTIN_SKILL_COUNT = 29
+MIN_BUILTIN_SKILL_COUNT = 35
 
 PYTHON_SCRIPT_SUFFIXES = frozenset({".py", ".pyw"})
 IGNORED_SKILL_DIR_NAMES = frozenset({"__pycache__"})
@@ -83,7 +83,7 @@ ALLOWED_ROOT_FILES = frozenset(
     }
 )
 ALLOWED_SUBDIR_EXTENSIONS: dict[str, frozenset[str]] = {
-    "references": frozenset({".md", ".txt"}),
+    "references": frozenset({".md", ".txt", ".mplstyle"}),
     "scripts": frozenset({".py", ".pyw"}),
     "assets": frozenset(
         {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".pdf", ".json", ".html"}
@@ -1148,6 +1148,21 @@ def validate_localized_metadata(
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     skills_list = manifest.get("skills", [])
+    expected_count = len(skills_list)
+    total_skills = manifest.get("totalSkills")
+    skill_count = manifest.get("skillCount")
+    if total_skills != expected_count:
+        errors.append(
+            f"manifest.json: totalSkills ({total_skills!r}) != len(skills) ({expected_count})"
+        )
+    if skill_count != expected_count:
+        errors.append(
+            f"manifest.json: skillCount ({skill_count!r}) != len(skills) ({expected_count})"
+        )
+    if skill_count != total_skills:
+        errors.append(
+            f"manifest.json: skillCount ({skill_count!r}) != totalSkills ({total_skills!r})"
+        )
     by_id = {
         entry.get("id"): entry
         for entry in skills_list

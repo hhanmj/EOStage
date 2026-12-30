@@ -151,6 +151,7 @@ test("shared shell/api/ modules evaluate dynamically across zh-CN, en, and ja wh
     assert.equal(KNOWN_NETWORK_SOURCES[1].default_override, "system");
     assert.equal(KNOWN_NETWORK_SOURCES[2].default_override, "system");
     assert.equal(KNOWN_NETWORK_SOURCES[9].id, "comet_licsar");
+    assert.equal(KNOWN_NETWORK_SOURCES[9].default_override, "system");
     assert.equal(PROXY_MODE_OPTIONS[0].label_zh, "直连（推荐）");
     assert.equal(SOURCE_OVERRIDE_OPTIONS[0].label_zh, "跟随全局");
     assert.equal(PROBE_ERROR_REASONS.timeout, "连接超时（12 秒内未响应）");

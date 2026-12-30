@@ -98,8 +98,8 @@ export const CATALOG_ITEM_TRANSLATIONS: Record<
       timeRange: "2014-10 to Present",
       accountText: "No account required",
       description:
-        "Automated Sentinel-1 standard-frame InSAR interferograms (.geo.unw.tif / .geo.cc.tif) across tectonic belts by COMET, ready for rapid fault, volcano, and landslide analysis.",
-      filters: ["LiCSAR Frame ID", "Interferometric Date Pair", "Output Layer"],
+        "Automated Sentinel-1 standard-frame InSAR products (coherence .geo.cc.tif / unwrapped .geo.unw.tif / wrapped .geo.diff_pha.tif / frame DEM) across tectonic belts by COMET, free to access (defaults to system proxy).",
+      filters: ["Product Type (Coherence / Unwrapped / Wrapped / DEM / All)", "LiCSAR Track / Frame ID", "Interferometric Date Pair"],
       companionDownloads: ["GACOS Tropospheric Delay", "ERA5 Reanalysis"],
     },
     ja: {
@@ -109,8 +109,8 @@ export const CATALOG_ITEM_TRANSLATIONS: Record<
       timeRange: "2014年10月〜現在",
       accountText: "アカウント不要",
       description:
-        "英国 COMET が自動生成する変動帯 Sentinel-1 標準フレーム干渉プロダクト (.geo.unw.tif / .geo.cc.tif)。アカウント不要で断層・火山・地すべり監視に最適です。",
-      filters: ["LiCSAR Frame ID", "干渉ペア日付", "出力レイヤー"],
+        "英国 COMET が自動生成する変動帯 Sentinel-1 標準フレーム干渉プロダクト（コヒーレンス .geo.cc.tif / アンラップ .geo.unw.tif / ラップ位相 .geo.diff_pha.tif / フレーム DEM）。アカウント不要（既定でシステムプロキシ経由）。",
+      filters: ["プロダクト種別 (コヒーレンス / アンラップ / ラップ位相 / DEM / すべて)", "LiCSAR Track / Frame ID", "干渉ペア日付"],
       companionDownloads: ["GACOS 大気遅延", "ERA5 大気再解析"],
     },
   },

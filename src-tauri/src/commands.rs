@@ -7273,12 +7273,23 @@ pub async fn application_install_custom_skill_from_folder(
 #[tauri::command]
 pub async fn application_usage_statistics(
     window: tauri::WebviewWindow,
+    time_window: Option<String>,
 ) -> Result<crate::application::ApplicationUsageStatisticsResponse, ShellError> {
     validate_application_window(&window)?;
+    let parsed_window = crate::application::UsageTimeWindow::parse_optional(time_window.as_deref())
+        .map_err(|err| ShellError::application_service_with_context("V3_INVALID_ARGS", err))?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
-        crate::application::compute_application_usage_statistics(&state).map_err(|err| {
+        let result = if time_window.is_none() {
+            crate::application::compute_application_usage_statistics(&state)
+        } else {
+            crate::application::compute_application_usage_statistics_for_window(
+                &state,
+                parsed_window,
+            )
+        };
+        result.map_err(|err| {
             ShellError::application_service_with_context("V3_USAGE_STATISTICS_FAILED", err)
         })
     })
@@ -13007,7 +13018,12 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_usage_statistics" => {
-            match tauri::async_runtime::block_on(application_usage_statistics(window.clone())) {
+            let arg_time_window: Option<String> =
+                extract_cdp_arg(args, "time_window", "timeWindow")?;
+            match tauri::async_runtime::block_on(application_usage_statistics(
+                window.clone(),
+                arg_time_window,
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

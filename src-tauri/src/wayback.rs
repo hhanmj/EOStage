@@ -1760,6 +1760,7 @@ mod tests {
                 end_date: None,
                 osm_tag: None,
                 dem_product: None,
+                product_type: None,
                 iso3: None,
                 year: Some(15),
                 output_path: None,
