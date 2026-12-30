@@ -1,0 +1,18 @@
+export const geeExport = {
+  title: "GEE コード・選定リストを書き出す",
+  subtitle: "クォータ消費なしで現在の AOI・期間・選定シーンを再現可能に出力します",
+  formatPython: "GEE Python",
+  formatJavaScript: "GEE JS",
+  formatCsv: "CSV リスト",
+  formatJson: "JSON リスト",
+  datasetLabel: "データセット",
+  dateRangeLabel: "期間",
+  sceneCountLabel: "選定シーン {count} 件",
+  conditionOnlyLabel: "検索条件ベースで出力",
+  copyBtn: "コピー",
+  copiedBtn: "コピー済み",
+  downloadBtn: "ダウンロード",
+  sendToInspectBtn: "スクリプト検査へ送る",
+  closeBtn: "閉じる",
+  errorPrefix: "出力の生成に失敗しました: {message}",
+};
