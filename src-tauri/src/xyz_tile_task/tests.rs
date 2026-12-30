@@ -398,6 +398,7 @@ fn raw_folder_resumable_skip_existing_and_ssrf_guards() {
         custom_headers: None,
         display_name: None,
         allow_loopback_for_test: false,
+        ..XyzTileTaskSpec::default()
     };
     assert!(bad_spec.validate_and_resolve().is_err());
 
@@ -521,6 +522,7 @@ fn end_to_end_loopback_submit_pause_resume_and_cancel() {
         custom_headers: None,
         display_name: Some("E2E Pause/Resume Test".to_owned()),
         allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
     };
 
     let submit_start = Instant::now();
@@ -618,6 +620,7 @@ fn end_to_end_loopback_submit_pause_resume_and_cancel() {
         custom_headers: None,
         display_name: Some("E2E Cancel Test".to_owned()),
         allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
     };
 
     let resp_b = submit_xyz_tile_download_task_with_registry(
@@ -707,6 +710,7 @@ fn p0_1_provider_routed_xyz_rearm_never_invokes_fallback_hook() {
         custom_headers: None,
         display_name: Some("P0-1 Rearm Routing".to_owned()),
         allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
     };
 
     let resp = submit_xyz_tile_download_task_with_registry(
@@ -892,6 +896,7 @@ fn p0_2_ssrf_serde_skip_ipv6_tunnels_fail_closed_dns_and_cross_origin_header_str
         custom_headers: Some(headers),
         display_name: None,
         allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
     };
     let resolved = spec.validate_and_resolve().expect("resolve redirect spec");
     let control = Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new());
@@ -1050,7 +1055,7 @@ fn p1_2_mid_packaging_cancel_and_offline_sidecar_cleanup() {
     assert!(p_data.exists() && p_index.exists());
     // Also place a finalized dummy dest file to confirm offline sidecar cleanup never deletes it.
     fs::write(&paused_dest, b"finalized-sentinel").expect("write sentinel");
-    cleanup_offline_xyz_sidecars(XyzExportFormat::Pmtiles, &paused_dest);
+    cleanup_offline_xyz_sidecars(XyzExportFormat::Pmtiles, &paused_dest, None);
     assert!(!p_data.exists());
     assert!(!p_index.exists());
     assert!(
@@ -1172,6 +1177,7 @@ fn p1_4_polygon_holes_nonfinite_zoom_clamp_and_gcj02_bbox_shift() {
         custom_headers: None,
         display_name: None,
         allow_loopback_for_test: false,
+        ..XyzTileTaskSpec::default()
     };
     assert!(
         bad_poly_spec.validate_and_resolve().is_err(),
@@ -1204,6 +1210,7 @@ fn p1_4_polygon_holes_nonfinite_zoom_clamp_and_gcj02_bbox_shift() {
         custom_headers: None,
         display_name: None,
         allow_loopback_for_test: false,
+        ..XyzTileTaskSpec::default()
     };
     let resolved_gcj = gcj_spec.validate_and_resolve().expect("resolve gcj spec");
     assert!(resolved_gcj.is_gcj02);
@@ -1262,6 +1269,7 @@ fn p1_5_custom_url_placeholders_source_key_allowlist_and_tianditu_preflight() {
         custom_headers: None,
         display_name: None,
         allow_loopback_for_test: false,
+        ..XyzTileTaskSpec::default()
     };
     assert!(
         base_spec("esri_wayback").validate_and_resolve().is_err(),
@@ -1355,6 +1363,7 @@ fn p2_2_low_disk_headroom_pauses_and_preserves_sidecars() {
         custom_headers: None,
         display_name: None,
         allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
     };
 
     // Request u64::MAX free bytes so disk headroom check triggers immediately before Packaging.
@@ -1456,6 +1465,7 @@ fn p2_3_hard_failure_fails_task_sparse_404_completes_and_progress_excludes_faile
         custom_headers: None,
         display_name: None,
         allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
     };
     let resolved_500 = spec_500.validate_and_resolve().expect("resolve 500");
     let outcome_500 = run_tile_download_pipeline(
@@ -1533,6 +1543,7 @@ fn p2_3_hard_failure_fails_task_sparse_404_completes_and_progress_excludes_faile
         custom_headers: None,
         display_name: None,
         allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
     };
     let resolved_404 = spec_404.validate_and_resolve().expect("resolve 404");
     let outcome_404 = run_tile_download_pipeline(
@@ -1865,6 +1876,7 @@ fn codex_p2_retry_during_cancelled_coordinator_drain_rearms_after_exit() {
         custom_headers: None,
         display_name: Some("Rearm After Cancel Test".to_owned()),
         allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
     };
 
     let resp = submit_xyz_tile_download_task_with_registry(
@@ -2160,6 +2172,7 @@ fn codex_p2_vector_tile_pbf_format_propagated_to_mbtiles_and_raw_folder() {
         custom_headers: None,
         display_name: Some("Vector MBTiles".to_owned()),
         allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
     };
     let mb_resolved = mb_spec.validate_and_resolve().expect("resolve mb vector");
     let mb_outcome = run_tile_download_pipeline(
@@ -2220,6 +2233,7 @@ fn codex_p2_vector_tile_pbf_format_propagated_to_mbtiles_and_raw_folder() {
         custom_headers: None,
         display_name: Some("Vector RawFolder".to_owned()),
         allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
     };
     let raw_resolved = raw_spec.validate_and_resolve().expect("resolve raw vector");
     let raw_outcome = run_tile_download_pipeline(
@@ -2323,15 +2337,23 @@ fn try_build_agent_xyz_tile_spec_routes_native_formats_and_skips_mosaic_gtiff() 
         .expect("valid raw spec");
     assert_eq!(raw_spec.export_format, XyzExportFormat::RawFolder);
 
-    // Mosaic / GeoTIFF / ZIP / ENVI / GCJ-02 / bare nomosaic / search / preview / overlay -> None
-    assert!(try_build_agent_xyz_tile_spec(&base_req("arcgis_satellite:15:mosaic:gtiff")).is_none());
-    assert!(try_build_agent_xyz_tile_spec(&base_req("arcgis_satellite:15:nomosaic:zip")).is_none());
-    assert!(
-        try_build_agent_xyz_tile_spec(&base_req("arcgis_satellite:15:nomosaic:envi")).is_none()
-    );
-    assert!(
-        try_build_agent_xyz_tile_spec(&base_req("gaode_satellite:15:nomosaic:pmtiles")).is_none()
-    );
+    // All 10 formats (including mosaic gtiff, zip, envi, gcj02, overlay) now route to async engine
+    let gtiff_spec = try_build_agent_xyz_tile_spec(&base_req("arcgis_satellite:15:mosaic:gtiff"))
+        .expect("gtiff should route to async engine")
+        .expect("valid gtiff spec");
+    assert_eq!(gtiff_spec.export_format, XyzExportFormat::Gtiff);
+    let zip_spec = try_build_agent_xyz_tile_spec(&base_req("arcgis_satellite:15:nomosaic:zip"))
+        .expect("zip should route to async engine")
+        .expect("valid zip spec");
+    assert_eq!(zip_spec.export_format, XyzExportFormat::Zip);
+    let envi_spec = try_build_agent_xyz_tile_spec(&base_req("arcgis_satellite:15:nomosaic:envi"))
+        .expect("envi should route to async engine")
+        .expect("valid envi spec");
+    assert_eq!(envi_spec.export_format, XyzExportFormat::Envi);
+    let gcj_spec = try_build_agent_xyz_tile_spec(&base_req("gaode_satellite:15:nomosaic:pmtiles"))
+        .expect("gaode pmtiles should route to async engine")
+        .expect("valid gaode spec");
+    assert_eq!(gcj_spec.export_format, XyzExportFormat::Pmtiles);
     assert!(try_build_agent_xyz_tile_spec(&base_req("osm:14:nomosaic")).is_none());
 
     // Read-only search/preview must NEVER trigger async download
@@ -2341,10 +2363,13 @@ fn try_build_agent_xyz_tile_spec_routes_native_formats_and_skips_mosaic_gtiff() 
     search_req.tool_name = Some("preview".to_owned());
     assert!(try_build_agent_xyz_tile_spec(&search_req).is_none());
 
-    // Overlay source falls back to Slice 3
+    // Overlay source is forwarded into the unified async spec
     let mut overlay_req = base_req("arcgis_satellite:15:nomosaic:pmtiles");
     overlay_req.overlay_source = Some("esri_labels".to_owned());
-    assert!(try_build_agent_xyz_tile_spec(&overlay_req).is_none());
+    let ov_spec = try_build_agent_xyz_tile_spec(&overlay_req)
+        .expect("overlay should route to async engine")
+        .expect("valid overlay spec");
+    assert_eq!(ov_spec.overlay_source.as_deref(), Some("esri_labels"));
 
     // zooms, max_qps, resume, clip_to_aoi forwarding
     let mut rich_req = base_req("arcgis_satellite:13:nomosaic:pmtiles");
@@ -2649,4 +2674,896 @@ fn xyz_hop_transport_enforces_proxy_ssrf_for_custom_and_allows_builtin_official(
             pinned_addrs: vec![SocketAddr::from(([93, 184, 216, 34], 443))],
         }
     );
+}
+
+fn make_solid_256_png(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let mut rgba = vec![0u8; 256 * 256 * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
+        px[3] = a;
+    }
+    insar_gis::encode_rgba_png_bytes(256, 256, &rgba, true).expect("encode 256x256 png")
+}
+
+#[test]
+fn slice2_nasa_gibs_sources_url_max_zoom_and_date_validation() {
+    use crate::xyz_tile_task::sources::{
+        build_nasa_gibs_tile_url, is_nasa_gibs_source, nasa_gibs_max_zoom, validate_nasa_gibs_date,
+        NASA_MODIS_TERRA_TRUE_COLOR_KEY, NASA_VIIRS_SNPP_TRUE_COLOR_KEY,
+    };
+    use crate::xyz_tile_task::spec::{
+        build_async_xyz_tile_url_with_date, human_xyz_provider_label,
+    };
+
+    assert!(is_nasa_gibs_source(NASA_MODIS_TERRA_TRUE_COLOR_KEY));
+    assert!(is_nasa_gibs_source(NASA_VIIRS_SNPP_TRUE_COLOR_KEY));
+    assert_eq!(nasa_gibs_max_zoom(NASA_MODIS_TERRA_TRUE_COLOR_KEY), Some(9));
+    assert_eq!(nasa_gibs_max_zoom(NASA_VIIRS_SNPP_TRUE_COLOR_KEY), Some(9));
+    assert_eq!(
+        human_xyz_provider_label(NASA_MODIS_TERRA_TRUE_COLOR_KEY),
+        "NASA MODIS Terra True Color"
+    );
+    assert_eq!(
+        human_xyz_provider_label(NASA_VIIRS_SNPP_TRUE_COLOR_KEY),
+        "NASA VIIRS Suomi NPP True Color"
+    );
+
+    let modis_default = build_async_xyz_tile_url_with_date(
+        NASA_MODIS_TERRA_TRUE_COLOR_KEY,
+        "",
+        "default",
+        5,
+        10,
+        12,
+        "",
+    );
+    assert_eq!(
+        modis_default,
+        "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/MODIS_Terra_CorrectedReflectance_TrueColor/default/default/GoogleMapsCompatible_Level9/5/12/10.jpg"
+    );
+
+    let viirs_dated =
+        build_nasa_gibs_tile_url(NASA_VIIRS_SNPP_TRUE_COLOR_KEY, "2025-07-15", 8, 200, 95)
+            .expect("viirs url");
+    assert_eq!(
+        viirs_dated,
+        "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_SNPP_CorrectedReflectance_TrueColor/default/2025-07-15/GoogleMapsCompatible_Level9/8/95/200.jpg"
+    );
+
+    assert_eq!(validate_nasa_gibs_date(None).unwrap(), "default");
+    assert_eq!(validate_nasa_gibs_date(Some("default")).unwrap(), "default");
+    assert_eq!(
+        validate_nasa_gibs_date(Some("2025-07-15")).unwrap(),
+        "2025-07-15"
+    );
+    assert!(validate_nasa_gibs_date(Some("2025-13-40")).is_err());
+    assert!(validate_nasa_gibs_date(Some("../etc/passwd")).is_err());
+
+    let dir = unique_temp_dir("slice2_gibs_spec");
+    let ok_spec = XyzTileTaskSpec {
+        source_key: NASA_MODIS_TERRA_TRUE_COLOR_KEY.to_owned(),
+        bbox: [114.0, 30.0, 115.0, 31.0],
+        zoom_levels: vec![9],
+        export_format: XyzExportFormat::Gtiff,
+        output_dir: dir.to_string_lossy().into_owned(),
+        date: Some("2025-07-15".to_owned()),
+        ..XyzTileTaskSpec::default()
+    };
+    let resolved = ok_spec.validate_and_resolve().expect("valid gibs spec");
+    assert_eq!(resolved.date, "2025-07-15");
+    assert!(!resolved.requires_native_gis);
+
+    let bad_zoom = XyzTileTaskSpec {
+        zoom_levels: vec![10],
+        ..ok_spec.clone()
+    };
+    assert!(bad_zoom
+        .validate_and_resolve()
+        .expect_err("zoom 10 exceeds GIBS max 9")
+        .contains("XYZ_ZOOM_OUT_OF_RANGE"));
+
+    let bad_date = XyzTileTaskSpec {
+        date: Some("not-a-date".to_owned()),
+        ..ok_spec
+    };
+    assert!(bad_date
+        .validate_and_resolve()
+        .expect_err("invalid GIBS date must fail")
+        .contains("XYZ_INVALID_GIBS_DATE"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slice2_coord_sys_override_wgs84_suppresses_gcj02_on_amap_and_qq_custom_urls() {
+    let dir = unique_temp_dir("slice2_coord_override");
+    let raw_bbox = [116.3, 39.8, 116.5, 40.0];
+    let raw_rings = vec![vec![
+        [116.32, 39.82],
+        [116.48, 39.82],
+        [116.48, 39.98],
+        [116.32, 39.98],
+        [116.32, 39.82],
+    ]];
+
+    for custom_tpl in [
+        "https://webrd0{s}.is.autonavi.com/appmaptile?x={x}&y={y}&z={z}",
+        "https://rt0.map.gtimg.com/tile?z={z}&x={x}&y={y}",
+    ] {
+        // Without override -> auto-detected as GCJ-02
+        let auto_spec = XyzTileTaskSpec {
+            source_key: "custom_xyz".to_owned(),
+            custom_url_template: Some(custom_tpl.to_owned()),
+            bbox: raw_bbox,
+            aoi_polygon_rings: Some(raw_rings.clone()),
+            zoom_levels: vec![10],
+            export_format: XyzExportFormat::Gtiff,
+            output_dir: dir.to_string_lossy().into_owned(),
+            ..XyzTileTaskSpec::default()
+        };
+        let auto_res = auto_spec.validate_and_resolve().expect("auto gcj02");
+        assert!(
+            auto_res.is_gcj02,
+            "expected GCJ-02 auto-detect for {custom_tpl}"
+        );
+        assert!(auto_res.rectify_gcj02);
+        assert!(auto_res.requires_native_gis);
+        assert_ne!(auto_res.bbox, raw_bbox);
+
+        // With `coord_sys_override = "wgs84"` -> MUST suppress GCJ-02 transform & rectification
+        let override_spec = XyzTileTaskSpec {
+            coord_sys_override: Some("wgs84".to_owned()),
+            ..auto_spec.clone()
+        };
+        let ov_res = override_spec
+            .validate_and_resolve()
+            .expect("wgs84 override");
+        assert!(
+            !ov_res.is_gcj02,
+            "coord_sys_override=wgs84 must disable GCJ-02 detection for {custom_tpl}"
+        );
+        assert!(!ov_res.rectify_gcj02);
+        assert!(!ov_res.requires_native_gis);
+        assert_eq!(ov_res.bbox, raw_bbox);
+        assert_eq!(ov_res.polygon_rings.as_ref(), Some(&raw_rings));
+
+        // Invalid override rejected fail-closed
+        let bad_override = XyzTileTaskSpec {
+            coord_sys_override: Some("bd09".to_owned()),
+            ..auto_spec
+        };
+        assert!(bad_override
+            .validate_and_resolve()
+            .expect_err("invalid coord_sys_override must fail")
+            .contains("XYZ_INVALID_COORD_SYS_OVERRIDE"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slice2_all_10_formats_serde_and_selective_native_gis_gate() {
+    let format_cases = [
+        ("\"gtiff\"", XyzExportFormat::Gtiff, false),
+        ("\"cog\"", XyzExportFormat::Cog, true),
+        ("\"png\"", XyzExportFormat::Png, false),
+        ("\"jpg\"", XyzExportFormat::Jpg, false),
+        ("\"jpeg\"", XyzExportFormat::Jpg, false),
+        ("\"envi\"", XyzExportFormat::Envi, true),
+        ("\"vrt\"", XyzExportFormat::Vrt, false),
+        ("\"zip\"", XyzExportFormat::Zip, false),
+        ("\"raw_folder\"", XyzExportFormat::RawFolder, false),
+        ("\"pmtiles\"", XyzExportFormat::Pmtiles, false),
+        ("\"mbtiles\"", XyzExportFormat::Mbtiles, false),
+    ];
+
+    let dir = unique_temp_dir("slice2_all10_gate");
+    for (json_tok, expected_fmt, expected_gdal) in format_cases {
+        let parsed: XyzExportFormat = serde_json::from_str(json_tok).expect("parse format");
+        assert_eq!(parsed, expected_fmt);
+        let spec = XyzTileTaskSpec {
+            source_key: "osm".to_owned(),
+            bbox: [114.2, 30.5, 114.3, 30.6],
+            zoom_levels: vec![10],
+            export_format: parsed,
+            output_dir: dir.to_string_lossy().into_owned(),
+            ..XyzTileTaskSpec::default()
+        };
+        let resolved = spec.validate_and_resolve().expect("resolve format");
+        assert_eq!(
+            resolved.requires_native_gis, expected_gdal,
+            "requires_native_gis mismatch for {json_tok}"
+        );
+    }
+
+    // Non-3857 output CRS triggers requires_native_gis
+    let crs_spec = XyzTileTaskSpec {
+        source_key: "osm".to_owned(),
+        bbox: [114.2, 30.5, 114.3, 30.6],
+        zoom_levels: vec![10],
+        export_format: XyzExportFormat::Gtiff,
+        output_crs: Some("EPSG:4326".to_owned()),
+        output_dir: dir.to_string_lossy().into_owned(),
+        ..XyzTileTaskSpec::default()
+    };
+    let crs_res = crs_spec.validate_and_resolve().expect("resolve 4326");
+    assert!(crs_res.requires_native_gis);
+
+    // Compression serde parity
+    for (raw, expected) in [
+        ("\"deflate\"", insar_gis::BigTiffCompression::Deflate),
+        ("\"lzw\"", insar_gis::BigTiffCompression::Lzw),
+        ("\"jpeg_75\"", insar_gis::BigTiffCompression::Jpeg75),
+    ] {
+        let c: insar_gis::BigTiffCompression = serde_json::from_str(raw).expect("parse comp");
+        assert_eq!(c, expected);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slice2_pure_rust_bigtiff_deflate_lzw_jpeg75_multipolygon_hole_clip_pyramids_and_grid_split() {
+    use crate::xyz_tile_task::registry::XyzTileTaskRegistry;
+    use crate::xyz_tile_task::submit_xyz_tile_download_task_with_registry;
+    use crate::xyz_tile_task::telemetry::{ProgressSink, TileDownloadPhase, TileDownloadProgress};
+    use crate::xyz_tile_task::tile_cache::TileCacheDb;
+
+    let tile_png = Arc::new(make_solid_256_png(40, 140, 210, 255));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind bigtiff mock");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop);
+    let png_ref = Arc::clone(&tile_png);
+    let srv = thread::spawn(move || {
+        while !stop_ref.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_ref.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&png_ref);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = unique_temp_dir("slice2_bigtiff_e2e");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let service = Arc::new(ApplicationService::new(
+        ApplicationServiceConfig::business_store(app_dir.join("store.sqlite3")),
+    ));
+    service.startup().expect("startup service");
+    let reg: &'static XyzTileTaskRegistry = Box::leak(Box::new(XyzTileTaskRegistry::new()));
+
+    // MultiPolygon with an interior hole over a 4x4 tile region at Z=5
+    // (at Z=5 each tile spans 11.25° lon; the [-12, 12] hole fully covers the 4 center tiles).
+    let aoi_gj = serde_json::json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [
+                [
+                    [-22.0, -22.0],
+                    [22.0, -22.0],
+                    [22.0, 22.0],
+                    [-22.0, 22.0],
+                    [-22.0, -22.0]
+                ],
+                [
+                    [-12.0, -12.0],
+                    [12.0, -12.0],
+                    [12.0, 12.0],
+                    [-12.0, 12.0],
+                    [-12.0, -12.0]
+                ]
+            ]
+        ]
+    });
+
+    for (name, compression) in [
+        ("bt_deflate", insar_gis::BigTiffCompression::Deflate),
+        ("bt_lzw", insar_gis::BigTiffCompression::Lzw),
+        ("bt_jpeg75", insar_gis::BigTiffCompression::Jpeg75),
+    ] {
+        let events: Arc<Mutex<Vec<TileDownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let sink: ProgressSink = Arc::new(move |p: &TileDownloadProgress| {
+            events_sink.lock().unwrap().push(p.clone());
+        });
+
+        let spec = XyzTileTaskSpec {
+            source_key: "custom_xyz".to_owned(),
+            custom_url_template: Some(format!("http://{addr}/{{z}}/{{x}}/{{y}}.png")),
+            bbox: [-22.0, -22.0, 22.0, 22.0],
+            aoi_geojson: Some(aoi_gj.clone()),
+            zoom_levels: vec![5],
+            export_format: XyzExportFormat::Gtiff,
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            output_name: Some(name.to_owned()),
+            max_qps: Some(128.0),
+            concurrency: Some(2),
+            compression,
+            build_pyramids: Some(true),
+            allow_loopback_for_test: true,
+            ..XyzTileTaskSpec::default()
+        };
+        let resolved_preview = spec.validate_and_resolve().expect("preview");
+        let t0 = Instant::now();
+        let resp = submit_xyz_tile_download_task_with_registry(
+            Arc::clone(&service),
+            app_dir.clone(),
+            spec,
+            Some(sink),
+            reg,
+            0,
+        )
+        .expect("submit bigtiff");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "async submit must return immediately"
+        );
+        assert!(!resp.requires_native_gis);
+        assert!(resp.estimated_bytes > 0);
+
+        reg.join_task(&resp.task_id);
+
+        let out_path = PathBuf::from(&resp.output_path);
+        assert!(
+            out_path.is_file(),
+            "BigTIFF output must exist: {}",
+            out_path.display()
+        );
+
+        let inspection =
+            insar_gis::inspect_bigtiff_structure(&out_path).expect("valid BigTIFF v43");
+        assert_eq!(inspection.version, 43);
+        assert!(inspection.ifds[0].has_epsg3857_geokeys);
+        assert_eq!(
+            inspection.ifds[0].compression,
+            compression.tiff_compression_tag()
+        );
+        assert!(
+            inspection.ifds[0].non_sparse_tiles > 0
+                && inspection.ifds[0].non_sparse_tiles < inspection.ifds[0].tile_count,
+            "inner-hole MultiPolygon clip must leave interior hole tile(s) sparse: non_sparse={}, total={}",
+            inspection.ifds[0].non_sparse_tiles,
+            inspection.ifds[0].tile_count
+        );
+        assert!(
+            inspection.ifds.iter().any(|ifd| ifd.new_subfile_type == 1),
+            "expected overview IFD (NewSubfileType=1) for {name}"
+        );
+        if compression == insar_gis::BigTiffCompression::Jpeg75 {
+            assert!(
+                inspection.ifds.iter().any(|ifd| ifd.new_subfile_type == 4),
+                "JPEG-75 must emit primary 1-bit Transparency Mask IFD (NewSubfileType=4)"
+            );
+            assert!(
+                inspection.ifds.iter().any(|ifd| ifd.new_subfile_type == 5),
+                "JPEG-75 with pyramids must emit overview mask IFD (NewSubfileType=5)"
+            );
+        }
+
+        // Verify live phase sequence includes Downloading, Stitching, BuildingOverviews, Finalizing, Completed.
+        let evs = events.lock().unwrap();
+        let phases: Vec<TileDownloadPhase> = evs.iter().map(|e| e.phase).collect();
+        assert!(
+            phases.contains(&TileDownloadPhase::Downloading),
+            "phases={phases:?}"
+        );
+        assert!(
+            phases.contains(&TileDownloadPhase::Stitching),
+            "phases={phases:?}"
+        );
+        assert!(
+            phases.contains(&TileDownloadPhase::BuildingOverviews),
+            "phases={phases:?}"
+        );
+        assert!(
+            phases.contains(&TileDownloadPhase::Finalizing),
+            "phases={phases:?}"
+        );
+        assert!(
+            phases.contains(&TileDownloadPhase::Completed),
+            "phases={phases:?}"
+        );
+
+        // Verify `tiles.sqlite` was cleaned up after completion.
+        assert!(
+            !TileCacheDb::db_path_in(&resolved_preview.tile_cache_dir).exists(),
+            "tiles.sqlite must be deleted on completion"
+        );
+    }
+
+    // Grid Auto-Split + pure-Rust `.vrt`
+    let split_spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        custom_url_template: Some(format!("http://{addr}/{{z}}/{{x}}/{{y}}.png")),
+        bbox: [-40.0, -40.0, 40.0, 40.0],
+        zoom_levels: vec![2],
+        export_format: XyzExportFormat::Gtiff,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("grid_split_test".to_owned()),
+        max_qps: Some(128.0),
+        concurrency: Some(2),
+        grid_split_max_px: Some(256),
+        build_pyramids: Some(false),
+        allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
+    };
+    let split_resp = submit_xyz_tile_download_task_with_registry(
+        Arc::clone(&service),
+        app_dir.clone(),
+        split_spec,
+        None,
+        reg,
+        0,
+    )
+    .expect("submit grid split");
+    reg.join_task(&split_resp.task_id);
+    let vrt_path = out_dir.join("grid_split_test.vrt");
+    assert!(vrt_path.is_file(), "grid split must emit .vrt mosaic index");
+    let vrt_xml = fs::read_to_string(&vrt_path).expect("read vrt");
+    assert!(vrt_xml.contains("<VRTDataset"));
+    assert!(vrt_xml.contains("EPSG:3857"));
+    assert!(out_dir.join("grid_split_test_r0_c0.tif").is_file());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slice2_pure_rust_png_jpg_vrt_zip_zero_gdal() {
+    use crate::xyz_tile_task::telemetry::TileProgressTracker;
+    use crate::xyz_tile_task::worker::{run_tile_download_pipeline, WorkerRunOutcome};
+
+    let tile_png = Arc::new(make_solid_256_png(30, 180, 90, 255));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind formats mock");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop);
+    let png_ref = Arc::clone(&tile_png);
+    let srv = thread::spawn(move || {
+        while !stop_ref.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_ref.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&png_ref);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = unique_temp_dir("slice2_pure_rust_formats");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    for (fmt, name) in [
+        (XyzExportFormat::Png, "out_png"),
+        (XyzExportFormat::Jpg, "out_jpg"),
+        (XyzExportFormat::Vrt, "out_vrt"),
+        (XyzExportFormat::Zip, "out_zip"),
+    ] {
+        let spec = XyzTileTaskSpec {
+            source_key: "custom_xyz".to_owned(),
+            custom_url_template: Some(format!("http://{addr}/{{z}}/{{x}}/{{y}}.png")),
+            bbox: [-10.0, -10.0, 10.0, 10.0],
+            zoom_levels: vec![1],
+            export_format: fmt,
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            output_name: Some(name.to_owned()),
+            max_qps: Some(128.0),
+            concurrency: Some(2),
+            allow_loopback_for_test: true,
+            ..XyzTileTaskSpec::default()
+        };
+        let resolved = spec.validate_and_resolve().expect("resolve");
+        assert!(!resolved.requires_native_gis);
+        let outcome = run_tile_download_pipeline(
+            &resolved,
+            &app_dir,
+            Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new()),
+            Arc::new(TileProgressTracker::new(
+                format!("t-{name}"),
+                format!("i-{name}"),
+                4,
+                8192,
+                None,
+                None,
+            )),
+            0,
+        );
+        let summary = match outcome {
+            WorkerRunOutcome::Completed(s) => s,
+            other => panic!("expected Completed for {name}, got {other:?}"),
+        };
+        assert!(
+            summary.output_path.is_file(),
+            "missing {}",
+            summary.output_path.display()
+        );
+
+        match fmt {
+            XyzExportFormat::Png => {
+                assert!(summary.output_path.with_extension("pgw").is_file());
+                assert!(summary.output_path.with_extension("prj").is_file());
+                let raw = fs::read(&summary.output_path).expect("read png");
+                assert!(raw.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
+            XyzExportFormat::Jpg => {
+                assert!(summary.output_path.with_extension("jgw").is_file());
+                assert!(summary.output_path.with_extension("prj").is_file());
+                let raw = fs::read(&summary.output_path).expect("read jpg");
+                assert_eq!(&raw[0..2], &[0xFF, 0xD8]);
+            }
+            XyzExportFormat::Vrt => {
+                let xml = fs::read_to_string(&summary.output_path).expect("read vrt");
+                assert!(xml.contains("<VRTDataset"));
+                assert!(xml.contains("EPSG:3857"));
+            }
+            XyzExportFormat::Zip => {
+                let f = fs::File::open(&summary.output_path).expect("open zip");
+                let mut archive = zip::ZipArchive::new(f).expect("valid zip");
+                assert!(archive.by_name("metadata.json").is_ok());
+                assert!(archive.len() >= 5);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slice2_sqlite_cache_resume_zero_duplicate_http_and_transient_503_repair() {
+    use crate::xyz_tile_task::registry::XyzTileTaskRegistry;
+    use crate::xyz_tile_task::telemetry::{ProgressSink, TileDownloadPhase, TileDownloadProgress};
+    use crate::xyz_tile_task::tile_cache::{TileCacheDb, TILE_LAYER_BASE};
+    use crate::xyz_tile_task::{
+        repair_missing_xyz_tiles_task_with_registry, submit_xyz_tile_download_task_with_registry,
+    };
+
+    let tile_png = Arc::new(make_solid_256_png(90, 120, 200, 255));
+    let fail_target_tile = Arc::new(AtomicBool::new(true));
+    let req_counts: Arc<Mutex<std::collections::HashMap<String, usize>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind repair mock");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop);
+    let fail_ref = Arc::clone(&fail_target_tile);
+    let counts_ref = Arc::clone(&req_counts);
+    let png_ref = Arc::clone(&tile_png);
+
+    let srv = thread::spawn(move || {
+        while !stop_ref.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    *counts_ref.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+
+                    if path == "/1/1/1.png" && fail_ref.load(Ordering::Acquire) {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png_ref.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&png_ref);
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = unique_temp_dir("slice2_repair_e2e");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let service = Arc::new(ApplicationService::new(
+        ApplicationServiceConfig::business_store(app_dir.join("store.sqlite3")),
+    ));
+    service.startup().expect("startup service");
+    let reg: &'static XyzTileTaskRegistry = Box::leak(Box::new(XyzTileTaskRegistry::new()));
+
+    let spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        custom_url_template: Some(format!("http://{addr}/{{z}}/{{x}}/{{y}}.png")),
+        bbox: [-10.0, -10.0, 10.0, 10.0],
+        zoom_levels: vec![1], // 4 tiles: (1,0,0), (1,1,0), (1,0,1), (1,1,1)
+        export_format: XyzExportFormat::Gtiff,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("repair_bigtiff".to_owned()),
+        max_qps: Some(128.0),
+        concurrency: Some(2),
+        build_pyramids: Some(false),
+        allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
+    };
+    let resolved = spec.validate_and_resolve().expect("resolve");
+
+    // Step 1: Run while /1/1/1.png returns 503 -> must fail with XYZ_INCOMPLETE_TILES
+    // and preserve `tiles.sqlite` with 3 ok + 1 failed rows.
+    let fail_events: Arc<Mutex<Vec<TileDownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_events_sink = Arc::clone(&fail_events);
+    let sink1: ProgressSink = Arc::new(move |p: &TileDownloadProgress| {
+        fail_events_sink.lock().unwrap().push(p.clone());
+    });
+    let resp1 = submit_xyz_tile_download_task_with_registry(
+        Arc::clone(&service),
+        app_dir.clone(),
+        spec,
+        Some(sink1),
+        reg,
+        0,
+    )
+    .expect("submit initial");
+    reg.join_task(&resp1.task_id);
+
+    assert!(!resolved.output_path.exists());
+    assert!(
+        TileCacheDb::db_path_in(&resolved.tile_cache_dir).is_file(),
+        "tiles.sqlite must be preserved on XYZ_INCOMPLETE_TILES failure"
+    );
+    {
+        let mut cache = TileCacheDb::open_or_resume(
+            &resolved.tile_cache_dir,
+            &resolved.resume_fingerprint,
+            true,
+        )
+        .expect("reopen preserved cache");
+        let (ok_cnt, fail_cnt, _) = cache.count_by_status(TILE_LAYER_BASE).expect("counts");
+        assert_eq!(ok_cnt, 3);
+        assert_eq!(fail_cnt, 1);
+        cache.close_preserving_files();
+    }
+    let last_fail_ev = fail_events.lock().unwrap().last().cloned().expect("events");
+    assert_eq!(last_fail_ev.phase, TileDownloadPhase::Failed);
+    assert!(last_fail_ev
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("XYZ_INCOMPLETE_TILES"));
+
+    // Step 2: Heal /1/1/1.png and invoke `repair_missing_xyz_tiles_task_with_registry`.
+    fail_target_tile.store(false, Ordering::Release);
+    let repair_events: Arc<Mutex<Vec<TileDownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let repair_events_sink = Arc::clone(&repair_events);
+    let sink2: ProgressSink = Arc::new(move |p: &TileDownloadProgress| {
+        repair_events_sink.lock().unwrap().push(p.clone());
+    });
+
+    let resp2 = repair_missing_xyz_tiles_task_with_registry(
+        Arc::clone(&service),
+        app_dir.clone(),
+        resp1.task_id.clone(),
+        None,
+        Some(sink2),
+        reg,
+        0,
+    )
+    .expect("repair missing");
+    assert_eq!(resp2.task_id, resp1.task_id);
+    reg.join_task(&resp2.task_id);
+
+    // Verify 0 duplicate HTTP fetches for the 3 already-cached tiles!
+    let counts = req_counts.lock().unwrap();
+    for cached_path in ["/1/0/0.png", "/1/1/0.png", "/1/0/1.png"] {
+        assert_eq!(
+            counts.get(cached_path).copied().unwrap_or(0),
+            1,
+            "cached tile {cached_path} must NOT be re-fetched on repair"
+        );
+    }
+    assert!(
+        counts.get("/1/1/1.png").copied().unwrap_or(0) > 1,
+        "failed tile /1/1/1.png must have been re-fetched"
+    );
+
+    // Verify telemetry reported `cached_tiles = 3`, `repaired_tiles = 1`, `RepairingMissing`, and `Completed`.
+    let rev = repair_events.lock().unwrap();
+    assert!(rev
+        .iter()
+        .any(|e| e.phase == TileDownloadPhase::RepairingMissing));
+    assert!(rev.iter().any(|e| e.cached_tiles == Some(3)));
+    assert!(rev.iter().any(|e| e.repaired_tiles == Some(1)));
+    assert_eq!(
+        rev.last().map(|e| e.phase),
+        Some(TileDownloadPhase::Completed)
+    );
+
+    // Verify final BigTIFF exists and is valid, SQLite task completed, and `tiles.sqlite` is cleaned up.
+    assert!(resolved.output_path.is_file());
+    assert_eq!(
+        service
+            .task_lifecycle_status_and_revision(&resp2.task_id)
+            .expect("query status")
+            .map(|(st, _)| st),
+        Some(insar_core::TaskLifecycleStatus::Completed)
+    );
+    let insp = insar_gis::inspect_bigtiff_structure(&resolved.output_path).expect("valid bigtiff");
+    assert_eq!(insp.ifds[0].non_sparse_tiles, 4);
+    assert!(
+        !TileCacheDb::db_path_in(&resolved.tile_cache_dir).exists(),
+        "tiles.sqlite must be cleaned up after repair completes"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slice2_overlay_porter_duff_compositing_end_to_end() {
+    use crate::xyz_tile_task::telemetry::TileProgressTracker;
+    use crate::xyz_tile_task::worker::{run_tile_download_pipeline, WorkerRunOutcome};
+
+    // Base: opaque red (255, 0, 0, 255). Overlay: 50% blue (0, 0, 255, 128).
+    let base_png = Arc::new(make_solid_256_png(255, 0, 0, 255));
+    let overlay_png = Arc::new(make_solid_256_png(0, 0, 255, 128));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind overlay mock");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop);
+    let base_ref = Arc::clone(&base_png);
+    let ov_ref = Arc::clone(&overlay_png);
+
+    let srv = thread::spawn(move || {
+        while !stop_ref.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    let payload = if path.starts_with("/overlay/") {
+                        &ov_ref
+                    } else {
+                        &base_ref
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(payload);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Guard overlay template override cleanly for this test.
+    let _ov_guard = {
+        let mut g = crate::geodata_tools::TEST_OVERLAY_URL_TEMPLATE_OVERRIDE
+            .lock()
+            .unwrap();
+        *g = Some(format!(
+            "http://{addr}/overlay/{{overlay}}/{{z}}/{{x}}/{{y}}.png"
+        ));
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = crate::geodata_tools::TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock() {
+                    *g = None;
+                }
+            }
+        }
+        ResetGuard
+    };
+
+    let dir = unique_temp_dir("slice2_overlay_composite");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        custom_url_template: Some(format!("http://{addr}/base/{{z}}/{{x}}/{{y}}.png")),
+        bbox: [0.0, 0.0, 1.0, 1.0],
+        zoom_levels: vec![0],
+        export_format: XyzExportFormat::Png,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("overlay_check".to_owned()),
+        overlay_source: Some("esri_labels".to_owned()),
+        max_qps: Some(128.0),
+        concurrency: Some(1),
+        allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
+    };
+    let resolved = spec.validate_and_resolve().expect("resolve overlay spec");
+    let outcome = run_tile_download_pipeline(
+        &resolved,
+        &app_dir,
+        Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new()),
+        Arc::new(TileProgressTracker::new(
+            "t-ov".to_owned(),
+            "i-ov".to_owned(),
+            1,
+            4096,
+            None,
+            None,
+        )),
+        0,
+    );
+    let summary = match outcome {
+        WorkerRunOutcome::Completed(s) => s,
+        other => panic!("expected Completed for overlay compositing, got {other:?}"),
+    };
+
+    let png_bytes = fs::read(&summary.output_path).expect("read composited png");
+    let (w, h, rgba) = insar_gis::decode_tile_image_to_rgba(&png_bytes).expect("decode png");
+    assert_eq!((w, h), (256, 256));
+    let r = rgba[0];
+    let g = rgba[1];
+    let b = rgba[2];
+    let a = rgba[3];
+    // Porter-Duff source-over: ov_a = 128/255 ≈ 0.502 => R ≈ 127, G = 0, B ≈ 128, A = 255.
+    assert!(
+        (120..=135).contains(&r) && g == 0 && (120..=135).contains(&b) && a == 255,
+        "unexpected Porter-Duff composited pixel RGBA=({r}, {g}, {b}, {a})"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = fs::remove_dir_all(&dir);
 }

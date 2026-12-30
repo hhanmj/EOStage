@@ -1,26 +1,34 @@
-//! Async XYZ / Wayback tile download engine.
+//! Unified all-format async XYZ / Wayback / NASA GIBS tile download engine.
 //!
 //! Public entrypoints:
-//! - `submit_xyz_tile_download_task`: validates spec, persists a Download Center
-//!   task via the existing `external_download_task` SQLite pipeline (zero schema
-//!   migrations), spawns the bounded-memory background worker, and returns in
-//!   `<100 ms`.
+//! - `submit_xyz_tile_download_task`: validates spec across all 10 export
+//!   formats (`gtiff`, `cog`, `png`, `jpg`, `envi`, `vrt`, `zip`, `raw_folder`,
+//!   `pmtiles`, `mbtiles`), enforces preflight disk-space & selective Native GIS
+//!   guards, persists a Download Center task via the existing
+//!   `external_download_task` SQLite pipeline, spawns the background worker, and
+//!   returns immediately (`<50 ms`).
+//! - `repair_missing_xyz_tiles_task`: re-queues only failed/missing tiles from
+//!   preserved `tiles.sqlite` / sidecars in `phase = repairing_missing`,
+//!   skipping all already-cached `status = 1` tiles.
 //! - `install_xyz_tile_hooks`: wires `ApplicationService`'s immediate control
-//!   hook (`Pause | Resume | Cancel | Delete` -> `<500 ms` Condvar reaction) and
-//!   chained resume/retry re-arm hook for process-restart recovery.
+//!   hook (`Pause | Resume | Cancel | Delete`) and provider-routed resume/retry
+//!   re-arm hook.
 
 pub mod cursor;
+pub mod overlay;
 pub mod pmtiles_v2;
 pub mod registry;
+pub mod sources;
 pub mod spec;
 pub mod telemetry;
+pub mod tile_cache;
 pub mod worker;
 pub mod writers;
 
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Instant;
@@ -37,8 +45,8 @@ use tauri::{Emitter, Manager};
 use crate::xyz_tile_task::cursor::XyzTileCursor;
 use crate::xyz_tile_task::registry::{ResumeOrRearmAction, XyzTileTaskRegistry};
 use crate::xyz_tile_task::spec::{
-    human_xyz_provider_label, is_tianditu_source_spec, ResolvedXyzTileSpec, XyzExportFormat,
-    XyzTileTaskSpec, XYZ_TILE_TASK_DATASET,
+    human_xyz_provider_label, ResolvedXyzTileSpec, XyzExportFormat, XyzTileTaskSpec,
+    XYZ_GRID_SPLIT_MAX_TILES, XYZ_SINGLE_IMAGE_MAX_TILES, XYZ_TILE_TASK_DATASET,
 };
 use crate::xyz_tile_task::telemetry::{
     ProgressSink, TileDownloadPhase, TileDownloadProgress, TileProgressTracker,
@@ -56,8 +64,6 @@ const ESTIMATED_BYTES_PER_TILE: u64 = 24 * 1024;
 static DEFAULT_PROGRESS_SINK: OnceLock<ProgressSink> = OnceLock::new();
 
 /// Return the global Tauri event progress sink installed at startup, if any.
-/// Used by Agent non-blocking tile submissions so Download Center receives live
-/// 2 Hz `eostage://xyz-tile-progress` updates without threading `AppHandle`.
 pub fn default_progress_sink() -> Option<ProgressSink> {
     DEFAULT_PROGRESS_SINK.get().cloned()
 }
@@ -71,12 +77,14 @@ pub struct SubmitXyzTileTaskResponse {
     pub output_path: String,
     pub export_format: XyzExportFormat,
     pub resume_fingerprint: String,
+    pub estimated_bytes: u64,
+    pub requires_native_gis: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<TileDownloadProgress>,
 }
 
-/// Submit an async XYZ / Wayback tile download task and return immediately
-/// (`<100 ms`) with a persisted Download Center `task_id`.
+/// Submit an async XYZ / Wayback / NASA GIBS tile download task and return
+/// immediately (`<50 ms`) with a persisted Download Center `task_id`.
 pub fn submit_xyz_tile_download_task(
     service: Arc<ApplicationService>,
     app_data_dir: PathBuf,
@@ -108,6 +116,268 @@ pub fn submit_xyz_tile_download_task_tauri(
     submit_xyz_tile_download_task(service, app_data_dir, spec, Some(sink))
 }
 
+/// Re-queue only missing/failed tiles for a paused or failed XYZ tile task,
+/// skipping all already-cached `status = 1` tiles in `tiles.sqlite` / sidecars.
+pub fn repair_missing_xyz_tiles_task_tauri(
+    app: &tauri::AppHandle,
+    service: Arc<ApplicationService>,
+    app_data_dir: PathBuf,
+    task_id: String,
+    allow_missing_fallback: Option<bool>,
+) -> Result<SubmitXyzTileTaskResponse, String> {
+    let app_for_sink = app.clone();
+    let sink: ProgressSink = Arc::new(move |progress: &TileDownloadProgress| {
+        let _ = app_for_sink.emit(XYZ_TILE_PROGRESS_EVENT, progress);
+    });
+    repair_missing_xyz_tiles_task_with_registry(
+        service,
+        app_data_dir,
+        task_id,
+        allow_missing_fallback,
+        Some(sink),
+        XyzTileTaskRegistry::global(),
+        DEFAULT_MIN_FREE_DISK_BYTES,
+    )
+}
+
+pub(crate) fn repair_missing_xyz_tiles_task_with_registry(
+    service: Arc<ApplicationService>,
+    app_data_dir: PathBuf,
+    task_id: String,
+    allow_missing_fallback: Option<bool>,
+    progress_sink: Option<ProgressSink>,
+    registry: &'static XyzTileTaskRegistry,
+    min_free_disk_bytes: u64,
+) -> Result<SubmitXyzTileTaskResponse, String> {
+    let clean_task_id = task_id.trim();
+    if clean_task_id.is_empty() {
+        return Err("XYZ_REPAIR_INVALID_TASK_ID: task_id must not be empty".to_owned());
+    }
+
+    let Some((status, revision)) = service
+        .task_lifecycle_status_and_revision(clean_task_id)
+        .map_err(|e| format!("XYZ_REPAIR_LOOKUP_FAILED: {e}"))?
+    else {
+        return Err(format!(
+            "XYZ_TASK_NOT_FOUND: task '{clean_task_id}' does not exist"
+        ));
+    };
+
+    if matches!(status, TaskLifecycleStatus::Completed) {
+        return Err(format!(
+            "XYZ_TASK_ALREADY_COMPLETED: task '{clean_task_id}' is already completed"
+        ));
+    }
+
+    if registry.is_active(clean_task_id) {
+        return Err(format!(
+            "XYZ_TASK_ALREADY_RUNNING: task '{clean_task_id}' is currently active"
+        ));
+    }
+
+    let Some(plan) = service
+        .load_external_background_task_output_spec(clean_task_id)
+        .map_err(|e| format!("XYZ_REPAIR_LOAD_PLAN_FAILED: {e}"))?
+    else {
+        return Err(format!(
+            "XYZ_REPAIR_PLAN_NOT_FOUND: no XYZ tile task specification persisted for '{clean_task_id}'"
+        ));
+    };
+
+    if plan.dataset != XYZ_TILE_TASK_DATASET {
+        return Err(format!(
+            "XYZ_REPAIR_WRONG_DATASET: task '{clean_task_id}' belongs to '{}', not '{XYZ_TILE_TASK_DATASET}'",
+            plan.dataset
+        ));
+    }
+
+    let Some(item) = plan.items.first() else {
+        return Err(format!(
+            "XYZ_REPAIR_EMPTY_PLAN: task '{clean_task_id}' has no items"
+        ));
+    };
+    let Some(spec_val) = item.payload.get("xyz_tile_spec") else {
+        return Err(format!(
+            "XYZ_REPAIR_MISSING_SPEC: task '{clean_task_id}' is missing persisted xyz_tile_spec"
+        ));
+    };
+
+    let mut spec: XyzTileTaskSpec = serde_json::from_value(spec_val.clone())
+        .map_err(|e| format!("XYZ_REPAIR_INVALID_SPEC: {e}"))?;
+    spec.resume = true;
+    spec.repair_missing_only = true;
+    if let Some(allow_missing) = allow_missing_fallback {
+        spec.allow_missing_tiles = allow_missing;
+    }
+    #[cfg(test)]
+    {
+        if spec
+            .custom_url_template
+            .as_deref()
+            .is_some_and(|u| u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost"))
+        {
+            spec.allow_loopback_for_test = true;
+        }
+    }
+
+    let resolved = spec.validate_and_resolve()?;
+    preflight_runtime_and_tokens(&resolved, &app_data_dir)?;
+
+    let total_tiles = item
+        .payload
+        .get("total_tiles")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            XyzTileCursor::new(
+                resolved.bbox,
+                resolved.polygon_rings.clone(),
+                resolved.zoom_levels.clone(),
+            )
+            .count_total_tiles()
+        });
+    let estimated_bytes = compute_estimated_bytes(&resolved, total_tiles);
+
+    let pending_req = PendingExternalDownloadTaskRequest {
+        dataset: XYZ_TILE_TASK_DATASET.to_owned(),
+        provider_label: human_xyz_provider_label(&resolved.effective_source_key),
+        item_id: item.item_id.clone(),
+        display_name: item.display_name.clone(),
+        acquisition_datetime: None,
+        bbox: Some(resolved.bbox),
+        output_root: plan.output_root.clone(),
+        estimated_bytes,
+        frequencies: Vec::new(),
+        datasets: vec![resolved.export_format.as_str().to_owned()],
+        band: None,
+        product_level: None,
+        cache_key: Some(resolved.resume_fingerprint.clone()),
+        mosaic_adjacent_frames: false,
+    };
+
+    // Register & spawn the repair coordinator BEFORE transitioning SQLite state
+    // so the registered provider re-arm hook inside `task_action` sees the live
+    // registry entry and does not spawn a duplicate worker.
+    spawn_coordinator_for_task(
+        clean_task_id.to_owned(),
+        item.item_id.clone(),
+        pending_req,
+        resolved.clone(),
+        total_tiles,
+        estimated_bytes,
+        app_data_dir,
+        Arc::clone(&service),
+        progress_sink,
+        registry,
+        min_free_disk_bytes,
+    )?;
+
+    let action = match status {
+        TaskLifecycleStatus::Paused => Some(UnifiedTaskAction::Resume),
+        TaskLifecycleStatus::Failed | TaskLifecycleStatus::Cancelled => {
+            Some(UnifiedTaskAction::Retry)
+        }
+        _ => None,
+    };
+    let next_revision = if let Some(act) = action {
+        service
+            .task_action(clean_task_id.to_owned(), revision, act)
+            .ok()
+            .and_then(|_| {
+                service
+                    .task_lifecycle_status_and_revision(clean_task_id)
+                    .ok()
+                    .flatten()
+                    .map(|(_, r)| r)
+            })
+            .unwrap_or(revision)
+    } else {
+        revision
+    };
+
+    let initial_progress = TileDownloadProgress {
+        task_id: clean_task_id.to_owned(),
+        completed_tiles: 0,
+        total_tiles,
+        failed_tiles: 0,
+        skipped_tiles: 0,
+        bytes_downloaded: 0,
+        speed_bps: 0.0,
+        eta_seconds: None,
+        phase: TileDownloadPhase::RepairingMissing,
+        message: None,
+        stage_done: None,
+        stage_total: None,
+        cached_tiles: None,
+        repaired_tiles: None,
+    };
+
+    Ok(SubmitXyzTileTaskResponse {
+        task_id: clean_task_id.to_owned(),
+        revision: next_revision,
+        status: "running".to_owned(),
+        total_tiles,
+        output_path: resolved.output_path.to_string_lossy().into_owned(),
+        export_format: resolved.export_format,
+        resume_fingerprint: resolved.resume_fingerprint,
+        estimated_bytes,
+        requires_native_gis: resolved.requires_native_gis,
+        progress: Some(initial_progress),
+    })
+}
+
+fn preflight_runtime_and_tokens(
+    resolved: &ResolvedXyzTileSpec,
+    app_data_dir: &Path,
+) -> Result<(), String> {
+    if resolved.requires_tianditu_token()
+        && crate::geodata_tools::resolve_tianditu_tokens(app_data_dir).is_empty()
+    {
+        return Err(
+            "XYZ_MISSING_TIANDITU_TOKEN: Tianditu tile sources require at least one configured Tianditu API token in Network Settings"
+                .to_owned(),
+        );
+    }
+
+    if resolved.requires_native_gis
+        && !crate::geodata_tools::discover_native_gis_engine().is_discovered()
+    {
+        let code = if resolved.is_gcj02 && resolved.rectify_gcj02 {
+            "GCJ02_RECTIFICATION_UNAVAILABLE"
+        } else {
+            "XYZ_STITCH_UNAVAILABLE"
+        };
+        return Err(format!(
+            "{code}: Native GIS runtime is required for format '{}' with CRS '{}' (install Native GIS runtime in Settings)",
+            resolved.export_format.as_str(),
+            resolved.output_crs
+        ));
+    }
+
+    Ok(())
+}
+
+fn compute_estimated_bytes(resolved: &ResolvedXyzTileSpec, total_tiles: u64) -> u64 {
+    if resolved.export_format.is_raster_mosaic() {
+        let cache_bytes = total_tiles.saturating_mul(ESTIMATED_BYTES_PER_TILE);
+        insar_gis::estimate_bigtiff_bytes(
+            total_tiles,
+            resolved.compression,
+            resolved.build_pyramids,
+            cache_bytes,
+        )
+        .map(|est| est.estimated_output_bytes.max(1024))
+        .unwrap_or_else(|_| {
+            total_tiles
+                .saturating_mul(ESTIMATED_BYTES_PER_TILE)
+                .max(1024)
+        })
+    } else {
+        total_tiles
+            .saturating_mul(ESTIMATED_BYTES_PER_TILE)
+            .max(1024)
+    }
+}
+
 pub(crate) fn submit_xyz_tile_download_task_with_registry(
     service: Arc<ApplicationService>,
     app_data_dir: PathBuf,
@@ -117,23 +387,7 @@ pub(crate) fn submit_xyz_tile_download_task_with_registry(
     min_free_disk_bytes: u64,
 ) -> Result<SubmitXyzTileTaskResponse, String> {
     let resolved = spec.validate_and_resolve()?;
-    if !resolved.export_format.is_slice1_native() {
-        return Err(format!(
-            "XYZ_FORMAT_NOT_YET_IMPLEMENTED: export_format '{}' is reserved for Slice 3 stitching/packaging (Slice 1 supports pmtiles, mbtiles, raw_folder)",
-            resolved.export_format.as_str()
-        ));
-    }
-
-    if is_tianditu_source_spec(
-        &resolved.effective_source_key,
-        &resolved.custom_url_template,
-    ) && crate::geodata_tools::resolve_tianditu_tokens(&app_data_dir).is_empty()
-    {
-        return Err(
-            "XYZ_MISSING_TIANDITU_TOKEN: Tianditu tile sources require at least one configured Tianditu API token in Network Settings"
-                .to_owned(),
-        );
-    }
+    preflight_runtime_and_tokens(&resolved, &app_data_dir)?;
 
     let cursor = XyzTileCursor::new(
         resolved.bbox,
@@ -147,9 +401,36 @@ pub(crate) fn submit_xyz_tile_download_task_with_registry(
         );
     }
 
-    let estimated_bytes = total_tiles
-        .saturating_mul(ESTIMATED_BYTES_PER_TILE)
-        .max(1024);
+    // Enforce format-specific tile ceilings before recording any task (Redline #1).
+    match resolved.export_format {
+        XyzExportFormat::Png | XyzExportFormat::Jpg if total_tiles > XYZ_SINGLE_IMAGE_MAX_TILES => {
+            return Err(format!(
+                "XYZ_PNG_JPG_TILE_LIMIT_EXCEEDED: requested {total_tiles} tiles exceeds PNG/JPG limit {XYZ_SINGLE_IMAGE_MAX_TILES}; use GeoTIFF (BigTIFF) for larger areas"
+            ));
+        }
+        _ if total_tiles > XYZ_GRID_SPLIT_MAX_TILES => {
+            return Err(format!(
+                "XYZ_TILES_LIMIT_EXCEEDED: requested {total_tiles} tiles exceeds maximum ceiling {XYZ_GRID_SPLIT_MAX_TILES}"
+            ));
+        }
+        _ => {}
+    }
+
+    // Preflight disk-space guard before recording any task or creating directories.
+    if min_free_disk_bytes > 0 && resolved.export_format.is_raster_mosaic() {
+        let cache_bytes = total_tiles.saturating_mul(ESTIMATED_BYTES_PER_TILE);
+        insar_gis::preflight_bigtiff_disk_space(
+            &resolved.output_dir,
+            Some(&resolved.tile_cache_dir),
+            total_tiles,
+            resolved.compression,
+            resolved.build_pyramids,
+            cache_bytes,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    let estimated_bytes = compute_estimated_bytes(&resolved, total_tiles);
     let item_id = format!("xyz-{}", &resolved.resume_fingerprint[..16]);
 
     let pending_req = PendingExternalDownloadTaskRequest {
@@ -184,6 +465,10 @@ pub(crate) fn submit_xyz_tile_download_task_with_registry(
         "output_path".to_owned(),
         Value::String(resolved.output_path.to_string_lossy().into_owned()),
     );
+    payload.insert(
+        "tile_cache_dir".to_owned(),
+        Value::String(resolved.tile_cache_dir.to_string_lossy().into_owned()),
+    );
 
     let recorded = service
         .record_pending_external_download_batch_with_payloads(
@@ -204,6 +489,10 @@ pub(crate) fn submit_xyz_tile_download_task_with_registry(
         eta_seconds: None,
         phase: TileDownloadPhase::Planning,
         message: None,
+        stage_done: None,
+        stage_total: None,
+        cached_tiles: None,
+        repaired_tiles: None,
     };
 
     spawn_coordinator_for_task(
@@ -228,6 +517,8 @@ pub(crate) fn submit_xyz_tile_download_task_with_registry(
         output_path: resolved.output_path.to_string_lossy().into_owned(),
         export_format: resolved.export_format,
         resume_fingerprint: resolved.resume_fingerprint,
+        estimated_bytes,
+        requires_native_gis: resolved.requires_native_gis,
         progress: Some(initial_progress),
     })
 }
@@ -247,8 +538,6 @@ fn spawn_coordinator_for_task(
     min_free_disk_bytes: u64,
 ) -> Result<(), String> {
     let Some((generation, control)) = registry.try_register(&task_id) else {
-        // Already active in memory — wake if paused, or schedule re-arm after
-        // exit if the existing coordinator is cancelled and still draining.
         let _ = registry.request_resume_or_schedule_rearm(&task_id);
         return Ok(());
     };
@@ -277,10 +566,6 @@ fn spawn_coordinator_for_task(
                 tracker,
                 min_free_disk_bytes,
             );
-            // Mark exiting atomically under the registry lock before touching
-            // SQLite, and if a concurrent Resume arrived during `pause_and_flush`
-            // before `mark_exiting` was observed, schedule re-arm so we never
-            // overwrite the resumed task back to `Paused`.
             let exited_paused = matches!(outcome, WorkerRunOutcome::Paused(_));
             let rearm_already_pending =
                 registry.mark_exiting_for_outcome(&tid_for_thread, generation, exited_paused);
@@ -393,8 +678,6 @@ pub(crate) fn install_xyz_tile_hooks_for_service_and_registry(
     progress_sink_factory: Arc<dyn Fn() -> Option<ProgressSink> + Send + Sync>,
     registry: &'static XyzTileTaskRegistry,
 ) {
-    // 1. Immediate control hook (<500 ms Condvar reaction) + offline sidecar cleanup
-    //    when Cancel/Delete targets a paused/failed task with no active worker thread.
     let service_weak_ctrl = Arc::downgrade(&service);
     service.set_external_download_control_hook(Arc::new(
         move |task_id: &str, signal: ExternalDownloadControlSignal| {
@@ -409,10 +692,21 @@ pub(crate) fn install_xyz_tile_hooks_for_service_and_registry(
                     if let Ok(Some(plan)) = svc.load_external_background_task_output_spec(task_id) {
                         if plan.dataset == XYZ_TILE_TASK_DATASET {
                             if let Some(item) = plan.items.first() {
-                                if let Some((export_format, output_path)) =
+                                if let Some((export_format, output_path, cache_dir)) =
                                     extract_offline_cleanup_target(item)
                                 {
-                                    cleanup_offline_xyz_sidecars(export_format, &output_path);
+                                    // Only delete `tiles.sqlite` on explicit Delete; preserve on Cancel.
+                                    let cache_to_remove =
+                                        if signal == ExternalDownloadControlSignal::Delete {
+                                            cache_dir.as_deref()
+                                        } else {
+                                            None
+                                        };
+                                    cleanup_offline_xyz_sidecars(
+                                        export_format,
+                                        &output_path,
+                                        cache_to_remove,
+                                    );
                                 }
                             }
                         }
@@ -422,9 +716,6 @@ pub(crate) fn install_xyz_tile_hooks_for_service_and_registry(
         },
     ));
 
-    // 2. Provider-routed re-arm hook for tasks resumed/retried after process restart.
-    //    Registered exclusively for `open_geodata.xyz_tiles` so legacy fallback hooks
-    //    never execute against XYZ tile tasks.
     let service_weak_rearm = Arc::downgrade(&service);
     let provider_id = format!("open_geodata.{XYZ_TILE_TASK_DATASET}");
     service.register_external_download_rearm_hook_for_provider(
@@ -505,13 +796,19 @@ pub(crate) fn install_xyz_tile_hooks_for_service_and_registry(
 
 fn extract_offline_cleanup_target(
     item: &insar_application_service::ExternalBackgroundResumeItem,
-) -> Option<(XyzExportFormat, PathBuf)> {
+) -> Option<(XyzExportFormat, PathBuf, Option<PathBuf>)> {
     let output_path = item
         .payload
         .get("output_path")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)?;
+    let tile_cache_dir = item
+        .payload
+        .get("tile_cache_dir")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
     let format = item
         .payload
         .get("xyz_tile_spec")
@@ -533,8 +830,14 @@ fn extract_offline_cleanup_target(
             {
                 Some("pmtiles") => Some(XyzExportFormat::Pmtiles),
                 Some("mbtiles") => Some(XyzExportFormat::Mbtiles),
+                Some("tif") | Some("tiff") => Some(XyzExportFormat::Gtiff),
+                Some("zip") => Some(XyzExportFormat::Zip),
+                Some("vrt") => Some(XyzExportFormat::Vrt),
+                Some("png") => Some(XyzExportFormat::Png),
+                Some("jpg") | Some("jpeg") => Some(XyzExportFormat::Jpg),
+                Some("bin") => Some(XyzExportFormat::Envi),
                 _ => None,
             }
         })?;
-    Some((format, output_path))
+    Some((format, output_path, tile_cache_dir))
 }

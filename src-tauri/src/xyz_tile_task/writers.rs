@@ -798,10 +798,17 @@ fn cleanup_owned_raw_folder_contents(root_dir: &Path) {
 /// active worker thread in `XyzTileTaskRegistry`. Acquires `XyzTargetLockGuard`
 /// first so it never races with a live worker, and never deletes a finalized
 /// archive file.
-pub fn cleanup_offline_xyz_sidecars(format: XyzExportFormat, output_path: &Path) {
+pub fn cleanup_offline_xyz_sidecars(
+    format: XyzExportFormat,
+    output_path: &Path,
+    tile_cache_dir: Option<&Path>,
+) {
     let Ok(_lock) = XyzTargetLockGuard::acquire(output_path) else {
         return;
     };
+    if let Some(cache_dir) = tile_cache_dir {
+        crate::xyz_tile_task::tile_cache::cleanup_tile_cache_dir(cache_dir);
+    }
     match format {
         XyzExportFormat::Pmtiles => {
             PmTilesStreamingSessionV2::remove_sidecars_for_dest(output_path);
@@ -821,7 +828,17 @@ pub fn cleanup_offline_xyz_sidecars(format: XyzExportFormat, output_path: &Path)
                 let _ = fs::remove_dir(output_path);
             }
         }
-        XyzExportFormat::Zip | XyzExportFormat::Gtiff => {}
+        XyzExportFormat::Zip
+        | XyzExportFormat::Gtiff
+        | XyzExportFormat::Cog
+        | XyzExportFormat::Png
+        | XyzExportFormat::Jpg
+        | XyzExportFormat::Envi
+        | XyzExportFormat::Vrt => {
+            let base = output_path.as_os_str().to_string_lossy();
+            let _ = fs::remove_file(PathBuf::from(format!("{base}.part")));
+            let _ = fs::remove_dir_all(PathBuf::from(format!("{base}.stage")));
+        }
     }
 }
 
@@ -831,8 +848,9 @@ enum WriterSessionInner {
     RawFolder(RawFolderTileSession),
 }
 
-/// Unified writer dispatch across Slice 1 native export formats, holding an
-/// exclusive `XyzTargetLockGuard` for the lifetime of the session.
+/// Unified streaming writer dispatch across direct tile container formats
+/// (`pmtiles`, `mbtiles`, `raw_folder`), holding an exclusive
+/// `XyzTargetLockGuard` for the lifetime of the session.
 pub struct XyzTileWriterSession {
     // Field order matters: `inner` drops before `_lock_guard` so all open file
     // and SQLite handles close before the lock file is unlinked (Windows safe).
@@ -858,10 +876,10 @@ impl XyzTileWriterSession {
             XyzExportFormat::RawFolder => WriterSessionInner::RawFolder(
                 RawFolderTileSession::open_or_resume(output_path, resume_fingerprint, resume)?,
             ),
-            XyzExportFormat::Zip | XyzExportFormat::Gtiff => {
+            other => {
                 return Err(format!(
-                    "XYZ_FORMAT_NOT_YET_IMPLEMENTED: export_format '{}' is reserved for Slice 3 stitching/packaging",
-                    format.as_str()
+                    "XYZ_WRITER_MISROUTED: format '{}' must use the SQLite-backed mosaic/archive export path",
+                    other.as_str()
                 ));
             }
         };
@@ -970,4 +988,1217 @@ impl XyzTileWriterSession {
             WriterSessionInner::RawFolder(s) => s.abort_and_cleanup(),
         }
     }
+}
+
+// ============================================================================
+// Unified SQLite-Cache-Backed Format Exporters (All 10 Formats)
+// ============================================================================
+
+const EPSG3857_WKT: &str = "PROJCS[\"WGS 84 / Pseudo-Mercator\",GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AUTHORITY[\"EPSG\",\"4326\"]],PROJECTION[\"Mercator_1SP\"],PARAMETER[\"central_meridian\",0],PARAMETER[\"scale_factor\",1],PARAMETER[\"false_easting\",0],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1,AUTHORITY[\"EPSG\",\"9001\"]],AXIS[\"Easting\",EAST],AXIS[\"Northing\",NORTH],EXTENSION[\"PROJ4\",\"+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs\"],AUTHORITY[\"EPSG\",\"3857\"]]";
+
+/// Maximum pixel count for a single in-memory PNG/JPEG stitched canvas (256 MiB RGBA).
+const MAX_SINGLE_PNG_JPG_PIXELS: u64 = 64_000_000;
+
+/// Export the target format from a populated `TileCacheDb`.
+///
+/// - Pure-Rust zero-GDAL path: `gtiff` (`EPSG:3857`), `png` (`EPSG:3857`),
+///   `jpg` (`EPSG:3857`), `vrt` (`EPSG:3857`), `zip`, `raw_folder`, `pmtiles`, `mbtiles`.
+/// - On-disk GDAL path: `cog`, `envi`, or any raster format with `output_crs != EPSG:3857`.
+pub fn export_from_tile_cache(
+    spec: &crate::xyz_tile_task::spec::ResolvedXyzTileSpec,
+    cache: &mut crate::xyz_tile_task::tile_cache::TileCacheDb,
+    base_layer: i64,
+    overlay_layer_opt: Option<i64>,
+    control: &XyzTileControl,
+    tracker: &crate::xyz_tile_task::telemetry::TileProgressTracker,
+) -> Result<FinalizeOutcome<WriterFinalizeSummary>, String> {
+    if control.is_cancelled() {
+        return Ok(FinalizeOutcome::Cancelled);
+    }
+    if control.is_paused() {
+        return Ok(FinalizeOutcome::Paused);
+    }
+
+    let is_non_3857 = !spec.output_crs.eq_ignore_ascii_case("EPSG:3857");
+    match spec.export_format {
+        XyzExportFormat::Gtiff if !is_non_3857 => export_pure_rust_bigtiff_or_grid_vrt(
+            spec,
+            cache,
+            base_layer,
+            overlay_layer_opt,
+            false,
+            control,
+            tracker,
+        ),
+        XyzExportFormat::Vrt if !is_non_3857 => export_pure_rust_bigtiff_or_grid_vrt(
+            spec,
+            cache,
+            base_layer,
+            overlay_layer_opt,
+            true,
+            control,
+            tracker,
+        ),
+        XyzExportFormat::Png if !is_non_3857 => export_pure_rust_png_or_jpg(
+            spec,
+            cache,
+            base_layer,
+            overlay_layer_opt,
+            false,
+            control,
+            tracker,
+        ),
+        XyzExportFormat::Jpg if !is_non_3857 => export_pure_rust_png_or_jpg(
+            spec,
+            cache,
+            base_layer,
+            overlay_layer_opt,
+            true,
+            control,
+            tracker,
+        ),
+        XyzExportFormat::Zip => {
+            export_pure_rust_zip(spec, cache, base_layer, overlay_layer_opt, control, tracker)
+        }
+        XyzExportFormat::Pmtiles | XyzExportFormat::Mbtiles | XyzExportFormat::RawFolder => {
+            export_container_from_cache(
+                spec,
+                cache,
+                base_layer,
+                overlay_layer_opt,
+                control,
+                tracker,
+            )
+        }
+        XyzExportFormat::Cog
+        | XyzExportFormat::Envi
+        | XyzExportFormat::Gtiff
+        | XyzExportFormat::Png
+        | XyzExportFormat::Jpg
+        | XyzExportFormat::Vrt => export_gdal_ondisk_from_cache(
+            spec,
+            cache,
+            base_layer,
+            overlay_layer_opt,
+            control,
+            tracker,
+        ),
+    }
+}
+
+fn fetch_overlay_bytes_for_tile(
+    spec: &crate::xyz_tile_task::spec::ResolvedXyzTileSpec,
+    cache: &mut crate::xyz_tile_task::tile_cache::TileCacheDb,
+    overlay_layer_opt: Option<i64>,
+    z: u32,
+    x: u32,
+    y: u32,
+) -> Result<Option<(Vec<u8>, crate::xyz_tile_task::overlay::OverlayTileMapping)>, String> {
+    let (Some(ov_layer), Some(ov_key)) = (overlay_layer_opt, spec.overlay_source.as_ref()) else {
+        return Ok(None);
+    };
+    let mapping = crate::xyz_tile_task::overlay::map_base_tile_to_overlay(ov_key, z, x, y);
+    if let Some((ov_bytes, _)) =
+        cache.get_ok_tile(mapping.ov_z, mapping.ov_x, mapping.ov_y, ov_layer)?
+    {
+        return Ok(Some((ov_bytes, mapping)));
+    }
+    Ok(None)
+}
+
+fn output_bbox_for_spec(spec: &crate::xyz_tile_task::spec::ResolvedXyzTileSpec) -> [f64; 4] {
+    if spec.is_gcj02 && !spec.rectify_gcj02 {
+        spec.bbox
+    } else {
+        spec.wgs84_bbox
+    }
+}
+
+fn output_rings_for_spec(
+    spec: &crate::xyz_tile_task::spec::ResolvedXyzTileSpec,
+) -> Option<Vec<Vec<[f64; 2]>>> {
+    if spec.is_gcj02 && !spec.rectify_gcj02 {
+        spec.polygon_rings.clone()
+    } else {
+        spec.wgs84_polygon_rings.clone()
+    }
+}
+
+fn zoom_output_path(base_output: &Path, zoom: u32, multi_zoom: bool) -> PathBuf {
+    if !multi_zoom {
+        return base_output.to_path_buf();
+    }
+    let stem = base_output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("xyz_export");
+    let ext = base_output
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("tif");
+    base_output
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{stem}_z{zoom}.{ext}"))
+}
+
+fn export_pure_rust_bigtiff_or_grid_vrt(
+    spec: &crate::xyz_tile_task::spec::ResolvedXyzTileSpec,
+    cache: &mut crate::xyz_tile_task::tile_cache::TileCacheDb,
+    base_layer: i64,
+    overlay_layer_opt: Option<i64>,
+    force_vrt: bool,
+    control: &XyzTileControl,
+    tracker: &crate::xyz_tile_task::telemetry::TileProgressTracker,
+) -> Result<FinalizeOutcome<WriterFinalizeSummary>, String> {
+    use crate::xyz_tile_task::cursor::zoom_tile_range;
+    use crate::xyz_tile_task::spec::{
+        XYZ_AUTO_GRID_SPLIT_DEFAULT_MAX_PX, XYZ_GRID_SPLIT_MAX_TILES, XYZ_SINGLE_BIGTIFF_MAX_TILES,
+    };
+    use crate::xyz_tile_task::telemetry::TileDownloadPhase;
+
+    let clip_mask = spec.build_aoi_clip_mask()?;
+    let out_bbox = output_bbox_for_spec(spec);
+    let multi_zoom = spec.zoom_levels.len() > 1;
+    let mut final_primary_path = spec.output_path.clone();
+    let mut total_bytes_written = 0u64;
+    let mut total_tiles_written = 0u64;
+
+    for &z in &spec.zoom_levels {
+        if control.is_cancelled() {
+            return Ok(FinalizeOutcome::Cancelled);
+        }
+        if control.is_paused() {
+            return Ok(FinalizeOutcome::Paused);
+        }
+        let (x_min, x_max, y_min, y_max) = zoom_tile_range(out_bbox, z);
+        let tiles_x = u64::from(x_max - x_min) + 1;
+        let tiles_y = u64::from(y_max - y_min) + 1;
+        let grid_tiles = tiles_x
+            .checked_mul(tiles_y)
+            .ok_or_else(|| "XYZ_GRID_OVERFLOW: tile grid dimensions overflow".to_owned())?;
+
+        if grid_tiles > XYZ_GRID_SPLIT_MAX_TILES {
+            return Err(format!(
+                "XYZ_TILES_LIMIT_EXCEEDED: requested {grid_tiles} tiles exceeds grid-split ceiling {XYZ_GRID_SPLIT_MAX_TILES}"
+            ));
+        }
+
+        let use_grid_split = force_vrt
+            || grid_tiles > XYZ_SINGLE_BIGTIFF_MAX_TILES
+            || spec.grid_split_max_px.is_some();
+
+        if use_grid_split {
+            let max_part_px = spec.grid_split_max_px.unwrap_or(if force_vrt {
+                16_384
+            } else {
+                XYZ_AUTO_GRID_SPLIT_DEFAULT_MAX_PX
+            });
+            let parts = insar_gis::plan_grid_split(x_min, x_max, y_min, y_max, max_part_px)
+                .map_err(|e| format!("XYZ_GRID_SPLIT_PLAN_FAILED: {e}"))?;
+
+            let vrt_target = if force_vrt {
+                zoom_output_path(&spec.output_path, z, multi_zoom)
+            } else {
+                zoom_output_path(&spec.output_path, z, multi_zoom).with_extension("vrt")
+            };
+            preflight_safe_output_file(&vrt_target, "XYZ_VRT_DEST")?;
+            let vrt_stem = vrt_target
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("xyz_mosaic")
+                .to_owned();
+            let out_parent = vrt_target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(out_parent).map_err(|e| format!("XYZ_VRT_MKDIR_FAILED: {e}"))?;
+
+            let mut vrt_sources: Vec<insar_gis::VrtMosaicSource> = Vec::with_capacity(parts.len());
+            let mut stitched_done = 0u64;
+            tracker.set_stage_progress(TileDownloadPhase::Stitching, 0, grid_tiles, None);
+
+            let mut created_part_paths: Vec<PathBuf> = Vec::new();
+            let mut any_has_mask = false;
+
+            for part in &parts {
+                if control.is_cancelled() {
+                    for p in &created_part_paths {
+                        let _ = fs::remove_file(p);
+                    }
+                    return Ok(FinalizeOutcome::Cancelled);
+                }
+                if control.is_paused() {
+                    for p in &created_part_paths {
+                        let _ = fs::remove_file(p);
+                    }
+                    return Ok(FinalizeOutcome::Paused);
+                }
+
+                let part_filename = part.file_name(&vrt_stem);
+                let part_dest = out_parent.join(&part_filename);
+                preflight_safe_output_file(&part_dest, "XYZ_BIGTIFF_PART_DEST")?;
+                let part_stage = out_parent.join(format!(".{part_filename}.part"));
+                let _ = fs::remove_file(&part_stage);
+
+                let bt_spec = insar_gis::BigTiffSpec::from_xyz_grid(
+                    z,
+                    part.min_x,
+                    part.max_x,
+                    part.min_y,
+                    part.max_y,
+                    spec.compression,
+                    spec.build_pyramids,
+                )
+                .map_err(|e| format!("XYZ_BIGTIFF_SPEC_FAILED: {e}"))?
+                .with_clip_mask(clip_mask.clone())
+                .with_source_label(Some(spec.effective_source_key.clone()));
+
+                let mut writer = insar_gis::BigTiffWriter::create(&part_stage, bt_spec)
+                    .map_err(|e| format!("XYZ_BIGTIFF_CREATE_FAILED: {e}"))?;
+
+                let mut part_written = 0u64;
+                for ty in part.min_y..=part.max_y {
+                    for tx in part.min_x..=part.max_x {
+                        if control.is_cancelled() {
+                            drop(writer);
+                            let _ = fs::remove_file(&part_stage);
+                            for p in &created_part_paths {
+                                let _ = fs::remove_file(p);
+                            }
+                            return Ok(FinalizeOutcome::Cancelled);
+                        }
+                        let col = tx - part.min_x;
+                        let row = ty - part.min_y;
+                        if let Some((base_bytes, _)) = cache.get_ok_tile(z, tx, ty, base_layer)? {
+                            let ov_owned = fetch_overlay_bytes_for_tile(
+                                spec,
+                                cache,
+                                overlay_layer_opt,
+                                z,
+                                tx,
+                                ty,
+                            )?;
+                            let ov_ref = ov_owned
+                                .as_ref()
+                                .map(|(b, m)| (b.as_slice(), m.sub_x, m.sub_y, m.zoom_diff));
+                            match writer
+                                .write_tile_encoded(col, row, &base_bytes, ov_ref)
+                                .map_err(|e| format!("XYZ_BIGTIFF_TILE_WRITE_FAILED: {e}"))?
+                            {
+                                insar_gis::TileWriteOutcome::Written { .. } => {
+                                    part_written = part_written.saturating_add(1);
+                                }
+                                insar_gis::TileWriteOutcome::SkippedSparse => {}
+                            }
+                        } else {
+                            writer
+                                .mark_tile_sparse(col, row)
+                                .map_err(|e| format!("XYZ_BIGTIFF_SPARSE_FAILED: {e}"))?;
+                        }
+                        stitched_done = stitched_done.saturating_add(1);
+                        tracker.set_stage_progress(
+                            TileDownloadPhase::Stitching,
+                            stitched_done,
+                            grid_tiles,
+                            None,
+                        );
+                    }
+                }
+
+                let report = match writer.finalize_with_progress(|ov_prog| {
+                    if control.is_cancelled() {
+                        return Err(insar_gis::BigTiffError::Cancelled);
+                    }
+                    tracker.set_stage_progress(
+                        TileDownloadPhase::BuildingOverviews,
+                        ov_prog.tiles_done,
+                        ov_prog.tiles_total,
+                        None,
+                    );
+                    Ok(())
+                }) {
+                    Ok(rep) => rep,
+                    Err(insar_gis::BigTiffError::Cancelled) => {
+                        let _ = fs::remove_file(&part_stage);
+                        for p in &created_part_paths {
+                            let _ = fs::remove_file(p);
+                        }
+                        return Ok(FinalizeOutcome::Cancelled);
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&part_stage);
+                        return Err(format!("XYZ_BIGTIFF_FINALIZE_FAILED: {e}"));
+                    }
+                };
+
+                let exp_dev_ino = fs::File::open(&part_stage)
+                    .ok()
+                    .and_then(|f| file_dev_ino(&f));
+                atomic_replace_verified_file(
+                    &part_stage,
+                    &part_dest,
+                    exp_dev_ino,
+                    "XYZ_BIGTIFF_PART_PUBLISH",
+                )?;
+                created_part_paths.push(part_dest);
+                total_bytes_written = total_bytes_written.saturating_add(report.total_bytes);
+                total_tiles_written = total_tiles_written.saturating_add(part_written);
+                any_has_mask |= report.has_transparency_mask;
+
+                vrt_sources.push(insar_gis::VrtMosaicSource {
+                    relative_filename: part_filename,
+                    src_width: part.width,
+                    src_height: part.height,
+                    dst_x_off: part.dst_pixel_x,
+                    dst_y_off: part.dst_pixel_y,
+                });
+            }
+
+            tracker.set_stage_progress(TileDownloadPhase::Finalizing, 0, 1, None);
+            let res = insar_gis::epsg3857_resolution(z);
+            let tile_span = (insar_gis::BIGTIFF_TILE_SIZE as f64) * res;
+            let origin_x = -insar_gis::EPSG3857_ORIGIN_SHIFT + f64::from(x_min) * tile_span;
+            let origin_y = insar_gis::EPSG3857_ORIGIN_SHIFT - f64::from(y_min) * tile_span;
+            let gt = [origin_x, res, 0.0, origin_y, 0.0, -res];
+            let total_w = tiles_x * (insar_gis::BIGTIFF_TILE_SIZE as u64);
+            let total_h = tiles_y * (insar_gis::BIGTIFF_TILE_SIZE as u64);
+            let band_count = u32::from(spec.compression.samples_per_pixel());
+
+            let vrt_stage = out_parent.join(format!(".{vrt_stem}.vrt.part"));
+            let _ = fs::remove_file(&vrt_stage);
+            insar_gis::write_vrt_mosaic_index(
+                &vrt_stage,
+                total_w,
+                total_h,
+                gt,
+                band_count,
+                any_has_mask,
+                &vrt_sources,
+            )
+            .map_err(|e| format!("XYZ_VRT_WRITE_FAILED: {e}"))?;
+            let exp_dev_ino = fs::File::open(&vrt_stage)
+                .ok()
+                .and_then(|f| file_dev_ino(&f));
+            atomic_replace_verified_file(&vrt_stage, &vrt_target, exp_dev_ino, "XYZ_VRT_PUBLISH")?;
+            let vrt_len = fs::metadata(&vrt_target).map(|m| m.len()).unwrap_or(0);
+            total_bytes_written = total_bytes_written.saturating_add(vrt_len);
+            final_primary_path = vrt_target;
+            tracker.set_stage_progress(TileDownloadPhase::Finalizing, 1, 1, None);
+        } else {
+            let dest_tif = zoom_output_path(&spec.output_path, z, multi_zoom);
+            preflight_safe_output_file(&dest_tif, "XYZ_BIGTIFF_DEST")?;
+            if let Some(parent) = dest_tif.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("XYZ_BIGTIFF_MKDIR_FAILED: {e}"))?;
+            }
+            let stage_tif =
+                PathBuf::from(format!("{}.part", dest_tif.as_os_str().to_string_lossy()));
+            let _ = fs::remove_file(&stage_tif);
+
+            let bt_spec = insar_gis::BigTiffSpec::from_xyz_grid(
+                z,
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+                spec.compression,
+                spec.build_pyramids,
+            )
+            .map_err(|e| format!("XYZ_BIGTIFF_SPEC_FAILED: {e}"))?
+            .with_clip_mask(clip_mask.clone())
+            .with_source_label(Some(spec.effective_source_key.clone()));
+
+            let mut writer = insar_gis::BigTiffWriter::create(&stage_tif, bt_spec)
+                .map_err(|e| format!("XYZ_BIGTIFF_CREATE_FAILED: {e}"))?;
+
+            let mut stitched_done = 0u64;
+            tracker.set_stage_progress(TileDownloadPhase::Stitching, 0, grid_tiles, None);
+
+            for ty in y_min..=y_max {
+                for tx in x_min..=x_max {
+                    if control.is_cancelled() {
+                        drop(writer);
+                        let _ = fs::remove_file(&stage_tif);
+                        return Ok(FinalizeOutcome::Cancelled);
+                    }
+                    if control.is_paused() {
+                        drop(writer);
+                        let _ = fs::remove_file(&stage_tif);
+                        return Ok(FinalizeOutcome::Paused);
+                    }
+                    let col = tx - x_min;
+                    let row = ty - y_min;
+                    if let Some((base_bytes, _)) = cache.get_ok_tile(z, tx, ty, base_layer)? {
+                        let ov_owned = fetch_overlay_bytes_for_tile(
+                            spec,
+                            cache,
+                            overlay_layer_opt,
+                            z,
+                            tx,
+                            ty,
+                        )?;
+                        let ov_ref = ov_owned
+                            .as_ref()
+                            .map(|(b, m)| (b.as_slice(), m.sub_x, m.sub_y, m.zoom_diff));
+                        match writer
+                            .write_tile_encoded(col, row, &base_bytes, ov_ref)
+                            .map_err(|e| format!("XYZ_BIGTIFF_TILE_WRITE_FAILED: {e}"))?
+                        {
+                            insar_gis::TileWriteOutcome::Written { .. } => {
+                                total_tiles_written = total_tiles_written.saturating_add(1);
+                            }
+                            insar_gis::TileWriteOutcome::SkippedSparse => {}
+                        }
+                    } else {
+                        writer
+                            .mark_tile_sparse(col, row)
+                            .map_err(|e| format!("XYZ_BIGTIFF_SPARSE_FAILED: {e}"))?;
+                    }
+                    stitched_done = stitched_done.saturating_add(1);
+                    tracker.set_stage_progress(
+                        TileDownloadPhase::Stitching,
+                        stitched_done,
+                        grid_tiles,
+                        None,
+                    );
+                }
+            }
+
+            let report = match writer.finalize_with_progress(|ov_prog| {
+                if control.is_cancelled() {
+                    return Err(insar_gis::BigTiffError::Cancelled);
+                }
+                tracker.set_stage_progress(
+                    TileDownloadPhase::BuildingOverviews,
+                    ov_prog.tiles_done,
+                    ov_prog.tiles_total,
+                    None,
+                );
+                Ok(())
+            }) {
+                Ok(rep) => rep,
+                Err(insar_gis::BigTiffError::Cancelled) => {
+                    let _ = fs::remove_file(&stage_tif);
+                    return Ok(FinalizeOutcome::Cancelled);
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&stage_tif);
+                    return Err(format!("XYZ_BIGTIFF_FINALIZE_FAILED: {e}"));
+                }
+            };
+
+            tracker.set_stage_progress(TileDownloadPhase::Finalizing, 0, 1, None);
+            let exp_dev_ino = fs::File::open(&stage_tif)
+                .ok()
+                .and_then(|f| file_dev_ino(&f));
+            atomic_replace_verified_file(
+                &stage_tif,
+                &dest_tif,
+                exp_dev_ino,
+                "XYZ_BIGTIFF_PUBLISH",
+            )?;
+            total_bytes_written = total_bytes_written.saturating_add(report.total_bytes);
+            final_primary_path = dest_tif;
+            tracker.set_stage_progress(TileDownloadPhase::Finalizing, 1, 1, None);
+        }
+    }
+
+    Ok(FinalizeOutcome::Completed(WriterFinalizeSummary {
+        output_path: final_primary_path,
+        bytes_written: total_bytes_written,
+        tile_count: total_tiles_written,
+    }))
+}
+
+fn export_pure_rust_png_or_jpg(
+    spec: &crate::xyz_tile_task::spec::ResolvedXyzTileSpec,
+    cache: &mut crate::xyz_tile_task::tile_cache::TileCacheDb,
+    base_layer: i64,
+    overlay_layer_opt: Option<i64>,
+    is_jpg: bool,
+    control: &XyzTileControl,
+    tracker: &crate::xyz_tile_task::telemetry::TileProgressTracker,
+) -> Result<FinalizeOutcome<WriterFinalizeSummary>, String> {
+    use crate::xyz_tile_task::cursor::zoom_tile_range;
+    use crate::xyz_tile_task::spec::XYZ_SINGLE_IMAGE_MAX_TILES;
+    use crate::xyz_tile_task::telemetry::TileDownloadPhase;
+
+    let clip_mask = spec.build_aoi_clip_mask()?;
+    let out_bbox = output_bbox_for_spec(spec);
+    let multi_zoom = spec.zoom_levels.len() > 1;
+    let mut final_primary_path = spec.output_path.clone();
+    let mut total_bytes_written = 0u64;
+    let mut total_tiles_written = 0u64;
+
+    for &z in &spec.zoom_levels {
+        if control.is_cancelled() {
+            return Ok(FinalizeOutcome::Cancelled);
+        }
+        if control.is_paused() {
+            return Ok(FinalizeOutcome::Paused);
+        }
+        let (x_min, x_max, y_min, y_max) = zoom_tile_range(out_bbox, z);
+        let tiles_x = u64::from(x_max - x_min) + 1;
+        let tiles_y = u64::from(y_max - y_min) + 1;
+        let grid_tiles = tiles_x
+            .checked_mul(tiles_y)
+            .ok_or_else(|| "XYZ_IMAGE_GRID_OVERFLOW".to_owned())?;
+        if grid_tiles > XYZ_SINGLE_IMAGE_MAX_TILES {
+            return Err(format!(
+                "XYZ_PNG_JPG_TILE_LIMIT_EXCEEDED: PNG/JPG export supports at most {XYZ_SINGLE_IMAGE_MAX_TILES} tiles (got {grid_tiles}); use GeoTIFF (BigTIFF) for larger areas"
+            ));
+        }
+
+        let width_u64 = tiles_x * (insar_gis::BIGTIFF_TILE_SIZE as u64);
+        let height_u64 = tiles_y * (insar_gis::BIGTIFF_TILE_SIZE as u64);
+        let total_px = width_u64.saturating_mul(height_u64);
+        if total_px == 0 || total_px > MAX_SINGLE_PNG_JPG_PIXELS {
+            return Err(format!(
+                "XYZ_IMAGE_CANVAS_TOO_LARGE: stitched {}x{} ({total_px} px) exceeds safe single PNG/JPG canvas budget ({MAX_SINGLE_PNG_JPG_PIXELS} px); use GeoTIFF (BigTIFF) for streaming export",
+                width_u64, height_u64
+            ));
+        }
+        let width = width_u64 as usize;
+        let height = height_u64 as usize;
+
+        let dest_img = zoom_output_path(&spec.output_path, z, multi_zoom);
+        let world_ext = if is_jpg { "jgw" } else { "pgw" };
+        let dest_world = dest_img.with_extension(world_ext);
+        let dest_prj = dest_img.with_extension("prj");
+        preflight_safe_output_file(&dest_img, "XYZ_IMAGE_DEST")?;
+        preflight_safe_output_file(&dest_world, "XYZ_WORLD_DEST")?;
+        preflight_safe_output_file(&dest_prj, "XYZ_PRJ_DEST")?;
+        if let Some(parent) = dest_img.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("XYZ_IMAGE_MKDIR_FAILED: {e}"))?;
+        }
+
+        let pixel_res = insar_gis::epsg3857_resolution(z);
+        let tile_span = (insar_gis::BIGTIFF_TILE_SIZE as f64) * pixel_res;
+        let origin_x = -insar_gis::EPSG3857_ORIGIN_SHIFT + f64::from(x_min) * tile_span;
+        let origin_y = insar_gis::EPSG3857_ORIGIN_SHIFT - f64::from(y_min) * tile_span;
+
+        let mut canvas_rgba = vec![0u8; width * height * 4];
+        let mut tile_mask = vec![255u8; insar_gis::BIGTIFF_TILE_PIXELS];
+        let mut stitched_done = 0u64;
+        tracker.set_stage_progress(TileDownloadPhase::Stitching, 0, grid_tiles, None);
+
+        for ty in y_min..=y_max {
+            for tx in x_min..=x_max {
+                if control.is_cancelled() {
+                    return Ok(FinalizeOutcome::Cancelled);
+                }
+                if control.is_paused() {
+                    return Ok(FinalizeOutcome::Paused);
+                }
+                let col = (tx - x_min) as usize;
+                let row = (ty - y_min) as usize;
+                if let Some((base_bytes, _)) = cache.get_ok_tile(z, tx, ty, base_layer)? {
+                    let ov_owned =
+                        fetch_overlay_bytes_for_tile(spec, cache, overlay_layer_opt, z, tx, ty)?;
+                    let ov_ref = ov_owned.as_ref().map(|(b, m)| (b.as_slice(), *m));
+                    let mut tile_rgba =
+                        crate::xyz_tile_task::overlay::decode_and_composite_256_rgba(
+                            &base_bytes,
+                            ov_ref,
+                        )?;
+
+                    let mut keep_tile = true;
+                    if let Some(ref clip) = clip_mask {
+                        let left_x = origin_x + (col as f64) * tile_span;
+                        let top_y = origin_y - (row as f64) * tile_span;
+                        match clip.classify_tile_bbox([
+                            left_x,
+                            top_y - tile_span,
+                            left_x + tile_span,
+                            top_y,
+                        ]) {
+                            insar_gis::TileClipClassification::Outside => {
+                                keep_tile = false;
+                            }
+                            insar_gis::TileClipClassification::InsideOpaque => {}
+                            insar_gis::TileClipClassification::Boundary => {
+                                let inside = clip.rasterize_tile_256(
+                                    left_x,
+                                    top_y,
+                                    pixel_res,
+                                    &mut tile_mask,
+                                );
+                                if inside == 0 {
+                                    keep_tile = false;
+                                } else if inside < insar_gis::BIGTIFF_TILE_PIXELS {
+                                    insar_gis::apply_mask_to_rgba(&mut tile_rgba, &tile_mask);
+                                }
+                            }
+                        }
+                    }
+
+                    if keep_tile {
+                        let dst_x0 = col * insar_gis::BIGTIFF_TILE_SIZE;
+                        let dst_y0 = row * insar_gis::BIGTIFF_TILE_SIZE;
+                        for r in 0..insar_gis::BIGTIFF_TILE_SIZE {
+                            let src_off = r * insar_gis::BIGTIFF_TILE_SIZE * 4;
+                            let dst_off = ((dst_y0 + r) * width + dst_x0) * 4;
+                            canvas_rgba[dst_off..dst_off + insar_gis::BIGTIFF_TILE_SIZE * 4]
+                                .copy_from_slice(
+                                    &tile_rgba[src_off..src_off + insar_gis::BIGTIFF_TILE_SIZE * 4],
+                                );
+                        }
+                        total_tiles_written = total_tiles_written.saturating_add(1);
+                    }
+                }
+                stitched_done = stitched_done.saturating_add(1);
+                tracker.set_stage_progress(
+                    TileDownloadPhase::Stitching,
+                    stitched_done,
+                    grid_tiles,
+                    None,
+                );
+            }
+        }
+
+        tracker.set_stage_progress(TileDownloadPhase::Packaging, 0, 1, None);
+        let encoded_bytes = if is_jpg {
+            let mut rgb = vec![0u8; width * height * 3];
+            let mut mask = vec![0u8; width * height];
+            let mut any_transparent = false;
+            for i in 0..(width * height) {
+                let a = canvas_rgba[i * 4 + 3];
+                if a == 0 {
+                    any_transparent = true;
+                    mask[i] = 0;
+                    rgb[i * 3] = 255;
+                    rgb[i * 3 + 1] = 255;
+                    rgb[i * 3 + 2] = 255;
+                } else {
+                    mask[i] = 255;
+                    rgb[i * 3] = canvas_rgba[i * 4];
+                    rgb[i * 3 + 1] = canvas_rgba[i * 4 + 1];
+                    rgb[i * 3 + 2] = canvas_rgba[i * 4 + 2];
+                }
+            }
+            if any_transparent {
+                insar_gis::bleed_rgb_into_masked_pixels(&mut rgb, &mask, width, height);
+            }
+            insar_gis::encode_jpeg_ycbcr420_rgb(&rgb, width, height, 75)
+                .map_err(|e| format!("XYZ_JPG_ENCODE_FAILED: {e}"))?
+        } else {
+            insar_gis::encode_rgba_png_bytes(width as u32, height as u32, &canvas_rgba, true)
+                .map_err(|e| format!("XYZ_PNG_ENCODE_FAILED: {e}"))?
+        };
+        tracker.set_stage_progress(TileDownloadPhase::Packaging, 1, 1, None);
+
+        tracker.set_stage_progress(TileDownloadPhase::Finalizing, 0, 1, None);
+        let world_text = format!(
+            "{:.12}\n0.0\n0.0\n{:.12}\n{:.12}\n{:.12}\n",
+            pixel_res,
+            -pixel_res,
+            origin_x + 0.5 * pixel_res,
+            origin_y - 0.5 * pixel_res
+        );
+        write_file_atomically(&dest_img, &encoded_bytes, "XYZ_IMAGE_PUBLISH")?;
+        write_file_atomically(&dest_world, world_text.as_bytes(), "XYZ_WORLD_PUBLISH")?;
+        write_file_atomically(&dest_prj, EPSG3857_WKT.as_bytes(), "XYZ_PRJ_PUBLISH")?;
+
+        total_bytes_written = total_bytes_written
+            .saturating_add(encoded_bytes.len() as u64)
+            .saturating_add(world_text.len() as u64)
+            .saturating_add(EPSG3857_WKT.len() as u64);
+        final_primary_path = dest_img;
+        tracker.set_stage_progress(TileDownloadPhase::Finalizing, 1, 1, None);
+    }
+
+    Ok(FinalizeOutcome::Completed(WriterFinalizeSummary {
+        output_path: final_primary_path,
+        bytes_written: total_bytes_written,
+        tile_count: total_tiles_written,
+    }))
+}
+
+fn export_pure_rust_zip(
+    spec: &crate::xyz_tile_task::spec::ResolvedXyzTileSpec,
+    cache: &mut crate::xyz_tile_task::tile_cache::TileCacheDb,
+    base_layer: i64,
+    overlay_layer_opt: Option<i64>,
+    control: &XyzTileControl,
+    tracker: &crate::xyz_tile_task::telemetry::TileProgressTracker,
+) -> Result<FinalizeOutcome<WriterFinalizeSummary>, String> {
+    use crate::xyz_tile_task::cursor::XyzTileCursor;
+    use crate::xyz_tile_task::telemetry::TileDownloadPhase;
+
+    preflight_safe_output_file(&spec.output_path, "XYZ_ZIP_DEST")?;
+    if let Some(parent) = spec.output_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("XYZ_ZIP_MKDIR_FAILED: {e}"))?;
+    }
+    let stage_path = PathBuf::from(format!(
+        "{}.part",
+        spec.output_path.as_os_str().to_string_lossy()
+    ));
+    let _ = fs::remove_file(&stage_path);
+
+    let out_bbox = output_bbox_for_spec(spec);
+    let out_rings = output_rings_for_spec(spec);
+    let cursor = XyzTileCursor::new(out_bbox, out_rings, spec.zoom_levels.clone());
+    let total_tiles = cursor.count_total_tiles();
+    tracker.set_stage_progress(TileDownloadPhase::Packaging, 0, total_tiles, None);
+
+    let mut written_tiles = 0u64;
+    let mut processed = 0u64;
+    {
+        let file = open_writable_sidecar_nofollow(&stage_path, true, false, false)?;
+        let mut zw = zip::ZipWriter::new(file);
+        let stored_opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let deflated_opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        for (z, x, y) in cursor {
+            if control.is_cancelled() {
+                drop(zw);
+                let _ = fs::remove_file(&stage_path);
+                return Ok(FinalizeOutcome::Cancelled);
+            }
+            if control.is_paused() {
+                drop(zw);
+                let _ = fs::remove_file(&stage_path);
+                return Ok(FinalizeOutcome::Paused);
+            }
+            if let Some((base_bytes, ext_opt)) = cache.get_ok_tile(z, x, y, base_layer)? {
+                let (payload, ext) = if overlay_layer_opt.is_some() {
+                    let ov_owned =
+                        fetch_overlay_bytes_for_tile(spec, cache, overlay_layer_opt, z, x, y)?;
+                    if let Some((ov_bytes, mapping)) = ov_owned {
+                        let composited =
+                            crate::xyz_tile_task::overlay::composite_tile_to_png_bytes(
+                                &base_bytes,
+                                Some((&ov_bytes, mapping)),
+                            )?;
+                        (composited, "png".to_owned())
+                    } else {
+                        (base_bytes, ext_opt.unwrap_or_else(|| "png".to_owned()))
+                    }
+                } else {
+                    (base_bytes, ext_opt.unwrap_or_else(|| "png".to_owned()))
+                };
+                let entry_name = format!("{z}/{x}/{y}.{ext}");
+                zw.start_file(&entry_name, stored_opts)
+                    .map_err(|e| format!("XYZ_ZIP_START_ENTRY_FAILED: {e}"))?;
+                zw.write_all(&payload)
+                    .map_err(|e| format!("XYZ_ZIP_WRITE_ENTRY_FAILED: {e}"))?;
+                written_tiles = written_tiles.saturating_add(1);
+            }
+            processed = processed.saturating_add(1);
+            tracker.set_stage_progress(TileDownloadPhase::Packaging, processed, total_tiles, None);
+        }
+
+        let manifest = serde_json::json!({
+            "source_key": spec.effective_source_key,
+            "zoom_levels": spec.zoom_levels,
+            "bbox_wgs84": spec.wgs84_bbox,
+            "crs": spec.output_crs,
+            "tile_count": written_tiles,
+        });
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| format!("XYZ_ZIP_MANIFEST_SERIALIZE_FAILED: {e}"))?;
+        zw.start_file("metadata.json", deflated_opts)
+            .map_err(|e| format!("XYZ_ZIP_MANIFEST_START_FAILED: {e}"))?;
+        zw.write_all(&manifest_bytes)
+            .map_err(|e| format!("XYZ_ZIP_MANIFEST_WRITE_FAILED: {e}"))?;
+
+        let mut finished_file = zw
+            .finish()
+            .map_err(|e| format!("XYZ_ZIP_FINISH_FAILED: {e}"))?;
+        finished_file
+            .flush()
+            .map_err(|e| format!("XYZ_ZIP_FLUSH_FAILED: {e}"))?;
+        finished_file
+            .sync_all()
+            .map_err(|e| format!("XYZ_ZIP_SYNC_FAILED: {e}"))?;
+        // File handle drops here before atomic rename (Windows-safe).
+    }
+
+    tracker.set_stage_progress(TileDownloadPhase::Finalizing, 0, 1, None);
+    let exp_dev_ino = fs::File::open(&stage_path)
+        .ok()
+        .and_then(|f| file_dev_ino(&f));
+    atomic_replace_verified_file(
+        &stage_path,
+        &spec.output_path,
+        exp_dev_ino,
+        "XYZ_ZIP_PUBLISH",
+    )?;
+    let bytes_written = fs::metadata(&spec.output_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    tracker.set_stage_progress(TileDownloadPhase::Finalizing, 1, 1, None);
+
+    Ok(FinalizeOutcome::Completed(WriterFinalizeSummary {
+        output_path: spec.output_path.clone(),
+        bytes_written,
+        tile_count: written_tiles,
+    }))
+}
+
+fn export_container_from_cache(
+    spec: &crate::xyz_tile_task::spec::ResolvedXyzTileSpec,
+    cache: &mut crate::xyz_tile_task::tile_cache::TileCacheDb,
+    base_layer: i64,
+    overlay_layer_opt: Option<i64>,
+    control: &XyzTileControl,
+    tracker: &crate::xyz_tile_task::telemetry::TileProgressTracker,
+) -> Result<FinalizeOutcome<WriterFinalizeSummary>, String> {
+    use crate::xyz_tile_task::cursor::XyzTileCursor;
+    use crate::xyz_tile_task::telemetry::TileDownloadPhase;
+
+    let out_bbox = output_bbox_for_spec(spec);
+    let out_rings = output_rings_for_spec(spec);
+    let cursor = XyzTileCursor::new(out_bbox, out_rings, spec.zoom_levels.clone());
+    let total_tiles = cursor.count_total_tiles();
+
+    // Open the target container writer directly without acquiring a duplicate
+    // target lock (the caller already holds `XyzTargetLockGuard` on `spec.output_path`).
+    let mut inner = match spec.export_format {
+        XyzExportFormat::Pmtiles => {
+            WriterSessionInner::PmtilesV2(PmTilesStreamingSessionV2::open_or_resume(
+                &spec.output_path,
+                &spec.resume_fingerprint,
+                false,
+            )?)
+        }
+        XyzExportFormat::Mbtiles => WriterSessionInner::Mbtiles(
+            MbTilesDiskSession::open_or_resume(&spec.output_path, &spec.resume_fingerprint, false)?,
+        ),
+        XyzExportFormat::RawFolder => {
+            WriterSessionInner::RawFolder(RawFolderTileSession::open_or_resume(
+                &spec.output_path,
+                &spec.resume_fingerprint,
+                false,
+            )?)
+        }
+        other => {
+            return Err(format!("XYZ_CONTAINER_INVALID_FORMAT: {}", other.as_str()));
+        }
+    };
+
+    tracker.set_stage_progress(TileDownloadPhase::Packaging, 0, total_tiles, None);
+    let mut processed = 0u64;
+    for (z, x, y) in cursor {
+        if control.is_cancelled() {
+            match inner {
+                WriterSessionInner::PmtilesV2(s) => s.abort_and_cleanup(),
+                WriterSessionInner::Mbtiles(s) => s.abort_and_cleanup(),
+                WriterSessionInner::RawFolder(s) => s.abort_and_cleanup(),
+            }
+            return Ok(FinalizeOutcome::Cancelled);
+        }
+        if control.is_paused() {
+            match inner {
+                WriterSessionInner::PmtilesV2(mut s) => {
+                    let _ = s.pause_and_flush();
+                }
+                WriterSessionInner::Mbtiles(mut s) => {
+                    let _ = s.pause_and_flush();
+                }
+                WriterSessionInner::RawFolder(_) => {}
+            }
+            return Ok(FinalizeOutcome::Paused);
+        }
+        if let Some((base_bytes, ext_opt)) = cache.get_ok_tile(z, x, y, base_layer)? {
+            let (payload, ext_str) = if overlay_layer_opt.is_some() {
+                let ov_owned =
+                    fetch_overlay_bytes_for_tile(spec, cache, overlay_layer_opt, z, x, y)?;
+                if let Some((ov_bytes, mapping)) = ov_owned {
+                    let composited = crate::xyz_tile_task::overlay::composite_tile_to_png_bytes(
+                        &base_bytes,
+                        Some((&ov_bytes, mapping)),
+                    )?;
+                    (composited, Some("png".to_owned()))
+                } else {
+                    (base_bytes, ext_opt)
+                }
+            } else {
+                (base_bytes, ext_opt)
+            };
+            match &mut inner {
+                WriterSessionInner::PmtilesV2(s) => {
+                    let z_u8 = u8::try_from(z).map_err(|_| "XYZ_ZOOM_U8_OVERFLOW".to_owned())?;
+                    s.write_tile(z_u8, x, y, &payload)?;
+                }
+                WriterSessionInner::Mbtiles(s) => {
+                    s.write_tile(z, x, y, &payload, ext_str.as_deref())?;
+                }
+                WriterSessionInner::RawFolder(s) => {
+                    s.write_tile(z, x, y, &payload, ext_str.as_deref().unwrap_or("png"))?;
+                }
+            }
+        }
+        processed = processed.saturating_add(1);
+        tracker.set_stage_progress(TileDownloadPhase::Packaging, processed, total_tiles, None);
+    }
+
+    tracker.set_stage_progress(TileDownloadPhase::Finalizing, 0, 1, None);
+    let center_zoom = spec
+        .zoom_levels
+        .get(spec.zoom_levels.len() / 2)
+        .copied()
+        .unwrap_or(10);
+    let description = format!(
+        "EOStage XYZ tile archive (source={}, zooms={:?})",
+        spec.effective_source_key, spec.zoom_levels
+    );
+    let res = match inner {
+        WriterSessionInner::PmtilesV2(s) => {
+            match s.finalize(
+                PmTilesWriteMetadata {
+                    name: &spec.display_name,
+                    description: &description,
+                    bounds_wgs84: out_bbox,
+                    center_zoom: u8::try_from(center_zoom).unwrap_or(10),
+                    fallback_ext: "png",
+                },
+                Some(control),
+            )? {
+                FinalizeOutcome::Completed(summary) => {
+                    FinalizeOutcome::Completed(WriterFinalizeSummary {
+                        output_path: PathBuf::from(summary.output_path),
+                        bytes_written: summary.bytes,
+                        tile_count: summary.addressed_tiles_count,
+                    })
+                }
+                FinalizeOutcome::Paused => FinalizeOutcome::Paused,
+                FinalizeOutcome::Cancelled => FinalizeOutcome::Cancelled,
+            }
+        }
+        WriterSessionInner::Mbtiles(s) => s.finalize(
+            &spec.display_name,
+            &description,
+            out_bbox,
+            center_zoom,
+            "png",
+            Some(control),
+        )?,
+        WriterSessionInner::RawFolder(s) => s.finalize(Some(control))?,
+    };
+    tracker.set_stage_progress(TileDownloadPhase::Finalizing, 1, 1, None);
+    Ok(res)
+}
+
+fn export_gdal_ondisk_from_cache(
+    spec: &crate::xyz_tile_task::spec::ResolvedXyzTileSpec,
+    cache: &mut crate::xyz_tile_task::tile_cache::TileCacheDb,
+    base_layer: i64,
+    overlay_layer_opt: Option<i64>,
+    control: &XyzTileControl,
+    tracker: &crate::xyz_tile_task::telemetry::TileProgressTracker,
+) -> Result<FinalizeOutcome<WriterFinalizeSummary>, String> {
+    use crate::xyz_tile_task::cursor::zoom_tile_range;
+    use crate::xyz_tile_task::telemetry::TileDownloadPhase;
+
+    let engine = crate::geodata_tools::discover_native_gis_engine();
+    if !engine.is_discovered() {
+        let code = if spec.is_gcj02 && spec.rectify_gcj02 {
+            "GCJ02_RECTIFICATION_UNAVAILABLE"
+        } else {
+            "XYZ_STITCH_UNAVAILABLE"
+        };
+        return Err(format!(
+            "{code}: Native GIS runtime is required for format '{}' with CRS '{}' (install Native GIS runtime in Settings)",
+            spec.export_format.as_str(),
+            spec.output_crs
+        ));
+    }
+
+    let out_bbox = output_bbox_for_spec(spec);
+    let clip_rings_vec = output_rings_for_spec(spec);
+    let multi_zoom = spec.zoom_levels.len() > 1;
+    let mut final_primary_path = spec.output_path.clone();
+    let mut total_bytes_written = 0u64;
+    let mut total_tiles_written = 0u64;
+
+    let comp_str = match spec.compression {
+        insar_gis::BigTiffCompression::Deflate => "DEFLATE",
+        insar_gis::BigTiffCompression::Lzw => "LZW",
+        insar_gis::BigTiffCompression::Jpeg75 => "JPEG",
+    };
+    let stitch_fmt = match spec.export_format {
+        XyzExportFormat::Cog => "cog",
+        XyzExportFormat::Envi => "envi",
+        XyzExportFormat::Png => "png",
+        XyzExportFormat::Jpg => "jpg",
+        _ => "gtiff",
+    };
+    let target_crs_opt = if spec.output_crs.eq_ignore_ascii_case("EPSG:3857") {
+        None
+    } else {
+        Some(spec.output_crs.as_str())
+    };
+
+    for &z in &spec.zoom_levels {
+        if control.is_cancelled() {
+            return Ok(FinalizeOutcome::Cancelled);
+        }
+        if control.is_paused() {
+            return Ok(FinalizeOutcome::Paused);
+        }
+
+        let (x_min, x_max, y_min, y_max) = zoom_tile_range(out_bbox, z);
+        let grid_tiles =
+            (u64::from(x_max - x_min) + 1).saturating_mul(u64::from(y_max - y_min) + 1);
+        let dest_path = zoom_output_path(&spec.output_path, z, multi_zoom);
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("XYZ_GDAL_MKDIR_FAILED: {e}"))?;
+        }
+
+        let stage_dir = PathBuf::from(format!("{}.stage", dest_path.as_os_str().to_string_lossy()));
+        let _ = fs::remove_dir_all(&stage_dir);
+        fs::create_dir_all(&stage_dir).map_err(|e| format!("XYZ_GDAL_STAGE_MKDIR_FAILED: {e}"))?;
+
+        let mut tile_files: Vec<(u32, u32, PathBuf)> = Vec::new();
+        let mut staged_done = 0u64;
+        tracker.set_stage_progress(TileDownloadPhase::Stitching, 0, grid_tiles, None);
+
+        for ty in y_min..=y_max {
+            for tx in x_min..=x_max {
+                if control.is_cancelled() {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Ok(FinalizeOutcome::Cancelled);
+                }
+                if let Some((base_bytes, ext_opt)) = cache.get_ok_tile(z, tx, ty, base_layer)? {
+                    let (payload, ext) = if overlay_layer_opt.is_some() {
+                        let ov_owned = fetch_overlay_bytes_for_tile(
+                            spec,
+                            cache,
+                            overlay_layer_opt,
+                            z,
+                            tx,
+                            ty,
+                        )?;
+                        if let Some((ov_bytes, mapping)) = ov_owned {
+                            let composited =
+                                crate::xyz_tile_task::overlay::composite_tile_to_png_bytes(
+                                    &base_bytes,
+                                    Some((&ov_bytes, mapping)),
+                                )?;
+                            (composited, "png".to_owned())
+                        } else {
+                            (base_bytes, ext_opt.unwrap_or_else(|| "png".to_owned()))
+                        }
+                    } else {
+                        (base_bytes, ext_opt.unwrap_or_else(|| "png".to_owned()))
+                    };
+                    let tpath = stage_dir.join(format!("t_{tx}_{ty}.{ext}"));
+                    fs::write(&tpath, &payload)
+                        .map_err(|e| format!("XYZ_GDAL_STAGE_TILE_WRITE_FAILED: {e}"))?;
+                    tile_files.push((tx, ty, tpath));
+                    total_tiles_written = total_tiles_written.saturating_add(1);
+                }
+                staged_done = staged_done.saturating_add(1);
+                tracker.set_stage_progress(
+                    TileDownloadPhase::Stitching,
+                    staged_done,
+                    grid_tiles,
+                    None,
+                );
+            }
+        }
+
+        if tile_files.is_empty() {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(
+                "XYZ_ALL_TILES_FAILED: no cached tiles available for GDAL stitching".to_owned(),
+            );
+        }
+
+        let res = insar_gis::epsg3857_resolution(z);
+        let tile_span = (insar_gis::BIGTIFF_TILE_SIZE as f64) * res;
+        let origin_x = -insar_gis::EPSG3857_ORIGIN_SHIFT + f64::from(x_min) * tile_span;
+        let origin_y = insar_gis::EPSG3857_ORIGIN_SHIFT - f64::from(y_min) * tile_span;
+        let geotransform = [origin_x, res, 0.0, origin_y, 0.0, -res];
+
+        // For ENVI / PNG / JPG extra targets, `stream_ops` writes the companion
+        // `.bin`+`.hdr` / `.png`+`.pgw` / `.jpg`+`.jgw` alongside a primary `.tif`.
+        // Pass a distinct `.tif` path when `dest_path` does not end with `.tif`.
+        let gdal_primary_tif = if dest_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"))
+        {
+            dest_path.clone()
+        } else {
+            dest_path.with_extension("tif")
+        };
+
+        tracker.set_stage_progress(TileDownloadPhase::Packaging, 0, 1, None);
+        let stitch_res = engine.stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
+            &tile_files,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            geotransform,
+            EPSG3857_WKT,
+            &gdal_primary_tif,
+            comp_str,
+            spec.build_pyramids,
+            stitch_fmt,
+            None,
+            None,
+            clip_rings_vec.as_deref(),
+            None,
+            target_crs_opt,
+        );
+        let _ = fs::remove_dir_all(&stage_dir);
+
+        if let Err(err) = stitch_res {
+            let code = if err.code() == insar_gis::NativeGisErrorCode::GisEngineUnavailable {
+                if spec.is_gcj02 && spec.rectify_gcj02 {
+                    "GCJ02_RECTIFICATION_UNAVAILABLE"
+                } else {
+                    "XYZ_STITCH_UNAVAILABLE"
+                }
+            } else {
+                "XYZ_GDAL_EXPORT_FAILED"
+            };
+            return Err(format!("{code}: {err}"));
+        }
+        tracker.set_stage_progress(TileDownloadPhase::Packaging, 1, 1, None);
+        tracker.set_stage_progress(TileDownloadPhase::Finalizing, 0, 1, None);
+
+        // If user requested ENVI / PNG / JPG specifically (not GTiff/COG), remove
+        // the intermediate `.tif` sibling if it differs from `dest_path`.
+        if gdal_primary_tif != dest_path && dest_path.exists() {
+            let _ = fs::remove_file(&gdal_primary_tif);
+        }
+
+        let actual_path = if dest_path.exists() {
+            dest_path
+        } else {
+            gdal_primary_tif
+        };
+        let bytes = fs::metadata(&actual_path).map(|m| m.len()).unwrap_or(0);
+        total_bytes_written = total_bytes_written.saturating_add(bytes);
+        final_primary_path = actual_path;
+        tracker.set_stage_progress(TileDownloadPhase::Finalizing, 1, 1, None);
+    }
+
+    Ok(FinalizeOutcome::Completed(WriterFinalizeSummary {
+        output_path: final_primary_path,
+        bytes_written: total_bytes_written,
+        tile_count: total_tiles_written,
+    }))
+}
+
+fn write_file_atomically(dest: &Path, bytes: &[u8], context_tag: &str) -> Result<(), String> {
+    let tmp = PathBuf::from(format!("{}.part", dest.as_os_str().to_string_lossy()));
+    let _ = fs::remove_file(&tmp);
+    {
+        let mut f = open_writable_sidecar_nofollow(&tmp, true, false, false)?;
+        f.write_all(bytes)
+            .map_err(|e| format!("{context_tag}_WRITE_FAILED: {e}"))?;
+        f.flush()
+            .map_err(|e| format!("{context_tag}_FLUSH_FAILED: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("{context_tag}_SYNC_FAILED: {e}"))?;
+    }
+    let exp_dev_ino = fs::File::open(&tmp).ok().and_then(|f| file_dev_ino(&f));
+    atomic_replace_verified_file(&tmp, dest, exp_dev_ino, context_tag)
 }

@@ -1,7 +1,7 @@
 //! Tile-level progress telemetry (`TileDownloadProgress`) and 2 Hz throttled
 //! emitter bridging background tile workers to Download Center and host UI.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,11 +18,23 @@ const EMIT_MIN_INTERVAL: Duration = Duration::from_millis(500);
 pub enum TileDownloadPhase {
     Planning,
     Downloading,
+    RepairingMissing,
+    Rectifying,
+    Stitching,
+    BuildingOverviews,
     Packaging,
+    Finalizing,
     Completed,
     Paused,
     Cancelled,
     Failed,
+}
+
+impl TileDownloadPhase {
+    #[inline]
+    pub fn is_active_transfer(self) -> bool {
+        matches!(self, Self::Downloading | Self::RepairingMissing)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -39,6 +51,14 @@ pub struct TileDownloadProgress {
     pub phase: TileDownloadPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tiles: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repaired_tiles: Option<u64>,
 }
 
 pub type ProgressSink = Arc<dyn Fn(&TileDownloadProgress) + Send + Sync>;
@@ -58,6 +78,11 @@ pub struct TileProgressTracker {
     completed_tiles: AtomicU64,
     failed_tiles: AtomicU64,
     skipped_tiles: AtomicU64,
+    cached_tiles: AtomicU64,
+    repaired_tiles: AtomicU64,
+    stage_done: AtomicU64,
+    stage_total: AtomicU64,
+    stage_active: AtomicBool,
     bytes_downloaded: AtomicU64,
     estimated_total_bytes: AtomicU64,
     state: Mutex<EmitterState>,
@@ -81,6 +106,11 @@ impl TileProgressTracker {
             completed_tiles: AtomicU64::new(0),
             failed_tiles: AtomicU64::new(0),
             skipped_tiles: AtomicU64::new(0),
+            cached_tiles: AtomicU64::new(0),
+            repaired_tiles: AtomicU64::new(0),
+            stage_done: AtomicU64::new(0),
+            stage_total: AtomicU64::new(0),
+            stage_active: AtomicBool::new(false),
             bytes_downloaded: AtomicU64::new(0),
             estimated_total_bytes: AtomicU64::new(estimated_total_bytes.max(1)),
             state: Mutex::new(EmitterState {
@@ -121,13 +151,100 @@ impl TileProgressTracker {
         self.maybe_emit(false, None, None);
     }
 
+    /// Record a batch of tiles reused from the resumable disk cache without HTTP transfer.
+    pub fn record_cached_batch(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.cached_tiles.fetch_add(count, Ordering::AcqRel);
+        self.skipped_tiles.fetch_add(count, Ordering::AcqRel);
+        self.maybe_emit(true, None, None);
+    }
+
+    /// Record one tile reused from existing sidecar/cache during resume.
+    pub fn record_cached_tile(&self) {
+        self.cached_tiles.fetch_add(1, Ordering::AcqRel);
+        self.skipped_tiles.fetch_add(1, Ordering::AcqRel);
+        self.maybe_emit(false, None, None);
+    }
+
+    /// Record a tile recovered during `repairing_missing`.
+    pub fn record_repaired(&self, bytes: u64) {
+        let mut cur = self.failed_tiles.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.failed_tiles.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        self.repaired_tiles.fetch_add(1, Ordering::AcqRel);
+        self.completed_tiles.fetch_add(1, Ordering::AcqRel);
+        self.bytes_downloaded.fetch_add(bytes, Ordering::AcqRel);
+        self.stage_done.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if st.first_active_at.is_none() {
+                st.first_active_at = Some(Instant::now());
+            }
+        }
+        self.maybe_emit(false, None, None);
+    }
+
     pub fn record_failed(&self) {
         self.failed_tiles.fetch_add(1, Ordering::AcqRel);
         self.maybe_emit(false, None, None);
     }
 
+    pub fn set_failed_tiles(&self, count: u64) {
+        self.failed_tiles.store(count, Ordering::Release);
+    }
+
     pub fn set_phase(&self, phase: TileDownloadPhase, message: Option<String>) {
+        if matches!(
+            phase,
+            TileDownloadPhase::Planning
+                | TileDownloadPhase::Downloading
+                | TileDownloadPhase::Completed
+                | TileDownloadPhase::Paused
+                | TileDownloadPhase::Cancelled
+                | TileDownloadPhase::Failed
+        ) {
+            self.stage_active.store(false, Ordering::Release);
+            self.stage_done.store(0, Ordering::Release);
+            self.stage_total.store(0, Ordering::Release);
+        }
         self.maybe_emit(true, Some(phase), message);
+    }
+
+    /// Update sub-stage progress (e.g. `repairing_missing`, `rectifying`,
+    /// `stitching`, `building_overviews`, `packaging`, `finalizing`).
+    pub fn set_stage_progress(
+        &self,
+        phase: TileDownloadPhase,
+        done: u64,
+        total: u64,
+        message: Option<String>,
+    ) {
+        self.stage_done.store(done, Ordering::Release);
+        self.stage_total.store(total, Ordering::Release);
+        self.stage_active.store(total > 0, Ordering::Release);
+        let phase_changed = {
+            let st = match self.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            st.phase != phase
+        };
+        let force = phase_changed || done == 0 || (total > 0 && done >= total);
+        self.maybe_emit(force, Some(phase), message);
     }
 
     pub fn snapshot(&self) -> TileDownloadProgress {
@@ -153,14 +270,26 @@ impl TileProgressTracker {
         let completed_tiles = self.completed_tiles.load(Ordering::Acquire);
         let failed_tiles = self.failed_tiles.load(Ordering::Acquire);
         let skipped_tiles = self.skipped_tiles.load(Ordering::Acquire);
+        let cached_raw = self.cached_tiles.load(Ordering::Acquire);
+        let repaired_raw = self.repaired_tiles.load(Ordering::Acquire);
         let total_tiles = self.total_tiles.load(Ordering::Acquire);
         let bytes_downloaded = self.bytes_downloaded.load(Ordering::Acquire);
+
+        let stage_active = self.stage_active.load(Ordering::Acquire);
+        let (stage_done, stage_total) = if stage_active {
+            (
+                Some(self.stage_done.load(Ordering::Acquire)),
+                Some(self.stage_total.load(Ordering::Acquire)),
+            )
+        } else {
+            (None, None)
+        };
 
         let processed = completed_tiles
             .saturating_add(failed_tiles)
             .saturating_add(skipped_tiles);
         let remaining = total_tiles.saturating_sub(processed);
-        let eta_seconds = if phase == TileDownloadPhase::Downloading && remaining > 0 {
+        let eta_seconds = if phase.is_active_transfer() && remaining > 0 {
             let elapsed_secs = first_active_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
             if completed_tiles > 0 && elapsed_secs > 0.25 {
                 let tiles_per_sec = (completed_tiles as f64) / elapsed_secs;
@@ -183,7 +312,7 @@ impl TileProgressTracker {
             failed_tiles,
             skipped_tiles,
             bytes_downloaded,
-            speed_bps: if phase == TileDownloadPhase::Downloading {
+            speed_bps: if phase.is_active_transfer() {
                 speed_bps
             } else {
                 0.0
@@ -191,6 +320,10 @@ impl TileProgressTracker {
             eta_seconds,
             phase,
             message,
+            stage_done,
+            stage_total,
+            cached_tiles: (cached_raw > 0).then_some(cached_raw),
+            repaired_tiles: (repaired_raw > 0).then_some(repaired_raw),
         }
     }
 
@@ -218,7 +351,7 @@ impl TileProgressTracker {
             if !due {
                 return;
             }
-            let speed_bps = if st.phase == TileDownloadPhase::Downloading {
+            let speed_bps = if st.phase.is_active_transfer() {
                 match st.last_emit_at {
                     Some(prev) => {
                         let dt = now.duration_since(prev).as_secs_f64();
@@ -246,10 +379,6 @@ impl TileProgressTracker {
         };
 
         if let Some(ref service) = self.service {
-            // Project tile progress onto byte progress so Download Center's
-            // existing progress bar reflects smooth completion cleanly without
-            // requiring any SQLite schema migration. Exclude `failed_tiles` so
-            // failing transfers never falsely report 100% progress.
             let est_total = self.estimated_total_bytes.load(Ordering::Acquire);
             let done_tiles = progress
                 .completed_tiles

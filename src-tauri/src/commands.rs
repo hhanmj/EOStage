@@ -7985,6 +7985,61 @@ pub async fn application_xyz_tiles_submit_task(
 }
 
 #[tauri::command]
+pub async fn application_xyz_tiles_repair_missing(
+    window: tauri::WebviewWindow,
+    task_id: String,
+    allow_missing_fallback: Option<bool>,
+) -> Result<crate::xyz_tile_task::SubmitXyzTileTaskResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let state = app.state::<ApplicationServiceState>();
+    let service = state.agent_application().0;
+    let app_data_dir = crate::application::resolve_app_data_dir(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::xyz_tile_task::repair_missing_xyz_tiles_task_tauri(
+            &app,
+            service,
+            app_data_dir,
+            task_id,
+            allow_missing_fallback,
+        )
+        .map_err(|err| {
+            ShellError::application_service_with_context("V3_XYZ_TILES_REPAIR_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_wayback_inspect_point_dates(
+    window: tauri::WebviewWindow,
+    lon: f64,
+    lat: f64,
+    zoom: u8,
+    release_ids: Vec<u32>,
+) -> Result<Vec<crate::geodata_tools::wayback::WaybackReleaseCaptureInfo>, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let state = app.state::<ApplicationServiceState>();
+    let app_data_dir = crate::application::resolve_app_data_dir(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::wayback::inspect_point_dates(
+            &app_data_dir,
+            lon,
+            lat,
+            zoom,
+            &release_ids,
+        )
+        .map_err(|err| {
+            ShellError::application_service_with_context("V3_WAYBACK_INSPECT_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn geodata_fetch_preview_data_url(
     window: tauri::WebviewWindow,
     url: String,

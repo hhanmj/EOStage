@@ -1538,6 +1538,207 @@ pub(crate) fn handle_wayback_dataset(
     }
 }
 
+pub const MAX_WAYBACK_POINT_INSPECT_RELEASES: usize = 32;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WaybackReleaseCaptureInfo {
+    pub release_id: u32,
+    pub release_date: String,
+    pub capture_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_date_end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_desc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy_m: Option<f64>,
+}
+
+/// Inspect local imagery capture dates (`SRC_DATE` / `SRC_DATE2`), sensor
+/// description (`NICE_DESC`), resolution (`SRC_RES`), and accuracy (`SRC_ACC`)
+/// at a WGS-84 point `(lon, lat)` across up to 32 Esri Wayback release IDs.
+pub fn inspect_point_dates(
+    app_data_dir: &Path,
+    lon: f64,
+    lat: f64,
+    zoom: u8,
+    release_ids: &[u32],
+) -> Result<Vec<WaybackReleaseCaptureInfo>, String> {
+    validate_point_inspect_inputs(lon, lat, release_ids)?;
+    let deduped = dedup_positive_release_ids(release_ids);
+    if deduped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (versions, _, _) = get_wayback_versions(app_data_dir, false)?;
+    inspect_point_dates_with_versions(app_data_dir, lon, lat, zoom, &deduped, &versions)
+}
+
+fn validate_point_inspect_inputs(lon: f64, lat: f64, release_ids: &[u32]) -> Result<(), String> {
+    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+        return Err(format!(
+            "WAYBACK_INVALID_COORD: longitude '{lon}' must be finite within [-180, 180]"
+        ));
+    }
+    if !lat.is_finite() || !(-85.051_128_78..=85.051_128_78).contains(&lat) {
+        return Err(format!(
+            "WAYBACK_INVALID_COORD: latitude '{lat}' must be finite within Web Mercator bounds"
+        ));
+    }
+    if release_ids.len() > MAX_WAYBACK_POINT_INSPECT_RELEASES {
+        return Err(format!(
+            "WAYBACK_TOO_MANY_RELEASES: requested {} release_ids exceeds maximum {}",
+            release_ids.len(),
+            MAX_WAYBACK_POINT_INSPECT_RELEASES
+        ));
+    }
+    Ok(())
+}
+
+fn dedup_positive_release_ids(release_ids: &[u32]) -> Vec<u32> {
+    let mut seen = HashSet::with_capacity(release_ids.len());
+    let mut out = Vec::with_capacity(release_ids.len());
+    for &id in release_ids {
+        if id > 0 && seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+pub(crate) fn inspect_point_dates_with_versions(
+    app_data_dir: &Path,
+    lon: f64,
+    lat: f64,
+    zoom: u8,
+    release_ids: &[u32],
+    versions: &[WaybackVersion],
+) -> Result<Vec<WaybackReleaseCaptureInfo>, String> {
+    validate_point_inspect_inputs(lon, lat, release_ids)?;
+    let deduped = dedup_positive_release_ids(release_ids);
+    if deduped.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let version_by_id: HashMap<u32, &WaybackVersion> = versions
+        .iter()
+        .filter_map(|v| v.release_num.trim().parse::<u32>().ok().map(|id| (id, v)))
+        .collect();
+
+    let delta = 1e-5_f64;
+    let point_bbox = [
+        (lon - delta).max(-180.0),
+        (lat - delta).max(-85.051_128_78),
+        (lon + delta).min(180.0),
+        (lat + delta).min(85.051_128_78),
+    ];
+    let primary_layer = select_layer_for_zoom(u32::from(zoom.clamp(1, 20)));
+    let layers_to_try = cascade_layers_from(primary_layer);
+
+    let mut targets: Vec<(usize, u32, String, String)> = Vec::with_capacity(deduped.len());
+    for (idx, &rid) in deduped.iter().enumerate() {
+        if let Some(ver) = version_by_id.get(&rid) {
+            targets.push((
+                idx,
+                rid,
+                ver.release_date.clone(),
+                ver.metadata_layer_url.clone(),
+            ));
+        }
+    }
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let worker_count = targets.len().clamp(1, 4);
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let results: Arc<Mutex<Vec<(usize, WaybackReleaseCaptureInfo)>>> =
+        Arc::new(Mutex::new(Vec::with_capacity(targets.len())));
+    let targets = Arc::new(targets);
+    let layers_to_try = Arc::new(layers_to_try);
+    let app_dir = app_data_dir.to_path_buf();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let cursor = Arc::clone(&cursor);
+            let results = Arc::clone(&results);
+            let targets = Arc::clone(&targets);
+            let layers = Arc::clone(&layers_to_try);
+            let dir = app_dir.clone();
+            scope.spawn(move || loop {
+                let pos = cursor.fetch_add(1, Ordering::AcqRel);
+                if pos >= targets.len() {
+                    break;
+                }
+                let (order_idx, release_id, ref release_date, ref meta_url) = targets[pos];
+                let mut info = WaybackReleaseCaptureInfo {
+                    release_id,
+                    release_date: release_date.clone(),
+                    capture_date: None,
+                    capture_date_end: None,
+                    source_desc: None,
+                    resolution_m: None,
+                    accuracy_m: None,
+                };
+                if let Ok(valid_url) = validate_metadata_layer_url(meta_url) {
+                    let mut matched_features: Vec<Value> = Vec::new();
+                    for &layer_id in layers.iter() {
+                        match query_metadata_layer_once(
+                            &dir, &valid_url, layer_id, point_bbox, false,
+                        ) {
+                            MetadataQueryOutcome::Features(feats) if !feats.is_empty() => {
+                                matched_features = feats;
+                                break;
+                            }
+                            MetadataQueryOutcome::DeadService5xx(_) => break,
+                            _ => {}
+                        }
+                    }
+                    if let Some(feat) = matched_features.first() {
+                        let attrs = &feat["attributes"];
+                        let d1 = format_src_date_ms(&attrs["SRC_DATE"]);
+                        let d2 = format_src_date_ms(&attrs["SRC_DATE2"]);
+                        if !d1.is_empty() {
+                            info.capture_date = Some(d1.clone());
+                            if !d2.is_empty() && d2 != d1 {
+                                info.capture_date_end = Some(d2);
+                            }
+                        } else if !d2.is_empty() {
+                            info.capture_date = Some(d2);
+                        }
+                        let desc = attrs["NICE_DESC"].as_str().unwrap_or("").trim();
+                        if !desc.is_empty() {
+                            info.source_desc = Some(desc.to_owned());
+                        }
+                        if let Some(res) = attrs["SRC_RES"]
+                            .as_f64()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                        {
+                            info.resolution_m = Some(res);
+                        }
+                        if let Some(acc) = attrs["SRC_ACC"]
+                            .as_f64()
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                        {
+                            info.accuracy_m = Some(acc);
+                        }
+                    }
+                }
+                if let Ok(mut guard) = results.lock() {
+                    guard.push((order_idx, info));
+                }
+            });
+        }
+    });
+
+    let mut collected = match Arc::try_unwrap(results) {
+        Ok(m) => m.into_inner().unwrap_or_default(),
+        Err(arc) => arc.lock().map(|g| g.clone()).unwrap_or_default(),
+    };
+    collected.sort_by_key(|(idx, _)| *idx);
+    Ok(collected.into_iter().map(|(_, info)| info).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1827,5 +2028,138 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn inspect_point_dates_validates_inputs_and_extracts_capture_dates_from_mock_metadata() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wb_inspect_point_{}_{}",
+            std::process::id(),
+            SCAN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        // 1. Fail-closed coordinate and cap validation before any network I/O.
+        assert!(
+            inspect_point_dates_with_versions(&tmp_dir, f64::NAN, 30.0, 15, &[10], &[])
+                .expect_err("NaN lon must fail")
+                .contains("WAYBACK_INVALID_COORD")
+        );
+        assert!(
+            inspect_point_dates_with_versions(&tmp_dir, 114.0, 89.0, 15, &[10], &[])
+                .expect_err("out-of-range lat must fail")
+                .contains("WAYBACK_INVALID_COORD")
+        );
+        let too_many: Vec<u32> = (1..=33).collect();
+        assert!(
+            inspect_point_dates_with_versions(&tmp_dir, 114.0, 30.0, 15, &too_many, &[])
+                .expect_err("> 32 release_ids must fail")
+                .contains("WAYBACK_TOO_MANY_RELEASES")
+        );
+
+        // 2. Local mock ArcGIS metadata server returning SRC_DATE / SRC_DATE2 / NICE_DESC / SRC_RES / SRC_ACC.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock wayback meta");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
+        listener.set_nonblocking(true).expect("nonblocking");
+        let srv = std::thread::spawn(move || {
+            while !stop_ref.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req_line = String::from_utf8_lossy(&buf[..n])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
+                        let body = if req_line.contains("/rel_3692/") {
+                            json!({
+                                "features": [{
+                                    "attributes": {
+                                        "OBJECTID": 1,
+                                        "SRC_DATE": 1715731200000_i64,   // 2024-05-15
+                                        "SRC_DATE2": 1715904000000_i64,  // 2024-05-17
+                                        "NICE_DESC": "Maxar Vivid",
+                                        "SRC_RES": 0.3,
+                                        "SRC_ACC": 4.2
+                                    }
+                                }]
+                            })
+                            .to_string()
+                        } else {
+                            json!({ "features": [] }).to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let versions = vec![
+            WaybackVersion {
+                release_num: "3692".to_owned(),
+                release_date: "2024-06-01".to_owned(),
+                label: "World Imagery (Wayback 2024-06-01)".to_owned(),
+                item_url: String::new(),
+                metadata_layer_url: format!("http://{addr}/rel_3692/MapServer"),
+                layer_identifier: "WB_2024_R06".to_owned(),
+                tile_url_template: String::new(),
+            },
+            WaybackVersion {
+                release_num: "10".to_owned(),
+                release_date: "2014-02-20".to_owned(),
+                label: "World Imagery (Wayback 2014-02-20)".to_owned(),
+                item_url: String::new(),
+                metadata_layer_url: format!("http://{addr}/rel_10/MapServer"),
+                layer_identifier: "WB_2014_R01".to_owned(),
+                tile_url_template: String::new(),
+            },
+        ];
+
+        let inspected = inspect_point_dates_with_versions(
+            &tmp_dir,
+            114.3,
+            30.5,
+            16,
+            &[3692, 10, 3692], // duplicate deduplicated
+            &versions,
+        )
+        .expect("inspect point dates");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(inspected.len(), 2);
+        assert_eq!(inspected[0].release_id, 3692);
+        assert_eq!(inspected[0].release_date, "2024-06-01");
+        assert_eq!(inspected[0].capture_date.as_deref(), Some("2024-05-15"));
+        assert_eq!(inspected[0].capture_date_end.as_deref(), Some("2024-05-17"));
+        assert_eq!(inspected[0].source_desc.as_deref(), Some("Maxar Vivid"));
+        assert_eq!(inspected[0].resolution_m, Some(0.3));
+        assert_eq!(inspected[0].accuracy_m, Some(4.2));
+
+        assert_eq!(inspected[1].release_id, 10);
+        assert_eq!(inspected[1].release_date, "2014-02-20");
+        assert_eq!(inspected[1].capture_date, None);
+
+        // Verify exact Slice 3 JSON serialization field names.
+        let val = serde_json::to_value(&inspected[0]).expect("serialize");
+        assert_eq!(val["release_id"], 3692);
+        assert_eq!(val["release_date"], "2024-06-01");
+        assert_eq!(val["capture_date"], "2024-05-15");
+        assert_eq!(val["capture_date_end"], "2024-05-17");
+        assert_eq!(val["source_desc"], "Maxar Vivid");
     }
 }

@@ -2707,6 +2707,8 @@ fn run_desktop_with_application_service(
             commands::application_open_geodata_query,
             commands::application_open_geodata_submit_download_batch,
             commands::application_xyz_tiles_submit_task,
+            commands::application_xyz_tiles_repair_missing,
+            commands::application_wayback_inspect_point_dates,
             commands::application_nisar_subset_submit_background,
             commands::application_nisar_subset_submit_background_batch,
             commands::application_nisar_write_multiframe_manifest,
