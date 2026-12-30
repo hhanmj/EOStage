@@ -610,7 +610,7 @@ pub fn extension_tools() -> Vec<ToolDescription> {
                     "project_id": { "type": "string", "maxLength": 128 },
                     "name": { "type": "string", "maxLength": 128 },
                     "root_dir": { "type": "string", "maxLength": 1024 },
-                    "active_recipe_id": { "type": "string", "enum": ["sop_01_local_dinsar", "sop_02_local_sbas", "sop_03_hyp3_mintpy_sbas", "sop_04_external_timeseries"] },
+                    "active_recipe_id": { "type": "string", "enum": ["sop_01_local_dinsar", "sop_02_local_sbas", "sop_03_hyp3_mintpy_sbas", "sop_04_external_timeseries", "sop_05_hyp3_dinsar"] },
                     "active_l2_engine": { "type": "string", "enum": ["rust_local", "hyp3_cloud", "external_ingest"] },
                     "param_overrides": { "type": "object" },
                     "dem_path": { "type": "string" },
@@ -849,7 +849,7 @@ pub fn extension_tools() -> Vec<ToolDescription> {
                 "properties": {
                     "project_id": { "type": "string", "maxLength": 128 },
                     "root_dir": { "type": "string", "maxLength": 1024 },
-                    "source_kind": { "type": "string", "enum": ["local_burst_dinsar", "local_sbas_mintpy"] },
+                    "source_kind": { "type": "string", "enum": ["local_burst_dinsar", "local_sbas_mintpy", "hyp3_dinsar"] },
                     "layer_kind": { "type": "string", "enum": ["los_displacement", "wrapped_phase", "coherence", "velocity"] },
                     "run_id": { "type": "string", "maxLength": 128 }
                 },
@@ -1549,7 +1549,7 @@ pub fn validate_input(tool_id: &str, input: &Value) -> Option<Value> {
                 }
                 if !matches!(
                     a.source_kind.as_str(),
-                    "local_burst_dinsar" | "local_sbas_mintpy"
+                    "local_burst_dinsar" | "local_sbas_mintpy" | "hyp3_dinsar"
                 ) {
                     return Err(err_response(
                         tool_id,
@@ -4970,6 +4970,119 @@ fn verify_overlay_artifact_exists(
             }
             Ok(())
         }
+        "hyp3_dinsar" => {
+            let png_filename = match layer_kind {
+                "los_displacement" => "los_displacement_3857.png",
+                "wrapped_phase" => "wrapped_phase_3857.png",
+                "coherence" => "coherence_3857.png",
+                other => {
+                    return Err((
+                        "INSAR_MAP_OVERLAY_MISSING",
+                        format!("layer_kind `{other}` is not produced by hyp3_dinsar"),
+                    ))
+                }
+            };
+            let is_valid_dinsar_ws = |dir: &Path| -> bool {
+                let manifest_path = dir.join(crate::insar_dinsar::DINSAR_MANIFEST_FILENAME);
+                let png_path = dir.join(png_filename);
+                let manifest_ok = fs::symlink_metadata(&manifest_path)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false);
+                let png_ok = fs::symlink_metadata(&png_path)
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false);
+                if !manifest_ok || !png_ok {
+                    return false;
+                }
+                fs::read_to_string(&manifest_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| {
+                        v.get("source_kind")
+                            .and_then(Value::as_str)
+                            .map(|s| s == "hyp3_dinsar")
+                    })
+                    .unwrap_or(false)
+            };
+
+            if let Some(target_run_id) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let Some(run) = insp
+                    .manifest
+                    .runs
+                    .iter()
+                    .find(|r| r.run_id == target_run_id)
+                else {
+                    return Err((
+                        "INSAR_MAP_OVERLAY_MISSING",
+                        format!(
+                            "hyp3_dinsar run_id `{target_run_id}` not found in project manifest"
+                        ),
+                    ));
+                };
+                let ok = run
+                    .workspace_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|ws| is_valid_dinsar_ws(Path::new(ws)));
+                if !ok {
+                    return Err((
+                        "INSAR_MAP_OVERLAY_MISSING",
+                        format!(
+                            "missing hyp3_dinsar manifest or overlay `{png_filename}` for run_id `{target_run_id}`"
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+
+            let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+            if let Some(ws) = insp
+                .manifest
+                .linked_mintpy_workspace_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                candidate_dirs.push(PathBuf::from(ws));
+            }
+            for run in insp.manifest.runs.iter().rev() {
+                if let Some(ws) = run
+                    .workspace_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    candidate_dirs.push(PathBuf::from(ws));
+                }
+            }
+            let proj_root = Path::new(&insp.manifest.root_dir);
+            candidate_dirs.push(proj_root.to_path_buf());
+            for bucket in ["04_TimeSeries_Products", "03_Ifg_Stacks"] {
+                let bdir = proj_root.join(bucket);
+                if let Ok(entries) = fs::read_dir(&bdir) {
+                    for entry in entries.flatten().take(32) {
+                        let p = entry.path();
+                        if fs::symlink_metadata(&p)
+                            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                            .unwrap_or(false)
+                        {
+                            candidate_dirs.push(p);
+                        }
+                    }
+                }
+            }
+            if candidate_dirs.iter().any(|d| is_valid_dinsar_ws(d)) {
+                Ok(())
+            } else {
+                Err((
+                    "INSAR_MAP_OVERLAY_MISSING",
+                    format!(
+                        "missing hyp3_dinsar dinsar_pair_manifest.json or overlay `{png_filename}` on disk"
+                    ),
+                ))
+            }
+        }
         other => Err((
             "INSAR_MAP_OVERLAY_MISSING",
             format!("unsupported source_kind `{other}`"),
@@ -7601,6 +7714,179 @@ mod tests {
             .unwrap()
             .iter()
             .any(|f| f["code"] == "INSAR_PHASE_TRIPLET_CLOSURE_ANOMALY"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn push_result_to_map_supports_hyp3_dinsar_overlays_and_fails_closed_when_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage_assistant_hyp3_dinsar_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("app_data");
+        let proj_dir = base.join("dingri_proj");
+        let dinsar_ws = proj_dir.join("04_TimeSeries_Products/dingri_pair");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&dinsar_ws).unwrap();
+
+        let rt = InsarAssistantRuntime::new(
+            InsarProjectRuntimeState::new(),
+            IfgManifestRuntimeState::new(),
+            InsarMintpyRuntimeState::new(),
+        );
+        let proj = create_project(
+            &rt.project_state,
+            &data_dir,
+            &InsarProjectCreateRequest {
+                name: "DingriDinsar".to_owned(),
+                root_dir: proj_dir.to_string_lossy().into_owned(),
+                active_recipe_id: Some(InsarSopRecipeId::Sop05Hyp3Dinsar),
+                active_l2_engine: None,
+                linked_manifest_id: None,
+                linked_mintpy_workspace_dir: Some(dinsar_ws.to_string_lossy().into_owned()),
+                aoi_summary: None,
+            },
+        )
+        .unwrap();
+
+        // Missing manifest/PNG must fail closed.
+        let missing_res = execute(
+            "insar_push_result_to_map",
+            &json!({
+                "project_id": proj.project_id,
+                "source_kind": "hyp3_dinsar",
+                "layer_kind": "los_displacement"
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(missing_res["ok"], false);
+        assert_eq!(missing_res["code"], "INSAR_MAP_OVERLAY_MISSING");
+
+        // Write valid dinsar_pair_manifest.json + all 3 overlays.
+        fs::write(
+            dinsar_ws.join("dinsar_pair_manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "pair_id": "S1AA_20250101T001100_20250113T001100",
+                "source_kind": "hyp3_dinsar",
+                "active_layer_kind": "los_displacement"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for png in [
+            "los_displacement_3857.png",
+            "wrapped_phase_3857.png",
+            "coherence_3857.png",
+        ] {
+            fs::write(dinsar_ws.join(png), b"\x89PNG\r\n\x1a\n").unwrap();
+        }
+
+        for layer in ["los_displacement", "wrapped_phase", "coherence"] {
+            assert!(validate_input(
+                "insar_push_result_to_map",
+                &json!({
+                    "project_id": proj.project_id,
+                    "source_kind": "hyp3_dinsar",
+                    "layer_kind": layer
+                })
+            )
+            .is_none());
+            let ok_res = execute(
+                "insar_push_result_to_map",
+                &json!({
+                    "project_id": proj.project_id,
+                    "source_kind": "hyp3_dinsar",
+                    "layer_kind": layer
+                }),
+                &data_dir,
+                &rt,
+            );
+            assert_eq!(ok_res["ok"], true, "expected ok for {layer}: {ok_res}");
+            assert_eq!(ok_res["source_kind"], "hyp3_dinsar");
+            assert_eq!(ok_res["layer_kind"], layer);
+        }
+
+        // Unsupported layer_kind `velocity` for hyp3_dinsar must fail closed.
+        let bad_layer = execute(
+            "insar_push_result_to_map",
+            &json!({
+                "project_id": proj.project_id,
+                "source_kind": "hyp3_dinsar",
+                "layer_kind": "velocity"
+            }),
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(bad_layer["ok"], false);
+        assert_eq!(bad_layer["code"], "INSAR_MAP_OVERLAY_MISSING");
+
+        // Unknown field must still be rejected by #[serde(deny_unknown_fields)].
+        assert!(validate_input(
+            "insar_push_result_to_map",
+            &json!({
+                "project_id": proj.project_id,
+                "source_kind": "hyp3_dinsar",
+                "layer_kind": "los_displacement",
+                "unexpected_extra": 1
+            })
+        )
+        .is_some());
+
+        // insar_project_create_or_configure schema, validation, and execution must accept sop_05_hyp3_dinsar.
+        let create_schema = extension_tools()
+            .into_iter()
+            .find(|t| t.name == "insar_project_create_or_configure")
+            .expect("insar_project_create_or_configure tool schema");
+        let recipe_enum = create_schema.parameters["properties"]["active_recipe_id"]["enum"]
+            .as_array()
+            .expect("active_recipe_id enum array");
+        assert!(
+            recipe_enum
+                .iter()
+                .any(|v| v.as_str() == Some("sop_05_hyp3_dinsar")),
+            "active_recipe_id schema enum must include sop_05_hyp3_dinsar"
+        );
+
+        let sop05_root = base.join("sop05_via_assistant");
+        fs::create_dir_all(&sop05_root).unwrap();
+        let sop05_input = json!({
+            "name": "Sop05AssistantProj",
+            "root_dir": sop05_root.to_string_lossy().into_owned(),
+            "active_recipe_id": "sop_05_hyp3_dinsar",
+            "active_l2_engine": "hyp3_cloud"
+        });
+        assert!(validate_input("insar_project_create_or_configure", &sop05_input).is_none());
+        let created_res = execute(
+            "insar_project_create_or_configure",
+            &sop05_input,
+            &data_dir,
+            &rt,
+        );
+        assert_eq!(created_res["ok"], true, "expected ok: {created_res}");
+        let sop05_pid = created_res["project_id"]
+            .as_str()
+            .expect("created project_id");
+        let sop05_insp = inspect_project_readonly(
+            &rt.project_state,
+            &rt.ifg_state,
+            &data_dir,
+            &InsarProjectInspectRequest {
+                project_id: Some(sop05_pid.to_owned()),
+                root_dir: None,
+            },
+        )
+        .expect("inspect created SOP-05 project");
+        assert_eq!(
+            sop05_insp.manifest.active_recipe_id,
+            InsarSopRecipeId::Sop05Hyp3Dinsar
+        );
+        assert_eq!(
+            sop05_insp.manifest.active_l2_engine,
+            InsarL2EngineKind::Hyp3Cloud
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 
