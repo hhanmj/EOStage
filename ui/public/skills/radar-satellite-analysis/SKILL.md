@@ -69,6 +69,12 @@ Every pairing or data-preparation response MUST conclude with:
 2. **Structured Candidate Pair Table**: Columns for `Master UTC`, `Slave UTC`, `Path / Track`, `Direction`, `Bt (days)`, `Bperp (m)` (or catalog-reported / unknown notice), `Polarization`, and `Companion Prerequisites` (`POEORB`/`RESORB`, `WGS84 DEM`, `GACOS`).
 3. **Submitted Plan Status**: Exact `propose_plan` status (`pending_approval`, `executed`, or `rejected`) grounded solely in observed tool output.
 
+## Known Limitations
+
+- C-band SAR (Sentinel-1) decorrelates rapidly over dense forest canopy, active agricultural tillage, snow cover, and steep terrain layover/shadow; L-band (ALOS-2, NISAR) improves coherence in vegetation but remains sensitive to ionospheric phase ramps.
+- Raw GRD backscatter values in decibels (`dB`) cannot be spatially averaged or speckle-filtered directly; linear-power conversion is mandatory before filtering and multi-temporal compositing.
+- Single-track LOS displacement measures only the 1D projection of 3D surface motion onto the radar line of sight and is nearly insensitive to North-South horizontal displacement.
+
 ## Boundaries
 
 - **Auth prerequisites**: The planning guidance needs no credentials; searching or downloading scenes from authenticated providers (Copernicus CDSE, NASA Earthdata, ASF, ALOS-2 or AW3D) uses the provider credentials configured in desktop settings, while public catalogs need none.

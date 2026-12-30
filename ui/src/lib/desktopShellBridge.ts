@@ -2088,7 +2088,7 @@ export type DesktopApplicationBridge = {
   deleteCustomSkill?(skillId: string): Promise<any>;
   installCustomSkillFromUrl?(url: string, fallbackName?: string | null): Promise<any>;
   installCustomSkillFromFolder?(folderPath: string): Promise<any>;
-  getUsageStatistics?(): Promise<any>;
+  getUsageStatistics?(timeWindow?: string): Promise<any>;
   gisRasterInspect?(request: any): Promise<any>;
   gisRasterProbeSource?(request: { source: string }): Promise<any>;
   gisRasterPixelProbe?(request: { source: string; lon: number; lat: number }): Promise<any>;

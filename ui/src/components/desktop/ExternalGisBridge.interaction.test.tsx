@@ -445,7 +445,7 @@ test("3. RuntimeToolsSettingsSection renders log dehydrator + Conda environments
 
   fireEvent.click(view.getByTestId("conda-set-default-insar"));
   await flushUiMicrotasks();
-  assert.equal(savedPrefsCalls[2].preferred_conda_env, "insar");
+  assert.equal(savedPrefsCalls[2].preferred_conda_env, "conda:insar");
   assert.ok(view.getByTestId("conda-default-badge-insar"));
 
   fireEvent.change(view.getByTestId("conda-custom-alias-input"), {
@@ -460,10 +460,381 @@ test("3. RuntimeToolsSettingsSection renders log dehydrator + Conda environments
   assert.deepEqual(savedPrefsCalls[3].conda_custom_envs, {
     mintpy: "/opt/conda/envs/mintpy",
   });
-  assert.equal(savedPrefsCalls[3].preferred_conda_env, "insar");
+  assert.equal(savedPrefsCalls[3].preferred_conda_env, "conda:insar");
   assert.equal(
     (savedPrefsCalls[3].custom_paths as Record<string, string>).rustgis,
     "/opt/rustgis/bin/rustgis",
   );
   assert.ok(view.getByTestId("conda-env-card-mintpy"));
+});
+
+test("3. Empty conda list disables install button, shows OS bootstrap card, and pairs directory picker + rescan", async () => {
+  let inspectCalls = 0;
+  let pickDirCalls = 0;
+  const base = createBrowserFixtureDesktopShellBridge();
+
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    dialog: {
+      ...base.dialog,
+      pickDirectory: async () => {
+        pickDirCalls += 1;
+        return { ok: true, path: "/opt/miniforge3/envs/insar" };
+      },
+    },
+    application: {
+      ...base.application,
+      getRuntimeComponents: async () => ({
+        ok: true,
+        install_root: "/app/runtime",
+        manifest_found: true,
+        app_version: "0.2.0",
+        components: [],
+      }),
+      getPluginsStatus: async () => ({
+        ok: true,
+        plugins_dir: "/app/plugins",
+        installed_plugins: [],
+        available_plugins: [],
+        custom_connectors: [],
+        custom_skills: [],
+      }),
+      externalGisInspect: async () => {
+        inspectCalls += 1;
+        return {
+          ok: true,
+          platform: "macos",
+          prefs: {
+            custom_paths: {},
+            preferred_toolchain: null,
+            conda_custom_envs: {},
+            preferred_conda_env: null,
+            rtk_custom_path: null,
+            dehydrator_mode: "auto",
+          },
+          toolchains: [],
+          conda_environments: [],
+          log_dehydrator: {
+            builtin_ready: true,
+            mode: "auto",
+            shared_rtk: {
+              installed: false,
+              source: "none",
+              executable_path: null,
+              version: null,
+              verified: false,
+              detail: "missing",
+            },
+            capabilities: [],
+            detail: "ok",
+          },
+        };
+      },
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <RuntimeToolsSettingsSection
+        fetchRegistryOverride={async () =>
+          ({
+            ok: true,
+            source_url: "local",
+            generated_at: "2026-12-29",
+            entries: [],
+          }) as any
+        }
+      />
+    </I18nProvider>,
+  );
+
+  await flushUiMicrotasks();
+
+  // Bootstrap setup card is visible with macOS copyable commands.
+  assert.ok(view.getByTestId("conda-bootstrap-guide-card"));
+  assert.ok(
+    (view.getByTestId("conda-bootstrap-cmd-miniforge").textContent || "").includes(
+      "brew install --cask miniforge",
+    ),
+  );
+  assert.ok(
+    (view.getByTestId("conda-bootstrap-cmd-pixi").textContent || "").includes(
+      "pixi",
+    ),
+  );
+
+  // MintPy Install button MUST be disabled when condaEnvs is empty.
+  const installBtn = view.getByTestId(
+    "install-conda-pkg-btn-mintpy",
+  ) as HTMLButtonElement;
+  assert.equal(installBtn.disabled, true);
+  assert.ok(view.getByTestId("conda-install-guard-hint"));
+
+  // Native directory picker fills path and derives alias automatically.
+  fireEvent.click(view.getByTestId("conda-pick-dir-btn"));
+  await flushUiMicrotasks();
+  assert.equal(pickDirCalls, 1);
+  assert.equal(
+    (view.getByTestId("conda-custom-path-input") as HTMLInputElement).value,
+    "/opt/miniforge3/envs/insar",
+  );
+  assert.equal(
+    (view.getByTestId("conda-custom-alias-input") as HTMLInputElement).value,
+    "insar",
+  );
+
+  // Rescan button triggers fresh externalGisInspect call.
+  const callsBeforeRescan = inspectCalls;
+  fireEvent.click(view.getByTestId("conda-rescan-btn"));
+  await flushUiMicrotasks();
+  assert.equal(inspectCalls, callsBeforeRescan + 1);
+});
+
+test("4. Selected uv venv displays kind badge and disables conda install with uv pip hint", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      getRuntimeComponents: async () => ({
+        ok: true,
+        install_root: "/app/runtime",
+        manifest_found: true,
+        app_version: "0.2.0",
+        components: [],
+      }),
+      getPluginsStatus: async () => ({
+        ok: true,
+        plugins_dir: "/app/plugins",
+        installed_plugins: [],
+        available_plugins: [],
+        custom_connectors: [],
+        custom_skills: [],
+      }),
+      externalGisInspect: async () => ({
+        ok: true,
+        platform: "windows",
+        prefs: {
+          custom_paths: {},
+          preferred_toolchain: null,
+          conda_custom_envs: { "uv-insar": "C:\\Users\\demo\\.venv" },
+          preferred_conda_env: "uv-insar",
+          rtk_custom_path: null,
+          dehydrator_mode: "auto",
+        },
+        toolchains: [],
+        conda_environments: [
+          {
+            id: "custom:uv-insar",
+            name: "uv-insar",
+            source: "custom_uv",
+            env_prefix: "C:\\Users\\demo\\.venv",
+            python_path: "C:\\Users\\demo\\.venv\\Scripts\\python.exe",
+            python_version: "3.12.7",
+            geo_packages: ["gdal"],
+            verified: true,
+            detail: "uv venv",
+          },
+        ],
+        log_dehydrator: {
+          builtin_ready: true,
+          mode: "auto",
+          shared_rtk: {
+            installed: false,
+            source: "none",
+            executable_path: null,
+            version: null,
+            verified: false,
+            detail: "missing",
+          },
+          capabilities: [],
+          detail: "ok",
+        },
+      }),
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <RuntimeToolsSettingsSection
+        fetchRegistryOverride={async () =>
+          ({
+            ok: true,
+            source_url: "local",
+            generated_at: "2026-12-29",
+            entries: [],
+          }) as any
+        }
+      />
+    </I18nProvider>,
+  );
+
+  await flushUiMicrotasks();
+
+  assert.ok(view.getByTestId("conda-env-kind-uv-insar"));
+  assert.ok(
+    (view.getByTestId("conda-bootstrap-cmd-miniforge").textContent || "").includes(
+      "winget install CondaForge.Miniforge3",
+    ),
+  );
+  const installBtn = view.getByTestId(
+    "install-conda-pkg-btn-mintpy",
+  ) as HTMLButtonElement;
+  assert.equal(installBtn.disabled, true);
+  assert.ok(
+    (view.getByTestId("conda-install-guard-hint").textContent || "").includes(
+      "uv pip install",
+    ),
+  );
+  assert.ok(
+    (view.getByTestId("conda-bootstrap-cmd-miniforge").textContent || "").includes(
+      "asf_search",
+    ),
+  );
+});
+
+test("5. Directory picker sanitizes non-ASCII/space aliases and duplicate env names bind uniquely by env.id", async () => {
+  const savedPrefsCalls: Array<Record<string, unknown>> = [];
+  const base = createBrowserFixtureDesktopShellBridge();
+  let preferredCondaEnv: string | null = null;
+
+  const buildReport = () => ({
+    ok: true,
+    platform: "macos",
+    prefs: {
+      custom_paths: {},
+      preferred_toolchain: null,
+      conda_custom_envs: {},
+      preferred_conda_env: preferredCondaEnv,
+      rtk_custom_path: null,
+      dehydrator_mode: "auto",
+    },
+    toolchains: [],
+    conda_environments: [
+      {
+        id: "conda:insar",
+        name: "insar",
+        source: "standard_root",
+        env_prefix: "/opt/miniforge3/envs/insar",
+        python_path: "/opt/miniforge3/envs/insar/bin/python3",
+        python_version: "3.11.9",
+        geo_packages: ["gdal"],
+        verified: true,
+        detail: "conda env",
+      },
+      {
+        id: "uv:insar",
+        name: "insar",
+        source: "uv",
+        env_prefix: "/Users/demo/.venvs/insar",
+        python_path: "/Users/demo/.venvs/insar/bin/python3",
+        python_version: "3.12.7",
+        geo_packages: ["mintpy"],
+        verified: true,
+        detail: "uv venv",
+      },
+    ],
+    log_dehydrator: {
+      builtin_ready: true,
+      mode: "auto",
+      shared_rtk: {
+        installed: false,
+        source: "none",
+        executable_path: null,
+        version: null,
+        verified: false,
+        detail: "missing",
+      },
+      capabilities: [],
+      detail: "ok",
+    },
+  });
+
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    dialog: {
+      ...base.dialog,
+      pickDirectory: async () => ({
+        ok: true,
+        path: "/Users/demo/InSAR 环境 (uv)",
+      }),
+    },
+    application: {
+      ...base.application,
+      getRuntimeComponents: async () => ({
+        ok: true,
+        install_root: "/app/runtime",
+        manifest_found: true,
+        app_version: "0.2.0",
+        components: [],
+      }),
+      getPluginsStatus: async () => ({
+        ok: true,
+        plugins_dir: "/app/plugins",
+        installed_plugins: [],
+        available_plugins: [],
+        custom_connectors: [],
+        custom_skills: [],
+      }),
+      externalGisInspect: async () => buildReport(),
+      externalGisSavePrefs: async (prefs: any) => {
+        savedPrefsCalls.push(prefs);
+        preferredCondaEnv = prefs?.preferred_conda_env ?? null;
+        return buildReport();
+      },
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <RuntimeToolsSettingsSection
+        fetchRegistryOverride={async () =>
+          ({
+            ok: true,
+            source_url: "local",
+            generated_at: "2026-12-29",
+            entries: [],
+          }) as any
+        }
+      />
+    </I18nProvider>,
+  );
+
+  await flushUiMicrotasks();
+
+  // Directory picker sanitizes spaces/parentheses/non-ASCII into backend-valid alias.
+  fireEvent.click(view.getByTestId("conda-pick-dir-btn"));
+  await flushUiMicrotasks();
+  assert.equal(
+    (view.getByTestId("conda-custom-alias-input") as HTMLInputElement).value,
+    "InSAR-uv",
+  );
+
+  // Clicking Set Default on `uv:insar` (same name `insar` as `conda:insar`) binds uniquely by env.id.
+  const setDefaultButtons = view.getAllByTestId("conda-set-default-insar");
+  const uvSetDefault = setDefaultButtons.find(
+    (el) => el.getAttribute("data-env-id") === "uv:insar",
+  );
+  assert.ok(uvSetDefault, "expected uv:insar Set Default button");
+  fireEvent.click(uvSetDefault);
+  await flushUiMicrotasks();
+
+  assert.equal(savedPrefsCalls[0].preferred_conda_env, "uv:insar");
+  const defaultBadges = view.getAllByTestId("conda-default-badge-insar");
+  assert.equal(defaultBadges.length, 1, "only uv:insar badge must be highlighted");
+  assert.equal(defaultBadges[0].getAttribute("data-env-id"), "uv:insar");
+
+  const installBtn = view.getByTestId(
+    "install-conda-pkg-btn-mintpy",
+  ) as HTMLButtonElement;
+  assert.equal(installBtn.disabled, true);
+  assert.ok(
+    (view.getByTestId("conda-install-guard-hint").textContent || "").includes(
+      "uv pip install",
+    ),
+  );
 });

@@ -14,6 +14,7 @@ import { cn } from "@/lib/utils";
 import { pickDirectory, isTauriDesktopHost } from "@/lib/bridge";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { SpSelect } from "@/components/ui/SpSelect";
+import { sopRecipeSortOrder, sopRecipeTierKey } from "./InsarWorkbenchTopbar";
 import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import { resolveRemoteEngineKind } from "@/shell/api/remoteCompute";
 import type {
@@ -306,16 +307,19 @@ export function InsarAssetExplorer({
     { value: "sop_04_external_timeseries", labelKey: "panels.insarSop.sop04Label" },
   ];
 
-  const recipeSelectOptions =
+  const recipeSelectOptions = (
     availableRecipes.length > 0
       ? availableRecipes.map((r) => ({
           value: r.recipe_id,
           label: t(r.label_key as MessageKey),
+          description: t(sopRecipeTierKey(r.recipe_id)),
         }))
       : FALLBACK_SOP_OPTIONS.map((opt) => ({
           value: opt.value,
           label: t(opt.labelKey),
-        }));
+          description: t(sopRecipeTierKey(opt.value)),
+        }))
+  ).sort((a, b) => sopRecipeSortOrder(a.value) - sopRecipeSortOrder(b.value));
 
   const manifestSelectOptions = [
     { value: "", label: t("panels.insarWorkbench.projectLinkNone") },
@@ -519,7 +523,10 @@ export function InsarAssetExplorer({
           type="button"
           data-testid="insar-project-create-btn"
           onClick={() => onSetCreateDialogOpen(true)}
-          className="eo-settings-btn-primary h-7 flex-1 min-w-0 px-2 text-xs whitespace-nowrap"
+          className={cn(
+            manifest ? "eo-settings-btn-primary" : "eo-settings-btn-secondary",
+            "h-7 flex-1 min-w-0 px-2 text-xs whitespace-nowrap",
+          )}
         >
           <FolderPlus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
           <span className="truncate">{t("panels.insarWorkbench.createAdoptProject")}</span>

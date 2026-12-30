@@ -6383,3 +6383,136 @@ test("InsarNodeInspector hides noEditableParamsHint only when remote_ssh_slurm L
   );
   assert.match(localView.container.textContent || "", /该节点无直接可调参数|no directly editable parameters/);
 });
+
+test("Visual QA R1 P1#1 & P1#2: empty workbench renders unified empty-state card with single primary CTA and explicit topbar status pills", async () => {
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [],
+    createProject: async () => {
+      throw new Error("not used");
+    },
+    openProject: async () => {
+      throw new Error("not used");
+    },
+    inspectProject: async () => {
+      throw new Error("not used");
+    },
+    updateRecipe: async () => {
+      throw new Error("not used");
+    },
+    recordRun: async () => {
+      throw new Error("not used");
+    },
+    openProjectDir: async () => undefined,
+  });
+
+  let classicStepCalled = 0;
+  let accountSettingsCalled = 0;
+  let runtimeSettingsCalled = 0;
+
+  const view = render(
+    React.createElement(InsarStandardWorkbenchView, {
+      active: true,
+      onSwitchToClassicStep: () => {
+        classicStepCalled += 1;
+      },
+      earthdataReady: false,
+      creditsSummary: "0",
+      mintpyReady: false,
+      mintpyLabel: "MintPy",
+      assistantOpen: false,
+      onToggleAssistant: () => undefined,
+      onOpenAccountSettings: () => {
+        accountSettingsCalled += 1;
+      },
+      onOpenRuntimeSettings: () => {
+        runtimeSettingsCalled += 1;
+      },
+      scenes: [],
+      pairingNetwork: null,
+      availableStacks: [],
+      jobsPanelNode: null,
+      pipelineState: null,
+      hasResults: false,
+      resultMeta: null,
+      modeQuality: null,
+      workspaceDir: null,
+      logsTail: [],
+      logsByStep: [],
+    }),
+  );
+
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("insar-workbench-empty-state"));
+  });
+
+  // P1 #1: Ghost panes are hidden when no project is open.
+  const bodyText = view.container.textContent || "";
+  assert.equal(bodyText.includes("选择流水线节点以检视参数与质检状态"), false);
+  assert.equal(bodyText.includes("尚无质检指标记录"), false);
+  assert.equal(view.queryByTestId("insar-mobile-tab-inspector"), null);
+  assert.equal(view.queryByTestId("insar-viewport-open-analysis-btn"), null);
+
+  // Strictly ONE primary CTA on screen when empty: empty-state create button is primary,
+  // while left rail create button and empty-state classic-steps button are secondary.
+  const emptyCreateBtn = view.getByTestId("insar-empty-create-project-btn");
+  const emptyStepsBtn = view.getByTestId("insar-empty-open-steps-btn");
+  const railCreateBtn = view.getByTestId("insar-project-create-btn");
+  assert.ok(emptyCreateBtn.className.includes("eo-settings-btn-primary"));
+  assert.ok(emptyStepsBtn.className.includes("eo-settings-btn-secondary"));
+  assert.ok(railCreateBtn.className.includes("eo-settings-btn-secondary"));
+  assert.equal(railCreateBtn.className.includes("eo-settings-btn-primary"), false);
+
+  fireEvent.click(emptyStepsBtn);
+  assert.equal(classicStepCalled, 1);
+
+  fireEvent.click(emptyCreateBtn);
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("insar-project-create-dialog"));
+  });
+
+  // P1 #2: Topbar status pills show explicit semantic labels and open settings on click.
+  const earthdataBtn = view.getByTestId("insar-env-earthdata-btn");
+  const mintpyBtn = view.getByTestId("insar-env-mintpy-btn");
+  assert.ok((earthdataBtn.textContent || "").includes("Earthdata"));
+  assert.ok((earthdataBtn.textContent || "").includes("未配置"));
+  assert.ok((mintpyBtn.textContent || "").includes("MintPy"));
+  assert.ok((mintpyBtn.textContent || "").includes("未配置"));
+
+  fireEvent.click(earthdataBtn);
+  fireEvent.click(mintpyBtn);
+  assert.equal(accountSettingsCalled, 1);
+  assert.equal(runtimeSettingsCalled, 1);
+  cleanup();
+
+  // Verify ready state labels on topbar pills.
+  const readyView = render(
+    React.createElement(InsarStandardWorkbenchView, {
+      active: true,
+      onSwitchToClassicStep: () => undefined,
+      earthdataReady: true,
+      creditsSummary: "8000",
+      mintpyReady: true,
+      mintpyLabel: "MintPy 1.6.1",
+      assistantOpen: false,
+      onToggleAssistant: () => undefined,
+      onOpenAccountSettings: () => undefined,
+      onOpenRuntimeSettings: () => undefined,
+      scenes: [],
+      pairingNetwork: null,
+      availableStacks: [],
+      jobsPanelNode: null,
+      pipelineState: null,
+      hasResults: false,
+      resultMeta: null,
+      modeQuality: null,
+      workspaceDir: null,
+      logsTail: [],
+      logsByStep: [],
+    }),
+  );
+  await waitFor(() => {
+    assert.ok(readyView.queryByTestId("insar-env-earthdata-btn"));
+  });
+  assert.ok((readyView.getByTestId("insar-env-earthdata-btn").textContent || "").includes("Earthdata 已就绪"));
+  assert.ok((readyView.getByTestId("insar-env-mintpy-btn").textContent || "").includes("MintPy 已就绪"));
+});

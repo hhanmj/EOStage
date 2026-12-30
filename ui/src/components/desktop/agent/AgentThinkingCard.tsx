@@ -726,12 +726,15 @@ export function UnifiedTurnProcessHeader({
       : Math.max(validDurationMs, peakForRunMs);
 
   const formattedDuration = formatWorkElapsed(resolvedMs, t, effectiveActive);
-  const elapsedHeaderText = t(
-    isContinuation
-      ? "agent.thinking.continuedDuration"
-      : "agent.thinking.workedDuration",
-    { duration: formattedDuration }
-  );
+  const elapsedHeaderText =
+    isContinuation && effectiveActive && resolvedMs < 1000
+      ? t("agent.thinking.continuingLivePlaceholder")
+      : t(
+          isContinuation
+            ? "agent.thinking.continuedDuration"
+            : "agent.thinking.workedDuration",
+          { duration: formattedDuration }
+        );
 
   const trimmedRunning = runningToolHint?.trim() || null;
   const trimmedLatest = latestActionSummary?.trim() || null;

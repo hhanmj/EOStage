@@ -183,6 +183,12 @@ flood mapping and continuous monitoring.
 - **Deliverables:** analysis-ready imagery or features, processing manifest, masks, derived products, validation metrics and error map for classification and change products, reproducible code, and limitations.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) at execution time for product, calibration, and catalog changes.
 
+## Known Limitations
+
+- Cross-date Sentinel-2 L2A comparisons spanning Processing Baseline 04.00 (2022-01-25) are biased unless the `BOA_ADD_OFFSET = -1000` shift is harmonized before computing indices or trends.
+- Scene-level cloud cover percentages do not guarantee a cloud-free AOI, and optical QA masks can miss thin cirrus, haze, or topographic shadows in steep mountain valleys.
+- Multi-sensor optical fusion (e.g., Landsat + Sentinel-2) still exhibits residual bandpass, BRDF, and spatial-resolution differences even after surface-reflectance calibration.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required for public STAC, Planetary Computer or ASF CMR catalog searches; downloading restricted scenes or using authenticated providers needs the credentials configured in desktop settings.

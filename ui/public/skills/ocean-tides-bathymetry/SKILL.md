@@ -13,6 +13,12 @@ description: "Ocean tides, coastal sea-level correction, and global bathymetry w
 
 详尽建模公式、OTL 潮汐负荷改正与 `pyTMD` 代码示例见 [references/eot20-pytmd-gebco.md](references/eot20-pytmd-gebco.md)。
 
+## Known Limitations
+
+- Global ocean-tide models (e.g., EOT20) lose accuracy in shallow coastal estuaries, narrow fjords, and complex embayments where local bathymetry and nonlinear overtides dominate.
+- Global bathymetric compilations (GEBCO 2026) blend sparse multibeam soundings with satellite-altimetry-predicted depths; interpolated abyssal plains and poorly surveyed shelves carry tens to hundreds of meters of vertical uncertainty.
+- Tidal datum references (MSL, LAT, WGS84 ellipsoidal) differ spatially and must be explicitly reconciled before combining ocean tide loading with coastal InSAR or GNSS observations.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required for local pyTMD tide evaluation; downloading EOT20, GEBCO or ETOPO tiles needs access to the public mirrors that serve them.

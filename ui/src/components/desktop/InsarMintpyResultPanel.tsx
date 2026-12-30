@@ -3,9 +3,11 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
+  CheckCircle2,
   CloudRain,
   Copy,
   Download,
+  FolderOpen,
   Loader2,
   Pin,
   RotateCcw,
@@ -20,6 +22,8 @@ import {
 } from "@/components/icons/InsarIcons";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
+import { revealLocalFile } from "@/lib/bridge";
+import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { formatBytes } from "@/shell/api/rowProjection";
 import {
   willShapefileExceedDbfLimit,
@@ -30,15 +34,30 @@ import {
   PINNED_SERIES_COLORS,
   buildMintpyTimeSeriesGeometry,
   formatPixelSeriesTsv,
+  getColormapPolarityInfo,
+  normalizeVelocityColormap,
   selectTimeSeriesXAxisLabelIndexes,
   MINTPY_PLOT_COLORS,
+  type InsarStretchMode,
+  type InsarVelocityColormap,
   type PinnedPixelSeriesInput,
 } from "@/lib/insarMintpyPlot";
 import { InsarVelocityColorbar } from "./InsarVelocityColorbar";
+import { ColormapPickerPopover } from "./ColormapPickerPopover";
+import { StretchRangeControl } from "./StretchRangeControl";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarMapPreview } from "./InsarMapPreview";
-import { parseBoundsLatLonToBbox } from "@/lib/insarMapOverlay";
+import {
+  buildInsarMapOverlayFromResult,
+  parseBoundsLatLonToBbox,
+} from "@/lib/insarMapOverlay";
+import {
+  canExportInsarQgisBundle,
+  exportInsarQgisBundle,
+  type MintpyGeotiffExporter,
+} from "@/lib/insarQgisExportActions";
+import type { QgisExportResponse, QgisInteropInvoker } from "@/lib/qgisInteropClient";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import type { Hyp3MintpyTropoMethod } from "@/shell/api/hyp3";
 
@@ -191,6 +210,42 @@ export interface InsarMintpyResultPanelProps {
   /** Optional controlled pinned comparison pixels shared with external drawer. */
   pinnedPoints?: PinnedPixelSeriesInput[];
   onChangePinnedPoints?: Dispatch<SetStateAction<PinnedPixelSeriesInput[]>>;
+  /** Crameri v8.0.1 colormap, coherence filter, and zero-anchored stretch controls. */
+  velocityColormap?: InsarVelocityColormap;
+  velocityMinSpatialCoh?: number;
+  velocityVabsOverride?: number | null;
+  velocityStretchMode?: InsarStretchMode;
+  velocityVminOverride?: number | null;
+  velocityVmaxOverride?: number | null;
+  onChangeVelocityDisplay?: (patch: {
+    colormap?: InsarVelocityColormap;
+    minSpatialCoh?: number;
+    vabsOverrideMmYr?: number | null;
+    stretchMode?: InsarStretchMode;
+    vminOverrideMmYr?: number | null;
+    vmaxOverrideMmYr?: number | null;
+  }) => void;
+  /** Optional requested display parameters (latest user intent for QGIS export before worker redraw). */
+  requestedVelocityColormap?: InsarVelocityColormap;
+  requestedVelocityStretchMode?: InsarStretchMode;
+  requestedVelocityVabsOverride?: number | null;
+  requestedVelocityVminOverride?: number | null;
+  requestedVelocityVmaxOverride?: number | null;
+  /** Optional QGIS bundle export provenance & dependency hooks. */
+  condaEnvPath?: string | null;
+  stackId?: string | null;
+  stackName?: string | null;
+  sourceKind?: string | null;
+  deformationTifPath?: string | null;
+  coherenceTifPath?: string | null;
+  qgisInvoker?: QgisInteropInvoker;
+  mintpyExporter?: MintpyGeotiffExporter;
+  onRevealExportPath?: (
+    path: string,
+  ) =>
+    | Promise<{ ok: boolean; error?: string | null } | void>
+    | { ok: boolean; error?: string | null }
+    | void;
 }
 
 export function InsarMintpyResultPanel({
@@ -234,6 +289,27 @@ export function InsarMintpyResultPanel({
   topSlot,
   pinnedPoints: controlledPinnedPoints,
   onChangePinnedPoints,
+  velocityColormap,
+  velocityMinSpatialCoh = 0.4,
+  velocityVabsOverride = null,
+  velocityStretchMode,
+  velocityVminOverride = null,
+  velocityVmaxOverride = null,
+  requestedVelocityColormap,
+  requestedVelocityStretchMode,
+  requestedVelocityVabsOverride,
+  requestedVelocityVminOverride,
+  requestedVelocityVmaxOverride,
+  onChangeVelocityDisplay,
+  condaEnvPath = null,
+  stackId = null,
+  stackName = null,
+  sourceKind = "hyp3",
+  deformationTifPath = null,
+  coherenceTifPath = null,
+  qgisInvoker,
+  mintpyExporter,
+  onRevealExportPath,
 }: InsarMintpyResultPanelProps) {
   const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -251,6 +327,20 @@ export function InsarMintpyResultPanel({
   const setPinnedPoints = onChangePinnedPoints ?? setInternalPinnedPoints;
   const [hoveredEpochIdx, setHoveredEpochIdx] = useState<number | null>(null);
   const [showDataTable, setShowDataTable] = useState(false);
+  const [qgisPending, setQgisPending] = useState(false);
+  const [qgisError, setQgisError] = useState<string | null>(null);
+  const [qgisResult, setQgisResult] = useState<QgisExportResponse | null>(null);
+  const showQgisSpinner = useDelayedFlag(qgisPending, 300, 300);
+  const qgisGenRef = useRef(0);
+  useEffect(() => {
+    qgisGenRef.current += 1;
+    setQgisPending(false);
+    setQgisError(null);
+    setQgisResult(null);
+    return () => {
+      qgisGenRef.current += 1;
+    };
+  }, [workspaceDir]);
   const hasOverlay = Boolean(
     overview.map_overlay_png_data_url &&
       parseBoundsLatLonToBbox(overview.map_overlay_bounds_latlon),
@@ -550,6 +640,191 @@ export function InsarMintpyResultPanel({
         ]
       : null;
 
+  const activeColormap = normalizeVelocityColormap(velocityColormap ?? overview.colormap);
+  const activeStretchMode: InsarStretchMode =
+    velocityStretchMode ??
+    (velocityVabsOverride !== null
+      ? "symmetric"
+      : overview.stats?.stretch_mode === "asymmetric"
+        ? "asymmetric"
+        : overview.stats?.stretch_mode === "symmetric"
+          ? "symmetric"
+          : "auto");
+  const activePolarity = getColormapPolarityInfo(activeColormap);
+  const exportColormap = normalizeVelocityColormap(
+    requestedVelocityColormap ?? activeColormap,
+  );
+  const exportStretchMode: InsarStretchMode =
+    requestedVelocityStretchMode ?? activeStretchMode;
+  const exportVabsOverride =
+    exportStretchMode === "symmetric"
+      ? (requestedVelocityVabsOverride !== undefined
+          ? requestedVelocityVabsOverride
+          : velocityVabsOverride)
+      : null;
+  const exportVminOverride =
+    exportStretchMode === "asymmetric"
+      ? (requestedVelocityVminOverride !== undefined
+          ? requestedVelocityVminOverride
+          : velocityVminOverride)
+      : null;
+  const exportVmaxOverride =
+    exportStretchMode === "asymmetric"
+      ? (requestedVelocityVmaxOverride !== undefined
+          ? requestedVelocityVmaxOverride
+          : velocityVmaxOverride)
+      : null;
+  const exportAutoP98 =
+    overview.stats?.p98_abs_mm_yr != null &&
+    Number.isFinite(overview.stats.p98_abs_mm_yr) &&
+    overview.stats.p98_abs_mm_yr > 0
+      ? overview.stats.p98_abs_mm_yr
+      : p98Abs;
+  const qgisLayer = useMemo(() => {
+    const base = buildInsarMapOverlayFromResult({
+      overview,
+      workspaceDir,
+      condaEnvPath,
+      stackId,
+      stackName,
+      sourceKind,
+      deramp,
+      troposphere: troposphere,
+      topographicResidual,
+      deformationTifPath,
+      coherenceTifPath,
+    });
+    if (base) {
+      return {
+        ...base,
+        colormap: exportColormap,
+        stretchMode: exportStretchMode,
+        p98AbsMmYr: exportStretchMode === "auto" ? exportAutoP98 : base.p98AbsMmYr,
+        vabsOverrideMmYr:
+          exportStretchMode === "symmetric"
+            ? (exportVabsOverride ?? base.vabsOverrideMmYr)
+            : null,
+        vminMmYr:
+          exportStretchMode === "asymmetric" ? exportVminOverride : null,
+        vmaxMmYr:
+          exportStretchMode === "asymmetric" ? exportVmaxOverride : null,
+        deformationTifPath: deformationTifPath ?? base.deformationTifPath,
+        coherenceTifPath: coherenceTifPath ?? base.coherenceTifPath,
+      };
+    }
+    if (!workspaceDir?.trim()) return null;
+    return {
+      id: `insar-vel:${stackId || stackName || "result"}:step05`,
+      stackId,
+      title: (stackName || "InSAR LOS Velocity").trim(),
+      workspaceDir,
+      condaEnvPath,
+      deformationTifPath,
+      coherenceTifPath,
+      pngDataUrl: overview.preview_png_data_url || "",
+      boundsWgs84: { west: 0, south: 0, east: 1, north: 1 },
+      nativeCrsEpsg: overview.crs_epsg ?? null,
+      overlayCrs: "native",
+      alignmentMode: "native_bounds",
+      alignmentError: null,
+      visible: true,
+      opacity: 0.85,
+      unit: overview.unit || "mm/yr",
+      colormap: exportColormap,
+      minSpatialCoh: velocityMinSpatialCoh,
+      vabsOverrideMmYr: exportStretchMode === "symmetric" ? exportVabsOverride : null,
+      stretchMode: exportStretchMode,
+      vminMmYr: exportStretchMode === "asymmetric" ? exportVminOverride : null,
+      vmaxMmYr: exportStretchMode === "asymmetric" ? exportVmaxOverride : null,
+      p98AbsMmYr: exportStretchMode === "auto" ? exportAutoP98 : p98Abs,
+      minMmYr: overview.stats?.min_mm_yr ?? null,
+      maxMmYr: overview.stats?.max_mm_yr ?? null,
+      meanMmYr: overview.stats?.mean_mm_yr ?? null,
+      validPixelCount: validPixelCount ?? null,
+      referenceLat: overview.reference_lat ?? null,
+      referenceLon: overview.reference_lon ?? null,
+      referenceDate: overview.reference_date ?? null,
+      dates: overview.dates ? [...overview.dates] : [],
+      provenance: {
+        stackName: (stackName || "InSAR LOS Velocity").trim(),
+        sourceKind: sourceKind || "hyp3",
+        engine: overview.provenance?.engine || "MintPy",
+        engineVersion: overview.provenance?.engine_version ?? null,
+        gdalVersion: overview.provenance?.gdal_version ?? null,
+        algorithm: overview.provenance?.algorithm || "SBAS",
+        deramp: overview.provenance?.deramp ?? deramp,
+        troposphere: overview.provenance?.troposphere ?? troposphere,
+        topographicResidual:
+          overview.provenance?.topographic_residual ?? String(topographicResidual),
+        activeVelocityFile: overview.provenance?.active_velocity_file ?? null,
+        timeseriesBaseSha8: overview.provenance?.timeseries_base_sha256
+          ? overview.provenance.timeseries_base_sha256.slice(0, 8)
+          : null,
+        createdAt: new Date().toISOString(),
+      },
+    };
+  }, [
+    coherenceTifPath,
+    condaEnvPath,
+    deformationTifPath,
+    deramp,
+    exportAutoP98,
+    exportColormap,
+    exportStretchMode,
+    exportVabsOverride,
+    exportVmaxOverride,
+    exportVminOverride,
+    overview,
+    p98Abs,
+    sourceKind,
+    stackId,
+    stackName,
+    topographicResidual,
+    troposphere,
+    validPixelCount,
+    velocityMinSpatialCoh,
+    workspaceDir,
+  ]);
+  const canExportQgis = Boolean(qgisLayer && canExportInsarQgisBundle(qgisLayer));
+
+  const handleExportQgis = async () => {
+    if (!qgisLayer || qgisPending || !canExportQgis) return;
+    const gen = ++qgisGenRef.current;
+    setQgisError(null);
+    setQgisPending(true);
+    try {
+      const res = await exportInsarQgisBundle({
+        layer: qgisLayer,
+        invoker: qgisInvoker,
+        mintpyExporter,
+      });
+      if (qgisGenRef.current === gen) {
+        setQgisResult(res);
+      }
+    } catch (err) {
+      if (qgisGenRef.current === gen) {
+        setQgisError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (qgisGenRef.current === gen) {
+        setQgisPending(false);
+      }
+    }
+  };
+
+  const handleRevealQgisExport = async (targetPath: string) => {
+    try {
+      const res = onRevealExportPath
+        ? await onRevealExportPath(targetPath)
+        : await revealLocalFile(targetPath);
+      if (res && typeof res === "object" && "ok" in res && !res.ok) {
+        setQgisError(res.error || t("panels.hyp3.mapQgisExportErrorPrefix"));
+      }
+    } catch (err) {
+      setQgisError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const flaggedSet = new Set(
     (weatherReport?.flagged_dates ?? []).map((d) => d.replace(/[^0-9]/g, "").slice(0, 8))
   );
@@ -846,18 +1121,103 @@ export function InsarMintpyResultPanel({
             </div>
             <InsarVelocityColorbar
               vabs={p98Abs}
-              colormap={overview.colormap}
-              stretchMode={
-                overview.stats?.stretch_mode === "asymmetric"
-                  ? "asymmetric"
-                  : overview.stats?.stretch_mode === "symmetric"
-                    ? "symmetric"
-                    : "auto"
-              }
-              vmin={overview.stats?.display_vmin_mm_yr}
-              vmax={overview.stats?.display_vmax_mm_yr}
+              colormap={activeColormap}
+              stretchMode={activeStretchMode}
+              vmin={velocityVminOverride ?? overview.stats?.display_vmin_mm_yr}
+              vmax={velocityVmaxOverride ?? overview.stats?.display_vmax_mm_yr}
               data-testid="insar-result-panel-colorbar"
             />
+
+            {onChangeVelocityDisplay && (
+              <div
+                data-testid="insar-result-display-controls"
+                className="space-y-1.5 pt-1 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <ColormapPickerPopover
+                    value={activeColormap}
+                    compact={true}
+                    testIdPrefix="insar-result-cmap"
+                    onChange={(cmap) => onChangeVelocityDisplay({ colormap: cmap })}
+                  />
+                  <div
+                    role="tablist"
+                    aria-label={t("panels.insarWorkbench.denoiseFilterLabel")}
+                    className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
+                  >
+                    {(
+                      [
+                        [0.4, "0.4", "panels.insarWorkbench.denoiseStandard"],
+                        [0.55, "0.55", "panels.insarWorkbench.denoiseStrict"],
+                        [0.0, "0", "panels.insarWorkbench.denoiseRaw"],
+                      ] as const
+                    ).map(([val, slug, labelKey]) => {
+                      const active = Math.abs(velocityMinSpatialCoh - val) < 0.01;
+                      return (
+                        <button
+                          key={slug}
+                          type="button"
+                          role="tab"
+                          data-testid={`insar-result-filter-${slug}`}
+                          aria-selected={active}
+                          onClick={() => onChangeVelocityDisplay({ minSpatialCoh: val })}
+                          className={cn(
+                            "h-6 rounded-sp-sm px-2 cursor-pointer whitespace-nowrap transition-colors",
+                            active
+                              ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
+                              : "text-sp-text-muted hover:text-sp-text",
+                          )}
+                        >
+                          {t(labelKey)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <StretchRangeControl
+                  value={{
+                    mode: activeStretchMode,
+                    vabs: velocityVabsOverride ?? p98Abs,
+                    vmin:
+                      velocityVminOverride ??
+                      overview.stats?.display_vmin_mm_yr ??
+                      -p98Abs,
+                    vmax:
+                      velocityVmaxOverride ??
+                      overview.stats?.display_vmax_mm_yr ??
+                      p98Abs,
+                  }}
+                  autoVabs={p98Abs}
+                  unit={overview.unit || "mm/yr"}
+                  zeroAnchored={activePolarity.zeroAnchored}
+                  testIdPrefix="insar-result-stretch"
+                  onChange={(next) => {
+                    if (next.mode === "auto") {
+                      onChangeVelocityDisplay({
+                        stretchMode: "auto",
+                        vabsOverrideMmYr: null,
+                        vminOverrideMmYr: null,
+                        vmaxOverrideMmYr: null,
+                      });
+                    } else if (next.mode === "symmetric") {
+                      onChangeVelocityDisplay({
+                        stretchMode: "symmetric",
+                        vabsOverrideMmYr: next.vabs ?? null,
+                        vminOverrideMmYr: null,
+                        vmaxOverrideMmYr: null,
+                      });
+                    } else {
+                      onChangeVelocityDisplay({
+                        stretchMode: "asymmetric",
+                        vabsOverrideMmYr: null,
+                        vminOverrideMmYr: next.vmin ?? null,
+                        vmaxOverrideMmYr: next.vmax ?? null,
+                      });
+                    }
+                  }}
+                />
+              </div>
+            )}
 
             {overview.stats && (
               <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">
@@ -1635,6 +1995,24 @@ export function InsarMintpyResultPanel({
         </div>
 
         <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            data-testid="insar-result-qgis-export-btn"
+            disabled={!canExportQgis || qgisPending}
+            onClick={() => void handleExportQgis()}
+            className="eo-settings-btn-primary text-[13px] disabled:opacity-45"
+          >
+            {showQgisSpinner ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+            ) : (
+              <Download className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span>
+              {qgisPending
+                ? t("panels.hyp3.mapQgisExportingBtn")
+                : t("panels.hyp3.mapQgisExportBtn")}
+            </span>
+          </button>
           {(["gpkg", "geotiff", "shp", "csv", "qc_brief"] as const).map((fmt) => {
             const disabled =
               Boolean(exportingFormat) ||
@@ -1662,6 +2040,58 @@ export function InsarMintpyResultPanel({
             );
           })}
         </div>
+
+        {qgisError && (
+          <div
+            role="alert"
+            data-testid="insar-result-qgis-error"
+            className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text"
+          >
+            <div className="flex items-start gap-1.5 min-w-0">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+              <span className="break-words">
+                {t("panels.hyp3.mapQgisExportErrorPrefix")}: {qgisError}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="insar-result-qgis-retry-btn"
+              onClick={() => void handleExportQgis()}
+              className="shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+            >
+              {t("panels.hyp3.mapActionRetryBtn")}
+            </button>
+          </div>
+        )}
+
+        {qgisResult && (
+          <div
+            data-testid="insar-result-qgis-export-card"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-card px-2.5 py-1.5 text-xs"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <CheckCircle2 className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+              <span className="font-medium text-sp-text shrink-0">
+                {t("panels.hyp3.mapQgisExportTitle")}
+              </span>
+              <span
+                title={qgisResult.qgz_path}
+                className="font-mono text-sp-text-muted truncate"
+              >
+                {qgisResult.qgz_path.split(/[\\/]/).pop() || qgisResult.qgz_path}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="insar-result-qgis-reveal-btn"
+              onClick={() => void handleRevealQgisExport(qgisResult.qgz_path)}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+            >
+              <FolderOpen className="h-3 w-3 shrink-0" />
+              <span>{t("panels.hyp3.mapQgisExportRevealBtn")}</span>
+            </button>
+          </div>
+        )}
 
         {(csvDisabled || shpDisabled) && (
           <div className="text-xs text-sp-text-muted space-y-1">

@@ -145,6 +145,12 @@ ships.
 - **Deliverables:** model and configuration, split manifest, preprocessing contract, metrics with uncertainty, georeferenced predictions, error maps, and model card limitations.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before selecting framework APIs, datasets, or weights and record the checked date.
 
+## Known Limitations
+
+- Deep segmentation and detection models are sensitive to sensor radiometric drift, off-nadir viewing geometry, seasonal vegetation change, and label noise in polygonized training inventories.
+- Random chip splitting leaks spatially adjacent pixels between train and test folds, severely inflating reported F1/IoU; spatial block holdouts are mandatory for honest generalization estimates.
+- Sliding-window inference without overlap blending introduces tile-edge seam artifacts, and naive array processing drops georeferencing unless CRS and affine transforms are explicitly preserved.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required for local training and inference; downloading pretrained weights needs the credentials of the model hub that serves them.

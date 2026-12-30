@@ -73,8 +73,8 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
 
     const { getByTestId, queryByTestId } = render(<PluginsAndSkillsPage />);
 
-    // 1) 验证内置全部 29 个权威地学技能展示，且已下线的薄工作流/核心规则不再作为用户技能暴露
-    assert.equal(BUILTIN_SKILLS.length, 29);
+    // 1) 验证内置全部 35 个权威地学技能展示，且已下线的薄工作流/核心规则不再作为用户技能暴露
+    assert.equal(BUILTIN_SKILLS.length, 35);
     assert.ok(queryByTestId("skill-card-builtin-insar-copilot-core") === null);
     assert.ok(queryByTestId("skill-card-builtin-s1-insar-pair-workflow") === null);
     for (const builtin of BUILTIN_SKILLS) {
@@ -786,14 +786,20 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
   });
 
   await t.test("7. 技能来源与协议准确归属、多源插件市场定位与自定义插件 Popconfirm 移除", async () => {
-    // 1) 全量校验 32 个内置地球科学技能包作者与协议归属，杜绝 OpenAI / Google / ScenePort 与无协议技能包
-    assert.equal(GEOSCIENCE_SKILL_PACKAGES.length, 29);
+    // 1) 全量校验 35 个内置地球科学技能包作者与协议归属，杜绝 OpenAI / Google / ScenePort 与无协议技能包
+    assert.equal(GEOSCIENCE_SKILL_PACKAGES.length, 35);
     for (const bundledId of [
       "eo-analysis-recipes",
       "eo-agent-capability-routing",
       "eo-model-explanation-review",
       "eo-model-transfer-evaluation",
       "eo-workbench-concept",
+      "spatial-data-preflight",
+      "geodata-license-provenance",
+      "landsat-observation-availability",
+      "geodetector-opgd",
+      "zarr-dask-datacube",
+      "uncertainty-and-units",
     ]) {
       const foundPkg = GEOSCIENCE_SKILL_PACKAGES.find((p) => p.id === bundledId);
       assert.ok(foundPkg, `应内置打包技能包 ${bundledId}`);

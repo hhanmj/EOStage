@@ -24,6 +24,12 @@ license: Apache-2.0
 |---|---|
 | 在同一输出尺度复核单样本归因 | [check-attribution-additivity.md](references/check-attribution-additivity.md) |
 
+## Known Limitations
+
+- SHAP and permutation importance measure model reliance on correlated input bands (e.g., Red, NIR, NDVI), not physical or ecological causation.
+- TreeSHAP values computed on log-odds margins are not directly additive in probability space without an explicit link-function caveat.
+- Global feature rankings can mask severe regional error or class imbalance across geographically distinct sub-regions.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required; the review works on prediction outputs, labels and explanation artifacts that already exist on this machine.

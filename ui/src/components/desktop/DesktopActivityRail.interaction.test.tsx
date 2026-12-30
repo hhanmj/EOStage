@@ -160,6 +160,21 @@ test("InSAR processing sidebar entry exposes a Beta badge and navigates to the d
   assert.deepEqual(navigated, ["insar"]);
 });
 
+test("collapsed InSAR sidebar entry exposes (Beta) in accessible name/title and micro-dot", () => {
+  const { getByTestId } = render(
+    <DesktopActivityRail
+      activeRoute="workbench"
+      expanded={false}
+      sidebarWidth={56}
+      onNavigate={() => {}}
+    />
+  );
+  const entry = getByTestId("rail-nav-insar");
+  assert.ok(entry.getAttribute("aria-label")?.includes("(Beta)"));
+  assert.ok(entry.getAttribute("title")?.includes("(Beta)"));
+  assert.ok(getByTestId("rail-nav-insar-beta-dot") !== null);
+});
+
 test("hovering each primary nav button reports its own monotonic rail index", async () => {
   const { container } = render(
     <DesktopActivityRail
@@ -1273,8 +1288,16 @@ test("collapsing rail and returning from settings to map workbench keep ? button
 });
 
 test("Issue #48: primary nav preserves 新对话 -> 地图工作台 -> 下载中心 -> InSAR 处理 -> 数据清单 -> 全部对话 -> 插件与技能 order in expanded and collapsed states", async () => {
-  const expectedOrder = ["新对话", "地图工作台", "下载中心", "InSAR 处理", "数据清单", "全部对话", "插件与技能"];
   for (const expanded of [true, false]) {
+    const expectedOrder = [
+      "新对话",
+      "地图工作台",
+      "下载中心",
+      expanded ? "InSAR 处理" : "InSAR 处理 (Beta)",
+      "数据清单",
+      "全部对话",
+      "插件与技能",
+    ];
     const { container } = render(
       <DesktopActivityRail
         activeRoute="downloads"

@@ -180,14 +180,35 @@ fn first_tier2_step_is_create_task(intent: &Value) -> bool {
         == Some("create_task")
 }
 
+fn is_local_export_tool(id: &str) -> bool {
+    matches!(
+        id,
+        "export_local_table" | "write_local_document" | "export_spatial_vector"
+    )
+}
+
+fn first_tier2_step_supports_output_dir(intent: &Value) -> bool {
+    let first = intent
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|step| step.get("tool_id").and_then(Value::as_str))
+        .find(|id| {
+            crate::permission::is_plannable_extension_side_effect_tool(id)
+                || catalog::resolve(id).is_ok_and(|tool| tool.confirmation == "plan_confirm")
+        });
+    matches!(first, Some("create_task")) || first.is_some_and(is_local_export_tool)
+}
+
 /// Owner 2026-10-26: the desktop card may choose the output directory. Every
-/// `create_task` step of the plan then writes into `dir`, and the frozen card
-/// shows it with `output_dir_source = chosen_on_card`. Only a plan whose card
-/// describes a `create_task` (its first tier 2 step) can be rewritten.
+/// `create_task` step writes into `dir` (`options.output_root`) and every local
+/// file export step writes into `dir` (`input.output_dir`), and the frozen card
+/// shows it with `output_dir_source = chosen_on_card`.
 pub fn rewrite_output_dir(intent: &Value, dir: &str) -> Result<Value, PlanError> {
-    if !first_tier2_step_is_create_task(intent) || intent.get("card_snapshot").is_none() {
+    if !first_tier2_step_supports_output_dir(intent) || intent.get("card_snapshot").is_none() {
         return Err(PlanError::Invalid(
-            "the card does not describe a create_task",
+            "the card does not describe a create_task or local file export",
         ));
     }
     let mut rewritten = intent.clone();
@@ -197,11 +218,20 @@ pub fn rewrite_output_dir(intent: &Value, dir: &str) -> Result<Value, PlanError>
         .into_iter()
         .flatten()
     {
-        if step.get("tool_id").and_then(Value::as_str) == Some("create_task") {
-            step.pointer_mut("/input/options")
-                .and_then(Value::as_object_mut)
-                .ok_or(PlanError::Invalid("create_task options"))?
-                .insert("output_root".into(), Value::String(dir.to_owned()));
+        match step.get("tool_id").and_then(Value::as_str) {
+            Some("create_task") => {
+                step.pointer_mut("/input/options")
+                    .and_then(Value::as_object_mut)
+                    .ok_or(PlanError::Invalid("create_task options"))?
+                    .insert("output_root".into(), Value::String(dir.to_owned()));
+            }
+            Some(tool) if is_local_export_tool(tool) => {
+                step.get_mut("input")
+                    .and_then(Value::as_object_mut)
+                    .ok_or(PlanError::Invalid("local export input"))?
+                    .insert("output_dir".into(), Value::String(dir.to_owned()));
+            }
+            _ => {}
         }
     }
     let card = rewritten
@@ -438,6 +468,52 @@ pub fn require_approved(
         return Err(PlanError::Expired);
     }
     Ok(row)
+}
+
+#[cfg(test)]
+mod local_export_rewrite_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rewrite_output_dir_supports_local_export_tools_posix_and_windows() {
+        let intent = json!({
+            "steps": [
+                {
+                    "tool_id": "write_local_document",
+                    "input": {
+                        "filename": "report.md",
+                        "format": "md",
+                        "content": "# Hi",
+                        "output_dir": "/tmp/old"
+                    }
+                }
+            ],
+            "card_snapshot": {
+                "source": "local_files",
+                "export_kind": "write_local_document",
+                "output_dir": "/tmp/old"
+            }
+        });
+
+        let posix = rewrite_output_dir(&intent, "/Users/demo/exports").expect("posix rewrite");
+        assert_eq!(
+            posix["steps"][0]["input"]["output_dir"],
+            "/Users/demo/exports"
+        );
+        assert_eq!(posix["card_snapshot"]["output_dir"], "/Users/demo/exports");
+        assert_eq!(
+            posix["card_snapshot"]["output_dir_source"],
+            "chosen_on_card"
+        );
+
+        let win = rewrite_output_dir(&intent, "D:\\EOStage\\Exports").expect("windows rewrite");
+        assert_eq!(
+            win["steps"][0]["input"]["output_dir"],
+            "D:\\EOStage\\Exports"
+        );
+        assert_eq!(win["card_snapshot"]["output_dir"], "D:\\EOStage\\Exports");
+    }
 }
 
 #[cfg(test)]

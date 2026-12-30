@@ -329,4 +329,5 @@ export type MapLayerUpdatePatch = Partial<
   stretchVmax?: number | null;
   zeroAnchored?: boolean;
   colormapSymmetricMaxMmYr?: number;
+  referenceLatLon?: [number, number];
 };

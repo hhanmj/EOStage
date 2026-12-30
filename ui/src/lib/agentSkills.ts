@@ -65,7 +65,7 @@ export const AGENT_SKILLS_STORAGE_KEY = "eostage.agent.customSkills.v1";
 export const DISABLED_SKILLS_STORAGE_KEY = "eostage.agent.disabledSkills.v1";
 
 /**
- * 将 29 个真实地球科学与 InSAR 技能包映射为标准 AgentSkill（正文 SKILL.md 按需懒加载）
+ * 将内置地球科学与 InSAR 技能包映射为标准 AgentSkill（正文 SKILL.md 按需懒加载）
  */
 export const GEOSCIENCE_SKILLS: readonly AgentSkill[] = GEOSCIENCE_SKILL_PACKAGES.map(
   (pkg): AgentSkill => ({
