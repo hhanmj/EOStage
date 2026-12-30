@@ -8,13 +8,13 @@
 //! bounded quotas with TTL eviction.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use insar_agent_model::privacy;
@@ -263,13 +263,39 @@ impl JobRecord {
     }
 }
 
+#[derive(Debug, Clone)]
+struct IdempotencyEntry {
+    job_id: String,
+    params_sha256: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct RegistryState {
     jobs: HashMap<String, JobRecord>,
-    idempotency: HashMap<(SessionId, String, String), String>,
+    idempotency: HashMap<(SessionId, String, String), IdempotencyEntry>,
     handles: HashMap<String, ResultHandleRecord>,
     expired_tombstones: VecDeque<ExpiredTombstone>,
     expired_index: HashMap<String, Instant>,
+    reserved_outputs: HashSet<(PathBuf, String)>,
+}
+
+/// RAII reservation preventing concurrent sync/async tool executions from
+/// racing on the same confined `(canonical_root, relative_name)` target.
+#[derive(Debug)]
+pub struct OutputReservation {
+    registry: Arc<SessionJobRegistry>,
+    canonical_root: PathBuf,
+    relative_name: String,
+}
+
+impl Drop for OutputReservation {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.registry.state.lock() {
+            guard
+                .reserved_outputs
+                .remove(&(self.canonical_root.clone(), self.relative_name.clone()));
+        }
+    }
 }
 
 /// Result of [`SessionJobRegistry::create_job`], indicating whether a brand-new
@@ -279,6 +305,7 @@ pub struct CreatedJob {
     pub job_id: String,
     pub cancel: CancellationToken,
     pub created: bool,
+    pub snapshot: JobSnapshot,
 }
 
 /// Thread-safe session-scoped async job & result handle registry.
@@ -306,8 +333,80 @@ impl SessionJobRegistry {
         self.config
     }
 
+    /// Pre-checks whether `session_id` has capacity to mint another result
+    /// handle, running TTL eviction first so expired handles never block work.
+    pub fn check_handle_quota(&self, session_id: &SessionId) -> Result<(), StructuredMcpError> {
+        let now = Instant::now();
+        let mut guard = self.lock_state()?;
+        evict_expired_locked(&mut guard, self.config, now);
+        enforce_handle_quotas(&guard, session_id, self.config)
+    }
+
+    /// Acquires an exclusive in-memory reservation for a confined output target
+    /// while a sync/async tool executes, returning `OutputFileExists` immediately
+    /// to concurrent writers targeting the same filename.
+    pub fn reserve_output(
+        self: &Arc<Self>,
+        target: &ConfinedOutputTarget,
+    ) -> Result<OutputReservation, StructuredMcpError> {
+        let mut guard = self.lock_state()?;
+        let key = (
+            target.canonical_root().to_path_buf(),
+            target.relative_name().to_owned(),
+        );
+        if !guard.reserved_outputs.insert(key.clone()) {
+            return Err(StructuredMcpError::output_file_exists(
+                target.relative_name(),
+            ));
+        }
+        Ok(OutputReservation {
+            registry: Arc::clone(self),
+            canonical_root: key.0,
+            relative_name: key.1,
+        })
+    }
+
+    /// Looks up an existing job by `(session_id, tool_id, idempotency_key)` and
+    /// verifies that `params_sha256` matches the original invocation.
+    pub fn lookup_idempotent_job(
+        &self,
+        session_id: &SessionId,
+        tool_id: &str,
+        idempotency_key: &str,
+        params_sha256: &str,
+    ) -> Result<Option<JobSnapshot>, StructuredMcpError> {
+        if idempotency_key.is_empty() {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let mut guard = self.lock_state()?;
+        evict_expired_locked(&mut guard, self.config, now);
+
+        let lookup = (
+            session_id.clone(),
+            tool_id.to_owned(),
+            idempotency_key.to_owned(),
+        );
+        let Some(entry) = guard.idempotency.get(&lookup).cloned() else {
+            return Ok(None);
+        };
+        let Some(existing) = guard.jobs.get(&entry.job_id) else {
+            guard.idempotency.remove(&lookup);
+            return Ok(None);
+        };
+        if let Some(stored_digest) = entry.params_sha256.as_deref() {
+            if stored_digest != params_sha256 {
+                return Err(StructuredMcpError::invalid_param_range(
+                    "idempotency_key",
+                    "idempotency_key was already used with different params",
+                ));
+            }
+        }
+        Ok(Some(existing.to_snapshot()))
+    }
+
     /// Creates a new `Queued` job (or returns the existing `job_id` with
-    /// `created = false` if an active job in the same session matches
+    /// `created = false` if an active/retained job in the same session matches
     /// `(tool_id, idempotency_key)`).
     pub fn create_job(
         &self,
@@ -315,39 +414,90 @@ impl SessionJobRegistry {
         tool_id: &str,
         idempotency_key: Option<&str>,
     ) -> Result<CreatedJob, StructuredMcpError> {
+        self.create_job_with_params_digest(session_id, tool_id, idempotency_key, None)
+    }
+
+    /// Creates a new `Queued` job with optional canonical `params_sha256`
+    /// verification on idempotent replays.
+    ///
+    /// Enforces `max_jobs_per_session` and `max_total_jobs` strictly on active
+    /// (non-terminal) jobs while evicting oldest terminal job records to keep
+    /// retained memory strictly bounded.
+    pub fn create_job_with_params_digest(
+        &self,
+        session_id: &SessionId,
+        tool_id: &str,
+        idempotency_key: Option<&str>,
+        params_sha256: Option<&str>,
+    ) -> Result<CreatedJob, StructuredMcpError> {
         let now = Instant::now();
         let mut guard = self.lock_state()?;
         evict_expired_locked(&mut guard, self.config, now);
 
         if let Some(key) = idempotency_key.filter(|k| !k.is_empty()) {
             let lookup = (session_id.clone(), tool_id.to_owned(), key.to_owned());
-            if let Some(existing_id) = guard.idempotency.get(&lookup).cloned() {
-                if let Some(existing) = guard.jobs.get(&existing_id) {
+            if let Some(entry) = guard.idempotency.get(&lookup).cloned() {
+                if let Some(existing) = guard.jobs.get(&entry.job_id) {
+                    if let (Some(stored), Some(incoming)) =
+                        (entry.params_sha256.as_deref(), params_sha256)
+                    {
+                        if stored != incoming {
+                            return Err(StructuredMcpError::invalid_param_range(
+                                "idempotency_key",
+                                "idempotency_key was already used with different params",
+                            ));
+                        }
+                    }
                     return Ok(CreatedJob {
                         job_id: existing.job_id.clone(),
                         cancel: existing.cancel.clone(),
                         created: false,
+                        snapshot: existing.to_snapshot(),
                     });
                 }
+                guard.idempotency.remove(&lookup);
             }
         }
 
-        if guard.jobs.len() >= self.config.max_total_jobs {
+        let active_total = guard
+            .jobs
+            .values()
+            .filter(|j| !j.status.is_terminal())
+            .count();
+        if active_total >= self.config.max_total_jobs {
             return Err(StructuredMcpError::quota_exceeded(format!(
                 "Global active job limit ({}) reached.",
                 self.config.max_total_jobs
             )));
         }
-        let session_jobs = guard
+        let active_session = guard
             .jobs
             .values()
-            .filter(|j| &j.owner_session == session_id)
+            .filter(|j| &j.owner_session == session_id && !j.status.is_terminal())
             .count();
-        if session_jobs >= self.config.max_jobs_per_session {
+        if active_session >= self.config.max_jobs_per_session {
             return Err(StructuredMcpError::quota_exceeded(format!(
                 "Per-session active job limit ({}) reached.",
                 self.config.max_jobs_per_session
             )));
+        }
+
+        // Keep total retained job records bounded by evicting oldest terminal jobs.
+        while guard.jobs.len() >= self.config.max_total_jobs {
+            if !evict_oldest_terminal_job(&mut guard, None) {
+                break;
+            }
+        }
+        while guard
+            .jobs
+            .values()
+            .filter(|j| &j.owner_session == session_id)
+            .count()
+            >= self.config.max_jobs_per_session
+        {
+            if !evict_oldest_terminal_job(&mut guard, Some(session_id)) {
+                break;
+            }
         }
 
         let job_id = format!("job_{}", generate_hex_128());
@@ -364,10 +514,14 @@ impl SessionJobRegistry {
             idempotency_key: idempotency_key.filter(|k| !k.is_empty()).map(str::to_owned),
             updated_at: now,
         };
+        let snapshot = record.to_snapshot();
         if let Some(key) = record.idempotency_key.clone() {
             guard.idempotency.insert(
                 (session_id.clone(), tool_id.to_owned(), key),
-                job_id.clone(),
+                IdempotencyEntry {
+                    job_id: job_id.clone(),
+                    params_sha256: params_sha256.map(str::to_owned),
+                },
             );
         }
         guard.jobs.insert(job_id.clone(), record);
@@ -375,6 +529,7 @@ impl SessionJobRegistry {
             job_id,
             cancel,
             created: true,
+            snapshot,
         })
     }
 
@@ -450,7 +605,7 @@ impl SessionJobRegistry {
         value: Value,
         summary: Option<Value>,
     ) -> Result<JobResultPayload, StructuredMcpError> {
-        let scrubbed = crate::scrub_boundary_result_value(&value)?;
+        let scrubbed = crate::scrub_boundary_value_untruncated(&value)?;
         let bytes = serde_json::to_vec(&scrubbed).map_err(|_| {
             StructuredMcpError::internal_execution_error("Failed to serialize result value.")
         })?;
@@ -655,14 +810,17 @@ impl SessionJobRegistry {
                 canonical_root,
                 relative_name,
             } => {
-                let canonical_file = verify_confined_existing_file(canonical_root, relative_name)?;
+                let canonical_file =
+                    verify_confined_existing_file(canonical_root, relative_name)
+                        .map_err(|err| map_post_registration_file_error(err, "result_id"))?;
                 let (slice, total_bytes, actual_sha256) = read_and_verify_confined_file(
                     &canonical_file,
                     request.offset_bytes,
                     max_bytes,
                     self.config.max_file_digest_bytes,
                     &record.payload.sha256,
-                )?;
+                )
+                .map_err(|err| map_post_registration_file_error(err, "result_id"))?;
                 (slice, total_bytes, actual_sha256, None)
             }
             ResultBacking::Inline { bytes, value } => {
@@ -670,7 +828,8 @@ impl SessionJobRegistry {
                 if actual_sha256 != record.payload.sha256 {
                     return Err(StructuredMcpError::digest_mismatch(
                         "In-memory result handle digest mismatch.",
-                    ));
+                    )
+                    .with_field("result_id"));
                 }
                 let total_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 let start = usize::try_from(request.offset_bytes)
@@ -686,17 +845,18 @@ impl SessionJobRegistry {
             }
         };
 
-        let bytes_returned = slice.len();
-        let end_pos = request
+        let raw_bytes_returned = slice.len();
+        let raw_end_pos = request
             .offset_bytes
-            .saturating_add(u64::try_from(bytes_returned).unwrap_or(u64::MAX));
-        let truncated = end_pos < total_bytes;
+            .saturating_add(u64::try_from(raw_bytes_returned).unwrap_or(u64::MAX));
+        let raw_truncated = raw_end_pos < total_bytes;
 
-        let (encoding, content) = encode_and_scrub_slice(
+        let (encoding, content, bytes_returned, truncated) = encode_and_scrub_slice(
             &record.payload.media_type,
             &slice,
             request.offset_bytes,
-            truncated,
+            total_bytes,
+            raw_truncated,
             inline_val,
         )?;
 
@@ -723,15 +883,29 @@ impl SessionJobRegistry {
         params: &Value,
         explicit_handle_params: &[String],
     ) -> Result<BTreeMap<String, ResolvedResultHandle>, StructuredMcpError> {
+        self.resolve_result_handles_with_policy(session_id, params, explicit_handle_params, true)
+    }
+
+    /// Resolves handle parameters with an explicit `match_result_suffix` policy
+    /// (`true` for native catalog tools, `false` for legacy flat MCP tools where
+    /// only explicitly annotated handle parameters are resolved). `Value::Null`
+    /// optional parameters are skipped cleanly.
+    pub fn resolve_result_handles_with_policy(
+        &self,
+        session_id: &SessionId,
+        params: &Value,
+        explicit_handle_params: &[String],
+        match_result_suffix: bool,
+    ) -> Result<BTreeMap<String, ResolvedResultHandle>, StructuredMcpError> {
         let Some(obj) = params.as_object() else {
             return Ok(BTreeMap::new());
         };
 
         let mut resolved = BTreeMap::new();
         for (key, value) in obj {
-            let is_handle_param =
-                key.ends_with("_result") || explicit_handle_params.iter().any(|name| name == key);
-            if !is_handle_param {
+            let is_handle_param = (match_result_suffix && key.ends_with("_result"))
+                || explicit_handle_params.iter().any(|name| name == key);
+            if !is_handle_param || value.is_null() {
                 continue;
             }
             let Some(result_id) = value.as_str() else {
@@ -759,13 +933,16 @@ impl SessionJobRegistry {
                 canonical_root,
                 relative_name,
             } => {
-                let canonical_file = verify_confined_existing_file(canonical_root, relative_name)?;
+                let canonical_file = verify_confined_existing_file(canonical_root, relative_name)
+                    .map_err(|err| map_post_registration_file_error(err, field))?;
                 let (_size, actual_sha256) =
-                    stream_hash_confined_file(&canonical_file, self.config.max_file_digest_bytes)?;
+                    stream_hash_confined_file(&canonical_file, self.config.max_file_digest_bytes)
+                        .map_err(|err| map_post_registration_file_error(err, field))?;
                 if actual_sha256 != record.payload.sha256 {
                     return Err(StructuredMcpError::digest_mismatch(
                         "Chained result file content changed after creation.",
-                    ));
+                    )
+                    .with_field(field));
                 }
                 Ok(ResolvedResultHandle {
                     result_id: record.payload.result_id,
@@ -782,7 +959,8 @@ impl SessionJobRegistry {
                 if actual_sha256 != record.payload.sha256 {
                     return Err(StructuredMcpError::digest_mismatch(
                         "Chained in-memory result digest mismatch.",
-                    ));
+                    )
+                    .with_field(field));
                 }
                 Ok(ResolvedResultHandle {
                     result_id: record.payload.result_id,
@@ -1189,16 +1367,78 @@ fn read_and_verify_confined_file(
     Ok((slice, total, actual_sha256))
 }
 
+fn evict_oldest_terminal_job(
+    state: &mut RegistryState,
+    session_filter: Option<&SessionId>,
+) -> bool {
+    let oldest = state
+        .jobs
+        .iter()
+        .filter(|(_, job)| {
+            job.status.is_terminal() && session_filter.is_none_or(|sid| &job.owner_session == sid)
+        })
+        .min_by_key(|(_, job)| job.updated_at)
+        .map(|(id, _)| id.clone());
+    let Some(evict_id) = oldest else {
+        return false;
+    };
+    if let Some(job) = state.jobs.remove(&evict_id) {
+        if let Some(key) = job.idempotency_key {
+            state
+                .idempotency
+                .remove(&(job.owner_session, job.tool_id, key));
+        }
+        return true;
+    }
+    false
+}
+
+fn map_post_registration_file_error(err: StructuredMcpError, field: &str) -> StructuredMcpError {
+    if err.code == McpErrorCode::OutputPathConfined {
+        return StructuredMcpError::new(McpErrorCode::FileOutsideAllowlist, err.message)
+            .with_field(field);
+    }
+    err.with_field(field)
+}
+
+fn trim_trailing_incomplete_utf8(slice: &[u8]) -> &[u8] {
+    match std::str::from_utf8(slice) {
+        Ok(_) => slice,
+        Err(err) if err.error_len().is_none() && err.valid_up_to() > 0 => {
+            &slice[..err.valid_up_to()]
+        }
+        Err(_) => slice,
+    }
+}
+
 fn encode_and_scrub_slice(
     media_type: &str,
     slice: &[u8],
     offset_bytes: u64,
+    total_bytes: u64,
     truncated: bool,
     inline_value: Option<Value>,
-) -> Result<(ResultContentEncoding, Value), StructuredMcpError> {
-    let lower_media = media_type.to_ascii_lowercase();
-    let is_json = lower_media == "application/json" || lower_media.ends_with("+json");
-    let is_text = lower_media.starts_with("text/") || is_json;
+) -> Result<(ResultContentEncoding, Value, usize, bool), StructuredMcpError> {
+    let essence = media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_json = essence == "application/json" || essence.ends_with("+json");
+    let is_text = essence.starts_with("text/")
+        || is_json
+        || essence.ends_with("+xml")
+        || matches!(
+            essence.as_str(),
+            "application/xml"
+                | "application/yaml"
+                | "application/x-yaml"
+                | "application/x-ndjson"
+                | "application/ndjson"
+                | "application/csv"
+                | "image/svg+xml"
+        );
 
     if is_json && offset_bytes == 0 && !truncated {
         let parsed = match inline_value {
@@ -1209,22 +1449,43 @@ fn encode_and_scrub_slice(
                 )
             })?,
         };
-        let scrubbed = crate::scrub_boundary_result_value(&parsed)?;
-        return Ok((ResultContentEncoding::Json, scrubbed));
+        let scrubbed = crate::scrub_boundary_value_untruncated(&parsed)?;
+        return Ok((ResultContentEncoding::Json, scrubbed, slice.len(), false));
     }
 
     if is_text {
-        if let Ok(text) = std::str::from_utf8(slice) {
-            let scrubbed_text = privacy::scrub_text(text);
-            let candidate = Value::String(scrubbed_text);
-            let checked = crate::scrub_boundary_result_value(&candidate)?;
-            return Ok((ResultContentEncoding::Utf8, checked));
-        }
+        // Align chunk end to a valid UTF-8 codepoint boundary when truncated so
+        // sequential offset pagination advances cleanly without losing bytes,
+        // and NEVER fall back from textual media types to unscrubbed Base64.
+        let aligned = if truncated {
+            trim_trailing_incomplete_utf8(slice)
+        } else {
+            slice
+        };
+        let effective_bytes = aligned.len();
+        let effective_truncated = offset_bytes
+            .saturating_add(u64::try_from(effective_bytes).unwrap_or(u64::MAX))
+            < total_bytes;
+        let text_owned = match std::str::from_utf8(aligned) {
+            Ok(valid) => valid.to_owned(),
+            Err(_) => String::from_utf8_lossy(aligned).into_owned(),
+        };
+        let scrubbed_text = privacy::scrub_text(&text_owned);
+        let candidate = Value::String(scrubbed_text);
+        let checked = crate::scrub_boundary_value_untruncated(&candidate)?;
+        return Ok((
+            ResultContentEncoding::Utf8,
+            checked,
+            effective_bytes,
+            effective_truncated,
+        ));
     }
 
     Ok((
         ResultContentEncoding::Base64,
         Value::String(encode_base64(slice)),
+        slice.len(),
+        truncated,
     ))
 }
 
@@ -1894,5 +2155,282 @@ mod tests {
             chunk.content,
             Value::String(encode_base64(&raw_bytes[10..26]))
         );
+    }
+
+    #[test]
+    fn p1_1_read_result_scrubs_mime_params_utf8_splits_and_preserves_over_16kib() {
+        let root = TempDirGuard::new("p1_1");
+        let registry = SessionJobRegistry::default();
+        let session = SessionId::generate();
+
+        // 1. MIME with `; charset=utf-8` + multi-byte UTF-8 split across chunk boundary
+        //    must NEVER fall back to unscrubbed Base64, must scrub secrets, and must
+        //    align `bytes_returned` so sequential pagination loses zero bytes.
+        let mut created = create_confined_output_file(root.path(), "note.txt", &[".txt"])
+            .expect("create text output");
+        // 4 ASCII bytes + 3-byte UTF-8 char ('中') + safe ASCII text + another 3-byte char.
+        let text_payload = "abcd中efghij文kl";
+        created
+            .file_mut()
+            .write_all(text_payload.as_bytes())
+            .expect("write utf8 text");
+        let target = created.target().clone();
+        drop(created);
+
+        let handle = registry
+            .register_file_result(&session, &target, "text/plain; charset=utf-8", None)
+            .expect("register text/plain; charset=utf-8");
+
+        // Request 5 bytes: lands inside the 3-byte '中' (bytes 4..7).
+        let chunk1 = registry
+            .read_result(
+                &session,
+                &ReadResultRequest {
+                    result_id: handle.result_id.clone(),
+                    offset_bytes: 0,
+                    max_bytes: Some(5),
+                },
+            )
+            .expect("chunk1 aligned cleanly");
+        assert_eq!(chunk1.encoding, ResultContentEncoding::Utf8);
+        assert_eq!(chunk1.content, json!("abcd"));
+        assert_eq!(chunk1.bytes_returned, 4);
+        assert!(chunk1.truncated);
+
+        // Next page starts at offset = 4 and reads the full multi-byte '中' cleanly.
+        let chunk2 = registry
+            .read_result(
+                &session,
+                &ReadResultRequest {
+                    result_id: handle.result_id.clone(),
+                    offset_bytes: chunk1.bytes_returned as u64,
+                    max_bytes: Some(64),
+                },
+            )
+            .expect("chunk2 reads remainder");
+        assert_eq!(chunk2.encoding, ResultContentEncoding::Utf8);
+        assert_eq!(chunk2.content, json!("中efghij文kl"));
+        assert!(!chunk2.truncated);
+
+        // 2. Textual `application/json; charset=utf-8` file with >16 KiB (~40 KiB)
+        //    must NOT be silently truncated to 16 KiB.
+        let big_str = "s".repeat(40_960);
+        let big_json = json!({ "payload": big_str, "count": 40_960 });
+        let mut created_big = create_confined_output_file(root.path(), "big.json", &[".json"])
+            .expect("create big json");
+        created_big
+            .file_mut()
+            .write_all(big_json.to_string().as_bytes())
+            .expect("write big json");
+        let big_target = created_big.target().clone();
+        drop(created_big);
+
+        let big_handle = registry
+            .register_file_result(
+                &session,
+                &big_target,
+                "application/json; charset=utf-8",
+                None,
+            )
+            .expect("register big json");
+
+        let read_big = registry
+            .read_result(
+                &session,
+                &ReadResultRequest {
+                    result_id: big_handle.result_id,
+                    offset_bytes: 0,
+                    max_bytes: Some(131_072),
+                },
+            )
+            .expect("read 40 KiB JSON without silent truncation");
+        assert_eq!(read_big.encoding, ResultContentEncoding::Json);
+        assert!(!read_big.truncated);
+        assert_eq!(read_big.content["count"], json!(40_960));
+        assert_eq!(
+            read_big.content["payload"].as_str().map(str::len),
+            Some(40_960)
+        );
+
+        // 3. Inline value >16 KiB (~32 KiB) must also be preserved untruncated in `read_result`.
+        let inline_big = json!({ "data": "z".repeat(32_768) });
+        let inline_handle = registry
+            .register_value_result(
+                &session,
+                "inline_big.json",
+                "application/json",
+                inline_big,
+                None,
+            )
+            .expect("register 32 KiB inline value");
+        let read_inline = registry
+            .read_result(
+                &session,
+                &ReadResultRequest {
+                    result_id: inline_handle.result_id,
+                    offset_bytes: 0,
+                    max_bytes: Some(131_072),
+                },
+            )
+            .expect("read 32 KiB inline value");
+        assert_eq!(read_inline.encoding, ResultContentEncoding::Json);
+        assert!(!read_inline.truncated);
+        assert_eq!(
+            read_inline.content["data"].as_str().map(str::len),
+            Some(32_768)
+        );
+
+        // 4. Textual XML/YAML with secret split near UTF-8 boundary must scrub, never leak Base64.
+        let mut created_xml = create_confined_output_file(root.path(), "meta.xml", &[".xml"])
+            .expect("create xml output");
+        created_xml
+            .file_mut()
+            .write_all("<a>Bearer fakeSecretToken999中</a>".as_bytes())
+            .expect("write xml");
+        let xml_target = created_xml.target().clone();
+        drop(created_xml);
+
+        let xml_handle = registry
+            .register_file_result(
+                &session,
+                &xml_target,
+                "application/xml; charset=utf-8",
+                None,
+            )
+            .expect("register xml");
+        let xml_err = registry
+            .read_result(
+                &session,
+                &ReadResultRequest {
+                    result_id: xml_handle.result_id,
+                    offset_bytes: 0,
+                    max_bytes: Some(28),
+                },
+            )
+            .expect_err("xml with Bearer token split near UTF-8 boundary must fail closed");
+        assert_eq!(xml_err.code, McpErrorCode::PermissionDenied);
+        assert!(!xml_err.recoverable);
+        assert!(!xml_err
+            .to_json_value()
+            .to_string()
+            .contains("fakeSecretToken999"));
+
+        // 5. Textual XML with a scrubbable URL query credential split near UTF-8 boundary
+        //    is scrubbed cleanly and returned as UTF-8 (never Base64).
+        let mut created_xml2 = create_confined_output_file(root.path(), "meta2.xml", &[".xml"])
+            .expect("create xml2 output");
+        created_xml2
+            .file_mut()
+            .write_all("<a> https://example.invalid/f?token=fake-secret 中</a>".as_bytes())
+            .expect("write xml2");
+        let xml2_target = created_xml2.target().clone();
+        drop(created_xml2);
+
+        let xml2_handle = registry
+            .register_file_result(
+                &session,
+                &xml2_target,
+                "application/xml; charset=utf-8",
+                None,
+            )
+            .expect("register xml2");
+        let xml2_read = registry
+            .read_result(
+                &session,
+                &ReadResultRequest {
+                    result_id: xml2_handle.result_id,
+                    offset_bytes: 0,
+                    max_bytes: Some(48),
+                },
+            )
+            .expect("xml2 scrubbed cleanly");
+        assert_eq!(xml2_read.encoding, ResultContentEncoding::Utf8);
+        assert!(!xml2_read.content.to_string().contains("fake-secret"));
+    }
+
+    #[test]
+    fn p1_2_post_creation_symlink_swap_is_non_recoverable() {
+        let root = TempDirGuard::new("p1_2");
+        let registry = SessionJobRegistry::default();
+        let session = SessionId::generate();
+
+        let mut created = create_confined_output_file(root.path(), "artifact.json", &[".json"])
+            .expect("create artifact");
+        created
+            .file_mut()
+            .write_all(br#"{"status":"ok"}"#)
+            .expect("write artifact");
+        let target = created.target().clone();
+        drop(created);
+
+        let payload = registry
+            .register_file_result(&session, &target, "application/json", None)
+            .expect("register artifact");
+
+        // Replace backing file with a directory (cross-platform) or symlink (Unix).
+        fs::remove_file(target.target_path()).expect("remove original");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = TempDirGuard::new("p1_2_outside");
+            let decoy = outside.path().join("decoy.json");
+            fs::write(&decoy, br#"{"status":"ok"}"#).expect("write decoy");
+            symlink(&decoy, target.target_path()).expect("swap symlink");
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(target.target_path()).expect("swap directory");
+        }
+
+        let read_err = registry
+            .read_result(
+                &session,
+                &ReadResultRequest {
+                    result_id: payload.result_id.clone(),
+                    offset_bytes: 0,
+                    max_bytes: Some(1024),
+                },
+            )
+            .expect_err("swapped backing file must fail");
+        assert_eq!(read_err.code, McpErrorCode::FileOutsideAllowlist);
+        assert!(!read_err.recoverable);
+        assert_eq!(read_err.field.as_deref(), Some("result_id"));
+
+        let chain_err = registry
+            .resolve_single_handle(&session, &payload.result_id, "input_result")
+            .expect_err("chained handle with swapped backing file must fail");
+        assert_eq!(chain_err.code, McpErrorCode::FileOutsideAllowlist);
+        assert!(!chain_err.recoverable);
+        assert_eq!(chain_err.field.as_deref(), Some("input_result"));
+    }
+
+    #[test]
+    fn p2_1_sequential_completed_jobs_never_brick_active_job_quota() {
+        let registry = SessionJobRegistry::new(SessionJobConfig {
+            max_jobs_per_session: 64,
+            max_total_jobs: 64,
+            max_handles_per_session: 128,
+            max_total_handles: 128,
+            ..SessionJobConfig::default()
+        });
+        let session = SessionId::generate();
+
+        // Run 80 sequential short jobs (> 64 limit); each finishes before the next starts.
+        for idx in 0..80usize {
+            let job = registry
+                .create_job(&session, "insar.quick", None)
+                .expect("sequential job must not trip active quota");
+            let snap = registry
+                .complete_job_with_value(
+                    &session,
+                    &job.job_id,
+                    &format!("step_{idx}.json"),
+                    "application/json",
+                    json!({ "step": idx }),
+                    None,
+                )
+                .expect("complete sequential job");
+            assert_eq!(snap.status, JobStatus::Succeeded);
+        }
     }
 }

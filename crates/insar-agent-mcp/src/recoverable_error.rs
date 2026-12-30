@@ -133,7 +133,7 @@ impl StructuredMcpError {
 
     pub fn with_field(mut self, field: impl Into<String>) -> Self {
         let value = field.into();
-        if !value.is_empty() {
+        if is_safe_field_path(&value) {
             self.field = Some(value);
         }
         self
@@ -156,9 +156,10 @@ impl StructuredMcpError {
     }
 
     pub fn unknown_tool(tool_id: &str) -> Self {
+        let safe_id = sanitize_error_token(tool_id);
         Self::new(
             McpErrorCode::UnknownTool,
-            format!("Tool '{tool_id}' was not found in the active catalog."),
+            format!("Tool '{safe_id}' was not found in the active catalog."),
         )
         .with_field("tool_id")
         .with_hint("Call 'catalog' to list available tool_id entries.")
@@ -166,9 +167,10 @@ impl StructuredMcpError {
     }
 
     pub fn missing_required_param(field: &str) -> Self {
+        let safe_field = sanitize_error_token(field);
         Self::new(
             McpErrorCode::MissingRequiredParam,
-            format!("Required parameter '{field}' is missing."),
+            format!("Required parameter '{safe_field}' is missing."),
         )
         .with_field(field)
         .with_hint("Inspect the tool parameter schema before retrying.")
@@ -176,9 +178,10 @@ impl StructuredMcpError {
     }
 
     pub fn invalid_param_type(field: &str, expected: &str) -> Self {
+        let safe_field = sanitize_error_token(field);
         Self::new(
             McpErrorCode::InvalidParamType,
-            format!("Parameter '{field}' has an invalid type; expected {expected}."),
+            format!("Parameter '{safe_field}' has an invalid type; expected {expected}."),
         )
         .with_field(field)
         .with_hint("Inspect the tool parameter schema before retrying.")
@@ -186,9 +189,10 @@ impl StructuredMcpError {
     }
 
     pub fn invalid_param_range(field: &str, detail: &str) -> Self {
+        let safe_field = sanitize_error_token(field);
         Self::new(
             McpErrorCode::InvalidParamRange,
-            format!("Parameter '{field}' is out of range: {detail}."),
+            format!("Parameter '{safe_field}' is out of range: {detail}."),
         )
         .with_field(field)
         .with_hint("Adjust the parameter value to satisfy the schema bounds.")
@@ -196,9 +200,10 @@ impl StructuredMcpError {
     }
 
     pub fn unknown_param(field: &str) -> Self {
+        let safe_field = sanitize_error_token(field);
         Self::new(
             McpErrorCode::UnknownParam,
-            format!("Unknown parameter '{field}' is not accepted by this tool."),
+            format!("Unknown parameter '{safe_field}' is not accepted by this tool."),
         )
         .with_field(field)
         .with_hint("Remove unrecognized fields or inspect the schema.")
@@ -225,19 +230,21 @@ impl StructuredMcpError {
     }
 
     pub fn output_file_exists(output_name: &str) -> Self {
+        let safe_name = sanitize_error_token(output_name);
         Self::new(
             McpErrorCode::OutputFileExists,
-            format!("Output file '{output_name}' already exists and will not be overwritten."),
+            format!("Output file '{safe_name}' already exists and will not be overwritten."),
         )
         .with_field("output_name")
         .with_hint("Choose a fresh unique output_name and retry.")
     }
 
     pub fn expired_result_handle(result_id: &str) -> Self {
+        let safe_id = sanitize_error_token(result_id);
         Self::new(
             McpErrorCode::ExpiredResultHandle,
             format!(
-                "Result handle '{result_id}' has expired because its session closed or timed out."
+                "Result handle '{safe_id}' has expired because its session closed or timed out."
             ),
         )
         .with_field("result_id")
@@ -258,27 +265,30 @@ impl StructuredMcpError {
     }
 
     pub fn job_not_found(job_id: &str) -> Self {
+        let safe_id = sanitize_error_token(job_id);
         Self::new(
             McpErrorCode::JobNotFound,
-            format!("Job '{job_id}' was not found in the current session."),
+            format!("Job '{safe_id}' was not found in the current session."),
         )
         .with_field("job_id")
         .with_hint("Verify the job_id returned by 'execute' within the active session.")
     }
 
     pub fn job_timeout(job_id: &str) -> Self {
+        let safe_id = sanitize_error_token(job_id);
         Self::new(
             McpErrorCode::JobTimeout,
-            format!("Job '{job_id}' exceeded its execution timeout."),
+            format!("Job '{safe_id}' exceeded its execution timeout."),
         )
         .with_field("job_id")
         .with_hint("Retry with a smaller scope or confirm the backend is responsive.")
     }
 
     pub fn job_cancelled(job_id: &str) -> Self {
+        let safe_id = sanitize_error_token(job_id);
         Self::new(
             McpErrorCode::JobCancelled,
-            format!("Job '{job_id}' was cancelled."),
+            format!("Job '{safe_id}' was cancelled."),
         )
         .with_field("job_id")
     }
@@ -319,6 +329,53 @@ impl fmt::Display for StructuredMcpError {
 }
 
 impl std::error::Error for StructuredMcpError {}
+
+/// Sanitizes caller-supplied dynamic identifiers interpolated into error messages
+/// so credentials, tokens, and host filesystem paths are never echoed back.
+pub(crate) fn sanitize_error_token(raw: &str) -> String {
+    let sanitized = insar_agent_model::sanitize_diagnostic_text(raw);
+    if sanitized.is_empty()
+        || !crate::is_safe_boundary_text(&sanitized)
+        || crate::is_sensitive_boundary_key(&sanitized)
+    {
+        "[redacted]".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+/// Returns `true` when `field` is a plain schema field name or nested field path
+/// (such as `window_px`, `params.window_px`, or `items[0].name`) containing no
+/// secret shapes, sensitive key markers, or host paths.
+fn is_safe_field_path(field: &str) -> bool {
+    if field.is_empty() || field.len() > 128 {
+        return false;
+    }
+    if crate::is_sensitive_boundary_key(field) || !crate::is_safe_boundary_text(field) {
+        return false;
+    }
+    if crate::is_plain_key_name(field) {
+        return true;
+    }
+    field.split('.').all(|segment| {
+        if segment.is_empty() {
+            return false;
+        }
+        let base = match segment.split_once('[') {
+            Some((head, tail)) => {
+                let Some(idx_str) = tail.strip_suffix(']') else {
+                    return false;
+                };
+                if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                head
+            }
+            None => segment,
+        };
+        !base.is_empty() && crate::is_plain_key_name(base)
+    })
+}
 
 #[cfg(test)]
 mod tests {

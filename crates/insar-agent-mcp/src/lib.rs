@@ -144,6 +144,28 @@ impl<C: McpClient> ApprovedTools<C> {
     }
 }
 
+impl<C: McpClient + Send> McpClient for ApprovedTools<C> {
+    fn list_tools<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RemoteTool>, ModelError>> + Send + 'a>> {
+        Box::pin(async move { ApprovedTools::list_tools(self, cancel).await })
+    }
+
+    fn call_tool<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: &'a Value,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
+        Box::pin(async move { ApprovedTools::call_tool(self, name, arguments, cancel).await })
+    }
+
+    fn shutdown<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), ModelError>> + Send + 'a>> {
+        Box::pin(async move { ApprovedTools::shutdown(self).await })
+    }
+}
+
 fn safe_boundary_value(
     value: &Value,
     arguments: bool,
@@ -563,7 +585,21 @@ pub(crate) fn is_safe_boundary_value(
     safe_boundary_value(value, arguments, limited, allow_redacted)
 }
 
-pub(crate) fn scrub_boundary_result_value(
+pub(crate) fn is_safe_boundary_text(text: &str) -> bool {
+    safe_boundary_text(text)
+}
+
+pub(crate) fn is_plain_key_name(key: &str) -> bool {
+    plain_key_name(key)
+}
+
+pub(crate) fn is_sensitive_boundary_key(key: &str) -> bool {
+    sensitive_boundary_key(key) && !is_pagination_cursor(key)
+}
+
+/// Scrubs and verifies an MCP result value against the 1 MiB raw boundary cap
+/// without applying legacy 16 KiB chat-reply truncation.
+pub(crate) fn scrub_boundary_value_untruncated(
     value: &Value,
 ) -> Result<Value, recoverable_error::StructuredMcpError> {
     const MAX_RAW_RESULT_BYTES: usize = 1024 * 1024;
@@ -572,7 +608,6 @@ pub(crate) fn scrub_boundary_result_value(
             "MCP result payload exceeds maximum 1 MiB boundary limit.",
         ));
     }
-    const MAX_RESULT_CHARS: usize = 16_384;
     let scrubbed = if safe_boundary_value(value, false, false, false) {
         value.clone()
     } else {
@@ -583,6 +618,15 @@ pub(crate) fn scrub_boundary_result_value(
             "MCP result payload contains unsafe boundary content that cannot be redacted.",
         ));
     }
+    Ok(scrubbed)
+}
+
+/// Scrubs and bounds an inline chat-visible MCP tool response to 16 KiB.
+pub(crate) fn scrub_boundary_result_value(
+    value: &Value,
+) -> Result<Value, recoverable_error::StructuredMcpError> {
+    let scrubbed = scrub_boundary_value_untruncated(value)?;
+    const MAX_RESULT_CHARS: usize = 16_384;
     let json = scrubbed.to_string();
     if json.len() > MAX_RESULT_CHARS {
         return Ok(Value::String(truncate_serialized_result(

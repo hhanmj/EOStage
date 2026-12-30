@@ -24,7 +24,7 @@ use crate::output_confinement::{
 };
 use crate::recoverable_error::{McpErrorCode, StructuredMcpError};
 use crate::session_jobs::{
-    parse_read_result_request, JobAction, JobResultPayload, JobSnapshot, JobStatus,
+    parse_read_result_request, sha256_hex, JobAction, JobResultPayload, JobSnapshot, JobStatus,
     ReadResultRequest, ReadResultResponse, ResolvedResultHandle, SessionId, SessionJobRegistry,
 };
 use crate::{McpClient, RemoteTool};
@@ -157,8 +157,7 @@ impl CatalogToolSchema {
             tier: self.tier,
             required_permissions: self.required_permissions.clone(),
             accepts_result_handles: self.result_handle_params.clone(),
-            produces_result_handle: self.execution_mode == ExecutionMode::AsyncJob
-                || self.output_confinement.is_some(),
+            produces_result_handle: true,
             summary: self.summary.clone(),
         }
     }
@@ -340,6 +339,18 @@ impl CatalogDispatcher {
     /// Returns full parameter schema for `tool_id`, or `unknown_tool`
     /// (`recoverable: true`, `suggested_tool: "catalog"`).
     pub fn schema(&self, tool_id: &str) -> Result<CatalogToolSchema, StructuredMcpError> {
+        if !crate::is_safe_boundary_text(tool_id)
+            || !crate::is_safe_boundary_value(
+                &Value::String(tool_id.to_owned()),
+                false,
+                true,
+                false,
+            )
+        {
+            return Err(StructuredMcpError::permission_denied(
+                "Tool identifier failed MCP boundary safety validation.",
+            ));
+        }
         self.tools
             .get(tool_id)
             .map(|entry| entry.schema.clone())
@@ -361,6 +372,31 @@ impl CatalogDispatcher {
             ));
         }
 
+        // Gate boundary safety BEFORE tool lookup or parameter validation so
+        // untrusted credentials or host paths are never echoed in errors.
+        if !crate::is_safe_boundary_text(&request.tool_id)
+            || !crate::is_safe_boundary_value(
+                &Value::String(request.tool_id.clone()),
+                false,
+                true,
+                false,
+            )
+            || !crate::is_safe_boundary_value(&request.params, true, true, false)
+            || request.idempotency_key.as_deref().is_some_and(|key| {
+                !crate::is_safe_boundary_text(key)
+                    || !crate::is_safe_boundary_value(
+                        &Value::String(key.to_owned()),
+                        false,
+                        true,
+                        false,
+                    )
+            })
+        {
+            return Err(StructuredMcpError::permission_denied(
+                "Tool execution request failed MCP boundary safety validation.",
+            ));
+        }
+
         let entry = self
             .tools
             .get(&request.tool_id)
@@ -368,10 +404,22 @@ impl CatalogDispatcher {
 
         validate_params_against_schema(&entry.schema.input_schema, &request.params)?;
 
-        if !crate::is_safe_boundary_value(&request.params, true, true, false) {
-            return Err(StructuredMcpError::permission_denied(
-                "Tool parameters failed MCP boundary safety validation.",
-            ));
+        let params_digest = canonical_params_sha256(&request.params);
+
+        // For async jobs, check idempotency BEFORE filesystem existence checks
+        // so retrying a file-writing job with the same idempotency_key never
+        // spuriously fails with OutputFileExists.
+        if entry.schema.execution_mode == ExecutionMode::AsyncJob {
+            if let Some(key) = request.idempotency_key.as_deref().filter(|k| !k.is_empty()) {
+                if let Some(existing_snap) = self.jobs.lookup_idempotent_job(
+                    session_id,
+                    &entry.schema.tool_id,
+                    key,
+                    &params_digest,
+                )? {
+                    return idempotent_snapshot_to_response(&entry.schema.tool_id, existing_snap);
+                }
+            }
         }
 
         let confined_output = prepare_confined_output(
@@ -380,14 +428,22 @@ impl CatalogDispatcher {
             &request.params,
         )?;
 
-        let resolved_handles = self.jobs.resolve_result_handles(
+        let effective_handle_params = collect_native_handle_params(&entry.schema, &request.params);
+        let resolved_handles = self.jobs.resolve_result_handles_with_policy(
             session_id,
             &request.params,
-            &entry.schema.result_handle_params,
+            &effective_handle_params,
+            false,
         )?;
 
         match entry.schema.execution_mode {
             ExecutionMode::SyncRead => {
+                self.jobs.check_handle_quota(session_id)?;
+                let _reservation = match confined_output.as_ref() {
+                    Some(target) => Some(self.jobs.reserve_output(target)?),
+                    None => None,
+                };
+                let expected_target = confined_output.clone();
                 let ctx = ToolExecutionContext {
                     session_id: session_id.clone(),
                     tool_id: entry.schema.tool_id.clone(),
@@ -406,29 +462,32 @@ impl CatalogDispatcher {
                     }
                     res = (entry.handler)(ctx) => res?,
                 };
-                self.finalize_sync_output(session_id, &entry.schema.tool_id, output)
+                self.finalize_sync_output(
+                    session_id,
+                    &entry.schema.tool_id,
+                    expected_target.as_ref(),
+                    output,
+                )
             }
             ExecutionMode::AsyncJob => {
-                let created_job = self.jobs.create_job(
+                let reservation = match confined_output.as_ref() {
+                    Some(target) => Some(self.jobs.reserve_output(target)?),
+                    None => None,
+                };
+                let created_job = self.jobs.create_job_with_params_digest(
                     session_id,
                     &entry.schema.tool_id,
                     request.idempotency_key.as_deref(),
+                    Some(&params_digest),
                 )?;
                 let job_id = created_job.job_id;
                 let job_cancel = created_job.cancel;
                 if !created_job.created {
-                    let existing_snap =
-                        self.jobs
-                            .query_job(session_id, &job_id, JobAction::Status)?;
-                    return Ok(ExecuteResponse {
-                        ok: true,
-                        status: existing_snap.status,
-                        tool_id: entry.schema.tool_id.clone(),
-                        job_id: Some(job_id),
-                        poll_after_ms: Some(DEFAULT_POLL_AFTER_MS),
-                        output: None,
-                        result: existing_snap.result,
-                    });
+                    drop(reservation);
+                    return idempotent_snapshot_to_response(
+                        &entry.schema.tool_id,
+                        created_job.snapshot,
+                    );
                 }
 
                 let handler = Arc::clone(&entry.handler);
@@ -437,6 +496,7 @@ impl CatalogDispatcher {
                 let jid = job_id.clone();
                 let tid = entry.schema.tool_id.clone();
                 let timeout = entry.async_timeout;
+                let expected_target = confined_output.clone();
                 let ctx = ToolExecutionContext {
                     session_id: session_id.clone(),
                     tool_id: tid.clone(),
@@ -447,14 +507,25 @@ impl CatalogDispatcher {
                 };
 
                 tokio::spawn(async move {
+                    let _reservation_guard = reservation;
                     let _ = jobs.mark_running(&sid, &jid, 10);
+                    let mut worker = tokio::spawn(handler(ctx));
                     let run_result = tokio::select! {
                         biased;
-                        () = job_cancel.cancelled() => Err(StructuredMcpError::job_cancelled(&jid)),
-                        timed = tokio::time::timeout(timeout, handler(ctx)) => {
+                        () = job_cancel.cancelled() => {
+                            worker.abort();
+                            Err(StructuredMcpError::job_cancelled(&jid))
+                        }
+                        timed = tokio::time::timeout(timeout, &mut worker) => {
                             match timed {
-                                Ok(res) => res,
+                                Ok(Ok(res)) => res,
+                                Ok(Err(_join_err)) => Err(
+                                    StructuredMcpError::internal_execution_error(
+                                        "Async tool handler panicked.",
+                                    ),
+                                ),
                                 Err(_) => {
+                                    worker.abort();
                                     job_cancel.cancel();
                                     Err(StructuredMcpError::job_timeout(&jid))
                                 }
@@ -467,7 +538,15 @@ impl CatalogDispatcher {
                             media_type,
                             summary,
                         }) => {
-                            if let Err(err) = jobs
+                            if expected_target.as_ref() != Some(&target) {
+                                let _ = jobs.fail_job(
+                                    &sid,
+                                    &jid,
+                                    StructuredMcpError::permission_denied(
+                                        "Tool returned an output path outside its reserved confined target.",
+                                    ),
+                                );
+                            } else if let Err(err) = jobs
                                 .complete_job_with_file(&sid, &jid, &target, media_type, summary)
                             {
                                 let _ = jobs.fail_job(&sid, &jid, err);
@@ -510,6 +589,18 @@ impl CatalogDispatcher {
         session_id: &SessionId,
         request: &JobRequest,
     ) -> Result<JobSnapshot, StructuredMcpError> {
+        if !crate::is_safe_boundary_text(&request.job_id)
+            || !crate::is_safe_boundary_value(
+                &Value::String(request.job_id.clone()),
+                false,
+                true,
+                false,
+            )
+        {
+            return Err(StructuredMcpError::permission_denied(
+                "Job identifier failed MCP boundary safety validation.",
+            ));
+        }
         self.jobs
             .query_job(session_id, &request.job_id, request.action)
     }
@@ -532,6 +623,19 @@ impl CatalogDispatcher {
         arguments: &Value,
         cancel: &CancellationToken,
     ) -> Result<Value, StructuredMcpError> {
+        if !crate::is_safe_boundary_text(meta_tool)
+            || !crate::is_safe_boundary_value(
+                &Value::String(meta_tool.to_owned()),
+                false,
+                true,
+                false,
+            )
+            || !crate::is_safe_boundary_value(arguments, true, true, false)
+        {
+            return Err(StructuredMcpError::permission_denied(
+                "MCP meta-tool request failed boundary safety validation.",
+            ));
+        }
         match normalize_meta_tool_name(meta_tool) {
             Some(META_TOOL_CATALOG) => {
                 let req = parse_catalog_request(arguments)?;
@@ -566,6 +670,7 @@ impl CatalogDispatcher {
         &self,
         session_id: &SessionId,
         tool_id: &str,
+        expected_target: Option<&ConfinedOutputTarget>,
         output: ToolExecutionOutput,
     ) -> Result<ExecuteResponse, StructuredMcpError> {
         match output {
@@ -574,6 +679,11 @@ impl CatalogDispatcher {
                 media_type,
                 summary,
             } => {
+                if expected_target != Some(&target) {
+                    return Err(StructuredMcpError::permission_denied(
+                        "Tool returned an output path outside its reserved confined target.",
+                    ));
+                }
                 let result = self
                     .jobs
                     .register_file_result(session_id, &target, media_type, summary)?;
@@ -593,12 +703,13 @@ impl CatalogDispatcher {
                 value,
                 summary,
             } => {
-                let scrubbed = crate::scrub_boundary_result_value(&value)?;
+                let full_scrubbed = crate::scrub_boundary_value_untruncated(&value)?;
+                let bounded_output = crate::scrub_boundary_result_value(&full_scrubbed)?;
                 let result = self.jobs.register_value_result(
                     session_id,
                     &label,
                     media_type,
-                    scrubbed.clone(),
+                    full_scrubbed,
                     summary,
                 )?;
                 Ok(ExecuteResponse {
@@ -607,7 +718,7 @@ impl CatalogDispatcher {
                     tool_id: tool_id.to_owned(),
                     job_id: None,
                     poll_after_ms: None,
-                    output: Some(scrubbed),
+                    output: Some(bounded_output),
                     result: Some(result),
                 })
             }
@@ -685,6 +796,19 @@ impl<C: McpClient> LegacyMcpCatalogAdapter<C> {
         arguments: &Value,
         cancel: &CancellationToken,
     ) -> Result<Value, StructuredMcpError> {
+        if !crate::is_safe_boundary_text(meta_tool)
+            || !crate::is_safe_boundary_value(
+                &Value::String(meta_tool.to_owned()),
+                false,
+                true,
+                false,
+            )
+            || !crate::is_safe_boundary_value(arguments, true, true, false)
+        {
+            return Err(StructuredMcpError::permission_denied(
+                "MCP meta-tool request failed boundary safety validation.",
+            ));
+        }
         match normalize_meta_tool_name(meta_tool) {
             Some(META_TOOL_CATALOG) => {
                 let req = parse_catalog_request(arguments)?;
@@ -739,13 +863,7 @@ impl<C: McpClient> LegacyMcpCatalogAdapter<C> {
                     continue;
                 }
             }
-            if !crate::is_safe_boundary_value(
-                &Value::String(tool.description.clone()),
-                false,
-                true,
-                false,
-            ) || !crate::is_safe_boundary_value(&tool.input_schema, false, true, false)
-            {
+            if !is_safe_remote_tool(&tool) {
                 return Err(StructuredMcpError::permission_denied(
                     "Legacy MCP server advertised unsafe tool metadata.",
                 ));
@@ -787,7 +905,22 @@ impl<C: McpClient> McpClient for LegacyMcpCatalogAdapter<C> {
         &'a self,
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<RemoteTool>, ModelError>> + Send + 'a>> {
-        self.inner.list_tools(cancel)
+        Box::pin(async move {
+            let listed = self.inner.list_tools(cancel).await?;
+            let mut approved = Vec::with_capacity(listed.len());
+            for tool in listed {
+                if let Some(allow) = &self.allowed_tools {
+                    if !allow.contains(&tool.name) {
+                        continue;
+                    }
+                }
+                if !is_safe_remote_tool(&tool) {
+                    return Err(ModelError::new(ErrorKind::Capability, None));
+                }
+                approved.push(tool);
+            }
+            Ok(approved)
+        })
     }
 
     fn call_tool<'a>(
@@ -796,6 +929,11 @@ impl<C: McpClient> McpClient for LegacyMcpCatalogAdapter<C> {
         arguments: &'a Value,
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
+        if let Some(allow) = &self.allowed_tools {
+            if !allow.contains(name) {
+                return Box::pin(async { Err(ModelError::new(ErrorKind::Capability, None)) });
+            }
+        }
         self.inner.call_tool(name, arguments, cancel)
     }
 
@@ -828,6 +966,18 @@ impl<C: McpClient> CatalogMcpClient for LegacyMcpCatalogAdapter<C> {
     ) -> Pin<Box<dyn Future<Output = Result<CatalogToolSchema, StructuredMcpError>> + Send + 'a>>
     {
         Box::pin(async move {
+            if !crate::is_safe_boundary_text(tool_id)
+                || !crate::is_safe_boundary_value(
+                    &Value::String(tool_id.to_owned()),
+                    false,
+                    true,
+                    false,
+                )
+            {
+                return Err(StructuredMcpError::permission_denied(
+                    "Tool identifier failed MCP boundary safety validation.",
+                ));
+            }
             let (_revision, tools) = self.load_tools(cancel).await?;
             tools
                 .iter()
@@ -851,6 +1001,20 @@ impl<C: McpClient> CatalogMcpClient for LegacyMcpCatalogAdapter<C> {
                     "Legacy MCP execution cancelled.",
                 ));
             }
+            if !crate::is_safe_boundary_text(&request.tool_id)
+                || !crate::is_safe_boundary_value(
+                    &Value::String(request.tool_id.clone()),
+                    false,
+                    true,
+                    false,
+                )
+                || !crate::is_safe_boundary_value(&request.params, true, true, false)
+            {
+                return Err(StructuredMcpError::permission_denied(
+                    "Legacy MCP arguments failed boundary safety validation.",
+                ));
+            }
+
             let (_revision, tools) = self.load_tools(cancel).await?;
             let tool = tools
                 .iter()
@@ -860,18 +1024,17 @@ impl<C: McpClient> CatalogMcpClient for LegacyMcpCatalogAdapter<C> {
             let schema = self.remote_to_schema(tool);
             validate_params_against_schema(&schema.input_schema, &request.params)?;
 
-            if !crate::is_safe_boundary_value(&request.params, true, true, false) {
-                return Err(StructuredMcpError::permission_denied(
-                    "Legacy MCP arguments failed boundary safety validation.",
-                ));
-            }
-
-            // Validate any *_result handles belong to this session and are intact.
-            let _resolved = self.jobs.resolve_result_handles(
+            // Only resolve explicitly declared result-handle params on legacy tools
+            // so ordinary legacy parameters (e.g., `include_result: true`) work unmodified.
+            let _resolved = self.jobs.resolve_result_handles_with_policy(
                 session_id,
                 &request.params,
                 &schema.result_handle_params,
+                false,
             )?;
+
+            // Pre-check handle quota before triggering remote side effects.
+            self.jobs.check_handle_quota(session_id)?;
 
             let raw = self
                 .inner
@@ -879,12 +1042,13 @@ impl<C: McpClient> CatalogMcpClient for LegacyMcpCatalogAdapter<C> {
                 .await
                 .map_err(model_error_to_structured)?;
 
-            let scrubbed = crate::scrub_boundary_result_value(&raw)?;
+            let full_scrubbed = crate::scrub_boundary_value_untruncated(&raw)?;
+            let bounded_output = crate::scrub_boundary_result_value(&full_scrubbed)?;
             let result_payload = self.jobs.register_value_result(
                 session_id,
                 &format!("{}.json", request.tool_id),
                 "application/json",
-                scrubbed.clone(),
+                full_scrubbed,
                 None,
             )?;
 
@@ -894,7 +1058,7 @@ impl<C: McpClient> CatalogMcpClient for LegacyMcpCatalogAdapter<C> {
                 tool_id: request.tool_id.clone(),
                 job_id: None,
                 poll_after_ms: None,
-                output: Some(scrubbed),
+                output: Some(bounded_output),
                 result: Some(result_payload),
             })
         })
@@ -907,6 +1071,18 @@ impl<C: McpClient> CatalogMcpClient for LegacyMcpCatalogAdapter<C> {
         _cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<JobSnapshot, StructuredMcpError>> + Send + 'a>> {
         Box::pin(async move {
+            if !crate::is_safe_boundary_text(&request.job_id)
+                || !crate::is_safe_boundary_value(
+                    &Value::String(request.job_id.clone()),
+                    false,
+                    true,
+                    false,
+                )
+            {
+                return Err(StructuredMcpError::permission_denied(
+                    "Job identifier failed MCP boundary safety validation.",
+                ));
+            }
             self.jobs
                 .query_job(session_id, &request.job_id, request.action)
         })
@@ -1055,11 +1231,19 @@ fn validate_value_against_schema(
 
     // 6. Object required keys, additionalProperties, and per-property validation.
     if let Some(obj) = value.as_object() {
+        let properties = schema_obj.get("properties").and_then(Value::as_object);
         if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
             for req in required {
                 if let Some(req_key) = req.as_str() {
                     let missing = match obj.get(req_key) {
-                        None | Some(Value::Null) => true,
+                        None => true,
+                        Some(Value::Null) => {
+                            let accepts_null = properties
+                                .and_then(|props| props.get(req_key))
+                                .and_then(|prop_schema| prop_schema.get("type"))
+                                .is_some_and(|t| matches_schema_type(t, &Value::Null));
+                            !accepts_null
+                        }
                         Some(_) => false,
                     };
                     if missing {
@@ -1074,7 +1258,6 @@ fn validate_value_against_schema(
             }
         }
 
-        let properties = schema_obj.get("properties").and_then(Value::as_object);
         let deny_unknown = schema_obj
             .get("additionalProperties")
             .and_then(Value::as_bool)
@@ -1152,7 +1335,16 @@ fn prepare_confined_output(
     spec: Option<&OutputConfinementSpec>,
     params: &Value,
 ) -> Result<Option<ConfinedOutputTarget>, StructuredMcpError> {
-    let output_name_opt = params.get("output_name").and_then(Value::as_str);
+    let output_name_opt = match params.get("output_name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.as_str()),
+        Some(_) => {
+            return Err(StructuredMcpError::invalid_param_type(
+                "output_name",
+                "string",
+            ));
+        }
+    };
 
     if let Some(spec) = spec {
         let allowed_refs: Vec<&str> = spec.allowed_extensions.iter().map(String::as_str).collect();
@@ -1163,7 +1355,7 @@ fn prepare_confined_output(
                     return Ok(Some(target));
                 }
                 let _ = validate_output_name(name, &allowed_refs)?;
-                return Err(StructuredMcpError::output_path_confined(
+                return Err(StructuredMcpError::internal_execution_error(
                     "Session output directory is not configured for disk-writing tool.",
                 ));
             }
@@ -1300,8 +1492,83 @@ fn parse_catalog_request(raw: &Value) -> Result<CatalogRequest, StructuredMcpErr
             return Err(StructuredMcpError::unknown_param(key));
         }
     }
-    serde_json::from_value(raw.clone())
-        .map_err(|_| StructuredMcpError::invalid_param_type("arguments", "valid catalog request"))
+
+    let parse_opt_string = |key: &str| -> Result<Option<String>, StructuredMcpError> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(StructuredMcpError::invalid_param_type(key, "string")),
+        }
+    };
+
+    let query = parse_opt_string("query")?;
+    let group_val = parse_opt_string("group")?;
+    let category_val = parse_opt_string("category")?;
+    let group = match (group_val, category_val) {
+        (Some(g), Some(c)) => {
+            if g.eq_ignore_ascii_case(&c) {
+                Some(g)
+            } else {
+                return Err(StructuredMcpError::invalid_param_range(
+                    "category",
+                    "conflicting 'group' and 'category' filters cannot be specified together",
+                ));
+            }
+        }
+        (Some(g), None) => Some(g),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
+    let pack_id = parse_opt_string("pack_id")?;
+    let cursor = parse_opt_string("cursor")?;
+
+    let execution_mode = match obj.get("execution_mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.as_str() {
+            "sync_read" => Some(ExecutionMode::SyncRead),
+            "async_job" => Some(ExecutionMode::AsyncJob),
+            _ => {
+                return Err(StructuredMcpError::invalid_param_range(
+                    "execution_mode",
+                    "must be one of 'sync_read' or 'async_job'",
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(StructuredMcpError::invalid_param_type(
+                "execution_mode",
+                "string",
+            ));
+        }
+    };
+
+    let limit = match obj.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(v) if v.is_i64() || v.is_u64() => {
+            let Some(n) = v.as_u64() else {
+                return Err(StructuredMcpError::invalid_param_range(
+                    "limit",
+                    "must be between 1 and 100",
+                ));
+            };
+            let converted = usize::try_from(n).map_err(|_| {
+                StructuredMcpError::invalid_param_range("limit", "must be between 1 and 100")
+            })?;
+            Some(converted)
+        }
+        Some(_) => {
+            return Err(StructuredMcpError::invalid_param_type("limit", "integer"));
+        }
+    };
+
+    Ok(CatalogRequest {
+        query,
+        group,
+        pack_id,
+        execution_mode,
+        cursor,
+        limit,
+    })
 }
 
 fn parse_schema_request(raw: &Value) -> Result<SchemaRequest, StructuredMcpError> {
@@ -1449,17 +1716,147 @@ fn model_error_to_structured(err: ModelError) -> StructuredMcpError {
     }
 }
 
+fn is_safe_remote_tool(tool: &RemoteTool) -> bool {
+    crate::is_safe_boundary_text(&tool.name)
+        && crate::is_safe_boundary_value(&Value::String(tool.name.clone()), false, true, false)
+        && crate::is_safe_boundary_text(&tool.description)
+        && crate::is_safe_boundary_value(
+            &Value::String(tool.description.clone()),
+            false,
+            true,
+            false,
+        )
+        && crate::is_safe_boundary_value(&tool.input_schema, false, true, false)
+}
+
+fn idempotent_snapshot_to_response(
+    tool_id: &str,
+    snap: JobSnapshot,
+) -> Result<ExecuteResponse, StructuredMcpError> {
+    match snap.status {
+        JobStatus::Failed | JobStatus::TimedOut | JobStatus::Cancelled => {
+            Err(snap.error.unwrap_or_else(|| {
+                StructuredMcpError::internal_execution_error(
+                    "Previous idempotent execution ended in a terminal error state.",
+                )
+            }))
+        }
+        JobStatus::Queued | JobStatus::Running | JobStatus::Succeeded => Ok(ExecuteResponse {
+            ok: true,
+            status: snap.status,
+            tool_id: tool_id.to_owned(),
+            job_id: Some(snap.job_id),
+            poll_after_ms: Some(DEFAULT_POLL_AFTER_MS),
+            output: None,
+            result: snap.result,
+        }),
+    }
+}
+
+fn collect_native_handle_params(schema: &CatalogToolSchema, params: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = schema.result_handle_params.clone();
+    let properties = schema
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object);
+    if let Some(obj) = params.as_object() {
+        for key in obj.keys() {
+            if !key.ends_with("_result") || keys.iter().any(|existing| existing == key) {
+                continue;
+            }
+            let accepts_string = properties
+                .and_then(|props| props.get(key))
+                .and_then(|prop_schema| prop_schema.get("type"))
+                .is_none_or(|t| matches_schema_type(t, &Value::String(String::new())));
+            if accepts_string {
+                keys.push(key.clone());
+            }
+        }
+    }
+    keys
+}
+
+/// Computes a deterministic SHA-256 over canonical key-sorted JSON so
+/// idempotency checks remain invariant even if `serde_json/preserve_order` is
+/// enabled anywhere in the workspace.
+fn canonical_params_sha256(value: &Value) -> String {
+    let mut out = Vec::with_capacity(256);
+    write_canonical_json(value, &mut out);
+    sha256_hex(&out)
+}
+
+fn write_canonical_json(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Object(map) => {
+            out.push(b'{');
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                if let Ok(encoded_key) = serde_json::to_vec(k) {
+                    out.extend_from_slice(&encoded_key);
+                }
+                out.push(b':');
+                write_canonical_json(v, out);
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        other => {
+            if let Ok(encoded) = serde_json::to_vec(other) {
+                out.extend_from_slice(&encoded);
+            }
+        }
+    }
+}
+
+/// Extracts result-handle parameter names from a legacy flat MCP tool's JSON
+/// Schema. Only string properties whose schema explicitly declares a `^res_`
+/// handle pattern or `format: "eostage-result-handle"` are treated as handles,
+/// preserving compatibility with ordinary legacy `*_result` parameters.
 fn extract_result_handle_params(input_schema: &Value) -> Vec<String> {
     let Some(props) = input_schema.get("properties").and_then(Value::as_object) else {
         return Vec::new();
     };
     let mut names: Vec<String> = props
-        .keys()
-        .filter(|key| key.ends_with("_result"))
-        .cloned()
+        .iter()
+        .filter(|(_, prop_schema)| is_explicit_result_handle_schema(prop_schema))
+        .map(|(key, _)| key.clone())
         .collect();
     names.sort();
     names
+}
+
+fn is_explicit_result_handle_schema(prop_schema: &Value) -> bool {
+    let Some(obj) = prop_schema.as_object() else {
+        return false;
+    };
+    let accepts_string = obj
+        .get("type")
+        .is_some_and(|t| matches_schema_type(t, &Value::String(String::new())));
+    if !accepts_string {
+        return false;
+    }
+    let has_res_pattern = obj
+        .get("pattern")
+        .and_then(Value::as_str)
+        .is_some_and(|p| p.starts_with("^res_"));
+    let has_handle_format = obj
+        .get("format")
+        .and_then(Value::as_str)
+        .is_some_and(|f| f == "eostage-result-handle");
+    has_res_pattern || has_handle_format
 }
 
 fn compact_summary(description: &str, max_chars: usize) -> String {
@@ -1510,6 +1907,7 @@ pub fn catalog_meta_tool_descriptors() -> Vec<RemoteTool> {
                 "properties": {
                     "query": { "type": "string", "maxLength": 128 },
                     "group": { "type": "string", "maxLength": 64 },
+                    "category": { "type": "string", "maxLength": 64 },
                     "pack_id": { "type": "string", "maxLength": 96 },
                     "execution_mode": { "type": "string", "enum": ["sync_read", "async_job"] },
                     "cursor": { "type": "string", "maxLength": 32 },
@@ -1930,12 +2328,26 @@ mod tests {
             .dispatch_meta_tool(
                 &session,
                 "read_result",
+                &json!({"path": "relative_file.json"}),
+                &cancel,
+            )
+            .await
+            .expect_err("read_result must reject raw path field");
+        assert_eq!(path_err.code, McpErrorCode::UnknownParam);
+        assert_eq!(path_err.field.as_deref(), Some("path"));
+
+        let abs_path_err = dispatcher
+            .dispatch_meta_tool(
+                &session,
+                "read_result",
                 &json!({"path": "/etc/passwd"}),
                 &cancel,
             )
             .await
-            .expect_err("read_result must reject raw path");
-        assert_eq!(path_err.code, McpErrorCode::UnknownParam);
+            .expect_err("read_result must reject absolute host path at boundary");
+        assert_eq!(abs_path_err.code, McpErrorCode::PermissionDenied);
+        assert!(!abs_path_err.recoverable);
+        assert!(!abs_path_err.message.contains("/etc/passwd"));
     }
 
     #[tokio::test]
@@ -1952,7 +2364,9 @@ mod tests {
                         "additionalProperties": false,
                         "required": ["track"],
                         "properties": {
-                            "track": { "type": "integer", "minimum": 1, "maximum": 175 }
+                            "track": { "type": "integer", "minimum": 1, "maximum": 175 },
+                            "include_result": { "type": "boolean" },
+                            "optional_result": { "type": ["string", "null"] }
                         }
                     }),
                 },
@@ -1970,11 +2384,18 @@ mod tests {
         let cancel = CancellationToken::new();
         let session = SessionId::generate();
 
-        // Direct McpClient backward-compatible methods still work unchanged.
+        // Direct McpClient backward-compatible methods enforce allowed_tools.
         let legacy_tools = McpClient::list_tools(&adapter, &cancel)
             .await
             .expect("legacy list_tools");
-        assert_eq!(legacy_tools.len(), 2);
+        assert_eq!(legacy_tools.len(), 1);
+        assert_eq!(legacy_tools[0].name, "search_scenes");
+
+        let blocked_direct = McpClient::call_tool(&adapter, "blocked_tool", &json!({}), &cancel)
+            .await
+            .expect_err("direct call_tool must respect allowed_tools");
+        assert_eq!(blocked_direct.kind, ErrorKind::Capability);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
 
         // Catalog-first mode respects allowlist and returns compact summaries.
         let cat = CatalogMcpClient::catalog(&adapter, &CatalogRequest::default(), &cancel)
@@ -1984,12 +2405,34 @@ mod tests {
         assert_eq!(cat.items[0].tool_id, "search_scenes");
         assert_eq!(cat.items[0].group, "satellite_search");
         assert_eq!(cat.items[0].tier, CatalogToolTier::Confirm);
+        assert!(cat.items[0].produces_result_handle);
+
+        // Ordinary legacy `include_result: true` and `optional_result: null` work unmodified.
+        let legacy_ok = CatalogMcpClient::execute(
+            &adapter,
+            &session,
+            &ExecuteRequest {
+                tool_id: "search_scenes".into(),
+                params: json!({
+                    "track": 12,
+                    "include_result": true,
+                    "optional_result": null
+                }),
+                idempotency_key: None,
+            },
+            &cancel,
+        )
+        .await
+        .expect("ordinary legacy *_result params must not be hijacked as handles");
+        assert_eq!(legacy_ok.status, JobStatus::Succeeded);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         // Schema lookup works for allowed tool and returns UnknownTool for blocked tool.
         let schema = CatalogMcpClient::schema(&adapter, "search_scenes", &cancel)
             .await
             .expect("schema");
         assert_eq!(schema.tool_id, "search_scenes");
+        assert!(schema.result_handle_params.is_empty());
 
         let blocked_err = CatalogMcpClient::schema(&adapter, "blocked_tool", &cancel)
             .await
@@ -2010,7 +2453,7 @@ mod tests {
         .await
         .expect_err("out of range track must fail before legacy call");
         assert_eq!(range_err.code, McpErrorCode::InvalidParamRange);
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         // Valid execute invokes legacy call_tool and mints a session-scoped result_id.
         let ok = CatalogMcpClient::execute(
@@ -2025,7 +2468,7 @@ mod tests {
         )
         .await
         .expect("valid execute succeeds");
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert_eq!(ok.status, JobStatus::Succeeded);
         let result_id = ok.result.expect("minted handle").result_id;
 
@@ -2180,5 +2623,459 @@ mod tests {
         let cancel_err = cancelled.error.expect("cancel error");
         assert_eq!(cancel_err.code, McpErrorCode::JobCancelled);
         assert!(cancel_err.recoverable);
+    }
+
+    #[tokio::test]
+    async fn p1_2_missing_session_output_root_is_non_recoverable() {
+        let jobs = Arc::new(SessionJobRegistry::default());
+        let mut dispatcher = CatalogDispatcher::new(1, jobs, None);
+        dispatcher.register_tool(
+            CatalogToolSchema {
+                ok: true,
+                tool_id: "insar.write_disk".into(),
+                pack_id: None,
+                title: "Write Disk".into(),
+                group: "geo_compute".into(),
+                version: "1.0.0".into(),
+                execution_mode: ExecutionMode::SyncRead,
+                tier: CatalogToolTier::Confirm,
+                required_permissions: vec!["task.commit".into()],
+                result_handle_params: vec![],
+                output_confinement: Some(OutputConfinementSpec {
+                    requires_output_name: true,
+                    allowed_extensions: vec![".json".into()],
+                }),
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["output_name"],
+                    "properties": {
+                        "output_name": { "type": "string", "minLength": 1 }
+                    }
+                }),
+                output_schema: None,
+                summary: "Disk writing tool.".into(),
+            },
+            Duration::from_secs(5),
+            Arc::new(|_ctx| {
+                Box::pin(async {
+                    Ok(ToolExecutionOutput::Value {
+                        label: "unused.json".into(),
+                        media_type: "application/json".into(),
+                        value: json!({}),
+                        summary: None,
+                    })
+                })
+            }),
+        );
+
+        let session = SessionId::generate();
+        let cancel = CancellationToken::new();
+        let err = dispatcher
+            .execute(
+                &session,
+                &ExecuteRequest {
+                    tool_id: "insar.write_disk".into(),
+                    params: json!({"output_name": "valid.json"}),
+                    idempotency_key: None,
+                },
+                &cancel,
+            )
+            .await
+            .expect_err("missing session_output_root must fail non-recoverably");
+        assert_eq!(err.code, McpErrorCode::InternalExecutionError);
+        assert!(!err.recoverable);
+    }
+
+    #[tokio::test]
+    async fn p1_3_boundary_filter_runs_first_and_errors_never_echo_secrets() {
+        let jobs = Arc::new(SessionJobRegistry::default());
+        let dispatcher = CatalogDispatcher::new(1, jobs, None);
+        let session = SessionId::generate();
+        let cancel = CancellationToken::new();
+
+        // Sensitive credential in unknown argument key must fail at boundary with zero echo.
+        let key_err = dispatcher
+            .dispatch_meta_tool(
+                &session,
+                "catalog",
+                &json!({"Bearer_sk-proj-FAKE1234567890abcdef": "x"}),
+                &cancel,
+            )
+            .await
+            .expect_err("credential key must be rejected");
+        assert_eq!(key_err.code, McpErrorCode::PermissionDenied);
+        assert!(!key_err.recoverable);
+        let serialized_key_err = key_err.to_json_value().to_string();
+        assert!(!serialized_key_err.contains("sk-proj-FAKE1234567890abcdef"));
+
+        // Host path in `tool_id` must be rejected at boundary without echoing.
+        let tool_err = dispatcher
+            .execute(
+                &session,
+                &ExecuteRequest {
+                    tool_id: "/Users/alice/private/tool".into(),
+                    params: json!({}),
+                    idempotency_key: None,
+                },
+                &cancel,
+            )
+            .await
+            .expect_err("host path in tool_id must fail");
+        assert_eq!(tool_err.code, McpErrorCode::PermissionDenied);
+        assert!(!tool_err
+            .to_json_value()
+            .to_string()
+            .contains("/Users/alice"));
+
+        // Credential in `job_id` must be rejected at boundary without echoing.
+        let job_err = dispatcher
+            .job(
+                &session,
+                &JobRequest {
+                    job_id: "tok_FAKE9876543210abc".into(),
+                    action: JobAction::Status,
+                },
+            )
+            .expect_err("token in job_id must fail");
+        assert_eq!(job_err.code, McpErrorCode::PermissionDenied);
+        assert!(!job_err
+            .to_json_value()
+            .to_string()
+            .contains("tok_FAKE9876543210abc"));
+
+        // Direct StructuredMcpError constructors also sanitize secrets and omit unsafe `.field`.
+        let direct = StructuredMcpError::unknown_param("Authorization: Bearer sk-proj-FAKE123456");
+        let direct_str = direct.to_json_value().to_string();
+        assert!(!direct_str.contains("sk-proj-FAKE123456"));
+        assert!(direct.field.is_none());
+    }
+
+    #[tokio::test]
+    async fn p1_4_approved_tools_composes_with_legacy_catalog_adapter() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mock = MockLegacyClient {
+            calls: Arc::clone(&calls),
+            tools: vec![
+                RemoteTool {
+                    name: "query_catalog".into(),
+                    description: "Query remote catalog.".into(),
+                    input_schema: json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["q"],
+                        "properties": {
+                            "q": { "type": "string" },
+                            "prev_result": { "type": "string", "pattern": "^res_[a-f0-9]{32}$" }
+                        }
+                    }),
+                },
+                RemoteTool {
+                    name: "unapproved_exec".into(),
+                    description: "Hidden.".into(),
+                    input_schema: json!({"type": "object"}),
+                },
+            ],
+        };
+
+        let approved =
+            crate::ApprovedTools::new(mock, vec!["query_catalog".into()], Duration::from_secs(2));
+        let adapter = LegacyMcpCatalogAdapter::new(approved).with_group("approved_legacy");
+        let session = SessionId::generate();
+        let cancel = CancellationToken::new();
+
+        let cat = CatalogMcpClient::catalog(&adapter, &CatalogRequest::default(), &cancel)
+            .await
+            .expect("catalog via ApprovedTools");
+        assert_eq!(cat.total_matched, 1);
+        assert_eq!(cat.items[0].tool_id, "query_catalog");
+        assert_eq!(cat.items[0].accepts_result_handles, vec!["prev_result"]);
+
+        let ok = CatalogMcpClient::execute(
+            &adapter,
+            &session,
+            &ExecuteRequest {
+                tool_id: "query_catalog".into(),
+                params: json!({"q": "sentinel-1"}),
+                idempotency_key: None,
+            },
+            &cancel,
+        )
+        .await
+        .expect("execute via ApprovedTools");
+        assert_eq!(ok.status, JobStatus::Succeeded);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn p1_5_panic_catch_file_idempotency_and_output_reservation() {
+        let root = TempDirGuard::new("p1_5");
+        let jobs = Arc::new(SessionJobRegistry::default());
+        let mut dispatcher =
+            CatalogDispatcher::new(1, Arc::clone(&jobs), Some(root.path().to_path_buf()));
+
+        // 1. Panicking async handler must transition to Failed (never wedge in Running).
+        dispatcher.register_tool(
+            CatalogToolSchema {
+                ok: true,
+                tool_id: "insar.panics".into(),
+                pack_id: None,
+                title: "Panicking Tool".into(),
+                group: "geo_compute".into(),
+                version: "1.0.0".into(),
+                execution_mode: ExecutionMode::AsyncJob,
+                tier: CatalogToolTier::Confirm,
+                required_permissions: vec!["task.commit".into()],
+                result_handle_params: vec![],
+                output_confinement: None,
+                input_schema: json!({"type": "object", "additionalProperties": false}),
+                output_schema: None,
+                summary: "Intentionally panics.".into(),
+            },
+            Duration::from_secs(5),
+            Arc::new(|_ctx| {
+                Box::pin(async move {
+                    panic!("simulated worker panic");
+                })
+            }),
+        );
+
+        // 2. Slow file-writing async tool for idempotency & concurrent reservation tests.
+        let write_runs = Arc::new(AtomicUsize::new(0));
+        let write_runs_clone = Arc::clone(&write_runs);
+        dispatcher.register_tool(
+            CatalogToolSchema {
+                ok: true,
+                tool_id: "insar.write_file".into(),
+                pack_id: None,
+                title: "Write File".into(),
+                group: "geo_compute".into(),
+                version: "1.0.0".into(),
+                execution_mode: ExecutionMode::AsyncJob,
+                tier: CatalogToolTier::Confirm,
+                required_permissions: vec!["task.commit".into()],
+                result_handle_params: vec![],
+                output_confinement: Some(OutputConfinementSpec {
+                    requires_output_name: true,
+                    allowed_extensions: vec![".json".into()],
+                }),
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["output_name", "tag"],
+                    "properties": {
+                        "output_name": { "type": "string", "minLength": 1 },
+                        "tag": { "type": "string", "minLength": 1 }
+                    }
+                }),
+                output_schema: None,
+                summary: "Writes confined JSON output.".into(),
+            },
+            Duration::from_secs(5),
+            Arc::new(move |ctx| {
+                let counter = Arc::clone(&write_runs_clone);
+                Box::pin(async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let target = ctx.confined_output.ok_or_else(|| {
+                        StructuredMcpError::internal_execution_error("missing target")
+                    })?;
+                    let mut f = target.create_new_file()?;
+                    f.write_all(br#"{"written":true}"#).map_err(|_| {
+                        StructuredMcpError::internal_execution_error("write failed")
+                    })?;
+                    Ok(ToolExecutionOutput::File {
+                        target,
+                        media_type: "application/json".into(),
+                        summary: None,
+                    })
+                })
+            }),
+        );
+
+        let session = SessionId::generate();
+        let cancel = CancellationToken::new();
+
+        // Panic catch check.
+        let panic_exec = dispatcher
+            .execute(
+                &session,
+                &ExecuteRequest {
+                    tool_id: "insar.panics".into(),
+                    params: json!({}),
+                    idempotency_key: None,
+                },
+                &cancel,
+            )
+            .await
+            .expect("dispatch panicking tool");
+        let panic_job_id = panic_exec.job_id.expect("panic job id");
+        let mut failed_seen = false;
+        for _ in 0..40 {
+            let snap = dispatcher
+                .job(
+                    &session,
+                    &JobRequest {
+                        job_id: panic_job_id.clone(),
+                        action: JobAction::Status,
+                    },
+                )
+                .expect("poll panicking job");
+            if snap.status == JobStatus::Failed {
+                let err = snap.error.expect("panic error");
+                assert_eq!(err.code, McpErrorCode::InternalExecutionError);
+                assert!(!err.recoverable);
+                failed_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(failed_seen, "panicking async handler must settle to Failed");
+
+        // Start file-writing job with idempotency key.
+        let req = ExecuteRequest {
+            tool_id: "insar.write_file".into(),
+            params: json!({"output_name": "out.json", "tag": "v1"}),
+            idempotency_key: Some("write-key-1".into()),
+        };
+        let first = dispatcher
+            .execute(&session, &req, &cancel)
+            .await
+            .expect("first");
+        let first_job_id = first.job_id.clone().expect("first job id");
+
+        // Concurrent DIFFERENT call targeting the SAME `output_name` must immediately
+        // get `OutputFileExists` due to in-flight output reservation!
+        let race_err = dispatcher
+            .execute(
+                &session,
+                &ExecuteRequest {
+                    tool_id: "insar.write_file".into(),
+                    params: json!({"output_name": "out.json", "tag": "v2"}),
+                    idempotency_key: Some("write-key-other".into()),
+                },
+                &cancel,
+            )
+            .await
+            .expect_err("concurrent writer on same output_name must be rejected by reservation");
+        assert_eq!(race_err.code, McpErrorCode::OutputFileExists);
+        assert!(race_err.recoverable);
+
+        // Wait for first job to finish writing `out.json` to disk.
+        let mut succeeded = false;
+        for _ in 0..40 {
+            let snap = dispatcher
+                .job(
+                    &session,
+                    &JobRequest {
+                        job_id: first_job_id.clone(),
+                        action: JobAction::Result,
+                    },
+                )
+                .expect("poll first write");
+            if snap.status == JobStatus::Succeeded {
+                succeeded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(succeeded, "file-writing job should succeed");
+        assert_eq!(write_runs.load(Ordering::SeqCst), 1);
+
+        // Retrying with the SAME idempotency key + SAME params after file exists on disk
+        // must return the cached succeeded job instead of failing with OutputFileExists!
+        let retry = dispatcher
+            .execute(&session, &req, &cancel)
+            .await
+            .expect("idempotent retry after file creation must succeed");
+        assert_eq!(retry.job_id.as_deref(), Some(first_job_id.as_str()));
+        assert_eq!(retry.status, JobStatus::Succeeded);
+        assert!(retry.result.is_some());
+        assert_eq!(write_runs.load(Ordering::SeqCst), 1);
+
+        // Reusing the SAME idempotency key with DIFFERENT params must fail with InvalidParamRange!
+        let mismatch = dispatcher
+            .execute(
+                &session,
+                &ExecuteRequest {
+                    tool_id: "insar.write_file".into(),
+                    params: json!({"output_name": "out.json", "tag": "DIFFERENT"}),
+                    idempotency_key: Some("write-key-1".into()),
+                },
+                &cancel,
+            )
+            .await
+            .expect_err("idempotency key reuse with different params must be rejected");
+        assert_eq!(mismatch.code, McpErrorCode::InvalidParamRange);
+        assert_eq!(mismatch.field.as_deref(), Some("idempotency_key"));
+    }
+
+    #[tokio::test]
+    async fn p2_2_catalog_parser_field_accuracy_non_string_output_and_nullable_required() {
+        let jobs = Arc::new(SessionJobRegistry::default());
+        let dispatcher = CatalogDispatcher::new(1, jobs, None);
+        let session = SessionId::generate();
+        let cancel = CancellationToken::new();
+
+        // Descriptor includes `category`.
+        let descriptors = catalog_meta_tool_descriptors();
+        let cat_desc = descriptors
+            .iter()
+            .find(|d| d.name == META_TOOL_CATALOG)
+            .expect("catalog descriptor");
+        assert!(cat_desc.input_schema["properties"]
+            .get("category")
+            .is_some());
+
+        // Invalid `execution_mode` returns InvalidParamRange on field `execution_mode`.
+        let mode_err = dispatcher
+            .dispatch_meta_tool(
+                &session,
+                "catalog",
+                &json!({"execution_mode": "bogus"}),
+                &cancel,
+            )
+            .await
+            .expect_err("invalid execution_mode must fail");
+        assert_eq!(mode_err.code, McpErrorCode::InvalidParamRange);
+        assert_eq!(mode_err.field.as_deref(), Some("execution_mode"));
+
+        // Negative `limit` returns InvalidParamRange on field `limit`.
+        let neg_err = dispatcher
+            .dispatch_meta_tool(&session, "catalog", &json!({"limit": -5}), &cancel)
+            .await
+            .expect_err("negative limit must fail");
+        assert_eq!(neg_err.code, McpErrorCode::InvalidParamRange);
+        assert_eq!(neg_err.field.as_deref(), Some("limit"));
+
+        // Conflicting `group` and `category` returns InvalidParamRange.
+        let conflict_err = dispatcher
+            .dispatch_meta_tool(
+                &session,
+                "catalog",
+                &json!({"group": "a", "category": "b"}),
+                &cancel,
+            )
+            .await
+            .expect_err("conflicting group and category must fail");
+        assert_eq!(conflict_err.code, McpErrorCode::InvalidParamRange);
+
+        // Non-string `output_name` returns InvalidParamType("output_name", "string").
+        let non_str = prepare_confined_output(None, None, &json!({"output_name": 123}))
+            .expect_err("non-string output_name must fail with InvalidParamType");
+        assert_eq!(non_str.code, McpErrorCode::InvalidParamType);
+        assert_eq!(non_str.field.as_deref(), Some("output_name"));
+
+        // Nullable required property accepts `null` when schema explicitly allows `null`.
+        let nullable_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["opt_id"],
+            "properties": {
+                "opt_id": { "type": ["string", "null"] }
+            }
+        });
+        validate_params_against_schema(&nullable_schema, &json!({"opt_id": null}))
+            .expect("nullable required property must accept null");
     }
 }

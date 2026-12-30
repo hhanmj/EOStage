@@ -165,7 +165,8 @@ pub fn validate_output_name(
     let first_stem = output_name.split('.').next().unwrap_or("");
     if is_windows_reserved_device_stem(first_stem) {
         return Err(StructuredMcpError::output_path_confined(format!(
-            "output_name stem '{first_stem}' is a Windows reserved device name."
+            "output_name stem '{}' is a Windows reserved device name.",
+            crate::recoverable_error::sanitize_error_token(first_stem)
         )));
     }
 
@@ -185,7 +186,8 @@ pub fn validate_output_name(
         });
         if !matched {
             return Err(StructuredMcpError::invalid_output_extension(format!(
-                "output_name '{output_name}' does not match allowed extensions: {}",
+                "output_name '{}' does not match allowed extensions: {}",
+                crate::recoverable_error::sanitize_error_token(output_name),
                 allowed_extensions.join(", ")
             )));
         }
@@ -194,16 +196,20 @@ pub fn validate_output_name(
     Ok(output_name.to_owned())
 }
 
-/// Returns `true` if `stem` matches a Windows DOS reserved device name
-/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, or superscript
-/// variants `COM¹²³`, `LPT¹²³`) case-insensitively after trimming trailing spaces.
+/// Returns `true` if `stem` matches a Windows DOS/Win32 reserved device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `CLOCK$`, `COM1`..`COM9`,
+/// `LPT1`..`LPT9`, or superscript variants `COM¹²³`, `LPT¹²³`)
+/// case-insensitively after trimming trailing spaces.
 pub fn is_windows_reserved_device_stem(stem: &str) -> bool {
     let trimmed = stem.trim_end();
     if trimmed.is_empty() {
         return false;
     }
     let upper = trimmed.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
         return true;
     }
     if let Some(rest) = upper
@@ -498,7 +504,6 @@ mod tests {
     #[test]
     fn rejects_traversal_separators_and_symlinks() {
         let root = TempDirGuard::new("t1");
-        let outside = TempDirGuard::new("t1_outside");
 
         let bad_names = [
             "../../.ssh/authorized_keys",
@@ -549,6 +554,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
+            let outside = TempDirGuard::new("t1_outside");
 
             // Symlink as session output root itself.
             let symlink_root = root.path().join("link_root");
@@ -592,6 +598,10 @@ mod tests {
             "NUL",
             "nul.tif",
             "CON .tif",
+            "CONIN$",
+            "conin$.tif",
+            "CONOUT$.json",
+            "CLOCK$.txt",
             "COM1",
             "com9.tif",
             "LPT1.json",
