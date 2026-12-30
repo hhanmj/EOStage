@@ -215,7 +215,7 @@ export interface InsarInversionWorkbenchController {
     projectContext?: InsarPipelineProjectContext | null,
   ) => Promise<void>;
   cancelPipeline: (overrideWorkspaceDir?: string | null) => Promise<void>;
-  hydrateWorkspace: (workspaceDir: string | null) => Promise<void>;
+  hydrateWorkspace: (workspaceDir: string | null, projectId?: string | null) => Promise<void>;
   pushOverviewToMap: (preferredTitle?: string | null) => void;
   updateVelocityDisplay: (
     patch: {
@@ -643,6 +643,11 @@ export function InsarInversionTab({
   const receivedLiveEventRef = useRef<boolean>(false);
   const hydrateGenRef = useRef<number>(0);
   const pipelineRunOpRef = useRef<number>(0);
+  const activePipelineRunRef = useRef<{
+    opId: number;
+    workspaceDir: string;
+    projectId: string | null;
+  } | null>(null);
   const weatherOpRef = useRef<number>(0);
   const exportOpRef = useRef<number>(0);
 
@@ -1462,6 +1467,9 @@ export function InsarInversionTab({
       settledQuality: InsarModeQualityVerdict | null,
       elapsedMs: number | null,
     ) => {
+      if (activePipelineRunRef.current?.opId === pipelineOpId) {
+        activePipelineRunRef.current = null;
+      }
       if (!onPipelineSettled) return;
       const bounds = settledOverview?.map_overlay_bounds_latlon;
       const validBounds: [number, number, number, number] | null =
@@ -1514,16 +1522,27 @@ export function InsarInversionTab({
 
     let lastObservedRunId: string | null = null;
     let lastObservedMintpyDir: string | null = null;
+    const normalizeWorkspacePath = (p: string | null | undefined): string =>
+      (p ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    const runProjectId = projectContext?.projectId?.trim() || null;
     const isCurrentPipelineContext = () => {
       if (!mountedRef.current || hydrateGenRef.current !== runGen) return false;
-      const trimmedTarget = targetWsDir.trim();
-      if (trimmedTarget && activeWorkspaceRef.current !== trimmedTarget) return false;
+      const normTarget = normalizeWorkspacePath(targetWsDir);
+      if (normTarget && normalizeWorkspacePath(activeWorkspaceRef.current) !== normTarget) {
+        return false;
+      }
       return true;
     };
 
     try {
       if (canProceedWithExistingWs && (!resolvedStack || !resolvedStack.mintpy_ready)) {
         targetInputDir = targetWsDir;
+        activePipelineRunRef.current = {
+          opId: pipelineOpId,
+          workspaceDir: normalizeWorkspacePath(targetWsDir),
+          projectId: runProjectId,
+        };
+        activeWorkspaceRef.current = targetWsDir.trim();
       } else {
         const needsPrep =
           !workspaceResult ||
@@ -1543,6 +1562,15 @@ export function InsarInversionTab({
         }
         targetInputDir = prep.effective_input_dir || prep.workspace_dir;
         targetWsDir = prep.workspace_dir;
+        // Record self-binding run BEFORE notifying parent so the resulting
+        // project-inspection refresh -> hydrateWorkspace(targetWsDir, projectId)
+        // recognizes this in-flight run instead of treating it as a workspace switch.
+        activePipelineRunRef.current = {
+          opId: pipelineOpId,
+          workspaceDir: normalizeWorkspacePath(targetWsDir),
+          projectId: runProjectId,
+        };
+        activeWorkspaceRef.current = targetWsDir.trim();
         onStackOrWorkspaceBound?.({
           stackId: resolvedStack?.stack_id ?? null,
           workspaceDir: targetWsDir,
@@ -1757,6 +1785,9 @@ export function InsarInversionTab({
         runStartedAtRef.current !== null ? Date.now() - runStartedAtRef.current : null,
       );
     } finally {
+      if (activePipelineRunRef.current?.opId === pipelineOpId) {
+        activePipelineRunRef.current = null;
+      }
       if (pipelineRunOpRef.current === pipelineOpId) {
         cleanupStream();
         if (mountedRef.current) {
@@ -1986,7 +2017,26 @@ export function InsarInversionTab({
     workbenchControllerRef.current = {
       runPipeline: handleRunMintpyPipeline,
       cancelPipeline: handleCancelMintpy,
-      hydrateWorkspace: async (wsDir: string | null) => {
+      hydrateWorkspace: async (wsDir: string | null, projectId?: string | null) => {
+        const trimmed = wsDir?.trim() ?? "";
+        const normIncoming = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
+        const incomingProjectId = projectId?.trim() || null;
+        const activeRun = activePipelineRunRef.current;
+        const isSelfBindingActiveRun =
+          activeRun !== null &&
+          normIncoming.length > 0 &&
+          activeRun.workspaceDir === normIncoming &&
+          (!incomingProjectId || !activeRun.projectId || activeRun.projectId === incomingProjectId);
+        if (isSelfBindingActiveRun) {
+          // First-run workspace self-binding (onStackOrWorkspaceBound -> project refresh ->
+          // applyInspection -> hydrateWorkspace): keep the in-flight run, its running state,
+          // and its live event subscription intact.
+          activeWorkspaceRef.current = trimmed;
+          setActivePipelineWs(trimmed);
+          setWorkspaceDir(trimmed);
+          return;
+        }
+        activePipelineRunRef.current = null;
         const gen = ++hydrateGenRef.current;
         const dGen = ++velocityDisplayGenRef.current;
         applyingCorrectionsOpRef.current += 1;
@@ -2003,7 +2053,6 @@ export function InsarInversionTab({
         setRunningPipeline(false);
         setCheckingWeather(false);
         setExportingFormat(null);
-        const trimmed = wsDir?.trim() ?? "";
         activeWorkspaceRef.current = trimmed;
         const resetDisplay = {
           colormap: "roma" as InsarVelocityColormap,

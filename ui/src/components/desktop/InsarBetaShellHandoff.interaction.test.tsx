@@ -20,8 +20,10 @@ import {
   setInsarMintpyTestAdapterForTests,
   type InsarPipelineRunStatus,
 } from "@/shell/api/insarMintpy";
+import { emitLocalDesktopHostEvent } from "@/lib/desktopHostEvents";
 import {
   InsarInversionTab,
+  type InsarInversionRuntimeSummary,
   type InsarInversionWorkbenchController,
 } from "./InsarInversionTab";
 import {
@@ -1012,6 +1014,283 @@ test("P1-12: InsarInversionTab discards Project A MintPy completion after switch
       0,
       "stale Project A pipeline must not emit settled results over Project B",
     );
+  } finally {
+    cleanup();
+    setInsarMintpyTestAdapterForTests(null);
+    setIfgManifestTestAdapterForTests(null);
+  }
+});
+
+test("PR #277 review: first-run self-binding preserves active run, live events, and settlement while real project switch still invalidates", async () => {
+  let resolveRunFirst: ((status: InsarPipelineRunStatus) => void) | null = null;
+  let resolveRunOtherProj: ((status: InsarPipelineRunStatus) => void) | null = null;
+  let runCallIdx = 0;
+  let applyCorrectionsCalls = 0;
+  let queryResultCalls = 0;
+  const boundWorkspaces: Array<string | null> = [];
+  const settledEvents: Array<{ workspaceDir: string | null; finalState: string }> = [];
+  let latestRuntime: InsarInversionRuntimeSummary | null = null;
+  const controllerRef: React.MutableRefObject<InsarInversionWorkbenchController | null> = {
+    current: null,
+  };
+
+  const firstRunStack: IfgStackSummary = {
+    stack_id: "stack-first-run",
+    name: "First Run Stack",
+    source_kind: "hyp3",
+    root_dir: "/tmp/stack-first-run",
+    workspace_dir: null,
+    sensor: "Sentinel-1",
+    product_count: 4,
+    epoch_dates: ["20260101", "20260113", "20260125"],
+    bperp_known_count: 4,
+    verified_ok: true,
+    mintpy_ready: true,
+    warnings: [],
+    products: [],
+    created_at: "2026-12-29T00:00:00Z",
+    updated_at: "2026-12-29T00:00:00Z",
+  };
+
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () => ({
+      stacks: [firstRunStack],
+      manifest_path: "/tmp/manifest.json",
+      reconciled_hyp3_count: 0,
+    }),
+    prepareWorkspace: async () => ({
+      stack_id: "stack-first-run",
+      effective_input_dir: "/tmp/ws-first-run/input",
+      workspace_dir: "/tmp/ws-first-run",
+      unpacked_pair_count: 4,
+      total_pair_count: 4,
+      valid_bperp_count: 4,
+      generated_files: ["smallbaselineApp.cfg"],
+      warnings: [],
+    }),
+  });
+  setInsarMintpyTestAdapterForTests({
+    probe: async () => ({
+      ready: true,
+      has_mintpy: true,
+      has_gdal: true,
+      has_pyaps: false,
+      python_path: "/usr/bin/python3",
+      conda_env_path: "/opt/env",
+      versions: {},
+      missing: [],
+      message_zh: "ok",
+    }),
+    runPipeline: async () => {
+      runCallIdx += 1;
+      return await new Promise<InsarPipelineRunStatus>((resolve) => {
+        if (runCallIdx === 1) {
+          resolveRunFirst = resolve;
+        } else {
+          resolveRunOtherProj = resolve;
+        }
+      });
+    },
+    applyCorrections: async () => {
+      applyCorrectionsCalls += 1;
+      return { status: "ok" } as never;
+    },
+    getRunStatus: async (wsDir: string) => ({
+      run_id: "run-hydrated",
+      workspace_dir: wsDir,
+      mintpy_dir: `${wsDir}/mintpy`,
+      state: "completed",
+      current_step: null,
+      stages: [],
+      updated_at: "2026-12-29T00:01:00Z",
+      error: null,
+      mode_quality: null,
+    }),
+    queryResult: async (req) => {
+      queryResultCalls += 1;
+      return {
+        status: "ok",
+        workspace_dir: req.workspace_dir,
+        dates: ["20260101", "20260113"],
+        shape: [0, 0],
+        colormap: "roma",
+        bounds_latlon: [30, 114, 31, 115],
+        stats: {
+          min_mm_yr: -15.0,
+          max_mm_yr: 9.0,
+          mean_mm_yr: -1.2,
+          p98_abs_mm_yr: 12.0,
+          valid_sampled_pixels: 4,
+        },
+      };
+    },
+  });
+
+  try {
+    render(
+      React.createElement(InsarInversionTab, {
+        active: true,
+        pageActive: true,
+        deployment: "basic",
+        jobs: [],
+        selectedBatchName: null,
+        onSelectBatchName: () => {},
+        activeSubStep: "04",
+        controlledByParent: true,
+        workbenchControllerRef: controllerRef,
+        onRuntimeStatusChange: (summary) => {
+          latestRuntime = summary;
+        },
+        onStackOrWorkspaceBound: ({ workspaceDir }) => {
+          boundWorkspaces.push(workspaceDir ?? null);
+          // Mirror InsarProcessingPage -> InsarStandardWorkbenchView.applyInspection -> hydrateWorkspace
+          void controllerRef.current?.hydrateWorkspace(workspaceDir ?? null, "proj-first");
+        },
+        onPipelineSettled: (evt) =>
+          settledEvents.push({ workspaceDir: evt.workspaceDir, finalState: evt.finalState }),
+      }),
+    );
+
+    await waitFor(() => assert.ok(controllerRef.current !== null));
+
+    // (a) First run with linked manifest and NO linked workspace yet (overrideWorkspaceDir = null)
+    const firstRunPromise = controllerRef.current!.runPipeline(
+      undefined,
+      null,
+      "stack-first-run",
+      {
+        projectId: "proj-first",
+        recipeId: "sop_03_hyp3_mintpy_sbas",
+        l2Engine: "hyp3_cloud",
+      },
+    );
+
+    await waitFor(() => {
+      assert.ok(resolveRunFirst !== null);
+      assert.deepEqual(boundWorkspaces, ["/tmp/ws-first-run"]);
+    });
+
+    // Simulate async post-recipe-update inspection refresh invoking hydrateWorkspace again mid-run
+    await act(async () => {
+      await controllerRef.current!.hydrateWorkspace("/tmp/ws-first-run/", "proj-first");
+    });
+
+    // Running indicator MUST remain active and live pipeline event subscription MUST stay alive
+    await waitFor(() => {
+      assert.equal(
+        latestRuntime?.pipelineState,
+        "running",
+        "self-binding hydrateWorkspace must preserve running state",
+      );
+    });
+    await act(async () => {
+      emitLocalDesktopHostEvent("insar:pipeline-event", {
+        type: "run_started",
+        run_id: "run-first-1",
+        workspace_dir: "/tmp/ws-first-run",
+        timestamp: "2026-12-29T00:00:25Z",
+      });
+      emitLocalDesktopHostEvent("insar:pipeline-event", {
+        type: "step_started",
+        run_id: "run-first-1",
+        workspace_dir: "/tmp/ws-first-run",
+        step: "invert_network",
+        timestamp: "2026-12-29T00:00:30Z",
+      });
+    });
+    await waitFor(() => {
+      assert.equal(
+        latestRuntime?.currentStep,
+        "invert_network",
+        "self-binding hydrateWorkspace must keep live pipeline event subscription alive",
+      );
+    });
+
+    // Complete first run -> corrections, overview query, and onPipelineSettled MUST all execute
+    await act(async () => {
+      resolveRunFirst!({
+        run_id: "run-first-1",
+        workspace_dir: "/tmp/ws-first-run",
+        mintpy_dir: "/tmp/ws-first-run/mintpy",
+        state: "completed",
+        current_step: null,
+        stages: [],
+        updated_at: "2026-12-29T00:02:00Z",
+        error: null,
+        mode_quality: null,
+      });
+      await firstRunPromise;
+    });
+
+    assert.equal(applyCorrectionsCalls, 1, "first run must not skip applyCorrections after self-binding");
+    assert.equal(queryResultCalls, 1, "first run must not skip queryResult overview after self-binding");
+    assert.deepEqual(settledEvents, [
+      { workspaceDir: "/tmp/ws-first-run", finalState: "completed" },
+    ]);
+
+    // (b) Switching to a DIFFERENT projectId (even with the same workspaceDir) MUST invalidate the in-flight run
+    const secondRunPromise = controllerRef.current!.runPipeline(
+      undefined,
+      "/tmp/ws-first-run",
+      null,
+      {
+        projectId: "proj-first",
+        recipeId: "sop_03_hyp3_mintpy_sbas",
+        l2Engine: "hyp3_cloud",
+      },
+    );
+    await waitFor(() => assert.ok(resolveRunOtherProj !== null));
+
+    await act(async () => {
+      await controllerRef.current!.hydrateWorkspace("/tmp/ws-first-run", "proj-different");
+    });
+    await waitFor(() => {
+      assert.notEqual(
+        latestRuntime?.pipelineState,
+        "running",
+        "switching to a different project must clear running indicator",
+      );
+    });
+
+    // Live events from old run must be unsubscribed and ignored
+    await act(async () => {
+      emitLocalDesktopHostEvent("insar:pipeline-event", {
+        type: "run_started",
+        run_id: "run-stale-2",
+        workspace_dir: "/tmp/ws-first-run",
+        timestamp: "2026-12-29T00:02:55Z",
+      });
+      emitLocalDesktopHostEvent("insar:pipeline-event", {
+        type: "step_started",
+        run_id: "run-stale-2",
+        workspace_dir: "/tmp/ws-first-run",
+        step: "velocity",
+        timestamp: "2026-12-29T00:03:00Z",
+      });
+    });
+    assert.notEqual(
+      latestRuntime?.currentStep,
+      "velocity",
+      "switching projects must unsubscribe old pipeline event listener",
+    );
+
+    await act(async () => {
+      resolveRunOtherProj!({
+        run_id: "run-stale-2",
+        workspace_dir: "/tmp/ws-first-run",
+        mintpy_dir: "/tmp/ws-first-run/mintpy",
+        state: "completed",
+        current_step: null,
+        stages: [],
+        updated_at: "2026-12-29T00:03:30Z",
+        error: null,
+        mode_quality: null,
+      });
+      await secondRunPromise;
+    });
+
+    assert.equal(applyCorrectionsCalls, 1, "stale run after project switch must not invoke applyCorrections");
+    assert.equal(settledEvents.length, 1, "stale run after project switch must not emit onPipelineSettled");
   } finally {
     cleanup();
     setInsarMintpyTestAdapterForTests(null);

@@ -2234,9 +2234,9 @@ export function InsarProcessingPage({
           onRequestCancelPipeline={(linkedWs) => {
             void workbenchControllerRef.current?.cancelPipeline(linkedWs);
           }}
-          onHydrateWorkspace={(ws) => {
+          onHydrateWorkspace={(ws, projectId) => {
             clearPendingVelocityDisplay();
-            void workbenchControllerRef.current?.hydrateWorkspace(ws);
+            void workbenchControllerRef.current?.hydrateWorkspace(ws, projectId);
           }}
           onSyncEffectiveParams={(eff) => {
             workbenchControllerRef.current?.syncEffectiveParams(eff);
