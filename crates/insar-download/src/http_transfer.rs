@@ -3968,11 +3968,21 @@ impl HttpTransfer {
                 Client,
             )> = None;
             if !crate::redirect_policy::is_loopback_url(initial_url) {
+                let dns_timeout = self
+                    .options
+                    .timeout
+                    .clamp(Duration::from_secs(5), Duration::from_secs(10));
                 let pinned_addrs = self
                     .dns_resolver
-                    .resolve_and_validate_url(&current_url, Duration::from_secs(5))
-                    .map_err(|_| {
-                        AttemptError::redirect_rejected(initial_url, Some(&current_url))
+                    .resolve_and_validate_url(&current_url, dns_timeout)
+                    .map_err(|err| match err {
+                        crate::redirect_policy::DnsValidationError::Transient(detail) => {
+                            self.record_host_transport_error(&current_url, true);
+                            AttemptError::dns_transient(&current_url, &detail)
+                        }
+                        crate::redirect_policy::DnsValidationError::PolicyRejected {
+                            kind, ..
+                        } => AttemptError::dns_policy_rejected(&current_url, kind),
                     })?;
                 if current_url.scheme() == "https" {
                     if let Some(upstream_proxy_url) =
@@ -3992,8 +4002,23 @@ impl HttpTransfer {
                             crate::redirect_policy::validate_upstream_proxy_url(
                                 &upstream_proxy_url,
                             )
-                            .map_err(|_| {
-                                AttemptError::redirect_rejected(initial_url, Some(&current_url))
+                            .map_err(|err| match err {
+                                crate::redirect_policy::ProxyBridgeError::TransientProxyDns(
+                                    detail,
+                                ) => {
+                                    self.record_host_transport_error(&current_url, true);
+                                    AttemptError::proxy_dns_transient(&current_url, &detail)
+                                }
+                                crate::redirect_policy::ProxyBridgeError::TransientBridgeInit(
+                                    detail,
+                                ) => {
+                                    self.record_host_transport_error(&current_url, true);
+                                    AttemptError::proxy_bridge_init_transient(&current_url, &detail)
+                                }
+                                crate::redirect_policy::ProxyBridgeError::PolicyRejected {
+                                    kind,
+                                    ..
+                                } => AttemptError::proxy_policy_rejected(&current_url, kind),
                             })?;
                         } else {
                             let expected_host = current_url.host_str().unwrap_or("");
@@ -4006,8 +4031,28 @@ impl HttpTransfer {
                                     &pinned_addrs,
                                     self.options.timeout.as_secs().clamp(5, 1800),
                                 )
-                                .map_err(|_| {
-                                    AttemptError::redirect_rejected(initial_url, Some(&current_url))
+                                .map_err(|err| {
+                                    match err {
+                                    crate::redirect_policy::ProxyBridgeError::TransientProxyDns(
+                                        detail,
+                                    ) => {
+                                        self.record_host_transport_error(&current_url, true);
+                                        AttemptError::proxy_dns_transient(&current_url, &detail)
+                                    }
+                                    crate::redirect_policy::ProxyBridgeError::TransientBridgeInit(
+                                        detail,
+                                    ) => {
+                                        self.record_host_transport_error(&current_url, true);
+                                        AttemptError::proxy_bridge_init_transient(
+                                            &current_url,
+                                            &detail,
+                                        )
+                                    }
+                                    crate::redirect_policy::ProxyBridgeError::PolicyRejected {
+                                        kind,
+                                        ..
+                                    } => AttemptError::proxy_policy_rejected(&current_url, kind),
+                                }
                                 })?;
                             let with_cookies = !strip_on_hop
                                 && (current_url == *initial_url
@@ -10364,6 +10409,127 @@ impl AttemptError {
         )
     }
 
+    fn sanitized_host(url: &Url) -> &str {
+        url.host_str()
+            .filter(|host| !host.is_empty() && host.len() <= 253)
+            .unwrap_or("unavailable")
+    }
+
+    fn dns_transient(url: &Url, detail: &str) -> Self {
+        let host = Self::sanitized_host(url);
+        let (sanitized_detail, redacted) = sanitize_download_diagnostic_text(detail);
+        let message = format!("host={host} cause={sanitized_detail}");
+        let reason = transport_failure_reason_detailed(
+            &message,
+            redacted,
+            TransportFailureCause::Network,
+            Some("dns"),
+        );
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: reason,
+                retryable: true,
+            },
+            true,
+            PartAction::Keep,
+        )
+    }
+
+    fn dns_policy_rejected(
+        url: &Url,
+        kind: crate::redirect_policy::DnsPolicyRejectionKind,
+    ) -> Self {
+        let host = if matches!(
+            kind,
+            crate::redirect_policy::DnsPolicyRejectionKind::NonPublicLiteralIp
+                | crate::redirect_policy::DnsPolicyRejectionKind::LoopbackHost
+        ) && url.host_str().is_some_and(|raw| {
+            raw.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+        }) {
+            "<non-public-ip>"
+        } else {
+            Self::sanitized_host(url)
+        };
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: format!(
+                    "目标主机 {} 域名解析到非公网或受限 IP 地址，已被本地安全策略拦截（reason={}）。",
+                    host,
+                    kind.as_str()
+                ),
+                retryable: false,
+            },
+            false,
+            PartAction::Keep,
+        )
+    }
+
+    fn proxy_dns_transient(url: &Url, detail: &str) -> Self {
+        let host = Self::sanitized_host(url);
+        let (sanitized_detail, redacted) = sanitize_download_diagnostic_text(detail);
+        let mut reason = format!(
+            "代理服务器域名解析暂时失败，将自动重试。 host={host} cause={sanitized_detail}"
+        );
+        if redacted {
+            reason.push_str(" secret_material_redacted=true");
+        }
+        reason.push_str(" network_cause=proxy [source=network]");
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: reason,
+                retryable: true,
+            },
+            true,
+            PartAction::Keep,
+        )
+    }
+
+    fn proxy_bridge_init_transient(url: &Url, detail: &str) -> Self {
+        let host = Self::sanitized_host(url);
+        let (sanitized_detail, redacted) = sanitize_download_diagnostic_text(detail);
+        let mut reason = format!(
+            "本地代理安全连接桥初始化失败，将自动重试。 host={host} cause={sanitized_detail}"
+        );
+        if redacted {
+            reason.push_str(" secret_material_redacted=true");
+        }
+        reason.push_str(" network_cause=proxy [source=network]");
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: reason,
+                retryable: true,
+            },
+            true,
+            PartAction::Keep,
+        )
+    }
+
+    fn proxy_policy_rejected(
+        url: &Url,
+        kind: crate::redirect_policy::ProxyPolicyRejectionKind,
+    ) -> Self {
+        let host = Self::sanitized_host(url);
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: format!(
+                    "代理服务器配置未通过本地安全策略校验（host={} reason={}），请检查代理设置后重试。",
+                    host,
+                    kind.as_str()
+                ),
+                retryable: false,
+            },
+            false,
+            PartAction::Keep,
+        )
+    }
+
     fn redirect_rejected(initial: &Url, candidate: Option<&Url>) -> Self {
         let target = candidate
             .and_then(Url::host_str)
@@ -11709,6 +11875,78 @@ mod tests {
         ] {
             assert!(!failure.reason_zh.contains(forbidden));
         }
+    }
+
+    #[test]
+    fn dns_and_proxy_bridge_attempt_errors_preserve_truthful_retryability_and_redaction() {
+        let cf_url = Url::parse("https://dy4owt9f80bz7.cloudfront.net/S1A_IW_SLC.zip").unwrap();
+        let literal_priv = Url::parse("https://10.0.0.5/internal.zip").unwrap();
+
+        let dns_err = super::AttemptError::dns_transient(&cf_url, "dns lookup timed out");
+        assert_eq!(dns_err.failure.code, "DL005");
+        assert!(dns_err.retryable);
+        assert!(dns_err.failure.retryable);
+        assert_eq!(dns_err.part, super::PartAction::Keep);
+        assert!(dns_err
+            .failure
+            .reason_zh
+            .contains("dy4owt9f80bz7.cloudfront.net"));
+        assert!(dns_err.failure.reason_zh.contains("network_cause=dns"));
+        assert!(dns_err.failure.reason_zh.contains("[source=network]"));
+        assert!(!dns_err.failure.reason_zh.contains("重定向目标主机"));
+
+        let bridge_err = super::AttemptError::proxy_bridge_init_transient(
+            &cf_url,
+            "SSRF_PROXY_PIN_BRIDGE_BIND_FAILED: address in use",
+        );
+        assert_eq!(bridge_err.failure.code, "DL005");
+        assert!(bridge_err.retryable);
+        assert!(bridge_err.failure.retryable);
+        assert_eq!(bridge_err.part, super::PartAction::Keep);
+        assert!(bridge_err
+            .failure
+            .reason_zh
+            .contains("本地代理安全连接桥初始化失败，将自动重试"));
+        assert!(bridge_err.failure.reason_zh.contains("network_cause=proxy"));
+        assert!(!bridge_err.failure.reason_zh.contains("重定向目标主机"));
+
+        let proxy_dns_err =
+            super::AttemptError::proxy_dns_transient(&cf_url, "dns lookup timed out");
+        assert_eq!(proxy_dns_err.failure.code, "DL005");
+        assert!(proxy_dns_err.retryable);
+        assert_eq!(proxy_dns_err.part, super::PartAction::Keep);
+        assert!(proxy_dns_err
+            .failure
+            .reason_zh
+            .contains("network_cause=proxy"));
+        assert!(!proxy_dns_err.failure.reason_zh.contains("重定向目标主机"));
+
+        let dns_policy_err = super::AttemptError::dns_policy_rejected(
+            &literal_priv,
+            crate::redirect_policy::DnsPolicyRejectionKind::NonPublicLiteralIp,
+        );
+        assert_eq!(dns_policy_err.failure.code, "DL005");
+        assert!(!dns_policy_err.retryable);
+        assert!(!dns_policy_err.failure.retryable);
+        assert_eq!(dns_policy_err.part, super::PartAction::Keep);
+        assert!(!dns_policy_err.failure.reason_zh.contains("10.0.0.5"));
+        assert!(!dns_policy_err.failure.reason_zh.contains("重定向目标主机"));
+
+        let proxy_policy_err = super::AttemptError::proxy_policy_rejected(
+            &cf_url,
+            crate::redirect_policy::ProxyPolicyRejectionKind::ForbiddenProxyIp,
+        );
+        assert_eq!(proxy_policy_err.failure.code, "DL005");
+        assert!(!proxy_policy_err.retryable);
+        assert_eq!(proxy_policy_err.part, super::PartAction::Keep);
+        assert!(proxy_policy_err
+            .failure
+            .reason_zh
+            .contains("forbidden_proxy_ip"));
+        assert!(!proxy_policy_err
+            .failure
+            .reason_zh
+            .contains("重定向目标主机"));
     }
 
     #[test]
