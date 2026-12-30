@@ -54,8 +54,101 @@ const INHERITED_ENVIRONMENT: &[&str] = &[
 /// Proxy variables; passed only when the value carries no user name or password.
 const PROXY_ENVIRONMENT: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
 
+struct ProcessTreeGuard {
+    #[cfg(unix)]
+    pgid: i32,
+    #[cfg(windows)]
+    job_handle: isize,
+}
+
+impl ProcessTreeGuard {
+    fn attach(pid: Option<u32>) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                pgid: pid.and_then(|p| i32::try_from(p).ok()).unwrap_or(0),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows_sys::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            };
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+            };
+            let mut job_handle: isize = 0;
+            if let Some(pid) = pid {
+                unsafe {
+                    let proc_h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                    if !proc_h.is_null() {
+                        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                        if !job.is_null() {
+                            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                            info.BasicLimitInformation.LimitFlags =
+                                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                            let ok = SetInformationJobObject(
+                                job,
+                                JobObjectExtendedLimitInformation,
+                                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                            );
+                            if ok != 0 && AssignProcessToJobObject(job, proc_h as HANDLE) != 0 {
+                                job_handle = job as isize;
+                            } else {
+                                CloseHandle(job);
+                            }
+                        }
+                        CloseHandle(proc_h);
+                    }
+                }
+            }
+            Self { job_handle }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid;
+            Self {}
+        }
+    }
+
+    fn terminate(&mut self) {
+        #[cfg(unix)]
+        if self.pgid > 0 {
+            let pgid = self.pgid;
+            self.pgid = 0;
+            // SAFETY: child was spawned with `process_group(0)` and `pgid > 0`.
+            unsafe {
+                libc::kill(-(pgid as libc::pid_t), libc::SIGTERM);
+                libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        if self.job_handle != 0 {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            let handle = self.job_handle as HANDLE;
+            self.job_handle = 0;
+            unsafe {
+                TerminateJobObject(handle, 1);
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 pub struct RmcpStdioClient {
     service: Mutex<Option<ClientService>>,
+    process_tree: Mutex<Option<ProcessTreeGuard>>,
 }
 
 impl RmcpStdioClient {
@@ -80,6 +173,8 @@ impl RmcpStdioClient {
             return Err(ModelError::new(ErrorKind::Parameter, None));
         }
         let mut command = tokio::process::Command::new(executable);
+        #[cfg(unix)]
+        command.process_group(0);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
         command.args(args);
@@ -108,6 +203,7 @@ impl RmcpStdioClient {
         }));
         let child = TokioChildProcess::new(command)
             .map_err(|_| ModelError::new(ErrorKind::Transient, None))?;
+        let process_tree = ProcessTreeGuard::attach(child.id());
         let service = tokio::select! {
             () = cancel.cancelled() => return Err(ModelError::new(ErrorKind::Cancelled, None)),
             result = tokio::time::timeout(handshake_timeout, ().serve(child)) => result
@@ -116,6 +212,7 @@ impl RmcpStdioClient {
         };
         Ok(Self {
             service: Mutex::new(Some(service)),
+            process_tree: Mutex::new(Some(process_tree)),
         })
     }
 }
@@ -173,14 +270,23 @@ impl McpClient for RmcpStdioClient {
 
     fn shutdown<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), ModelError>> + Send + 'a>> {
         Box::pin(async move {
-            let mut guard = self.service.lock().await;
-            if let Some(mut service) = guard.take() {
-                service
-                    .close()
-                    .await
-                    .map_err(|_| ModelError::new(ErrorKind::Transient, None))?;
+            let close_res = {
+                let mut guard = self.service.lock().await;
+                if let Some(mut service) = guard.take() {
+                    service
+                        .close()
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| ModelError::new(ErrorKind::Transient, None))
+                } else {
+                    Ok(())
+                }
+            };
+            let mut tree_guard = self.process_tree.lock().await;
+            if let Some(mut tree) = tree_guard.take() {
+                tree.terminate();
             }
-            Ok(())
+            close_res
         })
     }
 }

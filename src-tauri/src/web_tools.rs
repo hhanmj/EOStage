@@ -377,19 +377,16 @@ pub(crate) fn resolve_public_hop_route_with(
         }
     };
     if active_proxy.is_some() {
-        // An explicit or verified system proxy applies to this URL: screen local DNS to reject
-        // private/loopback/reserved IPs if resolvable while permitting proxy-only DNS.
-        match dns_lookup(parsed, ssrf_policy) {
-            Ok(_) => Ok(PublicHopRoute {
-                active_proxy,
-                resolved_addr: None,
-            }),
-            Err(WebPolicyError::DnsResolution { .. }) => Ok(PublicHopRoute {
-                active_proxy,
-                resolved_addr: None,
-            }),
-            Err(e) => Err(format!("SSRF_BLOCKED: DNS blocked: {e}")),
-        }
+        // An explicit or verified system HTTP proxy applies to this URL: the proxy resolves
+        // the remote hostname itself, and local DNS may be unavailable, return TUN Fake-IP
+        // (`198.18.0.0/15`), or be ISP-poisoned. URL-level validation (`parse_and_validate_http_url`)
+        // has already blocked localhost/.local/.internal and literal private/reserved IPs, so
+        // skip local DNS pinning rejection here.
+        let _ = dns_lookup;
+        Ok(PublicHopRoute {
+            active_proxy,
+            resolved_addr: None,
+        })
     } else {
         // Direct route (Direct policy or System mode with no active proxy for this URL):
         // fail closed on any DNS lookup failure or forbidden IP and pin the resolved SocketAddr.
@@ -3187,5 +3184,34 @@ mod tests {
         assert_eq!(filtered[0].domain, "nisar.jpl.nasa.gov");
         assert_eq!(filtered[1].domain, "mintpy.readthedocs.io");
         assert_eq!(filtered[2].domain, "blog.csdn.net");
+    }
+
+    #[test]
+    fn active_proxy_skips_local_dns_pinning_rejection() {
+        let parsed = parse_and_validate_http_url(
+            "https://www.bing.com/search?q=insar",
+            SsrfPolicy::default(),
+        )
+        .unwrap();
+        let manual = ProxyPolicy::Manual(insar_core::ManualProxy::new("127.0.0.1", 7890).unwrap());
+        let no_system_proxy =
+            |_: &str, _: &str, _: u16| -> Result<Option<String>, String> { Ok(None) };
+        let route = resolve_public_hop_route_with(
+            &parsed,
+            manual,
+            SsrfPolicy::default(),
+            None,
+            false,
+            &no_system_proxy,
+            &|_, _| Err(WebPolicyError::ForbiddenTarget("198.18.0.1".to_owned())),
+        )
+        .expect("active manual proxy must not fail on local poisoned/TUN DNS");
+        assert_eq!(
+            route,
+            PublicHopRoute {
+                active_proxy: Some("http://127.0.0.1:7890".to_owned()),
+                resolved_addr: None,
+            }
+        );
     }
 }

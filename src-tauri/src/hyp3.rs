@@ -34,7 +34,10 @@ use insar_provider::hyp3::{
     Hyp3SubmitReconciliation, Hyp3UserProfile, OrbitStateVectorSample, MAX_CMR_BASELINE_GRANULES,
 };
 use insar_provider::network_proxy::blocking_builder_with_proxy;
-use reqwest::header::{CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE, USER_AGENT};
+use reqwest::header::{
+    CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE,
+    USER_AGENT,
+};
 use reqwest::{redirect, StatusCode};
 use ring::digest;
 use serde::{Deserialize, Serialize};
@@ -47,7 +50,7 @@ pub(crate) const HYP3_JOBS_FILENAME: &str = "hyp3_jobs.v1.json";
 const HYP3_STORE_SCHEMA_VERSION: u32 = 1;
 const S3_USER_AGENT: &str = concat!("EOStage/", env!("CARGO_PKG_VERSION"), " (HyP3-Download)");
 const S3_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const S3_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const S3_MAX_REDIRECT_HOPS: usize = 3;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const SPEED_EMA_WINDOW_SECS: f64 = 0.5;
@@ -1351,6 +1354,7 @@ impl Hyp3RuntimeState {
 
         let downloads_ref = self.downloads.clone();
         let io_lock_ref = self.io_lock.clone();
+        let runtime_for_refresh = self.clone();
         let data_dir_buf = data_dir.to_path_buf();
         let job_id_owned = job_id.to_owned();
         let job_type = tracked.job.job_type;
@@ -1370,6 +1374,7 @@ impl Hyp3RuntimeState {
                 run_s3_download_worker(
                     downloads_ref,
                     io_lock_ref,
+                    runtime_for_refresh,
                     manifest_state_ref,
                     key,
                     cancel_flag,
@@ -2190,6 +2195,63 @@ impl Hyp3RuntimeState {
         }
     }
 
+    /// Refresh a job's presigned S3/CloudFront download URL via `GET /jobs/{id}`
+    /// after an HTTP 403 expiration, and persist the refreshed job record into
+    /// `hyp3_jobs.v1.json` so subsequent retries/restarts use the fresh URL.
+    fn refresh_job_file_url_after_403(
+        &self,
+        data_dir: &Path,
+        deployment: Hyp3Deployment,
+        job_id: &str,
+        safe_filename: &str,
+        proxy_policy: ProxyPolicy,
+    ) -> Result<(reqwest::Url, Option<String>), String> {
+        let client = Hyp3Client::new(deployment, proxy_policy)
+            .map_err(|e| format!("构建 HyP3 客户端失败: {e}"))?;
+        let refreshed_job = self
+            .with_bearer_retry(proxy_policy, |token| client.get_job_by_id(token, job_id))
+            .map_err(|e| {
+                format!(
+                    "刷新 HyP3 签名链接失败: {}",
+                    e.context.unwrap_or(e.message_key)
+                )
+            })?;
+        let matched_file = refreshed_job
+            .files
+            .iter()
+            .find(|f| {
+                f.filename == safe_filename
+                    || sanitize_hyp3_segment(&f.filename).ok().as_deref() == Some(safe_filename)
+            })
+            .ok_or_else(|| "刷新后的 HyP3 任务未包含对应输出文件".to_owned())?;
+        let new_bucket = matched_file.s3.as_ref().map(|s| s.bucket.clone());
+        let validated = validate_download_url_for_runtime(&matched_file.url, new_bucket.as_deref())
+            .map_err(|e| {
+                format!(
+                    "刷新后的 HyP3 下载链接未通过安全校验: {}",
+                    e.context.unwrap_or(e.message_key)
+                )
+            })?;
+        {
+            let _io = self
+                .io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Ok(mut store) = load_store_unlocked(data_dir) {
+                if let Some(tracked) = store
+                    .jobs
+                    .iter_mut()
+                    .find(|t| t.deployment == deployment && t.job.job_id == job_id)
+                {
+                    tracked.job = refreshed_job;
+                    tracked.last_synced_at = now_rfc3339();
+                    let _ = write_atomic_json(&data_dir.join(HYP3_JOBS_FILENAME), &store);
+                }
+            }
+        }
+        Ok((validated, new_bucket))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_completed_download(
         &self,
@@ -2333,10 +2395,69 @@ fn validate_and_finalize_hyp3_part(
     }
     let finalized =
         finalize_part(destination, expected_size).map_err(|e| format!("安全落盘失败: {e}"))?;
+    clear_part_validator(destination);
     // Bind only the promoted destination to the identity. If this best-effort
     // sidecar write fails, future starts simply decline local reuse.
     let _ = write_download_identity(destination, identity);
     Ok(finalized)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PartRangeValidator {
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
+}
+
+impl PartRangeValidator {
+    fn if_range_value(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.last_modified.as_deref().filter(|s| !s.is_empty()))
+    }
+}
+
+fn strong_etag_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let raw = headers.get(ETAG)?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.starts_with("W/") || raw.starts_with("w/") {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+fn last_modified_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let raw = headers.get(LAST_MODIFIED)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
+fn part_validator_path(destination: &Path) -> PathBuf {
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("hyp3-product");
+    destination.with_file_name(format!(".{file_name}.hyp3-validator.json"))
+}
+
+fn load_part_validator(destination: &Path) -> Option<PartRangeValidator> {
+    let raw = fs::read(part_validator_path(destination)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn write_part_validator(destination: &Path, validator: &PartRangeValidator) {
+    if validator.etag.is_none() && validator.last_modified.is_none() {
+        return;
+    }
+    let _ = write_atomic_json(&part_validator_path(destination), validator);
+}
+
+fn clear_part_validator(destination: &Path) {
+    let _ = fs::remove_file(part_validator_path(destination));
 }
 
 fn download_identity_path(destination: &Path) -> PathBuf {
@@ -2474,6 +2595,7 @@ fn update_download_task_id_unlocked(
 fn run_s3_download_worker(
     downloads_ref: Arc<Mutex<HashMap<DownloadKey, ActiveDownloadEntry>>>,
     io_lock: Arc<Mutex<()>>,
+    runtime_for_refresh: Hyp3RuntimeState,
     manifest_state: crate::ifg_manifest::IfgManifestRuntimeState,
     key: DownloadKey,
     cancel_flag: Arc<AtomicBool>,
@@ -2494,7 +2616,16 @@ fn run_s3_download_worker(
     recorder: Option<ExternalTaskRecorder>,
 ) {
     let started_at = Instant::now();
-    let result = execute_s3_download(
+    let refresh_fn = || {
+        runtime_for_refresh.refresh_job_file_url_after_403(
+            data_dir,
+            deployment,
+            job_id,
+            filename,
+            proxy_policy,
+        )
+    };
+    let result = execute_s3_download_with_options(
         &downloads_ref,
         &key,
         &cancel_flag,
@@ -2504,6 +2635,8 @@ fn run_s3_download_worker(
         bucket_hint,
         expected_size,
         proxy_policy,
+        S3_IDLE_READ_TIMEOUT,
+        Some(&refresh_fn),
     );
 
     match result {
@@ -2628,12 +2761,13 @@ fn run_s3_download_worker(
     }
 }
 
+#[derive(Debug)]
 enum S3DownloadWorkerErr {
     Cancelled,
     Failed(String),
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn execute_s3_download(
     downloads_ref: &Arc<Mutex<HashMap<DownloadKey, ActiveDownloadEntry>>>,
     key: &DownloadKey,
@@ -2645,15 +2779,48 @@ fn execute_s3_download(
     expected_size: Option<u64>,
     proxy_policy: ProxyPolicy,
 ) -> Result<u64, S3DownloadWorkerErr> {
+    execute_s3_download_with_options(
+        downloads_ref,
+        key,
+        cancel_flag,
+        dest_path,
+        identity,
+        initial_url,
+        bucket_hint,
+        expected_size,
+        proxy_policy,
+        S3_IDLE_READ_TIMEOUT,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn execute_s3_download_with_options(
+    downloads_ref: &Arc<Mutex<HashMap<DownloadKey, ActiveDownloadEntry>>>,
+    key: &DownloadKey,
+    cancel_flag: &Arc<AtomicBool>,
+    dest_path: &Path,
+    identity: &DownloadIdentity,
+    initial_url: reqwest::Url,
+    bucket_hint: Option<&str>,
+    expected_size: Option<u64>,
+    proxy_policy: ProxyPolicy,
+    idle_timeout: Duration,
+    refresh_url: Option<&dyn Fn() -> Result<(reqwest::Url, Option<String>), String>>,
+) -> Result<u64, S3DownloadWorkerErr> {
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(S3DownloadWorkerErr::Cancelled);
     }
 
     // Separate S3 client: NO Authorization headers, NO cookies, NO automatic redirects.
+    // Explicitly set `.timeout(idle_timeout)` on `reqwest::blocking::Client::builder()`
+    // (which applies to `send()` and each individual `Response::read()` call in reqwest 0.12,
+    // NOT total file wall-clock duration) so multi-GB HyP3 ZIPs stream cleanly past 5 minutes
+    // without being undercut by reqwest's default 30s timeout or stalling fast unit tests.
     let client = blocking_builder_with_proxy(
         reqwest::blocking::Client::builder()
-            .connect_timeout(S3_CONNECT_TIMEOUT)
-            .timeout(S3_REQUEST_TIMEOUT)
+            .timeout(idle_timeout)
+            .connect_timeout(S3_CONNECT_TIMEOUT.min(idle_timeout.max(Duration::from_secs(1))))
             .redirect(redirect::Policy::none())
             .user_agent(S3_USER_AGENT),
         proxy_policy,
@@ -2675,6 +2842,7 @@ fn execute_s3_download(
     if !identity_matches {
         // Reset unrelated partial bytes before publishing the new identity. A
         // timeout after this point can only leave an empty, safely restartable part.
+        clear_part_validator(dest_path);
         drop(
             open_part_for_transfer(dest_path, FilePreparation::Restart)
                 .map_err(|e| S3DownloadWorkerErr::Failed(format!("重置过期暂存文件失败: {e}")))?,
@@ -2685,6 +2853,7 @@ fn execute_s3_download(
 
     if let Some(exp) = expected_size {
         if existing_part_len > exp {
+            clear_part_validator(dest_path);
             existing_part_len = 0;
         } else if existing_part_len == exp && exp > 0 {
             return validate_and_finalize_hyp3_part(dest_path, expected_size, identity)
@@ -2692,21 +2861,59 @@ fn execute_s3_download(
         }
     }
 
+    let mut current_url = initial_url;
+    let mut current_bucket_hint = bucket_hint.map(str::to_owned);
+    let mut refreshed_after_403 = false;
     let mut force_restart = !identity_matches;
-    for _attempt in 0..2 {
+    for _attempt in 0..4 {
         let resume_from = if force_restart { 0 } else { existing_part_len };
+        let stored_validator = if resume_from > 0 {
+            load_part_validator(dest_path)
+        } else {
+            None
+        };
+        let if_range = stored_validator
+            .as_ref()
+            .and_then(PartRangeValidator::if_range_value);
+
         let resp = send_s3_get_following_allowlisted_redirects(
             &client,
-            &initial_url,
-            bucket_hint,
+            &current_url,
+            current_bucket_hint.as_deref(),
             resume_from,
+            if_range,
             cancel_flag,
         )?;
 
         let status = resp.status();
-        if matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
+        if matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED)
+            && !refreshed_after_403
+        {
+            if let Some(refresher) = refresh_url {
+                refreshed_after_403 = true;
+                match refresher() {
+                    Ok((new_url, new_bucket)) => {
+                        current_url = new_url;
+                        if new_bucket.is_some() {
+                            current_bucket_hint = new_bucket;
+                        }
+                        continue;
+                    }
+                    Err(refresh_err) => {
+                        return Err(S3DownloadWorkerErr::Failed(format!(
+                            "云端签名链接返回 {} 且刷新失败: {refresh_err}",
+                            status.as_u16()
+                        )));
+                    }
+                }
+            }
+        }
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+        ) {
             return Err(S3DownloadWorkerErr::Failed(
-                "云端文件已过期或不可访问（403/404）".to_owned(),
+                "云端文件已过期或不可访问（401/403/404）".to_owned(),
             ));
         }
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
@@ -2717,6 +2924,7 @@ fn execute_s3_download(
                 }
             }
             if !force_restart && resume_from > 0 {
+                clear_part_validator(dest_path);
                 force_restart = true;
                 continue;
             }
@@ -2727,9 +2935,32 @@ fn execute_s3_download(
 
         validate_download_response_headers(&resp)?;
 
+        let response_validator = PartRangeValidator {
+            etag: strong_etag_from_headers(resp.headers()),
+            last_modified: last_modified_from_headers(resp.headers()),
+        };
+
         let (append_mode, start_offset, total_bytes) = if resume_from > 0
             && status == StatusCode::PARTIAL_CONTENT
         {
+            if let Some(ref prev) = stored_validator {
+                let etag_mismatch = matches!(
+                    (&prev.etag, &response_validator.etag),
+                    (Some(a), Some(b)) if a != b
+                );
+                let lm_mismatch = prev.etag.is_none()
+                    && matches!(
+                        (&prev.last_modified, &response_validator.last_modified),
+                        (Some(a), Some(b)) if a != b
+                    );
+                if etag_mismatch || lm_mismatch {
+                    clear_part_validator(dest_path);
+                    if !force_restart {
+                        force_restart = true;
+                        continue;
+                    }
+                }
+            }
             let cr = resp
                 .headers()
                 .get(CONTENT_RANGE)
@@ -2747,7 +2978,9 @@ fn execute_s3_download(
             }
             (true, resume_from, expected_size.or(range_total))
         } else if status == StatusCode::OK {
-            // Server returned 200 OK (either fresh or ignored Range): truncate `.part` to 0!
+            // Server returned 200 OK (fresh transfer, Range ignored, or If-Range mismatch):
+            // truncate `.part` to 0 cleanly!
+            clear_part_validator(dest_path);
             (false, 0u64, expected_size.or_else(|| resp.content_length()))
         } else {
             return Err(S3DownloadWorkerErr::Failed(format!(
@@ -2755,6 +2988,8 @@ fn execute_s3_download(
                 status.as_u16()
             )));
         };
+
+        write_part_validator(dest_path, &response_validator);
 
         let preparation = if append_mode {
             FilePreparation::Resume {
@@ -2767,11 +3002,31 @@ fn execute_s3_download(
             .map_err(|e| S3DownloadWorkerErr::Failed(format!("打开暂存文件失败: {e}")))?;
 
         let mut reader = resp;
-        let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+        let (chunk_tx, chunk_rx) =
+            std::sync::mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(2);
+        let _reader_thread = thread::spawn(move || {
+            let mut local_buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+            loop {
+                match reader.read(&mut local_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if chunk_tx.send(Ok(local_buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = chunk_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
         let mut written = start_offset;
         let mut window_started = Instant::now();
-        let stream_started = Instant::now();
+        let mut last_chunk_at = Instant::now();
         let mut window_bytes = 0u64;
+        let poll_slice = idle_timeout.min(Duration::from_millis(50));
 
         update_download_progress(downloads_ref, key, |p| {
             p.bytes_downloaded = written;
@@ -2784,15 +3039,25 @@ fn execute_s3_download(
                 drop(file);
                 return Err(S3DownloadWorkerErr::Cancelled);
             }
-            if stream_started.elapsed() > S3_REQUEST_TIMEOUT {
-                return Err(S3DownloadWorkerErr::Failed("下载数据流读取超时".to_owned()));
-            }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| S3DownloadWorkerErr::Failed(format!("读取下载数据流失败: {e}")))?;
-            if n == 0 {
-                break;
-            }
+            let chunk = match chunk_rx.recv_timeout(poll_slice) {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => {
+                    return Err(S3DownloadWorkerErr::Failed(format!(
+                        "读取下载数据流失败: {e}"
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if last_chunk_at.elapsed() > idle_timeout {
+                        return Err(S3DownloadWorkerErr::Failed(
+                            "下载数据流空闲读取超时".to_owned(),
+                        ));
+                    }
+                    continue;
+                }
+            };
+            let n = chunk.len();
+            last_chunk_at = Instant::now();
             if let Some(limit) = expected_size.or(total_bytes) {
                 let next = written.checked_add(n as u64).ok_or_else(|| {
                     S3DownloadWorkerErr::Failed("下载字节数超过允许上限".to_owned())
@@ -2803,7 +3068,7 @@ fn execute_s3_download(
                     )));
                 }
             }
-            file.write_all(&buf[..n])
+            file.write_all(&chunk)
                 .map_err(|e| S3DownloadWorkerErr::Failed(format!("写入暂存文件失败: {e}")))?;
             written += n as u64;
             window_bytes += n as u64;
@@ -2857,6 +3122,7 @@ fn send_s3_get_following_allowlisted_redirects(
     initial_url: &reqwest::Url,
     bucket_hint: Option<&str>,
     resume_from: u64,
+    if_range: Option<&str>,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<reqwest::blocking::Response, S3DownloadWorkerErr> {
     let mut current = initial_url.clone();
@@ -2867,6 +3133,9 @@ fn send_s3_get_following_allowlisted_redirects(
         let mut req = client.get(current.clone());
         if resume_from > 0 {
             req = req.header(RANGE, format!("bytes={resume_from}-"));
+            if let Some(validator) = if_range.filter(|v| !v.is_empty()) {
+                req = req.header(IF_RANGE, validator);
+            }
         }
         let resp = req
             .send()
@@ -7798,5 +8067,259 @@ Baseline: -61.24\n";
             .inspect_local_product(&dir.0, Hyp3Deployment::Basic, "job-ws-1", "product.zip")
             .unwrap_err();
         assert_eq!(inspect_abs_err.code, "HYP3_ZIP_SLIP_BLOCKED");
+    }
+
+    #[test]
+    fn s3_download_uses_idle_read_timeout_refreshes_on_403_and_validates_if_range() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = TempDirGuard::new("s3-idle-403-if-range");
+        let downloads_ref = Arc::new(Mutex::new(HashMap::new()));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        // 1. Active slow-but-steady chunked transfer exceeding `idle_timeout` total wall-clock MUST SUCCEED.
+        let payload = b"0123456789ABCDEF0123456789ABCDEF".to_vec();
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_payload = payload.clone();
+        let slow_server = thread::spawn(move || {
+            if let Ok((mut s, _)) = slow_listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nETag: \"v1-strong\"\r\nConnection: close\r\n\r\n",
+                    slow_payload.len()
+                );
+                let _ = s.write_all(header.as_bytes());
+                let _ = s.flush();
+                // 4 chunks * 80ms = 320ms > 200ms idle_timeout, but each chunk arrives < 200ms!
+                for chunk in slow_payload.chunks(8) {
+                    thread::sleep(Duration::from_millis(80));
+                    let _ = s.write_all(chunk);
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let dest1 = dir.0.join("slow_ok.bin");
+        let key1 = DownloadKey {
+            destination_path: dest1.clone(),
+        };
+        let id1 = DownloadIdentity {
+            deployment: Hyp3Deployment::Basic,
+            job_id: "job-idle".to_owned(),
+            filename: "slow_ok.bin".to_owned(),
+            size: Some(payload.len() as u64),
+            object_url: format!("http://{slow_addr}/slow_ok.bin"),
+            s3_bucket: None,
+            s3_key: None,
+        };
+        let written = execute_s3_download_with_options(
+            &downloads_ref,
+            &key1,
+            &cancel_flag,
+            &dest1,
+            &id1,
+            reqwest::Url::parse(&format!("http://{slow_addr}/slow_ok.bin")).unwrap(),
+            None,
+            Some(payload.len() as u64),
+            ProxyPolicy::Direct,
+            Duration::from_millis(200),
+            None,
+        )
+        .expect("active chunked transfer exceeding idle_timeout total time must succeed");
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(fs::read(&dest1).unwrap(), payload);
+        let _ = slow_server.join();
+
+        // 2. HTTP 403 triggers presigned URL refresh and completes cleanly.
+        let refresh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let refresh_addr = refresh_listener.local_addr().unwrap();
+        let refresh_payload = b"REFRESHED_HYP3_BYTES".to_vec();
+        let refresh_body = refresh_payload.clone();
+        let refresh_server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = refresh_listener.accept() {
+                    let mut req = [0u8; 1024];
+                    let n = s.read(&mut req).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req[..n]);
+                    if req_str.starts_with("GET /expired.bin") {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            refresh_body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.write_all(&refresh_body);
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+        let dest2 = dir.0.join("refreshed.bin");
+        let key2 = DownloadKey {
+            destination_path: dest2.clone(),
+        };
+        let id2 = DownloadIdentity {
+            deployment: Hyp3Deployment::Basic,
+            job_id: "job-403".to_owned(),
+            filename: "refreshed.bin".to_owned(),
+            size: Some(refresh_payload.len() as u64),
+            object_url: format!("http://{refresh_addr}/expired.bin"),
+            s3_bucket: None,
+            s3_key: None,
+        };
+        let fresh_url = reqwest::Url::parse(&format!("http://{refresh_addr}/fresh.bin")).unwrap();
+        let refresher = || Ok((fresh_url.clone(), None));
+        let written2 = execute_s3_download_with_options(
+            &downloads_ref,
+            &key2,
+            &cancel_flag,
+            &dest2,
+            &id2,
+            reqwest::Url::parse(&format!("http://{refresh_addr}/expired.bin")).unwrap(),
+            None,
+            Some(refresh_payload.len() as u64),
+            ProxyPolicy::Direct,
+            Duration::from_secs(5),
+            Some(&refresher),
+        )
+        .expect("HTTP 403 must refresh URL and succeed");
+        assert_eq!(written2, refresh_payload.len() as u64);
+        assert_eq!(fs::read(&dest2).unwrap(), refresh_payload);
+        let _ = refresh_server.join();
+
+        // 3. Resume sends `If-Range` and restarts cleanly when server returns 200 OK on mismatch.
+        let range_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let range_addr = range_listener.local_addr().unwrap();
+        let saw_if_range = Arc::new(AtomicBool::new(false));
+        let saw_if_range_bg = Arc::clone(&saw_if_range);
+        let range_server = thread::spawn(move || {
+            if let Ok((mut s, _)) = range_listener.accept() {
+                let mut req = [0u8; 2048];
+                let n = s.read(&mut req).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
+                if req_str.contains("range: bytes=4-") && req_str.contains("if-range: \"etag-old\"")
+                {
+                    saw_if_range_bg.store(true, Ordering::SeqCst);
+                }
+                let full_body = b"NEW_VERSION_FULL";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nETag: \"etag-new\"\r\nConnection: close\r\n\r\n",
+                    full_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.write_all(full_body);
+                let _ = s.flush();
+            }
+        });
+        let dest3 = dir.0.join("if_range.bin");
+        let key3 = DownloadKey {
+            destination_path: dest3.clone(),
+        };
+        let id3 = DownloadIdentity {
+            deployment: Hyp3Deployment::Basic,
+            job_id: "job-range".to_owned(),
+            filename: "if_range.bin".to_owned(),
+            size: Some(16),
+            object_url: format!("http://{range_addr}/if_range.bin"),
+            s3_bucket: None,
+            s3_key: None,
+        };
+        write_part_identity(&dest3, &id3).unwrap();
+        fs::write(part_path(&dest3), b"OLD_").unwrap();
+        write_part_validator(
+            &dest3,
+            &PartRangeValidator {
+                etag: Some("\"etag-old\"".to_owned()),
+                last_modified: None,
+            },
+        );
+        let written3 = execute_s3_download_with_options(
+            &downloads_ref,
+            &key3,
+            &cancel_flag,
+            &dest3,
+            &id3,
+            reqwest::Url::parse(&format!("http://{range_addr}/if_range.bin")).unwrap(),
+            None,
+            Some(16),
+            ProxyPolicy::Direct,
+            Duration::from_secs(5),
+            None,
+        )
+        .expect("If-Range mismatch 200 OK restart must succeed");
+        assert!(
+            saw_if_range.load(Ordering::SeqCst),
+            "resume request must include both Range and If-Range headers"
+        );
+        assert_eq!(written3, 16);
+        assert_eq!(fs::read(&dest3).unwrap(), b"NEW_VERSION_FULL");
+        let _ = range_server.join();
+
+        // 4. HTTP 401 Unauthorized also triggers presigned URL refresh and succeeds.
+        let unauth_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unauth_addr = unauth_listener.local_addr().unwrap();
+        let unauth_payload = b"REFRESHED_AFTER_401".to_vec();
+        let unauth_body = unauth_payload.clone();
+        let unauth_server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = unauth_listener.accept() {
+                    let mut req = [0u8; 1024];
+                    let n = s.read(&mut req).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req[..n]);
+                    if req_str.starts_with("GET /stale_401.bin") {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            unauth_body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.write_all(&unauth_body);
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+        let dest4 = dir.0.join("refreshed_401.bin");
+        let key4 = DownloadKey {
+            destination_path: dest4.clone(),
+        };
+        let id4 = DownloadIdentity {
+            deployment: Hyp3Deployment::Basic,
+            job_id: "job-401".to_owned(),
+            filename: "refreshed_401.bin".to_owned(),
+            size: Some(unauth_payload.len() as u64),
+            object_url: format!("http://{unauth_addr}/stale_401.bin"),
+            s3_bucket: None,
+            s3_key: None,
+        };
+        let fresh_401_url =
+            reqwest::Url::parse(&format!("http://{unauth_addr}/fresh_401.bin")).unwrap();
+        let refresher_401 = || Ok((fresh_401_url.clone(), None));
+        let written4 = execute_s3_download_with_options(
+            &downloads_ref,
+            &key4,
+            &cancel_flag,
+            &dest4,
+            &id4,
+            reqwest::Url::parse(&format!("http://{unauth_addr}/stale_401.bin")).unwrap(),
+            None,
+            Some(unauth_payload.len() as u64),
+            ProxyPolicy::Direct,
+            Duration::from_secs(5),
+            Some(&refresher_401),
+        )
+        .expect("HTTP 401 must refresh URL and succeed");
+        assert_eq!(written4, unauth_payload.len() as u64);
+        assert_eq!(fs::read(&dest4).unwrap(), unauth_payload);
+        let _ = unauth_server.join();
     }
 }

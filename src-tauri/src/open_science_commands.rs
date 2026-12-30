@@ -25,7 +25,7 @@ use crate::error::ShellError;
 const DOWNLOAD_USER_AGENT: &str = concat!("EOStage/", env!("CARGO_PKG_VERSION"));
 const MAX_DOWNLOAD_REDIRECT_HOPS: usize = 5;
 const MAX_OPEN_SCIENCE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
-const DEFAULT_OPEN_SCIENCE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_OPEN_SCIENCE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_FILENAME_BYTES: usize = 180;
@@ -362,6 +362,39 @@ fn is_public_ip(ip: IpAddr) -> bool {
     insar_provider::declarative_catalog::security::is_public_ip(ip)
 }
 
+fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    insar_provider::declarative_catalog::security::is_tun_fake_ip(ip)
+}
+
+fn validate_resolved_addrs_for_hop(
+    url: &reqwest::Url,
+    host: &str,
+    resolved: &[SocketAddr],
+) -> Result<(), ShellError> {
+    if resolved.is_empty() {
+        return Err(open_science_err(
+            "OPEN_SCIENCE_UPSTREAM_ERROR",
+            "open_science.upstream_error",
+            format!("DNS resolution returned no addresses for '{host}'"),
+        ));
+    }
+    let is_literal_ip = host.parse::<IpAddr>().is_ok();
+    let allow_tun_fake_ip = !is_literal_ip && url.scheme() == "https";
+    for addr in resolved {
+        if !(is_public_ip(addr.ip()) || (allow_tun_fake_ip && is_tun_fake_ip(addr.ip()))) {
+            return Err(open_science_err(
+                "OPEN_SCIENCE_BLOCKED_URL",
+                "open_science.blocked_url",
+                format!(
+                    "resolved IP '{}' for host '{host}' is not publicly routable",
+                    addr.ip()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn is_loopback_url(url: &reqwest::Url) -> bool {
     let Some(raw_host) = url.host_str() else {
         return false;
@@ -500,7 +533,7 @@ fn ensure_confined_download_dir(workspace_root: &Path) -> Result<PathBuf, ShellE
 #[derive(Debug, Clone)]
 struct DownloadLimits {
     max_bytes: u64,
-    total_timeout: Duration,
+    idle_timeout: Duration,
     allow_loopback: bool,
 }
 
@@ -508,16 +541,106 @@ impl Default for DownloadLimits {
     fn default() -> Self {
         Self {
             max_bytes: MAX_OPEN_SCIENCE_DOWNLOAD_BYTES,
-            total_timeout: DEFAULT_OPEN_SCIENCE_DOWNLOAD_TIMEOUT,
+            idle_timeout: DEFAULT_OPEN_SCIENCE_IDLE_TIMEOUT,
             allow_loopback: false,
         }
     }
 }
 
+const OPEN_SCIENCE_TRUSTED_PROXY_HOSTS: &[&str] = &[
+    "zenodo.org",
+    "figshare.com",
+    "osf.io",
+    "pangaea.de",
+    "datadryad.org",
+    "dataverse.harvard.edu",
+    "ess-dive.lbl.gov",
+];
+
+const OPEN_SCIENCE_TRUSTED_STORAGE_SUFFIXES: &[&str] =
+    &["cloudfront.net", "digitaloceanspaces.com"];
+
+fn host_matches_domain_or_subdomain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len() + 1
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+fn host_is_strict_subdomain(host: &str, suffix: &str) -> bool {
+    host.len() > suffix.len() + 1
+        && host.ends_with(suffix)
+        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+}
+
+fn is_valid_aws_region_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.contains('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && label
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && label
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// Strictly match public AWS S3 object storage endpoints while excluding VPC
+/// interface endpoints (`.vpce.`) and arbitrary EC2/ELB/API hosts under `amazonaws.com`.
+fn is_trusted_aws_s3_host(host: &str) -> bool {
+    if host.contains(".vpce.") {
+        return false;
+    }
+    let Some(prefix) = host.strip_suffix(".amazonaws.com") else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    let labels: Vec<&str> = prefix.split('.').collect();
+    if labels.iter().any(|l| l.is_empty()) {
+        return false;
+    }
+    match labels.as_slice() {
+        ["s3"] | ["s3-accelerate"] => true,
+        [.., "s3"] | [.., "s3-accelerate"] => labels.len() >= 2,
+        ["s3", region] => is_valid_aws_region_label(region),
+        [.., "s3", region] => labels.len() >= 3 && is_valid_aws_region_label(region),
+        [.., s3_region] => s3_region
+            .strip_prefix("s3-")
+            .is_some_and(is_valid_aws_region_label),
+        [] => false,
+    }
+}
+
+fn is_trusted_open_science_proxy_host(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    OPEN_SCIENCE_TRUSTED_PROXY_HOSTS
+        .iter()
+        .any(|domain| host_matches_domain_or_subdomain(&host, domain))
+        || is_trusted_aws_s3_host(&host)
+        || OPEN_SCIENCE_TRUSTED_STORAGE_SUFFIXES
+            .iter()
+            .any(|suffix| host_is_strict_subdomain(&host, suffix))
+}
+
 fn build_hop_client(
     url: &reqwest::Url,
     proxy_policy: ProxyPolicy,
-    remaining_timeout: Duration,
+    idle_timeout: Duration,
     allow_loopback: bool,
 ) -> Result<
     (
@@ -526,9 +649,40 @@ fn build_hop_client(
     ),
     ShellError,
 > {
+    build_hop_client_with_resolvers(
+        url,
+        proxy_policy,
+        idle_timeout,
+        allow_loopback,
+        &crate::app_update::resolve_effective_system_proxy_url,
+        &|host, port| (host, port).to_socket_addrs().map(|it| it.collect()),
+    )
+}
+
+type SystemProxyLookupFn = dyn Fn(&str, &str, u16) -> Result<Option<String>, String>;
+type DnsLookupFn = dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>;
+
+fn build_hop_client_with_resolvers(
+    url: &reqwest::Url,
+    proxy_policy: ProxyPolicy,
+    idle_timeout: Duration,
+    allow_loopback: bool,
+    system_proxy_lookup: &SystemProxyLookupFn,
+    dns_lookup: &DnsLookupFn,
+) -> Result<
+    (
+        reqwest::blocking::Client,
+        Option<insar_download::IpPinnedConnectProxyGuard>,
+    ),
+    ShellError,
+> {
+    // Explicitly set `.timeout(idle_timeout)` on `reqwest::blocking::Client::builder()`
+    // (which in reqwest 0.12 applies to `send()` and each individual `Response::read()` call,
+    // overriding the default 30s timeout that would otherwise undercut our 45s `idle_timeout`
+    // or stall fast unit-test reader threads).
     let builder = reqwest::blocking::Client::builder()
-        .timeout(remaining_timeout)
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT.min(remaining_timeout))
+        .timeout(idle_timeout)
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT.min(idle_timeout.max(Duration::from_secs(1))))
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(DOWNLOAD_USER_AGENT);
@@ -541,7 +695,7 @@ fn build_hop_client(
                 "URL missing host",
             )
         })?;
-        // Strip brackets for IPv6 literals so `to_socket_addrs` and `resolve_to_addrs`
+        // Strip brackets for IPv6 literals so DNS lookup and `resolve_to_addrs`
         // handle both domain names and IPv6 literals cleanly.
         let host = raw_host
             .strip_prefix('[')
@@ -549,54 +703,81 @@ fn build_hop_client(
             .unwrap_or(raw_host);
         let port = url.port_or_known_default().unwrap_or(443);
 
-        // Always resolve and validate public IPs fail-closed across Direct,
-        // System, and Manual proxy policies so direct/NO_PROXY fallbacks and
-        // upstream HTTP proxies cannot bypass SSRF IP pinning.
-        let resolved: Vec<SocketAddr> = (host, port)
-            .to_socket_addrs()
-            .map_err(|err| {
+        // Resolve active proxy uniformly across Direct, Manual, and OS System proxy
+        // (including Windows Registry / macOS SCDynamicStore, never silently falling back
+        // to an unpinned reqwest system proxy).
+        let active_proxy: Option<String> = match proxy_policy {
+            ProxyPolicy::Direct => None,
+            ProxyPolicy::Manual(manual) => Some(manual.url().to_owned()),
+            ProxyPolicy::System => {
+                system_proxy_lookup(url.scheme(), host, port).map_err(|err| {
+                    open_science_err(
+                        "OPEN_SCIENCE_BLOCKED_URL",
+                        "open_science.blocked_url",
+                        format!("invalid system proxy configuration: {err}"),
+                    )
+                })?
+            }
+        };
+
+        if let Some(upstream_proxy) = active_proxy {
+            // Tier 1 (trusted open-science & S3/CDN HTTPS:443 hosts):
+            // Skip local DNS and IpPinnedConnectProxyGuard, sending domain CONNECT
+            // directly to the upstream proxy so ISP/GFW DNS poisoning (sinkhole IPs or
+            // loopback/0.0.0.0), TUN Fake-IP, proxy-only networks, and LAN/https proxies
+            // cannot stall or break official science downloads.
+            if is_trusted_open_science_proxy_host(url) {
+                let proxy = reqwest::Proxy::all(&upstream_proxy).map_err(|err| {
+                    open_science_err(
+                        "OPEN_SCIENCE_BLOCKED_URL",
+                        "open_science.blocked_url",
+                        format!("invalid proxy URL: {err}"),
+                    )
+                })?;
+                let client = builder.no_proxy().proxy(proxy).build().map_err(|err| {
+                    open_science_err(
+                        "OPEN_SCIENCE_UPSTREAM_ERROR",
+                        "open_science.upstream_error",
+                        format!("failed to build download HTTP client: {err}"),
+                    )
+                })?;
+                return Ok((client, None));
+            }
+
+            // Tier 2 (non-allowlisted third-party hosts under an active proxy):
+            // Require local DNS to resolve strictly to pure public non-TUN IPs and
+            // enforce IP pinning via `IpPinnedConnectProxyGuard`, failing closed with
+            // `OPEN_SCIENCE_BLOCKED_URL` on DNS failure, non-public/TUN IPs, or unpinnable proxy.
+            let addrs = dns_lookup(host, port).map_err(|err| {
                 open_science_err(
-                    "OPEN_SCIENCE_UPSTREAM_ERROR",
-                    "open_science.upstream_error",
-                    format!("DNS resolution failed for '{host}': {err}"),
+                    "OPEN_SCIENCE_BLOCKED_URL",
+                    "open_science.blocked_url",
+                    format!(
+                        "DNS resolution failed for non-allowlisted proxied host '{host}': {err}"
+                    ),
                 )
-            })?
-            .collect();
-        if resolved.is_empty() {
-            return Err(open_science_err(
-                "OPEN_SCIENCE_UPSTREAM_ERROR",
-                "open_science.upstream_error",
-                format!("DNS resolution returned no addresses for '{host}'"),
-            ));
-        }
-        for addr in &resolved {
-            if !is_public_ip(addr.ip()) {
+            })?;
+            if addrs.is_empty() || addrs.iter().any(|a| !is_public_ip(a.ip())) {
                 return Err(open_science_err(
                     "OPEN_SCIENCE_BLOCKED_URL",
                     "open_science.blocked_url",
                     format!(
-                        "resolved IP '{}' for host '{host}' is not publicly routable",
-                        addr.ip()
+                        "non-allowlisted proxied host '{host}' resolved to non-public or empty IPs"
                     ),
                 ));
             }
-        }
-
-        if let Some(upstream_proxy) =
-            insar_download::resolve_effective_http_proxy_for_url(proxy_policy, url)
-        {
             let (guard, local_proxy_url) = insar_download::IpPinnedConnectProxyGuard::spawn(
                 &upstream_proxy,
                 host,
                 port,
-                &resolved,
-                remaining_timeout.as_secs().max(5),
+                &addrs,
+                idle_timeout.as_secs().max(5),
             )
             .map_err(|err| {
                 open_science_err(
                     "OPEN_SCIENCE_BLOCKED_URL",
                     "open_science.blocked_url",
-                    format!("failed to pin upstream proxy connection: {err}"),
+                    format!("failed to pin upstream proxy connection for '{host}': {err}"),
                 )
             })?;
             let proxy = reqwest::Proxy::all(&local_proxy_url).map_err(|err| {
@@ -606,7 +787,7 @@ fn build_hop_client(
                     format!("failed to configure pinned proxy client: {err}"),
                 )
             })?;
-            let client = builder.proxy(proxy).build().map_err(|err| {
+            let client = builder.no_proxy().proxy(proxy).build().map_err(|err| {
                 open_science_err(
                     "OPEN_SCIENCE_UPSTREAM_ERROR",
                     "open_science.upstream_error",
@@ -616,17 +797,31 @@ fn build_hop_client(
             return Ok((client, Some(guard)));
         }
 
-        let client = builder
-            .resolve_to_addrs(host, &resolved)
-            .no_proxy()
-            .build()
-            .map_err(|err| {
-                open_science_err(
-                    "OPEN_SCIENCE_UPSTREAM_ERROR",
-                    "open_science.upstream_error",
-                    format!("failed to build download HTTP client: {err}"),
-                )
-            })?;
+        // Direct route (`ProxyPolicy::Direct`, or `ProxyPolicy::System` with no active proxy):
+        // resolve & validate local DNS fail-closed, pin public IPs (never pin TUN Fake-IP),
+        // and explicitly disable reqwest implicit proxy lookup via `.no_proxy()`.
+        let resolved: Vec<SocketAddr> = dns_lookup(host, port).map_err(|err| {
+            open_science_err(
+                "OPEN_SCIENCE_UPSTREAM_ERROR",
+                "open_science.upstream_error",
+                format!("DNS resolution failed for '{host}': {err}"),
+            )
+        })?;
+        validate_resolved_addrs_for_hop(url, host, &resolved)?;
+
+        let has_tun_fake_ip = resolved.iter().any(|a| is_tun_fake_ip(a.ip()));
+        let direct_builder = if has_tun_fake_ip {
+            builder.no_proxy()
+        } else {
+            builder.resolve_to_addrs(host, &resolved).no_proxy()
+        };
+        let client = direct_builder.build().map_err(|err| {
+            open_science_err(
+                "OPEN_SCIENCE_UPSTREAM_ERROR",
+                "open_science.upstream_error",
+                format!("failed to build download HTTP client: {err}"),
+            )
+        })?;
         return Ok((client, None));
     }
 
@@ -814,21 +1009,15 @@ fn download_open_science_file_core(
         ));
     }
 
-    let started = Instant::now();
     let mut response = None;
     let mut _active_proxy_guard: Option<insar_download::IpPinnedConnectProxyGuard> = None;
     for hop in 0..=MAX_DOWNLOAD_REDIRECT_HOPS {
-        let elapsed = started.elapsed();
-        if elapsed >= limits.total_timeout {
-            return Err(open_science_err(
-                "OPEN_SCIENCE_DOWNLOAD_TIMEOUT",
-                "open_science.upstream_error",
-                "download timed out before receiving response",
-            ));
-        }
-        let remaining = limits.total_timeout.saturating_sub(elapsed);
-        let (client, hop_proxy_guard) =
-            build_hop_client(&current_url, proxy_policy, remaining, limits.allow_loopback)?;
+        let (client, hop_proxy_guard) = build_hop_client(
+            &current_url,
+            proxy_policy,
+            limits.idle_timeout,
+            limits.allow_loopback,
+        )?;
         _active_proxy_guard = hop_proxy_guard;
         let resp = client.get(current_url.clone()).send().map_err(|err| {
             open_science_err(
@@ -940,26 +1129,60 @@ fn download_open_science_file_core(
             None
         };
         let mut total_bytes: u64 = 0;
-        let mut buf = [0u8; STREAM_CHUNK_BYTES];
+        let (chunk_tx, chunk_rx) =
+            std::sync::mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(2);
+        let _reader_thread = std::thread::spawn(move || {
+            let mut local_buf = vec![0u8; STREAM_CHUNK_BYTES];
+            loop {
+                match resp.read(&mut local_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if chunk_tx.send(Ok(local_buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = chunk_tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+        let mut last_chunk_at = Instant::now();
+        let poll_slice = limits.idle_timeout.min(Duration::from_millis(50));
 
         loop {
-            if started.elapsed() > limits.total_timeout {
-                return Err(open_science_err(
-                    "OPEN_SCIENCE_DOWNLOAD_TIMEOUT",
-                    "open_science.upstream_error",
-                    "download exceeded maximum transfer timeout",
-                ));
-            }
-            let n = resp.read(&mut buf).map_err(|err| {
-                open_science_err(
-                    "OPEN_SCIENCE_UPSTREAM_ERROR",
-                    "open_science.upstream_error",
-                    format!("error reading download stream: {err}"),
-                )
-            })?;
-            if n == 0 {
-                break;
-            }
+            let chunk = match chunk_rx.recv_timeout(poll_slice) {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(err)) => {
+                    return Err(if err.kind() == std::io::ErrorKind::TimedOut {
+                        open_science_err(
+                            "OPEN_SCIENCE_DOWNLOAD_TIMEOUT",
+                            "open_science.upstream_error",
+                            format!("download stream idle read timeout: {err}"),
+                        )
+                    } else {
+                        open_science_err(
+                            "OPEN_SCIENCE_UPSTREAM_ERROR",
+                            "open_science.upstream_error",
+                            format!("error reading download stream: {err}"),
+                        )
+                    });
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if last_chunk_at.elapsed() > limits.idle_timeout {
+                        return Err(open_science_err(
+                            "OPEN_SCIENCE_DOWNLOAD_TIMEOUT",
+                            "open_science.upstream_error",
+                            "download stream stalled past idle timeout",
+                        ));
+                    }
+                    continue;
+                }
+            };
+            let n = chunk.len();
+            last_chunk_at = Instant::now();
             total_bytes = total_bytes.checked_add(n as u64).ok_or_else(|| {
                 open_science_err(
                     "OPEN_SCIENCE_FILE_TOO_LARGE",
@@ -977,17 +1200,16 @@ fn download_open_science_file_core(
                     ),
                 ));
             }
-            let chunk = &buf[..n];
-            writer.write_all(chunk).map_err(|err| {
+            writer.write_all(&chunk).map_err(|err| {
                 open_science_err(
                     "OPEN_SCIENCE_IO_ERROR",
                     "open_science.invalid_request",
                     format!("failed writing download chunk: {err}"),
                 )
             })?;
-            sha256.update(chunk);
+            sha256.update(&chunk);
             if let Some(ref mut md5_hasher) = md5 {
-                md5_hasher.update(chunk);
+                md5_hasher.update(&chunk);
             }
         }
 
@@ -1495,7 +1717,7 @@ mod tests {
 
         let limits = DownloadLimits {
             max_bytes: 1024 * 1024,
-            total_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(10),
             allow_loopback: true,
         };
 
@@ -1569,7 +1791,7 @@ mod tests {
         let (url4, h4) = spawn_http_once(make_ok_resp(payload));
         let tiny_limits = DownloadLimits {
             max_bytes: 12,
-            total_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(10),
             allow_loopback: true,
         };
         let err4 = download_open_science_file_core(
@@ -1708,7 +1930,9 @@ mod tests {
         ));
 
         // Unresolvable host MUST fail closed even under ProxyPolicy::System
-        // (no silent IP-pinning bypass on DNS failure).
+        // (OPEN_SCIENCE_UPSTREAM_ERROR when no OS system proxy is active;
+        // OPEN_SCIENCE_BLOCKED_URL when an OS system proxy is active and the
+        // unknown host is rejected by the proxy allowlist).
         let scheme = "https";
         let unresolvable =
             reqwest::Url::parse(&format!("{scheme}://nonexistent.invalid/data.tif")).unwrap();
@@ -1719,7 +1943,22 @@ mod tests {
             false,
         )
         .expect_err("System proxy must fail closed when DNS fails");
-        assert_eq!(err_sys.code, "OPEN_SCIENCE_UPSTREAM_ERROR");
+        assert!(
+            matches!(
+                err_sys.code.as_str(),
+                "OPEN_SCIENCE_UPSTREAM_ERROR" | "OPEN_SCIENCE_BLOCKED_URL"
+            ),
+            "unexpected error code for unresolvable host under System proxy: {}",
+            err_sys.code
+        );
+        let err_direct = build_hop_client(
+            &unresolvable,
+            ProxyPolicy::Direct,
+            Duration::from_secs(5),
+            false,
+        )
+        .expect_err("Direct policy must fail closed when DNS fails");
+        assert_eq!(err_direct.code, "OPEN_SCIENCE_UPSTREAM_ERROR");
 
         // Manual proxy with private non-loopback proxy host fails closed via
         // IpPinnedConnectProxyGuard.
@@ -1767,7 +2006,7 @@ mod tests {
 
         let limits = DownloadLimits {
             max_bytes: 1024 * 1024,
-            total_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(10),
             allow_loopback: true,
         };
 
@@ -1888,7 +2127,7 @@ mod tests {
 
         let limits = DownloadLimits {
             max_bytes: 1024 * 1024,
-            total_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(10),
             allow_loopback: true,
         };
 
@@ -1947,5 +2186,240 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn open_science_allows_tun_fake_ip_for_https_domains_blocks_literals_and_uses_idle_timeout() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let domain_url = reqwest::Url::parse("https://zenodo.org/records/1/files/a.tif").unwrap();
+        let tun_addr = SocketAddr::from(([198, 18, 0, 42], 443));
+        assert!(
+            validate_resolved_addrs_for_hop(&domain_url, "zenodo.org", &[tun_addr]).is_ok(),
+            "TUN Fake-IP 198.18.0.0/15 must be allowed for validated HTTPS domain names"
+        );
+
+        let literal_tun_url = reqwest::Url::parse("https://198.18.0.42/files/a.tif").unwrap();
+        let err_lit = validate_resolved_addrs_for_hop(&literal_tun_url, "198.18.0.42", &[tun_addr])
+            .expect_err("literal 198.18.0.0/15 URL must remain blocked");
+        assert_eq!(err_lit.code, "OPEN_SCIENCE_BLOCKED_URL");
+
+        let loopback_addr = SocketAddr::from(([127, 0, 0, 1], 443));
+        let err_priv = validate_resolved_addrs_for_hop(&domain_url, "zenodo.org", &[loopback_addr])
+            .expect_err("loopback/private resolved IP must remain blocked");
+        assert_eq!(err_priv.code, "OPEN_SCIENCE_BLOCKED_URL");
+
+        // Slow-but-steady streaming exceeding idle_timeout total time must succeed.
+        let ws =
+            std::env::temp_dir().join(format!("eostage_open_science_idle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(&ws).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 24\r\nConnection: close\r\n\r\n",
+                );
+                let _ = s.flush();
+                for chunk in [b"ABCDEF", b"GHIJKL", b"MNOPQR", b"STUVWX"] {
+                    thread::sleep(Duration::from_millis(80));
+                    let _ = s.write_all(chunk);
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let limits = DownloadLimits {
+            max_bytes: 1024 * 1024,
+            idle_timeout: Duration::from_millis(200),
+            allow_loopback: true,
+        };
+        let res = download_open_science_file_core(
+            &OpenScienceDownloadFileRequest {
+                download_url: format!("http://{addr}/slow.bin"),
+                filename: "slow.bin".into(),
+                checksum: None,
+                expected_size_bytes: Some(24),
+                workspace_id: None,
+                dataset_id: None,
+            },
+            "ws-idle",
+            &ws,
+            ProxyPolicy::Direct,
+            &limits,
+        )
+        .expect("steady chunked download exceeding idle_timeout total time must succeed");
+        server.join().unwrap();
+        assert_eq!(res.bytes_written, 24);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn open_science_proxy_routing_enforces_local_dns_screen_and_trusted_allowlist() {
+        let zenodo = reqwest::Url::parse("https://zenodo.org/records/1/files/a.tif").unwrap();
+        let s3 = reqwest::Url::parse("https://my-bucket.s3.us-west-2.amazonaws.com/a.tif").unwrap();
+        let unknown = reqwest::Url::parse("https://evil.example.com/a.tif").unwrap();
+        let nip_io = reqwest::Url::parse("https://127.0.0.1.nip.io/a.tif").unwrap();
+        let lan_proxy =
+            ProxyPolicy::Manual(insar_core::ManualProxy::new("192.168.1.2", 7890).unwrap());
+
+        let no_sys_proxy =
+            |_: &str, _: &str, _: u16| -> Result<Option<String>, String> { Ok(None) };
+        let os_sys_proxy = |_: &str, _: &str, _: u16| -> Result<Option<String>, String> {
+            Ok(Some("http://192.168.1.2:7890".to_owned()))
+        };
+        let dns_unavailable = |_: &str, _: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Err(std::io::Error::other("proxy-only network"))
+        };
+        let dns_tun = |_: &str, port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Ok(vec![SocketAddr::from(([198, 18, 0, 99], port))])
+        };
+        let dns_loopback = |_: &str, port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+        };
+
+        // 1. OS System proxy + unreachable local DNS (PIT-006) succeeds for trusted open-science & storage hosts
+        assert!(build_hop_client_with_resolvers(
+            &zenodo,
+            ProxyPolicy::System,
+            Duration::from_secs(5),
+            false,
+            &os_sys_proxy,
+            &dns_unavailable,
+        )
+        .is_ok());
+        assert!(build_hop_client_with_resolvers(
+            &s3,
+            ProxyPolicy::System,
+            Duration::from_secs(5),
+            false,
+            &os_sys_proxy,
+            &dns_tun,
+        )
+        .is_ok());
+
+        // 2. LAN ManualProxy + TUN Fake-IP succeeds for trusted zenodo.org
+        assert!(build_hop_client_with_resolvers(
+            &zenodo,
+            lan_proxy,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_tun,
+        )
+        .is_ok());
+
+        // 3. Unknown host under unpinnable LAN ManualProxy MUST fail closed
+        let err_unknown = build_hop_client_with_resolvers(
+            &unknown,
+            lan_proxy,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_unavailable,
+        )
+        .expect_err("unknown host under unpinned proxy must be blocked");
+        assert_eq!(err_unknown.code, "OPEN_SCIENCE_BLOCKED_URL");
+
+        // 4. Local DNS returning loopback/private IP MUST fail closed even under active proxy
+        let err_nip = build_hop_client_with_resolvers(
+            &nip_io,
+            lan_proxy,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_loopback,
+        )
+        .expect_err("domain resolving to 127.0.0.1 must be blocked even under proxy");
+        assert_eq!(err_nip.code, "OPEN_SCIENCE_BLOCKED_URL");
+
+        // 5. Direct route (System with no active proxy) + TUN Fake-IP succeeds without pinning Fake-IP
+        assert!(build_hop_client_with_resolvers(
+            &zenodo,
+            ProxyPolicy::System,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_tun,
+        )
+        .is_ok());
+
+        // 6. PIT-006: under 127.0.0.1:7890 proxy with poisoned local DNS (loopback OR public sinkhole IP),
+        //    trusted zenodo.org MUST bypass local DNS & IpPinnedConnectProxyGuard (guard.is_none()) so
+        //    the upstream proxy receives the real domain name in CONNECT.
+        let local_clash =
+            ProxyPolicy::Manual(insar_core::ManualProxy::new("127.0.0.1", 7890).unwrap());
+        let dns_sinkhole = |_: &str, port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Ok(vec![SocketAddr::from(([31, 13, 66, 1], port))])
+        };
+        let (_c1, g1) = build_hop_client_with_resolvers(
+            &zenodo,
+            local_clash,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_loopback,
+        )
+        .expect(
+            "trusted zenodo.org under 127.0.0.1:7890 proxy must tolerate loopback-poisoned DNS",
+        );
+        assert!(
+            g1.is_none(),
+            "trusted zenodo.org under proxy must use domain CONNECT (guard.is_none())"
+        );
+        let (_c2, g2) = build_hop_client_with_resolvers(
+            &zenodo,
+            local_clash,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_sinkhole,
+        )
+        .expect(
+            "trusted zenodo.org under 127.0.0.1:7890 proxy must tolerate sinkhole-poisoned DNS",
+        );
+        assert!(
+            g2.is_none(),
+            "trusted zenodo.org under proxy must not pin sinkhole IP via IpPinnedConnectProxyGuard"
+        );
+
+        // 7. Strict S3 & HTTPS:443 allowlist checks: `.vpce.amazonaws.com`, non-S3 AWS hosts, and non-443 MUST NOT match
+        assert!(is_trusted_open_science_proxy_host(&s3));
+        assert!(is_trusted_open_science_proxy_host(
+            &reqwest::Url::parse("https://s3.amazonaws.com/bucket/key.tif").unwrap()
+        ));
+        assert!(is_trusted_open_science_proxy_host(
+            &reqwest::Url::parse("https://bucket.s3-accelerate.amazonaws.com/key.tif").unwrap()
+        ));
+        assert!(is_trusted_open_science_proxy_host(
+            &reqwest::Url::parse("https://bucket.s3-us-west-2.amazonaws.com/key.tif").unwrap()
+        ));
+        let vpce = reqwest::Url::parse(
+            "https://vpce-0123456789abcdef-abc.s3.us-east-1.vpce.amazonaws.com/key.tif",
+        )
+        .unwrap();
+        assert!(
+            !is_trusted_open_science_proxy_host(&vpce),
+            ".vpce.amazonaws.com must NOT be admitted by open-science proxy allowlist"
+        );
+        assert!(
+            !is_trusted_open_science_proxy_host(
+                &reqwest::Url::parse("https://ec2-10-0-0-1.compute-1.amazonaws.com/key.tif")
+                    .unwrap()
+            ),
+            "non-S3 amazonaws.com host must NOT be admitted"
+        );
+        assert!(
+            !is_trusted_open_science_proxy_host(
+                &reqwest::Url::parse("https://zenodo.org:8443/records/1/files/a.tif").unwrap()
+            ),
+            "non-443 port must NOT be admitted by open-science proxy allowlist"
+        );
     }
 }

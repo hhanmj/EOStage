@@ -15,8 +15,10 @@ use insar_application_service::ExternalDownloadControlSignal;
 #[derive(Debug)]
 pub struct XyzTileControl {
     paused: AtomicBool,
+    resumed_since_pause: AtomicBool,
     cancelled: AtomicBool,
     deleted: AtomicBool,
+    exiting: AtomicBool,
     rearm_pending: AtomicBool,
     wake_lock: Mutex<()>,
     wake_cv: Condvar,
@@ -38,8 +40,10 @@ impl XyzTileControl {
     pub fn new() -> Self {
         Self {
             paused: AtomicBool::new(false),
+            resumed_since_pause: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             deleted: AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
             rearm_pending: AtomicBool::new(false),
             wake_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
@@ -52,6 +56,11 @@ impl XyzTileControl {
     }
 
     #[inline]
+    pub fn was_resumed_since_pause(&self) -> bool {
+        self.resumed_since_pause.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire) || self.deleted.load(Ordering::Acquire)
     }
@@ -59,6 +68,20 @@ impl XyzTileControl {
     #[inline]
     pub fn is_deleted(&self) -> bool {
         self.deleted.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_exiting(&self) -> bool {
+        self.exiting.load(Ordering::Acquire)
+    }
+
+    pub fn mark_exiting(&self) {
+        self.exiting.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_rearm_pending(&self) -> bool {
+        self.rearm_pending.load(Ordering::Acquire)
     }
 
     pub fn schedule_rearm(&self) {
@@ -70,12 +93,14 @@ impl XyzTileControl {
     }
 
     pub fn request_pause(&self) {
+        self.resumed_since_pause.store(false, Ordering::Release);
         self.paused.store(true, Ordering::Release);
         let _guard = self.wake_lock.lock();
         self.wake_cv.notify_all();
     }
 
     pub fn request_resume(&self) {
+        self.resumed_since_pause.store(true, Ordering::Release);
         self.paused.store(false, Ordering::Release);
         let _guard = self.wake_lock.lock();
         self.wake_cv.notify_all();
@@ -255,11 +280,52 @@ impl XyzTileTaskRegistry {
         true
     }
 
+    /// Atomically mark a registered task as exiting its pipeline loop so any
+    /// concurrent `request_resume_or_schedule_rearm` during post-pipeline
+    /// teardown schedules a fresh coordinator re-arm instead of returning
+    /// `Resumed` against an already-exiting worker.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn mark_exiting(&self, task_id: &str, generation: u64) {
+        let _ = self.mark_exiting_for_outcome(task_id, generation, false);
+    }
+
+    /// Atomically mark a registered task as exiting under `entries.lock()`.
+    /// When `exited_paused` is true (worker exited via `WorkerRunOutcome::Paused`),
+    /// if a concurrent `Resume` already cleared `paused` (`!is_paused() && was_resumed_since_pause()`)
+    /// before `mark_exiting` was observed, schedule a fresh coordinator re-arm so
+    /// the resumed task is never overwritten back to `Paused`. Returns `true` if
+    /// re-arm is pending.
+    pub fn mark_exiting_for_outcome(
+        &self,
+        task_id: &str,
+        generation: u64,
+        exited_paused: bool,
+    ) -> bool {
+        let guard = match self.entries.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(entry) = guard.get(task_id) {
+            if entry.generation == generation {
+                entry.control.mark_exiting();
+                if exited_paused
+                    && !entry.control.is_cancelled()
+                    && !entry.control.is_paused()
+                    && entry.control.was_resumed_since_pause()
+                {
+                    entry.control.schedule_rearm();
+                }
+                return entry.control.is_rearm_pending();
+            }
+        }
+        false
+    }
+
     /// Atomically decide whether a Resume/Retry request should wake an active
-    /// worker (`Resumed`), queue a fresh coordinator spawn after a cancelled
-    /// worker finishes draining (`ScheduledAfterExit`), or spawn immediately
-    /// (`SpawnNow`). Serialized under `entries` so it never races with
-    /// `mark_finished`.
+    /// worker (`Resumed`), queue a fresh coordinator spawn after a cancelled or
+    /// exiting worker finishes draining (`ScheduledAfterExit`), or spawn
+    /// immediately (`SpawnNow`). Serialized under `entries` so it never races
+    /// with `mark_exiting` or `mark_finished`.
     pub fn request_resume_or_schedule_rearm(&self, task_id: &str) -> ResumeOrRearmAction {
         let guard = match self.entries.lock() {
             Ok(g) => g,
@@ -268,7 +334,7 @@ impl XyzTileTaskRegistry {
         let Some(entry) = guard.get(task_id) else {
             return ResumeOrRearmAction::SpawnNow;
         };
-        if entry.control.is_cancelled() {
+        if entry.control.is_cancelled() || entry.control.is_exiting() {
             entry.control.schedule_rearm();
             ResumeOrRearmAction::ScheduledAfterExit
         } else {

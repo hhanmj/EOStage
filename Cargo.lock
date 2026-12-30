@@ -2376,11 +2376,13 @@ name = "insar-agent-mcp"
 version = "0.2.0"
 dependencies = [
  "insar-agent-model",
+ "libc",
  "rmcp",
  "serde",
  "serde_json",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

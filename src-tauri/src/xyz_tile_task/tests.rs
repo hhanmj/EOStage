@@ -2380,3 +2380,273 @@ fn try_build_agent_xyz_tile_spec_routes_native_formats_and_skips_mosaic_gtiff() 
         .expect("valid");
     assert_eq!(gee_zooms_spec.zoom_levels, vec![15, 16]);
 }
+
+#[test]
+fn xyz_blocks_literal_tun_fake_ip_allows_https_domain_tun_and_handles_exiting_rearm_race() {
+    use crate::xyz_tile_task::registry::{ResumeOrRearmAction, XyzTileTaskRegistry};
+    use crate::xyz_tile_task::spec::is_blocked_ip;
+    use crate::xyz_tile_task::worker::verify_dns_ssrf_with_resolver;
+    use std::net::SocketAddr;
+
+    // 1. Literal 198.18.0.0/15 is blocked by is_blocked_ip and verify_dns_ssrf_with_resolver
+    assert!(is_blocked_ip("198.18.0.1".parse().unwrap(), false));
+    assert!(is_blocked_ip("198.19.255.1".parse().unwrap(), false));
+    let literal_tun = reqwest::Url::parse("https://198.18.0.1/0/0/0.png").unwrap();
+    assert!(
+        verify_dns_ssrf_with_resolver(&literal_tun, false, |_, _| Ok(vec![])).is_err(),
+        "literal 198.18.0.1 URL must remain blocked"
+    );
+
+    // 2. Validated HTTPS domain resolving to TUN Fake-IP 198.18.0.0/15 is allowed
+    let domain_https = reqwest::Url::parse("https://tile.openstreetmap.org/0/0/0.png").unwrap();
+    let tun_addr = SocketAddr::from(([198, 18, 0, 77], 443));
+    let resolved = verify_dns_ssrf_with_resolver(&domain_https, false, |_, _| Ok(vec![tun_addr]))
+        .expect("HTTPS domain resolving to TUN Fake-IP must be allowed");
+    assert_eq!(resolved, vec![tun_addr]);
+
+    // 3. Plain HTTP domain resolving to TUN Fake-IP stays blocked
+    let domain_http = reqwest::Url::parse("http://tile.openstreetmap.org/0/0/0.png").unwrap();
+    assert!(
+        verify_dns_ssrf_with_resolver(&domain_http, false, |_, _| Ok(vec![SocketAddr::from((
+            [198, 18, 0, 77],
+            80
+        ))]))
+        .is_err()
+    );
+
+    // 4. Pause/Resume teardown race: once mark_exiting is set, Resume schedules re-arm
+    let reg = XyzTileTaskRegistry::new();
+    let (gen, ctrl) = reg.try_register("xyz-race-task").expect("register");
+    ctrl.request_pause();
+    assert_eq!(
+        reg.request_resume_or_schedule_rearm("xyz-race-task"),
+        ResumeOrRearmAction::Resumed
+    );
+    reg.mark_exiting("xyz-race-task", gen);
+    assert_eq!(
+        reg.request_resume_or_schedule_rearm("xyz-race-task"),
+        ResumeOrRearmAction::ScheduledAfterExit,
+        "Resume during exiting teardown must schedule a fresh coordinator re-arm"
+    );
+    assert!(
+        ctrl.is_rearm_pending(),
+        "rearm_pending flag must be visible before Paused teardown mutates SQLite"
+    );
+    assert!(
+        reg.mark_finished("xyz-race-task", gen),
+        "mark_finished must report should_rearm=true"
+    );
+    assert_eq!(
+        reg.request_resume_or_schedule_rearm("xyz-race-task"),
+        ResumeOrRearmAction::SpawnNow
+    );
+
+    // 5. Concurrent Resume arriving during `pause_and_flush` before `mark_exiting`
+    //    must be caught atomically by `mark_exiting_for_outcome(..., true)` and trigger re-arm,
+    //    while automatic low-disk pause (where user never paused/resumed) must NOT spuriously re-arm.
+    let (gen2, ctrl2) = reg.try_register("xyz-flush-race").expect("register 2");
+    ctrl2.request_pause();
+    assert_eq!(
+        reg.request_resume_or_schedule_rearm("xyz-flush-race"),
+        ResumeOrRearmAction::Resumed
+    );
+    assert!(
+        reg.mark_exiting_for_outcome("xyz-flush-race", gen2, true),
+        "atomic fallback must schedule re-arm when Resume cleared pause before mark_exiting"
+    );
+    assert!(
+        reg.mark_finished("xyz-flush-race", gen2),
+        "mark_finished must re-arm fresh coordinator after pause_and_flush race"
+    );
+
+    let (gen3, _ctrl3) = reg.try_register("xyz-lowdisk-pause").expect("register 3");
+    assert!(
+        !reg.mark_exiting_for_outcome("xyz-lowdisk-pause", gen3, true),
+        "automatic low-disk pause without user Resume must NOT spuriously schedule re-arm"
+    );
+    assert!(!reg.mark_finished("xyz-lowdisk-pause", gen3));
+}
+
+#[test]
+fn xyz_hop_transport_enforces_proxy_ssrf_for_custom_and_allows_builtin_official() {
+    use crate::xyz_tile_task::worker::{resolve_xyz_hop_transport_with, XyzHopTransport};
+    use insar_core::ProxyPolicy;
+    use std::net::SocketAddr;
+
+    let manual = ProxyPolicy::Manual(insar_core::ManualProxy::new("127.0.0.1", 7890).unwrap());
+    let no_sys = |_: &str, _: &str, _: u16| -> Result<Option<String>, String> { Ok(None) };
+    let os_sys = |_: &str, _: &str, _: u16| -> Result<Option<String>, String> {
+        Ok(Some("http://127.0.0.1:7890".to_owned()))
+    };
+    let dns_fail = |_: &str, _: u16| -> std::io::Result<Vec<SocketAddr>> {
+        Err(std::io::Error::other("no local DNS"))
+    };
+    let dns_loopback = |_: &str, port: u16| -> std::io::Result<Vec<SocketAddr>> {
+        Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+    };
+    let dns_tun = |_: &str, port: u16| -> std::io::Result<Vec<SocketAddr>> {
+        Ok(vec![SocketAddr::from(([198, 18, 0, 42], port))])
+    };
+    let dns_public = |_: &str, port: u16| -> std::io::Result<Vec<SocketAddr>> {
+        Ok(vec![SocketAddr::from(([93, 184, 216, 34], port))])
+    };
+
+    // 1. Builtin official HTTPS basemap under Manual or OS System proxy allows hostname CONNECT even without local DNS (PIT-006)
+    let official = reqwest::Url::parse("https://server.arcgisonline.com/0/0/0.png").unwrap();
+    assert_eq!(
+        resolve_xyz_hop_transport_with(
+            &official,
+            "arcgis_satellite",
+            false,
+            manual,
+            false,
+            &no_sys,
+            &dns_fail
+        )
+        .unwrap(),
+        XyzHopTransport::BuiltinHttpsProxy {
+            proxy_url: "http://127.0.0.1:7890".to_owned(),
+        }
+    );
+    assert_eq!(
+        resolve_xyz_hop_transport_with(
+            &official,
+            "arcgis_satellite",
+            false,
+            ProxyPolicy::System,
+            false,
+            &os_sys,
+            &dns_fail
+        )
+        .unwrap(),
+        XyzHopTransport::BuiltinHttpsProxy {
+            proxy_url: "http://127.0.0.1:7890".to_owned(),
+        }
+    );
+
+    // 2. Custom source (all aliases & case variants) or unknown cross-origin redirect under proxy
+    //    MUST block loopback/metadata/TUN/unresolvable DNS and fail closed on invalid system proxy
+    let nip_io = reqwest::Url::parse("https://127.0.0.1.nip.io/0/0/0.png").unwrap();
+    for custom_key in ["custom", "custom_xyz", "custom_tms", "CUSTOM", "Custom_Xyz"] {
+        assert!(
+            resolve_xyz_hop_transport_with(
+                &nip_io,
+                custom_key,
+                false,
+                manual,
+                false,
+                &no_sys,
+                &dns_loopback
+            )
+            .is_err(),
+            "custom key '{custom_key}' must block loopback reflection under Manual proxy"
+        );
+        assert!(
+            resolve_xyz_hop_transport_with(
+                &nip_io,
+                custom_key,
+                false,
+                ProxyPolicy::System,
+                false,
+                &os_sys,
+                &dns_loopback
+            )
+            .is_err(),
+            "custom key '{custom_key}' must block loopback reflection under System proxy"
+        );
+        assert!(
+            resolve_xyz_hop_transport_with(
+                &nip_io, custom_key, false, manual, false, &no_sys, &dns_tun
+            )
+            .is_err(),
+            "custom key '{custom_key}' must reject TUN Fake-IP under proxy"
+        );
+        assert!(
+            resolve_xyz_hop_transport_with(
+                &nip_io, custom_key, false, manual, false, &no_sys, &dns_fail
+            )
+            .is_err(),
+            "custom key '{custom_key}' must reject unresolvable DNS under proxy"
+        );
+    }
+    assert!(resolve_xyz_hop_transport_with(
+        &official,
+        "arcgis_satellite",
+        true,
+        manual,
+        false,
+        &no_sys,
+        &dns_loopback
+    )
+    .is_err());
+
+    let bad_sys = |_: &str, _: &str, _: u16| -> Result<Option<String>, String> {
+        Err("malformed proxy URL".to_owned())
+    };
+    let sys_err = resolve_xyz_hop_transport_with(
+        &official,
+        "arcgis_satellite",
+        false,
+        ProxyPolicy::System,
+        false,
+        &bad_sys,
+        &dns_public,
+    )
+    .expect_err("invalid system proxy configuration must fail closed, not fall back to Direct");
+    assert!(sys_err.starts_with("XYZ_HTTP_PROXY_INVALID"), "{sys_err}");
+
+    // 3. Custom HTTPS source resolving to strictly public IP under Manual proxy routes through CustomPinnedProxy
+    let custom_pub = reqwest::Url::parse("https://tiles.example.org/0/0/0.png").unwrap();
+    for custom_key in ["custom", "custom_xyz", "custom_tms", "CUSTOM"] {
+        assert_eq!(
+            resolve_xyz_hop_transport_with(
+                &custom_pub,
+                custom_key,
+                false,
+                manual,
+                false,
+                &no_sys,
+                &dns_public
+            )
+            .unwrap(),
+            XyzHopTransport::CustomPinnedProxy {
+                proxy_url: "http://127.0.0.1:7890".to_owned(),
+                public_addrs: vec![SocketAddr::from(([93, 184, 216, 34], 443))],
+            },
+            "custom key '{custom_key}' must pin public IP via CustomPinnedProxy"
+        );
+    }
+
+    // 4. Direct route (System with no active proxy) with TUN Fake-IP does NOT pin the Fake-IP
+    assert_eq!(
+        resolve_xyz_hop_transport_with(
+            &official,
+            "arcgis_satellite",
+            false,
+            ProxyPolicy::System,
+            false,
+            &no_sys,
+            &dns_tun
+        )
+        .unwrap(),
+        XyzHopTransport::Direct {
+            pinned_addrs: Vec::new(),
+        }
+    );
+    // Direct route with public IP pins the public IP
+    assert_eq!(
+        resolve_xyz_hop_transport_with(
+            &official,
+            "arcgis_satellite",
+            false,
+            ProxyPolicy::System,
+            false,
+            &no_sys,
+            &dns_public
+        )
+        .unwrap(),
+        XyzHopTransport::Direct {
+            pinned_addrs: vec![SocketAddr::from(([93, 184, 216, 34], 443))],
+        }
+    );
+}

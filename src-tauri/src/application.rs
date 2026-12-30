@@ -8384,25 +8384,45 @@ pub fn is_valid_sha256_hex(value: &str) -> bool {
     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub fn resolve_registry_url(base: &str, rel: &str) -> String {
+/// Panic-free ASCII prefix check for `file://` URIs so multi-byte UTF-8 paths
+/// (such as Windows `C:\用户\...` or `中文目录/plugin.zip`) never slice mid-char.
+fn has_file_uri_scheme_prefix(raw: &str) -> bool {
+    raw.trim()
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+}
+
+/// Decode a local filesystem path or `file://` URI using `DataURI::parse` so
+/// Unix leading `/` and percent-encoded spaces/CJK characters decode accurately.
+pub(crate) fn decode_local_file_uri_or_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if has_file_uri_scheme_prefix(trimmed) {
+        match insar_agent::data_uri::DataURI::parse(trimmed) {
+            Ok(insar_agent::data_uri::DataURI::File { path }) => Ok(path),
+            Ok(_) => Err("INVALID_FILE_URI: 仅支持本地 file:// 路径".to_owned()),
+            Err(err) => Err(format!("INVALID_FILE_URI: {err}")),
+        }
+    } else {
+        Ok(std::path::PathBuf::from(trimmed))
+    }
+}
+
+pub fn resolve_registry_url(base: &str, rel: &str) -> Result<String, String> {
     let rel_trimmed = rel.trim();
     if rel_trimmed.starts_with("https://") || rel_trimmed.starts_with("http://") {
-        return rel_trimmed.to_string();
+        return Ok(rel_trimmed.to_string());
     }
     let rel_clean = rel_trimmed.strip_prefix("./").unwrap_or(rel_trimmed);
     let base_trimmed = base.trim();
     if base_trimmed.starts_with("https://") || base_trimmed.starts_with("http://") {
         if let Some(slash_idx) = base_trimmed.rfind('/') {
-            return format!("{}{}", &base_trimmed[..=slash_idx], rel_clean);
+            return Ok(format!("{}{}", &base_trimmed[..=slash_idx], rel_clean));
         }
-        return format!("{base_trimmed}/{rel_clean}");
+        return Ok(format!("{base_trimmed}/{rel_clean}"));
     }
-    let base_path = std::path::Path::new(
-        base_trimmed
-            .strip_prefix("file:///")
-            .or_else(|| base_trimmed.strip_prefix("file://"))
-            .unwrap_or(base_trimmed),
-    );
+    let base_path_buf = decode_local_file_uri_or_path(base_trimmed)?;
+    let base_path = base_path_buf.as_path();
     let parent = if base_path.is_dir() {
         base_path
     } else {
@@ -8410,7 +8430,7 @@ pub fn resolve_registry_url(base: &str, rel: &str) -> String {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
     };
-    parent.join(rel_clean).to_string_lossy().to_string()
+    Ok(parent.join(rel_clean).to_string_lossy().to_string())
 }
 
 fn is_likely_html_payload(bytes: &[u8]) -> bool {
@@ -8599,17 +8619,16 @@ fn read_text_from_source(source: &str, max_bytes: u64) -> Result<String, String>
     } else if trimmed.starts_with("http://") {
         Err("REGISTRY_INSECURE_URL: 仅支持 HTTPS 或本地回环地址获取注册表".to_string())
     } else {
-        let clean_path = trimmed
-            .strip_prefix("file:///")
-            .or_else(|| trimmed.strip_prefix("file://"))
-            .unwrap_or(trimmed);
-        let meta = std::fs::metadata(clean_path)
-            .map_err(|e| format!("REGISTRY_FILE_NOT_FOUND ({clean_path}): {e}"))?;
+        let clean_path = decode_local_file_uri_or_path(trimmed)
+            .map_err(|e| format!("REGISTRY_INVALID_FILE_URI ({trimmed}): {e}"))?;
+        let display_path = clean_path.display();
+        let meta = std::fs::metadata(&clean_path)
+            .map_err(|e| format!("REGISTRY_FILE_NOT_FOUND ({display_path}): {e}"))?;
         if meta.len() > max_bytes {
             return Err("REGISTRY_TOO_LARGE: 注册表大小超出安全上限".to_string());
         }
-        std::fs::read_to_string(clean_path)
-            .map_err(|e| format!("REGISTRY_FILE_READ_FAILED ({clean_path}): {e}"))
+        std::fs::read_to_string(&clean_path)
+            .map_err(|e| format!("REGISTRY_FILE_READ_FAILED ({display_path}): {e}"))
     }
 }
 
@@ -9136,7 +9155,7 @@ fn parse_external_or_dsh_entry(
             String::new()
         }
     } else {
-        resolve_registry_url(source_url, &package_raw)
+        resolve_registry_url(source_url, &package_raw).unwrap_or_default()
     };
 
     let sha256_raw = obj
@@ -10429,7 +10448,9 @@ fn project_official_release_url(source_url: &str, resolved_pkg_url: &str) -> Str
 }
 
 fn resolve_and_project_registry_package_url(source_url: &str, raw_pkg: &str) -> String {
-    let resolved = resolve_registry_url(source_url, raw_pkg);
+    let Ok(resolved) = resolve_registry_url(source_url, raw_pkg) else {
+        return String::new();
+    };
     project_official_release_url(source_url, &resolved)
 }
 
@@ -10630,7 +10651,7 @@ pub fn fetch_extension_registry(
         }
         let local_str = local_hub.to_string_lossy().to_string();
         let registry_raw = read_text_from_source(&local_str, MAX_REGISTRY_BYTES)?;
-        let blocklist_url = resolve_registry_url(&local_str, "blocklist.json");
+        let blocklist_url = resolve_registry_url(&local_str, "blocklist.json")?;
         let blocklist_raw = read_text_from_source(&blocklist_url, MAX_REGISTRY_BYTES).ok();
         return parse_and_filter_extension_registry(
             &local_str,
@@ -10649,7 +10670,7 @@ pub fn fetch_extension_registry(
     for cand in &candidates {
         match read_text_from_source(cand, MAX_REGISTRY_BYTES) {
             Ok(raw) => {
-                let bl_url = resolve_registry_url(cand, "blocklist.json");
+                let bl_url = resolve_registry_url(cand, "blocklist.json")?;
                 let bl = read_text_from_source(&bl_url, MAX_REGISTRY_BYTES).ok();
                 fetched_triple = Some((cand.clone(), raw, bl));
                 break;
@@ -10676,7 +10697,7 @@ pub fn fetch_extension_registry(
     {
         let gh_cand = "https://raw.githubusercontent.com/hhanmj/eostage-hub/main/registry.json";
         if let Ok(raw) = read_text_from_source(gh_cand, MAX_REGISTRY_BYTES) {
-            let bl_url = resolve_registry_url(gh_cand, "blocklist.json");
+            let bl_url = resolve_registry_url(gh_cand, "blocklist.json")?;
             let bl = read_text_from_source(&bl_url, MAX_REGISTRY_BYTES).ok();
             fetched_triple = Some((gh_cand.to_string(), raw, bl));
         }
@@ -10693,7 +10714,7 @@ pub fn fetch_extension_registry(
                     let local_str = local_hub.to_string_lossy().to_string();
                     match read_text_from_source(&local_str, MAX_REGISTRY_BYTES) {
                         Ok(raw) => {
-                            let bl_url = resolve_registry_url(&local_str, "blocklist.json");
+                            let bl_url = resolve_registry_url(&local_str, "blocklist.json")?;
                             let bl = read_text_from_source(&bl_url, MAX_REGISTRY_BYTES).ok();
                             (local_str, raw, bl)
                         }
@@ -10731,7 +10752,7 @@ fn read_https_component_candidate(
 fn build_async_hub_http_client(
     loopback_only: bool,
     connect_secs: u64,
-    timeout_secs: u64,
+    idle_read_secs: u64,
     err_prefix: &str,
 ) -> Result<reqwest::Client, String> {
     let prefix = err_prefix.to_string();
@@ -10746,9 +10767,11 @@ fn build_async_hub_http_client(
         }
         attempt.follow()
     });
+    // Use per-read idle stall timeout (`read_timeout`) rather than a total wall-clock
+    // `.timeout(...)` so large 250+ MiB runtime packages finish cleanly over slower links.
     let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(connect_secs))
-        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .read_timeout(std::time::Duration::from_secs(idle_read_secs))
         .redirect(policy);
     if loopback_only {
         builder = builder.no_proxy();
@@ -10774,12 +10797,8 @@ fn read_https_component_candidate_cancellable(
         .map_err(|e| format!("RUNTIME_COMPONENT_INVALID_URL: {e}"))?;
     validate_hub_http_url(&parsed, loopback_only, "RUNTIME_COMPONENT_UNSAFE_URL")?;
 
-    let async_client = build_async_hub_http_client(
-        loopback_only,
-        15,
-        300,
-        "RUNTIME_COMPONENT_HTTP_CLIENT_ERROR",
-    )?;
+    let async_client =
+        build_async_hub_http_client(loopback_only, 15, 45, "RUNTIME_COMPONENT_HTTP_CLIENT_ERROR")?;
     let part_path = temp_part_dir.map(|dir| {
         dir.join(format!(
             ".download-{}-{}.part",
@@ -11463,17 +11482,16 @@ where
         );
     } else {
         cancel_guard.check()?;
-        let clean_path = source
-            .strip_prefix("file:///")
-            .or_else(|| source.strip_prefix("file://"))
-            .unwrap_or(source);
-        let meta = std::fs::metadata(clean_path)
-            .map_err(|e| format!("RUNTIME_COMPONENT_FILE_NOT_FOUND ({clean_path}): {e}"))?;
+        let clean_path = decode_local_file_uri_or_path(source)
+            .map_err(|e| format!("RUNTIME_COMPONENT_INVALID_URL ({source}): {e}"))?;
+        let display_path = clean_path.display();
+        let meta = std::fs::metadata(&clean_path)
+            .map_err(|e| format!("RUNTIME_COMPONENT_FILE_NOT_FOUND ({display_path}): {e}"))?;
         if meta.len() > MAX_COMPONENT_BYTES {
             return Err("RUNTIME_COMPONENT_TOO_LARGE: 安装包体积超过 512 MiB 上限".to_string());
         }
-        std::fs::read(clean_path)
-            .map_err(|e| format!("RUNTIME_COMPONENT_FILE_READ_FAILED ({clean_path}): {e}"))?
+        std::fs::read(&clean_path)
+            .map_err(|e| format!("RUNTIME_COMPONENT_FILE_READ_FAILED ({display_path}): {e}"))?
     };
 
     cancel_guard.check()?;
@@ -14446,14 +14464,13 @@ pub fn install_plugin_package_at(
                 );
             }
         } else {
-            let clean_path = source_path
-                .strip_prefix("file:///")
-                .or_else(|| source_path.strip_prefix("file://"))
-                .unwrap_or(source_path);
-            let src = std::path::Path::new(clean_path);
+            let clean_path = decode_local_file_uri_or_path(source_path)
+                .map_err(|e| format!("PLUGIN_INVALID_SOURCE_URI: '{source_path}' ({e})"))?;
+            let src = clean_path.as_path();
             if !src.exists() {
                 return Err(format!(
-                    "PLUGIN_SOURCE_NOT_FOUND: 本地路径不存在 '{clean_path}'"
+                    "PLUGIN_SOURCE_NOT_FOUND: 本地路径不存在 '{}'",
+                    src.display()
                 ));
             }
             if src.is_dir() {
@@ -17000,21 +17017,24 @@ mod extension_hub_and_component_install_tests {
             resolve_registry_url(
                 "https://raw.gitcode.com/hhanmj/eostage-hub/raw/main/registry.json",
                 "components/vertical-grid-egm96-1.0.0.zip"
-            ),
+            )
+            .unwrap(),
             "https://raw.gitcode.com/hhanmj/eostage-hub/raw/main/components/vertical-grid-egm96-1.0.0.zip"
         );
         assert_eq!(
             resolve_registry_url(
                 "https://hub.eostage.org/registry.json",
                 "./skills/insar-alos2-stripmap.json"
-            ),
+            )
+            .unwrap(),
             "https://hub.eostage.org/skills/insar-alos2-stripmap.json"
         );
         assert_eq!(
             resolve_registry_url(
                 "https://raw.githubusercontent.com/hhanmj/eostage-hub/main/registry.json",
                 "https://mirror.example.com/direct.zip"
-            ),
+            )
+            .unwrap(),
             "https://mirror.example.com/direct.zip"
         );
         assert_eq!(
@@ -22544,5 +22564,63 @@ mod extension_hub_and_component_install_tests {
             "inspect_runtime_components must observe recovered runtime/gis instead of transient missing state"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decode_local_file_uri_preserves_unix_root_and_decodes_cjk_and_spaces() {
+        let decoded = super::decode_local_file_uri_or_path(
+            "file:///Users/alice/my%20plugins/%E4%B8%AD%E6%96%87%E6%8F%92%E4%BB%B6/plugin.zip",
+        )
+        .expect("file:// URI with spaces and CJK must decode cleanly");
+        assert_eq!(
+            decoded,
+            std::path::PathBuf::from("/Users/alice/my plugins/中文插件/plugin.zip")
+        );
+
+        // Windows drive file:// URI with CJK and spaces
+        let win_decoded = super::decode_local_file_uri_or_path(
+            "file:///C:/%E7%94%A8%E6%88%B7/%E6%B5%8B%E8%AF%95%20%E7%A9%BA%E6%A0%BC/plugin.zip",
+        )
+        .expect("Windows drive file:// URI with CJK and spaces must decode cleanly");
+        assert_eq!(
+            win_decoded,
+            std::path::PathBuf::from("C:/用户/测试 空格/plugin.zip")
+        );
+
+        // Raw Windows CJK path and relative CJK path MUST NOT panic on byte index 7
+        let raw_win = super::decode_local_file_uri_or_path(r"C:\用户\测试 空格\plugin.zip")
+            .expect("Windows CJK local path must not panic");
+        assert_eq!(
+            raw_win,
+            std::path::PathBuf::from(r"C:\用户\测试 空格\plugin.zip")
+        );
+
+        let raw_rel_cjk = super::decode_local_file_uri_or_path("中文目录/plugin.zip")
+            .expect("relative CJK local path must not panic");
+        assert_eq!(raw_rel_cjk, std::path::PathBuf::from("中文目录/plugin.zip"));
+
+        let resolved = super::resolve_registry_url(
+            "file:///Users/alice/my%20registry/%E7%9B%AE%E5%BD%95/registry.json",
+            "./packages/demo.zip",
+        )
+        .expect("valid file:// registry base must resolve cleanly");
+        assert_eq!(
+            resolved,
+            std::path::Path::new("/Users/alice/my registry/目录")
+                .join("packages/demo.zip")
+                .to_string_lossy()
+        );
+
+        // Plain filesystem path passes through unchanged
+        let plain = super::decode_local_file_uri_or_path("/tmp/demo/plugin.zip").unwrap();
+        assert_eq!(plain, std::path::PathBuf::from("/tmp/demo/plugin.zip"));
+
+        // Invalid traversal in file:// URI is rejected fail-closed in both helpers
+        assert!(super::decode_local_file_uri_or_path("file:///Users/alice/../etc/passwd").is_err());
+        assert!(
+            super::resolve_registry_url("file:///Users/alice/../etc/registry.json", "./pkg.zip")
+                .is_err(),
+            "resolve_registry_url must fail closed on invalid file:// URI"
+        );
     }
 }

@@ -302,6 +302,55 @@ fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
     segs[0] == 0x0064 && segs[1] == 0xff9b
 }
 
+/// Returns `true` when `ip` falls in RFC 2544 (`198.18.0.0/15`, or IPv4-mapped
+/// IPv6 equivalent), widely used by Clash/Mihomo/Sing-box TUN Fake-IP DNS.
+/// Permitted ONLY for DNS answers of validated non-literal HTTPS domain names —
+/// never for literal IP URLs.
+pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            let [a, b, ..] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }),
+    }
+}
+
+/// Validates a DNS-resolved slice of socket addresses for a parsed URL.
+/// Literal IP URLs never permit `198.18.0.0/15`, whereas validated non-literal
+/// public HTTPS domain names permit TUN Fake-IP (`198.18.0.0/15`) answers.
+pub fn validate_resolved_socket_addrs(
+    parsed: &ParsedHttpUrl,
+    addrs: &[SocketAddr],
+    policy: SsrfPolicy,
+) -> Result<SocketAddr, WebPolicyError> {
+    if addrs.is_empty() {
+        return Err(WebPolicyError::DnsResolution {
+            host: parsed.host.clone(),
+            detail: "no addresses returned".to_owned(),
+        });
+    }
+
+    let is_literal_ip = parsed.host_for_lookup().parse::<IpAddr>().is_ok();
+    let allow_tun_fake_ip = !is_literal_ip && parsed.scheme == "https";
+    if !policy.allow_private_targets {
+        for addr in addrs {
+            if is_forbidden_ip(addr.ip()) && !(allow_tun_fake_ip && is_tun_fake_ip(addr.ip())) {
+                return Err(WebPolicyError::ForbiddenTarget(format!(
+                    "{} ({})",
+                    parsed.host,
+                    addr.ip()
+                )));
+            }
+        }
+    }
+
+    Ok(addrs[0])
+}
+
 /// Resolves `parsed` via OS DNS before connecting and validates EVERY returned address.
 /// Fails if DNS returns zero records or ANY resolved IP is forbidden (blocks DNS split/rebinding).
 pub fn resolve_and_validate_socket_addr(
@@ -323,26 +372,7 @@ pub fn resolve_and_validate_socket_addr(
         })?;
 
     let addrs: Vec<SocketAddr> = lookup.collect();
-    if addrs.is_empty() {
-        return Err(WebPolicyError::DnsResolution {
-            host: parsed.host.clone(),
-            detail: "no addresses returned".to_owned(),
-        });
-    }
-
-    if !policy.allow_private_targets {
-        for addr in &addrs {
-            if is_forbidden_ip(addr.ip()) {
-                return Err(WebPolicyError::ForbiddenTarget(format!(
-                    "{} ({})",
-                    parsed.host,
-                    addr.ip()
-                )));
-            }
-        }
-    }
-
-    Ok(addrs[0])
+    validate_resolved_socket_addrs(parsed, &addrs, policy)
 }
 
 /// Extracts `<title>...</title>` cleanly if present.
@@ -3329,6 +3359,35 @@ mod tests {
         assert!(
             sole_proj.iter().all(|s| !s.cited),
             "?utm_zone=33 must never be marked cited=true when answer cites ?utm_zone=32"
+        );
+    }
+
+    #[test]
+    fn validate_resolved_socket_addrs_allows_tun_fake_ip_for_https_domain_only() {
+        let https_domain =
+            parse_and_validate_http_url("https://example.com/path", SsrfPolicy::default()).unwrap();
+        let tun_addr = SocketAddr::from(([198, 18, 0, 5], 443));
+        assert_eq!(
+            validate_resolved_socket_addrs(&https_domain, &[tun_addr], SsrfPolicy::default())
+                .unwrap(),
+            tun_addr
+        );
+
+        let priv_addr = SocketAddr::from(([127, 0, 0, 1], 443));
+        assert!(
+            validate_resolved_socket_addrs(&https_domain, &[priv_addr], SsrfPolicy::default())
+                .is_err()
+        );
+
+        // Plain HTTP domain does not allow TUN Fake-IP; literal IP URL is rejected at parse time too
+        let http_domain =
+            parse_and_validate_http_url("http://example.com/path", SsrfPolicy::default()).unwrap();
+        assert!(
+            validate_resolved_socket_addrs(&http_domain, &[tun_addr], SsrfPolicy::default())
+                .is_err()
+        );
+        assert!(
+            parse_and_validate_http_url("https://198.18.0.5/path", SsrfPolicy::default()).is_err()
         );
     }
 }

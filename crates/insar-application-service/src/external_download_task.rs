@@ -1692,7 +1692,10 @@ fn is_safe_external_part_path_under_root(output_root: &Path, part_path: &Path) -
     let Some(name) = part_path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if !name.starts_with('.') || !name.ends_with(".eostage.part") {
+    let valid_suffix = name.ends_with(".eostage.part")
+        || name.ends_with(".eostage-stage")
+        || name.ends_with(".eostage-stage.part");
+    if !name.starts_with('.') || !valid_suffix {
         return false;
     }
     let Some(part_parent) = part_path.parent() else {
@@ -1722,9 +1725,32 @@ fn cleanup_external_part_for_item(output_root: &Path, task_id: &str, item_id: &s
         if let Ok(meta) = serde_json::from_slice::<ExternalPartMetadata>(&bytes) {
             let part_path = PathBuf::from(meta.part_path.trim());
             if is_safe_external_part_path_under_root(output_root, &part_path) {
-                if let Ok(pm) = std::fs::symlink_metadata(&part_path) {
-                    if pm.is_file() && !pm.file_type().is_symlink() {
-                        let _ = std::fs::remove_file(&part_path);
+                let is_symlink = std::fs::symlink_metadata(&part_path)
+                    .ok()
+                    .is_some_and(|pm| pm.file_type().is_symlink());
+                if !is_symlink {
+                    let name = part_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.ends_with(".eostage-stage") {
+                        insar_download::cleanup_staging_artifacts(&part_path);
+                    } else if let Some(stage_name) = name.strip_suffix(".part") {
+                        let stage_base = part_path.with_file_name(stage_name);
+                        let base_is_symlink = std::fs::symlink_metadata(&stage_base)
+                            .ok()
+                            .is_some_and(|pm| pm.file_type().is_symlink());
+                        if !base_is_symlink
+                            && is_safe_external_part_path_under_root(output_root, &stage_base)
+                        {
+                            insar_download::cleanup_staging_artifacts(&stage_base);
+                        }
+                        if let Ok(pm) = std::fs::symlink_metadata(&part_path) {
+                            if pm.is_file() && !pm.file_type().is_symlink() {
+                                let _ = std::fs::remove_file(&part_path);
+                            }
+                        }
+                    } else if let Ok(pm) = std::fs::symlink_metadata(&part_path) {
+                        if pm.is_file() && !pm.file_type().is_symlink() {
+                            let _ = std::fs::remove_file(&part_path);
+                        }
                     }
                 }
             }
@@ -3877,6 +3903,51 @@ mod tests {
         );
 
         let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_external_part_removes_eostage_stage_and_part_artifacts() {
+        let dir =
+            std::env::temp_dir().join(format!("eostage_ext_stage_cleanup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let staging = dir.join(".scene.abc123.eostage-stage");
+        let part_file = insar_download::part_path(&staging);
+        let seg_file = dir.join(format!(
+            "{}.seg-0",
+            part_file.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(is_safe_external_part_path_under_root(&dir, &staging));
+        assert!(is_safe_external_part_path_under_root(&dir, &part_file));
+        assert!(!is_safe_external_part_path_under_root(
+            &dir,
+            &dir.join("scene.tif")
+        ));
+
+        std::fs::write(&staging, b"stage").unwrap();
+        std::fs::write(&part_file, b"part").unwrap();
+        std::fs::write(&seg_file, b"seg0").unwrap();
+
+        let meta_path = external_part_meta_path(&dir, "task-stage", "item-1").unwrap();
+        std::fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+        let meta = ExternalPartMetadata {
+            part_path: staging.to_string_lossy().into_owned(),
+            etag: None,
+            last_modified: None,
+        };
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        cleanup_external_part_for_item(&dir, "task-stage", "item-1");
+        assert!(!staging.exists(), ".eostage-stage must be cleaned up");
+        assert!(
+            !part_file.exists(),
+            ".eostage-stage.part must be cleaned up"
+        );
+        assert!(!seg_file.exists(), ".seg-0 fragment must be cleaned up");
+        assert!(!meta_path.exists(), "metadata file must be cleaned up");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
