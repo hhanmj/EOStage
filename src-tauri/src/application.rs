@@ -4631,16 +4631,35 @@ impl ApplicationServiceState {
         // 其他 Unix 桌面 `xdg-open`。此前硬编码 `explorer.exe` 导致 macOS 上
         // 下载中心「打开目录」按钮全部失败。
         #[cfg(target_os = "windows")]
-        let mut opener = std::process::Command::new("explorer.exe");
+        {
+            std::process::Command::new("explorer.exe")
+                .arg(&resolved.output_root)
+                .spawn()
+                .map_err(|_| {
+                    insar_application_service::ApplicationServiceError::InvalidRequest {
+                        reason: "task output directory could not be opened".to_owned(),
+                    }
+                })?;
+        }
         #[cfg(target_os = "macos")]
-        let mut opener = std::process::Command::new("open");
+        {
+            std::process::Command::new("open")
+                .arg(&resolved.output_root)
+                .spawn()
+                .map_err(|_| {
+                    insar_application_service::ApplicationServiceError::InvalidRequest {
+                        reason: "task output directory could not be opened".to_owned(),
+                    }
+                })?;
+        }
         #[cfg(all(unix, not(target_os = "macos")))]
-        let mut opener = std::process::Command::new("xdg-open");
-        opener.arg(&resolved.output_root).spawn().map_err(|_| {
-            insar_application_service::ApplicationServiceError::InvalidRequest {
-                reason: "task output directory could not be opened".to_owned(),
-            }
-        })?;
+        {
+            crate::local_file_actions::spawn_linux_xdg_open(&resolved.output_root).map_err(
+                |_| insar_application_service::ApplicationServiceError::InvalidRequest {
+                    reason: "task output directory could not be opened".to_owned(),
+                },
+            )?;
+        }
         Ok(resolved)
     }
 

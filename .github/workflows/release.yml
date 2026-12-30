@@ -645,25 +645,31 @@ jobs:
             echo "$RESP" | grep -q '"protocolVersion"'
           done
 
-          # 5. Cold headless GUI startup smoke under xvfb-run with isolated HOME and no D-Bus
-          ISO_HOME="$SMOKE_DIR/iso-home"
-          mkdir -p "$ISO_HOME"
-          set +e
-          HOME="$ISO_HOME" \
-          XDG_DATA_HOME="$ISO_HOME/.local/share" \
-          XDG_CONFIG_HOME="$ISO_HOME/.config" \
-          XDG_CACHE_HOME="$ISO_HOME/.cache" \
-          DBUS_SESSION_BUS_ADDRESS="" \
-          EOSTAGE_NO_STARTUP_ERROR_DIALOG=1 \
-          timeout 12s xvfb-run -a "$DEB_BIN" >"$SMOKE_DIR/gui.out" 2>"$SMOKE_DIR/gui.err"
-          RC=$?
-          set -e
-          echo "xvfb-run cold-start exit code (124 = survived 12s cleanly): $RC"
-          cat "$SMOKE_DIR/gui.err" || true
-          if [ "$RC" -ne 124 ] && [ "$RC" -ne 0 ]; then
-            echo "EOStage crashed during headless xvfb-run cold start (rc=$RC)!" >&2
-            exit 1
-          fi
+          # 5. Cold headless GUI liveness smoke under xvfb-run for BOTH .deb binary and extracted AppImage AppRun
+          run_xvfb_liveness_smoke() {
+            local LABEL="$1"
+            local TARGET_BIN="$2"
+            local ISO_HOME="$SMOKE_DIR/iso-home-${LABEL}"
+            mkdir -p "$ISO_HOME"
+            set +e
+            HOME="$ISO_HOME" \
+            XDG_DATA_HOME="$ISO_HOME/.local/share" \
+            XDG_CONFIG_HOME="$ISO_HOME/.config" \
+            XDG_CACHE_HOME="$ISO_HOME/.cache" \
+            DBUS_SESSION_BUS_ADDRESS="" \
+            EOSTAGE_NO_STARTUP_ERROR_DIALOG=1 \
+            timeout 12s xvfb-run -a "$TARGET_BIN" >"$SMOKE_DIR/gui-${LABEL}.out" 2>"$SMOKE_DIR/gui-${LABEL}.err"
+            local RC=$?
+            set -e
+            echo "xvfb-run liveness smoke [${LABEL}] exit code (124/143 = survived full 12s window): $RC"
+            cat "$SMOKE_DIR/gui-${LABEL}.err" || true
+            if [ "$RC" -ne 124 ] && [ "$RC" -ne 143 ]; then
+              echo "EOStage [${LABEL}] exited early or crashed during headless xvfb-run smoke (rc=$RC)!" >&2
+              exit 1
+            fi
+          }
+          run_xvfb_liveness_smoke "deb" "$DEB_BIN"
+          run_xvfb_liveness_smoke "appimage" "$SMOKE_DIR/squashfs-root/AppRun"
 
       - name: Upload Linux installer artifacts
         uses: actions/upload-artifact@v4

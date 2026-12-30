@@ -14,6 +14,11 @@ import { MESSAGES } from "../i18n/locales.ts";
 import { canonicalAdministrativeAoiGeometry } from "./administrativeAoiGeometry.ts";
 import { getTransferEnginePrefs } from "./transferEnginePrefs.ts";
 import {
+  getCachedUnixStandaloneDemRoot,
+  rememberUnixStandaloneDemBaseDir,
+  resolveStandaloneDemOutputRoot,
+} from "./standaloneDemPaths.ts";
+import {
   getDesktopShellBridge,
   type DesktopAppendDownloadTaskRequest,
   type DesktopAdminBoundaryOptionsRequest,
@@ -4095,6 +4100,7 @@ export async function saveNetworkSettings(
     const result = await route(cleanSettings);
     if ("ok" in result && result.ok === false) return applicationError(result);
     const saved = result as DesktopNetworkSettings;
+    rememberUnixStandaloneDemBaseDir(saved.cache_dir, true);
     return rememberNetworkSettings({ ok: true, ...cleanSettings, ...saved });
   }
   if (hasBridge()) {
@@ -9407,8 +9413,14 @@ export function joinDemPath(root: string, leaf: string): string {
   return `${trimmedRoot}${useWindowsSep ? "\\" : "/"}${cleanLeaf}`;
 }
 
+export { resolveStandaloneDemOutputRoot };
+
 export function standaloneDemOutputRoot(outputDir: string): string {
-  return outputDir.trim() || (isWindowsRuntime() ? "C:\\EOStage\\standalone-dem" : "EOStage/standalone-dem");
+  return resolveStandaloneDemOutputRoot(
+    outputDir,
+    isWindowsRuntime(),
+    getCachedUnixStandaloneDemRoot(),
+  );
 }
 
 export function standaloneDemSourceDatum(inputPath: string, dataset: string, requested: string): string {

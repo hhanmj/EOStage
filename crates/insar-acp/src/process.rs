@@ -271,7 +271,7 @@ fn compute_acp_appimage_env_scrub(
         .collect();
     let mut set_vars = Vec::new();
     if let Some(appdir_prefix) = appdir {
-        for key in ["LD_LIBRARY_PATH", "XDG_DATA_DIRS"] {
+        for key in ["LD_LIBRARY_PATH", "XDG_DATA_DIRS", "PATH"] {
             if let Some(raw) = env.get(key) {
                 let mut kept = Vec::new();
                 let mut stripped = false;
@@ -387,6 +387,10 @@ mod appimage_scrub_tests {
             "LD_LIBRARY_PATH".to_string(),
             "/tmp/.mount_EOStag99/usr/lib:/usr/local/lib".to_string(),
         );
+        env.insert(
+            "PATH".to_string(),
+            "/tmp/.mount_EOStag99/usr/bin:/usr/local/bin:/usr/bin".to_string(),
+        );
         env.insert("GDK_BACKEND".to_string(), "x11".to_string());
         env.insert(
             "PYTHONPATH".to_string(),
@@ -399,7 +403,10 @@ mod appimage_scrub_tests {
         assert!(rem.iter().any(|k| k == "PYTHONPATH"));
         assert_eq!(
             set,
-            vec![("LD_LIBRARY_PATH".to_string(), "/usr/local/lib".to_string())]
+            vec![
+                ("LD_LIBRARY_PATH".to_string(), "/usr/local/lib".to_string()),
+                ("PATH".to_string(), "/usr/local/bin:/usr/bin".to_string()),
+            ]
         );
     }
 }

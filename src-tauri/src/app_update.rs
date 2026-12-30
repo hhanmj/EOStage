@@ -3326,6 +3326,24 @@ fn install_strategy_for_asset(host_os: &str, asset_name: &str) -> String {
     }
 }
 
+fn update_available_message_zh(
+    latest_tag: &str,
+    current_version: &str,
+    install_strategy: &str,
+) -> String {
+    if install_strategy == "open_release_page" {
+        format!(
+            "发现新版本 {}（当前 {}），请前往发布页下载更新包。",
+            latest_tag, current_version
+        )
+    } else {
+        format!(
+            "发现新版本 {}（当前 {}），可下载安装。",
+            latest_tag, current_version
+        )
+    }
+}
+
 fn current_os_install_strategy(host_os: &str) -> String {
     match host_os {
         "macos" => "macos_installer".to_owned(),
@@ -4436,11 +4454,11 @@ fn check_latest_release_via_github_web_with_keys(
             .unwrap_or_else(default_install_strategy),
         checked_at: checked_at.to_owned(),
         status: "update_available".to_owned(),
-        message_zh: format!(
-            "发现新版本 {}（当前 {}），可下载安装。",
-            latest_tag, current_version
-        ),
+        message_zh: String::new(),
     };
+    let mut result = result;
+    result.message_zh =
+        update_available_message_zh(&latest_tag, current_version, &result.install_strategy);
     Ok((result, verified_record))
 }
 
@@ -5154,17 +5172,16 @@ fn check_latest_release_json_endpoint_with_keys(
         } else {
             "up_to_date".to_owned()
         },
-        message_zh: if has_update {
-            format!(
-                "发现新版本 {}（当前 {}），可下载安装。",
-                latest_tag, current_version
-            )
-        } else {
-            format!(
-                "当前已是最新版本 v{}",
-                current_version.trim_start_matches(['v', 'V'])
-            )
-        },
+        message_zh: String::new(),
+    };
+    let mut result = result;
+    result.message_zh = if has_update {
+        update_available_message_zh(latest_tag, current_version, &result.install_strategy)
+    } else {
+        format!(
+            "当前已是最新版本 v{}",
+            current_version.trim_start_matches(['v', 'V'])
+        )
     };
     (result, verified_record)
 }
@@ -15098,5 +15115,14 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         assert!(!should_accept_channel2_update_result(
             &offline, false, "linux", "x86_64"
         ));
+
+        assert_eq!(
+            update_available_message_zh("v0.2.1", "0.2.0", "open_release_page"),
+            "发现新版本 v0.2.1（当前 0.2.0），请前往发布页下载更新包。"
+        );
+        assert_eq!(
+            update_available_message_zh("v0.2.1", "0.2.0", "windows_installer"),
+            "发现新版本 v0.2.1（当前 0.2.0），可下载安装。"
+        );
     }
 }

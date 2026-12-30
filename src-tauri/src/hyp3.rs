@@ -5300,15 +5300,24 @@ pub(crate) fn sha256_hex8(input: &str) -> String {
 
 pub(crate) fn open_dir_with_os(dir: &Path) -> Result<(), ShellError> {
     #[cfg(target_os = "windows")]
-    let mut opener = Command::new("explorer.exe");
+    {
+        Command::new("explorer.exe")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| shell_err("HYP3_OPEN_DIR_FAILED", &format!("无法打开输出目录: {e}")))?;
+    }
     #[cfg(target_os = "macos")]
-    let mut opener = Command::new("open");
+    {
+        Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| shell_err("HYP3_OPEN_DIR_FAILED", &format!("无法打开输出目录: {e}")))?;
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut opener = Command::new("xdg-open");
-    opener
-        .arg(dir)
-        .spawn()
-        .map_err(|e| shell_err("HYP3_OPEN_DIR_FAILED", &format!("无法打开输出目录: {e}")))?;
+    {
+        crate::local_file_actions::spawn_linux_xdg_open(dir)
+            .map_err(|e| shell_err("HYP3_OPEN_DIR_FAILED", &format!("无法打开输出目录: {e}")))?;
+    }
     Ok(())
 }
 

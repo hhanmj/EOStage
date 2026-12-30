@@ -2051,7 +2051,12 @@ mod linux_file_vault {
             return Ok(p.to_path_buf());
         }
         if let Some(base) = app_data_dir.filter(|p| !p.as_os_str().is_empty()) {
-            return Ok(base.join("v3").join(LINUX_VAULT_FILE_NAME));
+            let target_dir = if base.file_name() == Some(std::ffi::OsStr::new("v3")) {
+                base.to_path_buf()
+            } else {
+                base.join("v3")
+            };
+            return Ok(target_dir.join(LINUX_VAULT_FILE_NAME));
         }
         if let Some(base) = local_app_data.filter(|p| !p.as_os_str().is_empty()) {
             return Ok(base.join("EOStage").join("v3").join(LINUX_VAULT_FILE_NAME));
@@ -2236,18 +2241,18 @@ mod linux_file_vault {
         let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
             .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
         let key = LessSafeKey::new(unbound);
-        let mut in_out = plaintext.to_vec();
+        let mut in_out = Zeroizing::new(plaintext.to_vec());
         key.seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce_bytes),
             Aad::from(LINUX_VAULT_AAD),
-            &mut in_out,
+            &mut *in_out,
         )
         .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
         let env = LinuxVaultEnvelope {
             version: LINUX_VAULT_VERSION,
             alg: LINUX_VAULT_ALG.to_owned(),
             nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
-            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&in_out),
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&*in_out),
         };
         serde_json::to_vec_pretty(&env).map_err(|_| DesktopCredentialError::StoreUnavailable)
     }
@@ -2266,9 +2271,11 @@ mod linux_file_vault {
         }
         let mut nonce_arr = [0u8; NONCE_LEN];
         nonce_arr.copy_from_slice(&nonce_raw);
-        let mut ciphertext = base64::engine::general_purpose::STANDARD
-            .decode(env.ciphertext_b64.trim())
-            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        let mut ciphertext = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(env.ciphertext_b64.trim())
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?,
+        );
         let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
             .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
         let key = LessSafeKey::new(unbound);
@@ -2281,6 +2288,97 @@ mod linux_file_vault {
             .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
         serde_json::from_slice::<VaultMap>(plaintext)
             .map_err(|_| DesktopCredentialError::StoreUnavailable)
+    }
+
+    fn is_encrypted_envelope_json(value: &serde_json::Value) -> bool {
+        value.as_object().is_some_and(|obj| {
+            obj.get("ciphertext_b64").and_then(|v| v.as_str()).is_some()
+                && obj.get("nonce_b64").and_then(|v| v.as_str()).is_some()
+        })
+    }
+
+    pub(super) fn read_vault_file_readonly(
+        vault_path: &Path,
+    ) -> Result<Option<serde_json::Value>, DesktopCredentialError> {
+        let Ok(meta) = fs::symlink_metadata(vault_path) else {
+            return Ok(None);
+        };
+        if !meta.file_type().is_file() {
+            return Ok(None);
+        }
+        let _proc_guard = process_lock()
+            .lock()
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        let _flock = VaultFileLock::acquire(vault_path)?;
+        let raw = Zeroizing::new(
+            fs::read(vault_path).map_err(|_| DesktopCredentialError::StoreUnavailable)?,
+        );
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(None);
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        if is_encrypted_envelope_json(&parsed) {
+            let key = load_or_create_master_key(vault_path, false)?
+                .ok_or(DesktopCredentialError::StoreUnavailable)?;
+            let map = decrypt_vault(&raw, &key)?;
+            serde_json::to_value(map)
+                .map(Some)
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)
+        } else {
+            Ok(Some(parsed))
+        }
+    }
+
+    pub(super) fn scrub_vault_file_services(
+        vault_path: &Path,
+        should_remove: &dyn Fn(&str) -> bool,
+    ) -> Result<bool, DesktopCredentialError> {
+        let Ok(meta) = fs::symlink_metadata(vault_path) else {
+            return Ok(false);
+        };
+        if !meta.file_type().is_file() {
+            return Ok(false);
+        }
+        let _proc_guard = process_lock()
+            .lock()
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        let _flock = VaultFileLock::acquire(vault_path)?;
+        let raw = Zeroizing::new(
+            fs::read(vault_path).map_err(|_| DesktopCredentialError::StoreUnavailable)?,
+        );
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(false);
+        }
+        let mut parsed: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        if is_encrypted_envelope_json(&parsed) {
+            let key = load_or_create_master_key(vault_path, false)?
+                .ok_or(DesktopCredentialError::StoreUnavailable)?;
+            let mut map = decrypt_vault(&raw, &key)?;
+            let before_len = map.len();
+            map.retain(|k, _| !should_remove(k));
+            if map.len() == before_len {
+                return Ok(false);
+            }
+            let encoded = encrypt_vault(&map, &key)?;
+            atomic_write_0600(vault_path, &encoded)?;
+            return Ok(true);
+        }
+        let Some(obj) = parsed.as_object_mut() else {
+            return Ok(false);
+        };
+        let before_len = obj.len();
+        obj.retain(|k, _| !should_remove(k));
+        if obj.len() == before_len {
+            return Ok(false);
+        }
+        let serialized = Zeroizing::new(
+            serde_json::to_vec_pretty(&parsed)
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?,
+        );
+        atomic_write_0600(vault_path, &serialized)?;
+        Ok(true)
     }
 
     fn process_lock() -> &'static Mutex<()> {
@@ -2941,7 +3039,11 @@ pub fn read_local_vault_map_readonly(
     {
         platform_keyring::read_vault_file_readonly(vault_path)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux_file_vault::read_vault_file_readonly(vault_path)
+    }
+    #[cfg(windows)]
     {
         let Ok(meta) = std::fs::symlink_metadata(vault_path) else {
             return Ok(None);
@@ -2977,7 +3079,11 @@ pub fn scrub_local_vault_services(
     {
         platform_keyring::scrub_vault_file_services(vault_path, &should_remove)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux_file_vault::scrub_vault_file_services(vault_path, &should_remove)
+    }
+    #[cfg(windows)]
     {
         let Ok(meta) = std::fs::symlink_metadata(vault_path) else {
             return Ok(false);
@@ -6018,10 +6124,10 @@ mod credential_presence_tests {
 mod linux_file_vault_tests {
     use super::linux_file_vault::{
         default_linux_vault_path, force_file_vault_enabled, key_path_for_vault,
-        parse_bool_env_flag, resolve_linux_vault_path_from_env, router_delete, router_get,
-        router_get_raw, router_set, vault_delete, vault_get_raw, vault_set,
-        LinuxSecretServiceBackend, SecretServiceResult, LINUX_FORCE_FILE_VAULT_ENV,
-        LINUX_VAULT_PATH_ENV,
+        parse_bool_env_flag, read_vault_file_readonly, resolve_linux_vault_path_from_env,
+        router_delete, router_get, router_get_raw, router_set, scrub_vault_file_services,
+        vault_delete, vault_get_raw, vault_set, LinuxSecretServiceBackend, SecretServiceResult,
+        LINUX_FORCE_FILE_VAULT_ENV, LINUX_VAULT_PATH_ENV,
     };
     use super::DesktopCredentialError;
     use std::collections::BTreeMap;
@@ -6279,6 +6385,29 @@ mod linux_file_vault_tests {
             resolve_linux_vault_path_from_env(None, None, None, None, Some(fake_home)).unwrap(),
             fake_home.join(".local/share/EOStage/v3/credentials-vault.v1.json")
         );
+        assert_eq!(
+            resolve_linux_vault_path_from_env(
+                None,
+                Some(Path::new("/tmp/custom-app/v3")),
+                None,
+                None,
+                Some(fake_home),
+            )
+            .unwrap(),
+            Path::new("/tmp/custom-app/v3/credentials-vault.v1.json"),
+            "EOSTAGE_APP_DATA_DIR ending in v3 must not double-append /v3/v3"
+        );
+        assert_eq!(
+            resolve_linux_vault_path_from_env(
+                None,
+                Some(Path::new("/tmp/custom-app")),
+                None,
+                None,
+                Some(fake_home),
+            )
+            .unwrap(),
+            Path::new("/tmp/custom-app/v3/credentials-vault.v1.json")
+        );
         assert!(parse_bool_env_flag(Some("1")));
         assert!(parse_bool_env_flag(Some("true")));
         assert!(!parse_bool_env_flag(Some("0")));
@@ -6287,5 +6416,86 @@ mod linux_file_vault_tests {
         assert_eq!(LINUX_FORCE_FILE_VAULT_ENV, "EOSTAGE_LINUX_FORCE_FILE_VAULT");
         let _ = force_file_vault_enabled();
         let _ = default_linux_vault_path();
+    }
+
+    #[test]
+    fn linux_readonly_and_scrub_decrypt_reencrypt_and_support_legacy_plaintext() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let enc_path = tmp.path().join("enc").join("credentials-vault.v1.json");
+        vault_set(&enc_path, "eostage:earthengine", "token", "gee-tok-1").unwrap();
+        vault_set(&enc_path, "eostage:earthdata", "token", "edl-tok-2").unwrap();
+
+        let map = read_vault_file_readonly(&enc_path)
+            .unwrap()
+            .expect("decrypted vault JSON object");
+        assert_eq!(
+            map.get("eostage:earthengine")
+                .and_then(|s| s.get("token"))
+                .and_then(|v| v.as_str()),
+            Some("gee-tok-1")
+        );
+        assert_eq!(
+            map.get("eostage:earthdata")
+                .and_then(|s| s.get("token"))
+                .and_then(|v| v.as_str()),
+            Some("edl-tok-2")
+        );
+
+        let scrubbed =
+            scrub_vault_file_services(&enc_path, &|svc| svc == "eostage:earthengine").unwrap();
+        assert!(scrubbed);
+        assert!(
+            !scrub_vault_file_services(&enc_path, &|svc| svc == "eostage:earthengine").unwrap()
+        );
+
+        let after_raw = std::fs::read_to_string(&enc_path).unwrap();
+        assert!(after_raw.contains("\"aes-256-gcm\""));
+        assert!(!after_raw.contains("edl-tok-2"));
+        assert!(!after_raw.contains("gee-tok-1"));
+        assert_eq!(
+            std::fs::metadata(&enc_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            vault_get_raw(&enc_path, "eostage:earthengine", "token").unwrap(),
+            None
+        );
+        assert_eq!(
+            vault_get_raw(&enc_path, "eostage:earthdata", "token").unwrap(),
+            Some("edl-tok-2".to_owned())
+        );
+
+        // Legacy plaintext file compatibility
+        let plain_path = tmp.path().join("plain").join("credentials-vault.v1.json");
+        std::fs::create_dir_all(plain_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &plain_path,
+            r#"{"eostage:earthengine":{"token":"plain-gee"},"eostage:cdse":{"password":"keep"}}"#,
+        )
+        .unwrap();
+        let plain_map = read_vault_file_readonly(&plain_path)
+            .unwrap()
+            .expect("plaintext vault");
+        assert_eq!(
+            plain_map
+                .get("eostage:earthengine")
+                .and_then(|s| s.get("token"))
+                .and_then(|v| v.as_str()),
+            Some("plain-gee")
+        );
+        assert!(
+            scrub_vault_file_services(&plain_path, &|svc| svc == "eostage:earthengine").unwrap()
+        );
+        let plain_after = read_vault_file_readonly(&plain_path)
+            .unwrap()
+            .expect("scrubbed plaintext vault");
+        assert!(plain_after.get("eostage:earthengine").is_none());
+        assert_eq!(
+            plain_after
+                .get("eostage:cdse")
+                .and_then(|s| s.get("password"))
+                .and_then(|v| v.as_str()),
+            Some("keep")
+        );
     }
 }

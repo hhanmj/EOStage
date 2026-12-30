@@ -297,6 +297,9 @@ test("AppUpdateDialog freezes update metadata snapshot when props change while o
 
   const view = render(<SnapshotHarness />);
   assert.ok(view.getByTestId("update-dialog-title").textContent?.includes("v0.2.0"));
+  // On open_release_page hosts (e.g. Linux), hide the dead auto-download checkbox and label CTA clearly.
+  assert.equal(view.queryByTestId("update-dialog-auto-checkbox"), null);
+  assert.ok(!view.getByTestId("update-dialog-download-btn").textContent?.includes("下载并安装"));
 
   // Mutating update prop while dialog is open must NOT alter frozen dialog target
   fireEvent.click(view.getByTestId("mutate-update-prop"));

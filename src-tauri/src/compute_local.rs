@@ -1140,7 +1140,9 @@ fn probe_bwrap_usable(bwrap: &Path) -> bool {
     } else {
         return false;
     };
-    let output = Command::new(bwrap)
+    let mut cmd = Command::new(bwrap);
+    crate::local_file_actions::scrub_linux_appimage_env(&mut cmd);
+    let output = cmd
         .args([
             "--die-with-parent",
             "--unshare-pid",
@@ -1198,6 +1200,19 @@ fn find_usable_bwrap_bin() -> Option<PathBuf> {
         .clone()
 }
 
+/// Rebase `python_bin` into its canonicalized parent directory while preserving
+/// the final symlink leaf (e.g. `venv/bin/python3`) so Python still discovers
+/// `pyvenv.cfg` inside the canonicalized `bwrap` bind mount.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_bwrap_python_bin(python_bin: &Path) -> PathBuf {
+    if let (Some(parent), Some(file_name)) = (python_bin.parent(), python_bin.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            return canonicalize_path_lossy(parent).join(file_name);
+        }
+    }
+    canonicalize_path_lossy(python_bin)
+}
+
 #[cfg(any(target_os = "linux", test))]
 #[allow(clippy::too_many_arguments)]
 fn build_bwrap_args(
@@ -1226,7 +1241,7 @@ fn build_bwrap_args(
         "--ro-bind-try",
         "/bin",
         "/bin",
-        "--ro-bind",
+        "--ro-bind-try",
         "/lib",
         "/lib",
         "--ro-bind-try",
@@ -1281,6 +1296,8 @@ fn build_bwrap_args(
     args.push(OsString::from("--bind"));
     args.push(scratch_canon.as_os_str().to_os_string());
     args.push(scratch_canon.as_os_str().to_os_string());
+    args.push(OsString::from("--chdir"));
+    args.push(scratch_canon.as_os_str().to_os_string());
 
     let script_canon = canonicalize_path_lossy(script_path);
     args.push(OsString::from("--ro-bind"));
@@ -1311,14 +1328,21 @@ fn build_bwrap_args(
         }
     }
 
+    let bwrap_python_bin = resolve_bwrap_python_bin(&env_info.python_bin);
     args.push(OsString::from("--"));
-    args.push(env_info.python_bin.as_os_str().to_os_string());
+    args.push(bwrap_python_bin.as_os_str().to_os_string());
     args.push(OsString::from("-I"));
     args.push(OsString::from("-s"));
     args.push(OsString::from("-c"));
     args.push(OsString::from(bootstrap_script));
-    for a in python_args {
-        args.push(OsString::from(a));
+    let raw_script_str = script_path.to_string_lossy();
+    let canon_script_str = script_canon.to_string_lossy();
+    for (idx, a) in python_args.iter().enumerate() {
+        if idx == 0 && a.as_str() == raw_script_str.as_ref() {
+            args.push(OsString::from(canon_script_str.as_ref()));
+        } else {
+            args.push(OsString::from(a));
+        }
     }
     args
 }
@@ -4016,6 +4040,93 @@ conda_env = "insar-mintpy"
         assert!(net_args
             .windows(3)
             .any(|w| w == ["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"]));
+        assert!(net_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind-try", "/lib", "/lib"]));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_bwrap_args_rebases_symlinked_scratch_script_and_venv_preserving_leaf() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-bwrap-symlink-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let real_root = tmp.join("real_data");
+        let link_root = tmp.join("linked_home");
+        let real_base_py_dir = tmp.join("base_py").join("bin");
+        let real_venv = real_root.join("venv");
+        let real_scratch = real_root.join("scratch");
+        fs::create_dir_all(real_venv.join("bin")).unwrap();
+        fs::create_dir_all(&real_scratch).unwrap();
+        fs::create_dir_all(&real_base_py_dir).unwrap();
+        let base_py = real_base_py_dir.join("python3.11");
+        fs::write(&base_py, b"#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(&base_py, real_venv.join("bin/python3")).unwrap();
+        let real_script = real_scratch.join("job.py");
+        fs::write(&real_script, b"print('hi')").unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        let sym_venv = link_root.join("venv");
+        let sym_py = sym_venv.join("bin/python3");
+        let sym_scratch = link_root.join("scratch");
+        let sym_script = sym_scratch.join("job.py");
+
+        let env_info = DetectedPythonEnv {
+            kind: "venv".to_string(),
+            name: "sym-venv".to_string(),
+            python_bin: sym_py,
+            env_prefix: Some(sym_venv),
+            python_version: "3.11.0".to_string(),
+            key_packages: BTreeMap::new(),
+        };
+
+        let args: Vec<String> = build_bwrap_args(
+            &env_info,
+            "pass",
+            &sym_script,
+            &sym_scratch,
+            &[],
+            &[],
+            NetworkPolicy::Deny,
+            &[
+                sym_script.to_string_lossy().into_owned(),
+                "deny".to_string(),
+                "[]".to_string(),
+            ],
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+
+        let scratch_canon = canonicalize_path_lossy(&real_scratch)
+            .to_string_lossy()
+            .into_owned();
+        let script_canon = canonicalize_path_lossy(&real_script)
+            .to_string_lossy()
+            .into_owned();
+        let expected_py = canonicalize_path_lossy(&real_venv.join("bin"))
+            .join("python3")
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--chdir", scratch_canon.as_str()]),
+            "bwrap must pass --chdir <scratch_canon>: {args:?}"
+        );
+        let dash_idx = args.iter().position(|a| a == "--").expect("separator --");
+        assert_eq!(
+            args[dash_idx + 1],
+            expected_py,
+            "bwrap python_bin must be rebased to canonical venv bin while keeping symlink leaf"
+        );
+        assert_eq!(
+            args[dash_idx + 6],
+            script_canon,
+            "bwrap script arg must be canonicalized to match bind mount"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -618,24 +618,26 @@ export function AppUpdateDialog({
           </div>
         </div>
 
-        {/* Auto-update Opt-In Checkbox (design-system dark/light styling) */}
-        <label className="mt-5 inline-flex w-fit items-center gap-2.5 text-[13px] text-sp-text select-none cursor-pointer">
-          <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center">
-            <input
-              type="checkbox"
-              data-testid="update-dialog-auto-checkbox"
-              checked={autoInstall}
-              onChange={(e) => handleToggleAutoInstall(e.target.checked)}
-              className="peer h-4 w-4 appearance-none rounded-[4px] border border-sp-line bg-sp-surface transition-colors checked:border-sp-text checked:bg-sp-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent cursor-pointer"
-            />
-            <Check
-              aria-hidden="true"
-              strokeWidth={3}
-              className="pointer-events-none absolute h-3 w-3 text-sp-card opacity-0 transition-opacity peer-checked:opacity-100"
-            />
-          </span>
-          <span>{t("shell.appUpdate.autoInstallLabel")}</span>
-        </label>
+        {/* Auto-update Opt-In Checkbox (shown only on platforms that support in-app downloads) */}
+        {canStartInApp && (
+          <label className="mt-5 inline-flex w-fit items-center gap-2.5 text-[13px] text-sp-text select-none cursor-pointer">
+            <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center">
+              <input
+                type="checkbox"
+                data-testid="update-dialog-auto-checkbox"
+                checked={autoInstall}
+                onChange={(e) => handleToggleAutoInstall(e.target.checked)}
+                className="peer h-4 w-4 appearance-none rounded-[4px] border border-sp-line bg-sp-surface transition-colors checked:border-sp-text checked:bg-sp-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent cursor-pointer"
+              />
+              <Check
+                aria-hidden="true"
+                strokeWidth={3}
+                className="pointer-events-none absolute h-3 w-3 text-sp-card opacity-0 transition-opacity peer-checked:opacity-100"
+              />
+            </span>
+            <span>{t("shell.appUpdate.autoInstallLabel")}</span>
+          </label>
+        )}
 
         {/* Live Download & Verification Progress */}
         {effectiveDownloading && (
@@ -977,7 +979,9 @@ export function AppUpdateDialog({
                     : t("shell.appUpdate.downloadingBtn")
                   : effectiveStatusMessage?.kind === "error"
                     ? t("shell.appUpdate.retryBtn")
-                    : t("shell.appUpdate.downloadUpdateBtn")}
+                    : canStartInApp
+                      ? t("shell.appUpdate.downloadUpdateBtn")
+                      : t("shell.about.openReleasePage")}
               </span>
             </button>
           </div>
