@@ -8,6 +8,11 @@ export const MAP_PROVIDER_KEYS = [
   "arcgisSatellite",
   "arcgisTopo",
   "arcgisStreet",
+  "arcgisHillshade",
+  "arcgisHillshadeDark",
+  "arcgisLightGray",
+  "arcgisDarkGray",
+  "arcgisOcean",
   "openTopoMap",
   "googleSatellite",
   "googleMap",
@@ -18,6 +23,7 @@ export const MAP_PROVIDER_KEYS = [
   "tiandituVector",
   "tiandituTerrain",
   "eoxSentinel2",
+  "eoxBlackMarble",
   "nasaBlueMarble",
 ] as const;
 
@@ -41,6 +47,8 @@ export type MapProviderDefinition = {
   attribution: string;
   attribution_full?: string;
   category_note?: string;
+  deprecated?: boolean;
+  recommended_replacement?: MapProviderKey;
 };
 
 export const MAP_PROVIDER_CONTRACT = contract as {

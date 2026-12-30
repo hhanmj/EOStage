@@ -7,7 +7,12 @@ use std::time::{Duration, Instant};
 
 use insar_core::ProviderNetworkPolicy;
 use reqwest::blocking::Client;
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
+
+const MAX_TRANSIENT_ATTEMPTS: usize = 3;
+const TRANSIENT_BACKOFF_MS: [u64; 2] = [500, 1_000];
+const MAX_RETRY_AFTER_SECS: u64 = 30;
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(20);
 
 use super::*;
 use crate::catalog::spatial::PreparedCatalogueAoi;
@@ -763,14 +768,6 @@ impl StacTransport {
         total_bytes: &mut usize,
     ) -> ProviderResult<Value> {
         check_stop(cancelled, deadline)?;
-        let timeout = self
-            .limits
-            .request_timeout
-            .min(deadline.saturating_duration_since(Instant::now()));
-        if timeout.is_zero() {
-            return Err(timeout_error("overall_deadline"));
-        }
-        let request_started = Instant::now();
         let actual = self
             .socket
             .join(&plan.url[Position::BeforePath..Position::AfterQuery])
@@ -779,42 +776,86 @@ impl StacTransport {
         if actual.origin() != self.socket.origin() {
             return Err(cursor_error("loopback_scope"));
         }
-        let builder = match plan.method {
-            StacHttpMethod::Get => self.client.get(actual),
+        let post_bytes = match plan.method {
+            StacHttpMethod::Get => None,
             StacHttpMethod::Post => {
                 let body = plan.body.as_ref().ok_or_else(|| query_error("post_body"))?;
                 let bytes = serde_json::to_vec(body).map_err(|_| query_error("post_body"))?;
                 if bytes.len() > MAX_CURSOR_BYTES {
                     return Err(limit_error("request_body"));
                 }
-                self.client
-                    .post(actual)
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(bytes)
+                Some(bytes)
             }
         };
-        let sent = builder
-            .header(ACCEPT, "application/geo+json, application/json")
-            .header(ACCEPT_ENCODING, "identity")
-            .timeout(timeout)
-            .send();
-        check_stop(cancelled, deadline)?;
-        let mut response = sent.map_err(|err| {
-            // Shared STAC (Planetary Computer / Earth Search) transport
-            // classification point for on-failure upstream status probing.
-            // Catalog search requests are keyless; no request credential exists
-            // to register on the scrubber.
-            let _ = self
-                .upstream_status
-                .record_with_secrets(crate::diagnostics::classify_transport_failure(&err), &[]);
-            if err.is_timeout() {
-                self.tag_provider_id(timeout_error("request_deadline"))
-            } else {
-                self.tag_provider_id(network_error("request_failed"))
+
+        let mut attempt = 0usize;
+        let (mut response, timeout, request_started) = loop {
+            check_stop(cancelled, deadline)?;
+            let timeout = self
+                .limits
+                .request_timeout
+                .min(deadline.saturating_duration_since(Instant::now()));
+            if timeout.is_zero() {
+                return Err(timeout_error("overall_deadline"));
             }
-        })?;
-        let status = response.status().as_u16();
-        if status != 200 {
+            let request_started = Instant::now();
+            let builder = match plan.method {
+                StacHttpMethod::Get => self.client.get(actual.clone()),
+                StacHttpMethod::Post => self
+                    .client
+                    .post(actual.clone())
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(post_bytes.clone().unwrap_or_default()),
+            };
+            let sent = builder
+                .header(ACCEPT, "application/geo+json, application/json")
+                .header(ACCEPT_ENCODING, "identity")
+                .timeout(timeout)
+                .send();
+            check_stop(cancelled, deadline)?;
+            let response = match sent {
+                Ok(resp) => resp,
+                Err(err) => {
+                    // Retry transient non-timeout connection errors within the bounded budget.
+                    if !err.is_timeout() && attempt + 1 < MAX_TRANSIENT_ATTEMPTS {
+                        let backoff = Duration::from_millis(TRANSIENT_BACKOFF_MS[attempt]);
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining > backoff + Duration::from_millis(25) {
+                            sleep_cancellable(backoff, cancelled, deadline)?;
+                            attempt += 1;
+                            continue;
+                        }
+                    }
+                    // Shared STAC (Planetary Computer / Earth Search) transport
+                    // classification point for on-failure upstream status probing.
+                    // Catalog search requests are keyless; no request credential exists
+                    // to register on the scrubber.
+                    let _ = self.upstream_status.record_with_secrets(
+                        crate::diagnostics::classify_transport_failure(&err),
+                        &[],
+                    );
+                    return Err(if err.is_timeout() {
+                        self.tag_provider_id(timeout_error("request_deadline"))
+                    } else {
+                        self.tag_provider_id(network_error("request_failed"))
+                    });
+                }
+            };
+            let status = response.status().as_u16();
+            if status == 200 {
+                break (response, timeout, request_started);
+            }
+            if is_retryable_stac_status(status) && attempt + 1 < MAX_TRANSIENT_ATTEMPTS {
+                let backoff = parse_retry_after_header(response.headers().get(RETRY_AFTER))
+                    .unwrap_or_else(|| Duration::from_millis(TRANSIENT_BACKOFF_MS[attempt]));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining > backoff + Duration::from_millis(25) {
+                    drop(response);
+                    sleep_cancellable(backoff, cancelled, deadline)?;
+                    attempt += 1;
+                    continue;
+                }
+            }
             if (500..=599).contains(&status) {
                 // Shared STAC HTTP 5xx classification point for probing.
                 let _ = self
@@ -823,7 +864,7 @@ impl StacTransport {
                 return Err(self.tag_provider_id(status_error(status)));
             }
             return Err(status_error(status));
-        }
+        };
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
@@ -916,6 +957,49 @@ fn validate_link_overrides(value: Option<&Value>) -> ProviderResult<()> {
         }
     }
     Ok(())
+}
+
+fn is_retryable_stac_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn parse_retry_after_header(value: Option<&reqwest::header::HeaderValue>) -> Option<Duration> {
+    let raw = value?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let now = chrono::Utc::now();
+        let delta = dt.with_timezone(&chrono::Utc).signed_duration_since(now);
+        let secs = delta.num_seconds().clamp(0, MAX_RETRY_AFTER_SECS as i64) as u64;
+        return Some(Duration::from_secs(secs));
+    }
+    None
+}
+
+fn sleep_cancellable(
+    delay: Duration,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    deadline: Instant,
+) -> ProviderResult<()> {
+    if delay.is_zero() {
+        return check_stop(cancelled, deadline);
+    }
+    let wake_at = Instant::now() + delay;
+    loop {
+        check_stop(cancelled, deadline)?;
+        let now = Instant::now();
+        if now >= wake_at {
+            return Ok(());
+        }
+        let step = wake_at
+            .saturating_duration_since(now)
+            .min(CANCEL_POLL_SLICE);
+        std::thread::sleep(step);
+    }
 }
 
 fn check_stop(cancelled: &(dyn Fn() -> bool + Sync), deadline: Instant) -> ProviderResult<()> {

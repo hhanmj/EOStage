@@ -32,6 +32,7 @@ import {
   isContinentalPassSpan,
 } from "@/lib/asfFullSceneTask";
 import { useNetworkProxyRetry } from "@/hooks/useNetworkProxyRetry";
+import { isNetworkTransportFailure } from "@/shell/api/networkSettingsLogic";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { StableButtonLabel } from "@/components/ui/button";
 import { isNisarRslcProduct } from "@/lib/nisarSubset";
@@ -274,6 +275,7 @@ export interface ManualWorkbenchProps {
   onFrameChange: (f: string) => void;
   searching: boolean;
   searchError?: string | null;
+  searchErrorCode?: string | null;
   onTriggerSearch: () => void;
   onRefreshSearch?: () => void;
   activeSourceView?: SourceView | null;
@@ -371,6 +373,7 @@ export interface ManualWorkbenchProps {
   onCloseInlineLogin?: () => void;
   onSuccessInlineLogin?: () => Promise<void>;
   onOpenSettings?: (accountId?: AccountId) => void;
+  onOpenNetworkProxySettings?: () => void;
   onOpenCatalog?: (opts?: { geeOnly?: boolean }) => void;
   companionState?: CompanionState;
   onCompanionStateChange?: (next: CompanionState) => void;
@@ -474,6 +477,7 @@ export function ManualWorkbench({
   onFrameChange,
   searching,
   searchError,
+  searchErrorCode,
   onTriggerSearch,
   onRefreshSearch,
   activeSourceView,
@@ -562,6 +566,7 @@ export function ManualWorkbench({
   onCloseInlineLogin,
   onSuccessInlineLogin,
   onOpenSettings,
+  onOpenNetworkProxySettings,
   onOpenCatalog,
   companionState: externalCompanionState,
   onCompanionStateChange,
@@ -624,7 +629,6 @@ export function ManualWorkbench({
   ) || isStoppedEarly(batchDelivery);
   const deliveryLoading = isLoading(batchDelivery);
   const hasPreviousBatch = Boolean(activeSourceView?.batch_id) && !deliveryLoading;
-  const hasLastErrorWithBatch = Boolean(activeSourceView?.last_error && activeSourceView?.batch_id);
   const localizedSourceFailureReason = formatSourceSearchFailureReason(
     activeSourceView?.last_error,
     searchError,
@@ -641,10 +645,16 @@ export function ManualWorkbench({
         .join(" "),
     [localizedSourceFailureReason, searchError, activeSourceView?.last_error, inlineToolResult],
   );
-  const searchFailureCodes = useMemo(
-    () => (activeSourceView?.last_error?.code ? [activeSourceView.last_error.code] : null),
-    [activeSourceView?.last_error],
-  );
+  const searchFailureCodes = useMemo(() => {
+    const codes: string[] = [];
+    if (activeSourceView?.last_error?.code) {
+      codes.push(activeSourceView.last_error.code);
+    }
+    if (searchErrorCode && !codes.includes(searchErrorCode)) {
+      codes.push(searchErrorCode);
+    }
+    return codes.length > 0 ? codes : null;
+  }, [activeSourceView?.last_error, searchErrorCode]);
   const {
     canSwitchToSystemProxyAndRetry,
     switchingProxy: switchingSearchProxy,
@@ -660,14 +670,29 @@ export function ManualWorkbench({
       ),
     context: {
       resourceId: activeSourceView?.resource_id || activeResourceId,
-      demSource: demSource ?? null,
+      demSource:
+        scientificMode === "dem" || activeResourceId.startsWith("dem.")
+          ? (demSource ?? null)
+          : null,
       errorText: combinedSearchFailureMessage,
     },
     codes: searchFailureCodes,
     message: combinedSearchFailureMessage,
   });
+  const canCheckNetworkProxySettings =
+    !isSearching &&
+    !searching &&
+    !canSwitchToSystemProxyAndRetry &&
+    Boolean(onOpenNetworkProxySettings) &&
+    isNetworkTransportFailure({
+      codes: searchFailureCodes,
+      message: combinedSearchFailureMessage,
+    });
   const totalCount = resultTotalCount ?? scenes.length;
   const counts = deliveryCounts(batchDelivery, totalCount);
+  const hasLastErrorWithBatch =
+    Boolean(activeSourceView?.last_error && activeSourceView?.batch_id) ||
+    Boolean(searchError && counts.headline > 0);
   const hasMoreResults = scenes.length < totalCount;
   const staleBatchAgeLabel = useMemo(
     () => staleSearchBatchAgeLabel(activeSourceView?.searched_at),
@@ -2987,7 +3012,7 @@ export function ManualWorkbench({
               <span className="whitespace-nowrap font-mono text-xs text-sp-warning-text/80">
                 {t("mapWorkbench.results.continueBrowsing")}
               </span>
-              {canSwitchToSystemProxyAndRetry && onTriggerSearch && (
+              {canSwitchToSystemProxyAndRetry && onTriggerSearch ? (
                 <button
                   type="button"
                   data-testid="retained-search-switch-proxy-retry-btn"
@@ -2998,7 +3023,17 @@ export function ManualWorkbench({
                   <Globe className="h-3 w-3 shrink-0" />
                   <span>{t("settings.network.switchChannelToSystemProxyAndRetry")}</span>
                 </button>
-              )}
+              ) : canCheckNetworkProxySettings && onOpenNetworkProxySettings ? (
+                <button
+                  type="button"
+                  data-testid="retained-search-check-proxy-settings-btn"
+                  onClick={onOpenNetworkProxySettings}
+                  className="h-6 shrink-0 whitespace-nowrap px-2 inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface text-[13px] font-semibold text-sp-text hover:bg-sp-hover cursor-pointer"
+                >
+                  <Globe className="h-3 w-3 shrink-0" />
+                  <span>{t("settings.network.checkNetworkProxySettings")}</span>
+                </button>
+              ) : null}
               {onTriggerSearch && (
                 <button
                   type="button"
@@ -3124,7 +3159,14 @@ export function ManualWorkbench({
                       disabled: isSearching || switchingSearchProxy,
                       testId: "search-switch-proxy-retry-btn",
                     }
-                  : undefined
+                  : canCheckNetworkProxySettings && onOpenNetworkProxySettings
+                    ? {
+                        label: t("settings.network.checkNetworkProxySettings"),
+                        icon: <Globe aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />,
+                        onClick: onOpenNetworkProxySettings,
+                        testId: "search-check-proxy-settings-btn",
+                      }
+                    : undefined
               }
             />
           </div>

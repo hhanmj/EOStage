@@ -82,11 +82,13 @@ import {
   setBlendMode,
   setOpacity as setRegistryOpacity,
   setPinned as setRegistryPinned,
+  setSwipeState as setRegistrySwipeState,
   setVisibility as setRegistryVisibility,
   subscribeMapLayerRegistry,
 } from "@/lib/mapLayers/mapLayerRegistry";
 import type { MapLayerBlendMode, MapLayerRecord as RegistryMapLayerRecord } from "@/lib/mapLayers/types";
 import {
+  buildContinuousLegendVisual,
   formatColorbarTickValue,
   normalizePaletteColor,
   stripStaticDemReducerSuffix,
@@ -312,7 +314,12 @@ function registryRecordToPanelRow(record: RegistryMapLayerRecord): MapLayerRecor
     legend: record.legend,
     source: {
       bbox,
-      imageUrl: spec.renderKind === "raster_image" || spec.renderKind === "hillshade_mdow" ? spec.imageUrl : null,
+      imageUrl:
+        spec.renderKind === "raster_image" || spec.renderKind === "hillshade_mdow"
+          ? spec.imageUrl
+          : spec.renderKind === "raster_tiles"
+            ? (spec.previewDataUrl ?? null)
+            : null,
       tileUrlTemplate: spec.renderKind === "raster_tiles" ? spec.tileUrlTemplate : null,
       geojson: isVector ? (spec.data as Record<string, unknown>) : null,
     },
@@ -485,8 +492,17 @@ function LayerLegendStrip({
     Number.isFinite(continuous.min) &&
     Number.isFinite(continuous.max)
   ) {
-    const normalizedPalette = continuous.palette.map((c) => normalizePaletteColor(c));
-    const gradient = `linear-gradient(90deg, ${normalizedPalette.join(", ")})`;
+    const layerMeta = layer as {
+      colormapId?: string | null;
+      zeroAnchored?: boolean;
+    };
+    const visual = buildContinuousLegendVisual({
+      palette: continuous.palette.map((c) => normalizePaletteColor(c)),
+      min: continuous.min,
+      max: continuous.max,
+      colormapId: continuous.colormapId ?? layerMeta.colormapId ?? null,
+      zeroAnchored: continuous.zeroAnchored ?? layerMeta.zeroAnchored,
+    });
     return (
       <div
         data-testid="gis-layer-legend"
@@ -500,11 +516,30 @@ function LayerLegendStrip({
           <span className="tabular-nums text-sp-text-muted">{Math.round(layer.opacity * 100)}%</span>
         </div>
         <div
-          className="h-2 w-full rounded-full border border-sp-line/60"
-          style={{ background: gradient, opacity: Math.max(0.15, layer.opacity) }}
-        />
-        <div className="mt-1 flex items-center justify-between text-xs tabular-nums text-sp-text-muted">
+          data-testid="gis-layer-legend-gradient"
+          data-zero-pct={visual.zeroPct !== null ? visual.zeroPct.toFixed(2) : undefined}
+          className="relative h-2 w-full rounded-full border border-sp-line/60"
+          style={{ background: visual.gradientCss, opacity: Math.max(0.15, layer.opacity) }}
+        >
+          {visual.isZeroAnchored && visual.zeroPct !== null && (
+            <span
+              data-testid="gis-layer-legend-zero-marker"
+              className="pointer-events-none absolute top-0 bottom-0 w-px bg-sp-text/75"
+              style={{ left: `${visual.zeroPct}%` }}
+            />
+          )}
+        </div>
+        <div className="relative mt-1 flex items-center justify-between text-xs tabular-nums text-sp-text-muted">
           <span>{formatColorbarTickValue(continuous.min)}</span>
+          {visual.isZeroAnchored && visual.zeroPct !== null && visual.zeroPct >= 10 && visual.zeroPct <= 90 && (
+            <span
+              data-testid="gis-layer-legend-zero-tick"
+              className="absolute top-0 -translate-x-1/2"
+              style={{ left: `${visual.zeroPct}%` }}
+            >
+              0
+            </span>
+          )}
           <span>{formatColorbarTickValue(continuous.max)}</span>
         </div>
       </div>
@@ -799,21 +834,80 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   // popover opens laser-focused on the active map-layer stack.
   const [basemapOpen, setBasemapOpen] = useState(false);
 
-  const swipeLeftLayer = workspace.swipe.leftLayerId
-    ? workspace.layersById[workspace.swipe.leftLayerId] ?? null
-    : null;
-  const swipeRightLayer = workspace.swipe.rightLayerId
-    ? workspace.layersById[workspace.swipe.rightLayerId] ?? null
-    : null;
+  const registryBucket = useMemo(
+    () => selectWorkspaceBucket(registrySnapshot, props.workspaceId),
+    [registrySnapshot, props.workspaceId],
+  );
+  const normalizeSwipeSlotId = (id: string | null | undefined): string | null => {
+    if (!id) return null;
+    if (workspace.layersById[id]) return id;
+    if (registryBucket.layersById[id]) return id;
+    if (id.startsWith("gee:")) {
+      const bare = id.slice("gee:".length);
+      if (bare && registryBucket.layersById[bare]) return bare;
+    }
+    return null;
+  };
+  const resolveSwipeSlotRow = (id: string | null | undefined): { id: string; title: string } | null => {
+    const normalized = normalizeSwipeSlotId(id);
+    if (!normalized) return null;
+    const storeRow = workspace.layersById[normalized];
+    if (storeRow) return storeRow;
+    const regRow = registryBucket.layersById[normalized];
+    if (regRow) return { id: regRow.id, title: regRow.title };
+    return null;
+  };
+  const resolveEffectiveSwipeSlot = (
+    storeSlotId: string | null | undefined,
+    registrySlotId: string | null | undefined,
+  ): string | null => {
+    const fromStore = normalizeSwipeSlotId(storeSlotId);
+    if (fromStore) return fromStore;
+    if (!registrySlotId) return null;
+    if (workspace.layersById[`gee:${registrySlotId}`]) return `gee:${registrySlotId}`;
+    if (registryBucket.layersById[registrySlotId]) return registrySlotId;
+    return null;
+  };
+  const effectiveSwipeLeftId = resolveEffectiveSwipeSlot(
+    workspace.swipe.leftLayerId,
+    registryBucket.swipe.leftLayerId,
+  );
+  const effectiveSwipeRightId = resolveEffectiveSwipeSlot(
+    workspace.swipe.rightLayerId,
+    registryBucket.swipe.rightLayerId,
+  );
+  const effectiveSwipeEnabled = Boolean(
+    effectiveSwipeLeftId && effectiveSwipeRightId && effectiveSwipeLeftId !== effectiveSwipeRightId,
+  );
+  const effectiveSwipePos =
+    workspace.swipe.leftLayerId || workspace.swipe.rightLayerId
+      ? workspace.swipe.positionPct
+      : registryBucket.swipe.positionPct;
+  const swipeLeftLayer = resolveSwipeSlotRow(effectiveSwipeLeftId);
+  const swipeRightLayer = resolveSwipeSlotRow(effectiveSwipeRightId);
   const hasAnySwipe = Boolean(swipeLeftLayer || swipeRightLayer);
 
   const syncGeeSwipeIfApplicable = (nextLeftId: string | null, nextRightId: string | null, nextPos: number) => {
-    const leftGee = nextLeftId ? workspace.layersById[nextLeftId]?.source.geeLayerId ?? null : null;
-    const rightGee = nextRightId ? workspace.layersById[nextRightId]?.source.geeLayerId ?? null : null;
+    const resolveBackendSwipeId = (id: string | null): string | null => {
+      const normalized = normalizeSwipeSlotId(id);
+      if (!normalized) return null;
+      const storeRow = workspace.layersById[normalized];
+      if (storeRow?.source.geeLayerId) return storeRow.source.geeLayerId;
+      if (!storeRow && registryBucket.layersById[normalized]) return normalized;
+      return null;
+    };
+    const leftId = resolveBackendSwipeId(nextLeftId);
+    const rightId = resolveBackendSwipeId(nextRightId);
+    // Never call onSwipeGeeChange with a nullified non-GEE slot (e.g. preview:*
+    // or geodata:active), because setGeeSwipeState writes back into workspace.swipe
+    // and would clobber the non-GEE slot.
+    if ((nextLeftId && !leftId) || (nextRightId && !rightId)) {
+      return;
+    }
     props.onSwipeGeeChange?.({
-      enabled: Boolean(leftGee && rightGee && leftGee !== rightGee),
-      leftLayerId: leftGee,
-      rightLayerId: rightGee,
+      enabled: Boolean(leftId && rightId && leftId !== rightId),
+      leftLayerId: leftId,
+      rightLayerId: rightId,
       positionPct: nextPos,
     });
   };
@@ -923,29 +1017,88 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   };
 
   const handleAssignSwipe = (side: "left" | "right", layerId: string | null) => {
-    assignSwipeSlot(props.workspaceId, side, layerId);
     const nextLeft =
       side === "left"
         ? layerId
-        : layerId && workspace.swipe.leftLayerId === layerId
+        : layerId && effectiveSwipeLeftId === layerId
           ? null
-          : workspace.swipe.leftLayerId;
+          : effectiveSwipeLeftId;
     const nextRight =
       side === "right"
         ? layerId
-        : layerId && workspace.swipe.rightLayerId === layerId
+        : layerId && effectiveSwipeRightId === layerId
           ? null
-          : workspace.swipe.rightLayerId;
-    syncGeeSwipeIfApplicable(nextLeft, nextRight, workspace.swipe.positionPct);
+          : effectiveSwipeRightId;
+    const isRegistryNativeId = (id: string | null): boolean =>
+      Boolean(id && !workspace.layersById[id] && registryBucket.layersById[id]);
+    const isRegistryNativeTarget = isRegistryNativeId(layerId);
+    const toRegSlot = (id: string | null): string | null => {
+      if (!id) return null;
+      if (id.startsWith("gee:")) return id.slice("gee:".length);
+      if (registryBucket.layersById[id]) return id;
+      return null;
+    };
+    if (
+      isRegistryNativeTarget ||
+      (!layerId && !workspace.swipe.leftLayerId && !workspace.swipe.rightLayerId)
+    ) {
+      // Clear any store-side slot on the side being replaced so workspace.swipe
+      // never shadows the newly selected registry-native layer.
+      if (side === "left" && workspace.swipe.leftLayerId) {
+        assignSwipeSlot(props.workspaceId, "left", null);
+      } else if (side === "right" && workspace.swipe.rightLayerId) {
+        assignSwipeSlot(props.workspaceId, "right", null);
+      }
+      const regLeft = toRegSlot(nextLeft);
+      const regRight = toRegSlot(nextRight);
+      setRegistrySwipeState(props.workspaceId, {
+        enabled: Boolean(regLeft && regRight && regLeft !== regRight),
+        leftLayerId: regLeft,
+        rightLayerId: regRight,
+        positionPct: effectiveSwipePos,
+      });
+    } else {
+      assignSwipeSlot(props.workspaceId, side, layerId);
+      // Preserve an opposite registry-native slot that mirrorSwipeToRegistry
+      // cannot see inside workspace.swipe.
+      if (
+        isRegistryNativeId(nextLeft) ||
+        isRegistryNativeId(nextRight) ||
+        (layerId === null && (registryBucket.swipe.leftLayerId || registryBucket.swipe.rightLayerId))
+      ) {
+        const regLeft = toRegSlot(nextLeft);
+        const regRight = toRegSlot(nextRight);
+        setRegistrySwipeState(props.workspaceId, {
+          enabled: Boolean(regLeft && regRight && regLeft !== regRight),
+          leftLayerId: regLeft,
+          rightLayerId: regRight,
+          positionPct: effectiveSwipePos,
+        });
+      }
+    }
+    syncGeeSwipeIfApplicable(nextLeft, nextRight, effectiveSwipePos);
   };
 
   const handleSwipePos = (positionPct: number) => {
+    const prevRegSwipe = registryBucket.swipe;
     setSwipePosition(props.workspaceId, positionPct);
-    syncGeeSwipeIfApplicable(workspace.swipe.leftLayerId, workspace.swipe.rightLayerId, positionPct);
+    if (prevRegSwipe.leftLayerId || prevRegSwipe.rightLayerId) {
+      setRegistrySwipeState(props.workspaceId, {
+        ...prevRegSwipe,
+        positionPct,
+      });
+    }
+    syncGeeSwipeIfApplicable(effectiveSwipeLeftId, effectiveSwipeRightId, positionPct);
   };
 
   const handleClearSwipe = () => {
     clearSwipe(props.workspaceId);
+    setRegistrySwipeState(props.workspaceId, {
+      enabled: false,
+      leftLayerId: null,
+      rightLayerId: null,
+      positionPct: 50,
+    });
     props.onSwipeGeeChange?.({
       enabled: false,
       leftLayerId: null,
@@ -1193,10 +1346,6 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   // catalog rows fold into the merged "GeoCompute & Catalog" section.
   const registryGroups = useMemo(
     () => selectRegistryGroupedLayers(registrySnapshot, props.workspaceId),
-    [registrySnapshot, props.workspaceId],
-  );
-  const registryBucket = useMemo(
-    () => selectWorkspaceBucket(registrySnapshot, props.workspaceId),
     [registrySnapshot, props.workspaceId],
   );
   // Enrich store rows backed by a Registry record so canonical group, badge,
@@ -1492,8 +1641,8 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     const idxInGroup = groupLayers.findIndex((item) => item.id === layer.id);
     const expanded = expandedId === layer.id;
     const effectivelyVisible = isLayerEffectivelyVisible(workspace, layer);
-    const isLeft = workspace.swipe.leftLayerId === layer.id;
-    const isRight = workspace.swipe.rightLayerId === layer.id;
+    const isLeft = effectiveSwipeLeftId === layer.id;
+    const isRight = effectiveSwipeRightId === layer.id;
     const canMoveUp =
       idxInGroup > 0 && canReorderRows(layer, groupLayers[idxInGroup - 1]);
     const canMoveDown =
@@ -1919,7 +2068,11 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
 
               {layer.swipeEligible &&
                 props.swipeSupported &&
-                Boolean(layer.source.geeLayerId) &&
+                Boolean(
+                  layer.source.tileUrlTemplate ||
+                    (layer.source.imageUrl && layer.source.bbox) ||
+                    layer.source.geeLayerId,
+                ) &&
                 layer.capabilities.flat && (
                 <div className="inline-flex items-center overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface text-xs">
                   <button
@@ -2352,19 +2505,19 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               {t("panels.map.layerManagerSwipeClear")}
             </button>
           </div>
-          {workspace.swipe.enabled && (
+          {effectiveSwipeEnabled && (
             <div className="flex items-center gap-2">
               <input
                 type="range"
                 aria-label={t("panels.map.layerManagerSwipePosition")}
                 min="2"
                 max="98"
-                value={workspace.swipe.positionPct}
+                value={effectiveSwipePos}
                 onChange={(event) => handleSwipePos(Number(event.target.value))}
                 className="sp-range-slider min-w-0 flex-1"
               />
               <output className="w-9 text-right font-mono tabular-nums text-sp-text-secondary">
-                {workspace.swipe.positionPct}%
+                {effectiveSwipePos}%
               </output>
             </div>
           )}

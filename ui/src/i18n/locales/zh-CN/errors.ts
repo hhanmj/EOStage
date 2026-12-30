@@ -42,6 +42,7 @@ export const errors = {
     ACP_PERMISSION_RESPOND_FAILED: "回传本机 ACP Agent 权限审批结果失败",
     ACP_SESSION_CLOSE_FAILED: "关闭本机 ACP Agent 会话失败",
     ACP_INSTALL_FAILED: "安装本机 ACP 适配器失败，请检查网络或 npm 权限后重试",
+    ACP_NODE_RUNTIME_MISSING: "未检测到 Node.js / npm 运行时。请安装 Node.js LTS（nodejs.org）或执行 conda install -c conda-forge nodejs，完成后点击「重新扫描」",
     ACP_SESSION_SET_MODEL_FAILED: "切换本机 ACP 会话子模型失败",
     ACP_QUESTION_RESPOND_FAILED: "回传本机 ACP Agent 问题答复失败",
     ACP_HISTORY_FAILED: "读写本机 ACP 历史会话失败",
@@ -118,6 +119,10 @@ export const errors = {
     CATALOGUE_PROFILE_UNAVAILABLE: "当前数据源配置不完整，请更新 EOStage 后重试。",
     CATALOGUE_QUERY_INVALID: "当前检索条件无效，请检查时间、AOI 和数据集筛选参数后重试。",
     CATALOGUE_FILTER_INVALID: "当前筛选条件无效，请检查数据集支持的筛选项后重试。",
+    LICSAR_JASMIN_UNAVAILABLE: "无法连接 COMET-LiCSAR (JASMIN) 上游目录服务。请检查设置中 COMET-LiCSAR 通道的系统代理或手动代理配置后重试。",
+    LICSAR_UPSTREAM_NOT_FOUND: "COMET-LiCSAR (JASMIN) 上游归档中未找到该轨道/Frame 或时间窗口对应的已发布目录与产品。请调整研究区、轨道号或时间范围后重试。",
+    LICSAR_UPSTREAM_TIMEOUT: "COMET-LiCSAR (JASMIN / CMR) 检索请求超时。请检查设置中 COMET-LiCSAR 通道的系统代理或手动代理配置后重试。",
+    LICSAR_TRACK_DISCOVERY_FAILED: "无法从 NASA ASF CMR 获取覆盖当前 AOI 的 Sentinel-1 相对轨道号。请检查网络或代理设置后重试。",
     CATALOGUE_FILTER_UNSUPPORTED: "当前数据集不支持所选筛选条件，请调整筛选项后重试。",
     CATALOGUE_HTTP_CLIENT_FAILURE: "当前目录服务拒绝了检索请求，请检查筛选条件或重新加载 AOI 后重试。",
     CATALOGUE_HTTP_SERVER_FAILURE: "当前目录服务暂时不可用，请稍后重试。",
@@ -384,6 +389,9 @@ export const errors = {
       unsupported_repository: "当前 DOI 或数据集链接暂不支持自动解析文件清单（目前支持 Zenodo 与 Figshare）。",
       blocked_url: "开放科学数据源或文件链接未通过安全校验，请求已安全停止。",
       upstream_error: "开放科学数据源服务暂时不可用或返回了异常响应，请检查网络与代理设置后稍后重试。",
+    },
+    acp: {
+      node_runtime_missing: "未检测到 Node.js / npm 运行时。请安装 Node.js LTS（nodejs.org）或执行 conda install -c conda-forge nodejs，完成后点击「重新扫描」。",
     },
   },
 } as const;

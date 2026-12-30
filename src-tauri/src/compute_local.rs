@@ -75,17 +75,25 @@ const PYTHON_ISOLATED_BOOTSTRAP: &str = r#"import json, os, runpy, sys
 script_path = sys.argv[1]
 network_policy = sys.argv[2]
 script_args = json.loads(sys.argv[3])
-_scratch_root = os.path.realpath(os.environ.get("EOSTAGE_WORKSPACE_SCRATCH") or os.getcwd())
-_scratch_norm = os.path.normcase(_scratch_root)
-_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+def _strip_win_verbatim(p):
+    if os.name == "nt":
+        if p.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + p[8:]
+        if p.startswith("\\\\?\\"):
+            return p[4:]
+    return p
 
 def _norm_abs(raw_path):
-    p = os.fsdecode(raw_path)
+    p = _strip_win_verbatim(os.fsdecode(raw_path))
     if not p:
         return ""
     if not os.path.isabs(p):
         p = os.path.join(os.getcwd(), p)
-    return os.path.normcase(os.path.realpath(p))
+    return os.path.normcase(_strip_win_verbatim(os.path.realpath(p)))
+
+_scratch_norm = _norm_abs(os.environ.get("EOSTAGE_WORKSPACE_SCRATCH") or os.getcwd())
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 def _under_root(resolved, root_norm):
     return resolved == root_norm or resolved.startswith(root_norm + os.sep)
@@ -124,7 +132,7 @@ def _collect_read_allowlist():
         for env_key in ("SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)"):
             val = os.environ.get(env_key)
             if val and os.path.exists(val):
-                roots.add(os.path.normcase(os.path.realpath(val)))
+                roots.add(_norm_abs(val))
 
     # Always allow scratch and the target script literal itself.
     roots.add(_scratch_norm)
@@ -138,14 +146,14 @@ def _collect_read_allowlist():
         getattr(sys, "base_exec_prefix", None),
     ):
         if prefix and os.path.exists(prefix):
-            roots.add(os.path.normcase(os.path.realpath(prefix)))
+            roots.add(_norm_abs(prefix))
     for sp in getattr(sys, "path", ()):
         if sp and os.path.exists(sp):
-            resolved = os.path.normcase(os.path.realpath(sp))
-            if resolved != os.path.normcase(os.path.realpath("/")):
+            resolved = _norm_abs(sp)
+            if resolved != _norm_abs("/"):
                 roots.add(resolved)
     if getattr(sys, "executable", None):
-        exe_real = os.path.normcase(os.path.realpath(sys.executable))
+        exe_real = _norm_abs(sys.executable)
         literals.add(exe_real)
         exe_dir = os.path.dirname(exe_real)
         if exe_dir:
@@ -159,7 +167,7 @@ def _collect_read_allowlist():
         extra_list = []
     for item in extra_list:
         if isinstance(item, str) and item:
-            resolved = os.path.normcase(os.path.realpath(item))
+            resolved = _norm_abs(item)
             if os.path.isdir(resolved):
                 roots.add(resolved)
             else:
@@ -174,7 +182,7 @@ def _collect_read_allowlist():
     if isinstance(mounts_obj, dict):
         for mpath in mounts_obj.values():
             if isinstance(mpath, str) and mpath:
-                resolved = os.path.normcase(os.path.realpath(mpath))
+                resolved = _norm_abs(mpath)
                 if os.path.isdir(resolved):
                     roots.add(resolved)
                 else:
@@ -191,7 +199,7 @@ def _collect_forbidden_paths():
     out = []
     for item in items:
         if isinstance(item, str) and item:
-            out.append(os.path.normcase(os.path.realpath(item)))
+            out.append(_norm_abs(item))
     return tuple(out)
 
 _ALLOWED_READ_ROOTS, _ALLOWED_READ_LITERALS = _collect_read_allowlist()
@@ -264,7 +272,7 @@ def _is_write_mode(mode, flags):
     return False
 
 _BLOCKED_IMPORTS = frozenset(("ctypes", "_ctypes", "cffi", "_cffi_backend"))
-_BLOCKED_WIN_IMPORTS = frozenset(("msvcrt", "winreg"))
+_BLOCKED_WIN_IMPORTS = frozenset(("winreg",))
 _BLOCKED_SPAWN_EVENTS = (
     "subprocess.Popen",
     "os.system",
@@ -498,9 +506,9 @@ pub fn discover_python_environments(
         });
     }
 
-    // 3. uv-managed Python installations under ~/.local/share/uv/python
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let uv_root = home.join(".local/share/uv/python");
+    // 3. uv-managed Python installations (macOS/Linux ~/.local/share/uv/python;
+    // Windows %APPDATA%\uv\python, %LOCALAPPDATA%\uv\python, %USERPROFILE%\.local\share\uv\python).
+    for uv_root in uv_python_root_dirs() {
         if let Ok(entries) = fs::read_dir(&uv_root) {
             let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             dirs.sort();
@@ -509,8 +517,12 @@ pub fn discover_python_environments(
                 let cand = dir.join("python.exe");
                 #[cfg(not(windows))]
                 let cand = dir.join("bin/python3");
+                if is_windows_store_zero_byte_stub(&cand) {
+                    continue;
+                }
                 if let Ok(canon) = fs::canonicalize(&cand) {
-                    if crate::log_dehydrator::is_safe_executable_file(&canon)
+                    if !is_windows_store_zero_byte_stub(&canon)
+                        && crate::log_dehydrator::is_safe_executable_file(&canon)
                         && seen_bins.insert(canon)
                     {
                         let name = dir
@@ -535,9 +547,17 @@ pub fn discover_python_environments(
     // 4. System python3 fallback (safe regular executable on standard paths).
     // On macOS, prioritize real standalone interpreters ahead of Apple's
     // /usr/bin/python3 (xcrun shim) which fails under Seatbelt confinement.
+    // On Windows, probe official python.org installs and PATH while skipping
+    // Microsoft Store 0-byte WindowsApps stubs.
     for cand in system_python_candidate_paths() {
+        if is_windows_store_zero_byte_stub(&cand) {
+            continue;
+        }
         if let Ok(canon) = fs::canonicalize(&cand) {
-            if crate::log_dehydrator::is_safe_executable_file(&canon) && seen_bins.insert(canon) {
+            if !is_windows_store_zero_byte_stub(&canon)
+                && crate::log_dehydrator::is_safe_executable_file(&canon)
+                && seen_bins.insert(canon)
+            {
                 envs.push(DetectedPythonEnv {
                     kind: "system".to_owned(),
                     name: "system".to_owned(),
@@ -556,6 +576,149 @@ pub fn discover_python_environments(
     let _ = workspace_root;
 
     envs
+}
+
+fn is_windows_store_python_stub_path(path: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    norm.contains("/microsoft/windowsapps/")
+}
+
+fn is_windows_store_zero_byte_stub(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        is_windows_store_python_stub_path(path)
+            || fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0)
+    }
+    #[cfg(not(windows))]
+    {
+        is_windows_store_python_stub_path(path)
+    }
+}
+
+fn uv_python_root_dirs_from_env(
+    home: Option<PathBuf>,
+    userprofile: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    local_appdata: Option<PathBuf>,
+    is_windows: bool,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    if is_windows {
+        if let Some(dir) = appdata {
+            push_unique(dir.join("uv").join("python"));
+        }
+        if let Some(dir) = local_appdata {
+            push_unique(dir.join("uv").join("python"));
+        }
+        if let Some(dir) = userprofile {
+            push_unique(dir.join(".local").join("share").join("uv").join("python"));
+        }
+        if let Some(dir) = home {
+            push_unique(dir.join(".local").join("share").join("uv").join("python"));
+        }
+    } else if let Some(dir) = home {
+        push_unique(dir.join(".local/share/uv/python"));
+    }
+    roots
+}
+
+fn uv_python_root_dirs() -> Vec<PathBuf> {
+    uv_python_root_dirs_from_env(
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("USERPROFILE").map(PathBuf::from),
+        std::env::var_os("APPDATA").map(PathBuf::from),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        cfg!(windows),
+    )
+}
+
+#[allow(dead_code)]
+fn parse_windows_python3_dir_version(name: &str) -> Option<(u32, u32)> {
+    let lower = name.to_ascii_lowercase();
+    let rest = lower.strip_prefix("python3")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return Some((3, 0));
+    }
+    let minor = digits.parse::<u32>().ok()?;
+    Some((3, minor))
+}
+
+#[allow(dead_code)]
+fn collect_windows_python3_dirs(parent: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut matched: Vec<((u32, u32), String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_str()?.to_owned();
+            let ver = parse_windows_python3_dir_version(&name)?;
+            Some((ver, name, path.join("python.exe")))
+        })
+        .collect();
+    matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    matched.into_iter().map(|(_, _, p)| p).collect()
+}
+
+#[allow(dead_code)]
+fn windows_python_candidate_paths_from_env(
+    local_appdata: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    drive_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |cand: PathBuf| {
+        if is_windows_store_python_stub_path(&cand) {
+            return;
+        }
+        if fs::metadata(&cand).is_ok_and(|m| m.is_file() && m.len() == 0) {
+            return;
+        }
+        if cand.is_file() && !candidates.contains(&cand) {
+            candidates.push(cand);
+        }
+    };
+
+    // 1. Official per-user python.org installs: %LOCALAPPDATA%\Programs\Python\Python3*\python.exe
+    if let Some(lad) = local_appdata {
+        for cand in collect_windows_python3_dirs(&lad.join("Programs").join("Python")) {
+            push_unique(cand);
+        }
+    }
+
+    // 2. Official machine-wide python.org installs: C:\Python3*\python.exe
+    for root in drive_roots {
+        for cand in collect_windows_python3_dirs(root) {
+            push_unique(cand);
+        }
+    }
+
+    // 3. PATH python.exe / python3.exe (skipping Microsoft Store WindowsApps stubs)
+    if let Some(pv) = path_var {
+        for dir in std::env::split_paths(pv) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for exe_name in ["python.exe", "python3.exe"] {
+                push_unique(dir.join(exe_name));
+            }
+        }
+    }
+
+    candidates
 }
 
 fn system_python_candidate_paths() -> Vec<PathBuf> {
@@ -578,13 +741,96 @@ fn system_python_candidate_paths() -> Vec<PathBuf> {
     }
     #[cfg(windows)]
     {
-        Vec::new()
+        let local_appdata = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let path_var = std::env::var_os("PATH");
+        windows_python_candidate_paths_from_env(
+            local_appdata.as_deref(),
+            path_var.as_deref(),
+            &[PathBuf::from(r"C:\")],
+        )
     }
 }
 
-fn select_python_env<'a>(
+/// Sentinel alias names that indicate automatic Python environment resolution
+/// when no literal environment with that exact name exists on the host.
+pub fn is_sentinel_python_env_alias(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("eostage-py")
+}
+
+/// Reads `[compute.local] conda_env` from `<workspace_root>/.eostage/workspace.toml`
+/// while rejecting symlinked manifests.
+pub fn resolve_workspace_conda_env(workspace_root: &Path) -> Option<String> {
+    let manifest_path = workspace_root.join(".eostage").join("workspace.toml");
+    if fs::symlink_metadata(&manifest_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let (manifest, _) = insar_agent::read_workspace_manifest(workspace_root)
+        .ok()
+        .flatten()?;
+    manifest
+        .compute_local
+        .and_then(|cfg| cfg.conda_env)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves an optional requested Python environment name for a workspace runner:
+/// - Explicit non-sentinel names are returned verbatim (so missing custom envs fail closed).
+/// - Omitted or sentinel names (`""`, `"default"`, `"auto"`, `"eostage-py"`) first match a
+///   literal discovered env if one exists, then fall back to `.eostage/workspace.toml`
+///   `[compute.local] conda_env` (when configured and discovered), and finally return `None`
+///   so `select_python_env_with_workspace_default` chooses the best discovered environment.
+pub fn resolve_default_env_name(
+    app_data_dir: &Path,
+    workspace_root: &Path,
+    requested: Option<&str>,
+) -> Option<String> {
+    let trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(req) = trimmed {
+        if !is_sentinel_python_env_alias(req) {
+            return Some(req.to_owned());
+        }
+    }
+    let envs = discover_python_environments(app_data_dir, Some(workspace_root));
+    if let Some(req) = trimmed {
+        if let Some(exact) = envs.iter().find(|e| e.name.eq_ignore_ascii_case(req)) {
+            return Some(exact.name.clone());
+        }
+    }
+    let ws_env = resolve_workspace_conda_env(workspace_root)?;
+    envs.iter()
+        .find(|e| e.name.eq_ignore_ascii_case(&ws_env))
+        .map(|e| e.name.clone())
+}
+
+fn python_env_priority_key(env: &DetectedPythonEnv) -> (u8, usize, u8) {
+    let is_managed = matches!(env.kind.as_str(), "conda" | "pixi" | "uv");
+    let pkg_count = env.key_packages.len();
+    let scientific_tier = if is_managed && pkg_count > 0 {
+        3
+    } else if is_managed {
+        2
+    } else if pkg_count > 0 {
+        1
+    } else {
+        0
+    };
+    let non_base_bonus = if is_managed && !env.name.eq_ignore_ascii_case("base") {
+        1
+    } else {
+        0
+    };
+    (scientific_tier, pkg_count, non_base_bonus)
+}
+
+fn select_python_env_with_workspace_default<'a>(
     envs: &'a [DetectedPythonEnv],
     requested: Option<&str>,
+    workspace_conda_env: Option<&str>,
 ) -> Result<&'a DetectedPythonEnv, ComputeTargetError> {
     if envs.is_empty() {
         return Err(ComputeTargetError::EnvironmentUnavailable(
@@ -595,11 +841,41 @@ fn select_python_env<'a>(
         if let Some(found) = envs.iter().find(|e| e.name.eq_ignore_ascii_case(req)) {
             return Ok(found);
         }
-        return Err(ComputeTargetError::EnvironmentUnavailable(format!(
-            "requested Python environment '{req}' was not found"
-        )));
+        if !is_sentinel_python_env_alias(req) {
+            return Err(ComputeTargetError::EnvironmentUnavailable(format!(
+                "requested Python environment '{req}' was not found"
+            )));
+        }
     }
-    Ok(&envs[0])
+
+    // Priority (a): active workspace `.eostage/workspace.toml` `[compute.local] conda_env`
+    if let Some(ws_env) = workspace_conda_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = envs.iter().find(|e| e.name.eq_ignore_ascii_case(ws_env)) {
+            return Ok(found);
+        }
+    }
+
+    // Priority (b) & (c): best scientific/geo-capable Conda/Pixi/uv env,
+    // breaking ties by earliest discovered valid env (`envs[0]`).
+    let best = envs
+        .iter()
+        .enumerate()
+        .max_by(|(idx_a, a), (idx_b, b)| {
+            python_env_priority_key(a)
+                .cmp(&python_env_priority_key(b))
+                .then_with(|| idx_b.cmp(idx_a))
+        })
+        .map(|(_, env)| env)
+        .unwrap_or(&envs[0]);
+    Ok(best)
+}
+
+#[cfg(test)]
+fn select_python_env<'a>(
+    envs: &'a [DetectedPythonEnv],
+    requested: Option<&str>,
+) -> Result<&'a DetectedPythonEnv, ComputeTargetError> {
+    select_python_env_with_workspace_default(envs, requested, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1483,7 +1759,12 @@ impl LocalHostTarget {
             &self.app_data_dir,
             Some(&self.workspace_policy.workspace_root),
         );
-        let chosen = select_python_env(&envs, req.env_profile.as_deref())?;
+        let ws_conda_env = resolve_workspace_conda_env(&self.workspace_policy.workspace_root);
+        let chosen = select_python_env_with_workspace_default(
+            &envs,
+            req.env_profile.as_deref(),
+            ws_conda_env.as_deref(),
+        )?;
 
         let before = snapshot_scratch_files(&working_dir);
         let budget = SubprocessScratchBudget {
@@ -2049,7 +2330,13 @@ pub fn execute_geo_compute_request_with_stream(
     // Retain EVERY produced artifact and lineage entry; cap only the expensive
     // automatic deep health-check pass at MAX_INSPECTED_ARTIFACTS.
     let envs = discover_python_environments(app_data_dir, Some(&workspace_policy.workspace_root));
-    let inspect_env = select_python_env(&envs, input.env_name.as_deref()).ok();
+    let ws_conda_env = resolve_workspace_conda_env(&workspace_policy.workspace_root);
+    let inspect_env = select_python_env_with_workspace_default(
+        &envs,
+        input.env_name.as_deref(),
+        ws_conda_env.as_deref(),
+    )
+    .ok();
     let total_artifacts_count = res.produced_artifacts.len();
     let mut inspected_artifacts_count: usize = 0;
     let mut inspection_capped = total_artifacts_count > MAX_INSPECTED_ARTIFACTS;
@@ -2486,7 +2773,12 @@ print(json.dumps({
             &cancel,
         )
         .expect("probe runs");
-        assert_eq!(out.status, GeoComputeStatus::Succeeded);
+        assert_eq!(
+            out.status,
+            GeoComputeStatus::Succeeded,
+            "stderr={}",
+            out.logs.stderr
+        );
         let parsed: Value = serde_json::from_str(out.logs.stdout.trim()).unwrap();
         assert_eq!(parsed["write_blocked"], json!(true));
         assert_eq!(parsed["spawn_blocked"], json!(true));
@@ -3211,7 +3503,9 @@ print(json.dumps({{"sample": sample, "ws_write_blocked": ws_write_blocked}}))
         }
         #[cfg(windows)]
         {
-            assert!(candidates.is_empty());
+            assert!(candidates
+                .iter()
+                .all(|c| !is_windows_store_python_stub_path(c)));
         }
 
         let envs = vec![
@@ -3237,5 +3531,178 @@ print(json.dumps({{"sample": sample, "ws_write_blocked": ws_write_blocked}}))
             selected.python_bin,
             PathBuf::from("/opt/homebrew/bin/python3")
         );
+    }
+
+    #[test]
+    fn select_python_env_sentinel_aliases_follow_workspace_conda_then_scientific_then_first() {
+        let mk = |kind: &str, name: &str, pkgs: &[&str]| DetectedPythonEnv {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            python_bin: PathBuf::from(format!("/opt/{kind}/{name}/python3")),
+            env_prefix: (kind != "system").then(|| PathBuf::from(format!("/opt/{kind}/{name}"))),
+            python_version: "3.11.9".to_owned(),
+            key_packages: pkgs
+                .iter()
+                .map(|p| ((*p).to_owned(), "detected".to_owned()))
+                .collect(),
+        };
+
+        let envs = vec![
+            mk("system", "system", &[]),
+            mk("conda", "base", &[]),
+            mk("conda", "geo-sci", &["rasterio", "numpy", "gdal"]),
+            mk("uv", "cpython-3.12", &[]),
+        ];
+
+        // Sentinel aliases ("", "default", "auto", "eostage-py") pick workspace conda_env first
+        // when configured & discovered.
+        for sentinel in [
+            None,
+            Some(""),
+            Some("default"),
+            Some("auto"),
+            Some("eostage-py"),
+        ] {
+            let picked =
+                select_python_env_with_workspace_default(&envs, sentinel, Some("base")).unwrap();
+            assert_eq!(picked.name, "base", "sentinel={sentinel:?}");
+        }
+
+        // When workspace conda_env is unset or not discovered, sentinel aliases prefer the
+        // scientific/geo-capable Conda env over bare system Python.
+        for sentinel in [
+            None,
+            Some(""),
+            Some("default"),
+            Some("auto"),
+            Some("eostage-py"),
+        ] {
+            let picked =
+                select_python_env_with_workspace_default(&envs, sentinel, Some("stale-deleted"))
+                    .unwrap();
+            assert_eq!(picked.name, "geo-sci", "sentinel={sentinel:?}");
+        }
+
+        // Literal match wins if an env actually named "eostage-py" exists.
+        let mut with_literal = envs.clone();
+        with_literal.push(mk("conda", "eostage-py", &[]));
+        let lit = select_python_env_with_workspace_default(
+            &with_literal,
+            Some("eostage-py"),
+            Some("geo-sci"),
+        )
+        .unwrap();
+        assert_eq!(lit.name, "eostage-py");
+
+        // Custom non-sentinel env name that does not exist must still fail closed.
+        let err = select_python_env_with_workspace_default(
+            &envs,
+            Some("nonexistent-custom-env"),
+            Some("geo-sci"),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requested Python environment 'nonexistent-custom-env' was not found"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_conda_env_reads_manifest_and_rejects_symlink() {
+        let tmp = std::env::temp_dir().join(format!("eostage-ws-conda-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws");
+        fs::create_dir_all(ws.join(".eostage")).unwrap();
+        assert_eq!(resolve_workspace_conda_env(&ws), None);
+
+        let manifest = r#"
+schema_version = 1
+
+[workspace]
+id = "ws-conda-test"
+name = "Conda Test"
+default_target = "local"
+
+[compute.local]
+conda_env = "insar-mintpy"
+"#;
+        fs::write(ws.join(".eostage/workspace.toml"), manifest).unwrap();
+        assert_eq!(
+            resolve_workspace_conda_env(&ws).as_deref(),
+            Some("insar-mintpy")
+        );
+
+        #[cfg(unix)]
+        {
+            let ws_sym = tmp.join("ws-sym");
+            fs::create_dir_all(ws_sym.join(".eostage")).unwrap();
+            let outside = tmp.join("outside.toml");
+            fs::write(&outside, manifest).unwrap();
+            std::os::unix::fs::symlink(&outside, ws_sym.join(".eostage/workspace.toml")).unwrap();
+            assert_eq!(resolve_workspace_conda_env(&ws_sym), None);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_python_and_uv_discovery_skips_store_stubs_and_finds_official_installs() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-win-py-discover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let userprofile = tmp.join("Users/researcher");
+        let appdata = userprofile.join("AppData/Roaming");
+        let local_appdata = userprofile.join("AppData/Local");
+        let c_root = tmp.join("C_drive");
+        let store_dir = local_appdata.join("Microsoft/WindowsApps");
+        let py311 = local_appdata.join("Programs/Python/Python311");
+        let py312 = local_appdata.join("Programs/Python/Python312");
+        let c_py310 = c_root.join("Python310");
+        let path_ok = tmp.join("custom_bin");
+        let path_zero = tmp.join("zero_bin");
+
+        for d in [&store_dir, &py311, &py312, &c_py310, &path_ok, &path_zero] {
+            fs::create_dir_all(d).unwrap();
+        }
+        // Populate non-zero mock binaries + 0-byte stubs + WindowsApps stub.
+        fs::write(store_dir.join("python.exe"), b"stub").unwrap();
+        fs::write(store_dir.join("python3.exe"), b"").unwrap();
+        fs::write(py311.join("python.exe"), b"MZ-py311").unwrap();
+        fs::write(py312.join("python.exe"), b"MZ-py312").unwrap();
+        fs::write(c_py310.join("python.exe"), b"MZ-py310").unwrap();
+        fs::write(path_ok.join("python.exe"), b"MZ-path").unwrap();
+        fs::write(path_zero.join("python.exe"), b"").unwrap();
+
+        let uv_roots = uv_python_root_dirs_from_env(
+            None,
+            Some(userprofile.clone()),
+            Some(appdata.clone()),
+            Some(local_appdata.clone()),
+            true,
+        );
+        assert!(uv_roots.contains(&appdata.join("uv/python")));
+        assert!(uv_roots.contains(&local_appdata.join("uv/python")));
+        assert!(uv_roots.contains(&userprofile.join(".local/share/uv/python")));
+
+        let joined_path = std::env::join_paths([&store_dir, &path_zero, &path_ok]).unwrap();
+        let found = windows_python_candidate_paths_from_env(
+            Some(&local_appdata),
+            Some(joined_path.as_os_str()),
+            std::slice::from_ref(&c_root),
+        );
+        assert_eq!(
+            found,
+            vec![
+                py312.join("python.exe"),
+                py311.join("python.exe"),
+                c_py310.join("python.exe"),
+                path_ok.join("python.exe"),
+            ]
+        );
+        assert!(found.iter().all(|p| !is_windows_store_python_stub_path(p)));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -12,6 +12,7 @@ import type {
   MapLayerAnchorSlot,
   MapLayerBlendMode,
   MapLayerInput,
+  MapLayerLegend,
   MapLayerRecord,
   MapLayerRegistrySnapshot,
   MapLayerRenderKind,
@@ -359,7 +360,6 @@ export function selectRegistryGroupedLayers(
 
 /** True when the record is a raster product eligible for Multiply blending. */
 export function isRegistryRasterLayer(layer: MapLayerRecord): boolean {
-  if (layer.sourceKind === "insar_deck") return true;
   return layer.renderKind === "raster_tiles" || layer.renderKind === "raster_image";
 }
 
@@ -517,11 +517,12 @@ export function updateLayer(
       stretchMode,
       stretchVmin,
       stretchVmax,
+      zeroAnchored,
       colormapSymmetricMaxMmYr,
+      referenceLatLon,
       ...basePatch
     } = patch;
-    const nextLayer: MapLayerRecord = {
-      ...existing,
+    const sharedUpdates = {
       ...basePatch,
       renderKind: nextRenderSpec.renderKind,
       renderSpec: nextRenderSpec,
@@ -533,16 +534,32 @@ export function updateLayer(
         visible: nextVisible,
         opacity: nextOpacity,
       },
-      ...(existing.sourceKind === "insar_deck"
+    };
+    const nextLayer: MapLayerRecord =
+      existing.sourceKind === "insar_deck"
         ? {
-            ...(colormapId !== undefined ? { colormapId } : {}),
+            ...existing,
+            ...sharedUpdates,
+            ...(colormapId !== undefined && colormapId !== null ? { colormapId } : {}),
             ...(stretchMode !== undefined ? { stretchMode } : {}),
             ...(stretchVmin !== undefined ? { stretchVmin } : {}),
             ...(stretchVmax !== undefined ? { stretchVmax } : {}),
             ...(colormapSymmetricMaxMmYr !== undefined ? { colormapSymmetricMaxMmYr } : {}),
+            ...(referenceLatLon !== undefined ? { referenceLatLon } : {}),
           }
-        : {}),
-    };
+        : existing.sourceKind === "local_file" || existing.sourceKind === "geo_compute"
+          ? {
+              ...existing,
+              ...sharedUpdates,
+              ...(colormapId !== undefined ? { colormapId } : {}),
+              ...(stretchVmin !== undefined ? { stretchVmin } : {}),
+              ...(stretchVmax !== undefined ? { stretchVmax } : {}),
+              ...(zeroAnchored !== undefined ? { zeroAnchored } : {}),
+            }
+          : {
+              ...existing,
+              ...sharedUpdates,
+            };
     return {
       ...bucket,
       layersById: {
@@ -562,25 +579,44 @@ export interface InsarRegistryDisplaySyncInput {
   p98AbsMmYr?: number | null;
   vminMmYr?: number | null;
   vmaxMmYr?: number | null;
+  referenceLat?: number | null;
+  referenceLon?: number | null;
 }
 
-/**
- * Keeps an existing `insar_deck` record in MapLayerRegistry synchronized across
- * top-level display fields (`colormapId`, `stretchMode`, `stretchVmin`, `stretchVmax`,
- * `colormapSymmetricMaxMmYr`), `metadata.*`, and continuous legend/style bounds.
- */
-export function syncInsarOverlayToMapLayerRegistry(
-  workspaceId: MapWorkspaceId,
-  layer: InsarRegistryDisplaySyncInput,
-): boolean {
-  const key = normalizeRegistryWorkspaceId(workspaceId);
-  const normalizedId = normalizeRegistryLayerId(layer.id);
-  const existing = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), key).layersById[normalizedId];
-  if (!existing || existing.sourceKind !== "insar_deck") {
-    return false;
-  }
+export interface InsarRegistryUpsertInput extends InsarRegistryDisplaySyncInput {
+  title: string;
+  subtitle?: string;
+  insarProjectId?: string | null;
+  productKind?: string;
+  workspaceDir?: string | null;
+  boundsWgs84?: BboxTuple | null;
+  unit?: string;
+  visible?: boolean;
+  opacity?: number;
+  sourceKind?: string | null;
+  referenceLat?: number | null;
+  referenceLon?: number | null;
+  operation?: string | null;
+  managedByInsarMapBinding?: boolean;
+}
 
-  const colormapId = (layer.colormap?.trim() || existing.colormapId || "roma");
+function computeInsarDisplayFields(
+  layer: InsarRegistryDisplaySyncInput,
+  existing?: MapLayerRecord,
+): {
+  colormapId: string;
+  stretchMode: "auto" | "symmetric" | "asymmetric";
+  stretchVmin: number | null;
+  stretchVmax: number | null;
+  symMax: number | undefined;
+} {
+  const existingColormap =
+    existing && existing.sourceKind === "insar_deck" ? existing.colormapId : undefined;
+  const existingSymMax =
+    existing && existing.sourceKind === "insar_deck"
+      ? existing.colormapSymmetricMaxMmYr
+      : undefined;
+  const colormapId = layer.colormap?.trim() || existingColormap || "roma";
   const stretchMode: "auto" | "symmetric" | "asymmetric" =
     layer.stretchMode ??
     (layer.vabsOverrideMmYr != null &&
@@ -616,10 +652,31 @@ export function syncInsarOverlayToMapLayerRegistry(
     : fallbackAbs !== null
       ? fallbackAbs
       : null;
-  const symMax =
-    hasAsym
-      ? Math.max(Math.abs(stretchVmin as number), Math.abs(stretchVmax as number))
-      : fallbackAbs ?? existing.colormapSymmetricMaxMmYr;
+  const symMax = hasAsym
+    ? Math.max(Math.abs(stretchVmin as number), Math.abs(stretchVmax as number))
+    : fallbackAbs ?? existingSymMax;
+
+  return { colormapId, stretchMode, stretchVmin, stretchVmax, symMax };
+}
+
+/**
+ * Keeps an existing `insar_deck` record in MapLayerRegistry synchronized across
+ * top-level display fields (`colormapId`, `stretchMode`, `stretchVmin`, `stretchVmax`,
+ * `colormapSymmetricMaxMmYr`), `metadata.*`, and continuous legend/style bounds.
+ */
+export function syncInsarOverlayToMapLayerRegistry(
+  workspaceId: MapWorkspaceId,
+  layer: InsarRegistryDisplaySyncInput,
+): boolean {
+  const key = normalizeRegistryWorkspaceId(workspaceId);
+  const normalizedId = normalizeRegistryLayerId(layer.id);
+  const existing = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), key).layersById[normalizedId];
+  if (!existing || existing.sourceKind !== "insar_deck") {
+    return false;
+  }
+
+  const { colormapId, stretchMode, stretchVmin, stretchVmax, symMax } =
+    computeInsarDisplayFields(layer, existing);
 
   const nextLegend =
     existing.legend.continuous && stretchVmin !== null && stretchVmax !== null
@@ -633,12 +690,21 @@ export function syncInsarOverlayToMapLayerRegistry(
         }
       : existing.legend;
 
+  const referenceLatLon: [number, number] | undefined =
+    layer.referenceLat != null &&
+    layer.referenceLon != null &&
+    Number.isFinite(layer.referenceLat) &&
+    Number.isFinite(layer.referenceLon)
+      ? [layer.referenceLat, layer.referenceLon]
+      : undefined;
+
   return updateLayer(key, normalizedId, {
     colormapId,
     stretchMode,
     stretchVmin,
     stretchVmax,
     ...(symMax !== undefined ? { colormapSymmetricMaxMmYr: symMax } : {}),
+    ...(referenceLatLon !== undefined ? { referenceLatLon } : {}),
     legend: nextLegend,
     style: {
       ...(stretchVmin !== null ? { visMin: stretchVmin } : {}),
@@ -652,6 +718,136 @@ export function syncInsarOverlayToMapLayerRegistry(
       stretchVmax,
     },
   });
+}
+
+/**
+ * Registers a first-class `insar_deck` record for a HyP3->MintPy or local
+ * single-pair Burst overlay in MapLayerRegistry, or updates it in place if
+ * already present. Uses `renderKind: "deck_layer"` so MapLibre does not
+ * double-render layers already drawn by `insarMapBinding`, while keeping
+ * visibility, opacity, removal, and Crameri display metadata unified in
+ * `GisLayerManagerPanel`.
+ */
+export function upsertInsarOverlayInMapLayerRegistry(
+  workspaceId: MapWorkspaceId,
+  input: InsarRegistryUpsertInput,
+): MapLayerRecord {
+  const key = normalizeRegistryWorkspaceId(workspaceId);
+  const normalizedId = normalizeRegistryLayerId(input.id);
+  const existing = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), key).layersById[normalizedId];
+  const { colormapId, stretchMode, stretchVmin, stretchVmax, symMax } =
+    computeInsarDisplayFields(input, existing);
+  const referenceLatLon: [number, number] | undefined =
+    input.referenceLat != null &&
+    input.referenceLon != null &&
+    Number.isFinite(input.referenceLat) &&
+    Number.isFinite(input.referenceLon)
+      ? [input.referenceLat, input.referenceLon]
+      : existing && existing.sourceKind === "insar_deck"
+        ? existing.referenceLatLon
+        : undefined;
+  const unit = input.unit ?? "mm/yr";
+  const nextBbox = isValidBbox(input.boundsWgs84)
+    ? ([...input.boundsWgs84] as BboxTuple)
+    : existing?.bbox ?? null;
+  const nextVisible = input.visible ?? existing?.visible ?? true;
+  const nextOpacity = clampOpacity(input.opacity ?? existing?.opacity ?? 0.85);
+  const existingLegendCont = existing?.legend.continuous;
+  const legend: MapLayerLegend =
+    stretchVmin !== null && stretchVmax !== null
+      ? {
+          ...(existing?.legend ?? {}),
+          continuous: {
+            min: stretchVmin,
+            max: stretchVmax,
+            unit: existingLegendCont?.unit ?? unit,
+            palette: existingLegendCont?.palette ?? [],
+          },
+        }
+      : existing?.legend ?? {};
+  const projectId =
+    input.insarProjectId?.trim() ||
+    (existing && existing.sourceKind === "insar_deck" ? existing.insarProjectId : "") ||
+    input.workspaceDir?.trim() ||
+    normalizedId;
+  const managedFlag = input.managedByInsarMapBinding ?? true;
+  const metadata: Record<string, unknown> = {
+    ...(existing?.metadata ?? {}),
+    ...(input.sourceKind ? { source_kind: input.sourceKind } : {}),
+    colormapId,
+    stretchMode,
+    stretchVmin,
+    stretchVmax,
+    ...(managedFlag ? { managedByInsarMapBinding: true } : {}),
+  };
+
+  if (existing && existing.sourceKind === "insar_deck") {
+    updateLayer(key, normalizedId, {
+      title: input.title || existing.title,
+      ...(input.subtitle !== undefined ? { subtitle: input.subtitle } : {}),
+      bbox: nextBbox,
+      visible: nextVisible,
+      opacity: nextOpacity,
+      colormapId,
+      stretchMode,
+      stretchVmin,
+      stretchVmax,
+      ...(symMax !== undefined ? { colormapSymmetricMaxMmYr: symMax } : {}),
+      legend,
+      style: {
+        ...(stretchVmin !== null ? { visMin: stretchVmin } : {}),
+        ...(stretchVmax !== null ? { visMax: stretchVmax } : {}),
+      },
+      metadata,
+    });
+    return selectWorkspaceBucket(getMapLayerRegistrySnapshot(), key).layersById[normalizedId];
+  }
+
+  return registerLayer(
+    key,
+    {
+      id: normalizedId,
+      sourceKind: "insar_deck",
+      insarProjectId: projectId,
+      productKind: input.productKind ?? "los_velocity",
+      ...(referenceLatLon ? { referenceLatLon } : {}),
+      ...(symMax !== undefined ? { colormapSymmetricMaxMmYr: symMax } : {}),
+      colormapId,
+      stretchMode,
+      stretchVmin,
+      stretchVmax,
+      ...(input.workspaceDir ? { mintpyWorkspaceDir: input.workspaceDir } : {}),
+      title: input.title,
+      ...(input.subtitle !== undefined ? { subtitle: input.subtitle } : {}),
+      renderKind: "deck_layer",
+      renderSpec: {
+        renderKind: "deck_layer",
+        deckLayerId: normalizedId,
+        deckLayerType: "insar_overlay",
+        deckProps: managedFlag ? { managedByInsarMapBinding: true } : {},
+      },
+      bbox: nextBbox,
+      visible: nextVisible,
+      opacity: nextOpacity,
+      removable: true,
+      swipeEligible: false,
+      legend,
+      style: {
+        visible: nextVisible,
+        opacity: nextOpacity,
+        ...(stretchVmin !== null ? { visMin: stretchVmin } : {}),
+        ...(stretchVmax !== null ? { visMax: stretchVmax } : {}),
+      },
+      provenance: {
+        insarProjectId: projectId,
+        localPath: input.workspaceDir ?? null,
+        operation: input.operation ?? input.sourceKind ?? "insar_overlay",
+        createdAt: Date.now(),
+      },
+      metadata,
+    },
+    { autoZoom: false, placeOnTop: true },
+  );
 }
 
 export function setVisibility(

@@ -1073,3 +1073,32 @@ test("ManualConditionsPanel renders GEM Global Active Faults controls and update
     });
   }
 });
+
+test("ManualConditionsPanel renders COMET-LiCSAR product type selector and updates openGeodataSubProduct", () => {
+  const prevSubProduct = getWorkbenchToolOptions().openGeodataSubProduct;
+  try {
+    act(() => {
+      updateWorkbenchToolOptions({ openGeodataSubProduct: "" });
+    });
+    const view = render(
+      <ManualConditionsPanel
+        {...createBaseProps({
+          activeResourceId: "science.comet.licsar.v1",
+          availableSources: [],
+        })}
+      />,
+    );
+    assert.ok(view.queryByTestId("licsar-product-type-row") !== null);
+    const trigger = view.getByRole("combobox", { name: "COMET-LiCSAR 产物类型" });
+    assert.match(trigger.textContent || "", /相干图/);
+    fireEvent.click(trigger);
+    const unwOpt = view.getByRole("option", { name: /解缠相位/ });
+    fireEvent.click(unwOpt);
+    assert.strictEqual(getWorkbenchToolOptions().openGeodataSubProduct, "unwrapped");
+    view.unmount();
+  } finally {
+    act(() => {
+      updateWorkbenchToolOptions({ openGeodataSubProduct: prevSubProduct });
+    });
+  }
+});

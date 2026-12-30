@@ -49,6 +49,7 @@ import type {
   QuicklookDataUrlView,
   ReproScriptExportView,
   ReproScriptSaveResult,
+  LineageBundleExportResult,
   SteerChannel,
   SteerItem,
   PinnedConstraint,
@@ -4610,6 +4611,11 @@ export function createTauriDesktopShellBridge(
       installRuntimeComponent: async (request: any): Promise<any> => {
         return tauriInvoke("application_runtime_component_install", { request });
       },
+      cancelRuntimeComponentInstall: async (componentId?: string): Promise<any> => {
+        return tauriInvoke("application_cancel_runtime_component_install", {
+          componentId: componentId ?? null,
+        });
+      },
       uninstallRuntimeComponent: async (componentId: string): Promise<any> => {
         return tauriInvoke("application_runtime_component_uninstall", { componentId });
       },
@@ -4686,8 +4692,10 @@ export function createTauriDesktopShellBridge(
       installCustomSkillFromFolder: async (folderPath: string): Promise<any> => {
         return tauriInvoke("application_install_custom_skill_from_folder", { folderPath });
       },
-      getUsageStatistics: async (): Promise<any> => {
-        return tauriInvoke("application_usage_statistics");
+      getUsageStatistics: async (timeWindow?: string): Promise<any> => {
+        return timeWindow
+          ? tauriInvoke("application_usage_statistics", { timeWindow })
+          : tauriInvoke("application_usage_statistics");
       },
       gisRasterInspect: async (request: any): Promise<any> => {
         return tauriInvoke("application_gis_raster_inspect", { request });
@@ -6123,6 +6131,16 @@ export function createTauriDesktopShellBridge(
         dependencies.invoke("compute_export_repro_script", { workspaceId, runId }) as Promise<ReproScriptExportView>,
       computeSaveReproScript: (workspaceId: string, runId: string) =>
         dependencies.invoke("compute_save_repro_script", { workspaceId, runId }) as Promise<ReproScriptSaveResult>,
+      computeExportLineageBundle: (
+        workspaceId: string,
+        runId?: string | null,
+        outputDir?: string | null,
+      ) =>
+        dependencies.invoke("compute_export_lineage_bundle", {
+          workspaceId,
+          runId: runId ?? null,
+          outputDir: outputDir ?? null,
+        }) as Promise<LineageBundleExportResult>,
       runSteer: (sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null) =>
         dependencies.invoke("agent_run_steer", { sessionId, runId, channel, text, optimisticId: optimisticId ?? null }) as Promise<SteerItem>,
       runSteerEnqueue: (sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null) =>

@@ -1021,4 +1021,56 @@ test("会话整理交互（侧栏 + 历史页，fake bridge）", async (suite) =
     });
     assert.ok(calls.includes("legacy-delete:ws-legacy-1"));
   });
+
+  await suite.test("未归档/近期列表超过 30 条时显示查看全部历史入口，搜索时自动隐藏", async () => {
+    cleanup();
+    const manySessions: AgentSessionSummary[] = Array.from({ length: 35 }, (_, idx) => ({
+      session_id: `s-cap-${idx + 1}`,
+      title: `独立研究会话 ${idx + 1}`,
+      created_at: at(1000 - idx),
+      updated_at: at(1000 - idx),
+      run_ids: [],
+      permission_mode: "confirm_changes",
+      pinned_at: null,
+      archived_at: null,
+      workspace_id: null,
+      last_run_status: null,
+    }));
+    fakeBackend(manySessions, []);
+    const navigated: string[] = [];
+    const view = render(
+      <SidebarSessionTree
+        activeRoute="agent"
+        activeSessionId={null}
+        onOpenSession={() => {}}
+        onNavigate={(route) => {
+          navigated.push(route);
+        }}
+      />
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("sidebar-view-all-history-btn"));
+    });
+
+    const unfiledContainer = view.getByTestId("sidebar-unfiled");
+    assert.equal(
+      unfiledContainer.querySelectorAll("[data-session-row]").length,
+      30,
+      "recent list should cap visible rows at 30"
+    );
+    const footerBtn = view.getByTestId("sidebar-view-all-history-btn");
+    assert.match(footerBtn.textContent ?? "", /35/);
+
+    fireEvent.click(footerBtn);
+    assert.deepEqual(navigated, ["history"]);
+
+    // Opening search and entering a query hides the cap footer button
+    fireEvent.click(view.getByRole("button", { name: "筛选会话" }));
+    const searchInput = view.getByPlaceholderText("筛选近期会话...");
+    fireEvent.change(searchInput, { target: { value: "会话 1" } });
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("sidebar-view-all-history-btn") === null);
+    });
+  });
 });

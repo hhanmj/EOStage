@@ -45,7 +45,13 @@ ROOTS = {
     "ecmwf": "https://data.ecmwf.int/forecasts",
     "aws": "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
     "google": "https://storage.googleapis.com/ecmwf-open-data",
+    "azure": "https://ai4edataeuwest.blob.core.windows.net/ecmwf",
 }
+AZURE_SAS_ENDPOINT = "https://planetarycomputer.microsoft.com/api/sas/v1/token/ai4edataeuwest/ecmwf"
+_AZURE_SAS_CACHE: dict[str, tuple[str, float]] = {}
+_AZURE_SAS_DEFAULT_TTL_S = 1200.0
+_AZURE_SAS_REFRESH_MARGIN_S = 60.0
+RESOLUTIONS = ("0p25", "0p1")
 # IFS Cycle 50r1: scda/scwv discontinued, 06/18z moved to oper/wave out to 144 h.
 # 12 May 2026 per ECMWF's 50r1 implementation notice; on the AWS mirror 20260512 06z has oper, not scda.
 CUTOVER_50R1 = date(2026, 5, 12)
@@ -113,6 +119,29 @@ def default_type(model: str, stream: str) -> str:
 # --- URLs -------------------------------------------------------------------------------------
 
 
+def resolve_0p1_levtype_suffix(
+    model: str,
+    stream: str,
+    resol: str,
+    levtype: str | None = None,
+    levelist=None,
+) -> str:
+    """IFS Cycle 50r1 0p1 oper/enfo products split surface (-sfc) and pressure-level (-pl) files."""
+    if resol not in RESOLUTIONS:
+        raise ValueError(f"unknown resolution {resol!r}; choose from {', '.join(RESOLUTIONS)}")
+    if resol != "0p1":
+        return ""
+    if model != "ifs":
+        raise ValueError(f"resolution '0p1' is only published for model 'ifs', got {model!r}")
+    if stream not in ("oper", "enfo"):
+        return ""
+    if levtype == "pl" or (levtype is None and levelist):
+        return "-pl"
+    if levtype in (None, "sfc", "sol"):
+        return "-sfc"
+    raise ValueError(f"unsupported levtype {levtype!r} for 0p1 stream {stream!r}; use sfc or pl")
+
+
 def file_url(
     run: datetime,
     model: str,
@@ -122,13 +151,19 @@ def file_url(
     source: str = "ecmwf",
     ext: str = "grib2",
     resol: str = "0p25",
+    levtype: str | None = None,
+    levelist=None,
 ) -> str:
     if source not in ROOTS:
         raise ValueError(f"unknown source {source!r}; choose from {', '.join(ROOTS)}")
     s = stream_for(model, stream, run.hour, run.date())
     t = type_ or default_type(model, stream)
+    suffix = resolve_0p1_levtype_suffix(model, stream, resol, levtype=levtype, levelist=levelist)
     ymd, hh = run.strftime("%Y%m%d"), f"{run.hour:02d}"
-    return f"{ROOTS[source]}/{ymd}/{hh}z/{model}/{resol}/{s}/{ymd}{hh}0000-{step}h-{s}-{t}.{ext}"
+    return (
+        f"{ROOTS[source]}/{ymd}/{hh}z/{model}/{resol}/{s}/"
+        f"{ymd}{hh}0000-{step}h-{s}-{t}{suffix}.{ext}"
+    )
 
 
 # --- index files ------------------------------------------------------------------------------
@@ -222,18 +257,92 @@ def steps_in_listing(html: str, stream: str, type_: str) -> list[int]:
 # --- network ----------------------------------------------------------------------------------
 
 
+def _redact_url_query(text: str) -> str:
+    """Strip query parameters (such as Azure SAS tokens) from URLs before logging."""
+    return re.sub(r"(https?://[^\s'\"<>)\]]+)\?[^\s'\"<>)\]]+", r"\1?<redacted>", text)
+
+
+def _parse_iso_expiry(raw: str | None, now: float) -> float:
+    if not raw:
+        return now + _AZURE_SAS_DEFAULT_TTL_S
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return now + _AZURE_SAS_DEFAULT_TTL_S
+
+
+def _get_azure_sas_token(
+    endpoint: str = AZURE_SAS_ENDPOINT,
+    opener=None,
+    now: float | None = None,
+) -> str:
+    """Fetch and cache an anonymous read-only Planetary Computer SAS token for Azure ECMWF."""
+    ts = time.time() if now is None else now
+    cached = _AZURE_SAS_CACHE.get(endpoint)
+    if cached and cached[1] - _AZURE_SAS_REFRESH_MARGIN_S > ts:
+        return cached[0]
+    req = urllib.request.Request(endpoint, method="GET", headers={"User-Agent": USER_AGENT})
+    open_fn = opener or urllib.request.urlopen
+    with open_fn(req, timeout=INDEX_TIMEOUT_S) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    token = str(payload.get("token") or "").lstrip("?").strip()
+    if not token:
+        raise RuntimeError("Planetary Computer SAS endpoint returned an empty token")
+    expires_at = _parse_iso_expiry(payload.get("msft:expiry"), ts)
+    _AZURE_SAS_CACHE[endpoint] = (token, expires_at)
+    return token
+
+
+def _sign_azure_url(url: str, sas_token: str | None = None) -> str:
+    if not url.startswith(ROOTS["azure"]):
+        return url
+    token = (sas_token if sas_token is not None else _get_azure_sas_token()).lstrip("?").strip()
+    if not token:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}{token}"
+
+
 def _request(
-    url: str, method: str = "GET", headers: dict | None = None, timeout: int = INDEX_TIMEOUT_S
+    url: str,
+    method: str = "GET",
+    headers: dict | None = None,
+    timeout: int = INDEX_TIMEOUT_S,
+    opener=None,
 ):
+    target_url = _sign_azure_url(url) if url.startswith(ROOTS["azure"]) else url
     h = {"User-Agent": USER_AGENT, **(headers or {})}
-    return urllib.request.urlopen(
-        urllib.request.Request(url, method=method, headers=h), timeout=timeout
-    )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        return open_fn(
+            urllib.request.Request(target_url, method=method, headers=h), timeout=timeout
+        )
+    except urllib.error.HTTPError as exc:
+        raise urllib.error.HTTPError(
+            _redact_url_query(exc.url or url),
+            exc.code,
+            _redact_url_query(str(exc.msg)),
+            exc.hdrs,
+            exc.fp,
+        ) from None
+    except urllib.error.URLError as exc:
+        raise urllib.error.URLError(_redact_url_query(str(exc.reason))) from None
 
 
 def http_exists(url: str) -> bool:
     try:
         with _request(url, method="HEAD") as r:
+            return r.status == 200
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
+        return False
+
+
+def _http_get_ok(url: str, opener=None) -> bool:
+    try:
+        with _request(url, method="GET", opener=opener) as r:
             return r.status == 200
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
         return False
@@ -360,13 +469,20 @@ def _network_error(e: BaseException) -> bool:
     return isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError))
 
 
-def no_run_barrier(source: str, exists=None) -> dict:
+def no_run_barrier(source: str, exists=None, network_barrier_fn=None) -> dict:
     """No run found: an unreachable server gets a network report with ECMWF's status."""
-    exists = exists or http_exists
-    if not exists(ROOTS[source] + ("/" if source == "ecmwf" else "")):
-        import ecmwf_status  # sibling script
+    if source == "azure":
+        probe_url = ROOTS["azure"] + "?restype=container&comp=list&maxresults=1"
+        probe = exists or _http_get_ok
+    else:
+        probe_url = ROOTS[source] + ("/" if source == "ecmwf" else "")
+        probe = exists or http_exists
+    if not probe(probe_url):
+        if network_barrier_fn is None:
+            import ecmwf_status  # sibling script
 
-        return ecmwf_status.network_barrier("open-data", f"{ROOTS[source]} is unreachable")
+            network_barrier_fn = ecmwf_status.network_barrier
+        return network_barrier_fn("open-data", f"{ROOTS[source]} is unreachable")
     return _no_run_barrier(source)
 
 
@@ -377,10 +493,10 @@ def _no_run_barrier(source: str) -> dict:
         "user_steps": [
             "1. Check the network can reach https://data.ecmwf.int/forecasts/ "
             "(proxies and firewalls often block it).",
-            "2. Retry with a mirror: --source aws or --source google.",
+            "2. Retry with a mirror: --source aws, --source google, or --source azure.",
             "3. Service status and announcements: https://status.ecmwf.int",
         ],
-        "agent": "Retry once with --source aws (then google); if all fail, report the "
+        "agent": "Retry once with --source aws (then google or azure); if all fail, report the "
         "steps above and name any other source used instead.",
     }
 
@@ -393,6 +509,8 @@ def latest_run(
     exists=http_exists,
     source: str = "ecmwf",
     max_back_hours: int = MAX_BACK_HOURS,
+    resol: str = "0p25",
+    levtype: str | None = None,
 ) -> datetime | None:
     """Most recent run whose `step` (default: final step, i.e. complete run) is published."""
     now = now or datetime.now(UTC)
@@ -400,7 +518,9 @@ def latest_run(
     stop = now - timedelta(hours=max_back_hours)
     while t >= stop:
         s = step if step is not None else steps_for(model, stream, t.hour, t.date())[-1]
-        if exists(file_url(t, model, stream, s, source=source, ext="index")):
+        if exists(
+            file_url(t, model, stream, s, source=source, ext="index", resol=resol, levtype=levtype)
+        ):
             return t
         t -= timedelta(hours=6)
     return None
@@ -481,7 +601,14 @@ def _resolve_run(a) -> datetime:
     need = max_step(str(a.step)) if getattr(a, "step", None) is not None else None
     if need is None and a.partial:
         need = 0
-    run = latest_run(a.model, a.stream, step=need, source=a.source)
+    run = latest_run(
+        a.model,
+        a.stream,
+        step=need,
+        source=a.source,
+        resol=getattr(a, "resol", "0p25"),
+        levtype=getattr(a, "levtype", None),
+    )
     if run is None:
         raise RuntimeError("no published run found in the last 72 h")
     return run
@@ -514,6 +641,12 @@ def main(argv=None) -> int:
         sp.add_argument("--model", default="ifs", help="ifs (default), aifs-single, aifs-ens")
         sp.add_argument("--stream", default=None, help="oper/enfo/wave/waef (default per model)")
         sp.add_argument("--source", default="ecmwf", choices=list(ROOTS))
+        sp.add_argument(
+            "--resol",
+            default="0p25",
+            choices=list(RESOLUTIONS),
+            help="grid resolution: 0p25 (default) or 0p1 (IFS Cycle 50r1 -sfc/-pl split)",
+        )
         sp.add_argument("--json", action="store_true")
         if run:
             sp.add_argument("--date", help="YYYYMMDD; omit for latest complete run")
@@ -534,11 +667,14 @@ def main(argv=None) -> int:
     common(sp)
     sp.add_argument("--step", type=int, required=True)
     sp.add_argument("--type", dest="type_")
+    sp.add_argument("--levtype", help="sfc | pl | sol (selects -sfc/-pl file for --resol 0p1)")
     for name in ("estimate", "download", "fields"):
         sp = sub.add_parser(name)
         common(sp)
         sp.add_argument("--step", default="0", help="e.g. 24 | 0,6,12 | 0-48")
         sp.add_argument("--type", dest="type_")
+        if name == "fields":
+            sp.add_argument("--levtype", help="sfc | pl | sol (selects -sfc/-pl file for --resol 0p1)")
         if name != "fields":
             sp.add_argument("--param", required=True, help="comma list, e.g. 2t,tp,10u,10v")
             sp.add_argument("--levtype", help="sfc | pl | sol")
@@ -560,7 +696,13 @@ def main(argv=None) -> int:
         att = attribution()
 
         if a.cmd == "latest":
-            run = latest_run(a.model, a.stream, step=0 if a.partial else None, source=a.source)
+            run = latest_run(
+                a.model,
+                a.stream,
+                step=0 if a.partial else None,
+                source=a.source,
+                resol=a.resol,
+            )
             if run is None:
                 return blocked(no_run_barrier(a.source), a.json, code=2)
             data = {
@@ -606,9 +748,19 @@ def main(argv=None) -> int:
 
         if a.cmd == "url":
             _parse_steps(str(a.step), available)
-            g = file_url(run, a.model, a.stream, a.step, a.type_, a.source)
+            g = file_url(
+                run,
+                a.model,
+                a.stream,
+                a.step,
+                a.type_,
+                a.source,
+                resol=a.resol,
+                levtype=a.levtype,
+            )
             data = {
                 "run": _iso(run),
+                "resol": a.resol,
                 "grib2": g,
                 "index": g[:-5] + "index",
                 "attribution": att,
@@ -618,8 +770,20 @@ def main(argv=None) -> int:
 
         steps = _parse_steps(a.step, available)
         per_step = []
+        levelist_vals = a.levelist.split(",") if getattr(a, "levelist", None) else None
         for s in steps:
-            idx_url = file_url(run, a.model, a.stream, s, a.type_, a.source, ext="index")
+            idx_url = file_url(
+                run,
+                a.model,
+                a.stream,
+                s,
+                a.type_,
+                a.source,
+                ext="index",
+                resol=a.resol,
+                levtype=getattr(a, "levtype", None),
+                levelist=levelist_vals,
+            )
             entries = parse_index(fetch_text(idx_url))
             if a.cmd == "fields":
                 per_step.append((s, idx_url, entries))
@@ -696,11 +860,12 @@ def main(argv=None) -> int:
         )
         return 0
     except (ValueError, RuntimeError, urllib.error.URLError) as e:
+        safe_msg = _redact_url_query(str(e))
         if _network_error(e):
             import ecmwf_status
 
-            return blocked(ecmwf_status.network_barrier("open-data", str(e)), a.json, code=2)
-        print(f"error: {e}", file=sys.stderr)
+            return blocked(ecmwf_status.network_barrier("open-data", safe_msg), a.json, code=2)
+        print(f"error: {safe_msg}", file=sys.stderr)
         return 2
 
 

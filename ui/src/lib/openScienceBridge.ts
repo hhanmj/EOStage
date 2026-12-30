@@ -73,6 +73,27 @@ export interface OpenScienceFilesResponse {
   files: OpenScienceFileAsset[];
 }
 
+export interface OpenScienceDownloadFileRequest {
+  download_url: string;
+  filename: string;
+  checksum?: string | null;
+  expected_size_bytes?: number | null;
+  workspace_id?: string | null;
+  dataset_id?: string | null;
+}
+
+export interface OpenScienceDownloadFileResult {
+  workspace_id: string;
+  saved_path: string;
+  relative_path: string;
+  filename: string;
+  bytes_written: number;
+  checksum_status: "verified_sha256" | "verified_md5" | "unverified" | string;
+  computed_sha256: string;
+  computed_md5: string | null;
+  expected_checksum: string | null;
+}
+
 export type OpenScienceInvoker = <T>(
   command: string,
   args?: Record<string, unknown>,
@@ -101,6 +122,19 @@ export async function resolveOpenScienceFiles(
 }
 
 export const resolveOpenScienceRepoFiles = resolveOpenScienceFiles;
+
+export async function downloadOpenScienceFileToWorkspace(
+  request: OpenScienceDownloadFileRequest,
+  invoker?: OpenScienceInvoker,
+): Promise<OpenScienceDownloadFileResult> {
+  if (!invoker && !isTauriDesktopHost()) {
+    throw new Error("Open Science project download requires the desktop application host.");
+  }
+  const run = invoker ?? ((cmd, args) => tauriInvoke(cmd, args));
+  return run<OpenScienceDownloadFileResult>("open_science_download_file_to_workspace", {
+    request,
+  });
+}
 
 export async function listStacIndexCatalogs(
   query?: string,

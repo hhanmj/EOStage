@@ -45,6 +45,7 @@ import type {
   QuicklookDataUrlView,
   ReproScriptExportView,
   ReproScriptSaveResult,
+  LineageBundleExportResult,
   SteerChannel,
   SteerItem,
   PinnedConstraint,
@@ -239,6 +240,11 @@ export type DesktopAgentBridge = {
   computeReadQuicklookDataUrl?(workspaceId: string, pngRelPath: string): Promise<QuicklookDataUrlView>;
   computeExportReproScript?(workspaceId: string, runId: string): Promise<ReproScriptExportView>;
   computeSaveReproScript?(workspaceId: string, runId: string): Promise<ReproScriptSaveResult>;
+  computeExportLineageBundle?(
+    workspaceId: string,
+    runId?: string | null,
+    outputDir?: string | null,
+  ): Promise<LineageBundleExportResult>;
   runSteer?(sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null): Promise<SteerItem>;
   runSteerEnqueue?(sessionId: string, runId: string, channel: SteerChannel, text: string, optimisticId?: string | null): Promise<SteerItem>;
   runSteerList?(sessionId: string, runId: string, channel?: SteerChannel | null): Promise<SteerItem[]>;

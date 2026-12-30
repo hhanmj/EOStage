@@ -181,3 +181,35 @@ test("globe style configures all three Tianditu annotation layers (cia, cva, cta
   assert.equal(visOf(hybridStyle, "globe-place-labels-vector"), "none");
   assert.equal(visOf(hybridStyle, "globe-place-labels-terrain"), "none");
 });
+
+test("globe style configures Tianditu world boundary (ibo_w) source and independent toggle visibility", () => {
+  const token = "my-tdt-token";
+  const offStyle = buildGlobeMapStyle({
+    basemapKey: "arcgisLightGray",
+    tiandituToken: token,
+    placeLabelMode: "off",
+    worldBoundaryEnabled: false,
+  });
+  const boundarySrc = offStyle.sources?.["world-boundary"];
+  assert.equal(boundarySrc?.type, "raster");
+  if (boundarySrc?.type === "raster") {
+    assert.equal(boundarySrc.tiles?.length, 8);
+    assert.ok(boundarySrc.tiles?.every((u) => u.includes("/ibo_w/wmts") && u.includes(`tk=${token}`)));
+    assert.equal(boundarySrc.maxzoom, 10);
+  }
+  const offLayer = offStyle.layers.find((layer) => layer.id === "globe-world-boundary");
+  assert.equal(offLayer?.layout?.visibility, "none");
+
+  const onStyle = buildGlobeMapStyle({
+    basemapKey: "arcgisLightGray",
+    tiandituToken: token,
+    placeLabelMode: "off",
+    worldBoundaryEnabled: true,
+  });
+  const onLayer = onStyle.layers.find((layer) => layer.id === "globe-world-boundary");
+  assert.equal(onLayer?.layout?.visibility, "visible");
+  const ids = onStyle.layers.map((layer) => layer.id);
+  assert.ok(ids.indexOf("eostage-anchor-swipe-clip") < ids.indexOf("globe-world-boundary"));
+  assert.ok(ids.indexOf("globe-world-boundary") < ids.indexOf("globe-place-labels"));
+  assert.ok(ids.indexOf("globe-world-boundary") < ids.indexOf("eostage-anchor-place-labels"));
+});

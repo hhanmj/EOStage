@@ -131,6 +131,11 @@ fn fresh_store_initializes_v47_with_default_workspace_and_scratch_mount() {
     assert_eq!(mounts.len(), 1);
     assert_eq!(mounts[0].alias, "scratch");
     assert_eq!(mounts[0].access_mode, DataMountAccessMode::ScratchRoot);
+    assert!(
+        Path::new(&default_ws.scratch_root).is_dir(),
+        "default Zone-W scratch directory must be created on disk during v47 bootstrap: {}",
+        default_ws.scratch_root
+    );
 }
 
 #[test]
@@ -217,6 +222,11 @@ fn legacy_experiment_projects_import_exceeds_32_item_cap_and_is_idempotent() {
     let store_path = dir.path().join("store.sqlite3");
     let legacy_path = ExperimentProjectStore::sibling_path_for_task_store(&store_path);
 
+    // Open the v47 store first so this test exercises the explicit public
+    // `import_legacy_experiment_projects_into_workspaces` API and its idempotency
+    // counters directly (auto-import during v46->v47 upgrade is tested separately).
+    let mut store = TaskStore::open(&store_path).unwrap();
+
     // Create a legacy experiment_projects.sqlite3 containing 45 items across 2 projects
     // (surpassing the historical 32-item hard cap).
     {
@@ -276,7 +286,6 @@ fn legacy_experiment_projects_import_exceeds_32_item_cap_and_is_idempotent() {
         }
     }
 
-    let mut store = TaskStore::open(&store_path).unwrap();
     let report_first = store
         .import_legacy_experiment_projects_into_workspaces(&legacy_path, "2026-11-16T00:00:00Z")
         .unwrap();
@@ -801,6 +810,7 @@ fn legacy_experiment_import_handles_case_colliding_project_slugs_without_fk_fail
     let store_path = dir.path().join("store.sqlite3");
     let legacy_path = ExperimentProjectStore::sibling_path_for_task_store(&store_path);
 
+    let mut store = TaskStore::open(&store_path).unwrap();
     {
         let _legacy = ExperimentProjectStore::open(&legacy_path).unwrap();
     }
@@ -828,7 +838,6 @@ fn legacy_experiment_import_handles_case_colliding_project_slugs_without_fk_fail
         }
     }
 
-    let mut store = TaskStore::open(&store_path).unwrap();
     let report = store
         .import_legacy_experiment_projects_into_workspaces(&legacy_path, "2026-11-18T00:00:00Z")
         .unwrap();
@@ -1073,5 +1082,222 @@ fn manifest_sync_on_default_workspace_mirrors_spatial_to_legacy_context() {
     assert_eq!(
         mirrored.projects[0].regions[0].region_name,
         "Manifest Mirrored Region"
+    );
+}
+
+#[test]
+fn v46_to_v47_upgrade_losslessly_imports_cjk_verbatim_legacy_projects_skips_malformed_and_never_resurrects_deleted(
+) {
+    let base = TempDir::new("v46-lossless-upgrade");
+    // Place the Store inside a directory with Chinese characters and spaces to
+    // verify RFC 8089 percent-encoding on default scratch mount URI + on-disk dir creation.
+    let app_dir = base.path().join("林芝滑坡研究区").join("My EO Research");
+    fs::create_dir_all(&app_dir).unwrap();
+    let db_path = app_dir.join("tasks.sqlite3");
+    let legacy_path = ExperimentProjectStore::sibling_path_for_task_store(&db_path);
+
+    // Bootstrap then downgrade to simulate an existing v0.1.4 / v0.1.5 schema v46 database.
+    {
+        let _store = TaskStore::open(&db_path).unwrap();
+    }
+    let default_scratch_dir = app_dir
+        .join("workspaces")
+        .join(DEFAULT_WORKSPACE_ID)
+        .join("scratch");
+    if default_scratch_dir.exists() {
+        fs::remove_dir_all(&default_scratch_dir).unwrap();
+    }
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS workspace_spatial_contexts;
+             DROP TABLE IF EXISTS workspace_data_mounts;
+             DROP TABLE IF EXISTS workspaces;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 46).unwrap();
+    }
+
+    // Seed sibling legacy experiment_projects.sqlite3 with CJK/space projects,
+    // Windows \\?\C:\... verbatim paths, a malformed UNC row, a traversal row,
+    // a malformed project row, and an orphan item row.
+    {
+        let _legacy = ExperimentProjectStore::open(&legacy_path).unwrap();
+    }
+    {
+        let conn = Connection::open(&legacy_path).unwrap();
+        conn.execute(
+            "INSERT INTO experiment_projects(project_id, title, aoi_display_name, aoi_bbox_json, aoi_geojson, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5)",
+            params![
+                "linzhi-2026",
+                "林芝滑坡研究区 My Research",
+                "林芝东久",
+                r#"{"west":94.1,"south":29.4,"east":94.8,"north":30.1}"#,
+                "2026-10-01T00:00:00Z",
+            ],
+        )
+        .unwrap();
+        // Malformed project row with empty title must be skipped without aborting upgrade.
+        conn.execute(
+            "INSERT INTO experiment_projects(project_id, title, aoi_display_name, aoi_bbox_json, aoi_geojson, created_at, updated_at)
+             VALUES (?1, ?2, NULL, NULL, NULL, ?3, ?3)",
+            params!["bad-empty-title", "   ", "2026-10-01T00:00:00Z"],
+        )
+        .unwrap();
+
+        // Valid Windows verbatim C:\ path with CJK and spaces.
+        conn.execute(
+            "INSERT INTO experiment_project_items (
+                 item_id, project_id, task_id, provider_id, dataset_id, task_type,
+                 output_root, primary_artifact_path, provenance_path, size_bytes,
+                 sha256, bbox_json, license_id, added_at
+             ) VALUES ('item-win-verbatim', 'linzhi-2026', 'task-win', 'ASF', 'sentinel1', 'sar_safe', 'out', ?1, NULL, 4096, 'sha-win', NULL, 'CC-BY-4.0', '2026-10-02T00:00:00Z')",
+            params![r"\\?\C:\科研\武汉 2026\scene#1.tif"],
+        )
+        .unwrap();
+        // Valid Unix CJK + space path.
+        conn.execute(
+            "INSERT INTO experiment_project_items (
+                 item_id, project_id, task_id, provider_id, dataset_id, task_type,
+                 output_root, primary_artifact_path, provenance_path, size_bytes,
+                 sha256, bbox_json, license_id, added_at
+             ) VALUES ('item-unix-cjk', 'linzhi-2026', 'task-unix', 'MPC', 'sentinel-2-l2a', 'cog_raster', 'out', ?1, NULL, 2048, 'sha-unix', NULL, 'CC-BY-4.0', '2026-10-02T00:01:00Z')",
+            params!["/mnt/researcher/武汉 沉降/林芝滑坡研究区/dem.tif"],
+        )
+        .unwrap();
+        // Malformed verbatim UNC item must be logged & skipped rather than aborting transaction.
+        conn.execute(
+            "INSERT INTO experiment_project_items (
+                 item_id, project_id, task_id, provider_id, dataset_id, task_type,
+                 output_root, primary_artifact_path, provenance_path, size_bytes,
+                 sha256, bbox_json, license_id, added_at
+             ) VALUES ('item-bad-unc', 'linzhi-2026', 'task-bad-unc', 'ASF', 'sentinel1', 'sar_safe', 'out', ?1, NULL, 1024, 'sha-bad', NULL, 'CC-BY-4.0', '2026-10-02T00:02:00Z')",
+            params![r"\\?\UNC\fileserver\share\scene.tif"],
+        )
+        .unwrap();
+        // Malformed traversal item must be logged & skipped.
+        conn.execute(
+            "INSERT INTO experiment_project_items (
+                 item_id, project_id, task_id, provider_id, dataset_id, task_type,
+                 output_root, primary_artifact_path, provenance_path, size_bytes,
+                 sha256, bbox_json, license_id, added_at
+             ) VALUES ('item-bad-traversal', 'linzhi-2026', 'task-bad-trav', 'ASF', 'sentinel1', 'sar_safe', 'out', '../../escape.tif', NULL, 1024, 'sha-trav', NULL, 'CC-BY-4.0', '2026-10-02T00:03:00Z')",
+            [],
+        )
+        .unwrap();
+        // Orphan item referencing non-existent project_id (e.g., from a legacy DB
+        // edited without FK enforcement) must fall back to default workspace without FK error.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute(
+            "INSERT INTO experiment_project_items (
+                 item_id, project_id, task_id, provider_id, dataset_id, task_type,
+                 output_root, primary_artifact_path, provenance_path, size_bytes,
+                 sha256, bbox_json, license_id, added_at
+             ) VALUES ('item-orphan', 'missing-project-id', 'task-orphan', 'ASF', 'dem', 'cog_raster', 'out', '/data/orphan_dem.tif', NULL, 512, 'sha-orphan', NULL, 'CC-BY-4.0', '2026-10-02T00:04:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Production upgrade entrypoint: TaskStore::open_existing upgrades v46 -> v47 automatically.
+    let mut store = TaskStore::open_existing(&db_path).unwrap();
+    assert_eq!(store.health().unwrap().schema_version, 47);
+
+    // 1. Default Zone-W scratch directory exists on disk & its mount URI is properly percent-encoded.
+    let default_ws = store.get_default_workspace().unwrap();
+    assert!(
+        Path::new(&default_ws.scratch_root).is_dir(),
+        "v46->v47 upgrade must create workspace-default/scratch on disk"
+    );
+    let default_mounts = store.list_workspace_mounts(DEFAULT_WORKSPACE_ID).unwrap();
+    let scratch_mount = default_mounts
+        .iter()
+        .find(|m| m.access_mode == DataMountAccessMode::ScratchRoot)
+        .expect("default scratch mount must exist");
+    assert!(
+        scratch_mount
+            .uri
+            .contains("%E6%9E%97%E8%8A%9D%E6%BB%91%E5%9D%A1%E7%A0%94%E7%A9%B6%E5%8C%BA")
+            && scratch_mount.uri.contains("My%20EO%20Research"),
+        "default scratch mount URI must percent-encode CJK and spaces, got {}",
+        scratch_mount.uri
+    );
+
+    // 2. Valid CJK/space legacy project and valid artifacts imported cleanly; malformed skipped.
+    let imported_ws = store
+        .get_workspace("ws-exp-linzhi-2026")
+        .unwrap()
+        .expect("valid legacy project must be auto-imported during v46->v47 upgrade");
+    assert_eq!(imported_ws.name, "林芝滑坡研究区 My Research");
+    assert!(
+        store
+            .get_workspace("ws-exp-bad-empty-title")
+            .unwrap()
+            .is_none(),
+        "malformed empty-title project row must be skipped"
+    );
+
+    let ws_mounts = store.list_workspace_mounts("ws-exp-linzhi-2026").unwrap();
+    assert_eq!(
+        ws_mounts.len(),
+        2,
+        "only the 2 valid items should be imported"
+    );
+    let win_mount = ws_mounts
+        .iter()
+        .find(|m| m.mount_id == "mount-exp-item-win-verbatim")
+        .expect("Windows verbatim item must be imported");
+    assert_eq!(
+        win_mount.uri, "file:///C:/%E7%A7%91%E7%A0%94/%E6%AD%A6%E6%B1%89%202026/scene%231.tif",
+        "Windows verbatim prefix must be stripped and CJK/space/# percent-encoded"
+    );
+    assert!(
+        !win_mount.uri.contains("file:///?/"),
+        "must never emit corrupt file:///?/ URI"
+    );
+    let unix_mount = ws_mounts
+        .iter()
+        .find(|m| m.mount_id == "mount-exp-item-unix-cjk")
+        .expect("Unix CJK item must be imported");
+    assert_eq!(
+        unix_mount.uri,
+        "file:///mnt/researcher/%E6%AD%A6%E6%B1%89%20%E6%B2%89%E9%99%8D/%E6%9E%97%E8%8A%9D%E6%BB%91%E5%9D%A1%E7%A0%94%E7%A9%B6%E5%8C%BA/dem.tif"
+    );
+
+    // Orphan item was preserved under default workspace with zero FK violation.
+    assert!(
+        default_mounts.iter().any(
+            |m| m.mount_id == "mount-exp-item-orphan" && m.uri == "file:///data/orphan_dem.tif"
+        ),
+        "orphan item must fall back to default workspace cleanly"
+    );
+
+    // Legacy DB remains intact on disk.
+    assert!(legacy_path.is_file());
+
+    // 3. Delete the imported workspace, close & reopen — deleted workspace must NOT be resurrected!
+    store.delete_workspace("ws-exp-linzhi-2026").unwrap();
+    assert!(store.get_workspace("ws-exp-linzhi-2026").unwrap().is_none());
+    drop(store);
+
+    let reopened = TaskStore::open_existing(&db_path).unwrap();
+    assert!(
+        reopened.get_workspace("ws-exp-linzhi-2026").unwrap().is_none(),
+        "already-upgraded v47 store must never resurrect a user-deleted legacy workspace on restart"
+    );
+    // Even if user_version were ever re-evaluated against the idempotency marker,
+    // the persisted marker in workspace_spatial_contexts.extra_context_json prevents re-import.
+    let spatial = reopened
+        .get_workspace_spatial_context(DEFAULT_WORKSPACE_ID)
+        .unwrap()
+        .expect("idempotency marker row must exist");
+    let extra: Value = serde_json::from_str(&spatial.extra_context_json).unwrap();
+    assert!(
+        extra
+            .get("legacy_experiment_projects_imported_at")
+            .and_then(Value::as_str)
+            .is_some(),
+        "idempotency marker must be persisted"
     );
 }

@@ -1,5 +1,5 @@
-import type { AccountId, ApplicationTask } from "@/shell/api/types";
-import { taskOutputDir } from "@/shell/api/taskLogic";
+import type { AccountId, ApplicationTask } from "../shell/api/types.ts";
+import { taskOutputDir } from "../shell/api/taskLogic.ts";
 
 export interface DownloadTaskItem {
   id: string;
@@ -77,7 +77,7 @@ function extractDatasetFamilies(tokens: ReadonlyArray<string | null | undefined>
   if (/\bgem\b|active[-_\s]?fault/.test(joined)) families.add("gem");
   if (/\bgee\b|earth[-_\s]?engine/.test(joined)) families.add("gee");
   if (/xyz|wayback/.test(joined)) families.add("xyz");
-  if (/\bdem\b|cop30|glo[-_\s]?30|srtm/.test(joined)) families.add("dem");
+  if (/\bdem\b|cop30|cop90|glo[-_\s]?30|glo[-_\s]?90|srtm|aw3d30|nasadem|fabdem|gem[-_\s]?15|aster[-_\s]?gdem|nisar[-_\s]?dem/.test(joined)) families.add("dem");
   if (/orbit|poeorb|resorb/.test(joined)) families.add("orbit");
   if (/gacos/.test(joined)) families.add("gacos");
   if (/licsar|comet/.test(joined)) families.add("licsar");

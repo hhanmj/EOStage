@@ -127,6 +127,16 @@ function sanitizeOpenGeodataContext(raw: string): string {
   if (/^TIANDITU_TOKEN_REQUIRED\b/.test(trimmed)) {
     return t("errors.bridgeText.tiandituTokenRequired");
   }
+  const licsarMatch = trimmed.match(
+    /^(LICSAR_JASMIN_UNAVAILABLE|LICSAR_UPSTREAM_NOT_FOUND|LICSAR_UPSTREAM_TIMEOUT|LICSAR_TRACK_DISCOVERY_FAILED)\b/,
+  );
+  if (licsarMatch) {
+    const localized = lookupErrorText("bridge", licsarMatch[1]);
+    if (localized) {
+      const httpStatusMatch = trimmed.match(/\bHTTP\s+([45]\d{2})\b/i);
+      return httpStatusMatch ? `${localized} (HTTP ${httpStatusMatch[1]})` : localized;
+    }
+  }
   const isDlrEnmapError = /^(?:DLR_ENMAP_STAC_HTTP_ERROR|DLR_ENMAP_STAC_SEARCH_FAILED)\b/.test(trimmed);
   const scrubbed = trimmed
     .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/gi, "[REDACTED_KEY]")
@@ -341,6 +351,26 @@ function formatAsfQueryInvalidDetail(contextValue: string): string | undefined {
     }
     if (codeText === "V3_PROVIDER_OPERATION_FAILED" && showDetail) {
       return t("errors.bridgeText.providerOperationDetail", { detail: safeContext });
+    }
+    if (codeText.startsWith("BOUNDARY_") && !friendly && contextValue) {
+      const strippedBoundaryContext = contextValue
+        .replace(/^fallback:[a-z0-9_]+\s*;\s*/i, "")
+        .trim();
+      const safeBoundaryDetail =
+        strippedBoundaryContext.length > 0
+        && strippedBoundaryContext.length <= 240
+        && !/^fallback:[a-z0-9_]+$/i.test(strippedBoundaryContext)
+        && /^[\p{L}\p{N}\s_.,:;()+=><\/\-，。；：！？、（）]+$/u.test(strippedBoundaryContext)
+        && !containsInternalContextTerm(strippedBoundaryContext)
+        && !/(?:password|token|secret|authorization|api_key|api_secret|private_key|client_secret|ya29\.|\b(?:Bearer|Basic)\b)/i.test(strippedBoundaryContext)
+        && !strippedBoundaryContext.includes("://")
+        && !/[A-Za-z]:[\\/]/.test(strippedBoundaryContext)
+        && !/(?:^|[\s([{"'])\/\S/.test(strippedBoundaryContext)
+        ? strippedBoundaryContext
+        : "";
+      if (safeBoundaryDetail && (sourceLocale || !CJK_TEXT.test(safeBoundaryDetail))) {
+        return safeBoundaryDetail;
+      }
     }
     const alwaysFriendlyCodes = new Set([
       "V3_SIDECAR_RESTART_LIMIT",

@@ -1,4 +1,5 @@
 import { formatTaskEta } from "../../lib/loadingStateMachine.ts";
+import { isDemTaskConvertingPhase } from "../../shell/api/accountLogic.ts";
 import type { MapWorkspaceId } from "../../lib/mapLayerStore.ts";
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
@@ -1915,7 +1916,11 @@ export function TaskCard({
           </div>
 
           {/* 状态徽章：彩色只表示状态 */}
-          <StatusBadge status={task.status} category={task.category} />
+          <StatusBadge
+            status={task.status}
+            category={task.category}
+            converting={isDemTaskConvertingPhase(task)}
+          />
         </div>
 
         {/* 进度条：只有真实总量已知时才显示确定进度条；否则用不定进度 */}
@@ -2223,10 +2228,12 @@ export function StatusBadge({
   status,
   category,
   finalizing = false,
+  converting,
 }: {
   status: TaskLifecycleStatus;
   category?: string;
   finalizing?: boolean;
+  converting?: boolean;
 }) {
   const { t } = useI18n();
   switch (status) {
@@ -2235,7 +2242,9 @@ export function StatusBadge({
         <span className="rounded-full bg-sp-selected px-2 py-1 text-xs font-semibold text-sp-accent-strong shrink-0 flex items-center gap-1">
           {t(
             category === "dem_convert"
-              ? "downloads.status.converting"
+              ? converting === false
+                ? "downloads.status.downloading"
+                : "downloads.status.converting"
               : finalizing
                 ? "downloads.status.verifying"
                 : "downloads.status.downloading",
@@ -3189,10 +3198,18 @@ export function TaskDetailView({
               {t("shell.titlebar.taskStatus.gacosSubmitted")}
             </span>
           ) : (
-            <StatusBadge status={task.status} category={task.category} />
+            <StatusBadge
+              status={task.status}
+              category={task.category}
+              converting={isDemTaskConvertingPhase(task)}
+            />
           )
         ) : (
-          <StatusBadge status={task.status} category={task.category} />
+          <StatusBadge
+            status={task.status}
+            category={task.category}
+            converting={isDemTaskConvertingPhase(task)}
+          />
         )}
       </div>
 

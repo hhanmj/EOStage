@@ -16,6 +16,8 @@ import {
   placeNameLabelProvider,
   placeNameLabelTiles,
   placeNameLabelsEnabled,
+  worldBoundaryProvider,
+  worldBoundaryTiles,
   type ActivePlaceLabelMode,
   type PlaceLabelMode,
 } from "../mapPlaceLabels.ts";
@@ -25,6 +27,9 @@ export const GLOBE_PLACE_LABEL_LAYER_IDS: Record<ActivePlaceLabelMode, string> =
   vector: "globe-place-labels-vector",
   terrain: "globe-place-labels-terrain",
 };
+
+export const GLOBE_WORLD_BOUNDARY_SOURCE_ID = "world-boundary" as const;
+export const GLOBE_WORLD_BOUNDARY_LAYER_ID = "globe-world-boundary" as const;
 
 export const GLOBE_SAFE_BASEMAP_FALLBACK = "arcgisSatellite" as const;
 export const TERRAIN_SOURCE_ID = "globe-terrain";
@@ -81,6 +86,7 @@ export function buildGlobeMapStyle(opts: {
   cartoFallbackActive?: boolean;
   placeLabelsEnabled?: boolean;
   placeLabelMode?: PlaceLabelMode;
+  worldBoundaryEnabled?: boolean;
   projection?: MapLibreProjectionType;
   allowGcj02Protocol?: boolean;
   gcj02Platform?: "windows" | "posix";
@@ -113,6 +119,7 @@ export function buildGlobeMapStyle(opts: {
   const imageLabels = placeNameLabelProvider("image");
   const vectorLabels = placeNameLabelProvider("vector");
   const terrainLabels = placeNameLabelProvider("terrain");
+  const worldBoundary = worldBoundaryProvider();
   return {
     version: 8,
     projection: { type: opts.projection ?? "globe" },
@@ -123,6 +130,13 @@ export function buildGlobeMapStyle(opts: {
         tileSize: 256,
         maxzoom: provider.max_zoom ?? 18,
         attribution: basemapAttribution,
+      },
+      [GLOBE_WORLD_BOUNDARY_SOURCE_ID]: {
+        type: "raster",
+        tiles: worldBoundaryTiles(opts.tiandituToken),
+        tileSize: 256,
+        maxzoom: worldBoundary.max_zoom ?? 10,
+        attribution: worldBoundary.attribution,
       },
       "place-labels": {
         type: "raster",
@@ -177,6 +191,13 @@ export function buildGlobeMapStyle(opts: {
       createAnchorLayerSpec(ANCHOR_RASTER_BOTTOM),
       createAnchorLayerSpec(ANCHOR_RASTER_TOP),
       createAnchorLayerSpec(ANCHOR_SWIPE_CLIP),
+      {
+        id: GLOBE_WORLD_BOUNDARY_LAYER_ID,
+        type: "raster",
+        source: GLOBE_WORLD_BOUNDARY_SOURCE_ID,
+        layout: { visibility: opts.worldBoundaryEnabled ? "visible" : "none" },
+        paint: { "raster-fade-duration": 0, "raster-opacity": 0.9 },
+      },
       {
         id: GLOBE_PLACE_LABEL_LAYER_IDS.image,
         type: "raster",

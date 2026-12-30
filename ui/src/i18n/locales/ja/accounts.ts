@@ -35,6 +35,8 @@ export const accounts: Messages["accounts"] = {
     invalidValue: "内容が長すぎるか、サポートされていない制御文字が含まれています。",
     autoSaveFailed: "自動保存に失敗しました。もう一度お試しください。",
     readSavedFailed: "保存済みの内容を読み込めません。",
+    applicationToken: "アプリケーショントークン",
+    token: "トークン",
   },
   surface: {
     localCredentials: "ローカル認証情報",
@@ -181,6 +183,7 @@ export const accounts: Messages["accounts"] = {
     localLedgerSummary: "アプリ内今月集計 ({month})：実行リクエスト {total} 回（解析 {analysis} · チャンクDL {downloads} · スクリプト {scripts}）",
     localLedgerProfiled: "実測クラウド計算量 {eecu} EECU-秒 · 累計計算時間 {wall} 秒",
     localLedgerWallOnly: "累計計算時間 {wall} 秒",
+    projectIdLabel: "Google Cloud / Earth Engine プロジェクト ID",
     projectIdPlaceholder: "例: ee-your-project-id",
     credentialTypeLabel: "認証情報の種類",
     modeServiceAccount: "サービスアカウント JSON キー",

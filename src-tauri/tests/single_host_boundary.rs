@@ -271,6 +271,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_runtime_components_inspect",
         "application_extension_registry_fetch",
         "application_runtime_component_install",
+        "application_cancel_runtime_component_install",
         "application_runtime_component_uninstall",
         "application_plugins_status",
         "plugin_list",
@@ -1308,6 +1309,7 @@ fn p1e1_workspace_and_compute_commands_are_registered_and_guarded() {
         "compute_read_quicklook_data_url",
         "compute_export_repro_script",
         "compute_save_repro_script",
+        "compute_export_lineage_bundle",
     ] {
         assert!(
             shell.contains(&format!("compute_commands::{command},")),
@@ -1337,7 +1339,11 @@ fn open_science_commands_are_registered_and_guarded() {
     let shell = include_str!("../src/lib.rs");
     let open_science_cmds = include_str!("../src/open_science_commands.rs");
 
-    for command in ["open_science_search", "open_science_resolve_files"] {
+    for command in [
+        "open_science_search",
+        "open_science_resolve_files",
+        "open_science_download_file_to_workspace",
+    ] {
         assert!(
             shell.contains(&format!("open_science_commands::{command},")),
             "{command} must be registered in generate_handler!"

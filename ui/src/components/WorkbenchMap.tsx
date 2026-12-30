@@ -170,6 +170,8 @@ import {
   resolveSourceKindFromLegacy,
   selectRegistryOrderedLayers,
   selectRegistryRenderableLayersBottomUp,
+  selectWorkspaceBucket,
+  setSwipeState as setRegistrySwipeState,
   subscribeMapLayerRegistry,
   type MapLayerRecord as RegistryMapLayerRecord,
 } from "@/lib/mapLayers";
@@ -258,12 +260,14 @@ import {
   type VectorFeatureInspectorPayload,
 } from "@/components/map/VectorFeatureInspectorPopover";
 import {
+  clearSwipe,
   getMapLayerStoreSnapshot,
   isLayerEffectivelyVisible,
   selectOrderedLayers,
   selectRenderableLayersBottomUp,
   selectWorkspaceState,
   setLayerVisibility,
+  setSwipePosition,
   subscribeMapLayerStore,
   syncDerivedMapLayers,
   type DerivedMapLayerInput,
@@ -380,6 +384,11 @@ const BASEMAP_LABEL_KEYS: Record<MapProviderKey, Parameters<typeof translateNow>
   arcgisSatellite: "panels.map.basemapLabelArcgisSatellite",
   arcgisTopo: "panels.map.basemapLabelArcgisTopo",
   arcgisStreet: "panels.map.basemapLabelArcgisStreet",
+  arcgisHillshade: "panels.map.basemapLabelArcgisHillshade",
+  arcgisHillshadeDark: "panels.map.basemapLabelArcgisHillshadeDark",
+  arcgisLightGray: "panels.map.basemapLabelArcgisLightGray",
+  arcgisDarkGray: "panels.map.basemapLabelArcgisDarkGray",
+  arcgisOcean: "panels.map.basemapLabelArcgisOcean",
   openTopoMap: "panels.map.basemapLabelOpenTopoMap",
   googleSatellite: "panels.map.basemapLabelGoogleSatellite",
   googleMap: "panels.map.basemapLabelGoogleMap",
@@ -390,10 +399,13 @@ const BASEMAP_LABEL_KEYS: Record<MapProviderKey, Parameters<typeof translateNow>
   tiandituVector: "panels.map.basemapLabelTiandituVector",
   tiandituTerrain: "panels.map.basemapLabelTiandituTerrain",
   eoxSentinel2: "panels.map.basemapLabelEoxSentinel2",
+  eoxBlackMarble: "panels.map.basemapLabelEoxBlackMarble",
   nasaBlueMarble: "panels.map.basemapLabelNasaBlueMarble",
 };
 
 const BASEMAP_CATEGORY_NOTE_KEYS: Partial<Record<MapProviderKey, Parameters<typeof translateNow>[0]>> = {
+  cartoLight: "panels.map.categoryNoteCartoLightDeprecated",
+  cartoDark: "panels.map.categoryNoteCartoDarkDeprecated",
   googleSatellite: "panels.map.categoryNoteProxyRequired",
   googleMap: "panels.map.categoryNoteProxyRequired",
   googleHybrid: "panels.map.categoryNoteProxyRequired",
@@ -408,6 +420,11 @@ const BASEMAP_SHORT_DESC_KEYS: Record<MapProviderKey, Parameters<typeof translat
   arcgisSatellite: "panels.map.basemapDescArcgisSatellite",
   arcgisTopo: "panels.map.basemapDescArcgisTopo",
   arcgisStreet: "panels.map.basemapDescArcgisStreet",
+  arcgisHillshade: "panels.map.basemapDescArcgisHillshade",
+  arcgisHillshadeDark: "panels.map.basemapDescArcgisHillshadeDark",
+  arcgisLightGray: "panels.map.basemapDescArcgisLightGray",
+  arcgisDarkGray: "panels.map.basemapDescArcgisDarkGray",
+  arcgisOcean: "panels.map.basemapDescArcgisOcean",
   openTopoMap: "panels.map.basemapDescOpenTopoMap",
   googleSatellite: "panels.map.basemapDescGoogleSatellite",
   googleMap: "panels.map.basemapDescGoogleMap",
@@ -418,6 +435,7 @@ const BASEMAP_SHORT_DESC_KEYS: Record<MapProviderKey, Parameters<typeof translat
   tiandituVector: "panels.map.basemapDescTiandituVector",
   tiandituTerrain: "panels.map.basemapDescTiandituTerrain",
   eoxSentinel2: "panels.map.basemapDescEoxSentinel2",
+  eoxBlackMarble: "panels.map.basemapDescEoxBlackMarble",
   nasaBlueMarble: "panels.map.basemapDescNasaBlueMarble",
 };
 
@@ -460,6 +478,7 @@ const ANNOTATION_PREFERENCE_KEY_BY_ROLE: Record<
   imageAnnotation: "image",
   vectorAnnotation: "vector",
   terrainAnnotation: "terrain",
+  boundaryAnnotation: "boundary",
 };
 
 const PLACE_LABEL_OPTIONS: ReadonlyArray<{
@@ -472,7 +491,7 @@ const PLACE_LABEL_OPTIONS: ReadonlyArray<{
   { mode: "terrain", labelKey: "panels.map.placeLabelsTerrain" },
 ];
 
-const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Record<MapProviderKey, string> = {
+const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Partial<Record<MapProviderKey, string>> = {
   osm: "osm",
   cartoLight: "carto_light",
   cartoDark: "carto_dark",
@@ -1852,6 +1871,9 @@ export interface WorkbenchMapProps {
   /** Controlled Tianditu place-label mode (falls back to internal state when omitted). */
   placeLabelMode?: PlaceLabelMode;
   onPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
+  /** Controlled Tianditu global boundary (`ibo_w`) overlay toggle (falls back to internal state when omitted). */
+  worldBoundaryEnabled?: boolean;
+  onWorldBoundaryEnabledChange?: (enabled: boolean) => void;
   /** Override top offset class for the declutter same-frame stack popover (e.g. top-14 to clear Agent top toggle bar). */
   stackPopoverTopClass?: string;
   /** Suppresses framebuffer resizing while a splitter or sidebar is moving. */
@@ -2071,6 +2093,8 @@ function WorkbenchMapComponent({
   onTerrainEnabledChange,
   placeLabelMode: placeLabelModeProp,
   onPlaceLabelModeChange,
+  worldBoundaryEnabled: worldBoundaryEnabledProp,
+  onWorldBoundaryEnabledChange,
   stackPopoverTopClass = "top-2",
   resizeSuspended = false,
   extraFootprintLayers = [],
@@ -2515,13 +2539,24 @@ function WorkbenchMapComponent({
     },
     [placeLabelModeProp, onPlaceLabelModeChange],
   );
+  const [uncontrolledWorldBoundary, setUncontrolledWorldBoundary] = useState<boolean>(false);
+  const worldBoundaryEnabled = worldBoundaryEnabledProp ?? uncontrolledWorldBoundary;
+  const setWorldBoundaryEnabled = useCallback(
+    (next: boolean) => {
+      if (worldBoundaryEnabledProp === undefined) setUncontrolledWorldBoundary(next);
+      onWorldBoundaryEnabledChange?.(next);
+    },
+    [worldBoundaryEnabledProp, onWorldBoundaryEnabledChange],
+  );
+  const effectiveWorldBoundaryEnabled = Boolean(worldBoundaryEnabled && hasTiandituToken);
   const annotationPreference = useMemo<AnnotationOverlayPreference>(
     () => ({
       image: placeLabelMode === "image",
       vector: placeLabelMode === "vector",
       terrain: placeLabelMode === "terrain",
+      boundary: effectiveWorldBoundaryEnabled,
     }),
-    [placeLabelMode],
+    [placeLabelMode, effectiveWorldBoundaryEnabled],
   );
   const effectiveAnnotations = useMemo(
     () => effectiveAnnotationOverlays(annotationPreference, effectiveLayerKey === "googleHybrid"),
@@ -3383,6 +3418,7 @@ function WorkbenchMapComponent({
       if (!isLayerEffectivelyVisible(gisWorkspace, layer)) continue;
       const cont = layer.legend.continuous;
       if (cont && isValidPalette(cont.palette) && Number.isFinite(cont.min) && Number.isFinite(cont.max)) {
+        const geeFallback = layer.source.geeLayerId ? geeById.get(layer.source.geeLayerId) : undefined;
         entries.push({
           id: layer.source.geeLayerId ?? layer.id,
           title: formatCleanSwipeLayerTitle(layer.title),
@@ -3390,6 +3426,8 @@ function WorkbenchMapComponent({
           min: cont.min,
           max: cont.max,
           unit: cont.unit || undefined,
+          colormapId: cont.colormapId ?? geeFallback?.colormapId ?? undefined,
+          zeroAnchored: cont.zeroAnchored ?? geeFallback?.zeroAnchored ?? undefined,
         });
         continue;
       }
@@ -3409,6 +3447,8 @@ function WorkbenchMapComponent({
             min: geeLayer.visMin,
             max: geeLayer.visMax,
             unit: geeLayer.unit || undefined,
+            colormapId: geeLayer.colormapId ?? undefined,
+            zeroAnchored: geeLayer.zeroAnchored ?? undefined,
           });
         }
       }
@@ -3610,6 +3650,8 @@ function WorkbenchMapComponent({
               max: geeLayer.visMax,
               unit: geeLayer.unit,
               palette: geeLayer.palette,
+              ...(geeLayer.colormapId ? { colormapId: geeLayer.colormapId } : {}),
+              ...(geeLayer.zeroAnchored !== undefined ? { zeroAnchored: geeLayer.zeroAnchored } : {}),
             },
           },
           source: {
@@ -3750,9 +3792,10 @@ function WorkbenchMapComponent({
       legend: {},
       source: {},
     });
-    const labelsOn = MAP_ANNOTATION_PROVIDERS.some((annotation) =>
-      effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]],
-    );
+    const labelsOn = MAP_ANNOTATION_PROVIDERS.some((annotation) => {
+      const prefKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
+      return Boolean(prefKey && effectiveAnnotations[prefKey]);
+    });
     inputs.push({
       id: "system:place-labels",
       kind: "place_labels",
@@ -4611,7 +4654,8 @@ function WorkbenchMapComponent({
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
     }
     for (const annotation of MAP_ANNOTATION_PROVIDERS) {
-      const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
+      const prefKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
+      const enabled = Boolean(prefKey && effectiveAnnotations[prefKey]);
       if (enabled && hasTiandituToken && annotation.attribution) {
         const cleaned = clean(annotation.attribution);
         if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
@@ -4826,7 +4870,303 @@ function WorkbenchMapComponent({
   );
   suppressHorizontalDockForPopoverRef.current = suppressHorizontalDockForPopover;
   const wrappedDockTopPx = suppressHorizontalDockForPopover ? null : rawWrappedDockTopPx;
+  const unifiedSwipeState = useMemo(() => {
+    const registryBucket = selectWorkspaceBucket(registrySnap, mapWorkspaceId);
+    const registryAllById = new Map<string, RegistryMapLayerRecord>();
+    for (const rec of selectRegistryOrderedLayers(registrySnap, mapWorkspaceId)) {
+      registryAllById.set(rec.id, rec);
+    }
+
+    const tupleToBbox = (raw: [number, number, number, number] | null | undefined): Bbox | null => {
+      if (!raw || raw.length !== 4) return null;
+      const candidate: Bbox = {
+        west: raw[0],
+        south: raw[1],
+        east: raw[2],
+        north: raw[3],
+        crs: "EPSG:4326",
+      };
+      return isValidBbox(candidate) ? candidate : null;
+    };
+
+    const hasControlledPair = Boolean(
+      swipeLeftLayer && swipeRightLayer && swipeLeftLayer.id !== swipeRightLayer.id,
+    );
+    if (hasControlledPair && swipeLeftLayer && swipeRightLayer) {
+      const swipedIds = new Set<string>([swipeLeftLayer.id, swipeRightLayer.id]);
+      return {
+        isControlled: true,
+        active: true,
+        leftSpec: swipeLeftLayer,
+        rightSpec: swipeRightLayer,
+        positionPct: typeof swipePosition === "number" ? swipePosition : 50,
+        swipedIds,
+      };
+    }
+
+    const fallbackSwipeBbox: Bbox | [number, number, number, number] = bbox ?? [-180, -85, 180, 85];
+    const resolveUnifiedSlot = (
+      rawId: string | null | undefined,
+    ): { spec: MapSwipeLayerSpec; aliasIds: string[] } | null => {
+      if (!rawId) return null;
+      const strippedId = rawId.startsWith("gee:") ? rawId.slice("gee:".length) : rawId;
+      const storeLayer =
+        gisWorkspace.layersById[rawId] ??
+        gisWorkspace.layersById[`gee:${strippedId}`] ??
+        null;
+
+      if (storeLayer && !isLayerEffectivelyVisible(gisWorkspace, storeLayer)) {
+        return null;
+      }
+
+      if (storeLayer?.kind === "dem_geodata" && storeLayer.id === "geodata:active") {
+        if (!hasGeodataOverlayAvailable || !effectiveGeodataOverlay) return null;
+        const tileUrl = effectiveGeodataOverlay.tileUrlTemplate || undefined;
+        const imgUrl = effectiveGeodataOverlay.previewDataUrl || undefined;
+        const demBbox = effectiveGeodataOverlay.bbox ?? null;
+        if (!tileUrl && !(imgUrl && demBbox)) return null;
+        return {
+          spec: {
+            id: storeLayer.id,
+            title: storeLayer.title,
+            tileUrlTemplate: tileUrl,
+            previewDataUrl: imgUrl,
+            bbox: demBbox ?? fallbackSwipeBbox,
+            opacity: gisLayerOpacity("geodata:active", 0.88),
+          },
+          aliasIds: [rawId, storeLayer.id, effectiveGeodataOverlay.id],
+        };
+      }
+
+      if (storeLayer?.kind === "preview") {
+        const matchingPinned = pinnedPreviews?.find((entry) => `preview:${entry.identity}` === storeLayer.id);
+        const tileUrl = storeLayer.source.tileUrlTemplate ?? matchingPinned?.tileLayer?.urlTemplate ?? undefined;
+        const imgUrl = storeLayer.source.imageUrl ?? matchingPinned?.url ?? undefined;
+        const previewBbox = storeLayer.source.bbox ?? matchingPinned?.bbox ?? null;
+        if (!tileUrl && !(imgUrl && previewBbox && isSafeQuicklookOverlayBbox(previewBbox))) {
+          return null;
+        }
+        return {
+          spec: {
+            id: storeLayer.id,
+            title: storeLayer.title,
+            tileUrlTemplate: tileUrl,
+            previewDataUrl: imgUrl,
+            bbox: previewBbox ?? fallbackSwipeBbox,
+            opacity: storeLayer.opacity,
+          },
+          aliasIds: [rawId, storeLayer.id],
+        };
+      }
+
+      if (storeLayer?.kind === "external_raster") {
+        const tileUrl = storeLayer.source.tileUrlTemplate ?? undefined;
+        const imgUrl = storeLayer.source.imageUrl ?? undefined;
+        const extBbox = storeLayer.source.bbox ?? null;
+        if (!tileUrl && !(imgUrl && extBbox)) return null;
+        return {
+          spec: {
+            id: storeLayer.id,
+            title: storeLayer.title,
+            tileUrlTemplate: tileUrl,
+            previewDataUrl: imgUrl,
+            bbox: extBbox ?? fallbackSwipeBbox,
+            opacity: storeLayer.opacity,
+          },
+          aliasIds: [rawId, storeLayer.id],
+        };
+      }
+
+      const backendId = storeLayer?.source.geeLayerId ?? strippedId;
+      const regRec = registryAllById.get(backendId);
+      if (
+        regRec &&
+        (regRec.renderKind === "raster_tiles" ||
+          regRec.renderKind === "raster_image" ||
+          regRec.renderKind === "hillshade_mdow")
+      ) {
+        const admitted =
+          geeStoreBridge.enabled ||
+          regRec.sourceKind === "local_file" ||
+          regRec.sourceKind === "insar_deck" ||
+          regRec.sourceKind === "catalog_overlay" ||
+          regRec.sourceKind === "geo_compute";
+        const bridgeEntry = geeStoreBridge.layers[regRec.id];
+        const isVisible = bridgeEntry
+          ? bridgeEntry.visible
+          : regRec.visible && !geeStoreBridge.groupHidden.overlay;
+        if (admitted && isVisible) {
+          const spec = regRec.renderSpec;
+          const tileUrl = spec.renderKind === "raster_tiles" ? spec.tileUrlTemplate : undefined;
+          const imgUrl =
+            spec.renderKind === "raster_image" || spec.renderKind === "hillshade_mdow"
+              ? spec.imageUrl
+              : spec.renderKind === "raster_tiles"
+                ? (spec.previewDataUrl ?? undefined)
+                : undefined;
+          const regBbox =
+            spec.renderKind === "raster_image" || spec.renderKind === "hillshade_mdow"
+              ? tupleToBbox(spec.bounds ?? regRec.bbox)
+              : spec.renderKind === "raster_tiles"
+                ? tupleToBbox(spec.bounds ?? regRec.bbox)
+                : tupleToBbox(regRec.bbox);
+          if (tileUrl || (imgUrl && regBbox)) {
+            return {
+              spec: {
+                id: regRec.id,
+                title: regRec.title,
+                tileUrlTemplate: tileUrl,
+                previewDataUrl: imgUrl,
+                bbox: regBbox ?? fallbackSwipeBbox,
+                opacity: bridgeEntry?.opacity ?? gisLayerOpacity(`gee:${regRec.id}`, regRec.opacity ?? 0.9),
+              },
+              aliasIds: [rawId, regRec.id, `gee:${regRec.id}`, `gee-preview-${regRec.id}`],
+            };
+          }
+        }
+      }
+
+      const geeFound = geeLayerSnap.layers.find((layer) => layer.id === backendId) ?? null;
+      if (geeFound) {
+        const admitted =
+          geeStoreBridge.enabled ||
+          geeFound.sourceKind === "local_raster" ||
+          geeFound.sourceKind === "geo_compute";
+        const bridgeEntry = geeStoreBridge.layers[geeFound.id];
+        const isVisible = bridgeEntry
+          ? bridgeEntry.visible
+          : geeFound.visible && !geeStoreBridge.groupHidden.overlay;
+        if (admitted && isVisible && (geeFound.tileUrlTemplate || geeFound.previewDataUrl)) {
+          return {
+            spec: {
+              id: geeFound.id,
+              title: geeFound.title,
+              tileUrlTemplate: geeFound.tileUrlTemplate ?? undefined,
+              previewDataUrl: geeFound.previewDataUrl ?? undefined,
+              bbox: geeFound.bbox ?? fallbackSwipeBbox,
+              opacity: bridgeEntry?.opacity ?? gisLayerOpacity(`gee:${geeFound.id}`, geeFound.opacity ?? 0.9),
+            },
+            aliasIds: [rawId, geeFound.id, `gee:${geeFound.id}`, `gee-preview-${geeFound.id}`],
+          };
+        }
+      }
+
+      return null;
+    };
+
+    const rawLeftId =
+      gisWorkspace.swipe.leftLayerId ??
+      registryBucket.swipe.leftLayerId ??
+      (geeLayerSnap.swipe.enabled ? geeLayerSnap.swipe.leftLayerId : null);
+    const rawRightId =
+      gisWorkspace.swipe.rightLayerId ??
+      registryBucket.swipe.rightLayerId ??
+      (geeLayerSnap.swipe.enabled ? geeLayerSnap.swipe.rightLayerId : null);
+
+    const resolvedLeft = resolveUnifiedSlot(rawLeftId);
+    const resolvedRight = resolveUnifiedSlot(rawRightId);
+    const hasPairedUnified = Boolean(
+      resolvedLeft && resolvedRight && resolvedLeft.spec.id !== resolvedRight.spec.id,
+    );
+    const legacySingleGeeSwipe = Boolean(
+      !hasPairedUnified &&
+        geeStoreBridge.enabled &&
+        geeLayerSnap.swipe.enabled &&
+        !geeStoreBridge.groupHidden.overlay &&
+        (resolvedLeft || resolvedRight),
+    );
+    const active = hasPairedUnified || legacySingleGeeSwipe;
+    const swipedIds = new Set<string>();
+    if (active) {
+      for (const alias of resolvedLeft?.aliasIds ?? []) swipedIds.add(alias);
+      for (const alias of resolvedRight?.aliasIds ?? []) swipedIds.add(alias);
+    }
+
+    const positionPct =
+      gisWorkspace.swipe.leftLayerId || gisWorkspace.swipe.rightLayerId
+        ? gisWorkspace.swipe.positionPct
+        : registryBucket.swipe.leftLayerId || registryBucket.swipe.rightLayerId
+          ? registryBucket.swipe.positionPct
+          : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50);
+
+    return {
+      isControlled: false,
+      active,
+      leftSpec: active ? (resolvedLeft?.spec ?? null) : null,
+      rightSpec: active ? (resolvedRight?.spec ?? null) : null,
+      positionPct,
+      swipedIds,
+    };
+  }, [
+    registrySnap,
+    mapWorkspaceId,
+    swipeLeftLayer,
+    swipeRightLayer,
+    swipePosition,
+    gisWorkspace,
+    hasGeodataOverlayAvailable,
+    effectiveGeodataOverlay,
+    gisLayerOpacity,
+    pinnedPreviews,
+    geeStoreBridge,
+    geeLayerSnap.layers,
+    geeLayerSnap.swipe.enabled,
+    geeLayerSnap.swipe.leftLayerId,
+    geeLayerSnap.swipe.rightLayerId,
+    geeLayerSnap.swipe.positionPct,
+    bbox,
+  ]);
+
+  const handleUnifiedSwipePositionChange = useCallback(
+    (nextPct: number) => {
+      if (unifiedSwipeState.isControlled && onSwipePositionChange) {
+        onSwipePositionChange(nextPct);
+        return;
+      }
+      const clamped = Math.min(98, Math.max(2, nextPct));
+      // Capture registry swipe BEFORE setSwipePosition because setSwipePosition
+      // mirrors workspace.swipe to the registry and would clear registry-native
+      // slots that do not exist inside workspace.swipe.
+      const prevRegSwipe = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), mapWorkspaceId).swipe;
+      setSwipePosition(mapWorkspaceId, clamped);
+      if (prevRegSwipe.leftLayerId || prevRegSwipe.rightLayerId) {
+        setRegistrySwipeState(mapWorkspaceId, {
+          ...prevRegSwipe,
+          positionPct: clamped,
+        });
+      }
+    },
+    [
+      unifiedSwipeState.isControlled,
+      onSwipePositionChange,
+      mapWorkspaceId,
+    ],
+  );
+
+  const handleUnifiedClearSwipe = useCallback(() => {
+    if (unifiedSwipeState.isControlled && onClearSwipe) {
+      onClearSwipe();
+      return;
+    }
+    clearSwipe(mapWorkspaceId);
+    setRegistrySwipeState(mapWorkspaceId, {
+      enabled: false,
+      leftLayerId: null,
+      rightLayerId: null,
+      positionPct: 50,
+    });
+    setGeeSwipeState(
+      { enabled: false, leftLayerId: null, rightLayerId: null, positionPct: 50 },
+      mapWorkspaceId,
+    );
+  }, [unifiedSwipeState.isControlled, onClearSwipe, mapWorkspaceId]);
+
   const globeLayers = useMemo(() => {
+    const swipedLayerIds = unifiedSwipeState.swipedIds;
+    const effectiveSwipeLeft = unifiedSwipeState.leftSpec;
+    const effectiveSwipeRight = unifiedSwipeState.rightSpec;
+    const activeSwipeEnabled = unifiedSwipeState.active;
+
     // Store-ordered 3D overlays: external rasters, geodata and previews follow
     // the live mapLayerStore z-order instead of a hardcoded array.
     const images: GlobeRasterOverlay[] = [];
@@ -4834,6 +5174,7 @@ function WorkbenchMapComponent({
     const storeOverlayIds = new Set<string>();
     for (const layer of gisRenderable) {
       if (layer.kind === "external_raster") {
+        if (swipedLayerIds.has(layer.id)) continue;
         if (!layer.source.bbox) continue;
         images.push({
           id: layer.id,
@@ -4853,6 +5194,7 @@ function WorkbenchMapComponent({
         });
       } else if (layer.kind === "preview" && layer.source.bbox && (layer.source.tileUrlTemplate || isSafeQuicklookOverlayBbox(layer.source.bbox))) {
         storeOverlayIds.add(layer.id);
+        if (swipedLayerIds.has(layer.id)) continue;
         const matchingPinned = pinnedPreviews?.find((entry) => `preview:${entry.identity}` === layer.id);
         images.push({
           id: layer.id,
@@ -4866,6 +5208,9 @@ function WorkbenchMapComponent({
         });
       } else if (layer.kind === "dem_geodata" && layer.id === "geodata:active" && hasGeodataOverlayAvailable && effectiveGeodataOverlay?.bbox) {
         storeOverlayIds.add("geodata:active");
+        if (swipedLayerIds.has("geodata:active") || swipedLayerIds.has(effectiveGeodataOverlay.id)) {
+          continue;
+        }
         images.push({
           id: effectiveGeodataOverlay.id,
           bbox: effectiveGeodataOverlay.bbox,
@@ -4882,6 +5227,7 @@ function WorkbenchMapComponent({
       for (const entry of pinnedPreviews) {
         const storeId = `preview:${entry.identity}`;
         if (storeOverlayIds.has(storeId)) continue;
+        if (swipedLayerIds.has(storeId)) continue;
         if (!gisEffectiveVisible(storeId)) continue;
         if (!entry.tileLayer && !isSafeQuicklookOverlayBbox(entry.bbox)) continue;
         images.push({
@@ -4932,31 +5278,6 @@ function WorkbenchMapComponent({
         });
       }
     }
-    const hasControlledPair = Boolean(
-      swipeLeftLayer && swipeRightLayer && swipeLeftLayer.id !== swipeRightLayer.id,
-    );
-    const storeSwipeActive = Boolean(
-      geeStoreBridge.enabled && geeLayerSnap.swipe.enabled && !geeStoreBridge.groupHidden.overlay,
-    );
-    const findVisibleStoreSwipeLayer = (layerId: string | null | undefined) => {
-      if (!storeSwipeActive || !layerId) return null;
-      const found = geeLayerSnap.layers.find((layer) => layer.id === layerId) ?? null;
-      if (!found || !found.visible) return null;
-      if (geeStoreBridge.layers[found.id]?.visible === false) return null;
-      return found;
-    };
-    const storeSwipeLeft = findVisibleStoreSwipeLayer(geeLayerSnap.swipe.leftLayerId);
-    const storeSwipeRight = findVisibleStoreSwipeLayer(geeLayerSnap.swipe.rightLayerId);
-    const effectiveSwipeLeft = hasControlledPair ? swipeLeftLayer : storeSwipeLeft;
-    const effectiveSwipeRight = hasControlledPair ? swipeRightLayer : storeSwipeRight;
-    const activeSwipeEnabled = Boolean(
-      hasControlledPair || (storeSwipeActive && (storeSwipeLeft || storeSwipeRight)),
-    );
-    const swipedLayerIds = new Set<string>();
-    if (activeSwipeEnabled) {
-      if (effectiveSwipeLeft?.id) swipedLayerIds.add(effectiveSwipeLeft.id);
-      if (effectiveSwipeRight?.id) swipedLayerIds.add(effectiveSwipeRight.id);
-    }
 
     const registryAllById = new Map<string, RegistryMapLayerRecord>();
     for (const rec of selectRegistryOrderedLayers(registrySnap, mapWorkspaceId)) {
@@ -4969,7 +5290,8 @@ function WorkbenchMapComponent({
       .filter(({ layer }) =>
         geeStoreBridge.enabled
           || layer.sourceKind === "local_raster"
-          || layer.sourceKind === "local_vector",
+          || layer.sourceKind === "local_vector"
+          || layer.sourceKind === "geo_compute",
       )
       .sort((a, b) => {
         const za = geeStoreBridge.layers[a.layer.id]?.zIndex;
@@ -5324,7 +5646,7 @@ function WorkbenchMapComponent({
             enabled: true,
             leftLayer: resolvedSwipeLeft,
             rightLayer: resolvedSwipeRight,
-            positionPct: 50,
+            positionPct: unifiedSwipeState.positionPct,
           }
         : null,
       aoiVisible,
@@ -5339,22 +5661,16 @@ function WorkbenchMapComponent({
     swotSelectedSceneId, swotHoveredSceneId,
     aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes,
     adminPreviewGeometry, adminPreviewIsBboxFallback, geeStoreBridge, geeLayerSnap.layers, registrySnap, mapWorkspaceId,
-    geeLayerSnap.swipe.enabled, geeLayerSnap.swipe.leftLayerId, geeLayerSnap.swipe.rightLayerId,
+    unifiedSwipeState,
     renderedDemEnvelopeBbox, renderedXyzTileCoverageBbox, renderedCandidateBboxes, extraFootprintLayers, multiSourceOverlayLayers,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
-    activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer, swipePosition,
+    activeLocalPmTiles, localPmTilesVisible,
     insarMapBinding?.layer,
     insarMapBinding?.pixelData,
   ]);
 
   const registryRenderLayers = useMemo<RegistryMapLayerRecord[]>(() => {
-    const activeSwipeLeftId = swipeLeftLayer?.id ?? (geeLayerSnap.swipe.enabled ? geeLayerSnap.swipe.leftLayerId : null);
-    const activeSwipeRightId = swipeRightLayer?.id ?? (geeLayerSnap.swipe.enabled ? geeLayerSnap.swipe.rightLayerId : null);
-    const swipedIds = new Set<string>();
-    if (Boolean(globeLayers.swipe?.enabled)) {
-      if (activeSwipeLeftId) swipedIds.add(activeSwipeLeftId);
-      if (activeSwipeRightId) swipedIds.add(activeSwipeRightId);
-    }
+    const swipedIds = unifiedSwipeState.swipedIds;
     const bottomUp = selectRegistryRenderableLayersBottomUp(registrySnap, mapWorkspaceId);
     const filtered: Array<{ record: RegistryMapLayerRecord; index: number }> = [];
     bottomUp.forEach((record, index) => {
@@ -5362,7 +5678,8 @@ function WorkbenchMapComponent({
         geeStoreBridge.enabled ||
         record.sourceKind === "local_file" ||
         record.sourceKind === "insar_deck" ||
-        record.sourceKind === "catalog_overlay";
+        record.sourceKind === "catalog_overlay" ||
+        record.sourceKind === "geo_compute";
       if (!admitted) return;
       const storeEntry = geeStoreBridge.layers[record.id];
       const isVector = record.renderKind === "vector_geojson";
@@ -5370,7 +5687,7 @@ function WorkbenchMapComponent({
         ? storeEntry.visible
         : record.visible && !(isVector ? geeStoreBridge.groupHidden.vector : geeStoreBridge.groupHidden.overlay);
       if (!isVisible) return;
-      if (!isVector && swipedIds.has(record.id)) return;
+      if (!isVector && (swipedIds.has(record.id) || swipedIds.has(`gee:${record.id}`))) return;
       const opacity = storeEntry?.opacity ?? gisLayerOpacity(`gee:${record.id}`, record.opacity ?? 0.9);
       const effectiveZIndex =
         typeof storeEntry?.zIndex === "number" ? storeEntry.zIndex : record.zIndex;
@@ -5392,12 +5709,7 @@ function WorkbenchMapComponent({
     mapWorkspaceId,
     geeStoreBridge,
     gisLayerOpacity,
-    globeLayers.swipe?.enabled,
-    swipeLeftLayer?.id,
-    swipeRightLayer?.id,
-    geeLayerSnap.swipe.enabled,
-    geeLayerSnap.swipe.leftLayerId,
-    geeLayerSnap.swipe.rightLayerId,
+    unifiedSwipeState.swipedIds,
   ]);
 
   useEffect(() => {
@@ -5523,11 +5835,7 @@ function WorkbenchMapComponent({
         selectedSceneId={selectedSceneId}
         hoveredSceneId={effectiveHoveredSceneId}
         hoverStore={hoverStore}
-        swipePosition={
-          swipeLeftLayer && swipeRightLayer && swipeLeftLayer.id !== swipeRightLayer.id
-            ? swipePosition
-            : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50)
-        }
+        swipePosition={unifiedSwipeState.positionPct}
         onSceneSelect={handleSceneSelect}
         onMapClick={
           insarMapBinding &&
@@ -5598,6 +5906,7 @@ function WorkbenchMapComponent({
         }}
         terrainEnabled={terrainEnabled}
         placeLabelMode={effectivePlaceLabelMode}
+        worldBoundaryEnabled={effectiveWorldBoundaryEnabled}
         drawMode={editingVertices ? "edit" : drawMode}
         drawActive={drawDisabled ? false : (editingVertices || drawActive)}
         isVisible={isVisible}
@@ -5656,11 +5965,23 @@ function WorkbenchMapComponent({
       {!hasGlobeGeeConflict && (
       <GeeLayerStackHud
         workspaceId={mapWorkspaceId}
-        swipeLeftLayer={swipeLeftLayer}
-        swipeRightLayer={swipeRightLayer}
-        swipePosition={swipePosition}
-        onSwipePositionChange={onSwipePositionChange}
-        onClearSwipe={onClearSwipe}
+        swipeLeftLayer={
+          unifiedSwipeState.isControlled
+            ? swipeLeftLayer
+            : unifiedSwipeState.active && unifiedSwipeState.leftSpec && unifiedSwipeState.rightSpec
+              ? unifiedSwipeState.leftSpec
+              : swipeLeftLayer
+        }
+        swipeRightLayer={
+          unifiedSwipeState.isControlled
+            ? swipeRightLayer
+            : unifiedSwipeState.active && unifiedSwipeState.leftSpec && unifiedSwipeState.rightSpec
+              ? unifiedSwipeState.rightSpec
+              : swipeRightLayer
+        }
+        swipePosition={unifiedSwipeState.positionPct}
+        onSwipePositionChange={handleUnifiedSwipePositionChange}
+        onClearSwipe={handleUnifiedClearSwipe}
         onSetLayerAsAoi={drawDisabled ? undefined : handleSetLayerAsAoi}
         probeModeActive={geeProbeMode}
         onToggleProbeMode={handleToggleProbeMode}
@@ -6621,6 +6942,29 @@ function WorkbenchMapComponent({
                   );
                 })}
               </div>
+              {hasTiandituToken && (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={effectiveWorldBoundaryEnabled}
+                  data-testid="gis-world-boundary-toggle"
+                  data-active={effectiveWorldBoundaryEnabled ? "true" : "false"}
+                  onClick={() => setWorldBoundaryEnabled(!worldBoundaryEnabled)}
+                  className={cn(
+                    "mt-1.5 flex h-7 w-full items-center justify-between gap-2 rounded-sp-sm border px-2 text-xs transition-colors cursor-pointer",
+                    effectiveWorldBoundaryEnabled
+                      ? "border-sp-accent-fill bg-sp-accent-fill font-medium text-sp-accent-ink"
+                      : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                  )}
+                >
+                  <span className="truncate">{t("panels.map.annotationLabelTiandituWorldBoundary")}</span>
+                  <span className="shrink-0 text-[11px] opacity-85">
+                    {effectiveWorldBoundaryEnabled
+                      ? t("panels.map.annotationShown")
+                      : t("panels.map.annotationHidden")}
+                  </span>
+                </button>
+              )}
             </div>
             <div className="border-t border-sp-line/70" aria-hidden="true" />
             <div className="flex flex-col gap-1">

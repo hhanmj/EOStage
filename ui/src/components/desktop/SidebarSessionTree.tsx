@@ -316,7 +316,7 @@ export function SidebarSessionTree({
     return [...pinned, ...regular];
   }, [tree.groups, pinnedWorkspaces]);
 
-  const unfiled = useMemo(() => {
+  const { unfiled, unfiledTotalCount } = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const visibleAll = sidebarSessions(organizer.sessions);
     let sourceList: AgentSessionSummary[];
@@ -339,8 +339,10 @@ export function SidebarSessionTree({
       sourceList = tree.unfiled;
     }
     const bounded = sourceList.slice(0, RECENT_SESSION_LIMIT);
-    if (!q) return bounded;
-    return bounded.filter((s) => historyTitle(s.title).toLowerCase().includes(q));
+    const items = !q
+      ? bounded
+      : bounded.filter((s) => historyTitle(s.title).toLowerCase().includes(q));
+    return { unfiled: items, unfiledTotalCount: sourceList.length };
   }, [
     activeSessionId,
     activeSessionRunStatus,
@@ -1137,9 +1139,23 @@ export function SidebarSessionTree({
             ) : unfiled.length === 0 ? (
               <div className="min-h-[24px] flex-1" data-testid="sidebar-unfiled" />
             ) : (
-              <div className="flex flex-col gap-0.5" data-testid="sidebar-unfiled">
-                {unfiled.map((s, idx) => renderSessionRow(s, false, idx))}
-              </div>
+              <>
+                <div className="flex flex-col gap-0.5" data-testid="sidebar-unfiled">
+                  {unfiled.map((s, idx) => renderSessionRow(s, false, idx))}
+                </div>
+                {unfiledTotalCount > RECENT_SESSION_LIMIT && !searchQuery.trim() && (
+                  <button
+                    type="button"
+                    data-testid="sidebar-view-all-history-btn"
+                    onClick={() => onNavigate("history")}
+                    className="mt-1 flex w-full shrink-0 items-center justify-center rounded-[9px] px-2.5 py-1.5 text-xs font-medium text-sp-text-muted transition-colors hover:bg-black/[0.045] hover:text-sp-text dark:hover:bg-white/[0.052] cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary"
+                  >
+                    <span>
+                      {t("shell.sidebar.viewAllInHistory", { total: unfiledTotalCount })}
+                    </span>
+                  </button>
+                )}
+              </>
             )}
           </div>
         )}

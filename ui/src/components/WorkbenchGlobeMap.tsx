@@ -1178,6 +1178,7 @@ export function WorkbenchGlobeMap({
   terrainEnabled = true,
   minTerrainZoom,
   placeLabelMode = "image",
+  worldBoundaryEnabled = false,
   drawMode = "rect",
   drawActive = false,
   clearEpoch = 0,
@@ -1226,6 +1227,7 @@ export function WorkbenchGlobeMap({
   terrainEnabled?: boolean;
   minTerrainZoom?: number;
   placeLabelMode?: PlaceLabelMode;
+  worldBoundaryEnabled?: boolean;
   drawMode?: "rect" | "polygon" | "point" | "edit";
   drawActive?: boolean;
   clearEpoch?: number;
@@ -2687,6 +2689,7 @@ export function WorkbenchGlobeMap({
       cartoFallbackActive={cartoFallbackActive}
       projection={projection}
       placeLabelMode={placeLabelMode}
+      worldBoundaryEnabled={worldBoundaryEnabled}
       terrainEnabled={terrainEnabled}
       minTerrainZoom={minTerrainZoom}
       allowGcj02Protocol={allowGcj02Protocol}

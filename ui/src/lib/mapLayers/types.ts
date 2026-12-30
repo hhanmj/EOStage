@@ -54,6 +54,8 @@ export interface MapLayerContinuousLegend {
   max: number;
   unit?: string;
   palette: string[];
+  colormapId?: string | null;
+  zeroAnchored?: boolean;
 }
 
 export interface MapLayerLegend {
@@ -190,6 +192,10 @@ export interface LocalFileLayerRecord extends MapLayerRecordBase {
   localSubkind: "local_raster" | "local_vector";
   localPath: string | null;
   crs?: string | null;
+  colormapId?: string | null;
+  stretchVmin?: number | null;
+  stretchVmax?: number | null;
+  zeroAnchored?: boolean;
 }
 
 export interface GeeCloudLayerRecord extends MapLayerRecordBase {
@@ -205,6 +211,10 @@ export interface GeoComputeLayerRecord extends MapLayerRecordBase {
   operation: string;
   outputPath?: string | null;
   stats?: Record<string, unknown> | null;
+  colormapId?: string | null;
+  stretchVmin?: number | null;
+  stretchVmax?: number | null;
+  zeroAnchored?: boolean;
 }
 
 export interface CatalogOverlayLayerRecord extends MapLayerRecordBase {
@@ -313,9 +323,11 @@ export type MapLayerUpdatePatch = Partial<
 > & {
   style?: Partial<MapLayerStyle>;
   renderSpec?: MapLayerRenderSpec;
-  colormapId?: string;
+  colormapId?: string | null;
   stretchMode?: "auto" | "symmetric" | "asymmetric";
   stretchVmin?: number | null;
   stretchVmax?: number | null;
+  zeroAnchored?: boolean;
   colormapSymmetricMaxMmYr?: number;
+  referenceLatLon?: [number, number];
 };

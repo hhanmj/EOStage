@@ -104,6 +104,40 @@
       "z_index_role": "terrainAnnotation",
       "max_zoom": 14,
       "attribution": "&copy; 天地图"
+    },
+    {
+      "key": "tiandituWorldBoundary",
+      "display_name": "天地图全球境界",
+      "tile_url_template": "https://t{s}.tianditu.gov.cn/ibo_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=ibo&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk={token}",
+      "subdomains": ["0", "1", "2", "3", "4", "5", "6", "7"],
+      "exact_image_origins": [
+        "https://t0.tianditu.gov.cn",
+        "https://t1.tianditu.gov.cn",
+        "https://t2.tianditu.gov.cn",
+        "https://t3.tianditu.gov.cn",
+        "https://t4.tianditu.gov.cn",
+        "https://t5.tianditu.gov.cn",
+        "https://t6.tianditu.gov.cn",
+        "https://t7.tianditu.gov.cn"
+      ],
+      "requires_token": true,
+      "enabled_in_preview": true,
+      "production_available": true,
+      "layer": "ibo",
+      "source_key": "ibo_w",
+      "csp_origins": [
+        "https://t0.tianditu.gov.cn",
+        "https://t1.tianditu.gov.cn",
+        "https://t2.tianditu.gov.cn",
+        "https://t3.tianditu.gov.cn",
+        "https://t4.tianditu.gov.cn",
+        "https://t5.tianditu.gov.cn",
+        "https://t6.tianditu.gov.cn",
+        "https://t7.tianditu.gov.cn"
+      ],
+      "z_index_role": "boundaryAnnotation",
+      "max_zoom": 10,
+      "attribution": "&copy; 天地图"
     }
   ],
   "providers": [
@@ -151,7 +185,10 @@
       ],
       "contains_labels": true,
       "max_zoom": 16,
-      "attribution": "&copy; OpenStreetMap &copy; CARTO"
+      "attribution": "&copy; OpenStreetMap &copy; CARTO",
+      "deprecated": true,
+      "recommended_replacement": "arcgisLightGray",
+      "category_note": "CARTO 免 Key 瓦片可能带水印，建议切换免 Key 的 ArcGIS 浅灰底图"
     },
     {
       "key": "cartoDark",
@@ -178,7 +215,10 @@
       ],
       "contains_labels": true,
       "max_zoom": 16,
-      "attribution": "&copy; OpenStreetMap &copy; CARTO"
+      "attribution": "&copy; OpenStreetMap &copy; CARTO",
+      "deprecated": true,
+      "recommended_replacement": "arcgisDarkGray",
+      "category_note": "CARTO 免 Key 瓦片可能带水印，建议切换免 Key 的 ArcGIS 深灰底图"
     },
     {
       "key": "arcgisSatellite",
@@ -239,6 +279,106 @@
       "max_zoom": 19,
       "attribution": "&copy; Esri",
       "attribution_full": "Esri, HERE, Garmin, USGS, Intermap, INCREMENT P, NRCan, Esri Japan, METI, Esri China (Hong Kong), Esri Korea, Esri (Thailand), NGCC, © OpenStreetMap contributors, and the GIS User Community"
+    },
+    {
+      "key": "arcgisHillshade",
+      "display_name": "ArcGIS 地形晕渲",
+      "tile_url_template": "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}",
+      "subdomains": [],
+      "exact_image_origins": [
+        "https://server.arcgisonline.com"
+      ],
+      "requires_token": false,
+      "enabled_in_preview": true,
+      "production_available": true,
+      "tile_route": "external_https_tile",
+      "readiness": "reviewed",
+      "crs": "EPSG:3857",
+      "csp_origins": ["https://server.arcgisonline.com"],
+      "contains_labels": false,
+      "max_zoom": 16,
+      "attribution": "&copy; Esri",
+      "attribution_full": "Esri, Airbus DS, USGS, NGA, NASA, CGIAR, N Robinson, NCEAS, NLS, OS, NMA, Geodatastyrelsen, Rijkswaterstaat, GSA, Geoland, FEMA, Intermap, and the GIS user community"
+    },
+    {
+      "key": "arcgisHillshadeDark",
+      "display_name": "ArcGIS 深色地形晕渲",
+      "tile_url_template": "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade_Dark/MapServer/tile/{z}/{y}/{x}",
+      "subdomains": [],
+      "exact_image_origins": [
+        "https://server.arcgisonline.com"
+      ],
+      "requires_token": false,
+      "enabled_in_preview": true,
+      "production_available": true,
+      "tile_route": "external_https_tile",
+      "readiness": "reviewed",
+      "crs": "EPSG:3857",
+      "csp_origins": ["https://server.arcgisonline.com"],
+      "contains_labels": false,
+      "max_zoom": 16,
+      "attribution": "&copy; Esri",
+      "attribution_full": "Esri, Airbus DS, USGS, NGA, NASA, CGIAR, N Robinson, NCEAS, NLS, OS, NMA, Geodatastyrelsen, Rijkswaterstaat, GSA, Geoland, FEMA, Intermap, and the GIS user community"
+    },
+    {
+      "key": "arcgisLightGray",
+      "display_name": "ArcGIS 浅灰底图",
+      "tile_url_template": "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+      "subdomains": [],
+      "exact_image_origins": [
+        "https://server.arcgisonline.com"
+      ],
+      "requires_token": false,
+      "enabled_in_preview": true,
+      "production_available": true,
+      "tile_route": "external_https_tile",
+      "readiness": "reviewed",
+      "crs": "EPSG:3857",
+      "csp_origins": ["https://server.arcgisonline.com"],
+      "contains_labels": false,
+      "max_zoom": 16,
+      "attribution": "&copy; Esri",
+      "attribution_full": "Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS User Community"
+    },
+    {
+      "key": "arcgisDarkGray",
+      "display_name": "ArcGIS 深灰底图",
+      "tile_url_template": "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+      "subdomains": [],
+      "exact_image_origins": [
+        "https://server.arcgisonline.com"
+      ],
+      "requires_token": false,
+      "enabled_in_preview": true,
+      "production_available": true,
+      "tile_route": "external_https_tile",
+      "readiness": "reviewed",
+      "crs": "EPSG:3857",
+      "csp_origins": ["https://server.arcgisonline.com"],
+      "contains_labels": false,
+      "max_zoom": 16,
+      "attribution": "&copy; Esri",
+      "attribution_full": "Esri, HERE, Garmin, © OpenStreetMap contributors, and the GIS User Community"
+    },
+    {
+      "key": "arcgisOcean",
+      "display_name": "ArcGIS 海洋底图",
+      "tile_url_template": "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}",
+      "subdomains": [],
+      "exact_image_origins": [
+        "https://server.arcgisonline.com"
+      ],
+      "requires_token": false,
+      "enabled_in_preview": true,
+      "production_available": true,
+      "tile_route": "external_https_tile",
+      "readiness": "reviewed",
+      "crs": "EPSG:3857",
+      "csp_origins": ["https://server.arcgisonline.com"],
+      "contains_labels": false,
+      "max_zoom": 13,
+      "attribution": "&copy; Esri",
+      "attribution_full": "Esri, GEBCO, NOAA, National Geographic, Garmin, HERE, Geonames.org, and other contributors"
     },
     {
       "key": "openTopoMap",
@@ -530,6 +670,27 @@
       "contains_labels": false,
       "max_zoom": 14,
       "attribution": "&copy; EOX IT Services GmbH / Sentinel-2"
+    },
+    {
+      "key": "eoxBlackMarble",
+      "display_name": "EOX 夜间灯光",
+      "tile_url_template": "https://tiles.maps.eox.at/wmts/1.0.0/blackmarble_3857/default/g/{z}/{y}/{x}.jpg",
+      "subdomains": [],
+      "exact_image_origins": [
+        "https://tiles.maps.eox.at"
+      ],
+      "requires_token": false,
+      "enabled_in_preview": true,
+      "production_available": true,
+      "tile_route": "external_https_tile",
+      "readiness": "reviewed",
+      "crs": "EPSG:3857",
+      "csp_origins": [
+        "https://tiles.maps.eox.at"
+      ],
+      "contains_labels": false,
+      "max_zoom": 8,
+      "attribution": "&copy; EOX IT Services GmbH / NASA Black Marble"
     },
     {
       "key": "nasaBlueMarble",

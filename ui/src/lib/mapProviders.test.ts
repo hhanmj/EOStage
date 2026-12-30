@@ -40,6 +40,11 @@ test("map provider contract keeps the enabled list and exact image origins bound
       "arcgisSatellite",
       "arcgisTopo",
       "arcgisStreet",
+      "arcgisHillshade",
+      "arcgisHillshadeDark",
+      "arcgisLightGray",
+      "arcgisDarkGray",
+      "arcgisOcean",
       "openTopoMap",
       "googleSatellite",
       "googleMap",
@@ -50,6 +55,7 @@ test("map provider contract keeps the enabled list and exact image origins bound
       "tiandituVector",
       "tiandituTerrain",
       "eoxSentinel2",
+      "eoxBlackMarble",
       "nasaBlueMarble",
     ],
   );
@@ -73,7 +79,13 @@ test("all Leaflet surfaces can switch between reviewed provider identities throu
   assert.equal(satellite.attribution, "&copy; Esri");
   assert.equal(satellite.maxNativeZoom, 20);
   assert.equal(mapTileLayer("googleSatellite").maxNativeZoom, 21);
+  assert.equal(mapTileLayer("arcgisHillshade").maxNativeZoom, 16);
+  assert.equal(mapTileLayer("arcgisHillshadeDark").maxNativeZoom, 16);
+  assert.equal(mapTileLayer("arcgisLightGray").maxNativeZoom, 16);
+  assert.equal(mapTileLayer("arcgisDarkGray").maxNativeZoom, 16);
+  assert.equal(mapTileLayer("arcgisOcean").maxNativeZoom, 13);
   assert.equal(mapTileLayer("eoxSentinel2").maxNativeZoom, 14);
+  assert.equal(mapTileLayer("eoxBlackMarble").maxNativeZoom, 8);
   assert.equal(mapTileLayer("nasaBlueMarble").maxNativeZoom, 8);
 
   const terrainDefault = mapTileLayer("tiandituTerrain");
@@ -94,6 +106,11 @@ test("the provider contract owns every Leaflet subdomain and exact resolved host
     arcgisSatellite: [],
     arcgisTopo: [],
     arcgisStreet: [],
+    arcgisHillshade: [],
+    arcgisHillshadeDark: [],
+    arcgisLightGray: [],
+    arcgisDarkGray: [],
+    arcgisOcean: [],
     openTopoMap: ["a", "b", "c"],
     googleSatellite: ["0", "1", "2", "3"],
     googleMap: ["0", "1", "2", "3"],
@@ -104,6 +121,7 @@ test("the provider contract owns every Leaflet subdomain and exact resolved host
     tiandituVector: ["0", "1", "2", "3", "4", "5", "6", "7"],
     tiandituTerrain: ["0", "1", "2", "3", "4", "5", "6", "7"],
     eoxSentinel2: [],
+    eoxBlackMarble: [],
     nasaBlueMarble: [],
   };
 
@@ -140,4 +158,40 @@ test("the built-in Tianditu credential is available while a user override wins",
   assert.equal(effectiveTiandituToken("tk_first, tk_second\ntk_third"), "tk_first");
   assert.equal(effectiveTiandituToken(" ; \n tk_semi "), "tk_semi");
   assert.notEqual(builtIn, "owner-override");
+});
+
+test("6 keyless scientific basemaps are unshifted EPSG:3857 and Carto carries deprecation guidance", () => {
+  const newScientificKeys = [
+    "arcgisHillshade",
+    "arcgisHillshadeDark",
+    "arcgisLightGray",
+    "arcgisDarkGray",
+    "arcgisOcean",
+    "eoxBlackMarble",
+  ] as const;
+  const allowedExistingOrigins = new Set([
+    "https://server.arcgisonline.com",
+    "https://tiles.maps.eox.at",
+  ]);
+  for (const key of newScientificKeys) {
+    const def = ENABLED_MAP_PROVIDERS.find((p) => p.key === key);
+    assert.ok(def, `${key} must be enabled`);
+    assert.equal(def.requires_token, false, `${key} must be keyless`);
+    assert.equal(def.crs, "EPSG:3857", `${key} must be unshifted EPSG:3857`);
+    assert.equal(def.contains_labels, false, `${key} must be label-free scientific backdrop`);
+    assert.ok(
+      def.exact_image_origins.every((origin) => allowedExistingOrigins.has(origin)),
+      `${key} must reuse already-whitelisted CSP origins`,
+    );
+  }
+
+  const cartoLight = ENABLED_MAP_PROVIDERS.find((p) => p.key === "cartoLight");
+  const cartoDark = ENABLED_MAP_PROVIDERS.find((p) => p.key === "cartoDark");
+  assert.ok(cartoLight && cartoDark, "Carto providers stay enabled for saved-preference compatibility");
+  assert.equal(cartoLight.deprecated, true);
+  assert.equal(cartoLight.recommended_replacement, "arcgisLightGray");
+  assert.ok(cartoLight.category_note && cartoLight.category_note.includes("ArcGIS"));
+  assert.equal(cartoDark.deprecated, true);
+  assert.equal(cartoDark.recommended_replacement, "arcgisDarkGray");
+  assert.ok(cartoDark.category_note && cartoDark.category_note.includes("ArcGIS"));
 });

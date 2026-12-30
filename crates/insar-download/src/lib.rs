@@ -233,17 +233,20 @@ pub use direct_transfer::{
 pub(crate) use execution_policy::evaluate_resolver_cutover_eligibility_with_artifact_validators;
 pub use execution_policy::{
     apply_nisar_overlay_policies, build_burst_frozen_asset_access, commit_nisar_overlay_policies,
+    compute_tops_burst_sync_delta, evaluate_burst_stack_sync,
     evaluate_nisar_overlay_remote_subset_eligibility, evaluate_resolver_cutover_eligibility,
-    reset_nisar_overlay_policies, resolve_nisar_overlay_policy, stage_nisar_overlay_policies,
-    validate_execution_policy, AsfCollectionProfileRegistry, AssetExecutionPolicyDefinition,
-    AssetExecutionPolicyRegistry, AuthRefreshPolicyId, EligibilityReason, EligibleResolverAsset,
-    ExecutionDeliveryModel, ExecutionPolicyError, NisarOverlayCollectionPolicy,
-    ResolverCutoverEligibility, ValidatedExecutionPolicy, APPROVED_CREDENTIAL_PROFILES,
-    APPROVED_PROCESSING_LEVELS, APPROVED_PRODUCT_FAMILIES, APPROVED_RESOLVER_IDS,
-    ASF_BURST_ASSET_EXECUTION_POLICY_ID, ASF_BURST_COLLECTION_PROFILE_ID,
+    extract_burst_timing_metadata, reset_nisar_overlay_policies, resolve_nisar_overlay_policy,
+    stage_nisar_overlay_policies, validate_execution_policy, AsfCollectionProfileRegistry,
+    AssetExecutionPolicyDefinition, AssetExecutionPolicyRegistry, AuthRefreshPolicyId,
+    BurstSyncPairAssessment, BurstTimingMetadata, BurstTimingSource, EligibilityReason,
+    EligibleResolverAsset, ExecutionDeliveryModel, ExecutionPolicyError,
+    NisarOverlayCollectionPolicy, ResolverCutoverEligibility, ValidatedExecutionPolicy,
+    APPROVED_CREDENTIAL_PROFILES, APPROVED_PROCESSING_LEVELS, APPROVED_PRODUCT_FAMILIES,
+    APPROVED_RESOLVER_IDS, ASF_BURST_ASSET_EXECUTION_POLICY_ID, ASF_BURST_COLLECTION_PROFILE_ID,
     ASF_SENTINEL1_STANDARD_POLICY_ID, ASF_SENTINEL1_STANDARD_PROFILE_ID,
     CDSE_APPROVED_CREDENTIAL_PROFILES, CDSE_APPROVED_RESOLVER_IDS, CDSE_SENTINEL2_L2A_PROFILE_ID,
-    EARTHDATA_BURST_CREDENTIAL_PROFILE,
+    EARTHDATA_BURST_CREDENTIAL_PROFILE, S1_NODAL_ORBIT_PERIOD_S, S1_SAME_OVERPASS_GAP_S,
+    S1_TOPS_BURST_SYNC_THRESHOLD_MS,
 };
 pub use execution_policy::{
     PLANETARY_COMPUTER_HLS2_L30_POLICY_ID, PLANETARY_COMPUTER_HLS2_S30_POLICY_ID,
@@ -382,7 +385,10 @@ pub use production_worker::{
     nisar_subset_v2_recovery_workspace_root_for, BurstPrewarmStats, EarthdataSessionOwner,
     ProductionDownloadWorker, ProductionWorkerError,
 };
-pub use redirect_policy::default_redirect_target_allowed;
+pub use redirect_policy::{
+    default_redirect_target_allowed, resolve_effective_http_proxy_for_url,
+    IpPinnedConnectProxyGuard,
+};
 pub use resolver_execution::{
     classify_frozen_execution, route_frozen_execution, FrozenExecution, ResolverExecutionError,
     ResolverExecutionRuntime,

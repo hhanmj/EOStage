@@ -13,7 +13,28 @@ const CLI_MODES: [&str; 6] = [
     "--ui-smoke-test",
 ];
 
+/// Detects bundled stdio `mcp-bridge` / `--mcp-bridge` mode before any console
+/// attachment, HDF5 setup, or GUI initialization so stdout stays 100% pure
+/// JSON-RPC NDJSON on macOS, Linux, and Windows (`windows_subsystem = "windows"`).
+fn detect_mcp_bridge_args() -> Option<Vec<std::ffi::OsString>> {
+    let mut raw = std::env::args_os();
+    let _argv0 = raw.next()?;
+    let first = raw.next()?;
+    if first == "mcp-bridge" || first == "--mcp-bridge" {
+        let mut forwarded = Vec::new();
+        forwarded.push(std::ffi::OsString::from("mcp-bridge"));
+        forwarded.extend(raw);
+        return Some(forwarded);
+    }
+    None
+}
+
 fn main() {
+    if let Some(mcp_args) = detect_mcp_bridge_args() {
+        let exit_code = insar_agent::headless_cli::run_cli_from_os_args(mcp_args);
+        std::process::exit(exit_code);
+    }
+
     // A GUI-subsystem host started from a terminal has no console; its
     // command-line modes attach to the parent's (see cli_console).
     if std::env::args().any(|argument| CLI_MODES.contains(&argument.as_str())) {

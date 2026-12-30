@@ -15,6 +15,9 @@ use crate::protocol::{InitializeResponse, ACP_ERROR_AUTH_REQUIRED};
 use crate::{strip_verbatim_prefix, AcpError, AcpResult};
 
 pub const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONDA_ENV_TXT_BYTES: u64 = 128 * 1024;
+const MAX_CONDA_PREFIXES: usize = 32;
+const MAX_CONDA_SUB_ENVS_PER_ROOT: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,7 +150,163 @@ pub fn collect_search_dir_candidates(
             cands.push(PathBuf::from(pf).join("nodejs"));
         }
     }
+    let conda_prefix = std::env::var_os("CONDA_PREFIX").filter(|v| !v.is_empty());
+    let mamba_root_prefix = std::env::var_os("MAMBA_ROOT_PREFIX").filter(|v| !v.is_empty());
+    cands.extend(collect_conda_search_dirs(
+        home,
+        local_appdata,
+        conda_prefix.as_deref(),
+        mamba_root_prefix.as_deref(),
+        include_unix_defaults,
+        include_windows_defaults,
+    ));
     cands
+}
+
+fn push_conda_prefix(prefixes: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, p: PathBuf) -> bool {
+    if prefixes.len() >= MAX_CONDA_PREFIXES {
+        return false;
+    }
+    if is_safe_dir(&p) && seen.insert(p.clone()) {
+        prefixes.push(p);
+    }
+    prefixes.len() < MAX_CONDA_PREFIXES
+}
+
+/// Deterministic, bounded Conda / Mamba / Miniforge / Miniconda / Anaconda binary
+/// directory collector (pure-Rust, no shell activation; rejects symlinks on
+/// `~/.conda/environments.txt` and enforces `is_safe_dir` + prefix caps).
+pub fn collect_conda_search_dirs(
+    home: Option<&Path>,
+    local_appdata: Option<&OsStr>,
+    conda_prefix: Option<&OsStr>,
+    mamba_root_prefix: Option<&OsStr>,
+    include_unix_defaults: bool,
+    include_windows_defaults: bool,
+) -> Vec<PathBuf> {
+    let mut prefixes: Vec<PathBuf> = Vec::new();
+    let mut seen_prefixes: HashSet<PathBuf> = HashSet::new();
+
+    // 1. Active / explicit Conda or Mamba environment variables.
+    if let Some(cp) = conda_prefix.filter(|v| !v.is_empty()) {
+        push_conda_prefix(&mut prefixes, &mut seen_prefixes, PathBuf::from(cp));
+    }
+    let mut standard_roots: Vec<PathBuf> = Vec::new();
+    if let Some(mr) = mamba_root_prefix.filter(|v| !v.is_empty()) {
+        let root = PathBuf::from(mr);
+        push_conda_prefix(&mut prefixes, &mut seen_prefixes, root.clone());
+        standard_roots.push(root);
+    }
+
+    // 2. `~/.conda/environments.txt` (non-symlink, bounded read).
+    if let Some(h) = home {
+        let env_txt = h.join(".conda").join("environments.txt");
+        if let Ok(meta) = std::fs::symlink_metadata(&env_txt) {
+            if !meta.file_type().is_symlink()
+                && meta.is_file()
+                && meta.len() <= MAX_CONDA_ENV_TXT_BYTES
+            {
+                if let Ok(file) = std::fs::File::open(&env_txt) {
+                    use std::io::Read as _;
+                    let mut raw = Vec::new();
+                    if file
+                        .take(MAX_CONDA_ENV_TXT_BYTES + 1)
+                        .read_to_end(&mut raw)
+                        .is_ok()
+                        && raw.len() as u64 <= MAX_CONDA_ENV_TXT_BYTES
+                    {
+                        if let Ok(contents) = String::from_utf8(raw) {
+                            for line in contents.lines() {
+                                if prefixes.len() >= MAX_CONDA_PREFIXES {
+                                    break;
+                                }
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() || trimmed.starts_with('#') {
+                                    continue;
+                                }
+                                if !push_conda_prefix(
+                                    &mut prefixes,
+                                    &mut seen_prefixes,
+                                    PathBuf::from(trimmed),
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for rel in ["miniforge3", "mambaforge", "miniconda3", "anaconda3"] {
+            standard_roots.push(h.join(rel));
+        }
+    }
+
+    // 3. Standard platform Conda install roots.
+    if include_unix_defaults {
+        for abs in [
+            "/opt/homebrew/Caskroom/miniforge/base",
+            "/opt/homebrew/Caskroom/miniconda/base",
+            "/opt/miniforge3",
+            "/opt/miniconda3",
+            "/opt/anaconda3",
+        ] {
+            standard_roots.push(PathBuf::from(abs));
+        }
+    }
+    if include_windows_defaults {
+        if let Some(l) = local_appdata.filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(l);
+            for rel in ["miniforge3", "mambaforge", "miniconda3", "anaconda3"] {
+                standard_roots.push(base.join(rel));
+            }
+        }
+    }
+
+    for root in standard_roots {
+        if prefixes.len() >= MAX_CONDA_PREFIXES {
+            break;
+        }
+        if !is_safe_dir(&root) {
+            continue;
+        }
+        push_conda_prefix(&mut prefixes, &mut seen_prefixes, root.clone());
+        let envs_dir = root.join("envs");
+        let envs_is_real_dir = std::fs::symlink_metadata(&envs_dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+        if envs_is_real_dir {
+            if let Ok(entries) = std::fs::read_dir(&envs_dir) {
+                let mut sub_paths: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        is_safe_dir(p)
+                            && std::fs::symlink_metadata(p)
+                                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                    })
+                    .collect();
+                sub_paths.sort();
+                for sub in sub_paths.into_iter().take(MAX_CONDA_SUB_ENVS_PER_ROOT) {
+                    if !push_conda_prefix(&mut prefixes, &mut seen_prefixes, sub) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut dirs = Vec::new();
+    for prefix in prefixes {
+        if include_unix_defaults {
+            dirs.push(prefix.join("bin"));
+        }
+        if include_windows_defaults {
+            dirs.push(prefix.clone());
+            dirs.push(prefix.join("Scripts"));
+            dirs.push(prefix.join("Library").join("bin"));
+        }
+    }
+    dirs
 }
 
 fn is_safe_dir(dir: &Path) -> bool {
@@ -328,7 +487,7 @@ pub fn resolve_windows_cmd_launch(
             .map(|p| strip_verbatim_prefix(&p))
             .unwrap_or(colocated_node)
     } else {
-        find_binary_in_dirs("node", search_dirs)
+        find_node_binary(search_dirs)
             .ok_or_else(|| AcpError::InvalidExecutable("node not found".into()))?
     };
 
@@ -380,8 +539,8 @@ fn is_valid_executable_candidate(cand: &Path) -> bool {
     meta.is_file() && !is_world_writable(cand) && is_executable_bit_set(&meta)
 }
 
-pub fn find_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    let names = binary_candidate_names(name, cfg!(windows));
+fn find_binary_in_dirs_for_os(name: &str, dirs: &[PathBuf], is_windows: bool) -> Option<PathBuf> {
+    let names = binary_candidate_names(name, is_windows);
     for dir in dirs {
         for n in &names {
             let cand = dir.join(n);
@@ -396,9 +555,29 @@ pub fn find_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+pub fn find_binary_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    find_binary_in_dirs_for_os(name, dirs, cfg!(windows))
+}
+
 /// Locates the `npm` executable (`npm.cmd`/`npm.exe` on Windows) across `dirs`.
 pub fn find_npm_binary(dirs: &[PathBuf]) -> Option<PathBuf> {
     find_binary_in_dirs("npm", dirs)
+}
+
+/// Returns the platform lookup filename for `node`: strictly `"node.exe"` on
+/// Windows so `.cmd` batch shims are never passed to `Command::new`.
+pub fn node_binary_lookup_name(is_windows: bool) -> &'static str {
+    if is_windows {
+        "node.exe"
+    } else {
+        "node"
+    }
+}
+
+/// Locates the `node` executable (`node.exe` only on Windows, excluding `node.cmd`
+/// batch shims) across `dirs`.
+pub fn find_node_binary(dirs: &[PathBuf]) -> Option<PathBuf> {
+    find_binary_in_dirs(node_binary_lookup_name(cfg!(windows)), dirs)
 }
 
 pub fn discover_builtin_adapters(search_dirs: &[PathBuf]) -> Vec<DiscoveredAdapter> {
@@ -679,6 +858,207 @@ mod tests {
             vec!["claude-agent-acp.cmd"]
         );
         assert_eq!(binary_candidate_names("gemini", false), vec!["gemini"]);
+        assert_eq!(
+            binary_candidate_names("node", true),
+            vec!["node.exe", "node.cmd"]
+        );
+        // Windows node lookup strictly requires node.exe (never node.cmd batch shims).
+        assert_eq!(node_binary_lookup_name(true), "node.exe");
+        assert_eq!(node_binary_lookup_name(false), "node");
+        assert_eq!(
+            binary_candidate_names(node_binary_lookup_name(true), true),
+            vec!["node.exe"]
+        );
+    }
+
+    #[test]
+    fn windows_node_lookup_ignores_node_cmd_and_requires_node_exe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shim_only_dir = tmp.path().join("shim-only");
+        let exe_dir = tmp.path().join("real-node");
+        std::fs::create_dir_all(&shim_only_dir).unwrap();
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        let node_cmd = shim_only_dir.join("node.cmd");
+        std::fs::write(&node_cmd, "@echo off\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&node_cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Must NOT match node.cmd when probing for Windows node runtime.
+        assert!(find_binary_in_dirs_for_os(
+            node_binary_lookup_name(true),
+            std::slice::from_ref(&shim_only_dir),
+            true
+        )
+        .is_none());
+
+        let node_exe = exe_dir.join("node.exe");
+        std::fs::write(&node_exe, "MZ-mock").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&node_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let found = find_binary_in_dirs_for_os(
+            node_binary_lookup_name(true),
+            &[shim_only_dir, exe_dir],
+            true,
+        )
+        .expect("must resolve real node.exe");
+        assert_eq!(found, strip_verbatim_prefix(&node_exe));
+    }
+
+    #[test]
+    fn conda_search_dirs_enforces_prefix_and_sub_env_caps_and_skips_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+
+        let mf_envs = home.join("miniforge3/envs");
+        std::fs::create_dir_all(&mf_envs).unwrap();
+        // Non-directory files inside envs/ must not consume sub-env cap.
+        std::fs::write(mf_envs.join("000-not-a-dir.txt"), "ignored").unwrap();
+        for i in 0..(MAX_CONDA_SUB_ENVS_PER_ROOT + 8) {
+            std::fs::create_dir_all(mf_envs.join(format!("env_{i:02}"))).unwrap();
+        }
+
+        // Symlinked ~/.conda/environments.txt must be ignored.
+        #[cfg(unix)]
+        {
+            let conda_dir = home.join(".conda");
+            std::fs::create_dir_all(&conda_dir).unwrap();
+            let real_txt = home.join("real_envs.txt");
+            let sneaky_env = home.join("sneaky-symlink-env");
+            std::fs::create_dir_all(&sneaky_env).unwrap();
+            std::fs::write(&real_txt, format!("{}\n", sneaky_env.display())).unwrap();
+            std::os::unix::fs::symlink(&real_txt, conda_dir.join("environments.txt")).unwrap();
+        }
+
+        let unix_dirs = collect_conda_search_dirs(Some(home), None, None, None, true, false);
+        assert!(unix_dirs.len() <= MAX_CONDA_PREFIXES);
+        assert!(unix_dirs.contains(&mf_envs.join("env_00/bin")));
+        assert!(unix_dirs
+            .contains(&mf_envs.join(format!("env_{:02}/bin", MAX_CONDA_SUB_ENVS_PER_ROOT - 1))));
+        assert!(!unix_dirs
+            .contains(&mf_envs.join(format!("env_{:02}/bin", MAX_CONDA_SUB_ENVS_PER_ROOT + 5))));
+        assert!(!unix_dirs.contains(&home.join("sneaky-symlink-env/bin")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conda_prefixes_discover_node_npm_and_adapters_with_minimal_gui_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+
+        // 1. Standard ~/miniforge3/bin with node + npm + gemini CLI
+        let mf_bin = home.join("miniforge3/bin");
+        std::fs::create_dir_all(&mf_bin).unwrap();
+        for bin in ["node", "npm", "gemini"] {
+            let p = mf_bin.join(bin);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 2. Custom Conda env registered in ~/.conda/environments.txt
+        let custom_env = home.join("custom-envs/eo-acp");
+        let custom_bin = custom_env.join("bin");
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        let codex_acp = custom_bin.join("codex-acp");
+        std::fs::write(&codex_acp, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&codex_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let conda_meta_dir = home.join(".conda");
+        std::fs::create_dir_all(&conda_meta_dir).unwrap();
+        std::fs::write(
+            conda_meta_dir.join("environments.txt"),
+            format!("# comment\n{}\n", custom_env.display()),
+        )
+        .unwrap();
+
+        // 3. Sub-env under ~/miniconda3/envs/insar/bin
+        let sub_env_bin = home.join("miniconda3/envs/insar/bin");
+        std::fs::create_dir_all(&sub_env_bin).unwrap();
+
+        // Simulate macOS Finder/Dock minimal PATH (/usr/bin:/bin).
+        let search_dirs =
+            build_deterministic_search_dirs(Some(OsStr::new("/usr/bin:/bin")), Some(home));
+        assert!(search_dirs.contains(&mf_bin));
+        assert!(search_dirs.contains(&custom_bin));
+        assert!(search_dirs.contains(&sub_env_bin));
+
+        // Verify node, npm, and Conda-installed ACP adapters are all discovered.
+        let found_node = find_node_binary(&search_dirs).expect("Conda node must be found");
+        let found_npm = find_npm_binary(&search_dirs).expect("Conda npm must be found");
+        assert!(found_node.is_file());
+        assert!(found_npm.is_file());
+
+        let adapters = discover_builtin_adapters(&search_dirs);
+        let gemini = adapters
+            .iter()
+            .find(|a| a.adapter_id == AcpAdapterId::GeminiCli)
+            .unwrap();
+        assert_eq!(gemini.status, AcpHealthStatus::Ready);
+        let codex = adapters
+            .iter()
+            .find(|a| a.adapter_id == AcpAdapterId::CodexCli)
+            .unwrap();
+        assert_eq!(codex.status, AcpHealthStatus::Ready);
+        assert_eq!(
+            codex.executable.as_deref(),
+            Some(strip_verbatim_prefix(&codex_acp).as_path())
+        );
+
+        // Verify explicit CONDA_PREFIX, MAMBA_ROOT_PREFIX, and Windows prefix layouts.
+        let active_conda = home.join("active-conda-env");
+        let mamba_root = home.join("mamba-root");
+        let win_conda_dirs = collect_conda_search_dirs(
+            Some(home),
+            Some(OsStr::new("/win/localappdata")),
+            Some(active_conda.as_os_str()),
+            Some(mamba_root.as_os_str()),
+            false,
+            true,
+        );
+        assert!(win_conda_dirs.contains(&active_conda));
+        assert!(win_conda_dirs.contains(&active_conda.join("Scripts")));
+        assert!(win_conda_dirs.contains(&active_conda.join("Library").join("bin")));
+        assert!(win_conda_dirs.contains(&mamba_root));
+        assert!(win_conda_dirs.contains(&PathBuf::from("/win/localappdata").join("miniforge3")));
+        assert!(win_conda_dirs.contains(
+            &PathBuf::from("/win/localappdata")
+                .join("miniconda3")
+                .join("Library")
+                .join("bin")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_node_and_npm_binaries_locate_executables_in_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        assert!(find_node_binary(std::slice::from_ref(&bin_dir)).is_none());
+        assert!(find_npm_binary(std::slice::from_ref(&bin_dir)).is_none());
+
+        for name in ["node", "npm"] {
+            let p = bin_dir.join(name);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            find_node_binary(std::slice::from_ref(&bin_dir)).unwrap(),
+            strip_verbatim_prefix(&bin_dir.join("node"))
+        );
+        assert_eq!(
+            find_npm_binary(std::slice::from_ref(&bin_dir)).unwrap(),
+            strip_verbatim_prefix(&bin_dir.join("npm"))
+        );
     }
 
     #[cfg(unix)]

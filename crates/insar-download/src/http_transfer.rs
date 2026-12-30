@@ -619,6 +619,14 @@ pub enum TransferUpdate {
     EnterVerifying {
         attempt: u32,
     },
+    /// Emitted at the start of a retry attempt (`attempt > 1`), strictly BEFORE
+    /// any HTTP domain connection permit is acquired or any HTTP request is
+    /// built. Callers that released an outer network slot on `EnterVerifying`
+    /// must drop any verify slot and reacquire their network slot here so
+    /// global lock ordering stays strictly `outer network slot -> HTTP domain permit`.
+    PreparingRetry {
+        attempt: u32,
+    },
     StallReconnect {
         attempt: u32,
     },
@@ -4574,6 +4582,15 @@ impl HttpTransfer {
                     attempt - 1,
                 ));
             }
+            if attempt > 1 {
+                progress(TransferUpdate::PreparingRetry { attempt });
+                if cancelled() {
+                    return ResolvedTransferResult::Finished(interrupted(
+                        &effective_request.destination,
+                        attempt - 1,
+                    ));
+                }
+            }
             let bytes_before = part_size(&effective_request.destination);
             let next_retry_after = match self.attempt_resolved(
                 effective_request,
@@ -5513,6 +5530,12 @@ impl HttpTransfer {
             attempt += 1;
             if cancelled() {
                 return interrupted(&effective_request.destination, attempt - 1);
+            }
+            if attempt > 1 {
+                progress(TransferUpdate::PreparingRetry { attempt });
+                if cancelled() {
+                    return interrupted(&effective_request.destination, attempt - 1);
+                }
             }
             let bytes_before = part_size(&effective_request.destination);
             let next_retry_after = match self.attempt(
@@ -6799,6 +6822,14 @@ impl HttpTransfer {
                     IntegritySizeRelation::Mismatch,
                 ),
             ));
+        }
+        // Release the HTTP body reader and domain permit before entering local
+        // verification so peer transfers on capped domains never wait behind
+        // disk hashing and `EnterVerifying` callbacks never block holding a
+        // domain permit.
+        drop(reader);
+        if let Some(slot) = single_stream_permit {
+            let _ = slot.take();
         }
         progress(TransferUpdate::EnterVerifying { attempt });
         let promotion_sha256 = if hashed_from_zero {

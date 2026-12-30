@@ -44,6 +44,7 @@ export const errors: Messages["errors"] = {
     ACP_PERMISSION_RESPOND_FAILED: "ローカル ACP Agent への権限承認結果の送信に失敗しました",
     ACP_SESSION_CLOSE_FAILED: "ローカル ACP Agent セッションの終了に失敗しました",
     ACP_INSTALL_FAILED: "ローカル ACP アダプターのインストールに失敗しました。ネットワークまたは npm 権限を確認して再試行してください",
+    ACP_NODE_RUNTIME_MISSING: "Node.js / npm ランタイムが見つかりません。Node.js LTS（nodejs.org）をインストールするか conda install -c conda-forge nodejs を実行してから「再スキャン」をクリックしてください",
     ACP_SESSION_SET_MODEL_FAILED: "ローカル ACP セッションのモデル切り替えに失敗しました",
     ACP_QUESTION_RESPOND_FAILED: "ローカル ACP Agent への質問応答の送信に失敗しました",
     ACP_HISTORY_FAILED: "ローカル ACP セッション履歴の読み書きに失敗しました",
@@ -120,6 +121,10 @@ export const errors: Messages["errors"] = {
     CATALOGUE_PROFILE_UNAVAILABLE: "データソースの構成が不完全です。EOStage を更新して再試行してください。",
     CATALOGUE_QUERY_INVALID: "検索条件が無効です。期間、AOI、データセットのフィルターを確認して再試行してください。",
     CATALOGUE_FILTER_INVALID: "フィルター条件が無効です。データセットが対応するフィルターを確認して再試行してください。",
+    LICSAR_JASMIN_UNAVAILABLE: "COMET-LiCSAR (JASMIN) 上流カタログに接続できません。設定で COMET-LiCSAR のシステムプロキシまたは手動プロキシ設定を確認して再試行してください。",
+    LICSAR_UPSTREAM_NOT_FOUND: "COMET-LiCSAR (JASMIN) 上流アーカイブに、指定された軌道・フレームまたは期間の公開ディレクトリ・プロダクトが見つかりませんでした。対象領域、軌道番号、または期間を調整して再試行してください。",
+    LICSAR_UPSTREAM_TIMEOUT: "COMET-LiCSAR (JASMIN / CMR) の検索がタイムアウトしました。設定で COMET-LiCSAR のシステムプロキシまたは手動プロキシ設定を確認して再試行してください。",
+    LICSAR_TRACK_DISCOVERY_FAILED: "NASA ASF CMR からこの AOI に対応する Sentinel-1 相対軌道番号を取得できませんでした。ネットワークまたはプロキシ設定を確認して再試行してください。",
     CATALOGUE_FILTER_UNSUPPORTED: "このデータセットは選択したフィルターに対応していません。フィルターを調整して再試行してください。",
     CATALOGUE_HTTP_CLIENT_FAILURE: "カタログサービスが検索リクエストを拒否しました。フィルターを確認するか AOI を再読み込みして再試行してください。",
     CATALOGUE_HTTP_SERVER_FAILURE: "カタログサービスが一時的に利用できません。しばらくしてから再試行してください。",
@@ -386,6 +391,9 @@ export const errors: Messages["errors"] = {
       unsupported_repository: "この DOI またはデータセットリンクのファイル一覧の自動取得にはまだ対応していません（現在は Zenodo と Figshare に対応しています）。",
       blocked_url: "オープンサイエンスのエンドポイントまたはファイルリンクが安全性検証に通らなかったため、リクエストを安全に停止しました。",
       upstream_error: "オープンサイエンスの外部サービスが一時的に利用できないか、予期しない応答を返しました。ネットワークやプロキシ設定を確認してしばらくしてから再試行してください。",
+    },
+    acp: {
+      node_runtime_missing: "Node.js / npm ランタイムが見つかりません。Node.js LTS（nodejs.org）をインストールするか conda install -c conda-forge nodejs を実行してから「再スキャン」をクリックしてください。",
     },
   },
 };

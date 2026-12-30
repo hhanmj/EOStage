@@ -1587,6 +1587,10 @@ export function DesktopActivityRail({
                     ? PRIMARY_RAIL_NAV_INDEX.insar
                     : PRIMARY_RAIL_NAV_INDEX.plugins;
               const expandedText = t(item.labelKey);
+              const betaLabel = t("panels.hyp3.betaBadge");
+              const navAccessibleLabel = isInsar
+                ? `${expandedText} (${betaLabel})`
+                : expandedText;
               return (
                 <React.Fragment key={item.route}>
                   <div data-rail-spring-row="">
@@ -1610,8 +1614,8 @@ export function DesktopActivityRail({
                         if (isDownloads && onOpenDownloads) onOpenDownloads();
                         onNavigate(item.route);
                       }}
-                      aria-label={t(item.labelKey)}
-                      title={t(item.labelKey)}
+                      aria-label={isExpandedView ? expandedText : navAccessibleLabel}
+                      title={isExpandedView ? expandedText : navAccessibleLabel}
                       aria-current={isActive ? "page" : undefined}
                       className={cn(
                         "relative z-10 flex sp-rail-row items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
@@ -1659,6 +1663,13 @@ export function DesktopActivityRail({
                       ) : (
                         <>
                           <Icon className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
+                          {!isExpandedView && isInsar && (
+                            <span
+                              data-testid="rail-nav-insar-beta-dot"
+                              className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-sp-accent"
+                              aria-hidden="true"
+                            />
+                          )}
                           {isExpandedView && (
                             <span data-rail-fade="" className="flex min-w-0 items-center gap-1.5">
                               <span className="truncate">{expandedText}</span>
@@ -1668,7 +1679,7 @@ export function DesktopActivityRail({
                                   data-testid="rail-nav-insar-beta-badge"
                                   className="shrink-0 rounded-sp-sm border border-sp-accent/30 bg-sp-accent/10 px-1 py-px text-xs font-semibold leading-none text-sp-accent"
                                 >
-                                  Beta
+                                  {betaLabel}
                                 </span>
                               )}
                             </span>

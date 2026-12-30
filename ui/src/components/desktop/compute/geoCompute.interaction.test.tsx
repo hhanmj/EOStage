@@ -601,3 +601,282 @@ test("GeoLineageDrawer uses independent operation generations and never strands 
   await Promise.resolve();
   assert.match(getByTestId("geo-lineage-chain-badge").textContent ?? "", /Verified|已验证|検証済み/i);
 });
+
+test("GeoLineageDrawer exports PROV-O / STAC lineage bundle with path feedback and copy/open-folder affordances", async () => {
+  const exportedCalls: Array<{ workspaceId: string; runId: string | null }> = [];
+  const revealedDirs: string[] = [];
+  let copiedText = "";
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copiedText = text;
+      },
+    },
+  });
+
+  const entry = {
+    ...SAMPLE_ENTRY,
+    workspace_id: "ws-bundle",
+    lineage_entry_id: "lin-bundle-01",
+    run_id: "run-bundle-01",
+  };
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      revealLocalDirectory: async (path: string) => {
+        revealedDirs.push(path);
+        return { ok: true };
+      },
+    },
+    agent: {
+      computeReadWorkspaceLineage: async () => ({
+        workspace_id: "ws-bundle",
+        entries: [entry],
+        total_entries: 1,
+        chain_verified: true,
+        chain_error: null,
+      }),
+      computeReadRunManifest: async (_ws: string, runId: string) => ({
+        workspace_id: "ws-bundle",
+        run_id: runId,
+        manifest: { run_id: runId },
+        lineage_entry: entry,
+        chain_verified: true,
+        repro_script: "#!/usr/bin/env python3\nprint('ok')\n",
+      }),
+      computeExportLineageBundle: async (workspaceId: string, runId?: string | null) => {
+        exportedCalls.push({ workspaceId, runId: runId ?? null });
+        return {
+          ok: true,
+          cancelled: false,
+          workspace_id: workspaceId,
+          run_id: runId ?? null,
+          out_dir: "/exports/eostage-lineage-ws-bundle",
+          prov_jsonld_path: "/exports/eostage-lineage-ws-bundle/provenance/prov.jsonld",
+          stac_processing_path: "/exports/eostage-lineage-ws-bundle/provenance/stac_processing.json",
+          repro_manifest_path: "/exports/eostage-lineage-ws-bundle/repro_manifest.json",
+          mounts_example_path: "/exports/eostage-lineage-ws-bundle/mounts.example.json",
+          reproduce_py_path: "/exports/eostage-lineage-ws-bundle/reproduce.py",
+          reproduce_sh_path: "/exports/eostage-lineage-ws-bundle/reproduce.sh",
+          copied_scripts: ["scripts/slope.py"],
+          entry_count: 1,
+        };
+      },
+    },
+  } as unknown as DesktopShellBridge);
+
+  try {
+    const { container, getByTestId } = render(
+      <I18nProvider>
+        <GeoLineageDrawer
+          open={true}
+          workspaceId="ws-bundle"
+          initialRunId="run-bundle-01"
+          onClose={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(getByTestId("geo-lineage-export-bundle-btn"));
+    });
+
+    fireEvent.click(getByTestId("geo-lineage-export-bundle-btn"));
+
+    await waitFor(() => {
+      const notice = getByTestId("geo-lineage-bundle-notice");
+      assert.match(notice.textContent ?? "", /eostage-lineage-ws-bundle/);
+      assert.match(notice.textContent ?? "", /1/);
+    });
+    assert.deepEqual(exportedCalls, [{ workspaceId: "ws-bundle", runId: null }]);
+    assert.equal(container.querySelectorAll("a[download]").length, 0);
+
+    fireEvent.click(getByTestId("geo-lineage-bundle-copy-path-btn"));
+    await waitFor(() => {
+      assert.equal(copiedText, "/exports/eostage-lineage-ws-bundle");
+    });
+
+    fireEvent.click(getByTestId("geo-lineage-bundle-open-folder-btn"));
+    await waitFor(() => {
+      assert.deepEqual(revealedDirs, ["/exports/eostage-lineage-ws-bundle"]);
+    });
+  } finally {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: originalClipboard,
+    });
+  }
+});
+
+test("GeoLineageDrawer renders workspace-level bundle export outside single-run card and shows dedicated localized export/open-folder errors", async () => {
+  // 1. Empty workspace (no selectedRunId): export button is still visible in workspace banner, disabled when 0 entries
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      computeReadWorkspaceLineage: async () => ({
+        workspace_id: "ws-empty",
+        entries: [],
+        total_entries: 0,
+        chain_verified: true,
+        chain_error: null,
+      }),
+    },
+  } as unknown as DesktopShellBridge);
+
+  setCurrentLocale("en");
+  const emptyRender = render(
+    <I18nProvider>
+      <GeoLineageDrawer open={true} workspaceId="ws-empty" onClose={() => {}} />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    const btn = emptyRender.getByTestId("geo-lineage-export-bundle-btn") as HTMLButtonElement;
+    assert.equal(btn.disabled, true);
+  });
+  assert.equal(emptyRender.queryByTestId("geo-lineage-export-repro-btn"), null);
+  cleanup();
+
+  // 2. Bundle export failure uses dedicated bundleExportError copy (never failClosedError)
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    agent: {
+      computeReadWorkspaceLineage: async () => ({
+        workspace_id: "ws-err",
+        entries: [SAMPLE_ENTRY],
+        total_entries: 1,
+        chain_verified: true,
+        chain_error: null,
+      }),
+      computeReadRunManifest: async () => ({
+        workspace_id: "ws-err",
+        run_id: "run-geo-01",
+        manifest: { run_id: "run-geo-01" },
+        lineage_entry: SAMPLE_ENTRY,
+        chain_verified: true,
+        repro_script: "#!/usr/bin/env python3\nprint('ok')\n",
+      }),
+      computeExportLineageBundle: async () => {
+        throw new Error("Permission denied on export root");
+      },
+    },
+  } as unknown as DesktopShellBridge);
+
+  const exportErrRender = render(
+    <I18nProvider>
+      <GeoLineageDrawer open={true} workspaceId="ws-err" initialRunId="run-geo-01" onClose={() => {}} />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(
+      (exportErrRender.getByTestId("geo-lineage-export-bundle-btn") as HTMLButtonElement).disabled,
+      false,
+    );
+  });
+  fireEvent.click(exportErrRender.getByTestId("geo-lineage-export-bundle-btn"));
+  await waitFor(() => {
+    const errText = exportErrRender.getByTestId("geo-lineage-error").textContent ?? "";
+    assert.match(
+      errText,
+      /导出 PROV-O \/ STAC 包失败：|Failed to export PROV-O \/ STAC bundle:|PROV-O \/ STAC バンドルのエクスポートに失敗しました：/,
+    );
+    assert.match(errText, /Permission denied on export root/);
+    assert.ok(!errText.includes("谱系或复现脚本读取失败"));
+    assert.ok(!errText.includes("Failed to read lineage"));
+  });
+  cleanup();
+
+  // 3. Open-folder failure uses dedicated bundleOpenFolderError copy
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      revealLocalDirectory: async () => ({
+        ok: false,
+        error: "V3_LOCAL_DIRECTORY_ROOT_DENIED",
+      }),
+    },
+    agent: {
+      computeReadWorkspaceLineage: async () => ({
+        workspace_id: "ws-open-err",
+        entries: [SAMPLE_ENTRY],
+        total_entries: 1,
+        chain_verified: true,
+        chain_error: null,
+      }),
+      computeReadRunManifest: async () => ({
+        workspace_id: "ws-open-err",
+        run_id: "run-geo-01",
+        manifest: { run_id: "run-geo-01" },
+        lineage_entry: SAMPLE_ENTRY,
+        chain_verified: true,
+        repro_script: "#!/usr/bin/env python3\nprint('ok')\n",
+      }),
+      computeExportLineageBundle: async () => ({
+        ok: true,
+        cancelled: false,
+        workspace_id: "ws-open-err",
+        run_id: null,
+        out_dir: "/exports/eostage-lineage-ws-open-err",
+        prov_jsonld_path: "/exports/eostage-lineage-ws-open-err/provenance/prov.jsonld",
+        stac_processing_path: "/exports/eostage-lineage-ws-open-err/provenance/stac_processing.json",
+        repro_manifest_path: "/exports/eostage-lineage-ws-open-err/repro_manifest.json",
+        mounts_example_path: "/exports/eostage-lineage-ws-open-err/mounts.example.json",
+        reproduce_py_path: "/exports/eostage-lineage-ws-open-err/reproduce.py",
+        reproduce_sh_path: "/exports/eostage-lineage-ws-open-err/reproduce.sh",
+        copied_scripts: [],
+        entry_count: 1,
+      }),
+    },
+  } as unknown as DesktopShellBridge);
+
+  const openErrRender = render(
+    <I18nProvider>
+      <GeoLineageDrawer open={true} workspaceId="ws-open-err" initialRunId="run-geo-01" onClose={() => {}} />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    assert.equal(
+      (openErrRender.getByTestId("geo-lineage-export-bundle-btn") as HTMLButtonElement).disabled,
+      false,
+    );
+  });
+  fireEvent.click(openErrRender.getByTestId("geo-lineage-export-bundle-btn"));
+  await waitFor(() => {
+    assert.ok(openErrRender.getByTestId("geo-lineage-bundle-open-folder-btn"));
+  });
+  fireEvent.click(openErrRender.getByTestId("geo-lineage-bundle-open-folder-btn"));
+  await waitFor(() => {
+    const errText = openErrRender.getByTestId("geo-lineage-error").textContent ?? "";
+    assert.match(
+      errText,
+      /打开导出目录失败：|Failed to open export folder:|エクスポートフォルダを開けませんでした：/,
+    );
+    assert.match(errText, /V3_LOCAL_DIRECTORY_ROOT_DENIED/);
+    assert.ok(!errText.includes("谱系或复现脚本读取失败"));
+    assert.ok(!errText.includes("Failed to read lineage"));
+  });
+});
+
+test("GeoComputeCard renders Open in Code Runner button and forwards output cleanly", () => {
+  let opened: GeoComputeOutput | null = null;
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <GeoComputeCard
+        output={SAMPLE_OUTPUT}
+        onOpenInCodeRunner={(out) => {
+          opened = out;
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  const btn = view.getByTestId("geo-compute-open-in-code-runner-btn");
+  assert.match(btn.textContent ?? "", /在代码面板中打开/);
+  fireEvent.click(btn);
+  assert.ok(opened !== null);
+  assert.equal((opened as GeoComputeOutput).script.rel_path, SAMPLE_OUTPUT.script.rel_path);
+});

@@ -325,10 +325,11 @@ impl DataURI {
         match self {
             Self::File { path } => {
                 let raw = path.to_string_lossy().replace('\\', "/");
-                if raw.starts_with('/') {
-                    format!("file://{raw}")
+                let encoded = percent_encode_file_path(&raw);
+                if encoded.starts_with('/') {
+                    format!("file://{encoded}")
                 } else {
-                    format!("file:///{raw}")
+                    format!("file:///{encoded}")
                 }
             }
             Self::S3 {
@@ -388,6 +389,24 @@ impl fmt::Display for DataURI {
     }
 }
 
+const MAX_PERCENT_DECODE_SECURITY_ROUNDS: usize = 8;
+
+fn percent_encode_file_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '/' | '-' | '_' | '.' | '~' | ':') {
+            out.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).bytes() {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -416,9 +435,60 @@ fn reject_encoded_controls(input: &str) -> Result<(), DataUriError> {
     Ok(())
 }
 
-fn percent_decode_segment(seg: &str) -> Result<String, DataUriError> {
+/// Decodes a single `file://` URI path segment strictly:
+/// - Every `%` must introduce two valid ASCII hex digits.
+/// - Encoded control bytes (`<= 0x1F`, `0x7F`) and encoded path separators (`/` / `\`) are rejected.
+/// - Decoded byte sequences must be valid UTF-8 (no lossy replacement).
+/// - Any Unicode control character or `".."` traversal segment is rejected.
+fn strict_percent_decode_file_segment(seg: &str) -> Result<String, DataUriError> {
     let bytes = seg.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(DataUriError::Invalid {
+                    scheme: "file",
+                    reason: "malformed percent-encoding escape",
+                });
+            }
+            let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+                return Err(DataUriError::Invalid {
+                    scheme: "file",
+                    reason: "malformed percent-encoding escape",
+                });
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded <= 0x1F || decoded == 0x7F || decoded == b'/' || decoded == b'\\' {
+                return Err(DataUriError::EncodedUnsafeCharacter);
+            }
+            out.push(decoded);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).map_err(|_| DataUriError::Invalid {
+        scheme: "file",
+        reason: "percent-decoded path is not valid UTF-8",
+    })?;
+    if decoded.chars().any(char::is_control) {
+        return Err(DataUriError::ControlCharacter);
+    }
+    if decoded == ".." {
+        return Err(DataUriError::PathTraversal);
+    }
+    Ok(decoded)
+}
+
+/// Security-only single-pass lenient percent-decoder for nested/double-encoded
+/// traversal and unsafe-byte inspection. Literal `%` not followed by two hex
+/// digits is preserved so valid decoded filenames like `report_100%.tif` pass.
+fn decode_valid_percent_escapes_once(seg: &str) -> Result<(String, bool), DataUriError> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut changed = false;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
@@ -428,6 +498,7 @@ fn percent_decode_segment(seg: &str) -> Result<String, DataUriError> {
                     return Err(DataUriError::EncodedUnsafeCharacter);
                 }
                 out.push(decoded);
+                changed = true;
                 i += 3;
                 continue;
             }
@@ -435,16 +506,31 @@ fn percent_decode_segment(seg: &str) -> Result<String, DataUriError> {
         out.push(bytes[i]);
         i += 1;
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    Ok((String::from_utf8_lossy(&out).into_owned(), changed))
+}
+
+fn reject_encoded_and_traversal_segment(seg: &str) -> Result<(), DataUriError> {
+    if seg == ".." {
+        return Err(DataUriError::PathTraversal);
+    }
+    let mut current = seg.to_owned();
+    for _ in 0..MAX_PERCENT_DECODE_SECURITY_ROUNDS {
+        let (next, changed) = decode_valid_percent_escapes_once(&current)?;
+        if next == ".." {
+            return Err(DataUriError::PathTraversal);
+        }
+        if !changed {
+            return Ok(());
+        }
+        current = next;
+    }
+    Err(DataUriError::EncodedUnsafeCharacter)
 }
 
 fn reject_encoded_and_traversal(path: &str) -> Result<(), DataUriError> {
     reject_encoded_controls(path)?;
     for seg in path.split(['/', '\\']) {
-        let decoded = percent_decode_segment(seg)?;
-        if decoded == ".." {
-            return Err(DataUriError::PathTraversal);
-        }
+        reject_encoded_and_traversal_segment(seg)?;
     }
     Ok(())
 }
@@ -502,23 +588,43 @@ fn parse_file(rest: &str) -> Result<DataURI, DataUriError> {
         });
     }
     reject_encoded_and_traversal(&normalized)?;
-    // Normalize Windows drive roots like `/C:` -> `C:/` and `/C:/data/...` -> `C:/data/...`.
-    let bytes = normalized.as_bytes();
+    let mut decoded_segments = Vec::new();
+    for seg in normalized.split('/') {
+        let decoded = strict_percent_decode_file_segment(seg)?;
+        reject_encoded_and_traversal_segment(&decoded)?;
+        decoded_segments.push(decoded);
+    }
+    let decoded_path = decoded_segments.join("/");
+    if decoded_path.starts_with("//") {
+        return Err(DataUriError::Invalid {
+            scheme: "file",
+            reason: "UNC or remote authority paths are not allowed",
+        });
+    }
+    if decoded_path == "/" || decoded_path.trim().is_empty() {
+        return Err(DataUriError::Invalid {
+            scheme: "file",
+            reason: "path is empty",
+        });
+    }
+    // Normalize Windows drive roots like `/C:` -> `C:/` and `/C:/data/...` -> `C:/data/...`
+    // after percent-decoding so both `/C:/...` and `/C%3A/...` resolve consistently.
+    let bytes = decoded_path.as_bytes();
     let final_path = if bytes.len() == 3
         && bytes[0] == b'/'
         && bytes[1].is_ascii_alphabetic()
         && bytes[2] == b':'
     {
-        PathBuf::from(format!("{}/", &normalized[1..]))
+        PathBuf::from(format!("{}/", &decoded_path[1..]))
     } else if bytes.len() >= 4
         && bytes[0] == b'/'
         && bytes[1].is_ascii_alphabetic()
         && bytes[2] == b':'
         && bytes[3] == b'/'
     {
-        PathBuf::from(&normalized[1..])
+        PathBuf::from(&decoded_path[1..])
     } else {
-        PathBuf::from(&normalized)
+        PathBuf::from(&decoded_path)
     };
     Ok(DataURI::File { path: final_path })
 }
@@ -834,5 +940,141 @@ mod tests {
             r#"{"scheme":"ssh","host":"-oProxyCommand=x","remote_path":"/tmp/a"}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn decodes_and_roundtrips_cjk_space_special_and_windows_file_uris() {
+        let unix_path = PathBuf::from(
+            "/mnt/researcher/武汉 沉降/林芝滑坡研究区/My EO Research/data#1?v=2_100%.tif",
+        );
+        let uri = DataURI::File {
+            path: unix_path.clone(),
+        };
+        let canonical = uri.to_canonical_string();
+        assert!(
+            canonical
+                .starts_with("file:///mnt/researcher/%E6%AD%A6%E6%B1%89%20%E6%B2%89%E9%99%8D/"),
+            "expected RFC 8089 percent-encoded URI, got {canonical}"
+        );
+        assert!(canonical.contains("%231%3Fv%3D2_100%25.tif"));
+
+        let parsed = DataURI::parse(&canonical).expect("percent-encoded CJK/space URI must parse");
+        assert_eq!(parsed, DataURI::File { path: unix_path });
+        assert_eq!(parsed.to_canonical_string(), canonical);
+
+        // Unencoded legacy v47 file:// URI containing raw CJK & spaces still parses
+        // cleanly and canonicalizes to the percent-encoded form.
+        let legacy_unencoded =
+            DataURI::parse("file:///mnt/researcher/武汉 沉降/林芝滑坡研究区").unwrap();
+        assert_eq!(
+            legacy_unencoded,
+            DataURI::File {
+                path: PathBuf::from("/mnt/researcher/武汉 沉降/林芝滑坡研究区"),
+            }
+        );
+        assert_eq!(
+            legacy_unencoded.to_canonical_string(),
+            "file:///mnt/researcher/%E6%AD%A6%E6%B1%89%20%E6%B2%89%E9%99%8D/%E6%9E%97%E8%8A%9D%E6%BB%91%E5%9D%A1%E7%A0%94%E7%A9%B6%E5%8C%BA"
+        );
+
+        // Windows drive letters (both literal `:` and percent-encoded `%3A`) with CJK + spaces.
+        let win_uri = DataURI::File {
+            path: PathBuf::from(r"C:\科研\武汉 2026\My EO Research"),
+        };
+        let win_canonical = win_uri.to_canonical_string();
+        assert_eq!(
+            win_canonical,
+            "file:///C:/%E7%A7%91%E7%A0%94/%E6%AD%A6%E6%B1%89%202026/My%20EO%20Research"
+        );
+        let win_parsed = DataURI::parse(&win_canonical).unwrap();
+        assert_eq!(
+            win_parsed,
+            DataURI::File {
+                path: PathBuf::from("C:/科研/武汉 2026/My EO Research"),
+            }
+        );
+        let win_encoded_colon =
+            DataURI::parse("file:///C%3A/%E7%A7%91%E7%A0%94/%E6%AD%A6%E6%B1%89%202026").unwrap();
+        assert_eq!(
+            win_encoded_colon,
+            DataURI::File {
+                path: PathBuf::from("C:/科研/武汉 2026"),
+            }
+        );
+        assert_eq!(
+            DataURI::parse("file:///C%3A").unwrap(),
+            DataURI::File {
+                path: PathBuf::from("C:/"),
+            }
+        );
+
+        // Real filesystem round-trip with CJK and space directory names.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-data-uri-cjk-{}-{nonce}",
+            std::process::id()
+        ));
+        let real_dir = temp_root.join("林芝滑坡研究区").join("My EO Research");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_uri = DataURI::File {
+            path: real_dir.clone(),
+        };
+        let encoded_real = real_uri.to_canonical_string();
+        let DataURI::File { path: decoded_real } = DataURI::parse(&encoded_real).unwrap() else {
+            unreachable!();
+        };
+        assert!(
+            decoded_real.is_dir(),
+            "decoded CJK/space PathBuf must exist on disk: {}",
+            decoded_real.display()
+        );
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn rejects_double_encoded_traversal_malformed_percent_and_invalid_utf8_in_file_uris() {
+        assert_eq!(
+            DataURI::parse("file:///safe/%252e%252e/etc/passwd"),
+            Err(DataUriError::PathTraversal)
+        );
+        assert_eq!(
+            DataURI::parse("file:///safe/%25252e%25252e/etc/passwd"),
+            Err(DataUriError::PathTraversal)
+        );
+        assert_eq!(
+            DataURI::parse("file:///safe/%252fetc/passwd"),
+            Err(DataUriError::EncodedUnsafeCharacter)
+        );
+        assert_eq!(
+            DataURI::parse("file:///safe/%255cetc/passwd"),
+            Err(DataUriError::EncodedUnsafeCharacter)
+        );
+        assert_eq!(
+            DataURI::parse("file:///safe/%2500.tif"),
+            Err(DataUriError::EncodedUnsafeCharacter)
+        );
+        assert!(matches!(
+            DataURI::parse("file:///safe/bad%2.tif"),
+            Err(DataUriError::Invalid { scheme: "file", .. })
+        ));
+        assert!(matches!(
+            DataURI::parse("file:///safe/bad%ZZ.tif"),
+            Err(DataUriError::Invalid { scheme: "file", .. })
+        ));
+        assert!(matches!(
+            DataURI::parse("file:///safe/trailing%"),
+            Err(DataUriError::Invalid { scheme: "file", .. })
+        ));
+        assert!(matches!(
+            DataURI::parse("file:///safe/%FF%FE.tif"),
+            Err(DataUriError::Invalid { scheme: "file", .. })
+        ));
+        assert!(matches!(
+            DataURI::parse("file:///safe/%C0%AF.tif"),
+            Err(DataUriError::Invalid { scheme: "file", .. })
+        ));
     }
 }

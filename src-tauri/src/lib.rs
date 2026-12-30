@@ -2482,6 +2482,13 @@ fn run_desktop_with_application_service(
                         }
                     },
                 ));
+            if let Some(acp_mgr) = app.try_state::<acp_host::AcpSessionManager>() {
+                if let Err(err) =
+                    acp_mgr.start_external_mcp_host(app.handle().clone(), &startup_data_dir)
+                {
+                    eprintln!("[EOStage][external-mcp] host loopback bridge unavailable: {err}");
+                }
+            }
             // WS1: leftover ephemeral sessions are swept off the startup path
             // so a previous run's scratch work never looks like history.
             if let Ok(gc_host) = app.state::<agent::AgentHostState>().host() {
@@ -2638,6 +2645,7 @@ fn run_desktop_with_application_service(
             commands::application_runtime_components_inspect,
             commands::application_extension_registry_fetch,
             commands::application_runtime_component_install,
+            commands::application_cancel_runtime_component_install,
             commands::application_runtime_component_uninstall,
             commands::application_plugins_status,
             commands::plugin_list,
@@ -2946,7 +2954,9 @@ fn run_desktop_with_application_service(
             compute_commands::compute_read_quicklook_data_url,
             compute_commands::compute_export_repro_script,
             compute_commands::compute_save_repro_script,
+            compute_commands::compute_export_lineage_bundle,
             code_runner_commands::code_runner_list_scripts,
+            code_runner_commands::code_runner_register_script,
             code_runner_commands::code_runner_get_script,
             code_runner_commands::code_runner_inspect_script,
             code_runner_commands::code_runner_inspect_inline_gee,
@@ -3087,6 +3097,7 @@ fn run_desktop_with_application_service(
             commands::shell_diagnostics_list,
             commands::shell_diagnostics_clear,
             commands::shell_diagnostics_upload,
+            diagnostics::shell_diagnostics_export_bundle,
             commands::shell_get_control_plane_status,
             commands::shell_refresh_control_plane,
             commands::shell_check_app_update,
@@ -3096,6 +3107,7 @@ fn run_desktop_with_application_service(
             transfer_engine_commands::transfer_engine_save_prefs,
             open_science_commands::open_science_search,
             open_science_commands::open_science_resolve_files,
+            open_science_commands::open_science_download_file_to_workspace,
             terrain_shading::generate_mdow_hillshade,
             qgis_interop::export_insar_qgis_project,
             commands::ui_smoke_status,
@@ -3127,7 +3139,13 @@ fn run_desktop_with_application_service(
             let _ = win.hide();
         }
     }
-    app.run(|_, _| {});
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            if let Some(acp_mgr) = app_handle.try_state::<acp_host::AcpSessionManager>() {
+                acp_mgr.shutdown_all();
+            }
+        }
+    });
     Ok(())
 }
 

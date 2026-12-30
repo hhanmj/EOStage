@@ -8,17 +8,21 @@ import type {
   AgentStreamEvent,
   AgentToolRoundStatus,
 } from "../../lib/generated/v3-contracts.ts";
-import type {
-  AcpAoiChangedEvent,
-  AcpHistorySessionRecord,
-  AcpMapLayerLoadEvent,
-  AcpPermissionOption,
-  AcpPermissionRequestEvent,
-  AcpQuestionAnswerDto,
-  AcpQuestionEvent,
-  AcpSearchUpdatedEvent,
-  AcpSessionUpdateEvent,
-  AcpToolCallContent,
+import {
+  EXTERNAL_MCP_HOST_SESSION_ID,
+  onAcpMapLayerLoad,
+  type AcpAoiChangedEvent,
+  type AcpEventListener,
+  type AcpHistorySessionRecord,
+  type AcpMapLayerLoadEvent,
+  type AcpPermissionOption,
+  type AcpPermissionRequestEvent,
+  type AcpQuestionAnswerDto,
+  type AcpQuestionEvent,
+  type AcpSearchUpdatedEvent,
+  type AcpSessionUpdateEvent,
+  type AcpToolCallContent,
+  type AcpUnlistenFn,
 } from "../../lib/acpClient.ts";
 
 export const EOSTAGE_MCP_SERVER_NAME = "eostage-rs" as const;
@@ -534,6 +538,230 @@ export function dispatchAcpMapLayerLoad(
       callbacks.onFocusBounds?.({ west, south, east, north, crs: "EPSG:4326" });
     }
   }
+}
+
+export interface AcpMapLayerVectorFallbackRecord {
+  id: string;
+  title: string;
+  sourceKind: "local_file";
+  localSubkind: "local_vector";
+  localPath: string | null;
+  renderKind: "vector_geojson";
+  renderSpec: {
+    renderKind: "vector_geojson";
+    data: { type: "FeatureCollection"; features: [] };
+  };
+  bbox: [number, number, number, number] | null;
+  visible: true;
+  opacity: number;
+  provenance: {
+    localPath: string;
+    toolName: "eostage_load_map_layer";
+  };
+}
+
+export interface AcpMapLayerLoadMessages {
+  rasterPreviewMissing?: string;
+  readFailed?: string;
+  bridgeUnavailable?: string;
+}
+
+export interface AcpMapLayerLoadDeps {
+  targetWorkspace: string;
+  isActive?: () => boolean;
+  hasInspectBridge: () => boolean;
+  inspectLocalGisFile: (
+    filePath: string,
+    options: { renderPreview: boolean },
+  ) => Promise<unknown>;
+  pushLocalGisResultToMapLayer: (
+    inspected: unknown,
+    workspace: string,
+  ) =>
+    | {
+        ok: true;
+        layer: {
+          id: string;
+          title: string;
+          bbox?: [number, number, number, number] | null;
+        };
+      }
+    | { ok: false; error?: string };
+  updateMapLayer: (
+    layerId: string,
+    patch: { title?: string; opacity?: number },
+    workspace: string,
+  ) => void;
+  registerVectorFallbackLayer: (
+    workspace: string,
+    layer: AcpMapLayerVectorFallbackRecord,
+    options: { autoZoom: boolean; placeOnTop: true },
+  ) => void;
+  onOpenMap?: () => void;
+  onFocusBounds?: (bounds: {
+    west: number;
+    south: number;
+    east: number;
+    north: number;
+    crs: string;
+  }) => void;
+  onError?: (message: string) => void;
+  formatError?: (err: unknown, fallback: string) => string;
+  getMessages?: () => AcpMapLayerLoadMessages;
+}
+
+/**
+ * Routes an incoming `acp:map-layer-load` event into the target workspace map
+ * via `inspectLocalGisFile` -> `pushLocalGisResultToMapLayer` (plus title/opacity
+ * patching and vector-only fallback registration), matching the in-app ACP
+ * map layer loading pipeline.
+ */
+export async function executeAcpMapLayerLoad(
+  ev: AcpMapLayerLoadEvent,
+  deps: AcpMapLayerLoadDeps,
+): Promise<void> {
+  if (deps.isActive && !deps.isActive()) return;
+  let asyncTask: Promise<void> | null = null;
+
+  dispatchAcpMapLayerLoad(ev, {
+    onOpenMap: deps.onOpenMap,
+    onFocusBounds: deps.onFocusBounds,
+    onMapLayerLoad: (payload) => {
+      const layer = payload.layer;
+      const rawBbox = layer.bbox;
+      const validBbox: [number, number, number, number] | undefined =
+        Array.isArray(rawBbox) &&
+        rawBbox.length >= 4 &&
+        rawBbox.slice(0, 4).every((n) => typeof n === "number" && Number.isFinite(n))
+          ? [rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]
+          : undefined;
+      const isVector = layer.layerKind === "vector";
+      const msgs = deps.getMessages?.();
+
+      const handleFallbackOrError = (reason?: string) => {
+        if (!isVector) {
+          deps.onError?.(
+            reason?.trim() ||
+              msgs?.rasterPreviewMissing ||
+              "Failed to render raster preview for map layer",
+          );
+          return;
+        }
+        deps.registerVectorFallbackLayer(
+          deps.targetWorkspace,
+          {
+            id: layer.layerId,
+            title: layer.title,
+            sourceKind: "local_file",
+            localSubkind: "local_vector",
+            localPath: layer.sourcePath || null,
+            renderKind: "vector_geojson",
+            renderSpec: {
+              renderKind: "vector_geojson",
+              data: { type: "FeatureCollection", features: [] },
+            },
+            bbox: validBbox ?? null,
+            visible: true,
+            opacity: typeof layer.opacity === "number" ? layer.opacity : 1,
+            provenance: {
+              localPath: layer.sourcePath,
+              toolName: "eostage_load_map_layer",
+            },
+          },
+          { autoZoom: Boolean(layer.flyTo), placeOnTop: true },
+        );
+      };
+
+      if (layer.sourcePath && deps.hasInspectBridge()) {
+        asyncTask = deps
+          .inspectLocalGisFile(layer.sourcePath, { renderPreview: true })
+          .then((inspected) => {
+            if (deps.isActive && !deps.isActive()) return;
+            const pushed = deps.pushLocalGisResultToMapLayer(
+              inspected,
+              deps.targetWorkspace,
+            );
+            if (pushed.ok) {
+              const layerPatch: { title?: string; opacity?: number } = {};
+              if (
+                layer.title &&
+                layer.title.trim() &&
+                layer.title.trim() !== pushed.layer.title
+              ) {
+                layerPatch.title = layer.title.trim();
+              }
+              if (
+                typeof layer.opacity === "number" &&
+                Number.isFinite(layer.opacity)
+              ) {
+                layerPatch.opacity = Math.max(0, Math.min(1, layer.opacity));
+              }
+              if (Object.keys(layerPatch).length > 0) {
+                deps.updateMapLayer(
+                  pushed.layer.id,
+                  layerPatch,
+                  deps.targetWorkspace,
+                );
+              }
+              if (layer.flyTo && !validBbox && pushed.layer.bbox) {
+                const [west, south, east, north] = pushed.layer.bbox;
+                if ([west, south, east, north].every(Number.isFinite)) {
+                  deps.onFocusBounds?.({
+                    west,
+                    south,
+                    east,
+                    north,
+                    crs: "EPSG:4326",
+                  });
+                }
+              }
+            } else {
+              handleFallbackOrError(pushed.error);
+            }
+          })
+          .catch((err) => {
+            if (deps.isActive && !deps.isActive()) return;
+            const fallback = msgs?.readFailed || "Failed to inspect local GIS file";
+            const formatted = deps.formatError
+              ? deps.formatError(err, fallback)
+              : err instanceof Error && err.message.trim()
+                ? err.message.trim()
+                : fallback;
+            handleFallbackOrError(formatted);
+          });
+      } else {
+        handleFallbackOrError(
+          msgs?.bridgeUnavailable || "Local GIS bridge is unavailable",
+        );
+      }
+    },
+  });
+
+  if (asyncTask) {
+    await asyncTask;
+  }
+}
+
+/**
+ * Installs the persistent workspace-level consumer for `acp:map-layer-load`
+ * events emitted by the external MCP host (`EXTERNAL_MCP_HOST_SESSION_ID`).
+ * Strictly scoped to `EXTERNAL_MCP_HOST_SESSION_ID` so active in-app ACP
+ * sessions bound in `DesktopAgentWorkbench` remain isolated with zero duplicate
+ * handling.
+ */
+export async function subscribeExternalMcpMapLayerLoad(
+  deps: AcpMapLayerLoadDeps,
+  options?: { listener?: AcpEventListener },
+): Promise<AcpUnlistenFn> {
+  return onAcpMapLayerLoad(
+    (ev) => {
+      void executeAcpMapLayerLoad(ev, deps);
+    },
+    {
+      sessionId: EXTERNAL_MCP_HOST_SESSION_ID,
+      listener: options?.listener,
+    },
+  );
 }
 
 export const ACP_MAX_QUESTION_FREE_TEXT_BYTES = 8 * 1024;

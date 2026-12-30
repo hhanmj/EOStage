@@ -44,6 +44,7 @@ export const errors: Messages["errors"] = {
     ACP_PERMISSION_RESPOND_FAILED: "Failed to send permission decision to the local ACP agent",
     ACP_SESSION_CLOSE_FAILED: "Failed to close the local ACP agent session",
     ACP_INSTALL_FAILED: "Failed to install local ACP adapter. Check network connectivity or npm permissions and retry",
+    ACP_NODE_RUNTIME_MISSING: "Node.js / npm runtime not found. Install Node.js LTS (nodejs.org) or run conda install -c conda-forge nodejs, then click Rescan",
     ACP_SESSION_SET_MODEL_FAILED: "Failed to switch the local ACP session model",
     ACP_QUESTION_RESPOND_FAILED: "Failed to send the question response to the local ACP agent",
     ACP_HISTORY_FAILED: "Failed to access local ACP session history",
@@ -120,6 +121,10 @@ export const errors: Messages["errors"] = {
     CATALOGUE_PROFILE_UNAVAILABLE: "The data source configuration is incomplete. Update EOStage and try again.",
     CATALOGUE_QUERY_INVALID: "The search conditions are invalid. Check the time range, AOI and dataset filters, then try again.",
     CATALOGUE_FILTER_INVALID: "The filters are invalid. Check the filters this dataset supports, then try again.",
+    LICSAR_JASMIN_UNAVAILABLE: "Unable to reach the COMET-LiCSAR (JASMIN) upstream catalogue. Check the system or manual proxy setting for COMET-LiCSAR in Settings and try again.",
+    LICSAR_UPSTREAM_NOT_FOUND: "The COMET-LiCSAR (JASMIN) upstream archive has no published directory or matching products for the requested track, frame, or date range. Adjust the study area, track, or date range and try again.",
+    LICSAR_UPSTREAM_TIMEOUT: "COMET-LiCSAR (JASMIN / CMR) search timed out. Check the system or manual proxy setting for COMET-LiCSAR in Settings and try again.",
+    LICSAR_TRACK_DISCOVERY_FAILED: "Unable to discover Sentinel-1 relative orbit tracks for this AOI from NASA ASF CMR. Check your network or proxy settings and try again.",
     CATALOGUE_FILTER_UNSUPPORTED: "This dataset does not support the selected filters. Adjust the filters and try again.",
     CATALOGUE_HTTP_CLIENT_FAILURE: "The catalogue service rejected the search request. Check the filters or reload the AOI, then try again.",
     CATALOGUE_HTTP_SERVER_FAILURE: "The catalogue service is temporarily unavailable. Try again later.",
@@ -386,6 +391,9 @@ export const errors: Messages["errors"] = {
       unsupported_repository: "Automatic file manifest resolution is not supported for this DOI or dataset link yet (currently supports Zenodo and Figshare).",
       blocked_url: "The Open Science endpoint or file link failed the safety check, so the request was stopped safely.",
       upstream_error: "The Open Science upstream service is temporarily unavailable or returned an unexpected response. Check your network or proxy settings and try again later.",
+    },
+    acp: {
+      node_runtime_missing: "Node.js / npm runtime not found. Install Node.js LTS (nodejs.org) or run conda install -c conda-forge nodejs, then click Rescan.",
     },
   },
 };

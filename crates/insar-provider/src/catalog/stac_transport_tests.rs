@@ -694,27 +694,37 @@ fn exhausted_empty_response_is_success_not_unknown_failure() {
 }
 
 #[test]
-fn later_page_failure_never_returns_partial_success_or_retries() {
+fn later_page_failure_never_returns_partial_success_after_bounded_retries() {
     let mut bad = Reply::json(json!({"secret":"synthetic-response-marker"}));
     bad.status = 503;
-    let server = Server::new(vec![Reply::json(page(&["a"], Some(get_next("2")))), bad]);
+    let mut bad2 = Reply::json(json!({"secret":"synthetic-response-marker"}));
+    bad2.status = 503;
+    let mut bad3 = Reply::json(json!({"secret":"synthetic-response-marker"}));
+    bad3.status = 503;
+    let server = Server::new(vec![
+        Reply::json(page(&["a"], Some(get_next("2")))),
+        bad,
+        bad2,
+        bad3,
+    ]);
     let e = client(&server)
         .search(&query(Some(2)), &|| false)
         .unwrap_err();
     assert_eq!(e.code, "STAC_SERVER_ERROR");
-    assert_eq!(server.count(), 2);
+    assert_eq!(server.count(), 4);
     assert!(!format!("{e:?}").contains("synthetic-response-marker"));
 }
 
 #[test]
-fn status_classes_do_not_probe_credentials_retry_or_follow_redirects() {
+fn non_retryable_status_classes_never_retry_and_transient_statuses_are_bounded() {
+    // Non-retryable statuses must fail immediately on attempt 1 without following redirects.
     for (status, code) in [
         (302, "STAC_REDIRECT_REJECTED"),
+        (400, "STAC_HTTP_ERROR"),
         (401, "STAC_ACCESS_DENIED"),
         (403, "STAC_ACCESS_DENIED"),
-        (429, "STAC_RATE_LIMITED"),
-        (500, "STAC_SERVER_ERROR"),
         (404, "STAC_ITEM_NOT_FOUND"),
+        (422, "STAC_HTTP_ERROR"),
     ] {
         let mut p = Reply::json(json!({"password":"synthetic-never-log"}));
         p.status = status;
@@ -730,6 +740,78 @@ fn status_classes_do_not_probe_credentials_retry_or_follow_redirects() {
         assert_eq!(s.count(), 1);
         assert!(!format!("{e:?}").contains("synthetic-never-log"));
     }
+
+    // Transient statuses (429 / 500) retry up to 3 bounded attempts then fail closed.
+    for (status, code) in [(429, "STAC_RATE_LIMITED"), (500, "STAC_SERVER_ERROR")] {
+        let replies: Vec<Reply> = (0..3)
+            .map(|_| {
+                let mut p = Reply::json(json!({"password":"synthetic-never-log"}));
+                p.status = status;
+                p.headers.push(("Retry-After".into(), "0".into()));
+                p
+            })
+            .collect();
+        let s = Server::new(replies);
+        let e = client(&s).search(&query(None), &|| false).unwrap_err();
+        assert_eq!(e.code, code);
+        assert_eq!(s.count(), 3);
+        assert!(!format!("{e:?}").contains("synthetic-never-log"));
+    }
+}
+
+#[test]
+fn transient_http_statuses_recover_with_retry_after_and_cancel_honors_backoff() {
+    // 429 with Retry-After: 0 followed by 503 with Retry-After: 0 then 200 succeeds on attempt 3.
+    let mut r429 = Reply::json(json!({"message":"rate limited"}));
+    r429.status = 429;
+    r429.headers.push(("Retry-After".into(), "0".into()));
+
+    let mut r503 = Reply::json(json!({"message":"upstream busy"}));
+    r503.status = 503;
+    r503.headers.push(("Retry-After".into(), "0".into()));
+
+    let server = Server::new(vec![
+        r429,
+        r503,
+        Reply::json(page(&["recovered-item"], None)),
+    ]);
+    let res = client(&server).search(&query(Some(1)), &|| false).unwrap();
+    assert_eq!(server.count(), 3);
+    assert_eq!(res.products.len(), 1);
+    assert_eq!(res.products[0].product_id, "recovered-item");
+
+    // 408 Request Timeout recovers cleanly on retry.
+    let mut r408 = Reply::json(json!({"message":"request timeout"}));
+    r408.status = 408;
+    r408.headers.push(("Retry-After".into(), "0".into()));
+    let s408 = Server::new(vec![r408, Reply::json(page(&["ok-after-408"], None))]);
+    let res408 = client(&s408).search(&query(Some(1)), &|| false).unwrap();
+    assert_eq!(s408.count(), 2);
+    assert_eq!(res408.products[0].product_id, "ok-after-408");
+
+    // Cancellation during Retry-After backoff aborts immediately without waiting full Retry-After.
+    let mut r429_wait = Reply::json(json!({"message":"slow down"}));
+    r429_wait.status = 429;
+    r429_wait.headers.push(("Retry-After".into(), "5".into()));
+    let s_cancel = Server::new(vec![r429_wait, Reply::json(page(&["never-reached"], None))]);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel_flag);
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        cancel_trigger.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let err = client(&s_cancel)
+        .search(&query(Some(1)), &|| cancel_flag.load(Ordering::SeqCst))
+        .unwrap_err();
+    let _ = canceller.join();
+    assert_eq!(err.code, "STAC_SEARCH_CANCELLED");
+    assert_eq!(s_cancel.count(), 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancellation during Retry-After sleep must abort promptly, elapsed={:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

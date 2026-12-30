@@ -4,6 +4,7 @@ import test from "node:test";
 import React from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { CatalogResultRow, ProductName } from "./CatalogResultRow";
+import { splitMiddleEllipsis } from "../ui/MiddleTruncateText";
 import {
   canonicalAgentDatasetShortName,
   detectNisarSceneReleaseTier,
@@ -856,4 +857,195 @@ test("SWOT Raster opens non-georeferenced chart lightbox and hides map pin toggl
   assert.equal(noBrowseView.queryByTestId("thumbnail-swot-vector-placeholder"), null);
   assert.equal(noBrowseView.queryByTestId("row-swot-chart-preview"), null);
   assert.equal(noBrowseView.getByTestId("row-swot-scale-badge").textContent, "128km 瓦片");
+});
+
+test("COMET-LiCSAR multi-pair interferogram cards render distinct Frame ID + pair dates + clean suffix and preserve raw filename tooltip", () => {
+  const chengduPairs: Array<{
+    sceneId: string;
+    fileName: string;
+    frameId: string;
+    pair: string;
+    track: number;
+    orbitDir: "ASCENDING" | "DESCENDING";
+    productType: string;
+    nativeProductType: string;
+    expectedTitle: string;
+    expectedPairDates: string;
+    expectedDirRegex: RegExp;
+    expectedPath: string;
+    expectedSuffix: string;
+  }> = [
+    {
+      sceneId: "LiCSAR_062D_05831_131313_20240606_20240712_unw",
+      fileName: "LiCSAR_062D_05831_131313_bb772b242895c9528d2b8f1a6c_20240606_20240712.geo.unw.tif",
+      frameId: "062D_05831_131313",
+      pair: "20240606_20240712",
+      track: 62,
+      orbitDir: "DESCENDING",
+      productType: "解缠相位",
+      nativeProductType: "GEOCODED_UNW_GEOTIFF",
+      expectedTitle: "062D_05831_131313",
+      expectedSuffix: "unw.tif",
+      expectedPairDates: "2024-06-06 → 2024-07-12",
+      expectedDirRegex: /降轨|Descending/,
+      expectedPath: "Path 62",
+    },
+    {
+      sceneId: "LiCSAR_062D_05831_131313_20240618_20240712_unw",
+      fileName: "LiCSAR_062D_05831_131313_bb772b242895c9528d2b8f1a6c_20240618_20240712.geo.unw.tif",
+      frameId: "062D_05831_131313",
+      pair: "20240618_20240712",
+      track: 62,
+      orbitDir: "DESCENDING",
+      productType: "解缠相位",
+      nativeProductType: "GEOCODED_UNW_GEOTIFF",
+      expectedTitle: "062D_05831_131313",
+      expectedSuffix: "unw.tif",
+      expectedPairDates: "2024-06-18 → 2024-07-12",
+      expectedDirRegex: /降轨|Descending/,
+      expectedPath: "Path 62",
+    },
+    {
+      sceneId: "LiCSAR_062D_06031_131313_20240630_20240712_cc",
+      fileName: "LiCSAR_062D_06031_131313_bb772b242895c9528d2b8f1a6c_20240630_20240712.geo.cc.tif",
+      frameId: "062D_06031_131313",
+      pair: "20240630_20240712",
+      track: 62,
+      orbitDir: "DESCENDING",
+      productType: "相干图",
+      nativeProductType: "GEOCODED_COHERENCE_GEOTIFF",
+      expectedTitle: "062D_06031_131313",
+      expectedSuffix: "cc.tif",
+      expectedPairDates: "2024-06-30 → 2024-07-12",
+      expectedDirRegex: /降轨|Descending/,
+      expectedPath: "Path 62",
+    },
+    {
+      sceneId: "LiCSAR_128A_05969_131313_20240618_20240630_diff_pha",
+      fileName: "LiCSAR_128A_05969_131313_bb772b242895c9528d2b8f1a6c_20240618_20240630.geo.diff_pha.tif",
+      frameId: "128A_05969_131313",
+      pair: "20240618_20240630",
+      track: 128,
+      orbitDir: "ASCENDING",
+      productType: "缠绕相位",
+      nativeProductType: "GEOCODED_WRAPPED_PHA_GEOTIFF",
+      expectedTitle: "128A_05969_131313",
+      expectedSuffix: "diff_pha.tif",
+      expectedPairDates: "2024-06-18 → 2024-06-30",
+      expectedDirRegex: /升轨|Ascending/,
+      expectedPath: "Path 128",
+    },
+  ];
+
+  const renderedSignatures = new Set<string>();
+  for (const item of chengduPairs) {
+    const row: SceneRow = {
+      scene_id: item.sceneId,
+      file_name: item.fileName,
+      dataset: "science.comet.licsar.v1",
+      platform: "Sentinel-1",
+      product_type: item.productType,
+      beam_mode: "IW",
+      polarization: "",
+      acquisition_datetime: "2024-07-12T00:00:00Z",
+      absolute_orbit: null,
+      relative_orbit: item.track,
+      path: item.track,
+      frame: null,
+      orbit_direction: item.orbitDir,
+      has_url: true,
+      native_metadata: {
+        id: item.sceneId,
+        title: item.fileName,
+        frame_id: item.frameId,
+        pair: item.pair,
+        track: item.track,
+        flight_direction: item.orbitDir,
+        product_type: item.nativeProductType,
+      },
+    };
+    const view = render(<CatalogResultRow scene={row} family="sar" />);
+    const nameEl = view.getByTestId("product-name");
+    assert.equal(nameEl.textContent, item.expectedTitle);
+    assert.equal(nameEl.getAttribute("title"), item.fileName);
+    assert.equal(nameEl.textContent?.includes("bb772b242895c9528d2b8f1a6c"), false);
+    assert.equal(nameEl.textContent?.includes("eo.cc.tif"), false);
+    assert.equal(nameEl.textContent?.includes(" .unw.tif"), false);
+
+    const primaryMeta = view.getByTestId("row-meta-sar-primary").textContent ?? "";
+    assert.ok(primaryMeta.includes(item.expectedPairDates), `expected pair dates ${item.expectedPairDates}, got ${primaryMeta}`);
+    assert.match(primaryMeta, item.expectedDirRegex);
+    assert.ok(primaryMeta.includes(item.expectedPath), `expected ${item.expectedPath}, got ${primaryMeta}`);
+    assert.equal(primaryMeta.includes("00:00 UTC"), false);
+
+    const secondaryMeta = view.getByTestId("row-meta-sar-secondary").textContent ?? "";
+    assert.ok(secondaryMeta.includes(item.expectedSuffix), `expected suffix ${item.expectedSuffix}, got ${secondaryMeta}`);
+
+    renderedSignatures.add(`${nameEl.textContent}|${primaryMeta}|${secondaryMeta}`);
+    cleanup();
+  }
+  assert.equal(renderedSignatures.size, chengduPairs.length, "all four Chengdu LiCSAR cards must be visually distinct");
+});
+
+test("COMET-LiCSAR frame-level DEM (.geo.hgt.tif) renders Frame ID + hgt.tif + DEM without bogus dates", () => {
+  const rawDemFile = "LiCSAR_062D_05831_131313_bb772b242895c9528d2b8f1a6c_062D_05831_131313.geo.hgt.tif";
+  const demScene: SceneRow = {
+    scene_id: "LiCSAR_062D_05831_131313",
+    file_name: rawDemFile,
+    dataset: "comet_licsar",
+    platform: "Sentinel-1",
+    product_type: "DEM",
+    beam_mode: "IW",
+    polarization: "",
+    acquisition_datetime: "2024-07-12T00:00:00Z",
+    absolute_orbit: null,
+    relative_orbit: 62,
+    path: 62,
+    frame: null,
+    orbit_direction: "DESCENDING",
+    has_url: true,
+    native_metadata: {
+      id: "LiCSAR_062D_05831_131313",
+      title: rawDemFile,
+      frame_id: "062D_05831_131313",
+      pair: null,
+      track: 62,
+      flight_direction: "DESCENDING",
+      product_type: "GEOCODED_HGT_GEOTIFF",
+    },
+  };
+  const view = render(<CatalogResultRow scene={demScene} family="sar" />);
+  const nameEl = view.getByTestId("product-name");
+  assert.equal(nameEl.textContent, "062D_05831_131313");
+  assert.equal(nameEl.getAttribute("title"), rawDemFile);
+
+  const primaryMeta = view.getByTestId("row-meta-sar-primary").textContent ?? "";
+  assert.equal(primaryMeta.includes("2024-07-12"), false, "frame DEM must not display synthetic search end date");
+  assert.equal(primaryMeta.includes("→"), false, "frame DEM must not display bogus pair arrow");
+  assert.match(primaryMeta, /降轨|Descending/);
+  assert.ok(primaryMeta.includes("Path 62"));
+
+  const secondaryMeta = view.getByTestId("row-meta-sar-secondary").textContent ?? "";
+  assert.ok(secondaryMeta.includes("DEM"));
+  assert.ok(secondaryMeta.includes("hgt.tif"));
+});
+
+test("splitMiddleEllipsis preserves .geo.*.tif compound extensions with zero stray boundary whitespace", () => {
+  const rawNames = [
+    { name: "LiCSAR_062D_05831_131313_bb772b242895c9528d2b8f1a6c_20240606_20240712.geo.cc.tif", ext: ".geo.cc.tif" },
+    { name: "LiCSAR_062D_05831_131313_bb772b242895c9528d2b8f1a6c_20240606_20240712.geo.unw.tif", ext: ".geo.unw.tif" },
+    { name: "LiCSAR_062D_05831_131313_bb772b242895c9528d2b8f1a6c_20240606_20240712.geo.diff_pha.tif", ext: ".geo.diff_pha.tif" },
+    { name: "LiCSAR_062D_05831_131313_bb772b242895c9528d2b8f1a6c_062D_05831_131313.geo.hgt.tif", ext: ".geo.hgt.tif" },
+  ];
+  for (const { name, ext } of rawNames) {
+    const [head, tail] = splitMiddleEllipsis(name, 12);
+    assert.equal(head + tail, name);
+    assert.equal(tail, ext);
+    assert.equal(/^\s/.test(tail), false, "tail must never start with whitespace");
+    assert.equal(/\s$/.test(head), false, "head must never end with whitespace");
+  }
+  const [titleHead, titleTail] = splitMiddleEllipsis("062D_05831_131313 · diff_pha.tif", 12);
+  assert.equal(titleHead + titleTail, "062D_05831_131313 · diff_pha.tif");
+  assert.equal(/^\s/.test(titleTail), false);
+  assert.equal(/\s$/.test(titleHead), false);
 });
