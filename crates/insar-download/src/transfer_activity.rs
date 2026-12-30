@@ -13,6 +13,10 @@ pub struct TaskTransferSample {
     pub active_millis: u64,
     pub active_count: u32,
     pub bytes_per_second: f64,
+    /// True only while an active worker explicitly reports local
+    /// post-processing (e.g. DEM geoid/SARscape conversion or antimeridian
+    /// window merge). Cleared on body transfer start and on task close.
+    pub post_processing: bool,
 }
 
 impl Default for TaskTransferSample {
@@ -22,6 +26,7 @@ impl Default for TaskTransferSample {
             active_millis: 0,
             active_count: 0,
             bytes_per_second: 0.0,
+            post_processing: false,
         }
     }
 }
@@ -79,6 +84,7 @@ struct TaskActivityState {
     accumulated: Duration,
     last_observed_at: Option<Instant>,
     recent_stalls: VecDeque<Instant>,
+    post_processing: bool,
 }
 
 #[derive(Debug, Default)]
@@ -173,6 +179,7 @@ impl TaskTransferActivityRegistry {
             .lock()
             .map_err(|_| TransferActivityError::LockPoisoned)?;
         let state = tasks.entry(task_id.to_owned()).or_default();
+        state.post_processing = false;
         let now = observe_task_time(state, now);
         let member = TransferMember {
             item_id: item_id.to_owned(),
@@ -397,6 +404,39 @@ impl TaskTransferActivityRegistry {
         Ok(u32::try_from(state.recent_stalls.len()).unwrap_or(u32::MAX))
     }
 
+    pub fn set_post_processing(
+        &self,
+        task_id: &str,
+        active: bool,
+    ) -> Result<(), TransferActivityError> {
+        if task_id.trim().is_empty() {
+            return Err(TransferActivityError::EmptyIdentifier);
+        }
+        let mut tasks = self
+            .tasks
+            .lock()
+            .map_err(|_| TransferActivityError::LockPoisoned)?;
+        if active {
+            let state = tasks.entry(task_id.to_owned()).or_default();
+            state.post_processing = true;
+        } else if let Some(state) = tasks.get_mut(task_id) {
+            state.post_processing = false;
+        }
+        Ok(())
+    }
+
+    pub fn is_post_processing(&self, task_id: &str) -> bool {
+        if task_id.trim().is_empty() {
+            return false;
+        }
+        let Ok(tasks) = self.tasks.lock() else {
+            return false;
+        };
+        tasks
+            .get(task_id)
+            .is_some_and(|state| state.post_processing)
+    }
+
     pub fn close_task(
         &self,
         task_id: &str,
@@ -413,6 +453,7 @@ impl TaskTransferActivityRegistry {
             return Ok(TaskTransferSample::default());
         };
         let now = observe_task_time(state, now);
+        state.post_processing = false;
         state.recent_stalls.clear();
         if !state.active.is_empty() {
             close_interval(state, now)?;
@@ -511,6 +552,7 @@ fn task_sample(
         active_millis,
         active_count,
         bytes_per_second,
+        post_processing: state.post_processing,
     })
 }
 

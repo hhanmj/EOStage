@@ -8,6 +8,7 @@ import {
   OctagonX,
   PanelLeft,
   PanelRight,
+  SlidersHorizontal,
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
@@ -24,8 +25,6 @@ import {
   Loader2,
   AlertCircle,
   Search,
-  Folder,
-  FolderPlus,
 } from "lucide-react";
 import { InsarFringesIcon } from "@/components/icons/InsarIcons";
 import { cn } from "@/lib/utils";
@@ -235,11 +234,11 @@ export function DesktopTitlebar({
   onStartNewChat,
   onOpenDataCatalog,
   onOpenCommandPalette,
-  workspaces,
-  activeWorkspaceId = null,
-  activeWorkspaceName = null,
-  onSelectWorkspace,
-  onCreateWorkspace,
+  workspaces: _deprecatedWorkspaces,
+  activeWorkspaceId: _deprecatedActiveWorkspaceId = null,
+  activeWorkspaceName: _deprecatedActiveWorkspaceName = null,
+  onSelectWorkspace: _deprecatedOnSelectWorkspace,
+  onCreateWorkspace: _deprecatedOnCreateWorkspace,
   aoiSummary,
   onOpenAoiModal,
   onClearAoi,
@@ -374,6 +373,21 @@ export function DesktopTitlebar({
     [downloadTasks]
   );
 
+  const derivedActiveDownloadCount = useMemo(
+    () =>
+      groupedDownloadTasks.filter((group) => {
+        const status = effectiveGroupStatus(group);
+        return status === "running" || status === "queued";
+      }).length,
+    [groupedDownloadTasks]
+  );
+
+  const resolvedActiveDownloadCount = useMemo(() => {
+    if (groupedDownloadTasks.length === 0) return 0;
+    const safeProp = Number.isFinite(activeDownloadCount) ? Math.max(0, Math.floor(activeDownloadCount)) : 0;
+    return Math.min(safeProp, derivedActiveDownloadCount);
+  }, [activeDownloadCount, derivedActiveDownloadCount, groupedDownloadTasks.length]);
+
   const previewTasks = useMemo(() => {
     const priority = (s: ApplicationTask["status"]) =>
       s === "running" ? 0 : s === "queued" ? 1 : s === "paused" ? 2 : s === "failed" ? 3 : 4;
@@ -383,7 +397,7 @@ export function DesktopTitlebar({
   }, [groupedDownloadTasks]);
 
   const showDownloadTrigger = Boolean(
-    onOpenDownloadCenter || onOpenDownloadDrawer || activeDownloadCount > 0 || groupedDownloadTasks.length > 0
+    onOpenDownloadCenter || onOpenDownloadDrawer || resolvedActiveDownloadCount > 0 || groupedDownloadTasks.length > 0
   );
 
   const lastTitlebarMaximizeAtRef = useRef<number>(0);
@@ -518,8 +532,6 @@ export function DesktopTitlebar({
       );
     }
   };
-  const trimmedWorkspaceName = activeWorkspaceName?.trim() || "";
-  const hasWorkspaceList = Boolean((workspaces && workspaces.length > 0) || onCreateWorkspace);
 
   return (
     <header
@@ -672,7 +684,7 @@ export function DesktopTitlebar({
                   : "text-[#52525b] hover:bg-black/[0.05] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
               )}
             >
-              <PanelLeft className="h-[15px] w-[15px] stroke-[1.75]" />
+              <SlidersHorizontal className="h-[15px] w-[15px] stroke-[1.75]" />
             </button>
           </>
         )}
@@ -924,20 +936,20 @@ export function DesktopTitlebar({
                 setDownloadPopoverOpen((prev) => !prev);
               }}
               title={
-                activeDownloadCount > 0
-                  ? t("shell.titlebar.downloadTriggerActiveTooltip", { active: activeDownloadCount })
+                resolvedActiveDownloadCount > 0
+                  ? t("shell.titlebar.downloadTriggerActiveTooltip", { active: resolvedActiveDownloadCount })
                   : t("shell.titlebar.downloadTriggerIdleTooltip", { total: groupedDownloadTasks.length })
               }
               className={cn(
                 "flex h-[23px] items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors cursor-pointer",
-                activeDownloadCount > 0
+                resolvedActiveDownloadCount > 0
                   ? "border border-transparent bg-[#ebf3ff] text-[#2563eb] hover:bg-[#dbeafe] dark:bg-[#172554]/50 dark:text-[#60a5fa]"
                   : "border border-black/[0.075] bg-white/92 shadow-[0_1px_2px_rgba(0,0,0,0.03)] text-[#52525b] hover:bg-white hover:text-[#18181b] dark:border-white/[0.08] dark:bg-[#1e1f24]/90 dark:text-[#a1a1aa] dark:hover:text-white"
               )}
             >
-              <Download className={cn("h-3 w-3 shrink-0", activeDownloadCount > 0 && "animate-bounce")} />
+              <Download className={cn("h-3 w-3 shrink-0", resolvedActiveDownloadCount > 0 && "animate-bounce")} />
               <span className="font-mono tabular-nums min-w-[2ch] text-center">
-                {activeDownloadCount > 0 ? activeDownloadCount : groupedDownloadTasks.length}
+                {resolvedActiveDownloadCount > 0 ? resolvedActiveDownloadCount : groupedDownloadTasks.length}
               </span>
             </button>
 
@@ -959,12 +971,12 @@ export function DesktopTitlebar({
                   <div className="flex items-center gap-2">
                     <h3 className="text-xs font-semibold">{t("shell.titlebar.downloadPopoverTitle")}</h3>
                     <span className="rounded-full bg-sp-hover px-1.5 py-0.2 font-mono text-xs text-sp-text-muted">
-                      {activeDownloadCount > 0
-                        ? t("shell.titlebar.downloadPopoverActiveCount", { active: activeDownloadCount, total: groupedDownloadTasks.length })
+                      {resolvedActiveDownloadCount > 0
+                        ? t("shell.titlebar.downloadPopoverActiveCount", { active: resolvedActiveDownloadCount, total: groupedDownloadTasks.length })
                         : t("shell.titlebar.downloadPopoverTotalCount", { total: groupedDownloadTasks.length })}
                     </span>
                   </div>
-                  <p className="text-xs text-[#71717a] mt-0.5 dark:text-[#a1a1aa]">
+                  <p className="text-xs text-pretty text-[#71717a] mt-0.5 dark:text-[#a1a1aa]">
                     {t("shell.titlebar.downloadPopoverSubtitle")}
                   </p>
                 </div>
@@ -1182,7 +1194,7 @@ export function DesktopTitlebar({
           </button>
         )}
 
-        {/* 4. Right-Side Workspace Switcher (Spring Dropdown with Stretchy Highlight, Slot Roll-Up & Draw Tick) */}
+        {/* 4. Right-Side View Switcher (Project = Workspace management lives strictly in left sidebar Projects) */}
         <div ref={workspaceMenuRef} className="relative flex items-center">
           <button
             ref={workspaceTriggerRef}
@@ -1195,13 +1207,13 @@ export function DesktopTitlebar({
               setPopoverOpen(false);
               setWorkspaceMenuOpen((prev) => !prev);
             }}
-            title={trimmedWorkspaceName || t("shell.titlebar.switchWorkspaceTooltip")}
+            title={t("shell.titlebar.switchViewTooltip")}
             className="flex h-[24px] max-w-[160px] min-w-0 shrink-0 items-center gap-1.5 rounded-[7px] border border-black/[0.075] bg-white/92 shadow-[0_1px_2px_rgba(0,0,0,0.03)] px-2 text-[12px] font-medium text-[#18181b] transition-colors hover:bg-white cursor-pointer focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-black/20 dark:border-white/[0.08] dark:bg-[#1e1f24]/90 dark:text-[#f4f4f5] dark:hover:bg-[#27272a] dark:focus-visible:ring-white/25"
           >
             <SpringSlotTriggerValue
-              routeKey={trimmedWorkspaceName ? `ws:${activeWorkspaceId ?? trimmedWorkspaceName}` : currentRouteKey}
-              icon={trimmedWorkspaceName ? Folder : CurrentRouteIcon}
-              label={trimmedWorkspaceName || t(currentMeta.labelKey)}
+              routeKey={currentRouteKey}
+              icon={CurrentRouteIcon}
+              label={t(currentMeta.labelKey)}
             />
             <SpringChevron open={workspaceMenuOpen} className="h-3 w-3 shrink-0 text-[#71717a]" />
           </button>
@@ -1210,7 +1222,7 @@ export function DesktopTitlebar({
             open={workspaceMenuOpen}
             onPresentChange={setWsSurfacePresent}
             role="menu"
-            aria-label={t("shell.titlebar.workspaceMenuAria")}
+            aria-label={t("shell.titlebar.viewMenuAria")}
             data-testid="titlebar-workspace-menu"
             data-no-drag="true"
             className="origin-top-right absolute top-full right-0 z-50 mt-1.5 w-56 rounded-[12px] bg-sp-elevated shadow-sp-overlay ring-1 ring-black/[0.06] dark:ring-white/[0.08]"
@@ -1227,70 +1239,6 @@ export function DesktopTitlebar({
                 aria-hidden="true"
                 className="sp-spring-dropdown-hl pointer-events-none absolute top-0 left-0 z-0 rounded-[7px] bg-sp-hover opacity-0"
               />
-
-              {hasWorkspaceList && (
-                <>
-                  <div className="relative z-10 px-2.5 pt-1 pb-0.5 text-xs font-medium text-sp-text-muted">
-                    {t("shell.titlebar.workspaceSectionLabel")}
-                  </div>
-                  <div
-                    data-testid="titlebar-workspace-list"
-                    className="max-h-[260px] overflow-y-auto flex flex-col gap-0.5"
-                  >
-                  {(workspaces ?? []).map((ws) => {
-                    const isActiveWs = ws.workspace_id === activeWorkspaceId;
-                    return (
-                      <button
-                        key={ws.workspace_id}
-                        type="button"
-                        role="menuitem"
-                        data-testid={`titlebar-ws-item-${ws.workspace_id}`}
-                        data-spring-item=""
-                        onMouseEnter={(e) => wsHighlight.activateElement(e.currentTarget)}
-                        onFocus={(e) => wsHighlight.activateElement(e.currentTarget)}
-                        onClick={() => {
-                          onSelectWorkspace?.(ws.workspace_id);
-                          setWorkspaceMenuOpen(false);
-                        }}
-                        className="relative z-10 flex w-full items-center justify-between whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[#18181b] cursor-pointer outline-none dark:text-[#f4f4f5]"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <Folder className="h-3.5 w-3.5 shrink-0 text-[#52525b] dark:text-[#a1a1aa]" />
-                          <span className="truncate">{ws.name}</span>
-                        </span>
-                        {isActiveWs && (
-                          <span className="ml-2 shrink-0 text-xs text-sp-text-muted">
-                            {t("shell.titlebar.currentWorkspaceBadge")}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                  </div>
-                  {onCreateWorkspace && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      data-testid="titlebar-create-workspace-btn"
-                      data-spring-item=""
-                      onMouseEnter={(e) => wsHighlight.activateElement(e.currentTarget)}
-                      onFocus={(e) => wsHighlight.activateElement(e.currentTarget)}
-                      onClick={() => {
-                        onCreateWorkspace();
-                        setWorkspaceMenuOpen(false);
-                      }}
-                      className="relative z-10 flex w-full items-center gap-2 whitespace-nowrap rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[#18181b] cursor-pointer outline-none dark:text-[#f4f4f5]"
-                    >
-                      <FolderPlus className="h-3.5 w-3.5 text-[#52525b] dark:text-[#a1a1aa]" />
-                      <span>{t("shell.titlebar.createWorkspace")}</span>
-                    </button>
-                  )}
-                  <div className="relative z-10 my-1 h-px bg-sp-divider" />
-                  <div className="relative z-10 px-2.5 pt-0.5 pb-0.5 text-xs font-medium text-sp-text-muted">
-                    {t("shell.titlebar.viewsSectionLabel")}
-                  </div>
-                </>
-              )}
 
               <button
                 type="button"
@@ -1368,7 +1316,7 @@ export function DesktopTitlebar({
                 </span>
               </button>
 
-              {(["history"] as const).map((routeKey) => {
+              {(["history", "plugins", "insar"] as const).map((routeKey) => {
                 const item = ROUTE_META[routeKey];
                 const Icon = item.icon;
                 const isCurrent = currentRouteKey === routeKey;
@@ -1378,6 +1326,7 @@ export function DesktopTitlebar({
                     type="button"
                     role="menuitem"
                     aria-current={isCurrent ? "page" : undefined}
+                    data-testid={`titlebar-menu-route-${routeKey}`}
                     data-spring-item=""
                     onMouseEnter={(e) => wsHighlight.activateElement(e.currentTarget)}
                     onFocus={(e) => wsHighlight.activateElement(e.currentTarget)}

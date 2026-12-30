@@ -369,6 +369,7 @@ export type TaskOverviewActiveProgress = {
   transferring: number;
   idle: number;
   waiting: number;
+  post_processing?: boolean;
 };
 
 export type TaskOverviewFailureCode = {
@@ -1693,6 +1694,7 @@ export type AgentQuestionOption = {
   label_zh: string;
   value: string;
   recommended?: boolean;
+  description_zh?: string | null;
 };
 
 export type AgentQuestionStatus = "waiting" | "answered" | "dismissed" | "superseded" | "cancelled";

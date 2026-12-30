@@ -18,7 +18,7 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
-  CornerUpRight,
+  ExternalLink,
   History,
   Maximize2,
   Minimize2,
@@ -1293,30 +1293,19 @@ export function InsarAssistantDrawer({
           : "w-[360px] xl:w-[400px] max-w-[min(400px,calc(100%-120px))]",
       )}
     >
-      {/* 顶栏：标题 + 步骤徽标 + 临时态 + 工具按钮 */}
+      {/* 顶栏：标题 + 紧凑图标工具栏 */}
       <div
         data-testid="insar-assistant-header"
-        className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-sp-line bg-sp-surface px-2.5 select-none"
+        className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-sp-line bg-sp-surface px-2.5 select-none"
       >
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <Bot className="h-3.5 w-3.5 text-sp-accent shrink-0" strokeWidth={1.75} />
-          <span className="truncate text-xs font-semibold text-sp-text">
+          <span
+            data-testid="insar-assistant-title"
+            className="whitespace-nowrap text-xs font-semibold text-sp-text"
+          >
             {t("panels.hyp3.insarAssistantTitle")}
           </span>
-          <span
-            data-testid="insar-assistant-step-badge"
-            className="shrink-0 rounded-sp-xs border border-sp-line bg-sp-surface-muted px-1.5 py-0.5 font-mono text-xs font-medium text-sp-text-secondary"
-          >
-            {stepBadge}
-          </span>
-          {sessionId && isEphemeral && (
-            <span
-              data-testid="insar-assistant-ephemeral-badge"
-              className="shrink-0 rounded-sp-xs border border-sp-line bg-sp-surface-muted px-1.5 py-0.5 text-xs text-sp-text-muted"
-            >
-              {t("panels.hyp3.insarAssistantEphemeralBadge")}
-            </span>
-          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
@@ -1370,16 +1359,19 @@ export function InsarAssistantDrawer({
               data-testid="insar-assistant-continue-btn"
               onClick={() => void handleContinueInWorkbench()}
               disabled={handoffBusy}
-              title={t("panels.hyp3.insarAssistantOpenFullBtn")}
-              aria-label={t("panels.hyp3.insarAssistantOpenFullBtn")}
-              className="flex h-6 items-center gap-1 rounded-sp-xs px-1.5 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer disabled:opacity-50"
-            >
-              <CornerUpRight className="h-3 w-3 shrink-0" />
-              <span className="hidden xl:inline">
-                {handoffBusy
+              title={
+                handoffBusy
                   ? t("panels.hyp3.insarAssistantContinueBusy")
-                  : t("panels.hyp3.insarAssistantContinueBtn")}
-              </span>
+                  : t("panels.hyp3.insarAssistantOpenFullBtn")
+              }
+              aria-label={
+                handoffBusy
+                  ? t("panels.hyp3.insarAssistantContinueBusy")
+                  : t("panels.hyp3.insarAssistantOpenFullBtn")
+              }
+              className="flex h-6 w-6 items-center justify-center rounded-sp-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer disabled:opacity-50"
+            >
+              <ExternalLink className="h-3.5 w-3.5 shrink-0" />
             </button>
           )}
 
@@ -1416,7 +1408,10 @@ export function InsarAssistantDrawer({
       </div>
 
       {/* 上下文与模型状态条 */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-sp-line bg-sp-surface-muted/60 px-2.5 py-1.5 text-xs">
+      <div
+        data-testid="insar-assistant-subtitle-row"
+        className="flex shrink-0 items-center justify-between gap-2 border-b border-sp-line bg-sp-surface-muted/60 px-2.5 py-1.5 text-xs"
+      >
         <button
           type="button"
           data-testid="insar-assistant-status-capsule"
@@ -1447,6 +1442,14 @@ export function InsarAssistantDrawer({
             {stepBadge} {stepTitle} · {statusPill.label}
           </span>
         </button>
+        {sessionId && isEphemeral && (
+          <span
+            data-testid="insar-assistant-ephemeral-badge"
+            className="shrink-0 rounded-sp-xs border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs text-sp-text-muted"
+          >
+            {t("panels.hyp3.insarAssistantEphemeralBadge")}
+          </span>
+        )}
       </div>
 
       {/* 已保存历史会话抽屉 */}

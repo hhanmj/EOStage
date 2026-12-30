@@ -420,3 +420,33 @@ test("persisted DEM provider/dataset mismatch fails closed instead of using the 
     hooks.deregister();
   }
 });
+
+test("standaloneDemSourceDatum inspects basename only and avoids bare horizontal wgs84 false positives", async () => {
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "@/data/adminBoundaries") {
+        return { url: new URL("../data/adminBoundaries.ts", import.meta.url).href, shortCircuit: true };
+      }
+      if (specifier === "./sarSearchForm") {
+        return { url: new URL("./sarSearchForm.ts", context.parentURL).href, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  try {
+    sequence += 1;
+    const { standaloneDemSourceDatum } = await import(`./bridge.ts?dem-source-datum-${sequence}`);
+    assert.equal(standaloneDemSourceDatum("D:\\WGS84\\ellipsoid_folder\\srtm_30m.tif", "USER_LOCAL", "AUTO"), "EGM96");
+    assert.equal(standaloneDemSourceDatum("/data/wgs84/dem_tile.tif", "USER_LOCAL", "AUTO"), "UNKNOWN");
+    assert.equal(standaloneDemSourceDatum("/data/site_wgs84.tif", "USER_LOCAL", "AUTO"), "UNKNOWN");
+    assert.equal(standaloneDemSourceDatum("/data/site_ellipsoid.tif", "USER_LOCAL", "AUTO"), "WGS84_ELLIPSOID");
+    assert.equal(standaloneDemSourceDatum("/data/nisar_dem_tile.tif", "USER_LOCAL", "AUTO"), "WGS84_ELLIPSOID");
+    assert.equal(standaloneDemSourceDatum("/data/fabdem_v12.tif", "USER_LOCAL", "AUTO"), "EGM2008");
+    assert.equal(standaloneDemSourceDatum("/data/astgtm_v003.tif", "USER_LOCAL", "AUTO"), "EGM96");
+    assert.equal(standaloneDemSourceDatum("/data/gem-15_dtm.tif", "USER_LOCAL", "AUTO"), "EGM96");
+    assert.equal(standaloneDemSourceDatum("/data/custom.tif", "NISAR_DEM", "AUTO"), "WGS84_ELLIPSOID");
+    assert.equal(standaloneDemSourceDatum("/data/custom.tif", "SRTM_GL1_ELLIPSOIDAL", "AUTO"), "WGS84_ELLIPSOID");
+  } finally {
+    hooks.deregister();
+  }
+});

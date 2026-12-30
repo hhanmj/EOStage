@@ -1126,3 +1126,59 @@ test("Phase 3B: local_qc_diagnose and local_l2_orchestrate triggers localize too
     assert.ok(!text.includes("propose_plan"));
   });
 });
+
+test("Visual QA R1 P1#3: drawer header removes duplicate step badge, uses icon-only open-full button, and places ephemeral badge on subtitle row", async () => {
+  const { bridge } = createAssistantBridgeMock({
+    replyText: () => "Diagnostic summary ready.",
+  });
+
+  const view = render(
+    React.createElement(InsarAssistantDrawer, {
+      open: true,
+      onClose: () => undefined,
+      insarContext: {
+        workflow: { active_module: "04" },
+        readiness: { earthdata_ready: true, mintpy_ready: false },
+        recent_errors: [],
+      } as never,
+      currentParams: {},
+      onOpenFullAgent: () => undefined,
+      bridgeOverride: bridge,
+    }),
+  );
+
+  const header = view.getByTestId("insar-assistant-header");
+  const title = view.getByTestId("insar-assistant-title");
+  const continueBtn = view.getByTestId("insar-assistant-continue-btn");
+
+  // Duplicate [04] step badge is removed from the top header row.
+  assert.equal(view.queryByTestId("insar-assistant-step-badge"), null);
+  assert.ok(title.className.includes("whitespace-nowrap"));
+  assert.equal(title.className.includes("truncate"), false);
+
+  // Open-in-full-agent button is compact icon-only with accessible labels.
+  assert.equal((continueBtn.textContent || "").trim(), "");
+  assert.ok(continueBtn.getAttribute("aria-label"));
+  assert.ok(continueBtn.getAttribute("title"));
+
+  // Wait for channels to hydrate before sending so the send button is enabled.
+  const sendBtn = view.getByTestId("insar-assistant-send-btn") as HTMLButtonElement;
+  await waitFor(() => {
+    assert.equal(sendBtn.disabled, false);
+  });
+
+  // Send a message to create an ephemeral session and verify [ephemeral] badge
+  // appears on the subtitle row rather than crowding the top header row.
+  const input = view.getByTestId("insar-assistant-input");
+  fireEvent.change(input, { target: { value: "Check MintPy status" } });
+  fireEvent.click(sendBtn);
+
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("insar-assistant-ephemeral-badge"));
+  });
+
+  const subtitleRow = view.getByTestId("insar-assistant-subtitle-row");
+  const ephemeralBadge = view.getByTestId("insar-assistant-ephemeral-badge");
+  assert.equal(header.contains(ephemeralBadge), false);
+  assert.equal(subtitleRow.contains(ephemeralBadge), true);
+});

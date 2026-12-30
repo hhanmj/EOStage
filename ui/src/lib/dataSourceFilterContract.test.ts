@@ -106,6 +106,11 @@ test("Derived SAR interferograms expose track/frame filters and USGS earthquake 
     assert.equal(spec.supportsTrack, true);
     assert.equal(spec.supportsFrame, true);
     assert.equal(spec.supportsTrackFrame, true);
+    if (id === "science.comet.licsar.v1") {
+      assert.equal(spec.supportsLicsarProductType, true);
+    } else {
+      assert.equal(spec.supportsLicsarProductType, undefined);
+    }
   }
   const aria = getDataSourceFilterSpec("science.aria.s1-gunw.v1");
   assert.equal(aria.timeMode, "range");

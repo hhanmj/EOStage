@@ -81,7 +81,9 @@ test("DesktopTitlebar 顶栏三组下拉卡 Spring Dropdown 交互与状态机�
     assert.ok(menu.querySelector('[data-testid="spring-dropdown-highlight"]'));
 
     const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
-    assert.strictEqual(items.length, 7);
+    assert.strictEqual(items.length, 9);
+    assert.ok(view.getByTestId("titlebar-menu-route-plugins"));
+    assert.ok(view.getByTestId("titlebar-menu-route-insar"));
 
     // Current route item carries aria-current="page" and SVG checkmark
     const currentItem = items.find((el) => el.getAttribute("aria-current") === "page");

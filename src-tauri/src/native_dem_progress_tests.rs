@@ -1055,7 +1055,16 @@ fn multitile_dem_concurrent_pipeline_avoids_inter_tile_body_stopped_and_preserve
         max_in_flight.load(Ordering::Acquire)
     );
     assert_eq!(events.first(), Some(&DemTransferEvent::BodyStarted));
-    assert_eq!(events.last(), Some(&DemTransferEvent::BodyStopped));
+    assert_eq!(
+        events.last(),
+        Some(&DemTransferEvent::TransferPhaseFinished),
+        "raw-only multi-tile pipeline must finish with TransferPhaseFinished after BodyStopped"
+    );
+    assert_eq!(
+        events.get(events.len().saturating_sub(2)),
+        Some(&DemTransferEvent::BodyStopped),
+        "BodyStopped must immediately precede TransferPhaseFinished"
+    );
     let body_started_count = events
         .iter()
         .filter(|ev| matches!(ev, DemTransferEvent::BodyStarted))
@@ -1064,6 +1073,10 @@ fn multitile_dem_concurrent_pipeline_avoids_inter_tile_body_stopped_and_preserve
         .iter()
         .filter(|ev| matches!(ev, DemTransferEvent::BodyStopped))
         .count();
+    let transfer_finished_count = events
+        .iter()
+        .filter(|ev| matches!(ev, DemTransferEvent::TransferPhaseFinished))
+        .count();
     assert_eq!(
         body_started_count, 1,
         "multi-tile pipeline must emit BodyStarted exactly once"
@@ -1071,6 +1084,14 @@ fn multitile_dem_concurrent_pipeline_avoids_inter_tile_body_stopped_and_preserve
     assert_eq!(
         body_stopped_count, 1,
         "multi-tile pipeline must not emit intermediate BodyStopped stalls between tiles"
+    );
+    assert_eq!(
+        transfer_finished_count, 1,
+        "raw-only multi-tile pipeline must emit TransferPhaseFinished exactly once"
+    );
+    assert!(
+        !events.contains(&DemTransferEvent::PostProcessingStarted),
+        "raw-only multi-tile pipeline must not emit PostProcessingStarted"
     );
 
     let mut prev_bytes = 0_u64;

@@ -262,7 +262,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
                     "title": { "type": "string", "description": "Human-readable script title" },
                     "code": { "type": "string", "description": "Complete script source code" },
                     "script_rel_path": { "type": "string", "description": "Relative path under scripts/ or scratch/ (e.g. scripts/analysis.py)" },
-                    "env_name": { "type": "string", "default": "eostage-py" },
+                    "env_name": { "type": "string", "description": "Optional Python environment name (defaults to workspace conda_env or auto)" },
                     "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 300, "default": 120 }
                 },
                 "required": ["script_id", "title", "code"]
@@ -1445,11 +1445,16 @@ pub fn write_code_runner_script_to_store(
         .filter(|s| !s.trim().is_empty())
         .map(String::from)
         .unwrap_or_else(|| format!("scripts/{script_id}.py"));
-    let env_name = args
+    let explicit_env = args
         .get("env_name")
         .and_then(Value::as_str)
-        .unwrap_or("eostage-py")
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let env_name = match explicit_env {
+        Some(name) if !crate::compute_local::is_sentinel_python_env_alias(name) => name.to_string(),
+        _ => crate::compute_local::resolve_workspace_conda_env(workspace_root)
+            .unwrap_or_else(|| "auto".to_string()),
+    };
     let timeout_sec = args
         .get("timeout_sec")
         .and_then(Value::as_u64)
@@ -1837,7 +1842,9 @@ impl TauriMcpHostBackend {
                     }
                 }
                 let aoi_bbox = sp.and_then(|ctx| {
-                    serde_json::from_str::<[f64; 4]>(ctx.aoi_bbox_json.as_deref()?).ok()
+                    ctx.aoi_bbox_json
+                        .as_deref()
+                        .and_then(crate::agent::parse_workspace_aoi_bbox_json)
                 });
                 Ok(Some(ResolvedWorkspaceContext {
                     workspace_id: ws.workspace_id.clone(),
@@ -2410,14 +2417,19 @@ impl McpHostBackend for TauriMcpHostBackend {
             runs.insert(run_id.clone(), Arc::clone(&cancel_flag));
         }
 
-        let env_name = match &artifact.target {
+        let raw_env_name = match &artifact.target {
             ScriptComputeTarget::LocalPythonGeoCompute { env_name, .. }
                 if !env_name.trim().is_empty() =>
             {
-                Some(env_name.clone())
+                Some(env_name.as_str())
             }
             _ => None,
         };
+        let env_name = crate::compute_local::resolve_default_env_name(
+            &app_data_dir,
+            &self.workspace_root,
+            raw_env_name,
+        );
 
         let pol =
             WorkspacePathPolicy::from_workspace_root(self.workspace_root.clone(), ws_ctx.ro_roots);
@@ -3628,5 +3640,79 @@ mod tests {
         assert!(backend.cancelled.load(Ordering::Acquire));
 
         let _ = std::fs::remove_dir_all(&ws_root);
+    }
+
+    #[test]
+    fn eostage_code_runner_write_uses_workspace_conda_env_instead_of_hardcoded_eostage_py() {
+        let ws_root =
+            std::env::temp_dir().join(format!("eostage-acp-cr-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws_root);
+        std::fs::create_dir_all(ws_root.join(".eostage")).unwrap();
+
+        let args_no_env: Map<String, Value> = serde_json::from_value(json!({
+            "script_id": "ndvi_auto",
+            "title": "NDVI Auto",
+            "code": "print('ok')\n"
+        }))
+        .unwrap();
+        let (art_no_manifest, _) =
+            write_code_runner_script_to_store(&ws_root, "ws-acp-env", "sess-1", &args_no_env)
+                .unwrap();
+        match art_no_manifest.target {
+            ScriptComputeTarget::LocalPythonGeoCompute { env_name, .. } => {
+                assert_eq!(env_name, "auto");
+                assert_ne!(env_name, "eostage-py");
+            }
+            other => panic!("unexpected target: {other:?}"),
+        }
+
+        std::fs::write(
+            ws_root.join(".eostage/workspace.toml"),
+            "schema_version = 1\n\n[workspace]\nid = \"ws-acp-env\"\nname = \"ACP Env\"\ndefault_target = \"local\"\n\n[compute.local]\nconda_env = \"insar-mintpy\"\n",
+        )
+        .unwrap();
+        let (art_with_manifest, _) =
+            write_code_runner_script_to_store(&ws_root, "ws-acp-env", "sess-1", &args_no_env)
+                .unwrap();
+        match art_with_manifest.target {
+            ScriptComputeTarget::LocalPythonGeoCompute { env_name, .. } => {
+                assert_eq!(env_name, "insar-mintpy");
+            }
+            other => panic!("unexpected target: {other:?}"),
+        }
+
+        let args_explicit: Map<String, Value> = serde_json::from_value(json!({
+            "script_id": "ndvi_custom",
+            "title": "NDVI Custom",
+            "code": "print('ok')\n",
+            "env_name": "my-custom-conda"
+        }))
+        .unwrap();
+        let (art_custom, _) =
+            write_code_runner_script_to_store(&ws_root, "ws-acp-env", "sess-1", &args_explicit)
+                .unwrap();
+        match art_custom.target {
+            ScriptComputeTarget::LocalPythonGeoCompute { env_name, .. } => {
+                assert_eq!(env_name, "my-custom-conda");
+            }
+            other => panic!("unexpected target: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&ws_root);
+    }
+
+    #[test]
+    fn acp_mcp_bridge_parses_object_form_workspace_aoi_bbox_json() {
+        let object_form =
+            r#"{"west": 102.5, "south": 29.1, "east": 103.8, "north": 30.4, "crs": "EPSG:4326"}"#;
+        assert_eq!(
+            crate::agent::parse_workspace_aoi_bbox_json(object_form),
+            Some([102.5, 29.1, 103.8, 30.4])
+        );
+        let array_form = "[102.5, 29.1, 103.8, 30.4]";
+        assert_eq!(
+            crate::agent::parse_workspace_aoi_bbox_json(array_form),
+            Some([102.5, 29.1, 103.8, 30.4])
+        );
     }
 }

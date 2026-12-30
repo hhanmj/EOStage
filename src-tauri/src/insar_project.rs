@@ -16,9 +16,9 @@ use crate::hyp3::{
 };
 use crate::ifg_manifest::{IfgManifestRuntimeState, IfgStackSummary};
 use crate::insar_mintpy::{
-    collect_gacos_signatures, collect_relative_pair_signature,
+    collect_gacos_signatures_for_dir, collect_relative_pair_signature,
     compute_stage_fingerprint_with_context, encode_safe_png_data_url, locate_effective_input_root,
-    resolve_custom_cfg_context, resolve_legacy_disk_custom_cfg_context,
+    resolve_custom_cfg_context, resolve_gacos_dir_for_cfg, resolve_legacy_disk_custom_cfg_context,
     stage_expected_outputs_exist, InsarModeQualityVerdict, InsarPipelineConfigParams,
     InsarPipelineRunStatus,
 };
@@ -3731,7 +3731,14 @@ fn aggregate_stage_qc_reports(
                         if step == "correct_troposphere" && effective_tropo == "gacos" {
                             if gacos_sigs.is_none() {
                                 gacos_sigs =
-                                    ws_pair.as_ref().map(|(ws, _)| collect_gacos_signatures(ws));
+                                    ws_pair.as_ref().map(|(ws, md)| {
+                                        let cfg_opt = (custom_cfg_hash.is_some()
+                                            || legacy_cfg_hash.is_some())
+                                        .then(|| md.join("smallbaselineApp.cfg"));
+                                        collect_gacos_signatures_for_dir(
+                                            &resolve_gacos_dir_for_cfg(ws, md, cfg_opt.as_deref()),
+                                        )
+                                    });
                             }
                             gacos_sigs.as_deref().unwrap_or(&[])
                         } else {
@@ -3768,17 +3775,22 @@ fn aggregate_stage_qc_reports(
                         }
                     } else {
                         let legacy_tropo = legacy_cfg_tropo.as_deref().unwrap_or(&effective_tropo);
-                        let gs: &[String] = if step == "correct_troposphere"
-                            && legacy_tropo == "gacos"
-                        {
-                            if gacos_sigs.is_none() {
-                                gacos_sigs =
-                                    ws_pair.as_ref().map(|(ws, _)| collect_gacos_signatures(ws));
-                            }
-                            gacos_sigs.as_deref().unwrap_or(&[])
-                        } else {
-                            &[]
-                        };
+                        let gs: &[String] =
+                            if step == "correct_troposphere" && legacy_tropo == "gacos" {
+                                if gacos_sigs.is_none() {
+                                    gacos_sigs = ws_pair.as_ref().map(|(ws, md)| {
+                                        let cfg_opt = (custom_cfg_hash.is_some()
+                                            || legacy_cfg_hash.is_some())
+                                        .then(|| md.join("smallbaselineApp.cfg"));
+                                        collect_gacos_signatures_for_dir(
+                                            &resolve_gacos_dir_for_cfg(ws, md, cfg_opt.as_deref()),
+                                        )
+                                    });
+                                }
+                                gacos_sigs.as_deref().unwrap_or(&[])
+                            } else {
+                                &[]
+                            };
                         compute_stage_fingerprint_with_context(
                             step,
                             &legacy_prev_fp,
@@ -11102,5 +11114,166 @@ mod tests {
         assert_eq!(qc["invert_network"].status, StageQcStatus::Cached);
         assert_eq!(qc["correct_troposphere"].status, StageQcStatus::Skipped);
         assert_eq!(qc["post_process"].status, StageQcStatus::Pass);
+    }
+
+    #[test]
+    fn custom_cfg_gacos_stage_qc_uses_resolved_gacos_dir_not_workspace_root() {
+        let (_tmp, app_data, proj_root) = make_temp_pair();
+        let state = InsarProjectRuntimeState::new();
+        let ifg = IfgManifestRuntimeState::new();
+        for (case_name, cfg_line, rel_gacos_dir) in [
+            (
+                "auto",
+                "mintpy.troposphericDelay.gacosDir = auto\n",
+                "mintpy/GACOS",
+            ),
+            (
+                "explicit",
+                "mintpy.troposphericDelay.gacosDir = ../custom_gacos\n",
+                "custom_gacos",
+            ),
+        ] {
+            let ws = _tmp.path().join(format!("gacos_cfg_{case_name}"));
+            let mintpy_dir = ws.join("mintpy");
+            let meta_dir = mintpy_dir.join(EOSTAGE_META_DIR);
+            let stages_dir = meta_dir.join(STAGES_SUBDIR);
+            fs::create_dir_all(&stages_dir).unwrap();
+            fs::create_dir_all(mintpy_dir.join("inputs")).unwrap();
+            fs::write(mintpy_dir.join("inputs").join("ifgramStack.h5"), b"h5").unwrap();
+            fs::write(mintpy_dir.join("timeseries.h5"), b"h5").unwrap();
+            fs::write(meta_dir.join("no_timeseries_source.h5"), b"h5").unwrap();
+            fs::write(mintpy_dir.join("timeseries_base.h5"), b"h5").unwrap();
+            fs::write(mintpy_dir.join(".eostage_pipeline_tropo"), b"gacos").unwrap();
+
+            let pair_dir = ws.join("interferograms").join("20240101_20240113");
+            fs::create_dir_all(&pair_dir).unwrap();
+            fs::write(pair_dir.join("20240101_20240113_unw_phase.tif"), b"unw").unwrap();
+            let pair_sigs = collect_relative_pair_signature(&locate_effective_input_root(&ws, &ws));
+
+            // Intentionally place GACOS files ONLY in the resolved dir (NOT workspace/GACOS).
+            let gacos_dir = ws.join(rel_gacos_dir);
+            fs::create_dir_all(&gacos_dir).unwrap();
+            fs::write(gacos_dir.join("20240101.ztd"), b"ztd").unwrap();
+            fs::write(gacos_dir.join("20240101.ztd.rsc"), b"WIDTH 10\n").unwrap();
+            let gacos_sigs = collect_gacos_signatures_for_dir(&gacos_dir);
+            assert!(!ws.join("GACOS").exists());
+
+            let cfg_text = format!("mintpy.troposphericDelay.method = gacos\n{cfg_line}");
+            let cfg_path = mintpy_dir.join("smallbaselineApp.cfg");
+            fs::write(&cfg_path, &cfg_text).unwrap();
+            let (cfg_hash, cfg_tropo) = crate::insar_mintpy::compute_custom_cfg_context(&cfg_text);
+            assert_eq!(cfg_tropo, "gacos");
+
+            let sop02_recipe = builtin_sop_recipes()
+                .into_iter()
+                .find(|r| r.recipe_id == InsarSopRecipeId::Sop02LocalSbas)
+                .unwrap();
+            let cfg_params = params_from_effective_map(&recipe_default_params(&sop02_recipe));
+            let mut prev_fp = "root".to_owned();
+            let mut stages_json = Vec::new();
+            for step in MINTPY_STAGE_ORDER {
+                let ps: &[String] = if *step == "load_data" {
+                    &pair_sigs
+                } else {
+                    &[]
+                };
+                let gs: &[String] = if *step == "correct_troposphere" {
+                    &gacos_sigs
+                } else {
+                    &[]
+                };
+                let fp = compute_stage_fingerprint_with_context(
+                    step,
+                    &prev_fp,
+                    ps,
+                    gs,
+                    &cfg_params,
+                    Some(&cfg_tropo),
+                    Some(&cfg_hash),
+                );
+                fs::write(
+                    stages_dir.join(format!("{step}.done.json")),
+                    serde_json::json!({
+                        "schema_version": 2,
+                        "step": step,
+                        "fingerprint": fp,
+                        "prev_fingerprint": prev_fp,
+                        "duration_ms": 1000,
+                        "completed_at": "2026-12-29T00:00:00Z",
+                        "timeseries_base_sha256": null
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                stages_json.push(serde_json::json!({
+                    "step": step,
+                    "status": "completed",
+                    "fingerprint": fp,
+                    "duration_ms": 1000,
+                    "skipped_cached": false,
+                    "finished_at": "2026-12-29T00:00:00Z"
+                }));
+                prev_fp = fp;
+            }
+            fs::write(
+                meta_dir.join(RUN_STATUS_FILENAME),
+                serde_json::json!({
+                    "run_id": format!("run_gacos_{case_name}"),
+                    "workspace_dir": ws.to_string_lossy(),
+                    "mintpy_dir": mintpy_dir.to_string_lossy(),
+                    "state": "completed",
+                    "current_step": null,
+                    "stages": stages_json,
+                    "cfg_path": cfg_path.to_string_lossy(),
+                    "timeseries_base_path": null,
+                    "timeseries_base_sha256": null,
+                    "peak_memory_bytes": null,
+                    "custom_cfg_hash": cfg_hash,
+                    "custom_cfg_tropo": cfg_tropo,
+                    "error": null,
+                    "logs_tail": [],
+                    "updated_at": "2026-12-29T00:00:00Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let case_proj_root = proj_root.join(case_name);
+            fs::create_dir_all(&case_proj_root).unwrap();
+            let created = create_project(
+                &state,
+                &app_data,
+                &InsarProjectCreateRequest {
+                    name: format!("gacos-cfg-{case_name}"),
+                    root_dir: case_proj_root.to_string_lossy().into_owned(),
+                    active_recipe_id: Some(InsarSopRecipeId::Sop02LocalSbas),
+                    active_l2_engine: Some(InsarL2EngineKind::RustLocal),
+                    linked_manifest_id: None,
+                    linked_mintpy_workspace_dir: Some(ws.to_string_lossy().into_owned()),
+                    aoi_summary: None,
+                },
+            )
+            .unwrap();
+            let insp = inspect_project(
+                &state,
+                &ifg,
+                &app_data,
+                &InsarProjectInspectRequest {
+                    project_id: Some(created.project_id),
+                    root_dir: None,
+                },
+            )
+            .unwrap();
+            let tropo = insp
+                .qc_reports
+                .iter()
+                .find(|r| r.node_id == "correct_troposphere")
+                .unwrap();
+            assert!(
+                !tropo.stale_due_to_override,
+                "custom cfg ({case_name}) GACOS stage must not be falsely flagged stale"
+            );
+            assert_eq!(tropo.status, StageQcStatus::Pass);
+        }
     }
 }

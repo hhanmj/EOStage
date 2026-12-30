@@ -371,6 +371,13 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       operaDisp: string;
       operaCslc: string;
       operaRtc: string;
+      licsarProductLabel: string;
+      licsarProductAria: string;
+      licsarCoherence: string;
+      licsarUnwrapped: string;
+      licsarWrapped: string;
+      licsarDem: string;
+      licsarAll: string;
       era5Label: string;
       era5Aria: string;
       era5HourlyInsar: string;
@@ -926,6 +933,13 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       operaDisp: "OPERA_L3_DISP-S1_V1 · 地表视线向位移时间序列",
       operaCslc: "OPERA_L2_CSLC-S1_V1 · 地理编码配准单视复数影像 (CSLC)",
       operaRtc: "OPERA_L2_RTC-S1_V1 · 地形辐射校正后向散射 (RTC)",
+      licsarProductLabel: "产物类型",
+      licsarProductAria: "COMET-LiCSAR 产物类型",
+      licsarCoherence: "相干图 (.geo.cc.tif · 默认)",
+      licsarUnwrapped: "解缠相位 (.geo.unw.tif)",
+      licsarWrapped: "滤波缠绕相位 (.geo.diff_pha.tif)",
+      licsarDem: "帧级高程 DEM (.geo.hgt.tif)",
+      licsarAll: "全部产物 (相干图 / 解缠 / 缠绕相位)",
       era5Label: "重分析变量集 (Variables)",
       era5Aria: "ERA5 重分析变量集",
       era5HourlyInsar: "逐小时对流层与温湿压参数 (InSAR 改正 · 推荐)",
@@ -1034,10 +1048,10 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       globalNoAoiHint: "当前数据源为全球统一格网/历书产品，无需划定局部研究区 AOI。",
       yearRangeStart: "起始年份",
       yearRangeEnd: "结束年份",
-      trackLabel: "轨道 Path / Track（可选）",
-      trackPlaceholder: "例如 142（留空不限）",
-      frameLabel: "景号 Frame（可选）",
-      framePlaceholder: "例如 104 / 104A_05298_131313",
+      trackLabel: "Track（可选）",
+      trackPlaceholder: "如 142（留空不限）",
+      frameLabel: "Frame（可选）",
+      framePlaceholder: "如 104 / 留空不限",
       eqMinMagLabel: "最小震级 (Mw ≥)",
       eqMaxMagLabel: "最大震级（可选）",
       eqMaxDepthLabel: "最大震源深度 km（可选）",
@@ -1480,6 +1494,13 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       operaDisp: "OPERA_L3_DISP-S1_V1 · Surface LOS Displacement",
       operaCslc: "OPERA_L2_CSLC-S1_V1 · Coregistered Geocoded SLC",
       operaRtc: "OPERA_L2_RTC-S1_V1 · Terrain-Corrected Backscatter",
+      licsarProductLabel: "Product Type",
+      licsarProductAria: "COMET-LiCSAR Product Type",
+      licsarCoherence: "Coherence (.geo.cc.tif · Default)",
+      licsarUnwrapped: "Unwrapped Phase (.geo.unw.tif)",
+      licsarWrapped: "Filtered Wrapped Phase (.geo.diff_pha.tif)",
+      licsarDem: "Frame DEM (.geo.hgt.tif)",
+      licsarAll: "All Products (Coherence / Unwrapped / Wrapped)",
       era5Label: "Reanalysis Variable Preset",
       era5Aria: "ERA5 Variables",
       era5HourlyInsar: "Hourly Tropospheric T/q/P (InSAR · Recommended)",
@@ -1588,10 +1609,10 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       globalNoAoiHint: "Global grid/ephemeris product — no local AOI boundary required.",
       yearRangeStart: "Start Year",
       yearRangeEnd: "End Year",
-      trackLabel: "Track / Path (Optional)",
-      trackPlaceholder: "e.g. 142 (blank = all)",
-      frameLabel: "Frame ID (Optional)",
-      framePlaceholder: "e.g. 104 / 104A_05298_131313",
+      trackLabel: "Track (Optional)",
+      trackPlaceholder: "e.g. 142",
+      frameLabel: "Frame (Optional)",
+      framePlaceholder: "e.g. 104 / optional",
       eqMinMagLabel: "Min Magnitude (Mw ≥)",
       eqMaxMagLabel: "Max Magnitude (Optional)",
       eqMaxDepthLabel: "Max Depth km (Optional)",
@@ -2034,6 +2055,13 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       operaDisp: "OPERA_L3_DISP-S1_V1 · 地表視線方向変位時系列",
       operaCslc: "OPERA_L2_CSLC-S1_V1 · 位置合わせ済み複素画像 (CSLC)",
       operaRtc: "OPERA_L2_RTC-S1_V1 · 地形放射補正後方散乱 (RTC)",
+      licsarProductLabel: "プロダクト種別",
+      licsarProductAria: "COMET-LiCSAR プロダクト種別",
+      licsarCoherence: "コヒーレンス (.geo.cc.tif · 既定)",
+      licsarUnwrapped: "アンラップ位相 (.geo.unw.tif)",
+      licsarWrapped: "フィルタ済みラップ位相 (.geo.diff_pha.tif)",
+      licsarDem: "フレーム DEM (.geo.hgt.tif)",
+      licsarAll: "すべてのプロダクト (コヒーレンス / アンラップ / ラップ位相)",
       era5Label: "再解析変数セット",
       era5Aria: "ERA5 変数セット",
       era5HourlyInsar: "毎時 対流圏温湿圧パラメータ (InSAR 補正 · 推奨)",
@@ -2142,10 +2170,10 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       globalNoAoiHint: "全地球グリッド／軌道暦製品のため、ローカル AOI 範囲は不要です。",
       yearRangeStart: "開始年",
       yearRangeEnd: "終了年",
-      trackLabel: "軌道 Track / Path（任意）",
-      trackPlaceholder: "例: 142（空欄＝全軌道）",
-      frameLabel: "フレーム ID（任意）",
-      framePlaceholder: "例: 104 / 104A_05298_131313",
+      trackLabel: "Track（任意）",
+      trackPlaceholder: "例: 142",
+      frameLabel: "Frame（任意）",
+      framePlaceholder: "例: 104 / 空欄",
       eqMinMagLabel: "最小マグニチュード (Mw ≥)",
       eqMaxMagLabel: "最大マグニチュード（任意）",
       eqMaxDepthLabel: "最大震源深さ km（任意）",

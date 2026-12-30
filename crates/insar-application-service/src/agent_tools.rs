@@ -1498,14 +1498,22 @@ pub(crate) fn append_agent_optical_capabilities(capabilities: &mut Value) {
     root.insert("optical_datasets".to_owned(), Value::Array(optical));
 }
 
+fn enrich_agent_provider_capabilities(value: &mut Value) {
+    normalize_agent_s1_capabilities(value);
+    append_agent_optical_capabilities(value);
+    let axes = insar_core::decision_axes::for_catalog(value);
+    if let Some(root) = value.as_object_mut() {
+        root.insert("decision_axes".to_owned(), axes);
+    }
+}
+
 impl UnifiedApplication for AgentApplication {
     fn application_service_readiness(&self) -> Result<Value, ErrorClass> {
         to_value(&self.0.startup().map_err(service_error)?)
     }
     fn application_provider_capabilities(&self) -> Result<Value, ErrorClass> {
         let mut value = to_value(&self.0.provider_capabilities().map_err(service_error)?)?;
-        normalize_agent_s1_capabilities(&mut value);
-        append_agent_optical_capabilities(&mut value);
+        enrich_agent_provider_capabilities(&mut value);
         Ok(value)
     }
     fn application_working_aoi(&self) -> Result<Value, ErrorClass> {
@@ -2809,5 +2817,40 @@ mod tests {
         assert_eq!(full.scanned_count, 3);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrich_agent_provider_capabilities_attaches_decision_axes() {
+        let mut value = json!({
+            "datasets": [{
+                "dataset": "SENTINEL-1",
+                "display_name": "Sentinel-1",
+                "polarizations": ["HH", "VV", "VV+VH"]
+            }],
+            "sources": []
+        });
+        enrich_agent_provider_capabilities(&mut value);
+        assert_eq!(
+            value["datasets"][0]["land_default_polarizations"],
+            json!(["VV", "VV+VH"])
+        );
+        let axes = value["decision_axes"]["axes"]
+            .as_array()
+            .expect("decision_axes.axes array");
+        let ids: Vec<&str> = axes.iter().filter_map(|a| a["axis_id"].as_str()).collect();
+        assert!(ids.contains(&"purpose"));
+        assert!(ids.contains(&"sar_product_level"));
+        assert!(ids.contains(&"sar_sensor_family"));
+        assert!(ids.contains(&"optical_sensor_route"));
+        assert!(ids.contains(&"time_window"));
+        assert_eq!(
+            value["decision_axes"]["rules"]["grd_insar_phase_capable"],
+            json!(false)
+        );
+        assert_eq!(
+            value["decision_axes"]["rules"]["slc_insar_phase_capable"],
+            json!(true)
+        );
+        assert!(value["optical_datasets"].as_array().is_some());
     }
 }

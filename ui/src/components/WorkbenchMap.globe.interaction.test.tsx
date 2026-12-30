@@ -9,6 +9,10 @@ import { fileURLToPath } from "node:url";
 import type { PlaceLabelMode } from "../lib/mapPlaceLabels";
 import type { MapLayerKey } from "./WorkbenchMap";
 import {
+  registerLayer,
+  resetMapLayerRegistryForTest,
+} from "../lib/mapLayers";
+import {
   getMapLayerStoreSnapshot,
   registerExternalMapLayer,
   resetMapLayerStoreForTest,
@@ -4617,4 +4621,125 @@ test("ensureAoiOnTop orders AOI_LINE_CASING_LAYER_ID strictly below AOI_LINE_LAY
   assert.ok(idx(AOI_LINE_LAYER_ID) < idx(AOI_MIDPOINTS_LAYER_ID));
   assert.ok(idx(AOI_MIDPOINTS_LAYER_ID) < idx(AOI_VERTICES_LAYER_ID));
   assert.ok(idx(AOI_VERTICES_LAYER_ID) < idx(ANCHOR_AOI_TOP));
+});
+
+test("non-GEE Swipe assigns [L]/[R] on pinned preview + geo_compute raster, mounts swipe canvas, excludes base duplicates, and clears cleanly", async () => {
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  resetMapLayerRegistryForTest();
+  try {
+    const loadedUrls: string[] = [];
+    const trackingImageLoader = async (url: string) => {
+      loadedUrls.push(url);
+      return { width: 256, height: 256 } as HTMLImageElement;
+    };
+
+    registerLayer("manual", {
+      id: "geo-compute-slope-1",
+      sourceKind: "geo_compute",
+      title: "Slope Raster (30m)",
+      operation: "slope",
+      renderKind: "raster_tiles",
+      renderSpec: {
+        renderKind: "raster_tiles",
+        tileUrlTemplate: "/mock-slope/{z}/{x}/{y}.png",
+        bounds: [110, 30, 111, 31],
+      },
+      bbox: [110, 30, 111, 31],
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+      legend: { kind: "categorical", items: [{ label: "Slope", color: "#0ea5e9" }] },
+    });
+
+    const globe = fakeRuntime();
+    const view = render(
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        scenes={[]}
+        layerKey="tiandituImg"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        pinnedPreviews={[
+          {
+            identity: "s1-preview-alpha",
+            sceneId: "S1A_ALPHA",
+            title: "Sentinel-1 Alpha",
+            url: "data:image/png;base64,AA==",
+            bbox,
+            tileLayer: {
+              identity: "s1-preview-alpha",
+              urlTemplate: "/mock-pinned-preview/{z}/{x}/{y}.png",
+              attribution: "Test Preview",
+            },
+          },
+        ]}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={trackingImageLoader}
+      />,
+    );
+
+    const slopeBaseLayerId = makeReconcilerBaseLayerId("geo-compute-slope-1");
+    await waitFor(() => {
+      assert.ok(globe.layers.has(slopeBaseLayerId), "geo_compute raster should render as base layer before swipe");
+    });
+
+    // Open Layer Manager popover, expand both non-GEE rows, and click [L] on pinned preview + [R] on geo_compute slope
+    fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+    const popover = await view.findByTestId("map-layers-popover");
+
+    const previewRow = within(popover).getByTestId("gis-layer-row-preview:s1-preview-alpha");
+    fireEvent.click(previewRow.querySelector("button[aria-expanded]") as HTMLElement);
+    const leftBtn = within(previewRow).getByRole("button", { name: /S1A_ALPHA.*左|S1A_ALPHA.*Left|S1A_ALPHA.*L/i });
+    fireEvent.click(leftBtn);
+
+    const slopeRow = (
+      within(popover).queryByTestId("gis-layer-row-geo-compute-slope-1") ??
+      within(popover).getByTestId("gis-layer-row-gee:geo-compute-slope-1")
+    ) as HTMLElement;
+    fireEvent.click(slopeRow.querySelector("button[aria-expanded]") as HTMLElement);
+    const rightBtn = within(slopeRow).getByRole("button", { name: /Slope Raster \(30m\).*右|Slope Raster \(30m\).*Right|Slope Raster \(30m\).*R/i });
+    fireEvent.click(rightBtn);
+
+    // Swipe divider, left/right badges, and MapLibre WebGL swipe layers MUST all mount!
+    await waitFor(() => {
+      assert.ok(globe.layers.has(SWIPE_LEFT_LAYER_ID), "non-GEE left swipe layer must mount on canvas");
+      assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "non-GEE right swipe layer must mount on canvas");
+      assert.ok(view.queryByTestId("gee-swipe-divider") !== null, "interactive swipe divider must render for non-GEE pair");
+      assert.ok(view.queryByTestId("gee-swipe-left-badge") !== null);
+      assert.ok(view.queryByTestId("gee-swipe-right-badge") !== null);
+      assert.equal(globe.layers.has(slopeBaseLayerId), false, "swiped geo_compute raster must be excluded from duplicate base layers");
+    });
+
+    // Adjusting the swipe divider via keyboard updates position cleanly
+    const divider = view.getByTestId("gee-swipe-divider");
+    assert.equal(divider.getAttribute("aria-valuenow"), "50");
+    fireEvent.keyDown(divider, { key: "ArrowRight" });
+    await waitFor(() => {
+      assert.notEqual(view.getByTestId("gee-swipe-divider").getAttribute("aria-valuenow"), "50");
+    });
+
+    // Clearing swipe removes the divider and restores base rendering
+    fireEvent.click(view.getByTestId("scene-swipe-clear"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("gee-swipe-divider") === null, "clearing swipe removes divider");
+      assert.ok(globe.layers.has(slopeBaseLayerId), "clearing swipe restores base geo_compute raster");
+    });
+  } finally {
+    resetMapLayerRegistryForTest();
+    resetGeeLayerStoreForTest();
+    resetMapLayerStoreForTest();
+    cleanup();
+  }
 });
