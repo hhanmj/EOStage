@@ -163,9 +163,12 @@ pub(crate) fn repair_missing_xyz_tiles_task_with_registry(
         ));
     };
 
-    if matches!(status, TaskLifecycleStatus::Completed) {
+    if !matches!(
+        status,
+        TaskLifecycleStatus::Paused | TaskLifecycleStatus::Failed | TaskLifecycleStatus::Cancelled
+    ) {
         return Err(format!(
-            "XYZ_TASK_ALREADY_COMPLETED: task '{clean_task_id}' is already completed"
+            "XYZ_REPAIR_INVALID_STATUS: task '{clean_task_id}' has non-repairable status '{status:?}' (expected paused, failed, or cancelled)"
         ));
     }
 
@@ -227,14 +230,7 @@ pub(crate) fn repair_missing_xyz_tiles_task_with_registry(
         .payload
         .get("total_tiles")
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| {
-            XyzTileCursor::new(
-                resolved.bbox,
-                resolved.polygon_rings.clone(),
-                resolved.zoom_levels.clone(),
-            )
-            .count_total_tiles()
-        });
+        .unwrap_or_else(|| count_planned_source_tiles(&resolved).unwrap_or(0));
     let estimated_bytes = compute_estimated_bytes(&resolved, total_tiles);
 
     let pending_req = PendingExternalDownloadTaskRequest {
@@ -254,11 +250,43 @@ pub(crate) fn repair_missing_xyz_tiles_task_with_registry(
         mosaic_adjacent_frames: false,
     };
 
-    // Register & spawn the repair coordinator BEFORE transitioning SQLite state
-    // so the registered provider re-arm hook inside `task_action` sees the live
-    // registry entry and does not spawn a duplicate worker.
-    spawn_coordinator_for_task(
+    // Reserve the active registry slot BEFORE transitioning SQLite state so the
+    // synchronous provider re-arm hook inside `service.task_action` observes
+    // the reserved slot and never spawns a duplicate worker or overwrites
+    // `allow_missing_tiles`.
+    let Some((generation, control)) = registry.try_register(clean_task_id) else {
+        return Err(format!(
+            "XYZ_TASK_ALREADY_RUNNING: task '{clean_task_id}' is currently active"
+        ));
+    };
+
+    let action = match status {
+        TaskLifecycleStatus::Paused => UnifiedTaskAction::Resume,
+        TaskLifecycleStatus::Failed | TaskLifecycleStatus::Cancelled => UnifiedTaskAction::Retry,
+        _ => unreachable!("status validated above"),
+    };
+    if let Err(err) = service.task_action(clean_task_id.to_owned(), revision, action) {
+        let _ = registry.mark_finished(clean_task_id, generation);
+        return Err(format!("XYZ_REPAIR_STATE_TRANSITION_FAILED: {err:?}"));
+    }
+    let next_revision = service
+        .task_lifecycle_status_and_revision(clean_task_id)
+        .ok()
+        .flatten()
+        .map(|(_, r)| r)
+        .unwrap_or(revision);
+
+    // Clear the transient resumed flag set by the synchronous re-arm hook so a
+    // subsequent low-disk pause is not mistaken for a concurrent user Resume.
+    control.clear_resumed_since_pause();
+
+    // Spawn the coordinator OS thread ONLY AFTER `service.task_action` has
+    // committed the Queued/Running transition in SQLite so fast 0-HTTP repairs
+    // always finalize cleanly to `Completed`.
+    spawn_coordinator_with_reserved_slot(
         clean_task_id.to_owned(),
+        generation,
+        control,
         item.item_id.clone(),
         pending_req,
         resolved.clone(),
@@ -270,29 +298,6 @@ pub(crate) fn repair_missing_xyz_tiles_task_with_registry(
         registry,
         min_free_disk_bytes,
     )?;
-
-    let action = match status {
-        TaskLifecycleStatus::Paused => Some(UnifiedTaskAction::Resume),
-        TaskLifecycleStatus::Failed | TaskLifecycleStatus::Cancelled => {
-            Some(UnifiedTaskAction::Retry)
-        }
-        _ => None,
-    };
-    let next_revision = if let Some(act) = action {
-        service
-            .task_action(clean_task_id.to_owned(), revision, act)
-            .ok()
-            .and_then(|_| {
-                service
-                    .task_lifecycle_status_and_revision(clean_task_id)
-                    .ok()
-                    .flatten()
-                    .map(|(_, r)| r)
-            })
-            .unwrap_or(revision)
-    } else {
-        revision
-    };
 
     let initial_progress = TileDownloadProgress {
         task_id: clean_task_id.to_owned(),
@@ -378,6 +383,29 @@ fn compute_estimated_bytes(resolved: &ResolvedXyzTileSpec, total_tiles: u64) -> 
     }
 }
 
+pub(crate) fn count_planned_source_tiles(resolved: &ResolvedXyzTileSpec) -> Result<u64, String> {
+    if resolved.is_gcj02 && resolved.rectify_gcj02 {
+        let mut zoom_grids = Vec::with_capacity(resolved.zoom_levels.len());
+        for &z in &resolved.zoom_levels {
+            let (x_min, x_max, y_min, y_max) =
+                crate::xyz_tile_task::cursor::zoom_tile_range(resolved.wgs84_bbox, z);
+            zoom_grids.push((z, x_min, x_max, y_min, y_max));
+        }
+        let planned = crate::geodata_tools::plan_gcj02_source_tiles(
+            &zoom_grids,
+            XYZ_GRID_SPLIT_MAX_TILES as usize,
+        )?;
+        Ok(planned.len() as u64)
+    } else {
+        Ok(XyzTileCursor::new_with_polygons(
+            resolved.bbox,
+            resolved.aoi_polygons.clone(),
+            resolved.zoom_levels.clone(),
+        )
+        .count_total_tiles())
+    }
+}
+
 pub(crate) fn submit_xyz_tile_download_task_with_registry(
     service: Arc<ApplicationService>,
     app_data_dir: PathBuf,
@@ -389,12 +417,7 @@ pub(crate) fn submit_xyz_tile_download_task_with_registry(
     let resolved = spec.validate_and_resolve()?;
     preflight_runtime_and_tokens(&resolved, &app_data_dir)?;
 
-    let cursor = XyzTileCursor::new(
-        resolved.bbox,
-        resolved.polygon_rings.clone(),
-        resolved.zoom_levels.clone(),
-    );
-    let total_tiles = cursor.count_total_tiles();
+    let total_tiles = count_planned_source_tiles(&resolved)?;
     if total_tiles == 0 {
         return Err(
             "XYZ_EMPTY_AOI: no tiles intersect the requested AOI and zoom levels".to_owned(),
@@ -542,6 +565,39 @@ fn spawn_coordinator_for_task(
         return Ok(());
     };
 
+    spawn_coordinator_with_reserved_slot(
+        task_id,
+        generation,
+        control,
+        item_id,
+        pending_req,
+        resolved,
+        total_tiles,
+        estimated_bytes,
+        app_data_dir,
+        service,
+        progress_sink,
+        registry,
+        min_free_disk_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_coordinator_with_reserved_slot(
+    task_id: String,
+    generation: u64,
+    control: Arc<crate::xyz_tile_task::registry::XyzTileControl>,
+    item_id: String,
+    pending_req: PendingExternalDownloadTaskRequest,
+    resolved: ResolvedXyzTileSpec,
+    total_tiles: u64,
+    estimated_bytes: u64,
+    app_data_dir: PathBuf,
+    service: Arc<ApplicationService>,
+    progress_sink: Option<ProgressSink>,
+    registry: &'static XyzTileTaskRegistry,
+    min_free_disk_bytes: u64,
+) -> Result<(), String> {
     let tracker = Arc::new(TileProgressTracker::new(
         task_id.clone(),
         item_id.clone(),
@@ -751,14 +807,7 @@ pub(crate) fn install_xyz_tile_hooks_for_service_and_registry(
                 .payload
                 .get("total_tiles")
                 .and_then(Value::as_u64)
-                .unwrap_or_else(|| {
-                    XyzTileCursor::new(
-                        resolved.bbox,
-                        resolved.polygon_rings.clone(),
-                        resolved.zoom_levels.clone(),
-                    )
-                    .count_total_tiles()
-                });
+                .unwrap_or_else(|| count_planned_source_tiles(&resolved).unwrap_or(0));
             let pending_req = PendingExternalDownloadTaskRequest {
                 dataset: XYZ_TILE_TASK_DATASET.to_owned(),
                 provider_label: human_xyz_provider_label(&resolved.effective_source_key),

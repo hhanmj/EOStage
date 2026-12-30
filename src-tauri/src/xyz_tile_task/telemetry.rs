@@ -185,7 +185,6 @@ impl TileProgressTracker {
         self.repaired_tiles.fetch_add(1, Ordering::AcqRel);
         self.completed_tiles.fetch_add(1, Ordering::AcqRel);
         self.bytes_downloaded.fetch_add(bytes, Ordering::AcqRel);
-        self.stage_done.fetch_add(1, Ordering::AcqRel);
         {
             let mut st = match self.state.lock() {
                 Ok(g) => g,

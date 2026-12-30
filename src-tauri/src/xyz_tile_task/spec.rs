@@ -33,8 +33,12 @@ pub const XYZ_TILE_MAX_ZOOM_LIMIT: u32 = 22;
 pub const XYZ_SINGLE_BIGTIFF_MAX_TILES: u64 = BIGTIFF_DEFAULT_MAX_TILES;
 /// Maximum tiles for Grid Auto-Split + VRT, PMTiles, MBTiles, RawFolder, ZIP.
 pub const XYZ_GRID_SPLIT_MAX_TILES: u64 = 2_000_000;
-/// Maximum tiles for single stitched PNG / JPG raster exports.
-pub const XYZ_SINGLE_IMAGE_MAX_TILES: u64 = 65_536;
+/// Maximum pixel count for a single stitched PNG / JPG raster canvas (256 MiB RGBA).
+pub const MAX_SINGLE_PNG_JPG_PIXELS: u64 = 64_000_000;
+/// Maximum single-axis pixel dimension supported by JPEG baseline SOF0 (`u16::MAX`).
+pub const MAX_JPEG_AXIS_PX: u64 = 65_535;
+/// Maximum tiles for single stitched PNG / JPG raster exports (`64_000_000 / 65_536 = 976`).
+pub const XYZ_SINGLE_IMAGE_MAX_TILES: u64 = MAX_SINGLE_PNG_JPG_PIXELS / (256 * 256);
 /// Default max pixel dimension per sub-BigTIFF when auto-splitting above 500,000 tiles.
 pub const XYZ_AUTO_GRID_SPLIT_DEFAULT_MAX_PX: u32 = 65_536;
 
@@ -224,6 +228,10 @@ pub struct ResolvedXyzTileSpec {
     pub polygon_rings: Option<Vec<Vec<[f64; 2]>>>,
     /// Original validated WGS84 polygon rings.
     pub wgs84_polygon_rings: Option<Vec<Vec<[f64; 2]>>>,
+    /// Structured `(exterior, holes)` polygons in active tile-fetch CRS (GCJ-02 when `is_gcj02`, WGS84 otherwise).
+    pub aoi_polygons: Option<Vec<PolygonRingsWithHoles>>,
+    /// Structured `(exterior, holes)` polygons in original validated WGS84 CRS.
+    pub wgs84_aoi_polygons: Option<Vec<PolygonRingsWithHoles>>,
     /// Preserved raw GeoJSON AOI geometry (MultiPolygon + inner holes).
     pub aoi_geojson: Option<serde_json::Value>,
     pub zoom_levels: Vec<u32>,
@@ -263,38 +271,27 @@ impl ResolvedXyzTileSpec {
                     .map(Some)
                     .map_err(|e| format!("XYZ_INVALID_AOI_GEOJSON: {e}"));
             }
-            let polys = extract_geojson_polygons_with_holes(gj);
+            if let Some(ref polys) = self.aoi_polygons {
+                if polys.is_empty() {
+                    return Ok(None);
+                }
+                return AoiClipMask::from_lonlat_polygons(polys)
+                    .map(Some)
+                    .map_err(|e| format!("XYZ_INVALID_AOI_GEOJSON: {e}"));
+            }
+            return Ok(None);
+        }
+
+        let polys_opt = if apply_gcj_shift {
+            self.aoi_polygons.as_ref()
+        } else {
+            self.wgs84_aoi_polygons.as_ref()
+        };
+        if let Some(polys) = polys_opt {
             if polys.is_empty() {
                 return Ok(None);
             }
-            let shifted: Vec<PolygonRingsWithHoles> = polys
-                .into_iter()
-                .map(|(ext, holes)| {
-                    let s_ext = transform_rings_wgs84_to_gcj02(&[ext])
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default();
-                    let s_holes = transform_rings_wgs84_to_gcj02(&holes);
-                    (s_ext, s_holes)
-                })
-                .collect();
-            return AoiClipMask::from_lonlat_polygons(&shifted)
-                .map(Some)
-                .map_err(|e| format!("XYZ_INVALID_AOI_GEOJSON: {e}"));
-        }
-
-        let rings_opt = if apply_gcj_shift {
-            self.polygon_rings.as_ref()
-        } else {
-            self.wgs84_polygon_rings.as_ref()
-        };
-        if let Some(rings) = rings_opt {
-            if rings.is_empty() {
-                return Ok(None);
-            }
-            let ext = rings[0].clone();
-            let holes = rings[1..].to_vec();
-            return AoiClipMask::from_lonlat_polygons(&[(ext, holes)])
+            return AoiClipMask::from_lonlat_polygons(polys)
                 .map(Some)
                 .map_err(|e| format!("XYZ_INVALID_AOI_RINGS: {e}"));
         }
@@ -406,6 +403,13 @@ impl XyzTileTaskSpec {
                     "XYZ_ZOOM_OUT_OF_RANGE: zoom level {z} exceeds maximum {max_source_zoom} for source '{effective_source_key}'"
                 ));
             }
+        }
+        if self.export_format.is_raster_mosaic() && zoom_levels.len() > 1 {
+            return Err(format!(
+                "XYZ_MULTI_ZOOM_NOT_SUPPORTED_FOR_RASTER: raster mosaic format '{}' requires exactly one zoom level (got {}); use pmtiles, mbtiles, raw_folder, or zip for multi-zoom exports",
+                self.export_format.as_str(),
+                zoom_levels.len()
+            ));
         }
 
         // Validate output CRS and overlay source via geodata_tools canonical validators.
@@ -525,10 +529,65 @@ impl XyzTileTaskSpec {
         ) || !output_crs.eq_ignore_ascii_case("EPSG:3857")
             || (is_gcj02 && rectify_gcj02);
 
+        // Eagerly validate GeoJSON AOI when provided so malformed or
+        // non-polygonal GeoJSON (Point, LineString, empty FeatureCollection)
+        // fails fast before task creation or network I/O.
+        let geojson_polygons = if let Some(gj) = &self.aoi_geojson {
+            let raw_gj_rings = extract_geojson_polygon_rings(gj);
+            for ring in &raw_gj_rings {
+                for &[lon, lat] in ring {
+                    if !lon.is_finite()
+                        || !lat.is_finite()
+                        || !(-180.0..=180.0).contains(&lon)
+                        || !(-90.0..=90.0).contains(&lat)
+                    {
+                        return Err(
+                            "XYZ_INVALID_POLYGON_COORD: GeoJSON polygon vertices must be finite WGS84 coordinates"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            AoiClipMask::from_geojson(gj).map_err(|e| format!("XYZ_INVALID_AOI_GEOJSON: {e}"))?;
+            let polys = extract_geojson_polygons_with_holes(gj);
+            if polys.is_empty() {
+                return Err(
+                    "XYZ_INVALID_AOI_GEOJSON: GeoJSON AOI must contain at least one valid Polygon or MultiPolygon"
+                        .to_owned(),
+                );
+            }
+            for (ext, holes) in &polys {
+                for ring in std::iter::once(ext).chain(holes.iter()) {
+                    for &[lon, lat] in ring {
+                        if !lon.is_finite()
+                            || !lat.is_finite()
+                            || !(-180.0..=180.0).contains(&lon)
+                            || !(-90.0..=90.0).contains(&lat)
+                        {
+                            return Err(
+                                "XYZ_INVALID_POLYGON_COORD: GeoJSON polygon vertices must be finite WGS84 coordinates"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+            }
+            Some(polys)
+        } else {
+            None
+        };
+
         // Extract, validate finite coordinates, and optionally transform AOI
-        // polygon rings and bbox into GCJ-02 so cursor bbox and rings share
+        // polygons/rings and bbox into GCJ-02 so cursor bbox and polygons share
         // the exact same CRS.
-        let raw_rings = if let Some(rings) = &self.aoi_polygon_rings {
+        let (wgs84_aoi_polygons, raw_rings) = if let Some(polys) = geojson_polygons {
+            let mut flat = Vec::new();
+            for (ext, holes) in &polys {
+                flat.push(ext.clone());
+                flat.extend(holes.iter().cloned());
+            }
+            (Some(polys), Some(flat))
+        } else if let Some(rings) = &self.aoi_polygon_rings {
             for ring in rings {
                 for &[lon, lat] in ring {
                     if !lon.is_finite()
@@ -546,39 +605,36 @@ impl XyzTileTaskSpec {
             let filtered: Vec<Vec<[f64; 2]>> =
                 rings.iter().filter(|r| r.len() >= 3).cloned().collect();
             if filtered.is_empty() {
-                None
+                (None, None)
             } else {
-                Some(filtered)
-            }
-        } else if let Some(gj) = &self.aoi_geojson {
-            let extracted = extract_geojson_polygon_rings(gj);
-            for ring in &extracted {
-                for &[lon, lat] in ring {
-                    if !lon.is_finite()
-                        || !lat.is_finite()
-                        || !(-180.0..=180.0).contains(&lon)
-                        || !(-90.0..=90.0).contains(&lat)
-                    {
-                        return Err(
-                            "XYZ_INVALID_POLYGON_COORD: GeoJSON polygon vertices must be finite WGS84 coordinates"
-                                .to_owned(),
-                        );
-                    }
-                }
-            }
-            if extracted.is_empty() {
-                None
-            } else {
-                Some(extracted)
+                let polys = vec![(filtered[0].clone(), filtered[1..].to_vec())];
+                (Some(polys), Some(filtered))
             }
         } else {
-            None
+            (None, None)
         };
         let resolved_bbox = if is_gcj02 {
             bbox_wgs84_to_gcj02(bbox)
         } else {
             bbox
         };
+        let aoi_polygons = wgs84_aoi_polygons.as_ref().map(|polys| {
+            if is_gcj02 {
+                polys
+                    .iter()
+                    .map(|(ext, holes)| {
+                        let s_ext = transform_rings_wgs84_to_gcj02(std::slice::from_ref(ext))
+                            .into_iter()
+                            .next()
+                            .unwrap_or_default();
+                        let s_holes = transform_rings_wgs84_to_gcj02(holes);
+                        (s_ext, s_holes)
+                    })
+                    .collect()
+            } else {
+                polys.clone()
+            }
+        });
         let polygon_rings = raw_rings.as_ref().map(|rings| {
             if is_gcj02 {
                 transform_rings_wgs84_to_gcj02(rings)
@@ -586,6 +642,40 @@ impl XyzTileTaskSpec {
                 rings.clone()
             }
         });
+
+        // Preflight exact stitched canvas dimensions for single-image PNG / JPG
+        // exports against the 64M-pixel budget and JPEG 65,535-px axis ceiling.
+        if matches!(
+            self.export_format,
+            XyzExportFormat::Png | XyzExportFormat::Jpg
+        ) {
+            let out_bbox = if is_gcj02 && !rectify_gcj02 {
+                resolved_bbox
+            } else {
+                bbox
+            };
+            for &z in &zoom_levels {
+                let (x_min, x_max, y_min, y_max) =
+                    crate::xyz_tile_task::cursor::zoom_tile_range(out_bbox, z);
+                let tiles_x = u64::from(x_max - x_min) + 1;
+                let tiles_y = u64::from(y_max - y_min) + 1;
+                let width_u64 = tiles_x.saturating_mul(insar_gis::BIGTIFF_TILE_SIZE as u64);
+                let height_u64 = tiles_y.saturating_mul(insar_gis::BIGTIFF_TILE_SIZE as u64);
+                if self.export_format == XyzExportFormat::Jpg
+                    && (width_u64 > MAX_JPEG_AXIS_PX || height_u64 > MAX_JPEG_AXIS_PX)
+                {
+                    return Err(format!(
+                        "XYZ_IMAGE_CANVAS_TOO_LARGE: JPEG export dimensions {width_u64}x{height_u64} exceed JPEG single-axis limit ({MAX_JPEG_AXIS_PX} px); use GeoTIFF (gtiff BigTIFF) for large areas"
+                    ));
+                }
+                let total_px = width_u64.saturating_mul(height_u64);
+                if total_px == 0 || total_px > MAX_SINGLE_PNG_JPG_PIXELS {
+                    return Err(format!(
+                        "XYZ_IMAGE_CANVAS_TOO_LARGE: stitched {width_u64}x{height_u64} ({total_px} px) exceeds safe single PNG/JPG canvas budget ({MAX_SINGLE_PNG_JPG_PIXELS} px); use GeoTIFF (gtiff BigTIFF) for large areas"
+                    ));
+                }
+            }
+        }
 
         let resume_fingerprint = compute_resume_fingerprint_extended(
             &effective_source_key,
@@ -684,6 +774,8 @@ impl XyzTileTaskSpec {
             wgs84_bbox: bbox,
             polygon_rings,
             wgs84_polygon_rings: raw_rings,
+            aoi_polygons,
+            wgs84_aoi_polygons,
             aoi_geojson: self.aoi_geojson.clone(),
             zoom_levels,
             export_format: self.export_format,
@@ -729,7 +821,7 @@ fn is_additional_gcj02_custom_host(source_key: &str, sample_url: &str) -> bool {
     false
 }
 
-type PolygonRingsWithHoles = (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>);
+pub type PolygonRingsWithHoles = (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>);
 
 /// Extract polygon rings preserving `(exterior_ring, Vec<interior_hole_ring>)`
 /// from GeoJSON `Polygon`, `MultiPolygon`, `Feature`, or `FeatureCollection`.

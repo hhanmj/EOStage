@@ -483,9 +483,9 @@ fn run_direct_container_pipeline(
         MAX_FETCH_ATTEMPTS,
     );
 
-    let cursor = XyzTileCursor::new(
+    let cursor = XyzTileCursor::new_with_polygons(
         spec.bbox,
-        spec.polygon_rings.clone(),
+        spec.aoi_polygons.clone(),
         spec.zoom_levels.clone(),
     );
 
@@ -913,6 +913,11 @@ fn run_sqlite_cached_pipeline(
         None
     };
 
+    if let Some(ref src_tiles) = gcj02_source_tiles {
+        let src_count = src_tiles.len() as u64;
+        tracker.set_total_tiles(src_count, src_count.saturating_mul(24 * 1024).max(1024));
+    }
+
     // Load cached `status = 1` tiles and sparse 404s so resume / repair performs
     // ZERO duplicate HTTP requests for already-cached tiles.
     let cached_base_ok = match cache.load_ok_coords(TILE_LAYER_BASE) {
@@ -988,9 +993,9 @@ fn run_sqlite_cached_pipeline(
         // Enqueue WGS-84 overlay tiles if overlay is WGS-84 on a rectified GCJ-02 base.
         if let Some(ref ov_key) = spec.overlay_source {
             if !overlay_is_gcj02(ov_key) {
-                let wgs_cursor = XyzTileCursor::new(
+                let wgs_cursor = XyzTileCursor::new_with_polygons(
                     spec.wgs84_bbox,
-                    spec.wgs84_polygon_rings.clone(),
+                    spec.wgs84_aoi_polygons.clone(),
                     spec.zoom_levels.clone(),
                 );
                 for (z, x, y) in wgs_cursor {
@@ -1011,9 +1016,9 @@ fn run_sqlite_cached_pipeline(
             }
         }
     } else {
-        let cursor = XyzTileCursor::new(
+        let cursor = XyzTileCursor::new_with_polygons(
             spec.bbox,
-            spec.polygon_rings.clone(),
+            spec.aoi_polygons.clone(),
             spec.zoom_levels.clone(),
         );
         for (z, x, y) in cursor {
@@ -1156,19 +1161,19 @@ fn run_sqlite_cached_pipeline(
                             fatal_error = Some(err);
                             break;
                         }
-                        if matches!(kind, TileFetchKind::Base) {
-                            if spec.repair_missing_only {
-                                repair_done = repair_done.saturating_add(1);
+                        if spec.repair_missing_only {
+                            repair_done = repair_done.saturating_add(1);
+                            if matches!(kind, TileFetchKind::Base) {
                                 tracker.record_repaired(byte_len);
-                                tracker.set_stage_progress(
-                                    TileDownloadPhase::RepairingMissing,
-                                    repair_done,
-                                    repair_stage_total,
-                                    None,
-                                );
-                            } else {
-                                tracker.record_completed(byte_len);
                             }
+                            tracker.set_stage_progress(
+                                TileDownloadPhase::RepairingMissing,
+                                repair_done,
+                                repair_stage_total,
+                                None,
+                            );
+                        } else if matches!(kind, TileFetchKind::Base) {
+                            tracker.record_completed(byte_len);
                         }
                         tiles_since_disk_check += 1;
                         bytes_since_disk_check = bytes_since_disk_check.saturating_add(byte_len);
@@ -1202,6 +1207,15 @@ fn run_sqlite_cached_pipeline(
                         let _ = cache.put_missing_sparse(z, x, y, layer, Some(http_status));
                         if matches!(kind, TileFetchKind::Base) {
                             tracker.record_skipped();
+                        }
+                        if spec.repair_missing_only {
+                            repair_done = repair_done.saturating_add(1);
+                            tracker.set_stage_progress(
+                                TileDownloadPhase::RepairingMissing,
+                                repair_done,
+                                repair_stage_total,
+                                None,
+                            );
                         }
                     }
                     Ok(WorkerEvent::HardFailed {
@@ -1345,9 +1359,16 @@ fn run_sqlite_cached_pipeline(
                         Err(TileFetchOutcome::Missing(code)) => {
                             let _ =
                                 cache.put_missing_sparse(job.z, job.x, job.y, layer, Some(code));
+                            repaired_done = repaired_done.saturating_add(1);
                             if matches!(job.kind, TileFetchKind::Base) {
                                 tracker.record_skipped();
                             }
+                            tracker.set_stage_progress(
+                                TileDownloadPhase::RepairingMissing,
+                                repaired_done,
+                                total_to_repair,
+                                None,
+                            );
                         }
                         Err(TileFetchOutcome::HardError(code_opt, reason)) => {
                             let _ = cache.put_failed(job.z, job.x, job.y, layer, code_opt);
@@ -1524,9 +1545,9 @@ fn rectify_gcj02_cache_to_wgs84(
 ) -> Result<FinalizeOutcome<()>, String> {
     const MAX_DECODED_LRU: usize = 16;
 
-    let wgs_cursor = XyzTileCursor::new(
+    let wgs_cursor = XyzTileCursor::new_with_polygons(
         spec.wgs84_bbox,
-        spec.wgs84_polygon_rings.clone(),
+        spec.wgs84_aoi_polygons.clone(),
         spec.zoom_levels.clone(),
     );
     let total_target = wgs_cursor.count_total_tiles();

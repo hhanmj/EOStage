@@ -3567,3 +3567,849 @@ fn slice2_overlay_porter_duff_compositing_end_to_end() {
     let _ = srv.join();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn repair_zero_http_from_paused_and_failed_completes_without_race_and_rejects_invalid_statuses() {
+    use crate::xyz_tile_task::tile_cache::{TileCacheDb, TILE_LAYER_BASE};
+    use crate::xyz_tile_task::{
+        install_xyz_tile_hooks_for_service_and_registry,
+        repair_missing_xyz_tiles_task_with_registry,
+    };
+    use insar_application_service::{ApplicationServiceConfig, UnifiedTaskAction};
+    use insar_core::TaskLifecycleStatus;
+
+    let valid_png = make_solid_256_png(40, 160, 80, 255);
+    let dir = unique_temp_dir("repair_zero_http_race");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let service = Arc::new(ApplicationService::new(
+        ApplicationServiceConfig::business_store(app_dir.join("store.sqlite3")),
+    ));
+    service.startup().expect("startup service");
+    let reg: &'static XyzTileTaskRegistry = Box::leak(Box::new(XyzTileTaskRegistry::new()));
+    let app_dir_for_hook = app_dir.clone();
+    install_xyz_tile_hooks_for_service_and_registry(
+        Arc::clone(&service),
+        Arc::new(move || app_dir_for_hook.clone()),
+        Arc::new(|| None),
+        reg,
+    );
+
+    // Exercise zero-HTTP repair with allow_missing_fallback=Some(true) from BOTH
+    // Paused and Failed lifecycle states, with provider re-arm hook installed.
+    for (label, initial_state) in [
+        ("from_paused", TaskLifecycleStatus::Paused),
+        ("from_failed", TaskLifecycleStatus::Failed),
+    ] {
+        let spec = XyzTileTaskSpec {
+            source_key: "custom_xyz".to_owned(),
+            // Unreachable loopback port: proves 0 HTTP requests are attempted during repair.
+            custom_url_template: Some("http://127.0.0.1:1/{z}/{x}/{y}.png".to_owned()),
+            bbox: [-10.0, -10.0, 10.0, 10.0],
+            zoom_levels: vec![1], // 4 tiles: (1,0,0), (1,1,0), (1,0,1), (1,1,1)
+            export_format: XyzExportFormat::Gtiff,
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            output_name: Some(format!("zero_http_{label}")),
+            build_pyramids: Some(false),
+            allow_missing_tiles: false,
+            allow_loopback_for_test: true,
+            ..XyzTileTaskSpec::default()
+        };
+        let resolved = spec.validate_and_resolve().expect("resolve spec");
+
+        // Pre-populate tiles.sqlite with 3 ok tiles + 1 sparse-missing tile so
+        // repair needs 0 HTTP fetches and exports immediately.
+        {
+            let mut cache = TileCacheDb::open_or_resume(
+                &resolved.tile_cache_dir,
+                &resolved.resume_fingerprint,
+                false,
+            )
+            .expect("open cache");
+            for (x, y) in [(0, 0), (1, 0), (0, 1)] {
+                cache
+                    .put_ok(
+                        1,
+                        x,
+                        y,
+                        TILE_LAYER_BASE,
+                        valid_png.clone(),
+                        Some("png"),
+                        Some(200),
+                    )
+                    .expect("put ok");
+            }
+            cache
+                .put_missing_sparse(1, 1, 1, TILE_LAYER_BASE, Some(404))
+                .expect("put sparse");
+            cache.flush_batch().expect("flush cache");
+            cache.close_preserving_files();
+        }
+
+        let item_id = format!("xyz-zero-{label}");
+        let pending_req = insar_application_service::PendingExternalDownloadTaskRequest {
+            dataset: crate::xyz_tile_task::spec::XYZ_TILE_TASK_DATASET.to_owned(),
+            provider_label: "Custom XYZ".to_owned(),
+            item_id: item_id.clone(),
+            display_name: resolved.display_name.clone(),
+            acquisition_datetime: None,
+            bbox: Some(resolved.bbox),
+            output_root: resolved.output_dir.clone(),
+            estimated_bytes: 4096,
+            frequencies: Vec::new(),
+            datasets: vec!["gtiff".to_owned()],
+            band: None,
+            product_level: None,
+            cache_key: Some(resolved.resume_fingerprint.clone()),
+            mosaic_adjacent_frames: false,
+        };
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "xyz_tile_spec".to_owned(),
+            serde_json::to_value(&resolved.raw_spec).expect("serialize spec"),
+        );
+        payload.insert("total_tiles".to_owned(), serde_json::Value::from(4u64));
+        payload.insert(
+            "output_path".to_owned(),
+            serde_json::Value::String(resolved.output_path.to_string_lossy().into_owned()),
+        );
+        payload.insert(
+            "tile_cache_dir".to_owned(),
+            serde_json::Value::String(resolved.tile_cache_dir.to_string_lossy().into_owned()),
+        );
+        let recorded = service
+            .record_pending_external_download_batch_with_payloads(
+                std::slice::from_ref(&pending_req),
+                Some(&[payload]),
+            )
+            .expect("record task");
+        let task_id = recorded.task_id;
+
+        match initial_state {
+            TaskLifecycleStatus::Paused => {
+                let (_, rev) = service
+                    .task_lifecycle_status_and_revision(&task_id)
+                    .expect("lookup")
+                    .expect("exists");
+                service
+                    .task_action(task_id.clone(), rev, UnifiedTaskAction::Pause)
+                    .expect("transition to paused");
+            }
+            TaskLifecycleStatus::Failed => {
+                service
+                    .mark_pending_external_download_task_failed(
+                        &task_id,
+                        &item_id,
+                        "XYZ_INCOMPLETE_TILES",
+                        "simulated failure",
+                    )
+                    .expect("transition to failed");
+            }
+            _ => unreachable!(),
+        }
+
+        let resp = repair_missing_xyz_tiles_task_with_registry(
+            Arc::clone(&service),
+            app_dir.clone(),
+            task_id.clone(),
+            Some(true),
+            None,
+            reg,
+            0,
+        )
+        .expect("repair should succeed");
+        reg.join_task(&resp.task_id);
+
+        assert!(
+            resolved.output_path.is_file(),
+            "{label}: exported BigTIFF must exist on disk and never be deleted by late-cancel race"
+        );
+        let final_status = service
+            .task_lifecycle_status_and_revision(&task_id)
+            .expect("query status")
+            .map(|(st, _)| st);
+        assert_eq!(
+            final_status,
+            Some(TaskLifecycleStatus::Completed),
+            "{label}: SQLite lifecycle must reach Completed"
+        );
+
+        // Completed task must now be rejected with XYZ_REPAIR_INVALID_STATUS.
+        let completed_err = repair_missing_xyz_tiles_task_with_registry(
+            Arc::clone(&service),
+            app_dir.clone(),
+            task_id.clone(),
+            Some(true),
+            None,
+            reg,
+            0,
+        )
+        .expect_err("completed task must reject repair");
+        assert!(
+            completed_err.contains("XYZ_REPAIR_INVALID_STATUS"),
+            "unexpected error for completed task: {completed_err}"
+        );
+    }
+
+    // Queued task (not yet Paused/Failed/Cancelled) must also reject repair with XYZ_REPAIR_INVALID_STATUS.
+    let queued_req = insar_application_service::PendingExternalDownloadTaskRequest {
+        dataset: crate::xyz_tile_task::spec::XYZ_TILE_TASK_DATASET.to_owned(),
+        provider_label: "Custom XYZ".to_owned(),
+        item_id: "xyz-queued-only".to_owned(),
+        display_name: "Queued XYZ".to_owned(),
+        acquisition_datetime: None,
+        bbox: Some([0.0, 0.0, 1.0, 1.0]),
+        output_root: out_dir.clone(),
+        estimated_bytes: 1024,
+        frequencies: Vec::new(),
+        datasets: vec!["gtiff".to_owned()],
+        band: None,
+        product_level: None,
+        cache_key: Some("queued_only_fp".to_owned()),
+        mosaic_adjacent_frames: false,
+    };
+    let queued_rec = service
+        .record_pending_external_download_batch_with_payloads(
+            std::slice::from_ref(&queued_req),
+            None,
+        )
+        .expect("record queued task");
+    let queued_err = repair_missing_xyz_tiles_task_with_registry(
+        Arc::clone(&service),
+        app_dir.clone(),
+        queued_rec.task_id,
+        None,
+        None,
+        reg,
+        0,
+    )
+    .expect_err("queued task must reject repair");
+    assert!(
+        queued_err.contains("XYZ_REPAIR_INVALID_STATUS"),
+        "unexpected error for queued task: {queued_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gdal_staging_promotion_preserves_sibling_tif_and_writes_non_3857_warped_vrt() {
+    use crate::xyz_tile_task::writers::promote_staged_gdal_deliverables;
+
+    let dir = unique_temp_dir("gdal_staging_promotion");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    // Pre-existing user GeoTIFF with the same stem MUST remain untouched byte-for-byte.
+    let sentinel_tif = out_dir.join("scene.tif");
+    let sentinel_bytes = b"USER_PREEXISTING_GEOTIFF_SENTINEL_BYTES_1234567890";
+    fs::write(&sentinel_tif, sentinel_bytes).expect("write sentinel tif");
+
+    // 1) ENVI promotion
+    {
+        let stage = dir.join("stage_envi");
+        fs::create_dir_all(&stage).expect("mkdir stage envi");
+        fs::write(stage.join("scene.tif"), b"intermediate_gdal_tif").expect("stage tif");
+        fs::write(stage.join("scene.bin"), b"ENVI_RAW_BYTES").expect("stage bin");
+        fs::write(stage.join("scene.hdr"), b"ENVI\nsamples = 256\n").expect("stage hdr");
+
+        let dest = out_dir.join("scene.bin");
+        let (actual, bytes) = promote_staged_gdal_deliverables(
+            XyzExportFormat::Envi,
+            &stage,
+            &dest,
+            None,
+            "EPSG:4326",
+        )
+        .expect("promote envi");
+        assert_eq!(actual, dest);
+        assert!(bytes > 0);
+        assert_eq!(fs::read(&dest).expect("read bin"), b"ENVI_RAW_BYTES");
+        assert_eq!(
+            fs::read(out_dir.join("scene.hdr")).expect("read hdr"),
+            b"ENVI\nsamples = 256\n"
+        );
+        assert_eq!(
+            fs::read(&sentinel_tif).expect("read sentinel tif"),
+            sentinel_bytes,
+            "ENVI promotion must never overwrite or delete sibling scene.tif"
+        );
+    }
+
+    // 2) PNG promotion
+    {
+        let stage = dir.join("stage_png");
+        fs::create_dir_all(&stage).expect("mkdir stage png");
+        fs::write(stage.join("scene.tif"), b"intermediate_gdal_tif").expect("stage tif");
+        fs::write(stage.join("scene.png"), b"PNG_BYTES").expect("stage png");
+        fs::write(stage.join("scene.pgw"), b"1.0\n0\n0\n-1.0\n0\n0\n").expect("stage pgw");
+        fs::write(stage.join("scene.prj"), b"EPSG:4326").expect("stage prj");
+
+        let dest = out_dir.join("scene.png");
+        let (actual, _) = promote_staged_gdal_deliverables(
+            XyzExportFormat::Png,
+            &stage,
+            &dest,
+            None,
+            "EPSG:4326",
+        )
+        .expect("promote png");
+        assert_eq!(actual, dest);
+        assert_eq!(fs::read(&dest).expect("read png"), b"PNG_BYTES");
+        assert!(out_dir.join("scene.pgw").is_file());
+        assert!(out_dir.join("scene.prj").is_file());
+        assert_eq!(
+            fs::read(&sentinel_tif).expect("read sentinel tif"),
+            sentinel_bytes,
+            "PNG promotion must never overwrite or delete sibling scene.tif"
+        );
+    }
+
+    // 3) JPG promotion
+    {
+        let stage = dir.join("stage_jpg");
+        fs::create_dir_all(&stage).expect("mkdir stage jpg");
+        fs::write(stage.join("scene.tif"), b"intermediate_gdal_tif").expect("stage tif");
+        fs::write(stage.join("scene.jpg"), b"JPG_BYTES").expect("stage jpg");
+        fs::write(stage.join("scene.jgw"), b"1.0\n0\n0\n-1.0\n0\n0\n").expect("stage jgw");
+        fs::write(stage.join("scene.prj"), b"EPSG:4326").expect("stage prj");
+
+        let dest = out_dir.join("scene.jpg");
+        let (actual, _) = promote_staged_gdal_deliverables(
+            XyzExportFormat::Jpg,
+            &stage,
+            &dest,
+            None,
+            "EPSG:4326",
+        )
+        .expect("promote jpg");
+        assert_eq!(actual, dest);
+        assert_eq!(fs::read(&dest).expect("read jpg"), b"JPG_BYTES");
+        assert!(out_dir.join("scene.jgw").is_file());
+        assert_eq!(
+            fs::read(&sentinel_tif).expect("read sentinel tif"),
+            sentinel_bytes,
+            "JPG promotion must never overwrite or delete sibling scene.tif"
+        );
+    }
+
+    // 4) Non-EPSG:3857 VRT promotion -> emits scene_warped.tif + valid scene.vrt
+    {
+        let stage = dir.join("stage_vrt");
+        fs::create_dir_all(&stage).expect("mkdir stage vrt");
+        fs::write(stage.join("scene_warped.tif"), b"WARPED_4326_TIF_BYTES")
+            .expect("stage warped tif");
+        let meta = serde_json::json!({
+            "width": 512,
+            "height": 256,
+            "bands": 4,
+            "has_alpha": true,
+            "crs": "EPSG:4326",
+            "geotransform": [116.0, 0.001, 0.0, 40.0, 0.0, -0.001],
+        });
+
+        let dest = out_dir.join("scene.vrt");
+        let (actual, _) = promote_staged_gdal_deliverables(
+            XyzExportFormat::Vrt,
+            &stage,
+            &dest,
+            Some(&meta),
+            "EPSG:4326",
+        )
+        .expect("promote non-3857 vrt");
+        assert_eq!(actual, dest);
+        assert_eq!(
+            fs::read(out_dir.join("scene_warped.tif")).expect("read companion"),
+            b"WARPED_4326_TIF_BYTES"
+        );
+        let vrt_xml = fs::read_to_string(&dest).expect("read vrt xml");
+        assert!(vrt_xml.contains("rasterXSize=\"512\" rasterYSize=\"256\""));
+        assert!(vrt_xml.contains(">EPSG:4326</SRS>"));
+        assert!(vrt_xml
+            .contains("<SourceFilename relativeToVRT=\"1\">scene_warped.tif</SourceFilename>"));
+        assert!(vrt_xml.contains("<ColorInterp>Alpha</ColorInterp>"));
+        assert_eq!(
+            fs::read(&sentinel_tif).expect("read sentinel tif"),
+            sentinel_bytes,
+            "Non-3857 VRT promotion must preserve unrelated scene.tif"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cursor_overlapping_multipolygon_union_hole_exclusion_and_eager_aoi_validation() {
+    let dir = unique_temp_dir("polygon_union_and_aoi_val");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    // Two overlapping polygons in a FeatureCollection whose intersection covers
+    // tile (5, 16, 15): lon [0..11.25], lat [0..11.178].
+    let overlap_fc = serde_json::json!({
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [-10.0, -10.0],
+                        [30.0, -10.0],
+                        [30.0, 30.0],
+                        [-10.0, 30.0],
+                        [-10.0, -10.0]
+                    ]]
+                }
+            },
+            {
+                "type": "Feature",
+                "properties": {},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [-5.0, -5.0],
+                        [25.0, -5.0],
+                        [25.0, 25.0],
+                        [-5.0, 25.0],
+                        [-5.0, -5.0]
+                    ]]
+                }
+            }
+        ]
+    });
+
+    let overlap_spec = XyzTileTaskSpec {
+        source_key: "osm".to_owned(),
+        bbox: [-10.0, -10.0, 30.0, 30.0],
+        aoi_geojson: Some(overlap_fc),
+        zoom_levels: vec![5],
+        export_format: XyzExportFormat::Gtiff,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        ..XyzTileTaskSpec::default()
+    };
+    let resolved_overlap = overlap_spec
+        .validate_and_resolve()
+        .expect("overlapping FeatureCollection must resolve");
+    let overlap_tiles: Vec<(u32, u32, u32)> = XyzTileCursor::new_with_polygons(
+        resolved_overlap.bbox,
+        resolved_overlap.aoi_polygons.clone(),
+        resolved_overlap.zoom_levels.clone(),
+    )
+    .collect();
+    assert!(
+        overlap_tiles.contains(&(5, 16, 15)),
+        "tile strictly inside P1 intersect P2 must be included under union semantics, not XORed out"
+    );
+
+    // Polygon with an inner hole covering tile (5, 16, 15) strictly inside the hole.
+    let donut_gj = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [-30.0, -30.0],
+                [40.0, -30.0],
+                [40.0, 40.0],
+                [-30.0, 40.0],
+                [-30.0, -30.0]
+            ],
+            [
+                [-2.0, -2.0],
+                [15.0, -2.0],
+                [15.0, 15.0],
+                [-2.0, 15.0],
+                [-2.0, -2.0]
+            ]
+        ]
+    });
+    let donut_spec = XyzTileTaskSpec {
+        source_key: "osm".to_owned(),
+        bbox: [-30.0, -30.0, 40.0, 40.0],
+        aoi_geojson: Some(donut_gj),
+        zoom_levels: vec![5],
+        export_format: XyzExportFormat::Gtiff,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        ..XyzTileTaskSpec::default()
+    };
+    let resolved_donut = donut_spec
+        .validate_and_resolve()
+        .expect("donut polygon must resolve");
+    let donut_tiles: Vec<(u32, u32, u32)> = XyzTileCursor::new_with_polygons(
+        resolved_donut.bbox,
+        resolved_donut.aoi_polygons.clone(),
+        resolved_donut.zoom_levels.clone(),
+    )
+    .collect();
+    assert!(
+        !donut_tiles.contains(&(5, 16, 15)),
+        "tile strictly inside polygon hole must be excluded"
+    );
+    assert!(
+        donut_tiles.contains(&(5, 18, 13)),
+        "tile inside donut ring outside hole must be included"
+    );
+
+    // Non-polygonal / empty GeoJSON AOIs must fail fast with XYZ_INVALID_AOI_GEOJSON.
+    for bad_gj in [
+        serde_json::json!({"type": "Point", "coordinates": [116.4, 39.9]}),
+        serde_json::json!({"type": "LineString", "coordinates": [[116.0, 39.0], [117.0, 40.0]]}),
+        serde_json::json!({"type": "FeatureCollection", "features": []}),
+    ] {
+        let bad_spec = XyzTileTaskSpec {
+            source_key: "osm".to_owned(),
+            bbox: [115.0, 38.0, 118.0, 41.0],
+            aoi_geojson: Some(bad_gj),
+            zoom_levels: vec![8],
+            export_format: XyzExportFormat::Gtiff,
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            ..XyzTileTaskSpec::default()
+        };
+        let err = bad_spec
+            .validate_and_resolve()
+            .expect_err("non-polygonal GeoJSON must be rejected eagerly");
+        assert!(
+            err.contains("XYZ_INVALID_AOI_GEOJSON"),
+            "expected XYZ_INVALID_AOI_GEOJSON, got: {err}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn png_jpg_submit_preflight_enforces_canvas_and_jpeg_axis_limits() {
+    use crate::xyz_tile_task::spec::XYZ_SINGLE_IMAGE_MAX_TILES;
+
+    assert_eq!(XYZ_SINGLE_IMAGE_MAX_TILES, 976);
+
+    let dir = unique_temp_dir("png_jpg_preflight");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let tile_lon = |z: u32, x: f64| (x / (1u64 << z) as f64) * 360.0 - 180.0;
+    let tile_lat = |z: u32, y: f64| {
+        let n = std::f64::consts::PI * (1.0 - 2.0 * y / (1u64 << z) as f64);
+        n.sinh().atan().to_degrees()
+    };
+
+    // (a) 32x32 = 1024-tile PNG and JPG (8192x8192 = 67.1M px > 64M px) rejected up front.
+    let bbox_32x32 = [
+        tile_lon(10, 500.5),
+        tile_lat(10, 531.5),
+        tile_lon(10, 531.5),
+        tile_lat(10, 500.5),
+    ];
+    for fmt in [XyzExportFormat::Png, XyzExportFormat::Jpg] {
+        let err = XyzTileTaskSpec {
+            source_key: "osm".to_owned(),
+            bbox: bbox_32x32,
+            zoom_levels: vec![10],
+            export_format: fmt,
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            ..XyzTileTaskSpec::default()
+        }
+        .validate_and_resolve()
+        .expect_err("32x32 PNG/JPG must fail canvas budget preflight");
+        assert!(
+            err.contains("XYZ_IMAGE_CANVAS_TOO_LARGE"),
+            "unexpected error for 32x32 {fmt:?}: {err}"
+        );
+    }
+
+    // (b) Diagonal sparse polygon AOI with <976 cursor tiles inside a 40x40 bounding grid
+    // must be rejected at submit/resolve time because stitched bounding canvas is 10240x10240 (>64M px).
+    let x0 = tile_lon(10, 500.5);
+    let x1 = tile_lon(10, 539.5);
+    let y_top = tile_lat(10, 500.5);
+    let y_bot = tile_lat(10, 539.5);
+    let diag_strip = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [x0, y_top],
+            [x0 + 0.05, y_top],
+            [x1, y_bot],
+            [x1 - 0.05, y_bot],
+            [x0, y_top]
+        ]]
+    });
+    let diag_spec = XyzTileTaskSpec {
+        source_key: "osm".to_owned(),
+        bbox: [x0, y_bot, x1, y_top],
+        aoi_geojson: Some(diag_strip),
+        zoom_levels: vec![10],
+        export_format: XyzExportFormat::Png,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        ..XyzTileTaskSpec::default()
+    };
+    let diag_err = diag_spec
+        .validate_and_resolve()
+        .expect_err("40x40 bounding grid sparse PNG must fail preflight");
+    assert!(
+        diag_err.contains("XYZ_IMAGE_CANVAS_TOO_LARGE"),
+        "unexpected error for sparse diagonal 40x40 PNG: {diag_err}"
+    );
+
+    // (c) 256x1 = 256-tile (65,536x256 px) JPG rejected up front; 255x1 (65,280x256 px) passes.
+    let bbox_256x1 = [
+        tile_lon(10, 400.5),
+        tile_lat(10, 500.6),
+        tile_lon(10, 655.5),
+        tile_lat(10, 500.4),
+    ];
+    let jpg_256_err = XyzTileTaskSpec {
+        source_key: "osm".to_owned(),
+        bbox: bbox_256x1,
+        zoom_levels: vec![10],
+        export_format: XyzExportFormat::Jpg,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        ..XyzTileTaskSpec::default()
+    }
+    .validate_and_resolve()
+    .expect_err("256x1 (65536px wide) JPG must fail preflight");
+    assert!(
+        jpg_256_err.contains("XYZ_IMAGE_CANVAS_TOO_LARGE"),
+        "unexpected error for 256x1 JPG: {jpg_256_err}"
+    );
+
+    let bbox_255x1 = [
+        tile_lon(10, 400.5),
+        tile_lat(10, 500.6),
+        tile_lon(10, 654.5),
+        tile_lat(10, 500.4),
+    ];
+    XyzTileTaskSpec {
+        source_key: "osm".to_owned(),
+        bbox: bbox_255x1,
+        zoom_levels: vec![10],
+        export_format: XyzExportFormat::Jpg,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        ..XyzTileTaskSpec::default()
+    }
+    .validate_and_resolve()
+    .expect("255x1 (65280px wide) JPG must pass preflight");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn raster_mosaic_enforces_single_zoom_while_containers_allow_multi_zoom() {
+    let dir = unique_temp_dir("single_zoom_raster_invariant");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    for raster_fmt in [
+        XyzExportFormat::Gtiff,
+        XyzExportFormat::Cog,
+        XyzExportFormat::Png,
+        XyzExportFormat::Jpg,
+        XyzExportFormat::Envi,
+        XyzExportFormat::Vrt,
+    ] {
+        let err = XyzTileTaskSpec {
+            source_key: "osm".to_owned(),
+            bbox: [116.3, 39.85, 116.4, 39.95],
+            zoom_levels: vec![10, 11],
+            export_format: raster_fmt,
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            ..XyzTileTaskSpec::default()
+        }
+        .validate_and_resolve()
+        .expect_err("multi-zoom raster mosaic must be rejected");
+        assert!(
+            err.contains("XYZ_MULTI_ZOOM_NOT_SUPPORTED_FOR_RASTER"),
+            "expected XYZ_MULTI_ZOOM_NOT_SUPPORTED_FOR_RASTER for {raster_fmt:?}, got: {err}"
+        );
+    }
+
+    for container_fmt in [
+        XyzExportFormat::Pmtiles,
+        XyzExportFormat::Mbtiles,
+        XyzExportFormat::RawFolder,
+        XyzExportFormat::Zip,
+    ] {
+        XyzTileTaskSpec {
+            source_key: "osm".to_owned(),
+            bbox: [116.3, 39.85, 116.4, 39.95],
+            zoom_levels: vec![10, 11],
+            export_format: container_fmt,
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            ..XyzTileTaskSpec::default()
+        }
+        .validate_and_resolve()
+        .expect("multi-zoom container export must remain supported");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn telemetry_bounds_for_rectified_gcj02_planning_and_overlay_repair_stage_progress() {
+    use crate::xyz_tile_task::count_planned_source_tiles;
+    use crate::xyz_tile_task::telemetry::{TileDownloadPhase, TileProgressTracker};
+    use crate::xyz_tile_task::worker::{run_tile_download_pipeline, WorkerRunOutcome};
+
+    let dir = unique_temp_dir("telemetry_bounds_gcj_overlay");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    // 1) Rectified GCJ-02 source tile planning matches `plan_gcj02_source_tiles` exactly.
+    let gcj_spec = XyzTileTaskSpec {
+        source_key: "amap_satellite".to_owned(),
+        bbox: [116.25, 39.80, 116.45, 40.00],
+        zoom_levels: vec![10],
+        export_format: XyzExportFormat::Gtiff,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        rectify_gcj02: Some(true),
+        ..XyzTileTaskSpec::default()
+    };
+    let resolved_gcj = gcj_spec.validate_and_resolve().expect("resolve gcj02");
+    let planned_total = count_planned_source_tiles(&resolved_gcj).expect("plan gcj02 total");
+    let (x_min, x_max, y_min, y_max) =
+        crate::xyz_tile_task::cursor::zoom_tile_range(resolved_gcj.wgs84_bbox, 10);
+    let expected_src = crate::geodata_tools::plan_gcj02_source_tiles(
+        &[(10, x_min, x_max, y_min, y_max)],
+        crate::xyz_tile_task::spec::XYZ_GRID_SPLIT_MAX_TILES as usize,
+    )
+    .expect("plan direct");
+    assert_eq!(planned_total, expected_src.len() as u64);
+
+    // 2) Overlay repair (`repair_missing_only = true`) advances `stage_done` across
+    // both Base and Overlay fetches to `stage_done == stage_total` without double counting.
+    let base_png = Arc::new(make_solid_256_png(100, 120, 140, 255));
+    let overlay_png = Arc::new(make_solid_256_png(255, 255, 255, 128));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind mock");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop);
+    let base_ref = Arc::clone(&base_png);
+    let ov_ref = Arc::clone(&overlay_png);
+
+    let srv = thread::spawn(move || {
+        while !stop_ref.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    let payload = if path.starts_with("/overlay/") {
+                        &ov_ref
+                    } else {
+                        &base_ref
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(payload);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let _ov_guard = {
+        let mut g = crate::geodata_tools::TEST_OVERLAY_URL_TEMPLATE_OVERRIDE
+            .lock()
+            .unwrap();
+        *g = Some(format!(
+            "http://{addr}/overlay/{{overlay}}/{{z}}/{{x}}/{{y}}.png"
+        ));
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = crate::geodata_tools::TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock() {
+                    *g = None;
+                }
+            }
+        }
+        ResetGuard
+    };
+
+    let spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        custom_url_template: Some(format!("http://{addr}/base/{{z}}/{{x}}/{{y}}.png")),
+        bbox: [0.0, 0.0, 1.0, 1.0],
+        zoom_levels: vec![0], // 1 base + 1 overlay = 2 repair jobs
+        export_format: XyzExportFormat::Png,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("overlay_repair_telemetry".to_owned()),
+        overlay_source: Some("esri_labels".to_owned()),
+        repair_missing_only: true,
+        max_qps: Some(128.0),
+        concurrency: Some(1),
+        allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
+    };
+    let resolved = spec.validate_and_resolve().expect("resolve overlay repair");
+    let events: Arc<Mutex<Vec<TileDownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&events);
+    let sink: ProgressSink = Arc::new(move |p: &TileDownloadProgress| {
+        events_sink.lock().unwrap().push(p.clone());
+    });
+    let tracker = Arc::new(TileProgressTracker::new(
+        "t-ov-rep".to_owned(),
+        "i-ov-rep".to_owned(),
+        1,
+        4096,
+        None,
+        Some(sink),
+    ));
+    let outcome = run_tile_download_pipeline(
+        &resolved,
+        &app_dir,
+        Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new()),
+        tracker,
+        0,
+    );
+    assert!(matches!(outcome, WorkerRunOutcome::Completed(_)));
+
+    let recorded_events = events.lock().unwrap();
+    let repair_events: Vec<&TileDownloadProgress> = recorded_events
+        .iter()
+        .filter(|e| e.phase == TileDownloadPhase::RepairingMissing)
+        .collect();
+    assert!(
+        !repair_events.is_empty(),
+        "expected RepairingMissing telemetry events"
+    );
+    for ev in &repair_events {
+        assert!(
+            ev.completed_tiles <= ev.total_tiles,
+            "completed_tiles ({}) must never exceed total_tiles ({})",
+            ev.completed_tiles,
+            ev.total_tiles
+        );
+        if let (Some(done), Some(total)) = (ev.stage_done, ev.stage_total) {
+            assert!(
+                done <= total,
+                "stage_done ({done}) must never exceed stage_total ({total})"
+            );
+        }
+    }
+    assert!(
+        repair_events
+            .iter()
+            .any(|e| e.stage_done == Some(2) && e.stage_total == Some(2)),
+        "overlay repair stage_done must reach stage_total=2 across Base+Overlay: {repair_events:?}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = fs::remove_dir_all(&dir);
+}

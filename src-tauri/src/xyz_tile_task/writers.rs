@@ -18,7 +18,10 @@ use crate::geodata_tools::{
 use crate::pmtiles_writer::PmTilesWriteMetadata;
 use crate::xyz_tile_task::pmtiles_v2::{open_writable_sidecar_nofollow, PmTilesStreamingSessionV2};
 use crate::xyz_tile_task::registry::XyzTileControl;
-use crate::xyz_tile_task::spec::{is_safe_existing_file, XyzExportFormat};
+use crate::xyz_tile_task::spec::{
+    is_safe_existing_file, PolygonRingsWithHoles, XyzExportFormat, MAX_JPEG_AXIS_PX,
+    MAX_SINGLE_PNG_JPG_PIXELS,
+};
 
 const MBTILES_BATCH_SIZE: usize = 256;
 const RAW_FOLDER_META_FILENAME: &str = ".eostage_raw_tile_meta.json";
@@ -996,9 +999,6 @@ impl XyzTileWriterSession {
 
 const EPSG3857_WKT: &str = "PROJCS[\"WGS 84 / Pseudo-Mercator\",GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AUTHORITY[\"EPSG\",\"4326\"]],PROJECTION[\"Mercator_1SP\"],PARAMETER[\"central_meridian\",0],PARAMETER[\"scale_factor\",1],PARAMETER[\"false_easting\",0],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1,AUTHORITY[\"EPSG\",\"9001\"]],AXIS[\"Easting\",EAST],AXIS[\"Northing\",NORTH],EXTENSION[\"PROJ4\",\"+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs\"],AUTHORITY[\"EPSG\",\"3857\"]]";
 
-/// Maximum pixel count for a single in-memory PNG/JPEG stitched canvas (256 MiB RGBA).
-const MAX_SINGLE_PNG_JPG_PIXELS: u64 = 64_000_000;
-
 /// Export the target format from a populated `TileCacheDb`.
 ///
 /// - Pure-Rust zero-GDAL path: `gtiff` (`EPSG:3857`), `png` (`EPSG:3857`),
@@ -1121,6 +1121,16 @@ fn output_rings_for_spec(
         spec.polygon_rings.clone()
     } else {
         spec.wgs84_polygon_rings.clone()
+    }
+}
+
+fn output_polygons_for_spec(
+    spec: &crate::xyz_tile_task::spec::ResolvedXyzTileSpec,
+) -> Option<Vec<PolygonRingsWithHoles>> {
+    if spec.is_gcj02 && !spec.rectify_gcj02 {
+        spec.aoi_polygons.clone()
+    } else {
+        spec.wgs84_aoi_polygons.clone()
     }
 }
 
@@ -1551,6 +1561,11 @@ fn export_pure_rust_png_or_jpg(
 
         let width_u64 = tiles_x * (insar_gis::BIGTIFF_TILE_SIZE as u64);
         let height_u64 = tiles_y * (insar_gis::BIGTIFF_TILE_SIZE as u64);
+        if is_jpg && (width_u64 > MAX_JPEG_AXIS_PX || height_u64 > MAX_JPEG_AXIS_PX) {
+            return Err(format!(
+                "XYZ_IMAGE_CANVAS_TOO_LARGE: JPEG export dimensions {width_u64}x{height_u64} exceed JPEG single-axis limit ({MAX_JPEG_AXIS_PX} px); use GeoTIFF (BigTIFF) for streaming export"
+            ));
+        }
         let total_px = width_u64.saturating_mul(height_u64);
         if total_px == 0 || total_px > MAX_SINGLE_PNG_JPG_PIXELS {
             return Err(format!(
@@ -1736,8 +1751,8 @@ fn export_pure_rust_zip(
     let _ = fs::remove_file(&stage_path);
 
     let out_bbox = output_bbox_for_spec(spec);
-    let out_rings = output_rings_for_spec(spec);
-    let cursor = XyzTileCursor::new(out_bbox, out_rings, spec.zoom_levels.clone());
+    let out_polygons = output_polygons_for_spec(spec);
+    let cursor = XyzTileCursor::new_with_polygons(out_bbox, out_polygons, spec.zoom_levels.clone());
     let total_tiles = cursor.count_total_tiles();
     tracker.set_stage_progress(TileDownloadPhase::Packaging, 0, total_tiles, None);
 
@@ -1850,8 +1865,8 @@ fn export_container_from_cache(
     use crate::xyz_tile_task::telemetry::TileDownloadPhase;
 
     let out_bbox = output_bbox_for_spec(spec);
-    let out_rings = output_rings_for_spec(spec);
-    let cursor = XyzTileCursor::new(out_bbox, out_rings, spec.zoom_levels.clone());
+    let out_polygons = output_polygons_for_spec(spec);
+    let cursor = XyzTileCursor::new_with_polygons(out_bbox, out_polygons, spec.zoom_levels.clone());
     let total_tiles = cursor.count_total_tiles();
 
     // Open the target container writer directly without acquiring a duplicate
@@ -2114,17 +2129,18 @@ fn export_gdal_ondisk_from_cache(
         let origin_y = insar_gis::EPSG3857_ORIGIN_SHIFT - f64::from(y_min) * tile_span;
         let geotransform = [origin_x, res, 0.0, origin_y, 0.0, -res];
 
-        // For ENVI / PNG / JPG extra targets, `stream_ops` writes the companion
-        // `.bin`+`.hdr` / `.png`+`.pgw` / `.jpg`+`.jgw` alongside a primary `.tif`.
-        // Pass a distinct `.tif` path when `dest_path` does not end with `.tif`.
-        let gdal_primary_tif = if dest_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"))
-        {
-            dest_path.clone()
+        // Keep all intermediate GDAL outputs strictly inside `stage_dir` so
+        // pre-existing sibling files in `output_dir` (e.g., `<stem>.tif` when
+        // exporting ENVI/PNG/JPG) are never overwritten or deleted.
+        let stem = dest_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("xyz_export");
+        let gdal_primary_tif = if spec.export_format == XyzExportFormat::Vrt {
+            stage_dir.join(format!("{stem}_warped.tif"))
         } else {
-            dest_path.with_extension("tif")
+            stage_dir.join(format!("{stem}.tif"))
         };
 
         tracker.set_stage_progress(TileDownloadPhase::Packaging, 0, 1, None);
@@ -2146,35 +2162,36 @@ fn export_gdal_ondisk_from_cache(
             None,
             target_crs_opt,
         );
-        let _ = fs::remove_dir_all(&stage_dir);
 
-        if let Err(err) = stitch_res {
-            let code = if err.code() == insar_gis::NativeGisErrorCode::GisEngineUnavailable {
-                if spec.is_gcj02 && spec.rectify_gcj02 {
-                    "GCJ02_RECTIFICATION_UNAVAILABLE"
+        let stitch_meta = match stitch_res {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&stage_dir);
+                let code = if err.code() == insar_gis::NativeGisErrorCode::GisEngineUnavailable {
+                    if spec.is_gcj02 && spec.rectify_gcj02 {
+                        "GCJ02_RECTIFICATION_UNAVAILABLE"
+                    } else {
+                        "XYZ_STITCH_UNAVAILABLE"
+                    }
                 } else {
-                    "XYZ_STITCH_UNAVAILABLE"
-                }
-            } else {
-                "XYZ_GDAL_EXPORT_FAILED"
-            };
-            return Err(format!("{code}: {err}"));
-        }
+                    "XYZ_GDAL_EXPORT_FAILED"
+                };
+                return Err(format!("{code}: {err}"));
+            }
+        };
         tracker.set_stage_progress(TileDownloadPhase::Packaging, 1, 1, None);
         tracker.set_stage_progress(TileDownloadPhase::Finalizing, 0, 1, None);
 
-        // If user requested ENVI / PNG / JPG specifically (not GTiff/COG), remove
-        // the intermediate `.tif` sibling if it differs from `dest_path`.
-        if gdal_primary_tif != dest_path && dest_path.exists() {
-            let _ = fs::remove_file(&gdal_primary_tif);
-        }
+        let promote_res = promote_staged_gdal_deliverables(
+            spec.export_format,
+            &stage_dir,
+            &dest_path,
+            Some(&stitch_meta),
+            &spec.output_crs,
+        );
+        let _ = fs::remove_dir_all(&stage_dir);
+        let (actual_path, bytes) = promote_res?;
 
-        let actual_path = if dest_path.exists() {
-            dest_path
-        } else {
-            gdal_primary_tif
-        };
-        let bytes = fs::metadata(&actual_path).map(|m| m.len()).unwrap_or(0);
         total_bytes_written = total_bytes_written.saturating_add(bytes);
         final_primary_path = actual_path;
         tracker.set_stage_progress(TileDownloadPhase::Finalizing, 1, 1, None);
@@ -2185,6 +2202,299 @@ fn export_gdal_ondisk_from_cache(
         bytes_written: total_bytes_written,
         tile_count: total_tiles_written,
     }))
+}
+
+fn xml_escape_attr_or_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Write a GDAL VRT XML file referencing a relative warped GeoTIFF companion
+/// (`relativeToVRT="1"`) with the warped dataset's exact SRS, dimensions,
+/// GeoTransform, and bands.
+pub(crate) fn write_warped_companion_vrt(
+    vrt_path: &Path,
+    companion_filename: &str,
+    stitch_meta: Option<&serde_json::Value>,
+    fallback_crs: &str,
+) -> Result<(), String> {
+    let meta = stitch_meta
+        .ok_or_else(|| "XYZ_VRT_MISSING_METADATA: missing warped dataset metadata".to_owned())?;
+    let width = meta
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "XYZ_VRT_INVALID_METADATA: missing positive raster width".to_owned())?;
+    let height = meta
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "XYZ_VRT_INVALID_METADATA: missing positive raster height".to_owned())?;
+    let bands = meta
+        .get("bands")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
+        .unwrap_or(3);
+    let has_alpha = meta
+        .get("has_alpha")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(bands >= 4);
+    let crs = meta
+        .get("crs")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_crs);
+    let gt_arr = meta
+        .get("geotransform")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() == 6)
+        .ok_or_else(|| {
+            "XYZ_VRT_INVALID_METADATA: missing 6-element warped geotransform".to_owned()
+        })?;
+    let mut gt = [0.0f64; 6];
+    for (idx, val) in gt_arr.iter().enumerate() {
+        let num = val
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| "XYZ_VRT_INVALID_METADATA: non-finite geotransform value".to_owned())?;
+        gt[idx] = num;
+    }
+
+    let axis_mapping =
+        if crs.eq_ignore_ascii_case("EPSG:4326") || crs.eq_ignore_ascii_case("EPSG:4490") {
+            "2,1"
+        } else {
+            "1,2"
+        };
+    let escaped_crs = xml_escape_attr_or_text(crs);
+    let escaped_file = xml_escape_attr_or_text(companion_filename);
+
+    let mut xml = String::with_capacity(1024);
+    xml.push_str(&format!(
+        "<VRTDataset rasterXSize=\"{width}\" rasterYSize=\"{height}\">\n"
+    ));
+    xml.push_str(&format!(
+        "  <SRS dataAxisToSRSAxisMapping=\"{axis_mapping}\">{escaped_crs}</SRS>\n"
+    ));
+    xml.push_str(&format!(
+        "  <GeoTransform>{:.15}, {:.15}, {:.15}, {:.15}, {:.15}, {:.15}</GeoTransform>\n",
+        gt[0], gt[1], gt[2], gt[3], gt[4], gt[5]
+    ));
+
+    for band in 1..=bands {
+        let color_interp = match band {
+            1 => "Red",
+            2 => "Green",
+            3 => "Blue",
+            4 if has_alpha => "Alpha",
+            _ => "Undefined",
+        };
+        xml.push_str(&format!(
+            "  <VRTRasterBand dataType=\"Byte\" band=\"{band}\">\n"
+        ));
+        xml.push_str(&format!("    <ColorInterp>{color_interp}</ColorInterp>\n"));
+        xml.push_str("    <SimpleSource>\n");
+        xml.push_str(&format!(
+            "      <SourceFilename relativeToVRT=\"1\">{escaped_file}</SourceFilename>\n"
+        ));
+        xml.push_str(&format!("      <SourceBand>{band}</SourceBand>\n"));
+        xml.push_str(&format!(
+            "      <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{width}\" ySize=\"{height}\" />\n"
+        ));
+        xml.push_str(&format!(
+            "      <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{width}\" ySize=\"{height}\" />\n"
+        ));
+        xml.push_str("    </SimpleSource>\n");
+        xml.push_str("  </VRTRasterBand>\n");
+    }
+
+    if bands == 3 && has_alpha {
+        xml.push_str("  <MaskBand>\n");
+        xml.push_str("    <VRTRasterBand dataType=\"Byte\">\n");
+        xml.push_str("      <SimpleSource>\n");
+        xml.push_str(&format!(
+            "        <SourceFilename relativeToVRT=\"1\">{escaped_file}</SourceFilename>\n"
+        ));
+        xml.push_str("        <SourceBand>mask,1</SourceBand>\n");
+        xml.push_str(&format!(
+            "        <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"{width}\" ySize=\"{height}\" />\n"
+        ));
+        xml.push_str(&format!(
+            "        <DstRect xOff=\"0\" yOff=\"0\" xSize=\"{width}\" ySize=\"{height}\" />\n"
+        ));
+        xml.push_str("      </SimpleSource>\n");
+        xml.push_str("    </VRTRasterBand>\n");
+        xml.push_str("  </MaskBand>\n");
+    }
+
+    xml.push_str("</VRTDataset>\n");
+
+    let mut f = open_writable_sidecar_nofollow(vrt_path, true, false, false)?;
+    f.write_all(xml.as_bytes())
+        .map_err(|e| format!("XYZ_VRT_STAGE_WRITE_FAILED: {e}"))?;
+    f.flush()
+        .map_err(|e| format!("XYZ_VRT_STAGE_FLUSH_FAILED: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("XYZ_VRT_STAGE_SYNC_FAILED: {e}"))?;
+    Ok(())
+}
+
+/// Preflight every destination deliverable path and atomically promote ONLY the
+/// requested format deliverables from `stage_dir` into `dest_path`'s parent
+/// directory (never overwriting or deleting any pre-existing `<stem>.tif` when
+/// exporting `Envi`, `Png`, `Jpg`, or non-`EPSG:3857` `Vrt`).
+pub(crate) fn promote_staged_gdal_deliverables(
+    export_format: XyzExportFormat,
+    stage_dir: &Path,
+    dest_path: &Path,
+    stitch_meta: Option<&serde_json::Value>,
+    fallback_crs: &str,
+) -> Result<(PathBuf, u64), String> {
+    let out_parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = dest_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("xyz_export");
+
+    let mut plan: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
+    match export_format {
+        XyzExportFormat::Gtiff | XyzExportFormat::Cog => {
+            let src_tif = stage_dir.join(format!("{stem}.tif"));
+            if !src_tif.is_file() {
+                return Err(format!(
+                    "XYZ_GDAL_MISSING_STAGED_OUTPUT: expected staged GeoTIFF '{}'",
+                    src_tif.display()
+                ));
+            }
+            plan.push((src_tif, dest_path.to_path_buf(), "XYZ_GDAL_TIF_PUBLISH"));
+        }
+        XyzExportFormat::Envi => {
+            let src_bin = stage_dir.join(format!("{stem}.bin"));
+            let src_hdr = stage_dir.join(format!("{stem}.hdr"));
+            if !src_bin.is_file() || !src_hdr.is_file() {
+                return Err(format!(
+                    "XYZ_GDAL_MISSING_STAGED_OUTPUT: expected staged ENVI .bin and .hdr in '{}'",
+                    stage_dir.display()
+                ));
+            }
+            plan.push((
+                src_bin,
+                dest_path.to_path_buf(),
+                "XYZ_GDAL_ENVI_BIN_PUBLISH",
+            ));
+            plan.push((
+                src_hdr,
+                dest_path.with_extension("hdr"),
+                "XYZ_GDAL_ENVI_HDR_PUBLISH",
+            ));
+        }
+        XyzExportFormat::Png => {
+            let src_png = stage_dir.join(format!("{stem}.png"));
+            if !src_png.is_file() {
+                return Err(format!(
+                    "XYZ_GDAL_MISSING_STAGED_OUTPUT: expected staged PNG '{}'",
+                    src_png.display()
+                ));
+            }
+            plan.push((src_png, dest_path.to_path_buf(), "XYZ_GDAL_PNG_PUBLISH"));
+            for (ext, tag) in [
+                ("pgw", "XYZ_GDAL_PGW_PUBLISH"),
+                ("prj", "XYZ_GDAL_PRJ_PUBLISH"),
+            ] {
+                let src = stage_dir.join(format!("{stem}.{ext}"));
+                if src.is_file() {
+                    plan.push((src, dest_path.with_extension(ext), tag));
+                }
+            }
+            let src_aux = stage_dir.join(format!("{stem}.png.aux.xml"));
+            if src_aux.is_file() {
+                let dst_aux = PathBuf::from(format!(
+                    "{}.aux.xml",
+                    dest_path.as_os_str().to_string_lossy()
+                ));
+                plan.push((src_aux, dst_aux, "XYZ_GDAL_AUX_XML_PUBLISH"));
+            }
+        }
+        XyzExportFormat::Jpg => {
+            let src_jpg = stage_dir.join(format!("{stem}.jpg"));
+            if !src_jpg.is_file() {
+                return Err(format!(
+                    "XYZ_GDAL_MISSING_STAGED_OUTPUT: expected staged JPG '{}'",
+                    src_jpg.display()
+                ));
+            }
+            plan.push((src_jpg, dest_path.to_path_buf(), "XYZ_GDAL_JPG_PUBLISH"));
+            for (ext, tag) in [
+                ("jgw", "XYZ_GDAL_JGW_PUBLISH"),
+                ("prj", "XYZ_GDAL_PRJ_PUBLISH"),
+            ] {
+                let src = stage_dir.join(format!("{stem}.{ext}"));
+                if src.is_file() {
+                    plan.push((src, dest_path.with_extension(ext), tag));
+                }
+            }
+            let src_aux = stage_dir.join(format!("{stem}.jpg.aux.xml"));
+            if src_aux.is_file() {
+                let dst_aux = PathBuf::from(format!(
+                    "{}.aux.xml",
+                    dest_path.as_os_str().to_string_lossy()
+                ));
+                plan.push((src_aux, dst_aux, "XYZ_GDAL_AUX_XML_PUBLISH"));
+            }
+        }
+        XyzExportFormat::Vrt => {
+            let companion_name = format!("{stem}_warped.tif");
+            let src_companion = stage_dir.join(&companion_name);
+            if !src_companion.is_file() {
+                return Err(format!(
+                    "XYZ_GDAL_MISSING_STAGED_OUTPUT: expected staged warped GeoTIFF '{}'",
+                    src_companion.display()
+                ));
+            }
+            let src_vrt = stage_dir.join(format!("{stem}.vrt"));
+            write_warped_companion_vrt(&src_vrt, &companion_name, stitch_meta, fallback_crs)?;
+            plan.push((
+                src_companion,
+                out_parent.join(&companion_name),
+                "XYZ_GDAL_VRT_COMPANION_PUBLISH",
+            ));
+            plan.push((src_vrt, dest_path.to_path_buf(), "XYZ_GDAL_VRT_PUBLISH"));
+        }
+        other => {
+            return Err(format!(
+                "XYZ_GDAL_UNSUPPORTED_FORMAT: '{}' is not handled by GDAL staging promotion",
+                other.as_str()
+            ));
+        }
+    }
+
+    for (_, dst, tag) in &plan {
+        preflight_safe_output_file(dst, tag)?;
+    }
+
+    let mut total_bytes = 0u64;
+    for (src, dst, tag) in &plan {
+        let exp_dev_ino = fs::File::open(src).ok().and_then(|f| file_dev_ino(&f));
+        atomic_replace_verified_file(src, dst, exp_dev_ino, tag)?;
+        total_bytes = total_bytes.saturating_add(fs::metadata(dst).map(|m| m.len()).unwrap_or(0));
+    }
+
+    Ok((dest_path.to_path_buf(), total_bytes))
 }
 
 fn write_file_atomically(dest: &Path, bytes: &[u8], context_tag: &str) -> Result<(), String> {

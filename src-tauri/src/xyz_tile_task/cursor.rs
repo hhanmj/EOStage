@@ -260,6 +260,60 @@ fn classify_tile_against_rings(
     }
 }
 
+#[derive(Clone, Debug)]
+struct PolygonWithBounds {
+    rings: Vec<RingWithBounds>,
+    bbox: [f64; 4],
+}
+
+impl PolygonWithBounds {
+    fn from_exterior_and_holes(exterior: &[[f64; 2]], holes: &[Vec<[f64; 2]>]) -> Option<Self> {
+        let ext = RingWithBounds::from_ring(exterior)?;
+        let mut bbox = ext.bbox;
+        let mut rings = Vec::with_capacity(1 + holes.len());
+        rings.push(ext);
+        for hole in holes {
+            if let Some(hr) = RingWithBounds::from_ring(hole) {
+                bbox[0] = bbox[0].min(hr.bbox[0]);
+                bbox[1] = bbox[1].min(hr.bbox[1]);
+                bbox[2] = bbox[2].max(hr.bbox[2]);
+                bbox[3] = bbox[3].max(hr.bbox[3]);
+                rings.push(hr);
+            }
+        }
+        Some(Self { rings, bbox })
+    }
+}
+
+fn classify_tile_against_polygons(
+    tile_bbox: [f64; 4],
+    polygons: &[PolygonWithBounds],
+) -> TilePolygonRelation {
+    let mut any_intersects = false;
+    for poly in polygons {
+        if !bboxes_overlap(tile_bbox, poly.bbox) {
+            continue;
+        }
+        match classify_tile_against_rings(tile_bbox, &poly.rings) {
+            TilePolygonRelation::Inside => {
+                // If any single polygon completely covers all 4 tile corners with
+                // zero boundary/hole intersections on that polygon, the union
+                // strictly covers the entire tile.
+                return TilePolygonRelation::Inside;
+            }
+            TilePolygonRelation::Intersects => {
+                any_intersects = true;
+            }
+            TilePolygonRelation::Outside => {}
+        }
+    }
+    if any_intersects {
+        TilePolygonRelation::Intersects
+    } else {
+        TilePolygonRelation::Outside
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RectSpan {
     z: u32,
@@ -311,7 +365,7 @@ enum CursorMode {
         active: Option<RectSpan>,
     },
     Quadtree {
-        rings: Vec<RingWithBounds>,
+        polygons: Vec<PolygonWithBounds>,
         zoom_idx: usize,
         stack: Vec<QuadNode>,
         active_inside: Option<RectSpan>,
@@ -322,7 +376,8 @@ enum CursorMode {
 ///
 /// - Rectangular AOIs use O(1) memory (`RectSpan`).
 /// - Polygon-clipped AOIs use an O(depth) quadtree DFS stack (`<= 4 * max_z`
-///   frames, ~2 KB) with O(1) `Inside` subtree fast-paths.
+///   frames, ~2 KB) with O(1) `Inside` subtree fast-paths, evaluating per-polygon
+///   even-odd parity for holes and logical OR union across polygons.
 #[derive(Clone, Debug)]
 pub struct XyzTileCursor {
     bbox: [f64; 4],
@@ -331,9 +386,31 @@ pub struct XyzTileCursor {
 }
 
 impl XyzTileCursor {
+    /// Construct a cursor from legacy flat rings (ring 0 = exterior, remaining rings = holes).
     pub fn new(
         bbox: [f64; 4],
         polygon_rings: Option<Vec<Vec<[f64; 2]>>>,
+        zoom_levels: Vec<u32>,
+    ) -> Self {
+        let structured = polygon_rings.and_then(|rings| {
+            let mut valid: Vec<Vec<[f64; 2]>> =
+                rings.into_iter().filter(|r| r.len() >= 3).collect();
+            if valid.is_empty() {
+                None
+            } else {
+                let ext = valid.remove(0);
+                Some(vec![(ext, valid)])
+            }
+        });
+        Self::new_with_polygons(bbox, structured, zoom_levels)
+    }
+
+    /// Construct a cursor from structured `(exterior, interior_holes)` polygons,
+    /// combining multiple polygons with union (`OR`) semantics while preserving
+    /// even-odd hole exclusion within each polygon.
+    pub fn new_with_polygons(
+        bbox: [f64; 4],
+        polygons: Option<Vec<crate::xyz_tile_task::spec::PolygonRingsWithHoles>>,
         mut zoom_levels: Vec<u32>,
     ) -> Self {
         for z in &mut zoom_levels {
@@ -343,13 +420,13 @@ impl XyzTileCursor {
         }
         zoom_levels.sort_unstable();
         zoom_levels.dedup();
-        let parsed_rings: Vec<RingWithBounds> = polygon_rings
+        let parsed_polygons: Vec<PolygonWithBounds> = polygons
             .unwrap_or_default()
             .iter()
-            .filter_map(|r| RingWithBounds::from_ring(r))
+            .filter_map(|(ext, holes)| PolygonWithBounds::from_exterior_and_holes(ext, holes))
             .collect();
 
-        let mode = if parsed_rings.is_empty() {
+        let mode = if parsed_polygons.is_empty() {
             let active = zoom_levels.first().map(|&z| {
                 let (x_min, x_max, y_min, y_max) = zoom_tile_range(bbox, z);
                 RectSpan::new(z, x_min, x_max, y_min, y_max)
@@ -364,7 +441,7 @@ impl XyzTileCursor {
                 push_root_nodes_for_zoom(bbox, first_z, &mut stack);
             }
             CursorMode::Quadtree {
-                rings: parsed_rings,
+                polygons: parsed_polygons,
                 zoom_idx: 0,
                 stack,
                 active_inside: None,
@@ -380,13 +457,22 @@ impl XyzTileCursor {
 
     /// Return a fresh cursor reset to the start of the same AOI & zoom levels.
     pub fn reset(&self) -> Self {
-        let rings = match &self.mode {
+        let polygons = match &self.mode {
             CursorMode::Rect { .. } => None,
-            CursorMode::Quadtree { rings, .. } => {
-                Some(rings.iter().map(|r| r.points.clone()).collect())
-            }
+            CursorMode::Quadtree { polygons, .. } => Some(
+                polygons
+                    .iter()
+                    .filter_map(|p| {
+                        let (ext, holes) = p.rings.split_first()?;
+                        Some((
+                            ext.points.clone(),
+                            holes.iter().map(|h| h.points.clone()).collect(),
+                        ))
+                    })
+                    .collect(),
+            ),
         };
-        Self::new(self.bbox, rings, self.zoom_levels.clone())
+        Self::new_with_polygons(self.bbox, polygons, self.zoom_levels.clone())
     }
 
     /// Exact count of tiles that this cursor will yield, computed in O(1) for
@@ -404,7 +490,7 @@ impl XyzTileCursor {
                 }
                 total
             }
-            CursorMode::Quadtree { rings, .. } => {
+            CursorMode::Quadtree { polygons, .. } => {
                 let mut total = 0u64;
                 let mut stack = Vec::with_capacity(96);
                 for &target_z in &self.zoom_levels {
@@ -428,7 +514,7 @@ impl XyzTileCursor {
                         }
 
                         let tile_bbox = tile_bounds_wgs84(node.z, node.x, node.y);
-                        match classify_tile_against_rings(tile_bbox, rings) {
+                        match classify_tile_against_polygons(tile_bbox, polygons) {
                             TilePolygonRelation::Outside => {}
                             TilePolygonRelation::Inside => {
                                 let cx_min = sub_x_min.max(tx_min);
@@ -520,7 +606,7 @@ impl Iterator for XyzTileCursor {
                 *active = Some(RectSpan::new(z, x_min, x_max, y_min, y_max));
             },
             CursorMode::Quadtree {
-                rings,
+                polygons,
                 zoom_idx,
                 stack,
                 active_inside,
@@ -563,7 +649,7 @@ impl Iterator for XyzTileCursor {
                 }
 
                 let tile_bbox = tile_bounds_wgs84(node.z, node.x, node.y);
-                match classify_tile_against_rings(tile_bbox, rings) {
+                match classify_tile_against_polygons(tile_bbox, polygons) {
                     TilePolygonRelation::Outside => {}
                     TilePolygonRelation::Inside => {
                         let cx_min = sub_x_min.max(tx_min);
