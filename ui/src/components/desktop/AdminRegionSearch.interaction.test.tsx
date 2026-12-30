@@ -5,7 +5,7 @@ import React, { useState } from "react";
 import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { AdminRegionSearch } from "./AdminRegionSearch";
-import type { AdminBoundary, AdminBoundaryResult, Bbox, Json, NormalizedAoiGeometryResult } from "../../lib/bridge";
+import type { AdminBoundary, AdminBoundaryResult, ApiError, Bbox, Json, NormalizedAoiGeometryResult } from "../../lib/bridge";
 import { clearAoiSearchHistory, saveAoiSearchHistory } from "../../lib/aoiBookmarksAndMerge";
 import { setCurrentLocale } from "../../i18n";
 
@@ -36,7 +36,7 @@ function deferred<T>() {
 function Harness({ services, onApplied, replaceError }: {
   services: {
     search: (query: string, limit: number) => Promise<AdminBoundaryResult>;
-    resolve: (value: AdminBoundary) => Promise<AdminBoundary>;
+    resolve: (value: AdminBoundary) => Promise<AdminBoundary | ApiError>;
     normalize?: (geojson: Json, fallbackGeometry?: Record<string, unknown> | null) => Promise<NormalizedAoiGeometryResult>;
   };
   onApplied?: (geometry: Record<string, unknown> | null, label: string) => void;
@@ -763,5 +763,654 @@ test("AdminRegionSearch clear catches rejected onReplaceAoi without unhandled re
     assert.equal(unhandled.length, 0);
   } finally {
     process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("AdminRegionSearch surfaces real formatted backend errors on apply, preview, and merge-basket instead of invalidPolygonHint", async () => {
+  const hefeiCandidate: AdminBoundary = {
+    label: "合肥市",
+    display_name: "合肥市, 安徽省",
+    admin_level: "city",
+    provider: "datav",
+    provider_object_id: "340100",
+    bbox: { west: 116.6, south: 30.9, east: 117.9, north: 32.5, crs: "EPSG:4326" },
+  };
+  const invalidPolygonHint = "该候选项不含有效行政区多边形边界，请选择省/市/县级行政区";
+
+  // 1. STORE_SCHEMA_NEWER on apply, preview, and merge basket surfaces upgrade guidance, NOT invalidPolygonHint
+  let resolveCount = 0;
+  const schemaView = render(
+    <Harness
+      services={{
+        search: async () => ok([hefeiCandidate]),
+        resolve: async () => {
+          resolveCount += 1;
+          return {
+            ok: false,
+            code: "STORE_SCHEMA_NEWER",
+            error: "Store schema v47 is newer than supported v46",
+          };
+        },
+      }}
+    />,
+  );
+  const schemaInput = schemaView.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(schemaInput);
+  fireEvent.change(schemaInput, { target: { value: "合肥" } });
+  fireEvent.keyDown(schemaInput, { key: "Enter" });
+  const schemaOption = await schemaView.findByRole("option");
+
+  // Click apply directly -> real formatted STORE_SCHEMA_NEWER message, single resolve call
+  fireEvent.click(schemaOption);
+  await waitFor(() => assert.ok(schemaView.queryByTestId("aoi-admin-error-banner") !== null));
+  const applyBannerText = schemaView.getByTestId("aoi-admin-error-banner").textContent || "";
+  assert.ok(applyBannerText.includes("更新版本的 EOStage"), `expected STORE_SCHEMA_NEWER message, got: ${applyBannerText}`);
+  assert.equal(applyBannerText.includes(invalidPolygonHint), false);
+  assert.equal(resolveCount, 1);
+
+  // Hover preview -> real formatted STORE_SCHEMA_NEWER message (not generic previewFailed)
+  fireEvent.click(schemaView.getByTestId("aoi-admin-error-dismiss"));
+  await waitFor(() => assert.ok(schemaView.queryByTestId("aoi-admin-error-banner") === null));
+  fireEvent.mouseEnter(schemaOption);
+  await waitFor(() => assert.ok(schemaView.queryByTestId("aoi-admin-error-banner") !== null));
+  const previewBannerText = schemaView.getByTestId("aoi-admin-error-banner").textContent || "";
+  assert.ok(previewBannerText.includes("更新版本的 EOStage"), `expected STORE_SCHEMA_NEWER on preview, got: ${previewBannerText}`);
+
+  // Merge basket + -> real formatted STORE_SCHEMA_NEWER message (not generic invalidBoundary)
+  fireEvent.click(schemaView.getByTestId("aoi-admin-error-dismiss"));
+  await waitFor(() => assert.ok(schemaView.queryByTestId("aoi-admin-error-banner") === null));
+  fireEvent.click(schemaView.getByRole("button", { name: /加入合并 合肥市/ }));
+  await waitFor(() => assert.ok(schemaView.queryByTestId("aoi-admin-error-banner") !== null));
+  const basketBannerText = schemaView.getByTestId("aoi-admin-error-banner").textContent || "";
+  assert.ok(basketBannerText.includes("更新版本的 EOStage"), `expected STORE_SCHEMA_NEWER on basket, got: ${basketBannerText}`);
+  cleanup();
+
+  // 2. BOUNDARY_PROVIDER_UNAVAILABLE surfaces network/proxy guidance, NOT invalidPolygonHint
+  const providerView = render(
+    <Harness
+      services={{
+        search: async () => ok([hefeiCandidate]),
+        resolve: async () => ({
+          ok: false,
+          code: "BOUNDARY_PROVIDER_UNAVAILABLE",
+          error: "DataV connection timed out",
+        }),
+      }}
+    />,
+  );
+  const providerInput = providerView.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(providerInput);
+  fireEvent.change(providerInput, { target: { value: "合肥" } });
+  fireEvent.keyDown(providerInput, { key: "Enter" });
+  fireEvent.click(await providerView.findByRole("option"));
+  await waitFor(() => assert.ok(providerView.queryByTestId("aoi-admin-error-banner") !== null));
+  const providerBannerText = providerView.getByTestId("aoi-admin-error-banner").textContent || "";
+  assert.ok(
+    providerBannerText.includes("边界服务暂时不可用"),
+    `expected BOUNDARY_PROVIDER_UNAVAILABLE message, got: ${providerBannerText}`,
+  );
+  assert.equal(providerBannerText.includes(invalidPolygonHint), false);
+  cleanup();
+
+  // 3. Thrown IPC exception surfaces formatted error, NOT invalidPolygonHint
+  const thrownView = render(
+    <Harness
+      services={{
+        search: async () => ok([hefeiCandidate]),
+        resolve: async () => {
+          throw new Error("网络连接超时，请检查代理配置");
+        },
+      }}
+    />,
+  );
+  const thrownInput = thrownView.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(thrownInput);
+  fireEvent.change(thrownInput, { target: { value: "合肥" } });
+  fireEvent.keyDown(thrownInput, { key: "Enter" });
+  fireEvent.click(await thrownView.findByRole("option"));
+  await waitFor(() => assert.ok(thrownView.queryByTestId("aoi-admin-error-banner") !== null));
+  const thrownBannerText = thrownView.getByTestId("aoi-admin-error-banner").textContent || "";
+  assert.ok(
+    thrownBannerText.includes("网络连接超时"),
+    `expected thrown error message, got: ${thrownBannerText}`,
+  );
+  assert.equal(thrownBannerText.includes(invalidPolygonHint), false);
+});
+
+test("AdminRegionSearch still shows invalidPolygonHint when resolve genuinely returns point-only, null geometry, or BOUNDARY_GEOMETRY_UNAVAILABLE", async () => {
+  const poiCandidate: AdminBoundary = {
+    label: "某兴趣点",
+    display_name: "某兴趣点, 合肥市",
+    admin_level: "poi",
+    provider: "nominatim",
+    provider_object_id: "relation:99999",
+    bbox: { west: 117.2, south: 31.8, east: 117.3, north: 31.9, crs: "EPSG:4326" },
+  };
+  const invalidPolygonHint = "该候选项不含有效行政区多边形边界，请选择省/市/县级行政区";
+
+  const cases: Array<{ name: string; response: AdminBoundary | ApiError }> = [
+    {
+      name: "point-only geometry",
+      response: {
+        ...poiCandidate,
+        geometry: { type: "Point", coordinates: [117.227, 31.82] },
+      },
+    },
+    {
+      name: "null geometry",
+      response: {
+        ...poiCandidate,
+        geometry: null,
+      },
+    },
+    {
+      name: "BOUNDARY_GEOMETRY_UNAVAILABLE backend response",
+      response: {
+        ok: false,
+        code: "BOUNDARY_GEOMETRY_UNAVAILABLE",
+        error: "应用服务暂时不可用",
+      },
+    },
+  ];
+
+  for (const item of cases) {
+    const view = render(
+      <Harness
+        services={{
+          search: async () => ok([poiCandidate]),
+          resolve: async () => item.response,
+        }}
+      />,
+    );
+    const input = view.getByRole("textbox", { name: "空间范围" });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "某兴趣点" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(await view.findByRole("option"));
+    await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") !== null));
+    const bannerText = view.getByTestId("aoi-admin-error-banner").textContent || "";
+    assert.ok(
+      bannerText.includes(invalidPolygonHint),
+      `case ${item.name}: expected invalidPolygonHint, got: ${bannerText}`,
+    );
+    cleanup();
+  }
+});
+
+test("stale in-flight apply, preview, and merge-basket resolves are discarded after typing a new query or pressing Escape", async () => {
+  const hefeiCandidate: AdminBoundary = {
+    label: "合肥市",
+    display_name: "合肥市, 安徽省",
+    admin_level: "city",
+    provider: "datav",
+    provider_object_id: "340100",
+    bbox: { west: 116.6, south: 30.9, east: 117.9, north: 32.5, crs: "EPSG:4326" },
+  };
+  const wuhanCandidate: AdminBoundary = {
+    label: "武汉市",
+    display_name: "武汉市, 湖北省",
+    admin_level: "city",
+    provider: "datav",
+    provider_object_id: "420100",
+    bbox: { west: 113.7, south: 29.9, east: 115.1, north: 31.4, crs: "EPSG:4326" },
+  };
+
+  // Scenario A: Slow apply + merge-basket resolve for 合肥市 is superseded by typing a new search (武汉)
+  const slowHefeiApply = deferred<AdminBoundary | ApiError>();
+  const appliedLabels: string[] = [];
+  const searchView = render(
+    <Harness
+      onApplied={(_geom, label) => { appliedLabels.push(label); }}
+      services={{
+        search: async (q) => ok(q.includes("武汉") ? [wuhanCandidate] : [hefeiCandidate]),
+        resolve: async (c) => {
+          if (c.provider_object_id === "340100") return slowHefeiApply.promise;
+          return { ...c, geometry: newGeometry };
+        },
+      }}
+    />,
+  );
+  const searchInput = searchView.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(searchInput);
+  fireEvent.change(searchInput, { target: { value: "合肥" } });
+  fireEvent.keyDown(searchInput, { key: "Enter" });
+  const hefeiOption = await searchView.findByRole("option");
+
+  // Click 合肥市 (starts slow resolve), then immediately type 武汉 and press Enter
+  fireEvent.click(hefeiOption);
+  fireEvent.change(searchInput, { target: { value: "武汉" } });
+  fireEvent.keyDown(searchInput, { key: "Enter" });
+  const wuhanOption = await searchView.findByRole("option", { name: /武汉市/ });
+  assert.equal((wuhanOption as HTMLButtonElement).disabled, false);
+
+  // Now the stale 合肥市 resolve finally completes with valid geometry -> MUST NOT replace AOI or wipe 武汉 dropdown!
+  await act(async () => {
+    slowHefeiApply.resolve({ ...hefeiCandidate, geometry: newGeometry });
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(appliedLabels, []);
+  assert.equal(searchView.getByTestId("aoi").textContent, "武汉市");
+  assert.ok(searchView.getByRole("option").textContent?.includes("武汉市"));
+  assert.ok(searchView.queryByTestId("aoi-admin-error-banner") === null);
+  cleanup();
+
+  // Scenario B: Slow preview + merge-basket + apply superseded by Escape -> no ghost preview, no stale basket item, no delayed error banner
+  const slowPreviewAndBasket = deferred<AdminBoundary | ApiError>();
+  const escapeView = render(
+    <Harness
+      services={{
+        search: async () => ok([hefeiCandidate]),
+        resolve: () => slowPreviewAndBasket.promise,
+      }}
+    />,
+  );
+  const escInput = escapeView.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(escInput);
+  fireEvent.change(escInput, { target: { value: "合肥" } });
+  fireEvent.keyDown(escInput, { key: "Enter" });
+  const escOption = await escapeView.findByRole("option");
+
+  fireEvent.mouseEnter(escOption);
+  fireEvent.click(escapeView.getByRole("button", { name: /加入合并 合肥市/ }));
+  fireEvent.keyDown(escInput, { key: "Escape" });
+  assert.ok(escapeView.queryByRole("option") === null);
+
+  // Resolve stale promise with geometry -> must NOT paint ghost preview or add to merge basket
+  await act(async () => {
+    slowPreviewAndBasket.resolve({ ...hefeiCandidate, geometry: newGeometry });
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(escapeView.getByTestId("preview").textContent, "无预览");
+  assert.ok(escapeView.queryByTestId("aoi-merge-basket") === null);
+  assert.ok(escapeView.queryByTestId("aoi-admin-error-banner") === null);
+  cleanup();
+
+  // Scenario C: Slow preview error superseded by Escape -> must NOT pop delayed error banner
+  const slowPreviewError = deferred<AdminBoundary | ApiError>();
+  const escErrView = render(
+    <Harness
+      services={{
+        search: async () => ok([hefeiCandidate]),
+        resolve: () => slowPreviewError.promise,
+      }}
+    />,
+  );
+  const escErrInput = escErrView.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(escErrInput);
+  fireEvent.change(escErrInput, { target: { value: "合肥" } });
+  fireEvent.keyDown(escErrInput, { key: "Enter" });
+  const escErrOption = await escErrView.findByRole("option");
+
+  fireEvent.mouseEnter(escErrOption);
+  fireEvent.keyDown(escErrInput, { key: "Escape" });
+
+  await act(async () => {
+    slowPreviewError.resolve({
+      ok: false,
+      code: "BOUNDARY_PROVIDER_UNAVAILABLE",
+      error: "DataV timeout",
+    });
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(escErrView.queryByTestId("aoi-admin-error-banner") === null);
+  cleanup();
+
+  // Scenario D: Outside click while preview/apply is in flight cancels both
+  const slowOutside = deferred<AdminBoundary | ApiError>();
+  const outsideApplied: string[] = [];
+  const outsideView = render(
+    <div>
+      <button type="button" data-testid="outside-click-target">outside</button>
+      <Harness
+        onApplied={(_g, label) => { outsideApplied.push(label); }}
+        services={{
+          search: async () => ok([hefeiCandidate]),
+          resolve: () => slowOutside.promise,
+        }}
+      />
+    </div>,
+  );
+  const outInput = outsideView.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(outInput);
+  fireEvent.change(outInput, { target: { value: "合肥" } });
+  fireEvent.keyDown(outInput, { key: "Enter" });
+  const outOption = await outsideView.findByRole("option");
+  fireEvent.click(outOption);
+  fireEvent.mouseDown(outsideView.getByTestId("outside-click-target"));
+
+  await act(async () => {
+    slowOutside.resolve({ ...hefeiCandidate, geometry: newGeometry });
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(outsideApplied, []);
+  assert.equal(outsideView.getByTestId("preview").textContent, "无预览");
+});
+
+test("AdminBoundaryModal formats search/resolve errors truthfully and maps BOUNDARY_GEOMETRY_UNAVAILABLE to missingPolygon", async () => {
+  const hefeiCandidate: AdminBoundary = {
+    label: "合肥市",
+    display_name: "合肥市, 安徽省",
+    admin_level: "city",
+    provider: "datav",
+    provider_object_id: "340100",
+    bbox: { west: 116.6, south: 30.9, east: 117.9, north: 32.5, crs: "EPSG:4326" },
+  };
+  const projectedUnavailable = "当前操作未能取得有效的后台响应，暂时无法确认结果。请先刷新配置或已有任务状态；已发出的请求不要重复提交。";
+
+  // 1. Search error with BOUNDARY_PROVIDER_UNAVAILABLE shows formatted guidance, not raw projected ShellError
+  const searchErrView = render(
+    <Harness
+      services={{
+        search: async () => ({
+          ok: false,
+          code: "BOUNDARY_PROVIDER_UNAVAILABLE",
+          error: projectedUnavailable,
+        }),
+        resolve: async () => hefeiCandidate,
+      }}
+    />,
+  );
+  fireEvent.click(searchErrView.getByTestId("aoi-search-icon"));
+  const modal = await searchErrView.findByTestId("admin-boundary-modal");
+  const modalInput = modal.querySelector("input") as HTMLInputElement;
+  fireEvent.change(modalInput, { target: { value: "合肥" } });
+  fireEvent.keyDown(modalInput, { key: "Enter" });
+  await waitFor(() => {
+    assert.ok(modal.textContent?.includes("边界服务暂时不可用"), `expected formatted search error in modal, got: ${modal.textContent}`);
+  });
+  assert.equal(modal.textContent?.includes(projectedUnavailable), false);
+  cleanup();
+
+  // 2. Resolve error with STORE_SCHEMA_NEWER shows formatted upgrade guidance, and BOUNDARY_GEOMETRY_UNAVAILABLE shows missingPolygon
+  let resolveAttempt = 0;
+  const resolveErrView = render(
+    <Harness
+      services={{
+        search: async () => ok([hefeiCandidate]),
+        resolve: async () => {
+          resolveAttempt += 1;
+          if (resolveAttempt === 1) {
+            return {
+              ok: false,
+              code: "STORE_SCHEMA_NEWER",
+              error: projectedUnavailable,
+            };
+          }
+          return {
+            ok: false,
+            code: "BOUNDARY_GEOMETRY_UNAVAILABLE",
+            error: projectedUnavailable,
+          };
+        },
+      }}
+    />,
+  );
+  fireEvent.click(resolveErrView.getByTestId("aoi-search-icon"));
+  const modal2 = await resolveErrView.findByTestId("admin-boundary-modal");
+  const modalInput2 = modal2.querySelector("input") as HTMLInputElement;
+  fireEvent.change(modalInput2, { target: { value: "合肥" } });
+  fireEvent.keyDown(modalInput2, { key: "Enter" });
+  const candidateBtn = await waitFor(() => {
+    const btn = Array.from(modal2.querySelectorAll("button")).find((el) => el.textContent?.includes("合肥市"));
+    assert.ok(btn);
+    return btn;
+  });
+  fireEvent.click(candidateBtn);
+  const confirmBtn = Array.from(modal2.querySelectorAll("button")).find((el) => el.textContent?.includes("设为工作区 AOI")) as HTMLButtonElement;
+  assert.ok(confirmBtn);
+  fireEvent.click(confirmBtn);
+  await waitFor(() => {
+    assert.ok(modal2.textContent?.includes("更新版本的 EOStage"), `expected STORE_SCHEMA_NEWER in modal, got: ${modal2.textContent}`);
+  });
+  assert.equal(modal2.textContent?.includes(projectedUnavailable), false);
+
+  // Second click returns BOUNDARY_GEOMETRY_UNAVAILABLE -> maps to missingPolygon
+  fireEvent.click(confirmBtn);
+  await waitFor(() => {
+    assert.ok(
+      modal2.textContent?.includes("缺少权威 Polygon/MultiPolygon 空间几何数据"),
+      `expected missingPolygon in modal, got: ${modal2.textContent}`,
+    );
+  });
+  assert.equal(modal2.textContent?.includes(projectedUnavailable), false);
+});
+
+test("clicking a candidate before 400ms debounce expires cancels pending search and completes slow apply", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const searchCalls: string[] = [];
+    const slowResolve = deferred<AdminBoundary | ApiError>();
+    const applied: Array<{ geometry: Record<string, unknown> | null; label: string }> = [];
+    const view = render(
+      <Harness
+        onApplied={(geometry, label) => { applied.push({ geometry, label }); }}
+        services={{
+          search: async (query) => {
+            searchCalls.push(query);
+            return ok([candidate]);
+          },
+          resolve: () => slowResolve.promise,
+        }}
+      />,
+    );
+
+    const input = view.getByRole("textbox", { name: "空间范围" });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "朝阳" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {});
+    const option = view.getByRole("option");
+    assert.deepEqual(searchCalls, ["朝阳"]);
+
+    // Edit query while candidates are visible, then click candidate BEFORE 400ms debounce expires
+    fireEvent.change(input, { target: { value: "朝阳区" } });
+    await act(async () => { t.mock.timers.tick(200); });
+    fireEvent.click(option);
+
+    // Advance past 400ms debounce while resolveGeometry is still pending
+    await act(async () => { t.mock.timers.tick(500); });
+    assert.deepEqual(searchCalls, ["朝阳"], "pending debounced search must be cancelled on candidate selection");
+
+    // Resolve geometry after the debounce window has elapsed
+    await act(async () => {
+      slowResolve.resolve({ ...candidate, geometry: newGeometry });
+    });
+    assert.equal(applied.length, 1);
+    assert.deepEqual(applied[0].geometry, newGeometry);
+    assert.equal(applied[0].label, "朝阳区, 北京市");
+    assert.equal(view.getByTestId("aoi").textContent, "朝阳区, 北京市");
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("adding a candidate to merge basket before 400ms debounce expires cancels pending search and keeps resolved item", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const searchCalls: string[] = [];
+    const slowResolve = deferred<AdminBoundary | ApiError>();
+    const view = render(
+      <Harness
+        services={{
+          search: async (query) => {
+            searchCalls.push(query);
+            return ok([candidate]);
+          },
+          resolve: () => slowResolve.promise,
+        }}
+      />,
+    );
+
+    const input = view.getByRole("textbox", { name: "空间范围" });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "朝阳" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {});
+    assert.deepEqual(searchCalls, ["朝阳"]);
+
+    // Edit query while candidates are visible, then click + merge button BEFORE 400ms debounce expires
+    fireEvent.change(input, { target: { value: "朝阳区" } });
+    await act(async () => { t.mock.timers.tick(200); });
+    const addMergeBtn = view.getByRole("button", { name: /加入合并 朝阳区/ });
+    fireEvent.click(addMergeBtn);
+
+    // Advance past 400ms debounce while resolveGeometry is still pending
+    await act(async () => { t.mock.timers.tick(500); });
+    assert.deepEqual(searchCalls, ["朝阳"], "pending debounced search must be cancelled when adding to merge basket");
+
+    // Resolve geometry after debounce window -> candidate must be added to merge basket
+    await act(async () => {
+      slowResolve.resolve({ ...candidate, geometry: newGeometry });
+    });
+    const basket = view.getByTestId("aoi-merge-basket");
+    assert.ok(basket.textContent?.includes("多区域合并 (1)"));
+    assert.ok(basket.textContent?.includes("朝阳区, 北京市"));
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("typing a subsequent query after clicking a candidate still invalidates the stale in-flight resolve", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const beijing: AdminBoundary = {
+      ...candidate,
+      label: "北京市",
+      display_name: "北京市",
+      provider_object_id: "relation:2",
+    };
+    const searchCalls: string[] = [];
+    const slowResolve = deferred<AdminBoundary | ApiError>();
+    const applied: Array<{ geometry: Record<string, unknown> | null; label: string }> = [];
+    const view = render(
+      <Harness
+        onApplied={(geometry, label) => { applied.push({ geometry, label }); }}
+        services={{
+          search: async (query) => {
+            searchCalls.push(query);
+            return ok(query.includes("北京") ? [beijing] : [candidate]);
+          },
+          resolve: () => slowResolve.promise,
+        }}
+      />,
+    );
+
+    const input = view.getByRole("textbox", { name: "空间范围" });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "朝阳" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {});
+    const option = view.getByRole("option");
+
+    // Click candidate while a pre-selection debounce is pending
+    fireEvent.change(input, { target: { value: "朝阳区" } });
+    await act(async () => { t.mock.timers.tick(100); });
+    fireEvent.click(option);
+
+    // Now type a subsequent query AFTER clicking the candidate
+    await act(async () => { t.mock.timers.tick(100); });
+    fireEvent.change(input, { target: { value: "北京市" } });
+
+    // Stale resolve completes -> must be discarded
+    await act(async () => {
+      slowResolve.resolve({ ...candidate, geometry: newGeometry });
+    });
+    assert.deepEqual(applied, []);
+    assert.equal(view.getByTestId("aoi").textContent, "武汉市");
+
+    // Subsequent query's 400ms debounce fires normally and shows new candidate
+    await act(async () => { t.mock.timers.tick(400); });
+    assert.deepEqual(searchCalls, ["朝阳", "北京市"]);
+    assert.ok(view.getByRole("option").textContent?.includes("北京市"));
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("AdminBoundaryModal cancels pending 300ms debounced search on candidate select/confirm and invalidates stale confirm on subsequent typing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const hefeiCandidate: AdminBoundary = {
+      label: "合肥市",
+      display_name: "合肥市, 安徽省",
+      admin_level: "city",
+      provider: "datav",
+      provider_object_id: "340100",
+      bbox: { west: 116.6, south: 30.9, east: 117.9, north: 32.5, crs: "EPSG:4326" },
+    };
+    const searchCalls: string[] = [];
+    const slowResolve1 = deferred<AdminBoundary | ApiError>();
+    const slowResolve2 = deferred<AdminBoundary | ApiError>();
+    let resolveIdx = 0;
+    const applied: Array<{ geometry: Record<string, unknown> | null; label: string }> = [];
+
+    const view = render(
+      <Harness
+        onApplied={(geometry, label) => { applied.push({ geometry, label }); }}
+        services={{
+          search: async (query) => {
+            searchCalls.push(query);
+            return ok([hefeiCandidate]);
+          },
+          resolve: () => {
+            resolveIdx += 1;
+            return resolveIdx === 1 ? slowResolve1.promise : slowResolve2.promise;
+          },
+        }}
+      />,
+    );
+
+    // Open modal and search 合肥
+    fireEvent.click(view.getByTestId("aoi-search-icon"));
+    const modal = view.getByTestId("admin-boundary-modal");
+    const modalInput = modal.querySelector("input") as HTMLInputElement;
+    fireEvent.change(modalInput, { target: { value: "合肥" } });
+    fireEvent.keyDown(modalInput, { key: "Enter" });
+    await act(async () => {});
+    assert.deepEqual(searchCalls, ["合肥"]);
+
+    // Edit query while candidates are visible, then select candidate BEFORE 300ms debounce expires
+    fireEvent.change(modalInput, { target: { value: "合肥市" } });
+    await act(async () => { t.mock.timers.tick(150); });
+    const candidateBtn = view.getByTestId("admin-modal-candidate-item");
+    fireEvent.click(candidateBtn);
+
+    // Advance past 300ms debounce -> pending search must be cancelled and selection preserved
+    await act(async () => { t.mock.timers.tick(400); });
+    assert.deepEqual(searchCalls, ["合肥"]);
+    const confirmBtn = Array.from(modal.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("设为工作区 AOI"),
+    ) as HTMLButtonElement;
+    assert.ok(confirmBtn);
+    assert.equal(confirmBtn.disabled, false);
+
+    // Confirm and resolve geometry -> AOI is replaced
+    fireEvent.click(confirmBtn);
+    await act(async () => {
+      slowResolve1.resolve({ ...hefeiCandidate, geometry: newGeometry });
+    });
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0].label, "合肥市, 安徽省");
+    assert.deepEqual(applied[0].geometry, newGeometry);
+
+    // Reopen modal, start confirm, then type a subsequent query -> stale confirm is discarded
+    fireEvent.click(view.getByTestId("aoi-search-icon"));
+    const modal2 = view.getByTestId("admin-boundary-modal");
+    const modalInput2 = modal2.querySelector("input") as HTMLInputElement;
+    fireEvent.change(modalInput2, { target: { value: "合肥" } });
+    fireEvent.keyDown(modalInput2, { key: "Enter" });
+    await act(async () => {});
+    fireEvent.click(view.getByTestId("admin-modal-candidate-item"));
+    const confirmBtn2 = Array.from(modal2.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("设为工作区 AOI"),
+    ) as HTMLButtonElement;
+    fireEvent.click(confirmBtn2);
+    fireEvent.change(modalInput2, { target: { value: "武汉" } });
+    await act(async () => {
+      slowResolve2.resolve({ ...hefeiCandidate, geometry: newGeometry });
+    });
+    assert.equal(applied.length, 1, "stale modal confirm after subsequent typing must be discarded");
+  } finally {
+    t.mock.timers.reset();
   }
 });

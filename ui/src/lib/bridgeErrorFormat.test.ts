@@ -767,6 +767,57 @@ test("TIANDITU_TOKEN_REQUIRED, XYZ_*, and Wayback errors preserve guidance clean
   }
 });
 
+test("secondary BOUNDARY_* codes preserve scrubbed ShellError context over Tauri IPC without leaking fallback tokens, paths, or secrets", () => {
+  const projectedUnavailable = "当前操作未能取得有效的后台响应，暂时无法确认结果。请先刷新配置或已有任务状态；已发出的请求不要重复提交。";
+
+  const withFallbackPrefix = formatBridgeError({
+    ok: false,
+    code: "BOUNDARY_PROVIDER_IDENTITY_INVALID",
+    error: projectedUnavailable,
+    context: "fallback:china_selector;DataV 行政区划代码无效或不在受支持的国内索引中，请通过中国行政区选择器选择后加载",
+  });
+  assert.equal(
+    withFallbackPrefix,
+    "DataV 行政区划代码无效或不在受支持的国内索引中，请通过中国行政区选择器选择后加载",
+  );
+  assert.doesNotMatch(withFallbackPrefix, /fallback:china_selector|操作失败/);
+
+  const taiwanRateLimit = formatBridgeError({
+    ok: false,
+    code: "BOUNDARY_TAIWAN_FIRST_LOAD_FAILED",
+    error: projectedUnavailable,
+    context: "台湾行政区边界首次加载被服务限流：请稍后重试",
+  });
+  assert.equal(taiwanRateLimit, "台湾行政区边界首次加载被服务限流：请稍后重试");
+
+  const withSlashScope = formatBridgeError({
+    ok: false,
+    code: "BOUNDARY_QUERY_REQUIRED",
+    error: projectedUnavailable,
+    context: "请输入地名或选择省/市/区后再加载行政边界",
+  });
+  assert.equal(withSlashScope, "请输入地名或选择省/市/区后再加载行政边界");
+
+  // Bare fallback token, secrets, URLs, local paths, and internal terms must NEVER leak.
+  for (const unsafeContext of [
+    "fallback:china_selector",
+    "token=abc123 导致失败",
+    "访问 https://internal.example/api 失败",
+    "读取 /Users/alice/secret.sqlite3 失败",
+    "读取 C:\\Users\\alice\\tasks.sqlite3 失败",
+    "Store 内部状态错误",
+  ]) {
+    const formatted = formatBridgeError({
+      ok: false,
+      code: "BOUNDARY_PROVIDER_REQUEST_INVALID",
+      error: projectedUnavailable,
+      context: unsafeContext,
+    });
+    assert.doesNotMatch(formatted, /fallback:china_selector|abc123|internal\.example|alice|Store/);
+    assert.match(formatted, /操作失败/);
+  }
+});
+
 test("LICSAR_UPSTREAM_NOT_FOUND wrapped in V3_OPEN_GEODATA_QUERY_FAILED never blames proxy settings in zh-CN, en, or ja", () => {
   const wrapped = {
     code: "V3_OPEN_GEODATA_QUERY_FAILED",

@@ -13,7 +13,7 @@ use insar_provider::boundary::{
     NominatimBoundaryProvider, ProviderBoundaryCandidate, ProviderBoundaryFeature,
 };
 use insar_provider::geoboundaries::{GeoBoundariesProvider, GeoBoundaryCatalog};
-use insar_store::{canonical_utc_identity_timestamp, StoreError, StoredAdministrativeBoundary};
+use insar_store::{canonical_utc_identity_timestamp, StoredAdministrativeBoundary};
 use serde_json::{Map, Value};
 
 use crate::admin_boundaries::{
@@ -963,12 +963,25 @@ fn load_persistent_boundary(
         .load_administrative_boundary(provider, provider_object_id)
     {
         Ok(stored) => stored,
-        Err(StoreError::InvalidSnapshot { .. } | StoreError::Corrupt(_)) => return Ok(None),
-        Err(error) => return Err(ApplicationServiceError::from(error)),
+        Err(error) => {
+            eprintln!(
+                "[boundary_service] optional persistent cache read failed, treating as miss: code={}",
+                error.code()
+            );
+            return Ok(None);
+        }
     };
-    stored
-        .map(|stored| normalize_feature(provider, stored_feature(stored), "hit"))
-        .transpose()
+    match stored.map(|stored| normalize_feature(provider, stored_feature(stored), "hit")) {
+        Some(Ok(result)) => Ok(Some(result)),
+        Some(Err(error)) => {
+            eprintln!(
+                "[boundary_service] optional persistent cache row invalid, treating as miss: code={}",
+                error.code()
+            );
+            Ok(None)
+        }
+        None => Ok(None),
+    }
 }
 
 fn persist_boundaries(
@@ -1000,7 +1013,7 @@ fn persist_boundary(
             reason: "administrative boundary cache timestamp is invalid".to_owned(),
         }
     })?;
-    store
+    if let Err(error) = store
         .lock()
         .map_err(|_| ApplicationServiceError::StatePoisoned)?
         .upsert_administrative_boundary(&StoredAdministrativeBoundary {
@@ -1021,7 +1034,13 @@ fn persist_boundary(
             attribution: result.attribution.clone(),
             cached_at,
         })
-        .map_err(ApplicationServiceError::from)
+    {
+        eprintln!(
+            "[boundary_service] optional persistent cache write failed, continuing with resolved boundary: code={}",
+            error.code()
+        );
+    }
+    Ok(())
 }
 
 fn stored_feature(stored: StoredAdministrativeBoundary) -> ProviderBoundaryFeature {
