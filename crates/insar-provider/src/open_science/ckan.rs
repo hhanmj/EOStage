@@ -22,6 +22,7 @@ use super::SourceSearchOutcome;
 
 const EMBEDDED_CKAN_PORTALS_JSON: &str = include_str!("ckan_portals.json");
 const EXPECTED_SCHEMA_VERSION: &str = "eostage.ckan_portals.v1";
+const MAX_CKAN_FILTER_SCAN_PAGES: u32 = 5;
 
 static EMBEDDED_PORTALS: OnceLock<Result<Vec<CkanPortalSpec>, String>> = OnceLock::new();
 
@@ -186,13 +187,26 @@ pub(crate) fn search_ckan_outcome(
         vec![None]
     };
 
-    let oversample = !request.aoi_polygons.is_empty() || !request.resource_formats.is_empty();
-    let rows = if oversample {
+    let has_local_filter = !request.aoi_polygons.is_empty()
+        || !request.resource_formats.is_empty()
+        || request.bbox.is_some()
+        || request.year_from.is_some()
+        || request.year_to.is_some()
+        || request.license.is_some();
+    let multi_portal_or_split = selected_portals.len() > 1 || remote_bboxes.len() > 1;
+    let use_prefix_scan = has_local_filter || multi_portal_or_split;
+
+    let page_size_usize = request.page_size as usize;
+    let target_offset = ((request.page.saturating_sub(1)) as usize).saturating_mul(page_size_usize);
+    let needed_matches = (request.page as usize).saturating_mul(page_size_usize);
+
+    let batch_rows = if has_local_filter {
         request.page_size.saturating_mul(2).min(MAX_PAGE_SIZE)
     } else {
         request.page_size.min(MAX_PAGE_SIZE)
-    };
-    let start = request
+    }
+    .max(1);
+    let direct_start = request
         .page
         .saturating_sub(1)
         .saturating_mul(request.page_size);
@@ -202,6 +216,8 @@ pub(crate) fn search_ckan_outcome(
     let mut reported_total: u64 = 0;
     let mut warnings = Vec::new();
     let mut any_portal_ok = false;
+    let mut all_exhausted = true;
+    let mut scan_capped = false;
     let mut last_error: Option<OpenScienceError> = None;
 
     for portal in &selected_portals {
@@ -212,79 +228,153 @@ pub(crate) fn search_ckan_outcome(
         } else {
             vec![None]
         };
+        let isolate_errors = selected_portals.len() > 1 || query_bboxes.len() > 1;
 
         for maybe_bbox in &query_bboxes {
-            let mut url = Url::parse(&format!(
-                "{}/package_search",
-                portal.api_base_url.trim_end_matches('/')
-            ))
-            .map_err(|err| {
-                OpenScienceError::InvalidUrl(format!("malformed CKAN package_search URL: {err}"))
-            })?;
-            {
-                let mut pairs = url.query_pairs_mut();
-                if !request.query.is_empty() {
-                    pairs.append_pair("q", &request.query);
+            let max_scan_pages = if use_prefix_scan {
+                MAX_CKAN_FILTER_SCAN_PAGES
+            } else {
+                1
+            };
+            let mut scan_start = if use_prefix_scan { 0 } else { direct_start };
+            let mut bbox_total_recorded = false;
+            let mut bbox_exhausted = false;
+
+            for scan_idx in 0..max_scan_pages {
+                let mut url = Url::parse(&format!(
+                    "{}/package_search",
+                    portal.api_base_url.trim_end_matches('/')
+                ))
+                .map_err(|err| {
+                    OpenScienceError::InvalidUrl(format!(
+                        "malformed CKAN package_search URL: {err}"
+                    ))
+                })?;
+                {
+                    let mut pairs = url.query_pairs_mut();
+                    if !request.query.is_empty() {
+                        pairs.append_pair("q", &request.query);
+                    }
+                    pairs.append_pair("rows", &batch_rows.to_string());
+                    pairs.append_pair("start", &scan_start.to_string());
+                    if let Some([west, south, east, north]) = maybe_bbox {
+                        pairs.append_pair("ext_bbox", &format!("{west},{south},{east},{north}"));
+                    }
                 }
-                pairs.append_pair("rows", &rows.to_string());
-                pairs.append_pair("start", &start.to_string());
-                if let Some([west, south, east, north]) = maybe_bbox {
-                    pairs.append_pair("ext_bbox", &format!("{west},{south},{east},{north}"));
+
+                let bytes = match super::fetch_pinned_bounded_bytes(
+                    &url,
+                    &[],
+                    MAX_RESPONSE_BODY_BYTES,
+                    "application/json",
+                    &format!("CKAN({})", portal.id),
+                    config,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        if !isolate_errors && !portal_ok && !any_portal_ok {
+                            return Err(err);
+                        }
+                        warnings.push(format!("CKAN portal '{}' failed: {err}", portal.id));
+                        last_error = Some(err);
+                        all_exhausted = false;
+                        break;
+                    }
+                };
+
+                let payload: CkanActionResponse<CkanPackageSearchResult> =
+                    match serde_json::from_slice(&bytes) {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            let parse_err = OpenScienceError::Parse(format!(
+                                "invalid CKAN({}) package_search JSON: {err}",
+                                portal.id
+                            ));
+                            if !isolate_errors && !portal_ok && !any_portal_ok {
+                                return Err(parse_err);
+                            }
+                            warnings
+                                .push(format!("CKAN portal '{}' failed: {parse_err}", portal.id));
+                            last_error = Some(parse_err);
+                            all_exhausted = false;
+                            break;
+                        }
+                    };
+
+                if !payload.success {
+                    let api_err = OpenScienceError::Http(format!(
+                        "upstream_http_error: CKAN({}) reported success=false",
+                        portal.id
+                    ));
+                    if !isolate_errors && !portal_ok && !any_portal_ok {
+                        return Err(api_err);
+                    }
+                    warnings.push(format!("CKAN portal '{}' failed: {api_err}", portal.id));
+                    last_error = Some(api_err);
+                    all_exhausted = false;
+                    break;
+                }
+
+                let Some(result) = payload.result else {
+                    let parse_err = OpenScienceError::Parse(format!(
+                        "CKAN({}) package_search returned empty result",
+                        portal.id
+                    ));
+                    if !isolate_errors && !portal_ok && !any_portal_ok {
+                        return Err(parse_err);
+                    }
+                    warnings.push(format!("CKAN portal '{}' failed: {parse_err}", portal.id));
+                    last_error = Some(parse_err);
+                    all_exhausted = false;
+                    break;
+                };
+
+                portal_ok = true;
+                if !bbox_total_recorded {
+                    portal_total = portal_total.saturating_add(result.count.unwrap_or(0));
+                    bbox_total_recorded = true;
+                }
+
+                let raw_count = result.results.len();
+                for pkg in result.results {
+                    let dedup_id = pkg
+                        .id
+                        .as_deref()
+                        .or(pkg.name.as_deref())
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if !dedup_id.is_empty() && !seen_keys.insert((portal.id.clone(), dedup_id)) {
+                        continue;
+                    }
+                    if let Some(hit) = map_and_filter_ckan_package(portal, pkg, Some(request)) {
+                        hits.push(hit);
+                    }
+                }
+
+                scan_start = scan_start.saturating_add(raw_count as u32);
+                let upstream_done = raw_count == 0
+                    || raw_count < batch_rows as usize
+                    || result
+                        .count
+                        .is_some_and(|total| (scan_start as u64) >= total);
+                if upstream_done {
+                    bbox_exhausted = true;
+                    break;
+                }
+                if !use_prefix_scan {
+                    break;
+                }
+                if hits.len() >= needed_matches {
+                    break;
+                }
+                if scan_idx + 1 >= max_scan_pages {
+                    scan_capped = true;
                 }
             }
 
-            match super::fetch_pinned_bounded_bytes(
-                &url,
-                &[],
-                MAX_RESPONSE_BODY_BYTES,
-                "application/json",
-                &format!("CKAN({})", portal.id),
-                config,
-            ) {
-                Ok(bytes) => {
-                    let payload: CkanActionResponse<CkanPackageSearchResult> =
-                        serde_json::from_slice(&bytes).map_err(|err| {
-                            OpenScienceError::Parse(format!(
-                                "invalid CKAN({}) package_search JSON: {err}",
-                                portal.id
-                            ))
-                        })?;
-                    if !payload.success {
-                        last_error = Some(OpenScienceError::Http(format!(
-                            "upstream_http_error: CKAN({}) reported success=false",
-                            portal.id
-                        )));
-                        continue;
-                    }
-                    let Some(result) = payload.result else {
-                        continue;
-                    };
-                    portal_ok = true;
-                    portal_total = portal_total.saturating_add(result.count.unwrap_or(0));
-                    for pkg in result.results {
-                        let dedup_id = pkg
-                            .id
-                            .as_deref()
-                            .or(pkg.name.as_deref())
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned();
-                        if !dedup_id.is_empty() && !seen_keys.insert((portal.id.clone(), dedup_id))
-                        {
-                            continue;
-                        }
-                        if let Some(hit) = map_and_filter_ckan_package(portal, pkg, Some(request)) {
-                            hits.push(hit);
-                        }
-                    }
-                }
-                Err(err) => {
-                    if selected_portals.len() == 1 && query_bboxes.len() == 1 {
-                        return Err(err);
-                    }
-                    warnings.push(format!("CKAN portal '{}' failed: {err}", portal.id));
-                    last_error = Some(err);
-                }
+            if !bbox_exhausted {
+                all_exhausted = false;
             }
         }
 
@@ -300,12 +390,29 @@ pub(crate) fn search_ckan_outcome(
         }));
     }
 
-    super::rank_hits(&mut hits, request);
-    let matched_count = hits.len() as u64;
-    hits.truncate(request.page_size as usize);
+    if scan_capped && hits.len() < needed_matches {
+        warnings.push(format!(
+            "CKAN local filter scan reached upstream cap ({MAX_CKAN_FILTER_SCAN_PAGES} pages per portal)"
+        ));
+    }
 
-    let total_available = if oversample {
-        Some(matched_count.max(hits.len() as u64))
+    let matched_count = hits.len() as u64;
+    let paged_hits = if use_prefix_scan {
+        if target_offset < hits.len() {
+            let end = target_offset
+                .saturating_add(page_size_usize)
+                .min(hits.len());
+            hits.drain(target_offset..end).collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        hits.truncate(page_size_usize);
+        hits
+    };
+
+    let total_available = if use_prefix_scan && all_exhausted {
+        Some(matched_count)
     } else {
         Some(reported_total.max(matched_count))
     };
@@ -317,7 +424,7 @@ pub(crate) fn search_ckan_outcome(
     };
 
     Ok(SourceSearchOutcome {
-        hits,
+        hits: paged_hits,
         total_available,
         warning,
     })
@@ -423,10 +530,9 @@ fn map_and_filter_ckan_package(
             if spatial.malformed_spatial {
                 return None;
             }
-            if let Some(item_bbox) = spatial.bbox {
-                if !bboxes_intersect(item_bbox, req_bbox) {
-                    return None;
-                }
+            let item_bbox = spatial.bbox?;
+            if !bboxes_intersect(item_bbox, req_bbox) {
+                return None;
             }
         }
     }
@@ -1469,5 +1575,277 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ckan_filtered_pagination_has_zero_overlap_across_pages() {
+        let make_pkg = |id: &str, title: &str, fmt: &str| {
+            serde_json::json!({
+                "id": id,
+                "name": id,
+                "title": title,
+                "resources": [
+                    {
+                        "name": format!("{id}.dat"),
+                        "url": format!("https://catalog.data.gov/files/{id}.dat"),
+                        "format": fmt
+                    }
+                ]
+            })
+        };
+
+        // Case A: raw records 1-2 fail format filter, raw records 3-6 pass across 2 upstream batches
+        let batch0 = serde_json::json!({
+            "success": true,
+            "result": {
+                "count": 6,
+                "results": [
+                    make_pkg("pkg-fail-1", "Background Table 1", "CSV"),
+                    make_pkg("pkg-fail-2", "Background Table 2", "CSV"),
+                    make_pkg("pkg-pass-1", "Elevation Tiles A", "GeoParquet"),
+                    make_pkg("pkg-pass-2", "Elevation Tiles B", "GeoParquet")
+                ]
+            }
+        })
+        .to_string();
+        let batch1 = serde_json::json!({
+            "success": true,
+            "result": {
+                "count": 6,
+                "results": [
+                    make_pkg("pkg-pass-3", "Elevation Tiles C", "GeoParquet"),
+                    make_pkg("pkg-pass-4", "Elevation Tiles D", "GeoParquet")
+                ]
+            }
+        })
+        .to_string();
+
+        // Page 1 fetches batch0 (yields 2 matches, stops); Page 2 fetches batch0 + batch1 (yields 4 matches, slices 2..4)
+        let (addr, handle) = serve_sequence(vec![
+            http_json_response(&batch0),
+            http_json_response(&batch0),
+            http_json_response(&batch1),
+        ]);
+        let cfg = OpenScienceClientConfig {
+            allow_loopback_base_urls: true,
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            per_source_timeout: Duration::from_secs(5),
+            ckan_portals_override: Some(vec![test_portal(addr)]),
+            ..Default::default()
+        };
+
+        let p1_req = OpenScienceSearchRequest {
+            query: "elevation".to_owned(),
+            sources: Some(vec![OpenScienceSource::Ckan]),
+            resource_formats: Some(vec!["parquet".to_owned()]),
+            page: Some(1),
+            page_size: Some(2),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("p1 normalized");
+        let (p1_hits, _) = search_ckan(&p1_req, &cfg).expect("page 1");
+
+        let p2_req = OpenScienceSearchRequest {
+            query: "elevation".to_owned(),
+            sources: Some(vec![OpenScienceSource::Ckan]),
+            resource_formats: Some(vec!["parquet".to_owned()]),
+            page: Some(2),
+            page_size: Some(2),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("p2 normalized");
+        let (p2_hits, _) = search_ckan(&p2_req, &cfg).expect("page 2");
+        let captured = handle.join().expect("server");
+        assert_eq!(captured.len(), 3);
+        assert!(captured[0].contains("start=0"));
+        assert!(captured[1].contains("start=0"));
+        assert!(captured[2].contains("start=4"));
+
+        let p1_ids: Vec<&str> = p1_hits.iter().map(|h| h.id.as_str()).collect();
+        let p2_ids: Vec<&str> = p2_hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(
+            p1_ids,
+            vec!["ckan:test_ckan:pkg-pass-1", "ckan:test_ckan:pkg-pass-2"]
+        );
+        assert_eq!(
+            p2_ids,
+            vec!["ckan:test_ckan:pkg-pass-3", "ckan:test_ckan:pkg-pass-4"]
+        );
+        assert!(p1_ids.iter().all(|id| !p2_ids.contains(id)));
+
+        // Case B: all 4 records pass, and record 4 has exact title match to query; pages 1 & 2 must still never overlap
+        let all_pass = serde_json::json!({
+            "success": true,
+            "result": {
+                "count": 4,
+                "results": [
+                    make_pkg("pkg-all-1", "Regional Layer 1", "GeoParquet"),
+                    make_pkg("pkg-all-2", "Regional Layer 2", "GeoParquet"),
+                    make_pkg("pkg-all-3", "Regional Layer 3", "GeoParquet"),
+                    make_pkg("pkg-all-4", "elevation", "GeoParquet")
+                ]
+            }
+        })
+        .to_string();
+        let (addr_b, handle_b) = serve_sequence(vec![
+            http_json_response(&all_pass),
+            http_json_response(&all_pass),
+        ]);
+        let cfg_b = OpenScienceClientConfig {
+            ckan_portals_override: Some(vec![test_portal(addr_b)]),
+            ..cfg
+        };
+        let (b1_hits, _) = search_ckan(&p1_req, &cfg_b).expect("all-pass page 1");
+        let (b2_hits, _) = search_ckan(&p2_req, &cfg_b).expect("all-pass page 2");
+        handle_b.join().expect("server b");
+
+        let b1_ids: Vec<&str> = b1_hits.iter().map(|h| h.id.as_str()).collect();
+        let b2_ids: Vec<&str> = b2_hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(b1_ids.len(), 2);
+        assert_eq!(b2_ids.len(), 2);
+        assert!(b1_ids.iter().all(|id| !b2_ids.contains(id)));
+    }
+
+    #[test]
+    fn ckan_local_bbox_filter_rejects_unlocated_records_when_spatial_mode_none() {
+        let body = serde_json::json!({
+            "success": true,
+            "result": {
+                "count": 2,
+                "results": [
+                    {
+                        "id": "pkg-unlocated",
+                        "name": "unlocated-dataset",
+                        "title": "Dataset Without Spatial Metadata",
+                        "extras": []
+                    },
+                    {
+                        "id": "pkg-located",
+                        "name": "located-dataset",
+                        "title": "Dataset With Valid Spatial Polygon",
+                        "extras": [
+                            {
+                                "key": "spatial",
+                                "value": "{\"type\":\"Polygon\",\"coordinates\":[[[-122.4,37.6],[-122.1,37.6],[-122.1,37.9],[-122.4,37.9],[-122.4,37.6]]]}"
+                            }
+                        ]
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let (addr, handle) = serve_sequence(vec![http_json_response(&body)]);
+        let mut portal = test_portal(addr);
+        portal.spatial_param_mode = "none".to_owned();
+
+        let cfg = OpenScienceClientConfig {
+            allow_loopback_base_urls: true,
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            per_source_timeout: Duration::from_secs(5),
+            ckan_portals_override: Some(vec![portal]),
+            ..Default::default()
+        };
+
+        let req = OpenScienceSearchRequest {
+            query: "elevation".to_owned(),
+            sources: Some(vec![OpenScienceSource::Ckan]),
+            bbox: Some([-122.5, 37.5, -122.0, 38.0]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+
+        let (hits, total) = search_ckan(&req, &cfg).expect("local bbox search");
+        let captured = handle.join().expect("server");
+        assert_eq!(captured.len(), 1);
+        assert!(
+            !captured[0].contains("ext_bbox"),
+            "spatial_param_mode=none must not send ext_bbox"
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(total, Some(1));
+        assert_eq!(hits[0].id, "ckan:test_ckan:pkg-located");
+    }
+
+    #[test]
+    fn ckan_multi_portal_isolates_malformed_json_parse_failure() {
+        let malformed_http = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{not-valid-json!".to_owned();
+        let valid_body = serde_json::json!({
+            "success": true,
+            "result": {
+                "count": 1,
+                "results": [
+                    {
+                        "id": "pkg-healthy",
+                        "name": "healthy-dataset",
+                        "title": "Healthy Portal Dataset",
+                        "resources": []
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        // Subtest A: portal_alpha returns malformed JSON, portal_beta succeeds -> returns portal_beta hit + warning
+        let (addr_a, h_a) = serve_sequence(vec![malformed_http.clone()]);
+        let (addr_b, h_b) = serve_sequence(vec![http_json_response(&valid_body)]);
+
+        let mut portal_a = test_portal(addr_a);
+        portal_a.id = "portal_alpha".to_owned();
+        let mut portal_b = test_portal(addr_b);
+        portal_b.id = "portal_beta".to_owned();
+
+        let cfg = OpenScienceClientConfig {
+            allow_loopback_base_urls: true,
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            per_source_timeout: Duration::from_secs(5),
+            ckan_portals_override: Some(vec![portal_a, portal_b]),
+            ..Default::default()
+        };
+
+        let req = OpenScienceSearchRequest {
+            query: "healthy".to_owned(),
+            sources: Some(vec![OpenScienceSource::Ckan]),
+            portal_ids: Some(vec!["portal_alpha".to_owned(), "portal_beta".to_owned()]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalized");
+
+        let outcome = search_ckan_outcome(&req, &cfg).expect("healthy portal should succeed");
+        h_a.join().expect("server a");
+        h_b.join().expect("server b");
+
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.hits[0].id, "ckan:portal_beta:pkg-healthy");
+        assert!(
+            outcome
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("portal_alpha")),
+            "expected warning naming failed portal_alpha, got {:?}",
+            outcome.warning
+        );
+
+        // Subtest B: ALL selected portals return malformed JSON -> must return Err(OpenScienceError::Parse)
+        let (addr_a2, h_a2) = serve_sequence(vec![malformed_http.clone()]);
+        let (addr_b2, h_b2) = serve_sequence(vec![malformed_http]);
+
+        let mut portal_a2 = test_portal(addr_a2);
+        portal_a2.id = "portal_alpha".to_owned();
+        let mut portal_b2 = test_portal(addr_b2);
+        portal_b2.id = "portal_beta".to_owned();
+
+        let cfg_all_bad = OpenScienceClientConfig {
+            ckan_portals_override: Some(vec![portal_a2, portal_b2]),
+            ..cfg
+        };
+        let res = search_ckan_outcome(&req, &cfg_all_bad);
+        h_a2.join().expect("server a2");
+        h_b2.join().expect("server b2");
+        assert!(matches!(res, Err(OpenScienceError::Parse(_))));
     }
 }
