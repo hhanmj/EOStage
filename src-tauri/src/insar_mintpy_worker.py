@@ -2390,14 +2390,19 @@ def build_mintpy_inputs_from_nisar_gslc(
     # Prefer dominant-CRS reference geometry pair from clip_manifest.json when
     # present so DEM / look-angle geometry avoids rotated minority-UTM corner wedges.
     ref_geom_pair: str | None = None
-    manifest_path = gslc_dir / "aligned" / "clip_manifest.json"
-    if manifest_path.is_file() and not manifest_path.is_symlink():
-        try:
-            mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(mdata, dict) and isinstance(mdata.get("reference_geometry_pair"), str):
-                ref_geom_pair = mdata["reference_geometry_pair"].strip() or None
-        except Exception:
-            ref_geom_pair = None
+    for manifest_path in (
+        gslc_dir / "clip_manifest.json",
+        gslc_dir / "aligned" / "clip_manifest.json",
+    ):
+        if manifest_path.is_file() and not manifest_path.is_symlink():
+            try:
+                mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(mdata, dict) and isinstance(mdata.get("reference_geometry_pair"), str):
+                    ref_geom_pair = mdata["reference_geometry_pair"].strip() or None
+                    if ref_geom_pair:
+                        break
+            except Exception:
+                ref_geom_pair = None
     geom_pair_order = sorted(
         pairs,
         key=lambda rec: (0 if ref_geom_pair and rec["pair_dir"].name == ref_geom_pair else 1),

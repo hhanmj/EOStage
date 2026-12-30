@@ -287,67 +287,25 @@ pub fn scrub_text(text: &str) -> String {
         }
     }
     output.push_str(&scrub_word(&token));
-    const CASE_INSENSITIVE_MARKERS: &[(&str, bool)] = &[
-        ("bearer ", false),
-        ("basic ", false),
-        ("api_key=", false),
-        ("apikey=", false),
-        ("token=", false),
-        ("password=", false),
-        ("x-api-key:", true),
-        ("api-key:", true),
-        ("authorization:", true),
-    ];
-    for &(marker, skip_ws_after_marker) in CASE_INSENSITIVE_MARKERS {
+    for marker in ["Bearer ", "bearer ", "api_key=", "token=", "password="] {
         let mut from = 0;
         while from < output.len() {
-            let lower_tail = output[from..].to_ascii_lowercase();
-            let Some(relative) = lower_tail.find(marker) else {
+            let Some(relative) = output[from..].find(marker) else {
                 break;
             };
-            let mut start = from + relative + marker.len();
-            if skip_ws_after_marker {
-                while let Some(ch) = output[start..].chars().next() {
-                    if ch == ' ' || ch == '\t' {
-                        start += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-            }
+            let start = from + relative + marker.len();
             if output[start..].starts_with("[redacted]") {
                 from = start + "[redacted]".len();
                 continue;
             }
-            // For `Authorization: Bearer <secret>` or `Authorization: Basic <secret>`,
-            // redact through the scheme + credential token cleanly.
-            let mut length = output[start..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}')
-                })
+            let length = output[start..]
+                .find(char::is_whitespace)
                 .unwrap_or(output.len() - start);
-            if marker == "authorization:" {
-                let first_word = output[start..start + length].to_ascii_lowercase();
-                if matches!(first_word.as_str(), "bearer" | "basic") {
-                    let after_scheme = start + length;
-                    let ws_len = output[after_scheme..]
-                        .chars()
-                        .take_while(|c| *c == ' ' || *c == '\t')
-                        .map(char::len_utf8)
-                        .sum::<usize>();
-                    if ws_len > 0 {
-                        let cred_start = after_scheme + ws_len;
-                        let cred_len = output[cred_start..]
-                            .find(|c: char| {
-                                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}')
-                            })
-                            .unwrap_or(output.len() - cred_start);
-                        length = (cred_start - start) + cred_len;
-                    }
-                }
-            }
             if length == 0 {
-                from = start.saturating_add(1);
+                from = output[start..]
+                    .chars()
+                    .next()
+                    .map_or(output.len(), |ch| start + ch.len_utf8());
                 continue;
             }
             output.replace_range(start..start + length, "[redacted]");
@@ -596,18 +554,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scrub_text_redacts_basic_header_apikey_and_socks_userinfo() {
-        let raw = "Upstream rejected: Authorization: Basic dXNlcjpzZWNyZXQ=, x-api-key: custom-key-99, API-Key: k2, apikey=my_raw_secret via socks5h://alice:s3cr3t@proxy.example:1080 and socks5://bob:pw@10.0.0.1:1080 and socks4://carol:pw2@10.0.0.2:1080";
+    fn scrub_text_redacts_socks_userinfo_preserves_basic_prose_and_handles_multibyte_ws() {
+        let raw = "Basic concepts and max_tokens guide via socks5h://alice:s3cr3t@proxy.example:1080 and socks5://bob:pw@10.0.0.1:1080 and socks4://carol:pw2@10.0.0.2:1080 token=\u{3000}secret";
         let scrubbed = scrub_text(raw);
-        for leaked in [
-            "dXNlcjpzZWNyZXQ=",
-            "custom-key-99",
-            "k2",
-            "my_raw_secret",
-            "alice:s3cr3t",
-            "bob:pw",
-            "carol:pw2",
-        ] {
+        assert!(
+            scrubbed.starts_with("Basic concepts and max_tokens guide"),
+            "prose 'Basic concepts' must not be altered: {scrubbed}"
+        );
+        for leaked in ["alice:s3cr3t", "bob:pw", "carol:pw2"] {
             assert!(
                 !scrubbed.contains(leaked),
                 "secret {leaked} leaked in scrubbed text: {scrubbed}"

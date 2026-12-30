@@ -1295,10 +1295,11 @@ fn run_worker_sync_with_logs(
             .get("error_code")
             .and_then(|v| v.as_str())
             .unwrap_or("INSAR_WORKER_ERROR");
-        let msg = val
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("MintPy Worker 执行失败");
+        let msg = redact_sensitive_text(
+            val.get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("MintPy Worker 执行失败"),
+        );
         let leaked_code: &'static str = match code {
             "INSAR_NO_COMMON_OVERLAP" => "INSAR_NO_COMMON_OVERLAP",
             "INSAR_CRS_MISMATCH" => "INSAR_CRS_MISMATCH",
@@ -1344,27 +1345,30 @@ fn run_worker_sync_with_logs(
             "NISAR_GSLC_MIXED_WAVELENGTH" => "NISAR_GSLC_MIXED_WAVELENGTH",
             _ => "INSAR_WORKER_ERROR",
         };
-        return Err(insar_err(leaked_code, msg));
+        return Err(insar_err(leaked_code, &msg));
     }
 
-    let tail_err = stderr_str
-        .lines()
-        .rev()
-        .take(8)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
+    let tail_err = redact_sensitive_text(
+        &stderr_str
+            .lines()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let fallback_stdout = redact_sensitive_text(stdout_str.lines().last().unwrap_or("无输出"));
     Err(insar_err(
         "INSAR_WORKER_CRASH",
         &format!(
             "MintPy 子进程异常退出 (exit={:?}): {}",
             outcome.status_code,
             if tail_err.is_empty() {
-                stdout_str.lines().last().unwrap_or("无输出")
+                fallback_stdout.as_str()
             } else {
-                &tail_err
+                tail_err.as_str()
             }
         ),
     ))
