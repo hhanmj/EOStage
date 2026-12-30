@@ -287,7 +287,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
       onBlur={() => onHoverChange?.(null)}
       style={style}
       className={cn(
-        "sp-result-row group shrink-0 w-full border-b border-sp-divider px-3 py-2.5 transition-colors duration-fast ease-sp cursor-pointer select-text outline-none focus:outline-none focus-visible:outline-none",
+        "sp-result-row @container group shrink-0 w-full border-b border-sp-divider px-3 py-2.5 transition-colors duration-fast ease-sp cursor-pointer select-text outline-none focus:outline-none focus-visible:outline-none",
         isSelected
           ? "is-selected bg-sp-selected text-sp-text"
           : "bg-sp-surface hover:bg-sp-hover text-sp-text",
@@ -299,7 +299,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
         data-testid="result-row-cursor"
         className="sp-result-row-cursor"
       />
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-3 min-w-0">
         {/* 复选框 */}
         <div className="[grid-area:cb] self-center flex items-center justify-center shrink-0">
           <button
@@ -355,28 +355,34 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
 
         {/* 主栏：完整名称、已有科学字段与操作 */}
         <div className="min-w-0 flex-1 flex flex-col justify-center gap-1">
-          <div className="flex items-start justify-between gap-x-2 min-w-0">
+          <div className="flex items-center justify-between gap-x-2 min-w-0">
             <div
               data-testid="product-name"
-              className="min-w-0 flex-1 font-mono text-xs leading-5 text-sp-text"
+              className="min-w-0 flex-1 overflow-hidden font-mono text-xs leading-5 text-sp-text"
               title={tooltipTitle}
             >
-              <MiddleTruncateText text={displayTitle} className="w-full" title={tooltipTitle} />
+              <MiddleTruncateText
+                text={displayTitle}
+                suffixLength={isOptical && canOpticalAoiClip ? 8 : 12}
+                className="w-full"
+                title={tooltipTitle}
+              />
             </div>
 
             {/* 右侧状态徽章与操作按钮 */}
             <div
-              className="flex items-center justify-end gap-1.5 shrink-0 ml-auto"
+              data-testid="row-actions"
+              className="flex items-center justify-end gap-1 @[480px]:gap-1.5 shrink-0 ml-auto"
               onClick={(e) => e.stopPropagation()}
             >
               {taskStatus === "queued" && (
-                <span className="inline-flex items-center gap-1.5 text-xs text-sp-text-secondary font-medium tabular-nums whitespace-nowrap">
+                <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-sp-text-secondary font-medium tabular-nums whitespace-nowrap">
                   <span className="w-2 h-2 rounded-full bg-sp-text-muted" />
                   <span>{t("mapWorkbench.row.queued")}</span>
                 </span>
               )}
               {taskStatus === "running" && (
-                <span className="inline-flex items-center gap-1.5 text-xs text-sp-accent-strong font-medium tabular-nums whitespace-nowrap">
+                <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-sp-accent-strong font-medium tabular-nums whitespace-nowrap">
                   <span className="w-2 h-2 rounded-full bg-sp-accent" />
                   <span>
                     {t("mapWorkbench.row.transferring")}
@@ -390,7 +396,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
               )}
               {taskStatus === "paused" && (
                 <span
-                  className="inline-flex items-center gap-1.5 text-xs text-sp-warning-text font-medium tabular-nums whitespace-nowrap"
+                  className="inline-flex shrink-0 items-center gap-1.5 text-xs text-sp-warning-text font-medium tabular-nums whitespace-nowrap"
                   title={diskLowReason ?? undefined}
                 >
                   <span className="w-2 h-2 rounded-full bg-sp-status-warning" />
@@ -408,14 +414,14 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                 </span>
               )}
               {taskStatus === "completed" && (
-                <span className="inline-flex items-center gap-1.5 text-xs text-sp-success-text font-medium tabular-nums whitespace-nowrap">
+                <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-sp-success-text font-medium tabular-nums whitespace-nowrap">
                   <span className="w-2 h-2 rounded-full bg-sp-status-success" />
                   <span>{t("mapWorkbench.row.completed")}</span>
                 </span>
               )}
               {taskStatus === "failed" && (
                 <span
-                  className="inline-flex items-center gap-1.5 text-xs text-sp-danger-text font-medium tabular-nums whitespace-nowrap"
+                  className="inline-flex shrink-0 items-center gap-1.5 text-xs text-sp-danger-text font-medium tabular-nums whitespace-nowrap"
                   title={failureSummaryText(task?.failure)}
                 >
                   <span className="w-2 h-2 rounded-full bg-sp-status-danger" />
@@ -423,13 +429,13 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                 </span>
               )}
               {taskStatus === "cancelled" && (
-                <span className="inline-flex items-center gap-1.5 text-xs text-sp-text-secondary font-medium tabular-nums whitespace-nowrap">
+                <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-sp-text-secondary font-medium tabular-nums whitespace-nowrap">
                   <span className="w-2 h-2 rounded-full bg-sp-text-muted" />
                   <span>{t("mapWorkbench.row.cancelled")}</span>
                 </span>
               )}
               {taskStatus === "interrupted" && (
-                <span className="inline-flex items-center gap-1.5 text-xs text-sp-text-secondary font-medium tabular-nums whitespace-nowrap">
+                <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-sp-text-secondary font-medium tabular-nums whitespace-nowrap">
                   <span className="w-2 h-2 rounded-full bg-sp-text-muted" />
                   <span>{t("mapWorkbench.row.interrupted")}</span>
                 </span>
@@ -459,21 +465,21 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                         : t("mapWorkbench.results.previewGeeLayerAria")
                     }
                     className={cn(
-                      "sp-row-action-btn h-7 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium transition-colors duration-fast ease-sp cursor-pointer",
+                      "sp-row-action-btn h-7 w-7 justify-center @[480px]:w-auto @[480px]:px-2 inline-flex shrink-0 items-center gap-1 rounded-sp-sm text-xs font-medium whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer",
                       isPreviewPinned
                         ? "bg-sp-accent/15 text-sp-accent ring-1 ring-sp-accent/40"
                         : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted",
                     )}
                   >
-                    <Eye className="w-3.5 h-3.5" />
-                    <span>{t("mapWorkbench.results.previewAction")}</span>
+                    <Eye className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden @[480px]:inline">{t("mapWorkbench.results.previewAction")}</span>
                   </button>
                 )}
 
               {isWaybackChanged && !taskStatus && (
                 <span
                   data-testid="row-wayback-changed-badge"
-                  className="inline-flex items-center rounded-sp-sm bg-sp-accent/12 px-1.5 py-0.5 text-xs font-medium text-sp-accent whitespace-nowrap"
+                  className="inline-flex shrink-0 items-center rounded-sp-sm bg-sp-accent/12 px-1.5 py-0.5 text-xs font-medium text-sp-accent whitespace-nowrap"
                 >
                   {t("mapWorkbench.row.waybackChangedBadge")}
                 </span>
@@ -487,11 +493,12 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                     e.stopPropagation();
                     setSwotChartOpen(true);
                   }}
+                  aria-label={t("mapWorkbench.results.swotChartPreviewTitle")}
                   title={t("mapWorkbench.results.swotChartPreviewTitle")}
-                  className="sp-row-action-btn h-7 px-1.5 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer"
+                  className="sp-row-action-btn h-7 w-7 justify-center @[480px]:w-auto @[480px]:px-1.5 inline-flex shrink-0 items-center gap-1 rounded-sp-sm text-xs font-medium whitespace-nowrap text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer"
                 >
-                  <Eye className="w-3 h-3" />
-                  <span>{t("mapWorkbench.results.swotChartPreviewAction")}</span>
+                  <Eye className="w-3 h-3 shrink-0" />
+                  <span className="hidden @[480px]:inline">{t("mapWorkbench.results.swotChartPreviewAction")}</span>
                 </button>
               )}
 
@@ -506,16 +513,17 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                       e.stopPropagation();
                       onTogglePinPreview(scene);
                     }}
+                    aria-label={isPreviewPinned ? t("mapWorkbench.results.unpinMapPreviewTitle") : t("mapWorkbench.results.pinMapPreviewTitle")}
                     title={isPreviewPinned ? t("mapWorkbench.results.unpinMapPreviewTitle") : t("mapWorkbench.results.pinMapPreviewTitle")}
                     className={cn(
-                      "sp-row-action-btn h-7 px-1.5 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium transition-colors duration-fast ease-sp cursor-pointer",
+                      "sp-row-action-btn h-7 w-7 justify-center @[480px]:w-auto @[480px]:px-1.5 inline-flex shrink-0 items-center gap-1 rounded-sp-sm text-xs font-medium whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer",
                       isPreviewPinned
                         ? "bg-sp-accent/15 text-sp-accent ring-1 ring-sp-accent/40"
                         : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted",
                     )}
                   >
-                    <Eye className="w-3 h-3" />
-                    <span>{t("mapWorkbench.results.previewAction")}</span>
+                    <Eye className="w-3 h-3 shrink-0" />
+                    <span className="hidden @[480px]:inline">{t("mapWorkbench.results.previewAction")}</span>
                   </button>
                 )}
 
@@ -533,7 +541,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                   void handleCopyInfo(e);
                 }}
                 className={cn(
-                  "sp-row-action-btn h-7 w-7 inline-flex items-center justify-center rounded-sp-sm text-xs font-medium transition-colors duration-fast ease-sp cursor-pointer",
+                  "sp-row-action-btn h-7 w-7 inline-flex shrink-0 items-center justify-center rounded-sp-sm text-xs font-medium transition-colors duration-fast ease-sp cursor-pointer",
                   infoCopied
                     ? "bg-sp-success-bg text-sp-success-text"
                     : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted",
@@ -583,27 +591,27 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                   }}
                   aria-label={t("panels.opticalAoiClip.actionRow")}
                   title={t("panels.opticalAoiClip.actionRowTitle")}
-                  className="sp-row-action-btn h-7 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer"
+                  className="sp-row-action-btn h-7 w-7 justify-center @[480px]:w-auto @[480px]:px-2 inline-flex shrink-0 items-center gap-1 rounded-sp-sm text-xs font-medium whitespace-nowrap text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer"
                 >
-                  <Scissors className="w-3.5 h-3.5" />
-                  <span>{t("panels.opticalAoiClip.actionRow")}</span>
+                  <Scissors className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden @[480px]:inline">{t("panels.opticalAoiClip.actionRow")}</span>
                 </button>
               )}
 
               {isDeclassDigitizedFree && !taskStatus && (
                 <span
                   data-testid="row-digitized-free-badge"
-                  className="inline-flex items-center rounded-sp-sm bg-sp-success-bg px-1.5 py-0.5 text-xs font-medium text-sp-success-text whitespace-nowrap"
+                  className="inline-flex shrink-0 items-center rounded-sp-sm bg-sp-success-bg px-1.5 py-0.5 text-xs font-medium text-sp-success-text whitespace-nowrap"
                 >
                   {t("mapWorkbench.row.digitizedFreeBadge")}
                 </span>
               )}
 
               {isDeclassOrderRequired && !taskStatus && (
-                <div className="inline-flex items-center gap-1.5">
+                <div className="inline-flex shrink-0 items-center gap-1.5">
                   <span
                     data-testid="row-scan-order-badge"
-                    className="inline-flex items-center rounded-sp-sm bg-sp-warning-bg px-1.5 py-0.5 text-xs font-medium text-sp-warning-text whitespace-nowrap"
+                    className="inline-flex shrink-0 items-center rounded-sp-sm bg-sp-warning-bg px-1.5 py-0.5 text-xs font-medium text-sp-warning-text whitespace-nowrap"
                   >
                     {t("mapWorkbench.row.scanOrderRequired")}
                   </span>
@@ -613,10 +621,10 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                     rel="noopener noreferrer"
                     data-testid="row-scan-order-link"
                     onClick={(e) => e.stopPropagation()}
-                    className="h-7 px-2 inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover transition-colors whitespace-nowrap"
+                    className="h-7 px-2 inline-flex shrink-0 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover transition-colors whitespace-nowrap"
                   >
                     <span>{t("mapWorkbench.row.openEarthExplorerOrder")}</span>
-                    <ExternalLink className="w-3 h-3" />
+                    <ExternalLink className="w-3 h-3 shrink-0" />
                   </a>
                 </div>
               )}
@@ -629,7 +637,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                   aria-busy={isCreating}
                   aria-label={t("mapWorkbench.row.download")}
                   title={isCreating ? t("mapWorkbench.results.confirmingAccount") : t("mapWorkbench.results.addToQueue")}
-                  className="sp-row-action-btn h-7 min-w-[68px] justify-center px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer disabled:opacity-50"
+                  className="sp-row-action-btn h-7 min-w-[68px] justify-center px-2 inline-flex shrink-0 items-center gap-1 rounded-sp-sm text-xs font-medium whitespace-nowrap text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer disabled:opacity-50"
                 >
                   <span
                     data-testid="row-download-icon-morph"
@@ -659,9 +667,9 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                   onClick={() => onRowAction?.(scene.scene_id, "pause")}
                   aria-label={t("mapWorkbench.row.pause")}
                   title={t("mapWorkbench.row.pauseDownload")}
-                  className="sp-row-action-btn h-7 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer"
+                  className="sp-row-action-btn h-7 px-2 inline-flex shrink-0 items-center gap-1 rounded-sp-sm text-xs font-medium whitespace-nowrap text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer"
                 >
-                  <Pause className="w-3.5 h-3.5" />
+                  <Pause className="w-3.5 h-3.5 shrink-0" />
                   <span>{t("mapWorkbench.row.pause")}</span>
                 </button>
               )}
@@ -672,9 +680,9 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                   onClick={() => onRowAction?.(scene.scene_id, "resume")}
                   aria-label={t("mapWorkbench.row.resume")}
                   title={t("mapWorkbench.row.resumeDownload")}
-                  className="sp-row-action-btn h-7 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer"
+                  className="sp-row-action-btn h-7 px-2 inline-flex shrink-0 items-center gap-1 rounded-sp-sm text-xs font-medium whitespace-nowrap text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer"
                 >
-                  <Play className="w-3.5 h-3.5" />
+                  <Play className="w-3.5 h-3.5 shrink-0" />
                   <span>{t("mapWorkbench.row.resume")}</span>
                 </button>
               )}
@@ -685,9 +693,9 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                   onClick={() => onRowAction?.(scene.scene_id, "open_folder")}
                   aria-label={t("mapWorkbench.row.openDirectory")}
                   title={t("mapWorkbench.row.openDirectoryTitle")}
-                  className="sp-row-action-btn h-7 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer"
+                  className="sp-row-action-btn h-7 px-2 inline-flex shrink-0 items-center gap-1 rounded-sp-sm text-xs font-medium whitespace-nowrap text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface-muted transition-colors duration-fast ease-sp cursor-pointer"
                 >
-                  <FolderOpen className="w-3.5 h-3.5" />
+                  <FolderOpen className="w-3.5 h-3.5 shrink-0" />
                   <span>{t("mapWorkbench.row.directory")}</span>
                 </button>
               )}

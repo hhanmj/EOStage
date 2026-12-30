@@ -46,7 +46,7 @@
 </p>
 
 > [!NOTE]
-> EOStage **v0.1.4** is in **beta** and evolving quickly. If you hit a bug or want to suggest a dataset, please [open an issue](https://github.com/hhanmj/EOStage/issues).
+> EOStage **v0.2.0** is in **beta** and evolving quickly. If you hit a bug or want to suggest a dataset, please [open an issue](https://github.com/hhanmj/EOStage/issues).
 
 ## Why EOStage
 
@@ -199,8 +199,9 @@ EOStage integrates **60+ Earth observation datasets** across SAR, optical, hydro
 
 | Platform | Architecture | GitHub Releases | China Mirror (GitCode) |
 | --- | --- | --- | --- |
-| **Windows 10 / 11** | `x86_64` (x64) | [GitHub Releases (v0.1.4)](https://github.com/hhanmj/EOStage/releases) | [GitCode Mirror (v0.1.4)](https://gitcode.com/hhanmj/EOStage/releases) |
-| **macOS** | Apple Silicon (`arm64`) | [GitHub Releases (v0.1.4)](https://github.com/hhanmj/EOStage/releases) | [GitCode Mirror (v0.1.4)](https://gitcode.com/hhanmj/EOStage/releases) |
+| **Windows 10 / 11** | `x86_64` (x64) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [GitCode Mirror (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
+| **macOS** | Apple Silicon (`arm64`) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [GitCode Mirror (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
+| **Linux** | `x86_64` (`.AppImage` / `.deb`) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [GitCode Mirror (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
 
 > If no prebuilt binary is posted for the latest commit, follow [Build from Source](#build-from-source) below.
 
@@ -263,7 +264,7 @@ If you use EOStage in your research, please cite [CITATION.cff](CITATION.cff):
 @software{han2026eostage,
   author  = {Han, Mengjia},
   title   = {EOStage},
-  version = {0.1.4},
+  version = {0.2.0},
   year    = {2026},
   url     = {https://github.com/hhanmj/EOStage},
   license = {GPL-3.0-or-later}

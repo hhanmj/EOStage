@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "eostage-desktop"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "cfb",
@@ -2339,7 +2339,7 @@ dependencies = [
 
 [[package]]
 name = "insar-acp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "libc",
@@ -2355,7 +2355,7 @@ dependencies = [
 
 [[package]]
 name = "insar-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "insar-agent-model",
@@ -2373,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "insar-agent-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "insar-agent-model",
  "rmcp",
@@ -2385,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "insar-agent-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "reqwest 0.12.28",
@@ -2398,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "insar-application-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bzip2",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "insar-burst-l2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "insar-colormap",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "insar-colormap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2455,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "insar-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "insar-download"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2506,7 +2506,7 @@ dependencies = [
 
 [[package]]
 name = "insar-gis"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "geo",
@@ -2526,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "insar-provider"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "geo",
@@ -2549,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "insar-s1-safe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "md-5",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "insar-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "insar-core",
  "insar-download",
@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "insar-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "insar-core",
  "rusqlite",
@@ -2586,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "insar-subset-lab"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "geo",
  "geojson",

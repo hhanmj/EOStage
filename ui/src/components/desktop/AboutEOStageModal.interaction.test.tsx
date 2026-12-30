@@ -52,14 +52,14 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
       checkAppUpdate: async () => {
         updateChecks += 1;
         return {
-          current_version: "0.1.4",
-          latest_version: "v0.2.0",
+          current_version: "0.2.0",
+          latest_version: "v0.3.0",
           has_update: true,
-          release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+          release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.3.0",
           release_notes: "New features",
           checked_at: "2026-11-30T09:00:00Z",
           status: "update_available",
-          message_zh: "发现新版本 v0.2.0（当前 0.1.4），可前往下载安装。",
+          message_zh: "发现新版本 v0.3.0（当前 0.2.0），可前往下载安装。",
         };
       },
       openExternalUrl: async (url: string) => {
@@ -107,7 +107,7 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
   // Explicit check update
   fireEvent.click(view.getByTestId("about-check-update-btn"));
   await waitFor(() => assert.equal(updateChecks, 1));
-  assert.match(view.getByTestId("about-update-status").textContent || "", /v0\.2\.0/);
+  assert.match(view.getByTestId("about-update-status").textContent || "", /v0\.3\.0/);
 
   // Auto-update opt-in checkbox was relocated out of AboutEOStageModal into General Settings
   assert.equal(view.queryByTestId("about-auto-update-checkbox") === null, true);
@@ -225,7 +225,7 @@ test("AboutEOStageModal invalidates in-flight update checks across close and reo
 
   await act(async () => {
     resolveStaleCheck({
-      current_version: "0.1.4",
+      current_version: "0.2.0",
       latest_version: "v9.9.9",
       has_update: true,
       release_url: "https://github.com/hhanmj/EOStage/releases/tag/v9.9.9",
@@ -309,14 +309,14 @@ test("AboutEOStageModal renders one-click download button when an update is foun
   const startedUpdates: string[] = [];
   let closed = 0;
   const mockResult = {
-    current_version: "0.1.4",
-    latest_version: "v0.2.0-beta.1",
+    current_version: "0.2.0",
+    latest_version: "v0.3.0-beta.1",
     has_update: true,
-    release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0-beta.1",
+    release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.3.0-beta.1",
     release_notes: "Highlights",
     checked_at: "2026-11-30T09:00:00Z",
     status: "update_available",
-    message_zh: "发现新版本 v0.2.0-beta.1",
+    message_zh: "发现新版本 v0.3.0-beta.1",
   };
 
   const view = render(
@@ -340,7 +340,7 @@ test("AboutEOStageModal renders one-click download button when an update is foun
 
   fireEvent.click(downloadBtn);
   assert.equal(closed, 1);
-  assert.deepEqual(startedUpdates, ["v0.2.0-beta.1"]);
+  assert.deepEqual(startedUpdates, ["v0.3.0-beta.1"]);
 });
 
 test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS across idle, checking, up-to-date, available, and error states", async () => {
@@ -374,14 +374,14 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
           }
           if (callIndex === 2) {
             return Promise.resolve({
-              current_version: "0.1.4",
-              latest_version: "v0.2.0",
+              current_version: "0.2.0",
+              latest_version: "v0.3.0",
               has_update: true,
-              release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+              release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.3.0",
               release_notes: "Notes",
               checked_at: "2026-12-18T10:00:00Z",
               status: "update_available",
-              message_zh: "发现新版本 v0.2.0",
+              message_zh: "发现新版本 v0.3.0",
             });
           }
           return new Promise((_resolve, reject) => {
@@ -413,14 +413,14 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
   // up_to_date state
   await act(async () => {
     resolveCheck({
-      current_version: "0.1.4",
-      latest_version: "v0.1.4",
+      current_version: "0.2.0",
+      latest_version: "v0.2.0",
       has_update: false,
       release_url: null,
       release_notes: null,
       checked_at: "2026-12-18T10:00:00Z",
       status: "up_to_date",
-      message_zh: "当前已是最新版本 v0.1.4",
+      message_zh: "当前已是最新版本 v0.2.0",
     });
   });
   await waitFor(() => assert.ok(view.getByTestId("about-update-status") !== null));
