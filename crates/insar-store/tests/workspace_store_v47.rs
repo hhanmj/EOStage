@@ -8,8 +8,8 @@ use insar_store::{
     UpsertDataMountRequest, WorkspaceManifest, WorkspaceManifestLocalCompute,
     WorkspaceManifestMount, WorkspaceManifestPaths, WorkspaceManifestSection,
     WorkspaceManifestSpatial, WorkspaceManifestTimeRange, WorkspaceSpatialContext,
-    DEFAULT_EXPERIMENT_PROJECT_ID, DEFAULT_WORKSPACE_ID, STORE_SCHEMA_VERSION,
-    WORKSPACE_MANIFEST_REL_PATH, WORKSPACE_MANIFEST_SCHEMA_VERSION,
+    DEFAULT_EXPERIMENT_PROJECT_ID, DEFAULT_SCRATCH_MOUNT_ALIAS, DEFAULT_WORKSPACE_ID,
+    STORE_SCHEMA_VERSION, WORKSPACE_MANIFEST_REL_PATH, WORKSPACE_MANIFEST_SCHEMA_VERSION,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -645,7 +645,10 @@ fn manifest_rejects_scratch_root_reserved_alias_case_collisions_and_syncs_spatia
     );
     assert!(WorkspaceManifest::from_toml(&dup_case).is_err());
 
-    // Sync [spatial] from disk without wiping existing high-precision aoi_geometry_json.
+    // Sync [spatial] from disk: preserve aoi_geometry_json when bbox is unchanged,
+    // clear stale aoi_geometry_json when bbox changes or becomes None, and clear
+    // AOI/time-range fields when [spatial] is removed while preserving basemap,
+    // viewport, and extra_context_json.
     let db_path = dir.path().join("store.sqlite3");
     let mut store = TaskStore::open(&db_path).unwrap();
     store
@@ -664,12 +667,14 @@ fn manifest_rejects_scratch_root_reserved_alias_case_collisions_and_syncs_spatia
         .save_workspace_spatial_context(&WorkspaceSpatialContext {
             workspace_id: "ws-sync".to_owned(),
             aoi_name: "Initial AOI".to_owned(),
-            aoi_bbox_json: None,
+            aoi_bbox_json: Some("[110.0, 30.0, 111.0, 31.0]".to_owned()),
             aoi_geometry_json: Some(poly.clone()),
             time_range_json: None,
             active_basemap: "arcgisSatellite".to_owned(),
             viewport_json: Some(r#"{"zoom":9}"#.to_owned()),
-            extra_context_json: r#"{"note":"keep"}"#.to_owned(),
+            extra_context_json:
+                r#"{"note":"keep","legacy_experiment_projects_imported_at":"2026-11-15T00:00:00Z"}"#
+                    .to_owned(),
             updated_at: "2026-11-16T00:00:30Z".to_owned(),
         })
         .unwrap();
@@ -684,10 +689,93 @@ fn manifest_rejects_scratch_root_reserved_alias_case_collisions_and_syncs_spatia
         .unwrap();
     assert_eq!(synced.aoi_name, "Synced Basin");
     assert_eq!(synced.aoi_geometry_json.as_deref(), Some(poly.as_str()));
+    assert_eq!(synced.active_basemap, "arcgisSatellite");
     assert_eq!(synced.viewport_json.as_deref(), Some(r#"{"zoom":9}"#));
-    assert_eq!(synced.extra_context_json, r#"{"note":"keep"}"#);
+    assert_eq!(
+        synced.extra_context_json,
+        r#"{"note":"keep","legacy_experiment_projects_imported_at":"2026-11-15T00:00:00Z"}"#
+    );
     assert!(synced.aoi_bbox_json.is_some());
     assert!(synced.time_range_json.is_some());
+
+    // Changing [spatial].bbox must clear stale aoi_geometry_json so new bbox and old polygon never mismatch.
+    let mut changed_bbox_manifest = base_toml.clone();
+    if let Some(ref mut sp) = changed_bbox_manifest.spatial {
+        sp.bbox = Some([113.7, 29.9, 115.1, 31.4]);
+    }
+    write_workspace_manifest_atomic(&ws_root, &changed_bbox_manifest).unwrap();
+    assert!(store
+        .sync_workspace_manifest_from_disk("ws-sync", "2026-11-16T00:06:00Z")
+        .unwrap());
+    let synced_changed = store
+        .get_workspace_spatial_context("ws-sync")
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced_changed.aoi_geometry_json, None);
+    assert!(synced_changed
+        .aoi_bbox_json
+        .as_deref()
+        .is_some_and(|raw| raw.contains("113.7")));
+    assert_eq!(synced_changed.active_basemap, "arcgisSatellite");
+    assert_eq!(
+        synced_changed.viewport_json.as_deref(),
+        Some(r#"{"zoom":9}"#)
+    );
+
+    // Re-seed geometry, then drop bbox inside [spatial]: aoi_geometry_json must be cleared.
+    let mut with_geom = synced_changed.clone();
+    with_geom.aoi_geometry_json = Some(poly.clone());
+    with_geom.updated_at = "2026-11-16T00:06:30Z".to_owned();
+    store.save_workspace_spatial_context(&with_geom).unwrap();
+    let mut no_bbox_manifest = base_toml.clone();
+    if let Some(ref mut sp) = no_bbox_manifest.spatial {
+        sp.bbox = None;
+    }
+    write_workspace_manifest_atomic(&ws_root, &no_bbox_manifest).unwrap();
+    assert!(store
+        .sync_workspace_manifest_from_disk("ws-sync", "2026-11-16T00:07:00Z")
+        .unwrap());
+    let synced_no_bbox = store
+        .get_workspace_spatial_context("ws-sync")
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced_no_bbox.aoi_bbox_json, None);
+    assert_eq!(synced_no_bbox.aoi_geometry_json, None);
+
+    // Re-seed full AOI, then remove the entire [spatial] section: AOI & time_range clear,
+    // while active_basemap, viewport_json, and extra_context_json remain intact.
+    let mut before_remove = synced_no_bbox;
+    before_remove.aoi_name = "To Clear".to_owned();
+    before_remove.aoi_bbox_json = Some("[110.0, 30.0, 111.0, 31.0]".to_owned());
+    before_remove.aoi_geometry_json = Some(poly);
+    before_remove.time_range_json = Some(r#"{"start":"2026-01-01","end":"2026-06-30"}"#.to_owned());
+    before_remove.updated_at = "2026-11-16T00:07:30Z".to_owned();
+    store
+        .save_workspace_spatial_context(&before_remove)
+        .unwrap();
+    let mut without_spatial_manifest = base_toml.clone();
+    without_spatial_manifest.spatial = None;
+    write_workspace_manifest_atomic(&ws_root, &without_spatial_manifest).unwrap();
+    assert!(store
+        .sync_workspace_manifest_from_disk("ws-sync", "2026-11-16T00:08:00Z")
+        .unwrap());
+    let synced_cleared = store
+        .get_workspace_spatial_context("ws-sync")
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced_cleared.aoi_name, "");
+    assert_eq!(synced_cleared.aoi_bbox_json, None);
+    assert_eq!(synced_cleared.aoi_geometry_json, None);
+    assert_eq!(synced_cleared.time_range_json, None);
+    assert_eq!(synced_cleared.active_basemap, "arcgisSatellite");
+    assert_eq!(
+        synced_cleared.viewport_json.as_deref(),
+        Some(r#"{"zoom":9}"#)
+    );
+    assert_eq!(
+        synced_cleared.extra_context_json,
+        r#"{"note":"keep","legacy_experiment_projects_imported_at":"2026-11-15T00:00:00Z"}"#
+    );
 }
 
 #[test]
@@ -849,8 +937,29 @@ fn legacy_experiment_import_handles_case_colliding_project_slugs_without_fk_fail
     assert_ne!(ws_upper.slug, ws_lower.slug);
 
     let mounts = store.list_workspace_mounts("ws-exp-Proj-A").unwrap();
-    assert_eq!(mounts.len(), 1);
-    assert_eq!(mounts[0].uri, "file:///data/scene.tif");
+    assert_eq!(mounts.len(), 2);
+    assert!(
+        mounts.iter().any(|m| {
+            m.mount_id == "mount-ws-exp-Proj-A-scratch"
+                && m.alias == DEFAULT_SCRATCH_MOUNT_ALIAS
+                && m.access_mode == DataMountAccessMode::ScratchRoot
+        }),
+        "migrated ws-exp-* workspace must include its Zone-W scratch_root mount"
+    );
+    assert!(
+        std::path::Path::new(&ws_upper.scratch_root).is_dir(),
+        "migrated ws-exp-* scratch directory must exist on disk"
+    );
+    assert!(
+        std::path::Path::new(&ws_lower.scratch_root).is_dir(),
+        "migrated ws-exp-* scratch directory must exist on disk"
+    );
+    let ro_mounts: Vec<_> = mounts
+        .iter()
+        .filter(|m| m.access_mode == DataMountAccessMode::ReadOnlyMount)
+        .collect();
+    assert_eq!(ro_mounts.len(), 1);
+    assert_eq!(ro_mounts[0].uri, "file:///data/scene.tif");
 }
 
 #[test]
@@ -1241,8 +1350,20 @@ fn v46_to_v47_upgrade_losslessly_imports_cjk_verbatim_legacy_projects_skips_malf
     let ws_mounts = store.list_workspace_mounts("ws-exp-linzhi-2026").unwrap();
     assert_eq!(
         ws_mounts.len(),
-        2,
-        "only the 2 valid items should be imported"
+        3,
+        "migrated workspace should have 1 Zone-W scratch_root mount plus the 2 valid read_only items"
+    );
+    assert!(
+        ws_mounts.iter().any(|m| {
+            m.mount_id == "mount-ws-exp-linzhi-2026-scratch"
+                && m.alias == DEFAULT_SCRATCH_MOUNT_ALIAS
+                && m.access_mode == DataMountAccessMode::ScratchRoot
+        }),
+        "migrated ws-exp-linzhi-2026 must have Zone-W scratch_root mount"
+    );
+    assert!(
+        std::path::Path::new(&imported_ws.scratch_root).is_dir(),
+        "migrated ws-exp-linzhi-2026 scratch dir must exist on disk for Code Runner"
     );
     let win_mount = ws_mounts
         .iter()
@@ -1299,5 +1420,179 @@ fn v46_to_v47_upgrade_losslessly_imports_cjk_verbatim_legacy_projects_skips_malf
             .and_then(Value::as_str)
             .is_some(),
         "idempotency marker must be persisted"
+    );
+}
+
+#[test]
+fn legacy_experiment_import_prevents_equal_length_cjk_project_id_collision() {
+    let dir = TempDir::new("legacy-cjk-collision");
+    let store_path = dir.path().join("store.sqlite3");
+    let legacy_path = ExperimentProjectStore::sibling_path_for_task_store(&store_path);
+    let mut store = TaskStore::open(&store_path).unwrap();
+
+    {
+        let _legacy = ExperimentProjectStore::open(&legacy_path).unwrap();
+    }
+    {
+        let conn = Connection::open(&legacy_path).unwrap();
+        for (pid, title, item_id, artifact) in [
+            (
+                "武汉实验",
+                "武汉沉降监测",
+                "武汉产物",
+                "/data/wuhan/scene.tif",
+            ),
+            (
+                "林芝实验",
+                "林芝滑坡监测",
+                "林芝产物",
+                "/data/linzhi/scene.tif",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO experiment_projects(project_id, title, aoi_display_name, aoi_bbox_json, aoi_geojson, created_at, updated_at)
+                 VALUES (?1, ?2, ?2, NULL, NULL, '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')",
+                params![pid, title],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO experiment_project_items (
+                     item_id, project_id, task_id, provider_id, dataset_id, task_type,
+                     output_root, primary_artifact_path, provenance_path, size_bytes,
+                     sha256, bbox_json, license_id, added_at
+                 ) VALUES (?1, ?2, 'task-1', 'MPC', 'sentinel-2-l2a', 'cog_raster', 'out', ?3, NULL, 1024, 'sha', NULL, 'CC-BY-4.0', '2026-10-02T00:00:00Z')",
+                params![item_id, pid, artifact],
+            )
+            .unwrap();
+        }
+    }
+
+    let report = store
+        .import_legacy_experiment_projects_into_workspaces(&legacy_path, "2026-11-18T00:00:00Z")
+        .unwrap();
+    assert_eq!(report.projects_imported, 2);
+    assert_eq!(report.items_imported, 2);
+
+    let imported: Vec<_> = store
+        .list_workspaces(true)
+        .unwrap()
+        .into_iter()
+        .filter(|w| w.workspace_id.starts_with("ws-exp-"))
+        .collect();
+    assert_eq!(imported.len(), 2, "equal-length CJK IDs must not collide");
+    assert_ne!(imported[0].workspace_id, imported[1].workspace_id);
+    for ws in &imported {
+        assert!(
+            Path::new(&ws.scratch_root).is_dir(),
+            "migrated CJK workspace scratch dir must exist on disk"
+        );
+        let mounts = store.list_workspace_mounts(&ws.workspace_id).unwrap();
+        assert_eq!(
+            mounts.len(),
+            2,
+            "each CJK workspace must have its own scratch_root + 1 read_only_mount"
+        );
+        assert!(mounts
+            .iter()
+            .any(|m| m.access_mode == DataMountAccessMode::ScratchRoot));
+        assert!(mounts
+            .iter()
+            .any(|m| m.access_mode == DataMountAccessMode::ReadOnlyMount));
+    }
+}
+
+#[test]
+fn v46_to_v47_retries_legacy_experiment_import_after_transient_unreadable_db() {
+    let dir = TempDir::new("legacy-wal-retry");
+    let db_path = dir.path().join("tasks.sqlite3");
+    let legacy_path = ExperimentProjectStore::sibling_path_for_task_store(&db_path);
+
+    // Prepare a v46 tasks.sqlite3.
+    {
+        let _store = TaskStore::open(&db_path).unwrap();
+    }
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS workspace_spatial_contexts;
+             DROP TABLE IF EXISTS workspace_data_mounts;
+             DROP TABLE IF EXISTS workspaces;
+             PRAGMA user_version = 46;",
+        )
+        .unwrap();
+    }
+
+    // Simulate a transiently unreadable/corrupt legacy DB during the v46->v47 upgrade.
+    fs::write(&legacy_path, b"not-a-valid-sqlite-header-during-lock").unwrap();
+
+    {
+        let store = TaskStore::open_existing(&db_path).unwrap();
+        assert_eq!(store.health().unwrap().schema_version, 47);
+        let spatial = store
+            .get_workspace_spatial_context(DEFAULT_WORKSPACE_ID)
+            .unwrap();
+        let has_marker = spatial.as_ref().is_some_and(|ctx| {
+            serde_json::from_str::<Value>(&ctx.extra_context_json)
+                .ok()
+                .and_then(|v| v.get("legacy_experiment_projects_imported_at").cloned())
+                .is_some()
+        });
+        assert!(
+            !has_marker,
+            "failed legacy import must NOT persist legacy_experiment_projects_imported_at"
+        );
+    }
+
+    // Now replace with a valid readable legacy DB (simulating cleared WAL/lock) and reopen.
+    let _ = fs::remove_file(&legacy_path);
+    {
+        let _legacy = ExperimentProjectStore::open(&legacy_path).unwrap();
+    }
+    {
+        let conn = Connection::open(&legacy_path).unwrap();
+        conn.execute(
+            "INSERT INTO experiment_projects(project_id, title, aoi_display_name, aoi_bbox_json, aoi_geojson, created_at, updated_at)
+             VALUES ('retry-proj', 'Retry Project', NULL, NULL, NULL, '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    {
+        let mut store = TaskStore::open_existing(&db_path).unwrap();
+        let ws = store
+            .get_workspace("ws-exp-retry-proj")
+            .unwrap()
+            .expect("second open must retry and import pending legacy project");
+        assert!(
+            Path::new(&ws.scratch_root).is_dir(),
+            "retried legacy workspace scratch dir must be created on disk"
+        );
+        assert!(store
+            .list_workspace_mounts("ws-exp-retry-proj")
+            .unwrap()
+            .iter()
+            .any(|m| m.access_mode == DataMountAccessMode::ScratchRoot));
+        let spatial = store
+            .get_workspace_spatial_context(DEFAULT_WORKSPACE_ID)
+            .unwrap()
+            .expect("marker row must exist after successful retry");
+        let extra: Value = serde_json::from_str(&spatial.extra_context_json).unwrap();
+        assert!(extra
+            .get("legacy_experiment_projects_imported_at")
+            .and_then(Value::as_str)
+            .is_some());
+
+        // Delete the imported workspace and verify a 3rd open does not resurrect it.
+        store.delete_workspace("ws-exp-retry-proj").unwrap();
+    }
+
+    let reopened = TaskStore::open_existing(&db_path).unwrap();
+    assert!(
+        reopened
+            .get_workspace("ws-exp-retry-proj")
+            .unwrap()
+            .is_none(),
+        "once marker is persisted, subsequent opens must never resurrect deleted workspaces"
     );
 }

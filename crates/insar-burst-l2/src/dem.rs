@@ -1189,7 +1189,8 @@ fn parse_dem_header<R: Read + Seek>(
         )
     };
 
-    // GeoKey CRS gate: require Geographic WGS84 (GTModelTypeGeoKey=2, GeographicTypeGeoKey=4326).
+    // GeoKey CRS gate: require Geographic WGS84 (GTModelTypeGeoKey=2, GeographicTypeGeoKey=4326 or 4979)
+    // and fail closed on explicit orthometric vertical datums (e.g. EGM2008/EGM96/NAVD88/MSL).
     let geokeys = read_u64_tag(r, &entries, 34_735, order)?.ok_or_else(|| {
         BurstL2Error::DemCrsUnsupported {
             reason: "missing GeoKeyDirectoryTag (34735)".to_string(),
@@ -1200,10 +1201,19 @@ fn parse_dem_header<R: Read + Seek>(
             reason: "truncated GeoKeyDirectoryTag".to_string(),
         });
     }
+    let geo_ascii_bytes = if let Some(&entry) = entries.get(&34_737) {
+        Some(read_tag_raw_bytes(r, entry, order)?)
+    } else {
+        None
+    };
     let key_count = geokeys[3] as usize;
     let mut model_type: Option<u64> = None;
     let mut raster_type: Option<u64> = None;
     let mut geographic_type: Option<u64> = None;
+    let mut vertical_cs_type: Option<u64> = None;
+    let mut vertical_datum: Option<u64> = None;
+    let mut gt_citation: Option<String> = None;
+    let mut vertical_citation: Option<String> = None;
     for i in 0..key_count {
         let base = 4 + i * 4;
         if base + 3 >= geokeys.len() {
@@ -1211,23 +1221,43 @@ fn parse_dem_header<R: Read + Seek>(
         }
         let key_id = geokeys[base];
         let tiff_tag_loc = geokeys[base + 1];
+        let count = geokeys[base + 2];
         let value = geokeys[base + 3];
         if tiff_tag_loc == 0 {
             match key_id {
                 1024 => model_type = Some(value),
                 1025 => raster_type = Some(value),
                 2048 => geographic_type = Some(value),
+                4096 => vertical_cs_type = Some(value),
+                4098 => vertical_datum = Some(value),
+                _ => {}
+            }
+        } else if tiff_tag_loc == 34_737 {
+            match key_id {
+                1026 => {
+                    gt_citation = extract_geo_ascii_param(geo_ascii_bytes.as_deref(), value, count);
+                }
+                4097 => {
+                    vertical_citation =
+                        extract_geo_ascii_param(geo_ascii_bytes.as_deref(), value, count);
+                }
                 _ => {}
             }
         }
     }
-    if model_type != Some(2) || geographic_type != Some(4326) {
+    if model_type != Some(2) || !matches!(geographic_type, Some(4326 | 4979)) {
         return Err(BurstL2Error::DemCrsUnsupported {
             reason: format!(
-                "expected WGS84 geographic DEM (model_type=2, geog_type=4326), got model_type={model_type:?}, geog_type={geographic_type:?}"
+                "expected WGS84 geographic DEM (model_type=2, geog_type=4326 or 4979), got model_type={model_type:?}, geog_type={geographic_type:?}"
             ),
         });
     }
+    validate_dem_vertical_datum(
+        vertical_cs_type,
+        vertical_datum,
+        gt_citation.as_deref(),
+        vertical_citation.as_deref(),
+    )?;
     // GTRasterTypeGeoKey: 1 = PixelIsArea (default), 2 = PixelIsPoint.
     let pixel_is_area = raster_type != Some(2);
 
@@ -1495,5 +1525,480 @@ fn read_f64(b: &[u8], order: ByteOrder) -> f64 {
     match order {
         ByteOrder::Le => f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
         ByteOrder::Be => f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+    }
+}
+
+/// Extracts one GeoKey ASCII citation slice from raw `GeoAsciiParamsTag (34737)`
+/// bytes using exact byte offsets before UTF-8 conversion.
+fn extract_geo_ascii_param(ascii_bytes: Option<&[u8]>, offset: u64, count: u64) -> Option<String> {
+    let bytes = ascii_bytes?;
+    if count == 0 {
+        return None;
+    }
+    let start = usize::try_from(offset).ok()?;
+    if start >= bytes.len() {
+        return None;
+    }
+    let len = usize::try_from(count).ok()?;
+    // Clamp slightly-overlong GeoKey counts (e.g. writers omitting trailing NUL
+    // on GeoAsciiParamsTag) so orthometric citations are never silently skipped.
+    let end = start.checked_add(len)?.min(bytes.len());
+    let slice = bytes.get(start..end)?;
+    let trimmed = slice
+        .split(|&b| b == b'|' || b == 0)
+        .next()
+        .unwrap_or(slice);
+    let text = String::from_utf8_lossy(trimmed).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn citation_indicates_orthometric_datum(citation: &str) -> Option<&'static str> {
+    let lower = citation.to_ascii_lowercase();
+    for (needle, label) in [
+        ("egm2008", "EGM2008"),
+        ("egm 2008", "EGM2008"),
+        ("egm_2008", "EGM2008"),
+        ("egm08", "EGM2008"),
+        ("egm96", "EGM96"),
+        ("egm 96", "EGM96"),
+        ("egm_96", "EGM96"),
+        ("egm84", "EGM84"),
+        ("egm 84", "EGM84"),
+        ("egm_84", "EGM84"),
+        ("navd88", "NAVD88"),
+        ("navd 88", "NAVD88"),
+        ("ngvd29", "NGVD29"),
+        ("orthometric", "orthometric"),
+        ("geoid", "geoid"),
+        ("mean sea level", "Mean Sea Level"),
+    ] {
+        if lower.contains(needle) {
+            return Some(label);
+        }
+    }
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "msl")
+    {
+        return Some("MSL");
+    }
+    None
+}
+
+fn citation_explicitly_confirms_ellipsoidal(
+    gt_citation: Option<&str>,
+    vertical_citation: Option<&str>,
+) -> bool {
+    [vertical_citation, gt_citation]
+        .into_iter()
+        .flatten()
+        .any(|text| {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("ellipsoid") || lower.contains("4979")
+        })
+}
+
+fn validate_dem_vertical_datum(
+    vertical_cs_type: Option<u64>,
+    vertical_datum: Option<u64>,
+    gt_citation: Option<&str>,
+    vertical_citation: Option<&str>,
+) -> Result<(), BurstL2Error> {
+    if let Some(vcs) = vertical_cs_type {
+        match vcs {
+            // GeoTIFF 1.0 VertCS_WGS_84_ellipsoid (5030) or explicit 3D WGS84 (4979).
+            5030 | 4979 => {}
+            // User-defined vertical CS: validated fail-closed below against citations.
+            32_767 => {}
+            3855 => {
+                return Err(BurstL2Error::DemCrsUnsupported {
+                    reason: "orthometric DEM vertical datum EGM2008 (VerticalCSTypeGeoKey=3855) is unsupported for Range-Doppler ECEF geometry; convert the DEM to WGS84 ellipsoid height (EPSG:4979 / *_ellipsoid.tif) first".to_string(),
+                });
+            }
+            5773 => {
+                return Err(BurstL2Error::DemCrsUnsupported {
+                    reason: "orthometric DEM vertical datum EGM96 (VerticalCSTypeGeoKey=5773) is unsupported for Range-Doppler ECEF geometry; convert the DEM to WGS84 ellipsoid height (EPSG:4979 / *_ellipsoid.tif) first".to_string(),
+                });
+            }
+            5703 => {
+                return Err(BurstL2Error::DemCrsUnsupported {
+                    reason: "orthometric DEM vertical datum NAVD88 (VerticalCSTypeGeoKey=5703) is unsupported for Range-Doppler ECEF geometry; convert the DEM to WGS84 ellipsoid height (EPSG:4979 / *_ellipsoid.tif) first".to_string(),
+                });
+            }
+            5702 => {
+                return Err(BurstL2Error::DemCrsUnsupported {
+                    reason: "orthometric DEM vertical datum NGVD29 (VerticalCSTypeGeoKey=5702) is unsupported for Range-Doppler ECEF geometry; convert the DEM to WGS84 ellipsoid height (EPSG:4979 / *_ellipsoid.tif) first".to_string(),
+                });
+            }
+            5714 | 5715 => {
+                return Err(BurstL2Error::DemCrsUnsupported {
+                    reason: format!(
+                        "orthometric DEM vertical datum MSL (VerticalCSTypeGeoKey={vcs}) is unsupported for Range-Doppler ECEF geometry; convert the DEM to WGS84 ellipsoid height (EPSG:4979 / *_ellipsoid.tif) first"
+                    ),
+                });
+            }
+            other => {
+                return Err(BurstL2Error::DemCrsUnsupported {
+                    reason: format!(
+                        "unsupported non-ellipsoidal DEM vertical CRS (VerticalCSTypeGeoKey={other}); convert the DEM to WGS84 ellipsoid height (EPSG:4979 / *_ellipsoid.tif) first"
+                    ),
+                });
+            }
+        }
+    }
+
+    // Fail-closed allowlist for VerticalDatumGeoKey (4098): only WGS84 ellipsoid
+    // datum codes (5030/6030/6326) or user-defined (32767, checked below) may pass.
+    if let Some(vdatum) = vertical_datum {
+        match vdatum {
+            5030 | 6030 | 6326 | 32_767 => {}
+            other => {
+                return Err(BurstL2Error::DemCrsUnsupported {
+                    reason: format!(
+                        "unsupported non-ellipsoidal DEM vertical datum (VerticalDatumGeoKey={other}); convert the DEM to WGS84 ellipsoid height (EPSG:4979 / *_ellipsoid.tif) first"
+                    ),
+                });
+            }
+        }
+    }
+
+    for (key_label, citation) in [
+        ("VerticalCitationGeoKey (4097)", vertical_citation),
+        ("GTCitationGeoKey (1026)", gt_citation),
+    ] {
+        if let Some(text) = citation {
+            if let Some(detected) = citation_indicates_orthometric_datum(text) {
+                return Err(BurstL2Error::DemCrsUnsupported {
+                    reason: format!(
+                        "orthometric DEM vertical datum '{detected}' detected in {key_label} ('{text}'); convert the DEM to WGS84 ellipsoid height (EPSG:4979 / *_ellipsoid.tif) first"
+                    ),
+                });
+            }
+        }
+    }
+
+    // User-defined vertical CS or datum (32767) must explicitly confirm ellipsoidal
+    // height in its citation; otherwise fail closed so regional datums (e.g. Yellow Sea 1985,
+    // CGVD2013, EVRF) cannot silently slip through.
+    if (vertical_cs_type == Some(32_767) || vertical_datum == Some(32_767))
+        && !citation_explicitly_confirms_ellipsoidal(gt_citation, vertical_citation)
+    {
+        return Err(BurstL2Error::DemCrsUnsupported {
+            reason: "user-defined DEM vertical CRS/datum (32767) without explicit WGS84 ellipsoid confirmation is unsupported for Range-Doppler ECEF geometry; convert the DEM to WGS84 ellipsoid height (EPSG:4979 / *_ellipsoid.tif) first".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn build_minimal_geotiff(geokeys: &[u16], geo_ascii: Option<&[u8]>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // Little-endian Classic TIFF header
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes()); // IFD at offset 8
+
+        let num_entries: u16 = if geo_ascii.is_some() { 13 } else { 12 };
+        buf.extend_from_slice(&num_entries.to_le_bytes());
+
+        let ifd_end = 8 + 2 + (num_entries as usize) * 12 + 4;
+        let mut payload_offset = ifd_end as u32;
+        let mut payload = Vec::new();
+
+        let mut push_payload = |data: &[u8]| -> u32 {
+            let off = payload_offset;
+            payload.extend_from_slice(data);
+            payload_offset += data.len() as u32;
+            off
+        };
+
+        let pixel_bytes = [0.0f32; 4]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let strip_off = push_payload(&pixel_bytes);
+
+        let scale_bytes = [0.01f64, 0.01f64, 0.0f64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let scale_off = push_payload(&scale_bytes);
+
+        let tie_bytes = [0.0f64, 0.0, 0.0, 100.0, 30.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let tie_off = push_payload(&tie_bytes);
+
+        let geokey_bytes = geokeys
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let geokey_off = push_payload(&geokey_bytes);
+
+        let ascii_off = geo_ascii.map(&mut push_payload);
+
+        let mut write_entry = |tag: u16, field_type: u16, count: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&field_type.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+
+        // Tags in ascending order
+        write_entry(256, 4, 1, 2); // ImageWidth
+        write_entry(257, 4, 1, 2); // ImageLength
+        write_entry(258, 3, 1, 32); // BitsPerSample
+        write_entry(259, 3, 1, 1); // Compression = None
+        write_entry(273, 4, 1, strip_off); // StripOffsets
+        write_entry(277, 3, 1, 1); // SamplesPerPixel
+        write_entry(278, 4, 1, 2); // RowsPerStrip
+        write_entry(279, 4, 1, pixel_bytes.len() as u32); // StripByteCounts
+        write_entry(339, 3, 1, 3); // SampleFormat = IEEEFloat
+        write_entry(33_550, 12, 3, scale_off); // ModelPixelScaleTag
+        write_entry(33_922, 12, 6, tie_off); // ModelTiepointTag
+        write_entry(34_735, 3, geokeys.len() as u32, geokey_off); // GeoKeyDirectoryTag
+        if let (Some(bytes), Some(off)) = (geo_ascii, ascii_off) {
+            if bytes.len() <= 4 {
+                let mut inline = [0u8; 4];
+                inline[..bytes.len()].copy_from_slice(bytes);
+                write_entry(34_737, 2, bytes.len() as u32, u32::from_le_bytes(inline));
+            } else {
+                write_entry(34_737, 2, bytes.len() as u32, off);
+            }
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        buf.extend_from_slice(&payload);
+        buf
+    }
+
+    #[test]
+    fn parse_dem_header_accepts_wgs84_4326_and_4979_ellipsoidal_dems() {
+        for geog_epsg in [4326u16, 4979u16] {
+            let geokeys = [
+                1, 1, 0, 2, // header: 2 keys
+                1024, 0, 1, 2, // GTModelTypeGeoKey = Geographic
+                2048, 0, 1, geog_epsg, // GeographicTypeGeoKey
+            ];
+            let data = build_minimal_geotiff(&geokeys, None);
+            let len = data.len() as u64;
+            let mut cursor = Cursor::new(data);
+            parse_dem_header(&mut cursor, len)
+                .unwrap_or_else(|e| panic!("EPSG:{geog_epsg} DEM must be accepted, got {e}"));
+        }
+
+        // Explicit ellipsoidal vertical CS (5030) + ellipsoidal citation must also pass.
+        let ascii = b"WGS 84 ellipsoid height|\0";
+        let geokeys = [
+            1,
+            1,
+            0,
+            4,
+            1024,
+            0,
+            1,
+            2,
+            2048,
+            0,
+            1,
+            4326,
+            4096,
+            0,
+            1,
+            5030,
+            4097,
+            34_737,
+            (ascii.len() - 1) as u16,
+            0,
+        ];
+        let data = build_minimal_geotiff(&geokeys, Some(ascii));
+        let len = data.len() as u64;
+        let mut cursor = Cursor::new(data);
+        parse_dem_header(&mut cursor, len).expect("WGS84 ellipsoid height DEM must pass");
+    }
+
+    #[test]
+    fn parse_dem_header_rejects_explicit_orthometric_vertical_cs_codes() {
+        for (vcs, expected_label) in [
+            (3855u16, "EGM2008"),
+            (5773u16, "EGM96"),
+            (5703u16, "NAVD88"),
+            (5714u16, "MSL"),
+        ] {
+            let geokeys = [1, 1, 0, 3, 1024, 0, 1, 2, 2048, 0, 1, 4326, 4096, 0, 1, vcs];
+            let data = build_minimal_geotiff(&geokeys, None);
+            let len = data.len() as u64;
+            let mut cursor = Cursor::new(data);
+            let err = parse_dem_header(&mut cursor, len)
+                .err()
+                .expect("orthometric VerticalCSTypeGeoKey must be rejected");
+            match err {
+                BurstL2Error::DemCrsUnsupported { reason } => {
+                    assert!(
+                        reason.contains(expected_label) && reason.contains("WGS84 ellipsoid"),
+                        "unexpected rejection reason for {vcs}: {reason}"
+                    );
+                }
+                other => panic!("expected DemCrsUnsupported, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_dem_header_rejects_orthometric_ascii_citations_with_byte_accurate_offsets() {
+        // Prefix with a non-UTF-8 byte (0xFF) before the second citation to ensure
+        // byte-offset slicing on GeoAsciiParamsTag (34737) is unaffected by UTF-8 expansion.
+        let mut ascii = Vec::new();
+        ascii.extend_from_slice(b"bad\xffprefix|");
+        let cit_offset = ascii.len() as u16;
+        let cit = b"WGS 84 + EGM2008 height|";
+        ascii.extend_from_slice(cit);
+        ascii.push(0);
+
+        let geokeys_1026 = [
+            1,
+            1,
+            0,
+            3,
+            1024,
+            0,
+            1,
+            2,
+            2048,
+            0,
+            1,
+            4326,
+            1026,
+            34_737,
+            cit.len() as u16,
+            cit_offset,
+        ];
+        let data = build_minimal_geotiff(&geokeys_1026, Some(&ascii));
+        let len = data.len() as u64;
+        let mut cursor = Cursor::new(data);
+        let err = parse_dem_header(&mut cursor, len)
+            .err()
+            .expect("GTCitationGeoKey EGM2008 must be rejected");
+        assert!(matches!(
+            err,
+            BurstL2Error::DemCrsUnsupported { ref reason }
+                if reason.contains("EGM2008") && reason.contains("WGS84 ellipsoid")
+        ));
+
+        // VerticalCitationGeoKey (4097) with user-defined VerticalCSTypeGeoKey (32767)
+        let ascii2 = b"EGM96 orthometric height|\0";
+        let geokeys_4097 = [
+            1,
+            1,
+            0,
+            4,
+            1024,
+            0,
+            1,
+            2,
+            2048,
+            0,
+            1,
+            4326,
+            4096,
+            0,
+            1,
+            32_767,
+            4097,
+            34_737,
+            (ascii2.len() - 1) as u16,
+            0,
+        ];
+        let data2 = build_minimal_geotiff(&geokeys_4097, Some(ascii2));
+        let len2 = data2.len() as u64;
+        let mut cursor2 = Cursor::new(data2);
+        let err2 = parse_dem_header(&mut cursor2, len2)
+            .err()
+            .expect("VerticalCitationGeoKey EGM96 must be rejected");
+        assert!(matches!(
+            err2,
+            BurstL2Error::DemCrsUnsupported { ref reason }
+                if reason.contains("EGM96") && reason.contains("WGS84 ellipsoid")
+        ));
+
+        // User-defined VerticalCSTypeGeoKey (32767) with unlisted regional datum must fail closed.
+        let ascii_regional = b"Yellow Sea 1985 height|\0";
+        let geokeys_regional = [
+            1,
+            1,
+            0,
+            4,
+            1024,
+            0,
+            1,
+            2,
+            2048,
+            0,
+            1,
+            4326,
+            4096,
+            0,
+            1,
+            32_767,
+            4097,
+            34_737,
+            (ascii_regional.len() - 1) as u16,
+            0,
+        ];
+        let data3 = build_minimal_geotiff(&geokeys_regional, Some(ascii_regional));
+        let len3 = data3.len() as u64;
+        let mut cursor3 = Cursor::new(data3);
+        let err3 = parse_dem_header(&mut cursor3, len3)
+            .err()
+            .expect("user-defined regional vertical datum must fail closed");
+        assert!(matches!(
+            err3,
+            BurstL2Error::DemCrsUnsupported { ref reason } if reason.contains("32767")
+        ));
+
+        // Unlisted regional VerticalDatumGeoKey (5136 = Yellow Sea 1985) must fail closed.
+        let geokeys_vdatum = [
+            1, 1, 0, 3, 1024, 0, 1, 2, 2048, 0, 1, 4326, 4098, 0, 1, 5136,
+        ];
+        let data4 = build_minimal_geotiff(&geokeys_vdatum, None);
+        let len4 = data4.len() as u64;
+        let mut cursor4 = Cursor::new(data4);
+        assert!(matches!(
+            parse_dem_header(&mut cursor4, len4),
+            Err(BurstL2Error::DemCrsUnsupported { .. })
+        ));
+
+        // Overlong ASCII GeoKey count (missing trailing NUL in tag) must still be clamped & inspected.
+        let ascii_no_nul = b"WGS 84 + EGM2008 height|";
+        let geokeys_overlong = [
+            1,
+            1,
+            0,
+            3,
+            1024,
+            0,
+            1,
+            2,
+            2048,
+            0,
+            1,
+            4326,
+            1026,
+            34_737,
+            (ascii_no_nul.len() + 1) as u16,
+            0,
+        ];
+        let data5 = build_minimal_geotiff(&geokeys_overlong, Some(ascii_no_nul));
+        let len5 = data5.len() as u64;
+        let mut cursor5 = Cursor::new(data5);
+        assert!(matches!(
+            parse_dem_header(&mut cursor5, len5),
+            Err(BurstL2Error::DemCrsUnsupported { ref reason }) if reason.contains("EGM2008")
+        ));
     }
 }

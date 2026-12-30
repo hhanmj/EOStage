@@ -980,7 +980,12 @@ pub(crate) fn convert_dem(
                 "DEM CRS must be geographic WGS84 lon/lat; native path does not reproject",
             ));
         }
-        let projection_c = CString::new(projection.as_bytes())
+        // When writing WGS84 ellipsoidal heights (GridTransform or PassThroughEllipsoidal),
+        // strip any input orthometric COMPD_CS/VERT_CS WKT so downstream InSAR/GDAL tools
+        // never misread *_ellipsoid.tif as EGM2008/EGM96 orthometric heights.
+        let output_projection =
+            output_projection_for_target_vertical_datum(&projection, &target_vertical_datum);
+        let output_projection_c = CString::new(output_projection.as_bytes())
             .map_err(|_| error(NativeGisErrorCode::DemCrsMissing, "DEM CRS 编码无效"))?;
         let get_transform =
             *runtime.gdal_symbol::<GdalGetGeoTransform>(b"GDALGetGeoTransform\0")?;
@@ -1134,7 +1139,7 @@ pub(crate) fn convert_dem(
                 input,
                 width,
                 height,
-                projection: &projection_c,
+                projection: &output_projection_c,
                 transform: &mut transform,
                 nodata,
                 area_or_point: source_area_or_point.as_deref(),
@@ -1146,7 +1151,7 @@ pub(crate) fn convert_dem(
                 output: part,
                 driver_name: "ENVI",
             })?;
-            let sml_projection = sarscape_wkt(runtime, &projection)?;
+            let sml_projection = sarscape_wkt(runtime, &output_projection)?;
             // Stage metadata with the raster; never expose a final SML before its data is ready.
             // DataUnits must truthfully describe the vertical datum of the written
             // pixels: an Identity export of an orthometric (EGM2008/EGM96)
@@ -1169,7 +1174,7 @@ pub(crate) fn convert_dem(
                 input,
                 width,
                 height,
-                projection: &projection_c,
+                projection: &output_projection_c,
                 transform: &mut transform,
                 nodata,
                 area_or_point: source_area_or_point.as_deref(),
@@ -4056,15 +4061,45 @@ fn gdal_data_type(value: c_int) -> &'static str {
     }
 }
 
+/// Clean WGS84 geographic WKT1 (EPSG:4326) with no orthometric `COMPD_CS` /
+/// `VERT_CS` wrapper. Omitting `AXIS[Lat,Lon]` preserves traditional lon/lat
+/// GIS axis order in GDAL/GeoTIFF and exports cleanly to `WKT1_ESRI` for SML.
+const WGS84_ELLIPSOID_OUTPUT_WKT: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4326"]]"#;
+
+/// Resolves the CRS WKT written into converted DEM outputs.
+///
+/// When `target_vertical_datum` is `WGS84_ELLIPSOID` (`GridTransform` or
+/// `PassThroughEllipsoidal`), any input orthometric compound CRS (`COMPD_CS` /
+/// `VERT_CS` such as EGM2008 EPSG:3855 or EGM96 EPSG:5773) is stripped and
+/// replaced with clean WGS84 geographic WKT so downstream consumers never
+/// misread ellipsoidal heights as orthometric. Untransformed orthometric
+/// `Identity` exports keep the input WKT verbatim.
+pub(crate) fn output_projection_for_target_vertical_datum(
+    input_projection: &str,
+    target_vertical_datum: &str,
+) -> String {
+    if target_vertical_datum.eq_ignore_ascii_case("WGS84_ELLIPSOID") {
+        WGS84_ELLIPSOID_OUTPUT_WKT.to_owned()
+    } else {
+        input_projection.to_owned()
+    }
+}
+
 fn is_wgs84_geographic_crs(projection: &str) -> bool {
     let upper = projection.to_ascii_uppercase();
+    if upper.contains("PROJCS[") || upper.contains("PROJCRS[") {
+        return false;
+    }
     let is_geographic = upper.contains("GEOGCS[") || upper.contains("GEOGCRS[");
     let is_wgs84 = upper.contains("WGS 84")
         || upper.contains("WGS_1984")
         || upper.contains("WGS84")
         || upper.contains("EPSG:4326")
         || upper.contains("EPSG\",\"4326")
-        || upper.contains("EPSG\",4326");
+        || upper.contains("EPSG\",4326")
+        || upper.contains("EPSG:4979")
+        || upper.contains("EPSG\",\"4979")
+        || upper.contains("EPSG\",4979");
     is_geographic && is_wgs84
 }
 
@@ -4143,12 +4178,48 @@ mod tests {
         assert!(is_wgs84_geographic_crs(
             r#"GEOGCS["WGS 84",DATUM["WGS_1984"],AUTHORITY["EPSG","4326"]]"#
         ));
+        assert!(is_wgs84_geographic_crs(
+            r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984"],ID["EPSG",4979]]"#
+        ));
         assert!(!is_wgs84_geographic_crs(
-            r#"PROJCS["WGS 84 / UTM zone 32N",AUTHORITY["EPSG","32632"]]"#
+            r#"PROJCS["WGS 84 / UTM zone 32N",GEOGCS["WGS 84",DATUM["WGS_1984"]],AUTHORITY["EPSG","32632"]]"#
         ));
         assert!(!is_wgs84_geographic_crs(
             r#"GEOGCRS["NAD83",DATUM["North American Datum 1983"]]"#
         ));
+    }
+
+    #[test]
+    fn output_projection_strips_orthometric_compound_wkt_for_ellipsoidal_target() {
+        let egm2008_compound = r#"COMPD_CS["WGS 84 + EGM2008 height",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4326"]],VERT_CS["EGM2008 height",VERT_DATUM["EGM2008 geoid",2005,AUTHORITY["EPSG","1027"]],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Gravity-related height",UP],AUTHORITY["EPSG","3855"]]]"#;
+        let egm96_compound = r#"COMPD_CS["WGS 84 + EGM96 height",GEOGCS["WGS 84",DATUM["WGS_1984",AUTHORITY["EPSG","6326"]],AUTHORITY["EPSG","4326"]],VERT_CS["EGM96 height",AUTHORITY["EPSG","5773"]]]"#;
+
+        // GridTransform -> WGS84_ELLIPSOID must strip COMPD_CS / VERT_CS / EGM2008 / 3855.
+        let grid_target =
+            effective_target_vertical_datum(DemVerticalPolicy::GridTransform, "EGM2008");
+        let grid_out = output_projection_for_target_vertical_datum(egm2008_compound, &grid_target);
+        assert!(is_wgs84_geographic_crs(&grid_out));
+        assert!(!grid_out.contains("COMPD_CS"));
+        assert!(!grid_out.contains("VERT_CS"));
+        assert!(!grid_out.contains("EGM2008"));
+        assert!(!grid_out.contains("3855"));
+
+        // PassThroughEllipsoidal (Identity on WGS84_ELLIPSOID) also emits clean WGS84 WKT.
+        let passthrough_target =
+            effective_target_vertical_datum(DemVerticalPolicy::Identity, "WGS84_ELLIPSOID");
+        let passthrough_out =
+            output_projection_for_target_vertical_datum(egm96_compound, &passthrough_target);
+        assert!(is_wgs84_geographic_crs(&passthrough_out));
+        assert!(!passthrough_out.contains("COMPD_CS"));
+        assert!(!passthrough_out.contains("VERT_CS"));
+        assert!(!passthrough_out.contains("5773"));
+
+        // Identity on untransformed orthometric source preserves its compound WKT truthfully.
+        let identity_ortho_target =
+            effective_target_vertical_datum(DemVerticalPolicy::Identity, "EGM2008");
+        let identity_ortho_out =
+            output_projection_for_target_vertical_datum(egm2008_compound, &identity_ortho_target);
+        assert_eq!(identity_ortho_out, egm2008_compound);
     }
 
     unsafe fn write_test_geotiff_values(
