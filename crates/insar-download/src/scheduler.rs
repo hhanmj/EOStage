@@ -703,6 +703,7 @@ type VerifyPhaseCallback = Arc<dyn Fn() + Send + Sync>;
 pub struct WorkerControl {
     paused: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    user_cancelled: Arc<AtomicBool>,
     verifying: Arc<AtomicBool>,
     on_enter_verifying: Arc<Mutex<Option<VerifyPhaseCallback>>>,
     on_exit_verifying: Arc<Mutex<Option<VerifyPhaseCallback>>>,
@@ -755,6 +756,14 @@ impl WorkerControl {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` only when the worker was cancelled due to explicit
+    /// user/task cancellation (e.g. `CancelItems`, `CancelTask`, or task
+    /// deletion), never for non-destructive stops such as scheduler shutdown
+    /// or pause-aborting a queued prefetch worker.
+    pub fn is_user_cancelled(&self) -> bool {
+        self.user_cancelled.load(Ordering::SeqCst)
     }
 
     pub fn is_verifying(&self) -> bool {
@@ -810,6 +819,15 @@ impl WorkerControl {
     }
 
     pub(crate) fn cancel(&self) {
+        self.user_cancelled.store(true, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Signals a worker to unwind promptly (sets `is_cancelled() == true`)
+    /// without marking it as user-cancelled, so on-disk recovery workspaces
+    /// and resumable checkpoints are preserved across scheduler shutdown or
+    /// pause-triggered prefetch eviction.
+    pub(crate) fn stop_preserving_recovery(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
     }
 
@@ -2151,6 +2169,7 @@ impl VerifySlotState {
                     .is_some_and(|stored| *stored != current_user_retry_seq);
                 tid == task_id
                     && (runtime.task_paused
+                        || runtime.status == TaskLifecycleStatus::Cancelled
                         || runtime.cancelled_item_ids.contains(iid)
                         || runtime.paused_item_ids.contains(iid)
                         || !runtime.queued_item_ids.contains(iid)
@@ -2159,16 +2178,23 @@ impl VerifySlotState {
             .cloned()
             .collect();
         for key in stale_keys {
-            let pause_only = (runtime.task_paused || runtime.paused_item_ids.contains(&key.1))
-                && !runtime.cancelled_item_ids.contains(&key.1);
+            let preserve_recovery = !runtime.cancelled_item_ids.contains(&key.1)
+                && runtime.status != TaskLifecycleStatus::Cancelled
+                && (runtime.task_paused
+                    || runtime.paused_item_ids.contains(&key.1)
+                    || runtime.queued_item_ids.contains(&key.1));
             self.prefetch.remove(&key);
             self.prefetch_generations.remove(&key);
             self.deferred_results.remove(&key);
             self.replayed_snapshots.remove(&key);
             if let Some(worker) = running.get(&key) {
-                worker.control.cancel();
+                if preserve_recovery {
+                    worker.control.stop_preserving_recovery();
+                } else {
+                    worker.control.cancel();
+                }
                 self.discarded_prefetch.insert(key.clone());
-                if pause_only {
+                if preserve_recovery {
                     self.aborted_for_pause.insert(key);
                 }
             }
@@ -2176,6 +2202,7 @@ impl VerifySlotState {
         self.deferred_results.retain(|(tid, iid), deferred| {
             tid != task_id
                 || (!runtime.task_paused
+                    && runtime.status != TaskLifecycleStatus::Cancelled
                     && !runtime.cancelled_item_ids.contains(iid)
                     && !runtime.paused_item_ids.contains(iid)
                     && runtime.queued_item_ids.contains(iid)
@@ -3058,7 +3085,9 @@ fn coordinate(
                 for (tid, _) in running.keys() {
                     worker.cancel_task_lookahead(tid);
                 }
-                running.values().for_each(|worker| worker.control.cancel());
+                running
+                    .values()
+                    .for_each(|worker| worker.control.stop_preserving_recovery());
                 for task_id in active_lookahead_tasks.drain() {
                     worker.cancel_task_lookahead(&task_id);
                 }
@@ -3701,12 +3730,13 @@ fn coordinate(
                                     } else {
                                         None
                                     };
-                                let scheduled = if let Some(updated_task) =
-                                    stored_task_for_updated_runtime(
-                                        &store,
-                                        cached_snapshot,
-                                        updated_runtime,
-                                    ) {
+                                let scheduled = if control.stopping.load(Ordering::SeqCst) {
+                                    false
+                                } else if let Some(updated_task) = stored_task_for_updated_runtime(
+                                    &store,
+                                    cached_snapshot,
+                                    updated_runtime,
+                                ) {
                                     let other_bhoonidhi_active =
                                         if is_bhoonidhi_task_snapshot(&updated_task.snapshot) {
                                             count_other_active_bhoonidhi_items(
@@ -3943,7 +3973,7 @@ fn coordinate(
             // task after each persisted progress sample can backlog Finished messages
             // under active transfers. Wake/Finished/idle ticks remain the scheduling
             // authority for claiming new work.
-            if run_schedule {
+            if run_schedule && !control.stopping.load(Ordering::SeqCst) {
                 network_watch_active = true;
                 schedule(
                     &mut store,
@@ -5784,6 +5814,9 @@ fn spawn_if_missing(
     running: &mut HashMap<(String, String), RunningWorker>,
     finish_backoff: &UnrecordedFinishBackoff,
 ) {
+    if coordinator_stopping.load(Ordering::SeqCst) {
+        return;
+    }
     let key = (task.task_id.clone(), item_id.to_string());
     if running.contains_key(&key) || finish_backoff.holds(&key, Instant::now()) {
         return;
@@ -8480,6 +8513,246 @@ mod tests {
         assert_eq!(slots.network_active_count_for_task(task_id, &running), 1);
 
         if let Some(worker) = running.remove(&key) {
+            let _ = worker.handle.join();
+        }
+    }
+
+    #[test]
+    fn worker_control_stop_preserving_recovery_distinguishes_shutdown_and_pause_from_user_cancel() {
+        let shutdown_control = WorkerControl::default();
+        assert!(!shutdown_control.is_cancelled());
+        assert!(!shutdown_control.is_user_cancelled());
+        shutdown_control.stop_preserving_recovery();
+        assert!(shutdown_control.is_cancelled());
+        assert!(!shutdown_control.is_user_cancelled());
+
+        let user_cancel_control = WorkerControl::default();
+        user_cancel_control.cancel();
+        assert!(user_cancel_control.is_cancelled());
+        assert!(user_cancel_control.is_user_cancelled());
+        // A later non-destructive shutdown must never clear an explicit user cancel.
+        user_cancel_control.stop_preserving_recovery();
+        assert!(user_cancel_control.is_cancelled());
+        assert!(user_cancel_control.is_user_cancelled());
+
+        // Prefetch reconciliation: pause_only preserves recovery; user cancel marks user_cancelled.
+        let task_id = "task-prefetch-recovery-distinction";
+        let snapshot = FrozenTaskSnapshot {
+            schema_version: 1,
+            task_id: task_id.to_owned(),
+            batch_id: "batch-prefetch-recovery".to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            created_at: "2026-12-30T00:00:00Z".to_owned(),
+            aoi_name: "fixture".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates: Vec::new(),
+            initial_selected_item_ids: vec!["item-pause".to_owned(), "item-cancel".to_owned()],
+            output_root: std::path::PathBuf::from("/tmp/out"),
+            layout: insar_core::DownloadLayout::Direct,
+            operation: None,
+            orbit_association: None,
+        };
+        let mut slots = VerifySlotState::default();
+        let mut running = HashMap::new();
+        let pause_key = (task_id.to_owned(), "item-pause".to_owned());
+        let cancel_key = (task_id.to_owned(), "item-cancel".to_owned());
+        let pause_control = WorkerControl::default();
+        let cancel_control = WorkerControl::default();
+        running.insert(
+            pause_key.clone(),
+            RunningWorker {
+                control: pause_control.clone(),
+                handle: thread::spawn(|| {}),
+                snapshot: snapshot.clone(),
+                runtime_revision: 1,
+            },
+        );
+        running.insert(
+            cancel_key.clone(),
+            RunningWorker {
+                control: cancel_control.clone(),
+                handle: thread::spawn(|| {}),
+                snapshot,
+                runtime_revision: 1,
+            },
+        );
+        slots.prefetch.insert(pause_key.clone());
+        slots.prefetch.insert(cancel_key.clone());
+
+        let runtime = TaskRuntimeSnapshot {
+            task_id: task_id.to_owned(),
+            status: TaskLifecycleStatus::Paused,
+            selected_item_ids: vec!["item-pause".to_owned(), "item-cancel".to_owned()],
+            checked_item_ids: Vec::new(),
+            page_index: 0,
+            page_size: 25,
+            active_item_ids: Vec::new(),
+            paused_item_ids: vec!["item-pause".to_owned()],
+            queued_item_ids: Vec::new(),
+            completed_item_ids: Vec::new(),
+            failed_item_ids: Vec::new(),
+            skipped_item_ids: Vec::new(),
+            cancelled_item_ids: vec!["item-cancel".to_owned()],
+            task_paused: true,
+            concurrency: 1,
+            revision: 2,
+            updated_at: "2026-12-30T00:00:01Z".to_owned(),
+        };
+        slots.reconcile_task_runtime(task_id, &runtime, None, &running);
+        assert!(pause_control.is_cancelled());
+        assert!(!pause_control.is_user_cancelled());
+        assert!(cancel_control.is_cancelled());
+        assert!(cancel_control.is_user_cancelled());
+
+        for (_, worker) in running.drain() {
+            let _ = worker.handle.join();
+        }
+    }
+
+    #[test]
+    fn prefetch_gen_mismatch_from_sibling_retry_or_cancel_preserves_recovery() {
+        let task_id = "task-prefetch-gen-mismatch";
+        let snapshot = FrozenTaskSnapshot {
+            schema_version: 1,
+            task_id: task_id.to_owned(),
+            batch_id: "batch-gen-mismatch".to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            created_at: "2026-12-30T00:00:00Z".to_owned(),
+            aoi_name: "fixture".to_owned(),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates: Vec::new(),
+            initial_selected_item_ids: vec![
+                "item-a".to_owned(),
+                "item-b".to_owned(),
+                "item-c".to_owned(),
+            ],
+            output_root: std::path::PathBuf::from("/tmp/out"),
+            layout: insar_core::DownloadLayout::Direct,
+            operation: None,
+            orbit_association: None,
+        };
+        let mut slots = VerifySlotState::default();
+        let mut running = HashMap::new();
+        let queued_sibling_key = (task_id.to_owned(), "item-c".to_owned());
+        let queued_sibling_control = WorkerControl::default();
+        running.insert(
+            queued_sibling_key.clone(),
+            RunningWorker {
+                control: queued_sibling_control.clone(),
+                handle: thread::spawn(|| {}),
+                snapshot: snapshot.clone(),
+                runtime_revision: 1,
+            },
+        );
+        slots.prefetch.insert(queued_sibling_key.clone());
+        slots
+            .prefetch_generations
+            .insert(queued_sibling_key.clone(), Some(1));
+
+        // Running multi-item task where sibling item-b was cancelled (advancing
+        // task-wide user_retry_seq from 1 to 2), while item-c remains queued
+        // and uncancelled. Reconciling must stop item-c without marking it
+        // user-cancelled so its on-disk NISAR V2 recovery workspace survives.
+        let runtime = TaskRuntimeSnapshot {
+            task_id: task_id.to_owned(),
+            status: TaskLifecycleStatus::Running,
+            selected_item_ids: vec![
+                "item-a".to_owned(),
+                "item-b".to_owned(),
+                "item-c".to_owned(),
+            ],
+            checked_item_ids: Vec::new(),
+            page_index: 0,
+            page_size: 25,
+            active_item_ids: vec!["item-a".to_owned()],
+            paused_item_ids: Vec::new(),
+            queued_item_ids: vec!["item-c".to_owned()],
+            completed_item_ids: Vec::new(),
+            failed_item_ids: Vec::new(),
+            skipped_item_ids: Vec::new(),
+            cancelled_item_ids: vec!["item-b".to_owned()],
+            task_paused: false,
+            concurrency: 1,
+            revision: 3,
+            updated_at: "2026-12-30T00:00:02Z".to_owned(),
+        };
+        slots.reconcile_task_runtime(task_id, &runtime, Some(2), &running);
+        assert!(queued_sibling_control.is_cancelled());
+        assert!(
+            !queued_sibling_control.is_user_cancelled(),
+            "task-wide gen_mismatch must not destructively cancel an uncancelled queued prefetch sibling"
+        );
+        assert!(slots.aborted_for_pause.contains(&queued_sibling_key));
+        assert!(slots.discarded_prefetch.contains(&queued_sibling_key));
+
+        // Whole-task Cancelled must still mark prefetch workers as user-cancelled.
+        let whole_cancel_key = (task_id.to_owned(), "item-d".to_owned());
+        let whole_cancel_control = WorkerControl::default();
+        running.insert(
+            whole_cancel_key.clone(),
+            RunningWorker {
+                control: whole_cancel_control.clone(),
+                handle: thread::spawn(|| {}),
+                snapshot: snapshot.clone(),
+                runtime_revision: 3,
+            },
+        );
+        slots.prefetch.insert(whole_cancel_key.clone());
+        let cancelled_task_runtime = TaskRuntimeSnapshot {
+            status: TaskLifecycleStatus::Cancelled,
+            active_item_ids: Vec::new(),
+            queued_item_ids: vec!["item-d".to_owned()],
+            ..runtime
+        };
+        slots.reconcile_task_runtime(task_id, &cancelled_task_runtime, Some(3), &running);
+        assert!(whole_cancel_control.is_cancelled());
+        assert!(whole_cancel_control.is_user_cancelled());
+        assert!(!slots.aborted_for_pause.contains(&whole_cancel_key));
+
+        // P2-1: spawn_if_missing must not spawn any worker once coordinator_stopping is set.
+        let stopping = Arc::new(AtomicBool::new(true));
+        let (tx, _rx) = mpsc::channel();
+        let mut spawn_running = HashMap::new();
+        let backoff = UnrecordedFinishBackoff::default();
+        struct NeverCalledWorker;
+        impl DownloadWorker for NeverCalledWorker {
+            fn execute(
+                &self,
+                _work: DownloadWork,
+                _control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                panic!("worker must not be spawned when coordinator_stopping is true");
+            }
+        }
+        let mut spawn_snapshot = snapshot;
+        spawn_snapshot.candidates.push(insar_core::SnapshotItem {
+            item_id: "item-a".to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            display_name: "item-a".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        });
+        let worker: Arc<dyn DownloadWorker> = Arc::new(NeverCalledWorker);
+        spawn_if_missing(
+            &spawn_snapshot,
+            "item-a",
+            1,
+            &worker,
+            &tx,
+            &stopping,
+            &mut spawn_running,
+            &backoff,
+        );
+        assert!(spawn_running.is_empty());
+
+        for (_, worker) in running.drain() {
             let _ = worker.handle.join();
         }
     }
