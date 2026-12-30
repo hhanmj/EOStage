@@ -194,33 +194,47 @@ fn is_unc_path(raw: &str) -> bool {
 }
 
 /// Strips a Windows extended-length verbatim disk prefix (`\\?\C:\foo` -> `C:\foo`)
-/// while rejecting `\\?\UNC\...` and Win32 device namespace paths (`\\.\...`).
+/// while rejecting `\\?\UNC\...`, standard UNC (`\\server\share`), Win32 device
+/// namespace (`\\.\...`), and NT Object Manager (`\??\...`) paths.
 pub fn strip_windows_verbatim_disk_prefix(raw: &str) -> Result<String, ShellError> {
     let trimmed = raw.trim();
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(r"\\?\unc\") {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 8
+        && (bytes[..8].eq_ignore_ascii_case(br"\\?\unc\")
+            || bytes[..8].eq_ignore_ascii_case(b"//?/unc/"))
+    {
         return Err(ws_err(
             "WORKSPACE_UNC_PATH_REJECTED",
             "UNC verbatim network paths are not allowed",
         ));
     }
-    if trimmed.starts_with(r"\\.\") {
+    if trimmed.starts_with(r"\\.\") || trimmed.starts_with("//./") || trimmed.starts_with(r"\??\") {
         return Err(ws_err(
             "WORKSPACE_INVALID_PATH",
             "Win32 device namespace paths are not allowed",
         ));
     }
-    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/')
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+    {
+        let rbytes = rest.as_bytes();
+        if rbytes.len() >= 3
+            && rbytes[0].is_ascii_alphabetic()
+            && rbytes[1] == b':'
+            && (rbytes[2] == b'\\' || rbytes[2] == b'/')
         {
             return Ok(rest.to_owned());
         }
         return Err(ws_err(
             "WORKSPACE_INVALID_PATH",
             "unsupported Windows verbatim path prefix",
+        ));
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(ws_err(
+            "WORKSPACE_UNC_PATH_REJECTED",
+            "UNC network paths are not allowed",
         ));
     }
     Ok(trimmed.to_owned())
@@ -3050,13 +3064,29 @@ mod tests {
         assert!(normalize_and_validate_mount_uri("file:///etc/passwd", false).is_err());
         assert!(normalize_and_validate_mount_uri(r"\\server\share\x", false).is_err());
 
-        // Windows verbatim disk prefix stripping and UNC/device rejection.
+        // Windows verbatim disk prefix stripping, CJK UTF-8 boundary safety, and UNC/device rejection.
         assert_eq!(
             strip_windows_verbatim_disk_prefix(r"\\?\C:\Users\demo").unwrap(),
             r"C:\Users\demo"
         );
+        assert_eq!(
+            strip_windows_verbatim_disk_prefix("/Users/张伟/ws").unwrap(),
+            "/Users/张伟/ws"
+        );
+        assert_eq!(
+            strip_windows_verbatim_disk_prefix("/home/张伟/ws").unwrap(),
+            "/home/张伟/ws"
+        );
+        assert_eq!(
+            strip_windows_verbatim_disk_prefix(r"D:\数据\ws1").unwrap(),
+            r"D:\数据\ws1"
+        );
         assert!(strip_windows_verbatim_disk_prefix(r"\\?\UNC\server\share").is_err());
+        assert!(strip_windows_verbatim_disk_prefix("//?/UNC/server/share").is_err());
+        assert!(strip_windows_verbatim_disk_prefix(r"\\server\share\ws").is_err());
+        assert!(strip_windows_verbatim_disk_prefix("//server/share/ws").is_err());
         assert!(strip_windows_verbatim_disk_prefix(r"\\.\PhysicalDrive0").is_err());
+        assert!(strip_windows_verbatim_disk_prefix(r"\??\C:\Windows").is_err());
         let win_uri = path_to_file_uri(Path::new(r"\\?\C:\Users\demo"));
         assert_eq!(win_uri, "file:///C:/Users/demo");
         assert!(DataURI::parse(&win_uri).is_ok());

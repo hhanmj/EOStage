@@ -13040,6 +13040,41 @@ pub fn resolve_app_data_dir(state: &ApplicationServiceState) -> std::path::PathB
         .unwrap_or_else(|| std::env::temp_dir().join("eostage-app-data"))
 }
 
+pub(crate) fn resolve_host_app_data_dir_with(
+    state_dir: Option<std::path::PathBuf>,
+    env_override: Option<std::ffi::OsString>,
+    tauri_fallback: Result<std::path::PathBuf, String>,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(dir) = state_dir {
+        return Ok(dir);
+    }
+    if let Some(override_dir) = env_override.filter(|v| !v.is_empty()) {
+        return Ok(std::path::PathBuf::from(override_dir));
+    }
+    tauri_fallback
+}
+
+/// Authoritative desktop host app-data directory resolver (`EOStage/v3`):
+/// 1. `ApplicationServiceState` -> `resolve_app_data_dir(&state)`
+/// 2. `EOSTAGE_APP_DATA_DIR` environment override
+/// 3. Tauri `app.path().app_data_dir()` fallback
+pub(crate) fn resolve_host_app_data_dir(
+    app: &tauri::AppHandle,
+) -> Result<std::path::PathBuf, String> {
+    use tauri::Manager as _;
+    let state_dir = app
+        .try_state::<ApplicationServiceState>()
+        .map(|state| resolve_app_data_dir(&state));
+    let env_override = std::env::var_os("EOSTAGE_APP_DATA_DIR");
+    resolve_host_app_data_dir_with(
+        state_dir,
+        env_override,
+        app.path()
+            .app_data_dir()
+            .map_err(|err| format!("failed to resolve app data directory: {err}")),
+    )
+}
+
 pub fn discover_runtime_plugins_dir() -> Result<std::path::PathBuf, String> {
     discover_runtime_plugins_dir_with(&insar_gis::RuntimeRootInputs::from_process(), true)
 }

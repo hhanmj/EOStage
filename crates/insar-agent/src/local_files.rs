@@ -335,7 +335,7 @@ pub fn resolve_scoped_directory(
             )));
         }
     }
-    let final_path = if cleaned.exists() {
+    let raw_final_path = if cleaned.exists() {
         fs::canonicalize(&cleaned)?
     } else if let Some(prefix) = existing {
         let canonical = fs::canonicalize(&prefix)?;
@@ -350,6 +350,7 @@ pub fn resolve_scoped_directory(
     } else {
         cleaned.clone()
     };
+    let final_path = normalize_canonical_scoped_path(&raw_final_path)?;
     if final_path != cleaned {
         // A symlink shifted the path: only root-level links (macOS /var ->
         // /private/var) are system equivalence; any other link escapes the
@@ -737,12 +738,28 @@ fn has_non_root_symlink(path: &Path) -> bool {
     false
 }
 
+fn normalize_canonical_scoped_path(path: &Path) -> Result<PathBuf, LocalFileError> {
+    let raw = path.to_string_lossy();
+    if is_unc_or_device_path(&raw) || has_disallowed_windows_prefix(path) {
+        return Err(LocalFileError::PathDenied(format!(
+            "UNC and device paths are not permitted: {raw}"
+        )));
+    }
+    Ok(PathBuf::from(strip_verbatim_drive_prefix(&raw)))
+}
+
 fn strip_verbatim_drive_prefix(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return rest.to_owned();
-        }
+    let norm_prefix = raw.as_bytes();
+    if norm_prefix.len() >= 7
+        && matches!(norm_prefix[0], b'\\' | b'/')
+        && matches!(norm_prefix[1], b'\\' | b'/')
+        && norm_prefix[2] == b'?'
+        && matches!(norm_prefix[3], b'\\' | b'/')
+        && norm_prefix[4].is_ascii_alphabetic()
+        && norm_prefix[5] == b':'
+        && matches!(norm_prefix[6], b'\\' | b'/')
+    {
+        return raw[4..].to_owned();
     }
     raw.to_owned()
 }
@@ -755,7 +772,10 @@ fn is_unc_or_device_path(raw: &str) -> bool {
     }
     if let Some(rest) = norm.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
-        let is_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let is_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
         if !is_drive {
             return true;
         }
@@ -6114,5 +6134,37 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_canonical_scoped_path_strips_verbatim_disk_and_rejects_unc_and_device() {
+        assert_eq!(
+            normalize_canonical_scoped_path(Path::new(r"\\?\C:\Users\alice\Downloads\scenes"))
+                .unwrap(),
+            PathBuf::from(r"C:\Users\alice\Downloads\scenes")
+        );
+        assert_eq!(
+            normalize_canonical_scoped_path(Path::new("//?/D:/EOStage/data")).unwrap(),
+            PathBuf::from("D:/EOStage/data")
+        );
+        assert_eq!(
+            normalize_canonical_scoped_path(Path::new(r"\\?/C:\Users\alice\data")).unwrap(),
+            PathBuf::from(r"C:\Users\alice\data")
+        );
+        for bad in [
+            r"\\?\UNC\fileserver\share\scenes",
+            r"\\?\unc\fileserver\share\scenes",
+            r"\\.\PhysicalDrive0",
+            r"\\?\C:",
+            r"\\?\C:relative",
+            r"\??\C:\Windows",
+            r"\\?\Volume{abc}\scenes",
+            r"\\fileserver\share\scenes",
+        ] {
+            assert!(
+                normalize_canonical_scoped_path(Path::new(bad)).is_err(),
+                "must reject UNC/device path: {bad}"
+            );
+        }
     }
 }

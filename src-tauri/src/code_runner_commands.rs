@@ -267,34 +267,90 @@ fn scrub_home_prefixes(input: &str) -> String {
         out.push_str(r);
         s = out;
     }
-    // Windows drive Users path (drive letter + colon + separator + Users + separator + username)
-    let bytes = s.as_bytes();
+    // Windows drive Users path (drive letter + colon + 1..=4 backslashes or '/' + Users +
+    // 1..=4 backslashes or '/' + username, including JSON-escaped paths and spaced usernames).
+    let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes.get(i).is_some_and(u8::is_ascii_alphabetic)
-            && bytes.get(i + 1) == Some(&b':')
-            && matches!(bytes.get(i + 2), Some(b'\\' | b'/'))
-            && bytes
-                .get(i + 3..i + 8)
-                .is_some_and(|w| w.eq_ignore_ascii_case(b"users"))
-            && matches!(bytes.get(i + 8), Some(b'\\' | b'/'))
-            && i + 9 < bytes.len()
-        {
-            let after = &s[i + 9..];
-            let n = after
-                .bytes()
-                .take_while(|b| !b"/\\\r\n\t \"'`".contains(b))
-                .count();
-            if n > 0 {
+    while i < chars.len() {
+        let mut win_prefix_len = None;
+        if chars[i].is_ascii_alphabetic() && chars.get(i + 1) == Some(&':') {
+            let sep1_start = i + 2;
+            let sep1_len = if chars.get(sep1_start) == Some(&'/') {
+                1
+            } else {
+                chars[sep1_start..]
+                    .iter()
+                    .take(4)
+                    .take_while(|&&c| c == '\\')
+                    .count()
+            };
+            let users_start = sep1_start + sep1_len;
+            if sep1_len > 0
+                && users_start + 5 < chars.len()
+                && chars[users_start..users_start + 5]
+                    .iter()
+                    .zip("users".chars())
+                    .all(|(a, b)| a.to_ascii_lowercase() == b)
+            {
+                let sep2_start = users_start + 5;
+                let sep2_len = if chars.get(sep2_start) == Some(&'/') {
+                    1
+                } else {
+                    chars[sep2_start..]
+                        .iter()
+                        .take(4)
+                        .take_while(|&&c| c == '\\')
+                        .count()
+                };
+                if sep2_len > 0 && sep2_start + sep2_len < chars.len() {
+                    win_prefix_len = Some(sep2_start + sep2_len - i);
+                }
+            }
+        }
+        if let Some(plen) = win_prefix_len {
+            let user_start = i + plen;
+            let mut probe = user_start;
+            let mut sep_end = None;
+            let max_probe = (user_start + 64).min(chars.len());
+            while probe < max_probe {
+                let c = chars[probe];
+                if matches!(c, '\\' | '/') {
+                    if probe > user_start && chars[probe - 1] != ' ' {
+                        sep_end = Some(probe);
+                    }
+                    break;
+                }
+                if matches!(
+                    c,
+                    '\t' | '\n' | '\r' | ':' | '=' | '"' | '\'' | '`' | ')' | ']' | ',' | ';'
+                ) {
+                    break;
+                }
+                probe += 1;
+            }
+            let user_end = if let Some(end_idx) = sep_end {
+                end_idx
+            } else {
+                let mut end = user_start;
+                while end < chars.len()
+                    && !matches!(
+                        chars[end],
+                        '/' | '\\' | '\r' | '\n' | '\t' | ' ' | '"' | '\'' | '`'
+                    )
+                {
+                    end += 1;
+                }
+                end
+            };
+            if user_end > user_start {
                 out.push_str("<drive>:/Users/<user>");
-                i += 9 + n;
+                i = user_end;
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push(chars[i]);
+        i += 1;
     }
     out
 }
@@ -577,6 +633,23 @@ struct WsCtx {
     aoi: Option<[f64; 4]>,
 }
 
+fn resolve_clean_workspace_root(
+    root_dir: Option<&str>,
+    scratch_root: &str,
+) -> Result<PathBuf, ShellError> {
+    let clean_scratch =
+        crate::workspace_commands::strip_windows_verbatim_disk_prefix(scratch_root)?;
+    match root_dir {
+        Some(raw) => Ok(PathBuf::from(
+            crate::workspace_commands::strip_windows_verbatim_disk_prefix(raw)?,
+        )),
+        None => {
+            let sr = Path::new(&clean_scratch);
+            Ok(sr.parent().unwrap_or(sr).to_path_buf())
+        }
+    }
+}
+
 fn load_ws(app: &AppHandle, ws_id: &str) -> Result<WsCtx, ShellError> {
     let host = app
         .try_state::<AgentHostState>()
@@ -594,11 +667,7 @@ fn load_ws(app: &AppHandle, ws_id: &str) -> Result<WsCtx, ShellError> {
         .map_err(agent_error)?
         .map_err(me("CODE_RUNNER_STORE_LOOKUP"))?;
     let ws = ws.ok_or_else(|| err("CODE_RUNNER_WORKSPACE_NOT_FOUND", ws_id))?;
-    let sr = Path::new(&ws.scratch_root);
-    let root = ws
-        .root_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| sr.parent().unwrap_or(sr).into());
+    let root = resolve_clean_workspace_root(ws.root_dir.as_deref(), &ws.scratch_root)?;
     let (mut mounts_out, mut ro) = (Vec::new(), Vec::new());
     for m in mounts
         .into_iter()
@@ -1045,6 +1114,26 @@ pub(crate) fn register_script_in_workspace(
         .to_owned();
     let timeout_sec = payload.timeout_sec.unwrap_or(120).clamp(5, 1800);
 
+    // Defense-in-depth against truncated previews (>1 MiB artifact preview cap) or oversized
+    // scripts being silently overwritten during BOTH initial registration and existing-script updates.
+    const PREVIEW_TRUNCATION_GUARD_BYTES: u64 = 1_048_576;
+    if let Ok(m) = fs::metadata(&target_abs) {
+        if m.is_file()
+            && (m.len() as usize > target.max_script_bytes()
+                || (m.len() > PREVIEW_TRUNCATION_GUARD_BYTES
+                    && (payload.code.len() as u64) < m.len()))
+        {
+            return Err(err(
+                "CODE_RUNNER_TRUNCATED_PREVIEW",
+                format!(
+                    "existing workspace script ({} bytes) exceeds preview/target safety limit ({} bytes) and cannot be overwritten from a shorter preview",
+                    m.len(),
+                    target.max_script_bytes()
+                ),
+            ));
+        }
+    }
+
     if let Ok((mut existing_art, existing_snap, existing_code, existing_revs)) =
         st.get_script(&script_id, None)
     {
@@ -1058,6 +1147,18 @@ pub(crate) fn register_script_in_workspace(
             return Err(err(
                 "CODE_RUNNER_TARGET_CONFLICT",
                 "script_id already exists with a different compute target",
+            ));
+        }
+        if (existing_code.len() as u64) > PREVIEW_TRUNCATION_GUARD_BYTES
+            && payload.code.len() < existing_code.len()
+        {
+            return Err(err(
+                "CODE_RUNNER_TRUNCATED_PREVIEW",
+                format!(
+                    "existing registered script ({} bytes) exceeds preview safety limit ({} bytes) and cannot be overwritten from a shorter preview",
+                    existing_code.len(),
+                    PREVIEW_TRUNCATION_GUARD_BYTES
+                ),
             ));
         }
         let next_sha = sha256_hex(payload.code.as_bytes());
@@ -1099,26 +1200,6 @@ pub(crate) fn register_script_in_workspace(
             "code": payload.code,
             "revisions": revisions,
         }));
-    }
-
-    // Defense-in-depth against truncated previews (>1 MiB artifact preview cap) or oversized
-    // unregistered on-disk scripts being silently overwritten during initial registration.
-    const PREVIEW_TRUNCATION_GUARD_BYTES: u64 = 1_048_576;
-    if let Ok(m) = fs::metadata(&target_abs) {
-        if m.is_file()
-            && (m.len() as usize > target.max_script_bytes()
-                || (m.len() > PREVIEW_TRUNCATION_GUARD_BYTES
-                    && (payload.code.len() as u64) < m.len()))
-        {
-            return Err(err(
-                "CODE_RUNNER_TRUNCATED_PREVIEW",
-                format!(
-                    "existing workspace script ({} bytes) exceeds preview/target safety limit ({} bytes) and cannot be overwritten from a shorter preview",
-                    m.len(),
-                    target.max_script_bytes()
-                ),
-            ));
-        }
     }
 
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -1252,8 +1333,7 @@ pub fn code_runner_inspect_script(
             ..
         } => {
             let r = gee_sr::inspect_gee_python_script(
-                &app.path()
-                    .app_data_dir()
+                &crate::application::resolve_host_app_data_dir(&app)
                     .map_err(me("CODE_RUNNER_APP_DATA"))?,
                 &code,
             );
@@ -1355,10 +1435,8 @@ pub async fn code_runner_inspect_inline_gee(
     code: String,
 ) -> Result<Value, ShellError> {
     validate_application_window(&w)?;
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(me("CODE_RUNNER_APP_DATA"))?;
+    let app_data_dir =
+        crate::application::resolve_host_app_data_dir(&app).map_err(me("CODE_RUNNER_APP_DATA"))?;
     Ok(inspect_inline_gee_python_script(&app_data_dir, &code))
 }
 
@@ -1538,10 +1616,8 @@ pub async fn code_runner_execute(
 ) -> Result<Value, ShellError> {
     validate_application_window(&w)?;
     let ctx = load_ws(&app, &workspace_id)?;
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(me("CODE_RUNNER_APP_DATA"))?;
+    let dir =
+        crate::application::resolve_host_app_data_dir(&app).map_err(me("CODE_RUNNER_APP_DATA"))?;
     let (art, snap, injected_code, cli_args, effective_params, run_id, flag) = {
         let reg = app
             .try_state::<ActiveCodeRunRegistry>()
@@ -2988,5 +3064,154 @@ mod tests {
         assert!(!ws_root.join(".eostage/code_runner/oversized").exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_clean_workspace_root_strips_verbatim_disk_and_rejects_unc_and_device() {
+        assert_eq!(
+            resolve_clean_workspace_root(
+                Some(r"\\?\C:\Users\alice\EOStage\ws1"),
+                r"\\?\C:\Users\alice\EOStage\ws1\scratch",
+            )
+            .unwrap(),
+            PathBuf::from(r"C:\Users\alice\EOStage\ws1")
+        );
+        assert_eq!(
+            resolve_clean_workspace_root(None, r"\\?\D:\EOStage\ws2\scratch").unwrap(),
+            PathBuf::from(r"D:\EOStage\ws2\scratch")
+                .parent()
+                .unwrap()
+                .to_path_buf()
+        );
+        assert!(resolve_clean_workspace_root(
+            Some(r"\\?\UNC\fileserver\share\ws"),
+            r"C:\ws\scratch"
+        )
+        .is_err());
+        assert!(resolve_clean_workspace_root(None, r"\\.\PhysicalDrive0").is_err());
+    }
+
+    #[test]
+    fn resolve_host_app_data_dir_prefers_application_state_then_env_then_tauri_fallback() {
+        let state_dir = PathBuf::from("/authoritative/EOStage/v3");
+        let env_dir = std::ffi::OsString::from("/override/EOStage");
+        let tauri_dir = PathBuf::from("/fallback/org.eostage.desktop");
+
+        assert_eq!(
+            crate::application::resolve_host_app_data_dir_with(
+                Some(state_dir.clone()),
+                Some(env_dir.clone()),
+                Ok(tauri_dir.clone()),
+            )
+            .unwrap(),
+            state_dir
+        );
+        assert_eq!(
+            crate::application::resolve_host_app_data_dir_with(
+                None,
+                Some(env_dir),
+                Ok(tauri_dir.clone()),
+            )
+            .unwrap(),
+            PathBuf::from("/override/EOStage")
+        );
+        assert_eq!(
+            crate::application::resolve_host_app_data_dir_with(
+                None,
+                Some(std::ffi::OsString::new()),
+                Ok(tauri_dir.clone()),
+            )
+            .unwrap(),
+            tauri_dir
+        );
+    }
+
+    #[test]
+    fn code_runner_register_script_blocks_truncated_overwrite_of_existing_large_registered_script()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-cr-existing-trunc-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws_root = tmp.join("ws");
+        fs::create_dir_all(ws_root.join("scripts")).unwrap();
+
+        let full_large_code = format!("# large valid script\n{}\n", "x = 1\n".repeat(190_000));
+        assert!(full_large_code.len() > 1_048_576);
+        assert!(full_large_code.len() < 2 * 1024 * 1024);
+
+        let registered = register_script_in_workspace(
+            &ws_root,
+            "ws-large",
+            CodeRunnerRegisterScriptPayload {
+                workspace_id: "ws-large".to_owned(),
+                script_id: Some("big_model".to_owned()),
+                title: "Big Model".to_owned(),
+                session_id: None,
+                target: ScriptComputeTarget::LocalPythonGeoCompute {
+                    env_name: "auto".to_owned(),
+                    network_policy: NetworkPolicy::Deny,
+                },
+                script_rel_path: "scripts/big_model.py".to_owned(),
+                code: full_large_code.clone(),
+                parameters: Vec::new(),
+                timeout_sec: None,
+                truncated: false,
+            },
+        )
+        .expect("initial registration of 1.1 MiB local Python script must succeed");
+        assert_eq!(registered["artifact"]["script_id"], "big_model");
+
+        // Subsequent update with truncated preview (truncated omitted/false) MUST fail closed
+        // and preserve both the on-disk script and CodeRunnerStore revision.
+        let overwrite_err = register_script_in_workspace(
+            &ws_root,
+            "ws-large",
+            CodeRunnerRegisterScriptPayload {
+                workspace_id: "ws-large".to_owned(),
+                script_id: Some("big_model".to_owned()),
+                title: "Big Model".to_owned(),
+                session_id: None,
+                target: ScriptComputeTarget::LocalPythonGeoCompute {
+                    env_name: "auto".to_owned(),
+                    network_policy: NetworkPolicy::Deny,
+                },
+                script_rel_path: "scripts/big_model.py".to_owned(),
+                code: "# truncated 1 MiB preview\n".to_owned(),
+                parameters: Vec::new(),
+                timeout_sec: None,
+                truncated: false,
+            },
+        )
+        .expect_err("truncated preview must not overwrite existing >1 MiB registered script");
+        assert_eq!(overwrite_err.code, "CODE_RUNNER_TRUNCATED_PREVIEW");
+
+        let st = CodeRunnerStore::from_workspace_root(&ws_root);
+        let (_, _, stored_code, revs) = st.get_script("big_model", None).unwrap();
+        assert_eq!(stored_code.len(), full_large_code.len());
+        assert_eq!(revs.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scrub_home_prefixes_redacts_json_escaped_and_spaced_windows_usernames() {
+        let cases = [
+            r"failed at C:\Users\Alice Smith\AppData\Local\EOStage\v3\tasks.sqlite3",
+            r#"{"path":"C:\\Users\\Alice Smith\\AppData\\Local\\EOStage\\v3\\tasks.sqlite3"}"#,
+            r#"{\"path\":\"C:\\\\Users\\\\Alice Smith\\\\Documents\\\\run.py\"}"#,
+            r#"{"path":"C:\\Users\\张三\\project\\run.py"}"#,
+        ];
+        for raw in cases {
+            let scrubbed = scrub_home_prefixes(raw);
+            assert!(
+                !scrubbed.contains("Alice")
+                    && !scrubbed.contains("Smith")
+                    && !scrubbed.contains("张三"),
+                "Windows username leaked in scrub_home_prefixes: {scrubbed}"
+            );
+            assert!(scrubbed.contains("<drive>:/Users/<user>"), "{scrubbed}");
+        }
     }
 }

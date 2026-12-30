@@ -1119,7 +1119,7 @@ impl AcpSessionManager {
         if let Some(existing) = self.history_store() {
             return Some(existing);
         }
-        let dir = app.path().app_data_dir().ok()?;
+        let dir = crate::application::resolve_host_app_data_dir(app).ok()?;
         let store = Arc::new(AcpHistoryStore::from_app_data_dir(&dir));
         self.set_history_store(Arc::clone(&store));
         Some(store)
@@ -3052,34 +3052,47 @@ fn is_windows_cmd_shim(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
+fn match_registered_workspace_id_for_root<'a>(
+    workspaces: &'a [insar_agent::WorkspaceRecord],
+    target_canon: &Path,
+) -> Option<&'a str> {
+    let clean_target = strip_windows_verbatim_prefix(target_canon);
+    workspaces
+        .iter()
+        .find(|ws| {
+            let candidate = ws
+                .root_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let sr = Path::new(&ws.scratch_root);
+                    sr.parent().unwrap_or(sr).to_path_buf()
+                });
+            let cand_canon = strip_windows_verbatim_prefix(
+                &std::fs::canonicalize(&candidate).unwrap_or(candidate),
+            );
+            cand_canon == clean_target
+        })
+        .map(|ws| ws.workspace_id.as_str())
+}
+
 fn resolve_workspace_zone_r_roots(app: &tauri::AppHandle, workspace_root: &Path) -> Vec<PathBuf> {
-    let target_canon =
-        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let target_canon = strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf()),
+    );
     let Some(host) = app.try_state::<AgentHostState>() else {
         return Vec::new();
     };
     host.application()
         .with_store(|s| {
             let workspaces = s.list_workspaces(false).map_err(|e| e.to_string())?;
-            let matched = workspaces
-                .iter()
-                .find(|ws| {
-                    let candidate =
-                        ws.root_dir
-                            .as_deref()
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| {
-                                let sr = Path::new(&ws.scratch_root);
-                                sr.parent().unwrap_or(sr).to_path_buf()
-                            });
-                    std::fs::canonicalize(&candidate).unwrap_or(candidate) == target_canon
-                })
-                .or_else(|| workspaces.iter().find(|ws| ws.is_default));
-            let Some(ws) = matched else {
+            let Some(matched_id) =
+                match_registered_workspace_id_for_root(&workspaces, &target_canon)
+            else {
                 return Ok::<Vec<PathBuf>, String>(Vec::new());
             };
             let mounts = s
-                .list_workspace_mounts(&ws.workspace_id)
+                .list_workspace_mounts(matched_id)
                 .map_err(|e| e.to_string())?;
             let mut ro_roots = Vec::new();
             for m in mounts
@@ -3112,9 +3125,23 @@ fn eostage_cli_bin_name() -> &'static str {
     }
 }
 
-pub fn resolve_eostage_cli_status_with(
+fn validate_appimage_env_path(appimage_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let raw = appimage_env?.to_str()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    Some(strip_windows_verbatim_prefix(&path))
+}
+
+pub fn resolve_eostage_cli_status_with_appimage(
     current_exe: Option<&Path>,
     search_dirs: &[PathBuf],
+    appimage_env: Option<&std::ffi::OsStr>,
 ) -> EostageCliResolution {
     let bin_name = eostage_cli_bin_name();
     if let Some(exe) = current_exe {
@@ -3137,6 +3164,13 @@ pub fn resolve_eostage_cli_status_with(
             source: "search_dirs".to_owned(),
         };
     }
+    if let Some(appimage_path) = validate_appimage_env_path(appimage_env) {
+        return EostageCliResolution {
+            path: appimage_path.display().to_string(),
+            found: true,
+            source: "linux_appimage".to_owned(),
+        };
+    }
     if let Some(exe) = current_exe {
         let clean_exe = strip_windows_verbatim_prefix(exe);
         if clean_exe.is_file() {
@@ -3152,6 +3186,17 @@ pub fn resolve_eostage_cli_status_with(
         found: false,
         source: "fallback_name".to_owned(),
     }
+}
+
+pub fn resolve_eostage_cli_status_with(
+    current_exe: Option<&Path>,
+    search_dirs: &[PathBuf],
+) -> EostageCliResolution {
+    #[cfg(target_os = "linux")]
+    let appimage_env = std::env::var_os("APPIMAGE");
+    #[cfg(not(target_os = "linux"))]
+    let appimage_env: Option<std::ffi::OsString> = None;
+    resolve_eostage_cli_status_with_appimage(current_exe, search_dirs, appimage_env.as_deref())
 }
 
 pub fn resolve_eostage_cli_status() -> EostageCliResolution {
@@ -5156,5 +5201,90 @@ while True:
         let dirs = current_search_dirs();
         insar_acp::discovery::find_binary_in_dirs(name, &dirs)
             .unwrap_or_else(|| PathBuf::from(name))
+    }
+
+    #[test]
+    fn match_registered_workspace_id_for_root_never_falls_back_to_default() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-acp-host-zone-r-match-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let default_dir = tmp.join("ws-default");
+        let unreg_dir = tmp.join("unregistered-folder");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&unreg_dir).unwrap();
+
+        let workspaces = vec![insar_agent::WorkspaceRecord {
+            workspace_id: "workspace-default".to_owned(),
+            name: "Default".to_owned(),
+            slug: "default".to_owned(),
+            root_dir: Some(default_dir.display().to_string()),
+            scratch_root: default_dir.join("scratch").display().to_string(),
+            default_target_id: "local".to_owned(),
+            manifest_sha256: None,
+            is_default: true,
+            archived: false,
+            created_at: "2026-12-01T00:00:00Z".to_owned(),
+            updated_at: "2026-12-01T00:00:00Z".to_owned(),
+        }];
+
+        let default_canon = std::fs::canonicalize(&default_dir).unwrap();
+        let unreg_canon = std::fs::canonicalize(&unreg_dir).unwrap();
+        assert_eq!(
+            match_registered_workspace_id_for_root(&workspaces, &default_canon),
+            Some("workspace-default")
+        );
+        assert_eq!(
+            match_registered_workspace_id_for_root(&workspaces, &unreg_canon),
+            None,
+            "unregistered ACP folder must not inherit workspace-default Zone-R mounts"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_eostage_cli_prefers_valid_linux_appimage_over_ephemeral_current_exe() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-cli-appimage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mount_bin = tmp.join(".mount_EOStageXXXX/usr/bin");
+        let appimage_dir = tmp.join("Applications");
+        std::fs::create_dir_all(&mount_bin).unwrap();
+        std::fs::create_dir_all(&appimage_dir).unwrap();
+
+        let ephemeral_exe = mount_bin.join("eostage-desktop");
+        let appimage_file = appimage_dir.join("EOStage_0.2.0_amd64.AppImage");
+        std::fs::write(&ephemeral_exe, b"mock-exe").unwrap();
+        std::fs::write(&appimage_file, b"mock-appimage").unwrap();
+
+        // Valid APPIMAGE takes precedence over ephemeral current_exe path.
+        let res = resolve_eostage_cli_status_with_appimage(
+            Some(&ephemeral_exe),
+            &[],
+            Some(appimage_file.as_os_str()),
+        );
+        assert!(res.found);
+        assert_eq!(res.source, "linux_appimage");
+        assert_eq!(res.path, display_clean_path(&appimage_file));
+
+        // Invalid APPIMAGE values (relative, missing, control chars) safely fall back to current_exe.
+        for bad in [
+            "relative/EOStage.AppImage",
+            "/nonexistent/EOStage.AppImage",
+            "/tmp/bad\nline.AppImage",
+        ] {
+            let fallback = resolve_eostage_cli_status_with_appimage(
+                Some(&ephemeral_exe),
+                &[],
+                Some(std::ffi::OsStr::new(bad)),
+            );
+            assert!(fallback.found);
+            assert_eq!(fallback.source, "bundled_current_exe");
+            assert_eq!(fallback.path, display_clean_path(&ephemeral_exe));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

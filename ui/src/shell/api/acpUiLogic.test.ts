@@ -104,6 +104,13 @@ test("parseStaticArgsInput handles quotes safely and rejects unclosed quotes", (
     ok: true,
     args: ["--config", "/path with space/a.json"],
   });
+  assert.deepEqual(
+    parseStaticArgsInput("--config \"C:\\Users\\alice\\cfg.json\" --note \"say \\\"hi\\\" and \\\\\""),
+    {
+      ok: true,
+      args: ["--config", "C:\\Users\\alice\\cfg.json", "--note", "say \"hi\" and \\"],
+    },
+  );
   assert.deepEqual(parseStaticArgsInput("--flag 'unterminated"), {
     ok: false,
     code: "unclosed_quote",

@@ -1789,31 +1789,62 @@ impl TauriMcpHostBackend {
             .ok_or_else(|| "ApplicationServiceState is not initialized".to_string())
     }
 
+    fn match_registered_workspace_for_canon<'a>(
+        workspaces: &'a [insar_agent::WorkspaceRecord],
+        target_canon: &Path,
+    ) -> Option<&'a insar_agent::WorkspaceRecord> {
+        let clean_target = crate::acp_host::strip_windows_verbatim_prefix(target_canon);
+        workspaces.iter().find(|ws| {
+            let candidate = ws
+                .root_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let sr = Path::new(&ws.scratch_root);
+                    sr.parent().unwrap_or(sr).to_path_buf()
+                });
+            let cand_canon = crate::acp_host::strip_windows_verbatim_prefix(
+                &std::fs::canonicalize(&candidate).unwrap_or(candidate),
+            );
+            cand_canon == clean_target
+        })
+    }
+
+    fn derive_unregistered_workspace_id(canon_root: &Path) -> String {
+        let clean = crate::acp_host::strip_windows_verbatim_prefix(canon_root);
+        let leaf: String = clean
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| {
+                s.chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .take(24)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "folder".to_string());
+        let digest = sha256_hex_bytes(clean.to_string_lossy().as_bytes());
+        format!("unreg-{leaf}-{}", &digest[..12])
+    }
+
     fn resolve_workspace_context(&self) -> Result<ResolvedWorkspaceContext, String> {
-        let target_canon = std::fs::canonicalize(&self.workspace_root)
-            .unwrap_or_else(|_| self.workspace_root.clone());
+        let target_canon = crate::acp_host::strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(&self.workspace_root)
+                .unwrap_or_else(|_| self.workspace_root.clone()),
+        );
 
         if let Some(host) = self.app.try_state::<AgentHostState>() {
             let store_res = host.application().with_store(|s| {
                 let workspaces = s.list_workspaces(false).map_err(|e| e.to_string())?;
-                let matched = workspaces
-                    .iter()
-                    .find(|ws| {
-                        let candidate =
-                            ws.root_dir
-                                .as_deref()
-                                .map(PathBuf::from)
-                                .unwrap_or_else(|| {
-                                    let sr = Path::new(&ws.scratch_root);
-                                    sr.parent().unwrap_or(sr).to_path_buf()
-                                });
-                        let cand_canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-                        cand_canon == target_canon
-                    })
-                    .or_else(|| workspaces.iter().find(|ws| ws.is_default))
-                    .or_else(|| workspaces.first());
-
-                let Some(ws) = matched else {
+                let Some(ws) =
+                    Self::match_registered_workspace_for_canon(&workspaces, &target_canon)
+                else {
                     return Ok::<Option<ResolvedWorkspaceContext>, String>(None);
                 };
 
@@ -1859,27 +1890,10 @@ impl TauriMcpHostBackend {
             }
         }
 
-        // Fallback when no registered workspace exists yet: derive a stable ID from the bound directory name.
-        let derived_id = self
-            .workspace_root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|s| {
-                s.chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect::<String>()
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "default".to_string());
-
+        // Unregistered folders remain strictly isolated: never inherit `workspace-default`
+        // Zone-R mounts, AOI, or run-lock namespace.
         Ok(ResolvedWorkspaceContext {
-            workspace_id: derived_id,
+            workspace_id: Self::derive_unregistered_workspace_id(&target_canon),
             mounts: Vec::new(),
             ro_roots: Vec::new(),
             aoi_bbox: None,
@@ -2363,11 +2377,7 @@ impl McpHostBackend for TauriMcpHostBackend {
             .clamp(5, MCP_TOOL_RUN_MAX_TIMEOUT_SEC);
 
         let ws_ctx = self.resolve_workspace_context()?;
-        let app_data_dir = self
-            .app
-            .path()
-            .app_data_dir()
-            .map_err(|e| format!("failed to resolve app_data_dir: {e}"))?;
+        let app_data_dir = crate::application::resolve_host_app_data_dir(&self.app)?;
 
         let store = CodeRunnerStore::from_workspace_root(&self.workspace_root);
         let pinned_version = args
@@ -3714,5 +3724,80 @@ mod tests {
             crate::agent::parse_workspace_aoi_bbox_json(array_form),
             Some([102.5, 29.1, 103.8, 30.4])
         );
+    }
+
+    #[test]
+    fn unregistered_acp_folder_never_falls_back_to_default_workspace_or_collides_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-acp-unreg-isolation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let default_ws_dir = tmp.join("workspace-default");
+        let reg_ws_dir = tmp.join("registered-study");
+        let unreg_a = tmp.join("a/work");
+        let unreg_b = tmp.join("b/work");
+        for d in [&default_ws_dir, &reg_ws_dir, &unreg_a, &unreg_b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let workspaces = vec![
+            insar_agent::WorkspaceRecord {
+                workspace_id: "workspace-default".to_owned(),
+                name: "Default".to_owned(),
+                slug: "default".to_owned(),
+                root_dir: Some(default_ws_dir.display().to_string()),
+                scratch_root: default_ws_dir.join("scratch").display().to_string(),
+                default_target_id: "local".to_owned(),
+                manifest_sha256: None,
+                is_default: true,
+                archived: false,
+                created_at: "2026-12-01T00:00:00Z".to_owned(),
+                updated_at: "2026-12-01T00:00:00Z".to_owned(),
+            },
+            insar_agent::WorkspaceRecord {
+                workspace_id: "ws-study".to_owned(),
+                name: "Study".to_owned(),
+                slug: "study".to_owned(),
+                root_dir: Some(reg_ws_dir.display().to_string()),
+                scratch_root: reg_ws_dir.join("scratch").display().to_string(),
+                default_target_id: "local".to_owned(),
+                manifest_sha256: None,
+                is_default: false,
+                archived: false,
+                created_at: "2026-12-01T00:00:00Z".to_owned(),
+                updated_at: "2026-12-01T00:00:00Z".to_owned(),
+            },
+        ];
+
+        // Exact registered folder matches its own workspace.
+        let reg_canon = std::fs::canonicalize(&reg_ws_dir).unwrap();
+        assert_eq!(
+            TauriMcpHostBackend::match_registered_workspace_for_canon(&workspaces, &reg_canon)
+                .map(|w| w.workspace_id.as_str()),
+            Some("ws-study")
+        );
+
+        // Unregistered folders must NOT fall back to workspace-default or workspaces.first().
+        let canon_a = std::fs::canonicalize(&unreg_a).unwrap();
+        let canon_b = std::fs::canonicalize(&unreg_b).unwrap();
+        assert!(
+            TauriMcpHostBackend::match_registered_workspace_for_canon(&workspaces, &canon_a)
+                .is_none()
+        );
+        assert!(
+            TauriMcpHostBackend::match_registered_workspace_for_canon(&workspaces, &canon_b)
+                .is_none()
+        );
+
+        // Derived IDs for same-leaf unregistered folders must be isolated and never "workspace-default".
+        let id_a = TauriMcpHostBackend::derive_unregistered_workspace_id(&canon_a);
+        let id_b = TauriMcpHostBackend::derive_unregistered_workspace_id(&canon_b);
+        assert_ne!(id_a, id_b);
+        assert_ne!(id_a, "workspace-default");
+        assert!(id_a.starts_with("unreg-work-"));
+        assert!(id_b.starts_with("unreg-work-"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
