@@ -244,10 +244,21 @@ where
                                     let mask_valid = valid_cnt * 2 >= sampled_cnt.max(1);
                                     if mask_valid {
                                         parent_mask[di] = 255;
-                                        any_valid_pixel = true;
                                     } else {
                                         parent_mask[di] = 0;
                                         all_opaque = false;
+                                    }
+                                    match compression {
+                                        BigTiffCompression::Deflate | BigTiffCompression::Lzw => {
+                                            if out_a > 0 {
+                                                any_valid_pixel = true;
+                                            }
+                                        }
+                                        BigTiffCompression::Jpeg75 => {
+                                            if mask_valid {
+                                                any_valid_pixel = true;
+                                            }
+                                        }
                                     }
                                     if out_a < 255 {
                                         all_opaque = false;

@@ -690,6 +690,63 @@ fn bigtiff_lzw_eoi_next_code_2047_tile_with_pyramids_verifies_in_gdal() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn bigtiff_rgba_overview_preserves_single_opaque_pixel_with_alpha_64() {
+    let dir = fresh_temp_dir("single_px_overview");
+    let gdal_translate = find_gdal_tool("gdal_translate");
+    let gdallocationinfo = find_gdal_tool("gdallocationinfo");
+
+    for compression in [BigTiffCompression::Deflate, BigTiffCompression::Lzw] {
+        let out_path = dir.join(format!("single_px_{}.tif", compression.as_str()));
+        let spec = BigTiffSpec::from_xyz_grid(12, 100, 101, 200, 201, compression, true)
+            .expect("512x512 spec");
+        let mut writer = BigTiffWriter::create(&out_path, spec).expect("writer");
+
+        // Single opaque pixel [200, 100, 50, 255] at (10, 10) inside tile (0, 0); all other pixels A=0.
+        // 2x2 box filter yields overview pixel (5, 5) with RGB=[200, 100, 50] and alpha=(255+2)/4=64.
+        let mut tile = vec![0u8; BIGTIFF_TILE_PIXELS * 4];
+        let idx = (10 * BIGTIFF_TILE_SIZE + 10) * 4;
+        tile[idx..idx + 4].copy_from_slice(&[200, 100, 50, 255]);
+
+        writer
+            .write_tile_rgba(0, 0, &tile)
+            .expect("write single-pixel tile");
+        let report = writer.finalize().expect("finalize single-pixel BigTIFF");
+        assert_eq!(report.overview_levels, vec![2]);
+
+        let inspected = inspect_bigtiff_structure(&out_path).expect("inspect single-pixel BigTIFF");
+        assert_eq!(inspected.ifds.len(), 2);
+        assert_eq!(
+            inspected.ifds[1].non_sparse_tiles, 1,
+            "{compression:?} overview tile with single A=64 pixel must NOT be omitted as sparse"
+        );
+
+        // Live GDAL overview pixel readback via `gdal_translate -ovr 0` + `gdallocationinfo`.
+        if let (Some(ref gt_bin), Some(ref gl)) = (&gdal_translate, &gdallocationinfo) {
+            let ovr_tif = dir.join(format!("single_px_{}_ovr0.tif", compression.as_str()));
+            let tr = Command::new(gt_bin)
+                .args(["-ovr", "0"])
+                .arg(&out_path)
+                .arg(&ovr_tif)
+                .output()
+                .expect("spawn gdal_translate -ovr 0");
+            assert!(
+                tr.status.success(),
+                "gdal_translate -ovr 0 failed: {}",
+                String::from_utf8_lossy(&tr.stderr)
+            );
+            let ovr_px = run_gdallocationinfo_pixel(gl, &ovr_tif, 5, 5);
+            assert_eq!(
+                ovr_px,
+                vec![200, 100, 50, 64],
+                "{compression:?} overview pixel (5,5) must retain RGB=[200,100,50] and alpha=64"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 fn current_rss_bytes() -> Option<u64> {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };

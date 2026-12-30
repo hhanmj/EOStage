@@ -417,6 +417,238 @@ type GdalOpenEx = unsafe extern "C" fn(
     *const *const c_char,
 ) -> Dataset;
 type GdalClose = unsafe extern "C" fn(Dataset);
+type GdalCloseRet = unsafe extern "C" fn(Dataset) -> c_int;
+type GdalFlushCache = unsafe extern "C" fn(Dataset);
+type GdalFlushCacheRet = unsafe extern "C" fn(Dataset) -> c_int;
+type CplErrorReset = unsafe extern "C" fn();
+type CplGetLastErrorType = unsafe extern "C" fn() -> c_int;
+type CplGetLastErrorMsg = unsafe extern "C" fn() -> *const c_char;
+type GdalVersionInfo = unsafe extern "C" fn(*const c_char) -> *const c_char;
+
+const CPL_CE_FAILURE: c_int = 3;
+
+struct GdalStagedCloseOps {
+    flush_void: GdalFlushCache,
+    flush_ret: Option<GdalFlushCacheRet>,
+    close_void: GdalClose,
+    close_ret: Option<GdalCloseRet>,
+    error_reset: Option<CplErrorReset>,
+    last_error_type: Option<CplGetLastErrorType>,
+    last_error_msg: Option<CplGetLastErrorMsg>,
+}
+
+impl GdalStagedCloseOps {
+    unsafe fn load(runtime: &NativeGisRuntime) -> Result<Self, NativeGisError> {
+        let flush_void = *runtime.gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")?;
+        let close_void = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
+        let error_reset = runtime
+            .gdal_symbol::<CplErrorReset>(b"CPLErrorReset\0")
+            .ok()
+            .map(|s| *s);
+        let last_error_type = runtime
+            .gdal_symbol::<CplGetLastErrorType>(b"CPLGetLastErrorType\0")
+            .ok()
+            .map(|s| *s);
+        let last_error_msg = runtime
+            .gdal_symbol::<CplGetLastErrorMsg>(b"CPLGetLastErrorMsg\0")
+            .ok()
+            .map(|s| *s);
+
+        // GDAL 3.7+ changed GDALFlushCache and GDALClose return types from void to CPLErr.
+        let returns_cpl_err = runtime
+            .gdal_symbol::<GdalVersionInfo>(b"GDALVersionInfo\0")
+            .ok()
+            .and_then(|sym| {
+                let req = CString::new("VERSION_NUM").ok()?;
+                let ptr = (*sym)(req.as_ptr());
+                if ptr.is_null() {
+                    return None;
+                }
+                CStr::from_ptr(ptr)
+                    .to_str()
+                    .ok()?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .is_some_and(|v| v >= 3_07_00_00);
+
+        let flush_ret = if returns_cpl_err {
+            runtime
+                .gdal_symbol::<GdalFlushCacheRet>(b"GDALFlushCache\0")
+                .ok()
+                .map(|s| *s)
+        } else {
+            None
+        };
+        let close_ret = if returns_cpl_err {
+            runtime
+                .gdal_symbol::<GdalCloseRet>(b"GDALClose\0")
+                .ok()
+                .map(|s| *s)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            flush_void,
+            flush_ret,
+            close_void,
+            close_ret,
+            error_reset,
+            last_error_type,
+            last_error_msg,
+        })
+    }
+
+    unsafe fn reset_error(&self) {
+        if let Some(reset) = self.error_reset {
+            reset();
+        }
+    }
+
+    unsafe fn last_error(&self) -> (c_int, String) {
+        let err_type = self.last_error_type.map_or(0, |f| f());
+        let msg = self
+            .last_error_msg
+            .and_then(|f| {
+                let ptr = f();
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(CStr::from_ptr(ptr).to_string_lossy().trim().to_owned())
+                }
+            })
+            .unwrap_or_default();
+        (err_type, msg)
+    }
+
+    unsafe fn flush_checked(&self, ds: Dataset, label: &str) -> Result<(), NativeGisError> {
+        self.reset_error();
+        let rc = if let Some(flush_ret) = self.flush_ret {
+            flush_ret(ds)
+        } else {
+            (self.flush_void)(ds);
+            0
+        };
+        let (err_type, err_msg) = self.last_error();
+        if rc != 0 || err_type >= CPL_CE_FAILURE {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format_gdal_finalize_error(label, "flush", rc, err_type, &err_msg),
+            ));
+        }
+        Ok(())
+    }
+
+    unsafe fn flush_close_and_sync(
+        &self,
+        mut guard: GdalDatasetGuard,
+        staged_path: Option<&Path>,
+        label: &str,
+    ) -> Result<(), NativeGisError> {
+        let ds = guard.take_raw();
+        if ds.is_null() {
+            return Ok(());
+        }
+        flush_close_and_sync_staged_dataset_with(
+            || self.reset_error(),
+            || {
+                if let Some(flush_ret) = self.flush_ret {
+                    flush_ret(ds)
+                } else {
+                    (self.flush_void)(ds);
+                    0
+                }
+            },
+            || {
+                if let Some(close_ret) = self.close_ret {
+                    close_ret(ds)
+                } else {
+                    (self.close_void)(ds);
+                    0
+                }
+            },
+            || self.last_error(),
+            staged_path,
+            label,
+        )
+    }
+}
+
+fn format_gdal_finalize_error(
+    label: &str,
+    stage: &str,
+    rc: c_int,
+    err_type: c_int,
+    err_msg: &str,
+) -> String {
+    if err_msg.is_empty() {
+        format!("{label} {stage} 失败 (rc={rc}, cpl_err_type={err_type})")
+    } else {
+        format!("{label} {stage} 失败 (rc={rc}, cpl_err_type={err_type}): {err_msg}")
+    }
+}
+
+fn sync_staged_file_durable(path: &Path, label: &str) -> Result<(), NativeGisError> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| {
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("{label} 刷盘打开失败: {e}"),
+            )
+        })?;
+    file.sync_all().map_err(|e| {
+        error(
+            NativeGisErrorCode::DemReprojectionFailed,
+            format!("{label} 刷盘同步失败: {e}"),
+        )
+    })
+}
+
+fn flush_close_and_sync_staged_dataset_with<FReset, FFlush, FClose, FLastErr>(
+    mut reset_err: FReset,
+    mut flush_fn: FFlush,
+    mut close_fn: FClose,
+    mut last_err_fn: FLastErr,
+    staged_path: Option<&Path>,
+    label: &str,
+) -> Result<(), NativeGisError>
+where
+    FReset: FnMut(),
+    FFlush: FnMut() -> c_int,
+    FClose: FnMut() -> c_int,
+    FLastErr: FnMut() -> (c_int, String),
+{
+    reset_err();
+    let flush_rc = flush_fn();
+    let (flush_err_type, flush_err_msg) = last_err_fn();
+
+    // Always close the dataset handle even if flush failed so Windows/Unix file handles never leak.
+    reset_err();
+    let close_rc = close_fn();
+    let (close_err_type, close_err_msg) = last_err_fn();
+
+    if flush_rc != 0 || flush_err_type >= CPL_CE_FAILURE {
+        return Err(error(
+            NativeGisErrorCode::DemReprojectionFailed,
+            format_gdal_finalize_error(label, "flush", flush_rc, flush_err_type, &flush_err_msg),
+        ));
+    }
+    if close_rc != 0 || close_err_type >= CPL_CE_FAILURE {
+        return Err(error(
+            NativeGisErrorCode::DemReprojectionFailed,
+            format_gdal_finalize_error(label, "close", close_rc, close_err_type, &close_err_msg),
+        ));
+    }
+    if let Some(path) = staged_path {
+        sync_staged_file_durable(path, label)?;
+    }
+    Ok(())
+}
 type GdalGetRasterXSize = unsafe extern "C" fn(Dataset) -> c_int;
 type GdalGetRasterYSize = unsafe extern "C" fn(Dataset) -> c_int;
 type GdalGetRasterCount = unsafe extern "C" fn(Dataset) -> c_int;
@@ -462,7 +694,6 @@ type GdalCreate = unsafe extern "C" fn(
 type GdalSetProjection = unsafe extern "C" fn(Dataset, *const c_char) -> c_int;
 type GdalSetGeoTransform = unsafe extern "C" fn(Dataset, *mut f64) -> c_int;
 type GdalSetRasterNoDataValue = unsafe extern "C" fn(RasterBand, f64) -> c_int;
-type GdalFlushCache = unsafe extern "C" fn(Dataset);
 type GdalCreateCopy = unsafe extern "C" fn(
     Driver,
     *const c_char,
@@ -528,6 +759,10 @@ impl GdalDatasetGuard {
 
     fn raw(&self) -> Dataset {
         self.dataset
+    }
+
+    fn take_raw(&mut self) -> Dataset {
+        std::mem::replace(&mut self.dataset, std::ptr::null_mut())
     }
 }
 
@@ -6530,7 +6765,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
         let set_tf = *runtime.gdal_symbol::<GdalSetGeoTransform>(b"GDALSetGeoTransform\0")?;
         let get_x = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
         let get_y = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
-        let flush = *runtime.gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")?;
+        let staged_close_ops = GdalStagedCloseOps::load(runtime)?;
         let tile_ops = TileGdalOps::load(runtime)?;
 
         let driver_supports_webp = |drv: Driver| -> bool {
@@ -7010,7 +7245,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
             }
             stitched_count += 1;
         }
-        flush(out_guard.raw());
+        staged_close_ops.flush_checked(out_guard.raw(), "拼接 GeoTIFF")?;
 
         if stitched_count == 0 {
             drop(out_guard);
@@ -7116,7 +7351,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
                 ));
             }
             let warped_guard = GdalDatasetGuard::new(warped_ds, close);
-            flush(warped_guard.raw());
+            staged_close_ops.flush_checked(warped_guard.raw(), "重投影 GeoTIFF")?;
             let (warped_w, warped_h, warped_bands, warped_wkt, warped_tf) =
                 read_dataset_georef(runtime, warped_guard.raw())?;
             out_w = warped_w;
@@ -7189,8 +7424,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
                 ));
             }
             let cog_guard = GdalDatasetGuard::new(cog_ds, close);
-            flush(cog_guard.raw());
-            drop(cog_guard);
+            staged_close_ops.flush_close_and_sync(cog_guard, Some(&cog_path), "COG 暂存文件")?;
             cog_staged_path_opt = Some(cog_path);
             pyramids_built = true;
         } else {
@@ -7213,7 +7447,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
                     ) == 0
                     {
                         pyramids_built = true;
-                        flush(out_guard.raw());
+                        staged_close_ops.flush_checked(out_guard.raw(), "金字塔概览")?;
                     }
                 }
             }
@@ -7430,7 +7664,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
                         }
                         y_off += 256;
                     }
-                    flush(rgb_guard.raw());
+                    staged_close_ops.flush_checked(rgb_guard.raw(), "JPEG 3波段暂存")?;
                     jpeg_alpha_flattened = true;
                     _rgb_staging_guard_opt = Some(rgb_guard);
                     _rgb_staging_guard_opt.as_ref().unwrap().raw()
@@ -7458,10 +7692,15 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
                     ));
                 }
                 let copy_guard = GdalDatasetGuard::new(copy_ds, close);
-                flush(copy_guard.raw());
-                // Close copy and temporary RGB handles BEFORE unlinking temporary files (Windows-safe).
-                drop(copy_guard);
-                drop(_rgb_staging_guard_opt);
+                // Close copy and temporary RGB handles with checked error & sync BEFORE unlinking/publishing.
+                staged_close_ops.flush_close_and_sync(
+                    copy_guard,
+                    Some(&extra_staged),
+                    "附加导出暂存文件",
+                )?;
+                if let Some(rgb_guard) = _rgb_staging_guard_opt.take() {
+                    staged_close_ops.flush_close_and_sync(rgb_guard, None, "JPEG 3波段暂存")?;
+                }
                 if let Some(rgb_p) = rgb_disk_path_opt {
                     let _ = fs::remove_file(rgb_p);
                 }
@@ -7474,9 +7713,12 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
                     ext_str,
                 ));
             }
-            // Explicitly close primary GDAL dataset handle BEFORE measuring sizes / atomic publish.
-            flush(out_guard.raw());
-            drop(out_guard);
+            // Explicitly flush, close (checking CPL errors), and fsync primary dataset BEFORE publish.
+            staged_close_ops.flush_close_and_sync(
+                out_guard,
+                Some(&active_base_path),
+                "拼接 GeoTIFF 暂存文件",
+            )?;
         }
 
         // Release GDAL cache memory reservation before final disk publish.
@@ -7587,6 +7829,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
                         })?;
                     let hdr_len =
                         staged_file_len(&hdr_staged_path, "ENVI .hdr 头文件为空，拒绝发布")?;
+                    sync_staged_file_durable(&hdr_staged_path, "ENVI .hdr 头文件")?;
                     check_and_add_budget(&mut total_staged_output_bytes, hdr_len)?;
                     publish_batch.push((hdr_staged_path, extra_path.with_extension("hdr")));
                 }
@@ -14343,5 +14586,99 @@ mod tests {
         let mut empty_rgba = vec![0u8; empty_vals.len() * 4];
         render_single_band_crameri_rgba(&empty_vals, None, &empty_style, &mut empty_rgba);
         assert!(empty_rgba.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn staged_gdal_flush_close_sync_rejects_cpl_failures_and_aborts_before_publish() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_gdal_close_check_{}_{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let staged_file = dir.join("staged.tif");
+        fs::write(&staged_file, b"synthetic-staged-payload").unwrap();
+
+        // 1. Non-zero flush CPLErr rejects AND still invokes close so handles cannot leak.
+        let mut closed_on_flush_err = false;
+        let err = flush_close_and_sync_staged_dataset_with(
+            || {},
+            || CPL_CE_FAILURE,
+            || {
+                closed_on_flush_err = true;
+                0
+            },
+            || (CPL_CE_FAILURE, "No space left on device".to_owned()),
+            Some(&staged_file),
+            "mosaic_work.tif",
+        )
+        .expect_err("flush CPLErr must abort before publish");
+        assert!(
+            closed_on_flush_err,
+            "close must still run after flush error"
+        );
+        assert_eq!(err.code(), NativeGisErrorCode::DemReprojectionFailed);
+        assert!(err.to_string().contains("flush"));
+        assert!(err.to_string().contains("No space left on device"));
+
+        // 2. Non-zero close CPLErr (e.g., TIFF IFD write failure on ENOSPC) aborts before publish.
+        let err = flush_close_and_sync_staged_dataset_with(
+            || {},
+            || 0,
+            || CPL_CE_FAILURE,
+            || (0, String::new()),
+            Some(&staged_file),
+            "mosaic_work.tif",
+        )
+        .expect_err("close CPLErr must abort before publish");
+        assert_eq!(err.code(), NativeGisErrorCode::DemReprojectionFailed);
+        assert!(err.to_string().contains("close"));
+
+        // 3. Void-return GDALClose that sets CPLGetLastErrorType >= CE_Failure aborts before publish.
+        let mut step = 0usize;
+        let err = flush_close_and_sync_staged_dataset_with(
+            || {},
+            || 0,
+            || 0,
+            || {
+                step += 1;
+                if step == 1 {
+                    (0, String::new())
+                } else {
+                    (CPL_CE_FAILURE, "TIFFWriteDirectorySec failed".to_owned())
+                }
+            },
+            Some(&staged_file),
+            "mosaic_cog.tif",
+        )
+        .expect_err("CPLGetLastErrorType >= CE_Failure on close must abort");
+        assert!(err.to_string().contains("TIFFWriteDirectorySec failed"));
+
+        // 4. Missing staged file on fsync aborts before publish.
+        let missing_path = dir.join("missing.tif");
+        let err = flush_close_and_sync_staged_dataset_with(
+            || {},
+            || 0,
+            || 0,
+            || (0, String::new()),
+            Some(&missing_path),
+            "mosaic_work.tif",
+        )
+        .expect_err("missing staged file must fail sync_all");
+        assert_eq!(err.code(), NativeGisErrorCode::DemReprojectionFailed);
+
+        // 5. Healthy flush + close + existing staged file succeeds and syncs cleanly.
+        flush_close_and_sync_staged_dataset_with(
+            || {},
+            || 0,
+            || 0,
+            || (0, String::new()),
+            Some(&staged_file),
+            "mosaic_work.tif",
+        )
+        .expect("healthy flush/close/sync must succeed");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
