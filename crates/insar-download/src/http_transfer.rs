@@ -2200,6 +2200,44 @@ impl HttpTransfer {
         builder.build().map_err(AttemptError::transport)
     }
 
+    fn build_validated_upstream_proxy_hop_client(
+        &self,
+        current_url: &Url,
+        upstream_proxy_url: &str,
+        proxy_host: &str,
+        proxy_addrs: Vec<std::net::SocketAddr>,
+        with_cookies: bool,
+    ) -> Result<Client, AttemptError> {
+        let read_timeout = effective_client_read_timeout(
+            self.options.timeout,
+            self.engine_config.no_byte_stall_timeout,
+        );
+        let proxy = reqwest::Proxy::all(upstream_proxy_url).map_err(|_| {
+            AttemptError::proxy_policy_rejected(
+                current_url,
+                crate::redirect_policy::ProxyPolicyRejectionKind::UnpinnableProxyScheme,
+            )
+        })?;
+        let scoped_dns = Arc::new(crate::redirect_policy::ProxyScopedDnsResolver::new(
+            proxy_host,
+            proxy_addrs,
+            Arc::clone(&self.dns_resolver),
+        ));
+        let mut builder = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .proxy(proxy)
+            .dns_resolver(scoped_dns)
+            .pool_max_idle_per_host(0)
+            .tcp_nodelay(true)
+            .timeout(read_timeout)
+            .connect_timeout(self.options.timeout.min(Duration::from_secs(30)));
+        if with_cookies {
+            builder = builder.cookie_provider(Arc::clone(&self.cookie_jar));
+        }
+        builder.build().map_err(AttemptError::transport)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_dns_resolver_for_test(
         mut self,
@@ -3839,6 +3877,26 @@ impl HttpTransfer {
         }
     }
 
+    fn map_proxy_bridge_error(
+        &self,
+        current_url: &Url,
+        err: crate::redirect_policy::ProxyBridgeError,
+    ) -> AttemptError {
+        match err {
+            crate::redirect_policy::ProxyBridgeError::TransientProxyDns(detail) => {
+                self.record_host_transport_error(current_url, true);
+                AttemptError::proxy_dns_transient(current_url, &detail)
+            }
+            crate::redirect_policy::ProxyBridgeError::TransientBridgeInit(detail) => {
+                self.record_host_transport_error(current_url, true);
+                AttemptError::proxy_bridge_init_transient(current_url, &detail)
+            }
+            crate::redirect_policy::ProxyBridgeError::PolicyRejected { kind, .. } => {
+                AttemptError::proxy_policy_rejected(current_url, kind)
+            }
+        }
+    }
+
     fn send_with_controls<F, R>(
         &self,
         initial_url: &Url,
@@ -3967,61 +4025,169 @@ impl HttpTransfer {
                 crate::redirect_policy::IpPinnedConnectProxyGuard,
                 Client,
             )> = None;
+            let mut validated_proxy_hop_client: Option<Client> = None;
             if !crate::redirect_policy::is_loopback_url(initial_url) {
-                let pinned_addrs = self
-                    .dns_resolver
-                    .resolve_and_validate_url(&current_url, Duration::from_secs(5))
-                    .map_err(|_| {
-                        AttemptError::redirect_rejected(initial_url, Some(&current_url))
-                    })?;
-                if current_url.scheme() == "https" {
-                    if let Some(upstream_proxy_url) =
-                        crate::redirect_policy::resolve_effective_http_proxy_for_url(
-                            self.proxy_policy(),
+                let proxy_policy = self.proxy_policy();
+                let upstream_proxy_url =
+                    crate::redirect_policy::resolve_effective_http_proxy_for_url(
+                        proxy_policy,
+                        &current_url,
+                    );
+                // Allow RFC 1918 LAN/campus/WSL2 and RFC 6598 CGNAT/Tailscale
+                // upstream proxies under both Manual and System proxy policies
+                // while keeping cloud metadata (169.254.0.0/16, fe80::/10) and
+                // unspecified/reserved proxy IPs strictly blocked.
+                let allow_private_upstream =
+                    matches!(proxy_policy, ProxyPolicy::Manual(_) | ProxyPolicy::System);
+                let with_cookies = !strip_on_hop
+                    && (current_url == *initial_url
+                        || can_carry_credentials(initial_url, &current_url));
+                let needs_proxy_scoped_dns = |parsed_proxy: &Url| -> Option<String> {
+                    let raw_host = parsed_proxy
+                        .host_str()?
+                        .trim_matches(['[', ']'])
+                        .to_ascii_lowercase();
+                    if raw_host.is_empty()
+                        || raw_host == "localhost"
+                        || raw_host.parse::<std::net::IpAddr>().is_ok()
+                        || crate::redirect_policy::host_equals_normalized(
                             &current_url,
+                            parsed_proxy,
                         )
                     {
-                        if upstream_proxy_url
-                            .trim()
-                            .to_ascii_lowercase()
-                            .starts_with("https://")
-                        {
-                            // Validate the HTTPS proxy host against private/non-loopback
-                            // SSRF addresses, then let reqwest's rustls HTTPS proxy
-                            // transport carry the request (target host/IPs already validated).
-                            crate::redirect_policy::validate_upstream_proxy_url(
-                                &upstream_proxy_url,
-                            )
-                            .map_err(|_| {
-                                AttemptError::redirect_rejected(initial_url, Some(&current_url))
-                            })?;
-                        } else {
-                            let expected_host = current_url.host_str().unwrap_or("");
-                            let expected_port = current_url.port_or_known_default().unwrap_or(443);
-                            let (guard, local_bridge_url) =
-                                crate::redirect_policy::IpPinnedConnectProxyGuard::spawn(
+                        return None;
+                    }
+                    Some(raw_host)
+                };
+                let dns_timeout = self
+                    .options
+                    .timeout
+                    .clamp(Duration::from_secs(5), Duration::from_secs(10));
+                match self
+                    .dns_resolver
+                    .resolve_and_validate_url(&current_url, dns_timeout)
+                {
+                    Ok(pinned_addrs) => {
+                        if let Some(upstream_proxy_url) = upstream_proxy_url {
+                            let (parsed_proxy, up_addrs) =
+                                crate::redirect_policy::validate_upstream_proxy_url_with_options(
                                     &upstream_proxy_url,
-                                    expected_host,
-                                    expected_port,
-                                    &pinned_addrs,
-                                    self.options.timeout.as_secs().clamp(5, 1800),
+                                    allow_private_upstream,
                                 )
-                                .map_err(|_| {
-                                    AttemptError::redirect_rejected(initial_url, Some(&current_url))
-                                })?;
-                            let with_cookies = !strip_on_hop
-                                && (current_url == *initial_url
-                                    || can_carry_credentials(initial_url, &current_url));
-                            let pinned_client = self
-                                .build_pinned_proxy_hop_client(&local_bridge_url, with_cookies)?;
-                            pinned_proxy_dispatch = Some((guard, pinned_client));
+                                .map_err(|err| self.map_proxy_bridge_error(&current_url, err))?;
+                            let scheme = parsed_proxy.scheme().to_ascii_lowercase();
+                            match scheme.as_str() {
+                                "http" if current_url.scheme() == "https" => {
+                                    let expected_host = current_url.host_str().unwrap_or("");
+                                    let expected_port =
+                                        current_url.port_or_known_default().unwrap_or(443);
+                                    let (guard, local_bridge_url) =
+                                        crate::redirect_policy::IpPinnedConnectProxyGuard::spawn_validated(
+                                            parsed_proxy,
+                                            up_addrs,
+                                            expected_host,
+                                            expected_port,
+                                            &pinned_addrs,
+                                            self.options.timeout.as_secs().clamp(5, 1800),
+                                        )
+                                        .map_err(|err| {
+                                            self.map_proxy_bridge_error(&current_url, err)
+                                        })?;
+                                    let pinned_client = self.build_pinned_proxy_hop_client(
+                                        &local_bridge_url,
+                                        with_cookies,
+                                    )?;
+                                    pinned_proxy_dispatch = Some((guard, pinned_client));
+                                }
+                                "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => {
+                                    // Upstream proxy host/IP already validated against
+                                    // link-local/metadata SSRF above, and target host/IPs
+                                    // are validated & pinned in `self.dns_resolver`. For
+                                    // hostname-based proxies (e.g. campus/Tailscale DNS
+                                    // resolving to RFC 1918 / RFC 6598 IPs), pin only the
+                                    // proxy hostname to its validated `up_addrs` so
+                                    // `SsrfPinnedDnsResolver` stays strictly fail-closed
+                                    // for target hosts.
+                                    if let Some(proxy_host) = needs_proxy_scoped_dns(&parsed_proxy)
+                                    {
+                                        validated_proxy_hop_client =
+                                            Some(self.build_validated_upstream_proxy_hop_client(
+                                                &current_url,
+                                                &upstream_proxy_url,
+                                                &proxy_host,
+                                                up_addrs,
+                                                with_cookies,
+                                            )?);
+                                    }
+                                }
+                                _ => {
+                                    return Err(AttemptError::proxy_policy_rejected(
+                                        &current_url,
+                                        crate::redirect_policy::ProxyPolicyRejectionKind::UnpinnableProxyScheme,
+                                    ));
+                                }
+                            }
                         }
+                    }
+                    Err(crate::redirect_policy::DnsValidationError::Transient(detail)) => {
+                        // When an active proxy capable of remote DNS resolution is
+                        // configured and validated (still blocking 169.254.0.0/16
+                        // metadata, unsupported schemes, and invalid proxy URLs), and
+                        // the target is a valid non-private public hostname without
+                        // userinfo, delegate DNS resolution to the proxy instead of
+                        // aborting on local DNS timeout/failure.
+                        let mut proxy_handles_dns = false;
+                        if let Some(ref upstream_proxy_url) = upstream_proxy_url {
+                            let (parsed_proxy, up_addrs) =
+                                crate::redirect_policy::validate_upstream_proxy_url_with_options(
+                                    upstream_proxy_url,
+                                    allow_private_upstream,
+                                )
+                                .map_err(|err| self.map_proxy_bridge_error(&current_url, err))?;
+                            let scheme = parsed_proxy.scheme().to_ascii_lowercase();
+                            if matches!(scheme.as_str(), "http" | "https" | "socks4a" | "socks5h")
+                                && !crate::redirect_policy::is_disallowed_non_public_host(
+                                    &current_url,
+                                )
+                                && !crate::redirect_policy::host_equals_normalized(
+                                    &current_url,
+                                    &parsed_proxy,
+                                )
+                                && current_url.username().is_empty()
+                                && current_url.password().is_none()
+                            {
+                                proxy_handles_dns = true;
+                                if let Some(proxy_host) = needs_proxy_scoped_dns(&parsed_proxy) {
+                                    validated_proxy_hop_client =
+                                        Some(self.build_validated_upstream_proxy_hop_client(
+                                            &current_url,
+                                            upstream_proxy_url,
+                                            &proxy_host,
+                                            up_addrs,
+                                            with_cookies,
+                                        )?);
+                                }
+                            }
+                        }
+                        if !proxy_handles_dns {
+                            self.record_host_transport_error(&current_url, true);
+                            return Err(AttemptError::dns_transient(&current_url, &detail));
+                        }
+                    }
+                    Err(crate::redirect_policy::DnsValidationError::PolicyRejected {
+                        kind,
+                        ..
+                    }) => {
+                        return Err(AttemptError::dns_policy_rejected(&current_url, kind));
                     }
                 }
             }
             let send_result = if let Some((_guard, pinned_client)) = pinned_proxy_dispatch {
                 let request = builder.build().map_err(AttemptError::transport)?;
                 pinned_client.execute(request)
+            } else if let Some(hop_client) = validated_proxy_hop_client {
+                let request = builder.build().map_err(AttemptError::transport)?;
+                hop_client.execute(request)
             } else {
                 builder.send()
             };
@@ -10364,6 +10530,127 @@ impl AttemptError {
         )
     }
 
+    fn sanitized_host(url: &Url) -> &str {
+        url.host_str()
+            .filter(|host| !host.is_empty() && host.len() <= 253)
+            .unwrap_or("unavailable")
+    }
+
+    fn dns_transient(url: &Url, detail: &str) -> Self {
+        let host = Self::sanitized_host(url);
+        let (sanitized_detail, redacted) = sanitize_download_diagnostic_text(detail);
+        let message = format!("host={host} cause={sanitized_detail}");
+        let reason = transport_failure_reason_detailed(
+            &message,
+            redacted,
+            TransportFailureCause::Network,
+            Some("dns"),
+        );
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: reason,
+                retryable: true,
+            },
+            true,
+            PartAction::Keep,
+        )
+    }
+
+    fn dns_policy_rejected(
+        url: &Url,
+        kind: crate::redirect_policy::DnsPolicyRejectionKind,
+    ) -> Self {
+        let host = if matches!(
+            kind,
+            crate::redirect_policy::DnsPolicyRejectionKind::NonPublicLiteralIp
+                | crate::redirect_policy::DnsPolicyRejectionKind::LoopbackHost
+        ) && url.host_str().is_some_and(|raw| {
+            raw.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+        }) {
+            "<non-public-ip>"
+        } else {
+            Self::sanitized_host(url)
+        };
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: format!(
+                    "目标主机 {} 域名解析到非公网或受限 IP 地址，已被本地安全策略拦截（reason={}）。",
+                    host,
+                    kind.as_str()
+                ),
+                retryable: false,
+            },
+            false,
+            PartAction::Keep,
+        )
+    }
+
+    fn proxy_dns_transient(url: &Url, detail: &str) -> Self {
+        let host = Self::sanitized_host(url);
+        let (sanitized_detail, redacted) = sanitize_download_diagnostic_text(detail);
+        let mut reason = format!(
+            "代理服务器域名解析暂时失败，将自动重试。 host={host} cause={sanitized_detail}"
+        );
+        if redacted {
+            reason.push_str(" secret_material_redacted=true");
+        }
+        reason.push_str(" network_cause=proxy [source=network]");
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: reason,
+                retryable: true,
+            },
+            true,
+            PartAction::Keep,
+        )
+    }
+
+    fn proxy_bridge_init_transient(url: &Url, detail: &str) -> Self {
+        let host = Self::sanitized_host(url);
+        let (sanitized_detail, redacted) = sanitize_download_diagnostic_text(detail);
+        let mut reason = format!(
+            "本地代理安全连接桥初始化失败，将自动重试。 host={host} cause={sanitized_detail}"
+        );
+        if redacted {
+            reason.push_str(" secret_material_redacted=true");
+        }
+        reason.push_str(" network_cause=proxy [source=network]");
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: reason,
+                retryable: true,
+            },
+            true,
+            PartAction::Keep,
+        )
+    }
+
+    fn proxy_policy_rejected(
+        url: &Url,
+        kind: crate::redirect_policy::ProxyPolicyRejectionKind,
+    ) -> Self {
+        let host = Self::sanitized_host(url);
+        Self::from_parts(
+            DownloadFailure {
+                code: "DL005".to_string(),
+                reason_zh: format!(
+                    "代理服务器配置未通过本地安全策略校验（host={} reason={}），请检查代理设置后重试。",
+                    host,
+                    kind.as_str()
+                ),
+                retryable: false,
+            },
+            false,
+            PartAction::Keep,
+        )
+    }
+
     fn redirect_rejected(initial: &Url, candidate: Option<&Url>) -> Self {
         let target = candidate
             .and_then(Url::host_str)
@@ -11709,6 +11996,78 @@ mod tests {
         ] {
             assert!(!failure.reason_zh.contains(forbidden));
         }
+    }
+
+    #[test]
+    fn dns_and_proxy_bridge_attempt_errors_preserve_truthful_retryability_and_redaction() {
+        let cf_url = Url::parse("https://dy4owt9f80bz7.cloudfront.net/S1A_IW_SLC.zip").unwrap();
+        let literal_priv = Url::parse("https://10.0.0.5/internal.zip").unwrap();
+
+        let dns_err = super::AttemptError::dns_transient(&cf_url, "dns lookup timed out");
+        assert_eq!(dns_err.failure.code, "DL005");
+        assert!(dns_err.retryable);
+        assert!(dns_err.failure.retryable);
+        assert_eq!(dns_err.part, super::PartAction::Keep);
+        assert!(dns_err
+            .failure
+            .reason_zh
+            .contains("dy4owt9f80bz7.cloudfront.net"));
+        assert!(dns_err.failure.reason_zh.contains("network_cause=dns"));
+        assert!(dns_err.failure.reason_zh.contains("[source=network]"));
+        assert!(!dns_err.failure.reason_zh.contains("重定向目标主机"));
+
+        let bridge_err = super::AttemptError::proxy_bridge_init_transient(
+            &cf_url,
+            "SSRF_PROXY_PIN_BRIDGE_BIND_FAILED: address in use",
+        );
+        assert_eq!(bridge_err.failure.code, "DL005");
+        assert!(bridge_err.retryable);
+        assert!(bridge_err.failure.retryable);
+        assert_eq!(bridge_err.part, super::PartAction::Keep);
+        assert!(bridge_err
+            .failure
+            .reason_zh
+            .contains("本地代理安全连接桥初始化失败，将自动重试"));
+        assert!(bridge_err.failure.reason_zh.contains("network_cause=proxy"));
+        assert!(!bridge_err.failure.reason_zh.contains("重定向目标主机"));
+
+        let proxy_dns_err =
+            super::AttemptError::proxy_dns_transient(&cf_url, "dns lookup timed out");
+        assert_eq!(proxy_dns_err.failure.code, "DL005");
+        assert!(proxy_dns_err.retryable);
+        assert_eq!(proxy_dns_err.part, super::PartAction::Keep);
+        assert!(proxy_dns_err
+            .failure
+            .reason_zh
+            .contains("network_cause=proxy"));
+        assert!(!proxy_dns_err.failure.reason_zh.contains("重定向目标主机"));
+
+        let dns_policy_err = super::AttemptError::dns_policy_rejected(
+            &literal_priv,
+            crate::redirect_policy::DnsPolicyRejectionKind::NonPublicLiteralIp,
+        );
+        assert_eq!(dns_policy_err.failure.code, "DL005");
+        assert!(!dns_policy_err.retryable);
+        assert!(!dns_policy_err.failure.retryable);
+        assert_eq!(dns_policy_err.part, super::PartAction::Keep);
+        assert!(!dns_policy_err.failure.reason_zh.contains("10.0.0.5"));
+        assert!(!dns_policy_err.failure.reason_zh.contains("重定向目标主机"));
+
+        let proxy_policy_err = super::AttemptError::proxy_policy_rejected(
+            &cf_url,
+            crate::redirect_policy::ProxyPolicyRejectionKind::ForbiddenProxyIp,
+        );
+        assert_eq!(proxy_policy_err.failure.code, "DL005");
+        assert!(!proxy_policy_err.retryable);
+        assert_eq!(proxy_policy_err.part, super::PartAction::Keep);
+        assert!(proxy_policy_err
+            .failure
+            .reason_zh
+            .contains("forbidden_proxy_ip"));
+        assert!(!proxy_policy_err
+            .failure
+            .reason_zh
+            .contains("重定向目标主机"));
     }
 
     #[test]

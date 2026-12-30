@@ -195,13 +195,14 @@ impl ResolvedHostPolicy {
                     "earthdatacloud.nasa.gov",
                     "asf.alaska.edu",
                     // ASF cumulus objects terminate on CloudFront-signed object
-                    // URLs. These two distribution hosts were verified against
-                    // the real ALOS-2 and NISAR acceptance objects; the URL is
-                    // https, port 443, contains a signed query, and the path is
-                    // the ASF S3 object class (e.g. `/sds/...`). Unknown
+                    // URLs. These distribution hosts were verified against real
+                    // ALOS-2, NISAR, and Sentinel-1 SLC acceptance objects; the
+                    // URL is https, port 443, contains a signed query, and the
+                    // path is the ASF S3 object class (e.g. `/sds/...`). Unknown
                     // distribution hosts still fail closed.
                     "d1mv8zhcvry6x4.cloudfront.net",
                     "d1bctmng8vmwga.cloudfront.net",
+                    "dy4owt9f80bz7.cloudfront.net",
                 ]
                 .iter()
                 .any(|allowed| dns_name_matches(host, allowed))
@@ -1656,5 +1657,55 @@ mod tests {
         assert!(!cookie_a
             .credential_fingerprint_sha256()
             .contains("session-a"));
+    }
+
+    #[test]
+    fn earthdata_asf_cloudfront_allowlist_admits_verified_s1_host_and_rejects_unknown() {
+        let policy = ResolvedHostPolicy::EarthdataAsfV1;
+        let initial =
+            Url::parse("https://datapool.asf.alaska.edu/SLC/SA/S1A_IW_SLC__1SDV_TEST.zip").unwrap();
+
+        for allowed_href in [
+            "https://dy4owt9f80bz7.cloudfront.net/S1A_IW_SLC__1SDV_TEST.zip?Expires=1767225600&Signature=fixture&Key-Pair-Id=KFIXTURE",
+            "https://d1mv8zhcvry6x4.cloudfront.net/sds/ALOS2_TEST.zip?Expires=1767225600",
+            "https://d1bctmng8vmwga.cloudfront.net/sds/NISAR_TEST.h5?Expires=1767225600",
+        ] {
+            let candidate = Url::parse(allowed_href).unwrap();
+            assert!(
+                policy.allows_response_url(&candidate),
+                "verified ASF CloudFront host should be allowed: {allowed_href}"
+            );
+            assert!(
+                policy.allows_redirect(&initial, &candidate),
+                "redirect to verified ASF CloudFront host should be allowed: {allowed_href}"
+            );
+            assert!(
+                !policy.allows_authenticated_request_url(&candidate),
+                "CloudFront host must never receive authenticated Earthdata headers: {allowed_href}"
+            );
+        }
+
+        for rejected_href in [
+            "https://evil12345.cloudfront.net/S1A_IW_SLC__1SDV_TEST.zip",
+            "https://cloudfront.net/S1A_IW_SLC__1SDV_TEST.zip",
+            "http://dy4owt9f80bz7.cloudfront.net/S1A_IW_SLC__1SDV_TEST.zip",
+            "https://dy4owt9f80bz7.cloudfront.net:8443/S1A_IW_SLC__1SDV_TEST.zip",
+            "https://user:pass@dy4owt9f80bz7.cloudfront.net/S1A_IW_SLC__1SDV_TEST.zip",
+            "https://dy4owt9f80bz7.cloudfront.net.evil.example/S1A_IW_SLC__1SDV_TEST.zip",
+        ] {
+            let candidate = Url::parse(rejected_href).unwrap();
+            assert!(
+                !policy.allows_response_url(&candidate),
+                "unsafe CloudFront URL must fail closed: {rejected_href}"
+            );
+            assert!(
+                !policy.allows_redirect(&initial, &candidate),
+                "unsafe CloudFront redirect must fail closed: {rejected_href}"
+            );
+            assert!(
+                !policy.allows_authenticated_request_url(&candidate),
+                "unsafe CloudFront URL must not be authenticated: {rejected_href}"
+            );
+        }
     }
 }
