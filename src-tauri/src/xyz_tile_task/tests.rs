@@ -4896,3 +4896,137 @@ fn gdal_publish_rechecks_control_for_pause_and_cancel_before_promotion() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tile_cache_dir_isolated_by_output_name_and_guarded_by_exclusive_lock() {
+    use crate::xyz_tile_task::tile_cache::{cleanup_tile_cache_dir, TileCacheDb, TILE_LAYER_BASE};
+    use crate::xyz_tile_task::writers::cleanup_offline_xyz_sidecars;
+
+    let dir = unique_temp_dir("cache_dir_isolation");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let make_spec = |output_name: &str, resume: bool| XyzTileTaskSpec {
+        source_key: "arcgis_satellite".to_owned(),
+        bbox: [117.25, 31.82, 117.26, 31.83],
+        zoom_levels: vec![12],
+        export_format: XyzExportFormat::Gtiff,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some(output_name.to_owned()),
+        concurrency: Some(1),
+        max_qps: None,
+        resume,
+        build_pyramids: Some(false),
+        output_crs: Some("EPSG:3857".to_owned()),
+        rectify_gcj02: Some(false),
+        ..Default::default()
+    };
+
+    let spec_a = make_spec("output_alpha", true)
+        .validate_and_resolve()
+        .expect("resolve spec A");
+    let spec_a_resume = make_spec("output_alpha", true)
+        .validate_and_resolve()
+        .expect("resolve spec A resume");
+    let spec_b = make_spec("output_beta", false)
+        .validate_and_resolve()
+        .expect("resolve spec B");
+
+    assert_eq!(
+        spec_a.tile_cache_dir, spec_a_resume.tile_cache_dir,
+        "resuming the same output target must hit the exact same tile_cache_dir"
+    );
+    assert_ne!(
+        spec_a.tile_cache_dir, spec_b.tile_cache_dir,
+        "distinct output_name targets in the same output_dir must use isolated tile_cache_dir paths"
+    );
+
+    // 1) Task A populates its live cache and holds it open.
+    let mut cache_a =
+        TileCacheDb::open_or_resume(&spec_a.tile_cache_dir, &spec_a.resume_fingerprint, true)
+            .expect("open cache A");
+    cache_a
+        .put_ok(
+            12,
+            3382,
+            1680,
+            TILE_LAYER_BASE,
+            vec![1, 2, 3, 4],
+            Some("png"),
+            Some(200),
+        )
+        .expect("put tile into cache A");
+    cache_a.flush_batch().expect("flush cache A");
+
+    // 2) Task B opens with resume=false and completes/deletes its cache; Task A's live SQLite DB stays untouched.
+    let mut cache_b =
+        TileCacheDb::open_or_resume(&spec_b.tile_cache_dir, &spec_b.resume_fingerprint, false)
+            .expect("open cache B");
+    cache_b
+        .put_ok(
+            12,
+            3382,
+            1680,
+            TILE_LAYER_BASE,
+            vec![9, 9, 9],
+            Some("png"),
+            Some(200),
+        )
+        .expect("put tile into cache B");
+    cache_b.close_and_delete();
+
+    assert!(
+        !TileCacheDb::db_path_in(&spec_b.tile_cache_dir).exists(),
+        "completed/deleted Task B cache must be cleaned up"
+    );
+    assert!(
+        TileCacheDb::db_path_in(&spec_a.tile_cache_dir).is_file(),
+        "Task B resume=false and delete must never touch Task A tiles.sqlite"
+    );
+
+    // 3) Offline cleanup for Task B also leaves Task A's cache intact.
+    cleanup_offline_xyz_sidecars(
+        spec_b.export_format,
+        &spec_b.output_path,
+        Some(&spec_b.tile_cache_dir),
+    );
+    assert!(
+        TileCacheDb::db_path_in(&spec_a.tile_cache_dir).is_file(),
+        "offline sidecar cleanup for Task B must not touch Task A cache"
+    );
+
+    // 4) Exclusive lock rejects concurrent open (even with resume=false) and blocks offline cleanup on the SAME cache dir while Task A is open.
+    let conflict_err =
+        TileCacheDb::open_or_resume(&spec_a.tile_cache_dir, &spec_a.resume_fingerprint, false)
+            .err()
+            .expect("concurrent open on locked cache dir must fail closed");
+    assert!(
+        conflict_err.contains("XYZ_TARGET_LOCKED"),
+        "expected XYZ_TARGET_LOCKED, got: {conflict_err}"
+    );
+    cleanup_tile_cache_dir(&spec_a.tile_cache_dir);
+    assert!(
+        TileCacheDb::db_path_in(&spec_a.tile_cache_dir).is_file(),
+        "cleanup_tile_cache_dir must skip locked active cache dir without wiping live tiles.sqlite"
+    );
+
+    let cached = cache_a
+        .get_ok_tile(12, 3382, 1680, TILE_LAYER_BASE)
+        .expect("read tile from cache A")
+        .expect("tile must still exist in cache A");
+    assert_eq!(cached.0, vec![1, 2, 3, 4]);
+
+    // 5) Once Task A closes (preserving files), offline cleanup succeeds cleanly and removes the namespaced cache dir.
+    cache_a.close_preserving_files();
+    cleanup_offline_xyz_sidecars(
+        spec_a.export_format,
+        &spec_a.output_path,
+        Some(&spec_a.tile_cache_dir),
+    );
+    assert!(
+        !spec_a.tile_cache_dir.exists(),
+        "unlocked namespaced cache dir must be removed cleanly on offline cancel/delete"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

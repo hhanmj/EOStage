@@ -403,3 +403,130 @@ test("non-TIFF formats omit compression key completely (never null) and custom G
     true,
   );
 });
+
+test("planXyzTileAsyncSubmission splits multi-zoom raster exports into one spec per zoom while keeping single-zoom rasters and multi-zoom containers intact", () => {
+  // (a) Multi-zoom [14, 15] raster formats (gtiff, cog, png, jpg, envi, vrt) emit 2 distinct specs with *_z14 and *_z15
+  for (const fmt of ["gtiff", "cog", "png", "jpg", "envi", "vrt"] as const) {
+    const plan = planXyzTileAsyncSubmission(
+      [
+        makeSnap({
+          isWayback: false,
+          waybackPeriods: [],
+          zoomList: [15, 14],
+          toolOptions: {
+            xyzTileSource: "arcgis_satellite",
+            xyzTileExportFormat: fmt,
+            xyzTileStitchMosaic: true,
+            xyzTileClipToAoi: false,
+            xyzTileMaxQps: 16,
+            xyzTileResume: true,
+          },
+        }),
+      ],
+      "/tmp/out-multi-zoom-raster",
+    );
+    assert.equal(plan.mode, "async");
+    assert.equal(plan.specs.length, 2, `${fmt} multi-zoom [14, 15] must split into 2 specs`);
+    assert.deepEqual(plan.specs[0]!.zoom_levels, [14]);
+    assert.deepEqual(plan.specs[1]!.zoom_levels, [15]);
+    assert.ok(
+      plan.specs[0]!.output_name?.endsWith("_z14"),
+      `${fmt} first spec output_name must end with _z14, got ${plan.specs[0]!.output_name}`,
+    );
+    assert.ok(
+      plan.specs[1]!.output_name?.endsWith("_z15"),
+      `${fmt} second spec output_name must end with _z15, got ${plan.specs[1]!.output_name}`,
+    );
+    assert.notEqual(plan.specs[0]!.output_name, plan.specs[1]!.output_name);
+    assert.equal(plan.specs[0]!.display_name, "Esri World Imagery · Z14");
+    assert.equal(plan.specs[1]!.display_name, "Esri World Imagery · Z15");
+  }
+
+  // (a2) Wayback multi-release x multi-zoom raster emits periods * zooms distinct specs
+  const waybackRaster = planXyzTileAsyncSubmission(
+    [
+      makeSnap({
+        isWayback: true,
+        zoomList: [14, 15],
+        waybackPeriods: [
+          { releaseNum: 43291, releaseDate: "2026-10-29" },
+          { releaseNum: 3692, releaseDate: "2026-11-18" },
+        ],
+        toolOptions: {
+          xyzTileSource: "esri_wayback",
+          xyzTileExportFormat: "gtiff",
+          xyzTileStitchMosaic: true,
+          xyzTileClipToAoi: true,
+          xyzTileMaxQps: 12,
+          xyzTileResume: true,
+        },
+      }),
+    ],
+    "/tmp/out-wayback-raster",
+  );
+  assert.equal(waybackRaster.mode, "async");
+  assert.equal(waybackRaster.specs.length, 4);
+  assert.deepEqual(
+    waybackRaster.specs.map((s) => ({
+      source: s.source_key,
+      zooms: s.zoom_levels,
+      suffix: s.output_name?.slice(-4),
+    })),
+    [
+      { source: "wayback_43291", zooms: [14], suffix: "_z14" },
+      { source: "wayback_43291", zooms: [15], suffix: "_z15" },
+      { source: "wayback_3692", zooms: [14], suffix: "_z14" },
+      { source: "wayback_3692", zooms: [15], suffix: "_z15" },
+    ],
+  );
+  assert.equal(new Set(waybackRaster.specs.map((s) => s.output_name)).size, 4);
+
+  // (b) Single-zoom [15] gtiff emits 1 spec without duplicating _z15 suffix
+  const singleZoomGtiff = planXyzTileAsyncSubmission(
+    [
+      makeSnap({
+        isWayback: false,
+        waybackPeriods: [],
+        zoomList: [15],
+        toolOptions: {
+          xyzTileSource: "arcgis_satellite",
+          xyzTileExportFormat: "gtiff",
+          xyzTileStitchMosaic: true,
+          xyzTileClipToAoi: false,
+          xyzTileMaxQps: 16,
+          xyzTileResume: true,
+        },
+      }),
+    ],
+    "/tmp/out-single-zoom",
+  );
+  assert.equal(singleZoomGtiff.mode, "async");
+  assert.equal(singleZoomGtiff.specs.length, 1);
+  assert.deepEqual(singleZoomGtiff.specs[0]!.zoom_levels, [15]);
+  assert.equal(singleZoomGtiff.specs[0]!.output_name?.endsWith("_z15"), false);
+
+  // (c) Multi-zoom [14, 15] container formats stay a single multi-zoom spec
+  for (const fmt of ["pmtiles", "mbtiles", "zip", "raw_folder"] as const) {
+    const plan = planXyzTileAsyncSubmission(
+      [
+        makeSnap({
+          isWayback: false,
+          waybackPeriods: [],
+          zoomList: [14, 15],
+          toolOptions: {
+            xyzTileSource: "arcgis_satellite",
+            xyzTileExportFormat: fmt,
+            xyzTileStitchMosaic: fmt !== "raw_folder",
+            xyzTileClipToAoi: false,
+            xyzTileMaxQps: 16,
+            xyzTileResume: true,
+          },
+        }),
+      ],
+      "/tmp/out-multi-zoom-container",
+    );
+    assert.equal(plan.mode, "async");
+    assert.equal(plan.specs.length, 1, `${fmt} must remain a single multi-zoom spec`);
+    assert.deepEqual(plan.specs[0]!.zoom_levels, [14, 15]);
+  }
+});
