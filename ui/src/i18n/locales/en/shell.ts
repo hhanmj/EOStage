@@ -880,6 +880,8 @@ export const shell: Messages["shell"] = {
     reasonLocalDemConvert: "Local DEM datum conversion and SARscape export require the Native GIS engine and matching geoid grid.",
     reasonOpticalAoiClip: "Optical AOI clipping, cloud masking, and near-coincident mosaicking require the Native GIS engine.",
     reasonVectorReproject: "This vector boundary uses a projected coordinate reference system and requires the Native GIS engine to reproject to WGS84.",
+    reasonXyzTileStitch: "Exporting COG / ENVI or reprojecting tiles to a non-EPSG:3857 CRS requires the Native GIS engine. Default EPSG:3857 GeoTIFF, PNG, JPG, PMTiles, and MBTiles run natively without it.",
+    reasonXyzGcj02Rectify: "High-precision WGS84 rectification of GCJ-02 tile sources requires the Native GIS engine.",
     reasonFailedTask: "This task failed because a required local GIS component is missing on this device. Install it below to resume.",
     reusableNote: "Shown sizes estimate installed disk footprint. Shared locally across modules, active immediately, and removable anytime in Runtime & Tools.",
     downloadSizeTag: "~{size}",

@@ -130,6 +130,21 @@ test("detectMissingComponentsFromError identifies GIS engine and vertical grid f
     ["native-gis-runtime"],
   );
   assert.deepEqual(
+    detectMissingComponentsFromError("XYZ_STITCH_UNAVAILABLE: COG export requires Native GIS"),
+    ["native-gis-runtime"],
+  );
+  assert.deepEqual(
+    detectMissingComponentsFromError({
+      code: "GCJ02_RECTIFICATION_UNAVAILABLE",
+      message: "GCJ-02 rectification requires GDAL",
+    }),
+    ["native-gis-runtime"],
+  );
+  assert.deepEqual(
+    detectMissingComponentsFromError("GIS_RUNTIME_UNAVAILABLE: native runtime missing"),
+    ["native-gis-runtime"],
+  );
+  assert.deepEqual(
     detectMissingComponentsFromError("VERTICAL_GRID_MISSING: vertical grid EGM2008 is not bundled"),
     ["vertical-grid-egm2008"],
   );

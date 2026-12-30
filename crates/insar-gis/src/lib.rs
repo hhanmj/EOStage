@@ -12,6 +12,10 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
+pub mod bigtiff_clip;
+pub mod bigtiff_codec;
+pub mod bigtiff_overview;
+pub mod bigtiff_writer;
 mod coordinate;
 pub mod geo_vector;
 pub mod lbs;
@@ -25,6 +29,28 @@ mod vector;
 pub mod vector_ops;
 mod vector_projection;
 mod vertical;
+
+pub use bigtiff_clip::{
+    apply_mask_to_rgba, epsg3857_resolution, epsg3857_tile_bounds, lonlat_to_epsg3857, AoiClipMask,
+    ProjectedPolygon, TileClipClassification, EPSG3857_MAX_LAT, EPSG3857_ORIGIN_SHIFT,
+    EPSG3857_WORLD_SPAN,
+};
+pub use bigtiff_codec::{
+    bleed_rgb_into_masked_pixels, composite_overlay_rgba, crop_and_upsample_rgba_bilinear,
+    decode_and_composite_tile_256, decode_tile_image_to_rgba, encode_jpeg_ycbcr420_rgb,
+    resize_rgba_bilinear, BigTiffCompression, BigTiffError, BIGTIFF_TILE_PIXELS, BIGTIFF_TILE_SIZE,
+};
+pub use bigtiff_overview::{
+    compute_overview_plan, OverviewLevelPlan, OverviewProgress, PyramidLevelData,
+    MAX_OVERVIEW_LEVELS,
+};
+pub use bigtiff_writer::{
+    available_disk_bytes, bytes_per_tile_estimate, estimate_bigtiff_bytes,
+    inspect_bigtiff_structure, plan_grid_split, preflight_bigtiff_disk_space,
+    write_vrt_mosaic_index, BigTiffDiskEstimate, BigTiffFinalizeReport, BigTiffIfdInfo,
+    BigTiffInspection, BigTiffSpec, BigTiffWriter, GridSplitPart, TileWriteOutcome,
+    VrtMosaicSource, BIGTIFF_DEFAULT_MAX_TILES, BIGTIFF_DISK_HEADROOM_BYTES,
+};
 
 pub use geo_vector::{
     load_geo_vector_job_meta, resolve_target_profile, validate_geo_vector_annotations_input,

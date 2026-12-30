@@ -329,7 +329,7 @@ impl std::fmt::Display for DnsValidationError {
 impl std::error::Error for DnsValidationError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProxyPolicyRejectionKind {
+pub enum ProxyPolicyRejectionKind {
     InvalidProxyUrl,
     InvalidProxyHost,
     ForbiddenProxyIp,
@@ -350,7 +350,7 @@ impl ProxyPolicyRejectionKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ProxyBridgeError {
+pub enum ProxyBridgeError {
     /// Transient DNS failure resolving the upstream proxy hostname.
     TransientProxyDns(String),
     /// Transient failure binding or initializing the local loopback CONNECT bridge.
@@ -766,10 +766,7 @@ where
 
 /// Resolves the effective upstream HTTP proxy URL for `url` under `policy`,
 /// returning `None` when the request connects directly (no proxy).
-pub(crate) fn resolve_effective_http_proxy_for_url(
-    policy: ProxyPolicy,
-    url: &Url,
-) -> Option<String> {
+pub fn resolve_effective_http_proxy_for_url(policy: ProxyPolicy, url: &Url) -> Option<String> {
     match policy {
         ProxyPolicy::Direct => None,
         ProxyPolicy::Manual(manual) => Some(manual.url()),
@@ -782,7 +779,7 @@ pub(crate) fn resolve_effective_http_proxy_for_url(
 /// preventing proxy-side DNS rebinding while keeping TLS SNI and certificate
 /// verification bound to `<hostname>`.
 #[derive(Debug)]
-pub(crate) struct IpPinnedConnectProxyGuard {
+pub struct IpPinnedConnectProxyGuard {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -890,8 +887,7 @@ pub(crate) fn validate_upstream_proxy_url(
 }
 
 impl IpPinnedConnectProxyGuard {
-    #[cfg(test)]
-    pub(crate) fn spawn(
+    pub fn spawn(
         upstream_proxy_url: &str,
         expected_host: &str,
         expected_port: u16,
@@ -908,8 +904,7 @@ impl IpPinnedConnectProxyGuard {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn spawn_with_options(
+    pub fn spawn_with_options(
         upstream_proxy_url: &str,
         expected_host: &str,
         expected_port: u16,

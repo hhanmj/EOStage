@@ -880,6 +880,8 @@ export const shell: Messages["shell"] = {
     reasonLocalDemConvert: "ローカル DEM の鉛直基準変換および SARscape 出力にはローカル GIS エンジンと対応ジオイドグリッドが必要です。",
     reasonOpticalAoiClip: "光学画像の AOI 切り出し・雲マスク・モザイク処理にはローカル GIS エンジンが必要です。",
     reasonVectorReproject: "このベクタ境界は投影座標系のため、WGS84 への再投影にローカル GIS エンジンが必要です。",
+    reasonXyzTileStitch: "COG / ENVI 出力や EPSG:3857 以外への再投影には Native GIS エンジンが必要です。標準の EPSG:3857 GeoTIFF・PNG・JPG・PMTiles・MBTiles は導入不要でネイティブ出力できます。",
+    reasonXyzGcj02Rectify: "GCJ-02 タイルソースを高精度に WGS84 へ補正・再投影するには Native GIS エンジンが必要です。",
     reasonFailedTask: "必要なローカル GIS コンポーネントが未導入のためタスクに失敗しました。以下から導入すると続行できます。",
     reusableNote: "表示サイズは導入後の推定ディスク容量です。全モジュールで共有され、「ランタイムとツール」からいつでも削除できます。",
     downloadSizeTag: "約 {size}",
