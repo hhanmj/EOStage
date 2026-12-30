@@ -230,8 +230,95 @@ impl Drop for AcpChildGuard {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+const ACP_APPIMAGE_SCRUB_REMOVE_KEYS: &[&str] = &[
+    "GDK_BACKEND",
+    "GTK_THEME",
+    "GTK_PATH",
+    "GTK_EXE_PREFIX",
+    "GTK_DATA_PREFIX",
+    "GTK_IM_MODULE_FILE",
+    "GDK_PIXBUF_MODULE_FILE",
+    "GDK_PIXBUF_MODULEDIR",
+    "GI_TYPELIB_PATH",
+    "GIO_EXTRA_MODULES",
+    "GSETTINGS_SCHEMA_DIR",
+    "GST_PLUGIN_SYSTEM_PATH",
+    "GST_PLUGIN_SYSTEM_PATH_1_0",
+    "QT_PLUGIN_PATH",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PERLLIB",
+];
+
+#[cfg(any(target_os = "linux", test))]
+fn compute_acp_appimage_env_scrub(
+    env: &std::collections::BTreeMap<String, String>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let has_appimage = env
+        .get("APPIMAGE")
+        .is_some_and(|value| !value.trim().is_empty());
+    let appdir = env
+        .get("APPDIR")
+        .map(|value| value.trim().trim_end_matches('/'))
+        .filter(|value| !value.is_empty());
+    if !has_appimage && appdir.is_none() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut remove_keys: Vec<String> = ACP_APPIMAGE_SCRUB_REMOVE_KEYS
+        .iter()
+        .map(|k| (*k).to_string())
+        .collect();
+    let mut set_vars = Vec::new();
+    if let Some(appdir_prefix) = appdir {
+        for key in ["LD_LIBRARY_PATH", "XDG_DATA_DIRS", "PATH"] {
+            if let Some(raw) = env.get(key) {
+                let mut kept = Vec::new();
+                let mut stripped = false;
+                for seg in raw.split(':') {
+                    if seg.is_empty() {
+                        continue;
+                    }
+                    let norm = seg.trim_end_matches('/');
+                    if norm == appdir_prefix
+                        || norm
+                            .strip_prefix(appdir_prefix)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    {
+                        stripped = true;
+                    } else {
+                        kept.push(seg);
+                    }
+                }
+                if stripped {
+                    if kept.is_empty() {
+                        remove_keys.push(key.to_string());
+                    } else {
+                        set_vars.push((key.to_string(), kept.join(":")));
+                    }
+                }
+            }
+        }
+    }
+    (remove_keys, set_vars)
+}
+
+#[cfg(target_os = "linux")]
+fn scrub_linux_appimage_env_tokio(cmd: &mut Command) {
+    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let (remove_keys, set_vars) = compute_acp_appimage_env_scrub(&env);
+    for key in remove_keys {
+        cmd.env_remove(key);
+    }
+    for (key, value) in set_vars {
+        cmd.env(key, value);
+    }
+}
+
 pub fn spawn_acp_process(spec: &AcpProcessSpec) -> AcpResult<AcpChildGuard> {
     let mut cmd = Command::new(&spec.program);
+    #[cfg(target_os = "linux")]
+    scrub_linux_appimage_env_tokio(&mut cmd);
     cmd.args(&spec.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -278,4 +365,48 @@ pub fn spawn_acp_process(spec: &AcpProcessSpec) -> AcpResult<AcpChildGuard> {
         win_job,
         reaped: false,
     })
+}
+
+#[cfg(test)]
+mod appimage_scrub_tests {
+    use super::compute_acp_appimage_env_scrub;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn acp_appimage_scrub_strips_appdir_and_leaves_clean_host_untouched() {
+        let mut clean = BTreeMap::new();
+        clean.insert("LD_LIBRARY_PATH".to_string(), "/usr/local/lib".to_string());
+        let (rem_clean, set_clean) = compute_acp_appimage_env_scrub(&clean);
+        assert!(rem_clean.is_empty());
+        assert!(set_clean.is_empty());
+
+        let mut env = BTreeMap::new();
+        env.insert("APPIMAGE".to_string(), "/opt/EOStage.AppImage".to_string());
+        env.insert("APPDIR".to_string(), "/tmp/.mount_EOStag99".to_string());
+        env.insert(
+            "LD_LIBRARY_PATH".to_string(),
+            "/tmp/.mount_EOStag99/usr/lib:/usr/local/lib".to_string(),
+        );
+        env.insert(
+            "PATH".to_string(),
+            "/tmp/.mount_EOStag99/usr/bin:/usr/local/bin:/usr/bin".to_string(),
+        );
+        env.insert("GDK_BACKEND".to_string(), "x11".to_string());
+        env.insert(
+            "PYTHONPATH".to_string(),
+            "/tmp/.mount_EOStag99/usr/share/pyshared".to_string(),
+        );
+
+        let (rem, set) = compute_acp_appimage_env_scrub(&env);
+        assert!(rem.iter().any(|k| k == "GDK_BACKEND"));
+        assert!(rem.iter().any(|k| k == "GTK_THEME"));
+        assert!(rem.iter().any(|k| k == "PYTHONPATH"));
+        assert_eq!(
+            set,
+            vec![
+                ("LD_LIBRARY_PATH".to_string(), "/usr/local/lib".to_string()),
+                ("PATH".to_string(), "/usr/local/bin:/usr/bin".to_string()),
+            ]
+        );
+    }
 }

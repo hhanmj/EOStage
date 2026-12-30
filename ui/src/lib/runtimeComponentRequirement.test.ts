@@ -178,6 +178,58 @@ test("resolveRegistryPackageForHost selects matching platform_packages entry fir
   });
 });
 
+test("resolveRegistryPackageForHost returns null on unsupported Linux platform instead of macOS fallback", () => {
+  const gisEntry: ExtensionRegistryEntry = {
+    id: "native-gis-runtime",
+    name: "Native GIS",
+    kind: "component",
+    version: "1.0.0",
+    description: "GDAL/PROJ",
+    package: "https://example.invalid/native-gis-runtime-1.0.0.zip",
+    sha256: "a".repeat(64),
+    size: 14_025_059,
+    install_root: "runtime/gis",
+    platforms: ["macos-aarch64", "windows-x86_64"],
+    platform_packages: {
+      "macos-aarch64": {
+        package: "https://example.invalid/native-gis-runtime-1.0.0.zip",
+        sha256: "a".repeat(64),
+        size: 14_025_059,
+      },
+      "windows-x86_64": {
+        package: "https://example.invalid/native-gis-runtime-1.0.0-windows-x86_64.zip",
+        sha256: "b".repeat(64),
+        size: 25_572_230,
+      },
+    },
+  };
+  assert.equal(resolveRegistryPackageForHost(gisEntry, "linux-x86_64"), null);
+  assert.equal(resolveRegistryPackageForHost(gisEntry, "linux-x64"), null);
+  assert.deepEqual(resolveRegistryPackageForHost(gisEntry, "darwin-arm64"), {
+    url: "https://example.invalid/native-gis-runtime-1.0.0.zip",
+    sha256: "a".repeat(64),
+    size: 14_025_059,
+  });
+
+  const gridEntry: ExtensionRegistryEntry = {
+    id: "vertical-grid-egm96",
+    name: "EGM96",
+    kind: "component",
+    version: "1.0.0",
+    description: "EGM96 grid",
+    package: "https://example.invalid/vertical-grid-egm96-1.0.0.zip",
+    sha256: "c".repeat(64),
+    size: 2_710_815,
+    install_root: "runtime/vertical-grids",
+    platforms: ["windows-x86_64", "macos-aarch64", "macos-x86_64", "linux-x86_64", "linux-aarch64"],
+  };
+  assert.deepEqual(resolveRegistryPackageForHost(gridEntry, "linux-x86_64"), {
+    url: "https://example.invalid/vertical-grid-egm96-1.0.0.zip",
+    sha256: "c".repeat(64),
+    size: 2_710_815,
+  });
+});
+
 test("resolveComponentEstimatedDiskBytes distinguishes darwin-arm64 from windows hosts", async () => {
   const { resolveComponentEstimatedDiskBytes } = await import("./runtimeComponentRequirement.ts");
   assert.equal(

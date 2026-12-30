@@ -1454,12 +1454,12 @@ export function DesktopTitlebar({
           </div>
         )}
 
-        {/* 5. Windows Native Caption Controls (hidden on macOS in favor of left traffic lights) */}
+        {/* 5. Non-macOS Native Caption Controls (hidden on macOS in favor of left traffic lights) */}
         {!isMac && (
           <div
             className="ml-1 flex h-full items-center"
             style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
-            aria-label={t("shell.titlebar.macosWindowControls")}
+            aria-label={t("shell.titlebar.desktopWindowControls")}
           >
             <button
               type="button"

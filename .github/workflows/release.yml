@@ -404,7 +404,7 @@ jobs:
           retention-days: 7
 
   build-linux-installer:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     env:
       CARGO_INCREMENTAL: "0"
       HDF5_PLUGIN_PRELOAD: "::"
@@ -433,14 +433,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
+            binutils \
             clang \
-            mold \
             cmake \
             pkg-config \
             file \
             patchelf \
             squashfs-tools \
-            libfuse2t64 \
+            libfuse2 \
+            xvfb \
             libwebkit2gtk-4.1-dev \
             libgtk-3-dev \
             libayatana-appindicator3-dev \
@@ -456,7 +457,7 @@ jobs:
       - name: Cache Rust dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "linux-x86_64-rust-release"
+          shared-key: "linux-x86_64-ubuntu2204-rust-release"
           key: ${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain*') }}
           env-vars: "CARGO CC CFLAGS CXX CMAKE RUST HDF5_PLUGIN_PRELOAD"
           cache-on-failure: true
@@ -553,6 +554,169 @@ jobs:
           echo "AppImage: $APPIMAGE_PATH"
           echo "Debian package: $DEB_PATH"
           cat dist-linux/SHA256SUMS-linux.txt
+
+      - name: Smoke-test Linux .deb and .AppImage packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          HOST_PID=""
+          cleanup_smoke() {
+            if [ -n "$HOST_PID" ]; then
+              kill -TERM -- "-$HOST_PID" 2>/dev/null || kill "$HOST_PID" 2>/dev/null || true
+              wait "$HOST_PID" 2>/dev/null || true
+            fi
+            rm -rf "$SMOKE_DIR"
+          }
+          trap cleanup_smoke EXIT
+
+          # 1. Verify .deb control metadata (no duplicate Depends, clean dry-run install)
+          DEPENDS="$(dpkg-deb -f "$EOSTAGE_LINUX_DEB" Depends)"
+          echo "DEB Depends: $DEPENDS"
+          python3 - "$DEPENDS" <<'PY'
+          import sys
+
+          deps = [d.strip() for d in sys.argv[1].split(",") if d.strip()]
+          seen = set()
+          dups = [d for d in deps if d in seen or seen.add(d)]
+          if dups:
+              sys.exit(f"Duplicate entries in DEBIAN/control Depends: {dups}")
+          PY
+          sudo apt-get install --dry-run "./$EOSTAGE_LINUX_DEB"
+
+          # 2. Extract .deb and verify ELF NEEDED, ldd resolution, and max GLIBC <= 2.35
+          dpkg-deb -x "$EOSTAGE_LINUX_DEB" "$SMOKE_DIR/deb-root"
+          DEB_BIN="$SMOKE_DIR/deb-root/usr/bin/eostage-desktop"
+          test -x "$DEB_BIN"
+          ldd "$DEB_BIN" | tee "$SMOKE_DIR/ldd.txt"
+          if grep -q "not found" "$SMOKE_DIR/ldd.txt"; then
+            echo "Missing shared library in .deb binary!" >&2
+            exit 1
+          fi
+          python3 - "$DEB_BIN" <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          out = subprocess.check_output(["readelf", "-V", sys.argv[1]], text=True)
+          vers = [tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", out)]
+          if not vers:
+              sys.exit("No GLIBC symbol versions found in .deb binary")
+          max_v = max(vers)
+          print(f".deb binary max GLIBC: {'.'.join(map(str, max_v))}")
+          if max_v > (2, 35, 999):
+              sys.exit(f".deb binary requires GLIBC > 2.35: {max_v}")
+          PY
+
+          # 3. Extract .AppImage (--appimage-extract) and verify structure + max GLIBC <= 2.35
+          (
+            cd "$SMOKE_DIR"
+            "$GITHUB_WORKSPACE/$EOSTAGE_LINUX_APPIMAGE" --appimage-extract >/dev/null
+          )
+          test -x "$SMOKE_DIR/squashfs-root/AppRun"
+          APP_BIN="$SMOKE_DIR/squashfs-root/usr/bin/eostage-desktop"
+          test -x "$APP_BIN"
+          python3 - "$SMOKE_DIR/squashfs-root" <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          root = sys.argv[1]
+          violations = []
+          checked = 0
+          for dirpath, _, filenames in os.walk(root):
+              for fn in filenames:
+                  full = os.path.join(dirpath, fn)
+                  if os.path.islink(full) or not os.path.isfile(full):
+                      continue
+                  with open(full, "rb") as fh:
+                      if fh.read(4) != b"\x7fELF":
+                          continue
+                  checked += 1
+                  out = subprocess.check_output(["readelf", "-V", full], text=True, stderr=subprocess.DEVNULL)
+                  vers = [tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", out)]
+                  if vers and max(vers) > (2, 35, 999):
+                      violations.append((os.path.relpath(full, root), ".".join(map(str, max(vers)))))
+          print(f"Checked {checked} ELF files inside AppImage; violations={len(violations)}")
+          if violations:
+              for rel, ver in violations[:20]:
+                  print(f"  GLIBC violation: {rel} -> GLIBC_{ver}", file=sys.stderr)
+              sys.exit("AppImage contains ELF binaries requiring GLIBC > 2.35")
+          PY
+
+          # 4. Boot .deb Desktop host under xvfb-run with isolated HOME and no D-Bus,
+          #    wait for live mcp_host_endpoint.json, and probe BOTH .deb and AppImage mcp-bridge
+          ISO_HOME_DEB="$SMOKE_DIR/iso-home-deb"
+          mkdir -p "$ISO_HOME_DEB"
+          ENDPOINT_FILE="$ISO_HOME_DEB/.local/share/EOStage/v3/mcp_host_endpoint.json"
+          setsid env \
+            HOME="$ISO_HOME_DEB" \
+            XDG_DATA_HOME="$ISO_HOME_DEB/.local/share" \
+            XDG_CONFIG_HOME="$ISO_HOME_DEB/.config" \
+            XDG_CACHE_HOME="$ISO_HOME_DEB/.cache" \
+            DBUS_SESSION_BUS_ADDRESS="" \
+            EOSTAGE_NO_STARTUP_ERROR_DIALOG=1 \
+            xvfb-run -a "$DEB_BIN" >"$SMOKE_DIR/gui-deb.out" 2>"$SMOKE_DIR/gui-deb.err" &
+          HOST_PID=$!
+
+          READY=0
+          for _ in $(seq 1 50); do
+            if ! kill -0 "$HOST_PID" 2>/dev/null; then
+              echo "EOStage [.deb] exited early before MCP host became ready!" >&2
+              cat "$SMOKE_DIR/gui-deb.err" >&2 || true
+              exit 1
+            fi
+            if [ -f "$ENDPOINT_FILE" ]; then
+              READY=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "Timed out waiting for $ENDPOINT_FILE from live .deb host" >&2
+            cat "$SMOKE_DIR/gui-deb.err" >&2 || true
+            exit 1
+          fi
+
+          INIT_REQ='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"0.1.0"}}}'
+          for BIN in "$DEB_BIN" "$APP_BIN"; do
+            RESP="$(printf '%s\n' "$INIT_REQ" | \
+              HOME="$ISO_HOME_DEB" \
+              XDG_DATA_HOME="$ISO_HOME_DEB/.local/share" \
+              timeout 10 "$BIN" mcp-bridge)"
+            echo "mcp-bridge response ($BIN): $RESP"
+            printf '%s\n' "$RESP" | grep -q '"protocolVersion"'
+          done
+
+          if ! kill -0 "$HOST_PID" 2>/dev/null; then
+            echo "EOStage [.deb] host died during mcp-bridge probe!" >&2
+            cat "$SMOKE_DIR/gui-deb.err" >&2 || true
+            exit 1
+          fi
+          kill -TERM -- "-$HOST_PID" 2>/dev/null || kill "$HOST_PID" 2>/dev/null || true
+          wait "$HOST_PID" 2>/dev/null || true
+          HOST_PID=""
+
+          # 5. Cold headless GUI liveness smoke under xvfb-run for extracted AppImage AppRun
+          ISO_HOME_APP="$SMOKE_DIR/iso-home-appimage"
+          mkdir -p "$ISO_HOME_APP"
+          set +e
+          HOME="$ISO_HOME_APP" \
+          XDG_DATA_HOME="$ISO_HOME_APP/.local/share" \
+          XDG_CONFIG_HOME="$ISO_HOME_APP/.config" \
+          XDG_CACHE_HOME="$ISO_HOME_APP/.cache" \
+          DBUS_SESSION_BUS_ADDRESS="" \
+          EOSTAGE_NO_STARTUP_ERROR_DIALOG=1 \
+          timeout 12s xvfb-run -a "$SMOKE_DIR/squashfs-root/AppRun" >"$SMOKE_DIR/gui-appimage.out" 2>"$SMOKE_DIR/gui-appimage.err"
+          RC=$?
+          set -e
+          echo "xvfb-run liveness smoke [appimage] exit code (124/143 = survived full 12s window): $RC"
+          cat "$SMOKE_DIR/gui-appimage.err" || true
+          if [ "$RC" -ne 124 ] && [ "$RC" -ne 143 ]; then
+            echo "EOStage [appimage] exited early or crashed during headless xvfb-run smoke (rc=$RC)!" >&2
+            exit 1
+          fi
 
       - name: Upload Linux installer artifacts
         uses: actions/upload-artifact@v4

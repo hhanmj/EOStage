@@ -766,6 +766,91 @@ fn default_ssh_binary() -> PathBuf {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+const SSH_APPIMAGE_SCRUB_REMOVE_KEYS: &[&str] = &[
+    "GDK_BACKEND",
+    "GTK_THEME",
+    "GTK_PATH",
+    "GTK_EXE_PREFIX",
+    "GTK_DATA_PREFIX",
+    "GTK_IM_MODULE_FILE",
+    "GDK_PIXBUF_MODULE_FILE",
+    "GDK_PIXBUF_MODULEDIR",
+    "GI_TYPELIB_PATH",
+    "GIO_EXTRA_MODULES",
+    "GSETTINGS_SCHEMA_DIR",
+    "GST_PLUGIN_SYSTEM_PATH",
+    "GST_PLUGIN_SYSTEM_PATH_1_0",
+    "QT_PLUGIN_PATH",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PERLLIB",
+];
+
+#[cfg(any(target_os = "linux", test))]
+fn compute_ssh_appimage_env_scrub(
+    env: &std::collections::BTreeMap<String, String>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let has_appimage = env
+        .get("APPIMAGE")
+        .is_some_and(|value| !value.trim().is_empty());
+    let appdir = env
+        .get("APPDIR")
+        .map(|value| value.trim().trim_end_matches('/'))
+        .filter(|value| !value.is_empty());
+    if !has_appimage && appdir.is_none() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut remove_keys: Vec<String> = SSH_APPIMAGE_SCRUB_REMOVE_KEYS
+        .iter()
+        .map(|k| (*k).to_string())
+        .collect();
+    let mut set_vars = Vec::new();
+    if let Some(appdir_prefix) = appdir {
+        for key in ["LD_LIBRARY_PATH", "XDG_DATA_DIRS", "PATH"] {
+            if let Some(raw) = env.get(key) {
+                let mut kept = Vec::new();
+                let mut stripped = false;
+                for seg in raw.split(':') {
+                    if seg.is_empty() {
+                        continue;
+                    }
+                    let norm = seg.trim_end_matches('/');
+                    if norm == appdir_prefix
+                        || norm
+                            .strip_prefix(appdir_prefix)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    {
+                        stripped = true;
+                    } else {
+                        kept.push(seg);
+                    }
+                }
+                if stripped {
+                    if kept.is_empty() {
+                        remove_keys.push(key.to_string());
+                    } else {
+                        set_vars.push((key.to_string(), kept.join(":")));
+                    }
+                }
+            }
+        }
+    }
+    (remove_keys, set_vars)
+}
+
+#[cfg(target_os = "linux")]
+fn scrub_linux_appimage_env_for_ssh(cmd: &mut Command) {
+    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let (remove_keys, set_vars) = compute_ssh_appimage_env_scrub(&env);
+    for key in remove_keys {
+        cmd.env_remove(key);
+    }
+    for (key, value) in set_vars {
+        cmd.env(key, value);
+    }
+}
+
 fn apply_windows_no_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
@@ -945,6 +1030,8 @@ impl OpenSshTransport {
         let started = Instant::now();
         let mut cmd = Command::new(&self.ssh_binary);
         apply_windows_no_window(&mut cmd);
+        #[cfg(target_os = "linux")]
+        scrub_linux_appimage_env_for_ssh(&mut cmd);
         let mut child = cmd
             .args(args)
             .stdin(if stdin_b.is_some() {
@@ -1729,5 +1816,36 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ssh_appimage_scrub_strips_ld_library_path_and_path_without_touching_clean_host() {
+        let mut clean = std::collections::BTreeMap::new();
+        clean.insert("PATH".to_string(), "/usr/local/bin:/usr/bin".to_string());
+        let (rem_clean, set_clean) = compute_ssh_appimage_env_scrub(&clean);
+        assert!(rem_clean.is_empty());
+        assert!(set_clean.is_empty());
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("APPIMAGE".to_string(), "/opt/EOStage.AppImage".to_string());
+        env.insert("APPDIR".to_string(), "/tmp/.mount_EOStagSSH".to_string());
+        env.insert(
+            "LD_LIBRARY_PATH".to_string(),
+            "/tmp/.mount_EOStagSSH/usr/lib:/opt/host/lib".to_string(),
+        );
+        env.insert(
+            "PATH".to_string(),
+            "/tmp/.mount_EOStagSSH/usr/bin:/usr/bin".to_string(),
+        );
+        let (rem, set) = compute_ssh_appimage_env_scrub(&env);
+        assert!(rem.iter().any(|k| k == "GTK_PATH"));
+        assert!(rem.iter().any(|k| k == "PYTHONPATH"));
+        assert_eq!(
+            set,
+            vec![
+                ("LD_LIBRARY_PATH".to_string(), "/opt/host/lib".to_string()),
+                ("PATH".to_string(), "/usr/bin".to_string()),
+            ]
+        );
     }
 }

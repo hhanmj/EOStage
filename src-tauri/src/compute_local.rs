@@ -907,12 +907,42 @@ fn apply_compute_sanitized_env(
     ];
     for key in SAFE_KEYS {
         if let Some(val) = std::env::var_os(key) {
+            #[cfg(target_os = "linux")]
+            if *key == "PATH" {
+                if let Some(appdir) = std::env::var("APPDIR")
+                    .ok()
+                    .map(|v| v.trim().trim_end_matches('/').to_string())
+                    .filter(|v| !v.is_empty())
+                {
+                    let cleaned: Vec<String> = val
+                        .to_string_lossy()
+                        .split(':')
+                        .filter(|seg| {
+                            if seg.is_empty() {
+                                return false;
+                            }
+                            let norm = seg.trim_end_matches('/');
+                            !(norm == appdir
+                                || norm
+                                    .strip_prefix(&appdir)
+                                    .is_some_and(|rest| rest.starts_with('/')))
+                        })
+                        .map(str::to_string)
+                        .collect();
+                    if !cleaned.is_empty() {
+                        cmd.env("PATH", cleaned.join(":"));
+                    }
+                    continue;
+                }
+            }
             cmd.env(key, val);
         }
     }
+    #[cfg(target_os = "linux")]
+    crate::local_file_actions::scrub_linux_appimage_env(cmd);
     if let Some(prefix) = &env_info.env_prefix {
         if env_info.kind == "conda" || env_info.kind == "pixi" {
-            cmd.env("CONDA_PREFIX", prefix);
+            cmd.env("CONDA_PREFIX", canonicalize_path_lossy(prefix));
         }
     }
     // Redirect home/cache directories into scratch so scripts never read real user profiles.
@@ -1101,6 +1131,222 @@ fn find_bwrap_bin() -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn probe_bwrap_usable(bwrap: &Path) -> bool {
+    let true_bin = if Path::new("/usr/bin/true").is_file() {
+        "/usr/bin/true"
+    } else if Path::new("/bin/true").is_file() {
+        "/bin/true"
+    } else {
+        return false;
+    };
+    let mut cmd = Command::new(bwrap);
+    crate::local_file_actions::scrub_linux_appimage_env(&mut cmd);
+    let output = cmd
+        .args([
+            "--die-with-parent",
+            "--unshare-pid",
+            "--new-session",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind-try",
+            "/bin",
+            "/bin",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--",
+            true_bin,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    match output {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let reason = String::from_utf8_lossy(&out.stderr);
+            eprintln!(
+                "compute_local: bwrap probe failed (falling back to python_audit_hook_hardened): {}",
+                reason.trim()
+            );
+            false
+        }
+        Err(err) => {
+            eprintln!(
+                "compute_local: bwrap probe spawn error (falling back to python_audit_hook_hardened): {err}"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn find_usable_bwrap_bin() -> Option<PathBuf> {
+    static USABLE_BWRAP: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    USABLE_BWRAP
+        .get_or_init(|| {
+            let candidate = find_bwrap_bin()?;
+            if probe_bwrap_usable(&candidate) {
+                Some(candidate)
+            } else {
+                None
+            }
+        })
+        .clone()
+}
+
+/// Rebase `python_bin` into its canonicalized parent directory while preserving
+/// the final symlink leaf (e.g. `venv/bin/python3`) so Python still discovers
+/// `pyvenv.cfg` inside the canonicalized `bwrap` bind mount.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_bwrap_python_bin(python_bin: &Path) -> PathBuf {
+    if let (Some(parent), Some(file_name)) = (python_bin.parent(), python_bin.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            return canonicalize_path_lossy(parent).join(file_name);
+        }
+    }
+    canonicalize_path_lossy(python_bin)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn build_bwrap_args(
+    env_info: &DetectedPythonEnv,
+    bootstrap_script: &str,
+    script_path: &Path,
+    scratch_dir: &Path,
+    read_only_mounts: &[PathBuf],
+    forbidden_paths: &[PathBuf],
+    network_policy: NetworkPolicy,
+    python_args: &[String],
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+
+    let mut args: Vec<OsString> = Vec::new();
+    if network_policy == NetworkPolicy::Deny {
+        args.push(OsString::from("--unshare-net"));
+    }
+    for fixed in [
+        "--die-with-parent",
+        "--unshare-pid",
+        "--new-session",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind-try",
+        "/bin",
+        "/bin",
+        "--ro-bind-try",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+        "--ro-bind-try",
+        "/etc/localtime",
+        "/etc/localtime",
+        "--ro-bind-try",
+        "/etc/ssl",
+        "/etc/ssl",
+        "--ro-bind-try",
+        "/etc/ca-certificates",
+        "/etc/ca-certificates",
+    ] {
+        args.push(OsString::from(fixed));
+    }
+    if network_policy != NetworkPolicy::Deny {
+        for net_etc in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
+            args.push(OsString::from("--ro-bind-try"));
+            args.push(OsString::from(net_etc));
+            args.push(OsString::from(net_etc));
+        }
+    }
+    for dev_tmp in ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"] {
+        args.push(OsString::from(dev_tmp));
+    }
+
+    let env_prefix_canon = env_info.env_prefix.as_deref().map(canonicalize_path_lossy);
+    if let Some(ref p) = env_prefix_canon {
+        args.push(OsString::from("--ro-bind-try"));
+        args.push(p.as_os_str().to_os_string());
+        args.push(p.as_os_str().to_os_string());
+    }
+    // If python_bin is a symlink into an external base interpreter (e.g. uv / pyenv / venv),
+    // bind its resolved prefix directory read-only so Python can locate its stdlib.
+    let py_canon = canonicalize_path_lossy(&env_info.python_bin);
+    if let Some(py_prefix) = py_canon.parent().and_then(Path::parent) {
+        let already_covered = py_prefix.starts_with("/usr")
+            || py_prefix.starts_with("/bin")
+            || env_prefix_canon
+                .as_ref()
+                .is_some_and(|ep| py_prefix.starts_with(ep));
+        if !already_covered && py_prefix != Path::new("/") {
+            args.push(OsString::from("--ro-bind-try"));
+            args.push(py_prefix.as_os_str().to_os_string());
+            args.push(py_prefix.as_os_str().to_os_string());
+        }
+    }
+
+    let scratch_canon = canonicalize_path_lossy(scratch_dir);
+    args.push(OsString::from("--bind"));
+    args.push(scratch_canon.as_os_str().to_os_string());
+    args.push(scratch_canon.as_os_str().to_os_string());
+    args.push(OsString::from("--chdir"));
+    args.push(scratch_canon.as_os_str().to_os_string());
+
+    let script_canon = canonicalize_path_lossy(script_path);
+    args.push(OsString::from("--ro-bind"));
+    args.push(script_canon.as_os_str().to_os_string());
+    args.push(script_canon.as_os_str().to_os_string());
+
+    for mount in read_only_mounts {
+        let m = canonicalize_path_lossy(mount);
+        args.push(OsString::from("--ro-bind"));
+        args.push(m.as_os_str().to_os_string());
+        args.push(m.as_os_str().to_os_string());
+    }
+
+    // Mask any existing forbidden paths after read-only mounts so kernel mount namespace
+    // enforces forbidden_paths alongside the Python audit hook.
+    for forbidden in forbidden_paths {
+        let f = canonicalize_path_lossy(forbidden);
+        if f == Path::new("/") || !f.exists() {
+            continue;
+        }
+        if f.is_dir() {
+            args.push(OsString::from("--tmpfs"));
+            args.push(f.as_os_str().to_os_string());
+        } else {
+            args.push(OsString::from("--ro-bind"));
+            args.push(OsString::from("/dev/null"));
+            args.push(f.as_os_str().to_os_string());
+        }
+    }
+
+    let bwrap_python_bin = resolve_bwrap_python_bin(&env_info.python_bin);
+    args.push(OsString::from("--"));
+    args.push(bwrap_python_bin.as_os_str().to_os_string());
+    args.push(OsString::from("-I"));
+    args.push(OsString::from("-s"));
+    args.push(OsString::from("-c"));
+    args.push(OsString::from(bootstrap_script));
+    let raw_script_str = script_path.to_string_lossy();
+    let canon_script_str = script_canon.to_string_lossy();
+    for (idx, a) in python_args.iter().enumerate() {
+        if idx == 0 && a.as_str() == raw_script_str.as_ref() {
+            args.push(OsString::from(canon_script_str.as_ref()));
+        } else {
+            args.push(OsString::from(a));
+        }
+    }
+    args
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_sandboxed_python_command(
     env_info: &DetectedPythonEnv,
@@ -1141,51 +1387,19 @@ fn build_sandboxed_python_command(
 
     #[cfg(target_os = "linux")]
     {
-        let _ = forbidden_paths;
-        if let Some(bwrap) = find_bwrap_bin() {
+        if let Some(bwrap) = find_usable_bwrap_bin() {
             let mut cmd = Command::new(bwrap);
-            if network_policy == NetworkPolicy::Deny {
-                cmd.arg("--unshare-net");
-            }
-            cmd.args([
-                "--die-with-parent",
-                "--unshare-pid",
-                "--new-session",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--ro-bind",
-                "/lib",
-                "/lib",
-                "--ro-bind-try",
-                "/lib64",
-                "/lib64",
-                "--ro-bind-try",
-                "/etc/localtime",
-                "/etc/localtime",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-            ]);
-            if let Some(prefix) = &env_info.env_prefix {
-                let p = canonicalize_path_lossy(prefix);
-                cmd.arg("--ro-bind-try").arg(&p).arg(&p);
-            }
-            let scratch_canon = canonicalize_path_lossy(scratch_dir);
-            cmd.arg("--bind").arg(&scratch_canon).arg(&scratch_canon);
-            let script_canon = canonicalize_path_lossy(script_path);
-            cmd.arg("--ro-bind").arg(&script_canon).arg(&script_canon);
-            for mount in read_only_mounts {
-                let m = canonicalize_path_lossy(mount);
-                cmd.arg("--ro-bind").arg(&m).arg(&m);
-            }
-            cmd.arg("--")
-                .arg(&env_info.python_bin)
-                .args(["-I", "-s", "-c", bootstrap_script]);
-            for a in python_args {
-                cmd.arg(a);
-            }
+            let bwrap_args = build_bwrap_args(
+                env_info,
+                bootstrap_script,
+                script_path,
+                scratch_dir,
+                read_only_mounts,
+                forbidden_paths,
+                network_policy,
+                python_args,
+            );
+            cmd.args(bwrap_args);
             return Ok((cmd, "linux_bwrap_plus_audit_hook"));
         }
     }
@@ -1802,15 +2016,17 @@ impl LocalHostTarget {
             req.network_policy,
             &py_args,
         )?;
-        cmd.current_dir(&working_dir)
+        let working_dir_canon = canonicalize_path_lossy(&working_dir);
+        let outputs_dir_canon = canonicalize_path_lossy(&outputs_dir);
+        cmd.current_dir(&working_dir_canon)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         apply_compute_sanitized_env(
             &mut cmd,
             chosen,
-            &working_dir,
-            &outputs_dir,
+            &working_dir_canon,
+            &outputs_dir_canon,
             &mounts_json,
             &allowed_read_roots_json,
             &forbidden_json,
@@ -3736,5 +3952,279 @@ conda_env = "insar-mintpy"
             strip_windows_verbatim_disk_prefix_path(PathBuf::from(r"\\.\PhysicalDrive0")),
             PathBuf::from(r"\\.\PhysicalDrive0")
         );
+    }
+
+    #[test]
+    fn build_bwrap_args_includes_tmpfs_bin_ssl_network_etc_and_masks_forbidden_paths() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-bwrap-args-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let scratch = tmp.join("scratch");
+        let ro_mount = tmp.join("data");
+        let forbidden_dir = ro_mount.join("secret_dir");
+        let forbidden_file = ro_mount.join("secret.key");
+        let script = tmp.join("run.py");
+        let env_prefix = tmp.join("venv");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&forbidden_dir).unwrap();
+        fs::create_dir_all(env_prefix.join("bin")).unwrap();
+        fs::write(&forbidden_file, b"secret").unwrap();
+        fs::write(&script, b"print('ok')").unwrap();
+        let py_bin = env_prefix.join("bin/python3");
+        fs::write(&py_bin, b"#!/bin/sh\n").unwrap();
+
+        let env_info = DetectedPythonEnv {
+            kind: "venv".to_string(),
+            name: "test-venv".to_string(),
+            python_bin: py_bin,
+            env_prefix: Some(env_prefix),
+            python_version: "3.11.0".to_string(),
+            key_packages: BTreeMap::new(),
+        };
+
+        let deny_args: Vec<String> = build_bwrap_args(
+            &env_info,
+            "pass",
+            &script,
+            &scratch,
+            std::slice::from_ref(&ro_mount),
+            &[forbidden_dir.clone(), forbidden_file.clone()],
+            NetworkPolicy::Deny,
+            &["--arg1".to_string()],
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+
+        assert!(deny_args.contains(&"--unshare-net".to_string()));
+        assert!(deny_args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]));
+        assert!(deny_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind-try", "/bin", "/bin"]));
+        assert!(deny_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind-try", "/etc/ssl", "/etc/ssl"]));
+        assert!(!deny_args.contains(&"/etc/resolv.conf".to_string()));
+
+        let f_dir_canon = canonicalize_path_lossy(&forbidden_dir)
+            .to_string_lossy()
+            .into_owned();
+        let f_file_canon = canonicalize_path_lossy(&forbidden_file)
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            deny_args
+                .windows(2)
+                .any(|w| w == ["--tmpfs", f_dir_canon.as_str()]),
+            "forbidden directory must be masked with --tmpfs: {deny_args:?}"
+        );
+        assert!(
+            deny_args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", f_file_canon.as_str()]),
+            "forbidden file must be masked with /dev/null: {deny_args:?}"
+        );
+
+        let net_args: Vec<String> = build_bwrap_args(
+            &env_info,
+            "pass",
+            &script,
+            &scratch,
+            &[ro_mount],
+            &[],
+            NetworkPolicy::AllowLocalhost,
+            &[],
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert!(!net_args.contains(&"--unshare-net".to_string()));
+        assert!(net_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"]));
+        assert!(net_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind-try", "/lib", "/lib"]));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_bwrap_args_rebases_symlinked_scratch_script_and_venv_preserving_leaf() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-bwrap-symlink-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let real_root = tmp.join("real_data");
+        let link_root = tmp.join("linked_home");
+        let real_base_py_dir = tmp.join("base_py").join("bin");
+        let real_venv = real_root.join("venv");
+        let real_scratch = real_root.join("scratch");
+        fs::create_dir_all(real_venv.join("bin")).unwrap();
+        fs::create_dir_all(&real_scratch).unwrap();
+        fs::create_dir_all(&real_base_py_dir).unwrap();
+        let base_py = real_base_py_dir.join("python3.11");
+        fs::write(&base_py, b"#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(&base_py, real_venv.join("bin/python3")).unwrap();
+        let real_script = real_scratch.join("job.py");
+        fs::write(&real_script, b"print('hi')").unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        let sym_venv = link_root.join("venv");
+        let sym_py = sym_venv.join("bin/python3");
+        let sym_scratch = link_root.join("scratch");
+        let sym_script = sym_scratch.join("job.py");
+
+        let env_info = DetectedPythonEnv {
+            kind: "venv".to_string(),
+            name: "sym-venv".to_string(),
+            python_bin: sym_py,
+            env_prefix: Some(sym_venv),
+            python_version: "3.11.0".to_string(),
+            key_packages: BTreeMap::new(),
+        };
+
+        let args: Vec<String> = build_bwrap_args(
+            &env_info,
+            "pass",
+            &sym_script,
+            &sym_scratch,
+            &[],
+            &[],
+            NetworkPolicy::Deny,
+            &[
+                sym_script.to_string_lossy().into_owned(),
+                "deny".to_string(),
+                "[]".to_string(),
+            ],
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+
+        let scratch_canon = canonicalize_path_lossy(&real_scratch)
+            .to_string_lossy()
+            .into_owned();
+        let script_canon = canonicalize_path_lossy(&real_script)
+            .to_string_lossy()
+            .into_owned();
+        let expected_py = canonicalize_path_lossy(&real_venv.join("bin"))
+            .join("python3")
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--chdir", scratch_canon.as_str()]),
+            "bwrap must pass --chdir <scratch_canon>: {args:?}"
+        );
+        let dash_idx = args.iter().position(|a| a == "--").expect("separator --");
+        assert_eq!(
+            args[dash_idx + 1],
+            expected_py,
+            "bwrap python_bin must be rebased to canonical venv bin while keeping symlink leaf"
+        );
+        assert_eq!(
+            args[dash_idx + 6],
+            script_canon,
+            "bwrap script arg must be canonicalized to match bind mount"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executes_script_in_symlinked_workspace_writing_relative_and_outputs_dir_files() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-compute-local-symws-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let app_data = root.join("app_data");
+        let real_ws = root.join("real_ws");
+        let sym_ws = root.join("sym_ws");
+        let mount = root.join("raw_mount");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(real_ws.join("scripts")).unwrap();
+        fs::create_dir_all(real_ws.join("scratch/outputs")).unwrap();
+        fs::create_dir_all(&mount).unwrap();
+        std::os::unix::fs::symlink(&real_ws, &sym_ws).unwrap();
+
+        let policy = WorkspacePathPolicy::from_workspace_root(sym_ws.clone(), vec![mount.clone()]);
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let mounts = vec![MountBinding {
+            alias: "raw".to_owned(),
+            uri: DataURI::File { path: mount },
+            read_only: true,
+        }];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let script = r#"import json, os
+with open("rel_note.txt", "w", encoding="utf-8") as fh:
+    fh.write("relative-ok")
+out_path = os.path.join(os.environ["EOSTAGE_OUTPUTS_DIR"], "out_summary.json")
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump({"ok": True}, fh)
+print(json.dumps({
+    "cwd": os.getcwd(),
+    "scratch": os.environ["EOSTAGE_WORKSPACE_SCRATCH"],
+    "outputs": os.environ["EOSTAGE_OUTPUTS_DIR"],
+    "home": os.environ["HOME"],
+    "tmpdir": os.environ["TMPDIR"],
+}))
+"#;
+
+        let res = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &mounts,
+            &GeoComputeInput {
+                workspace_id: "ws-sym-test".into(),
+                script_rel_path: "scripts/sym_check.py".into(),
+                script_content: Some(script.into()),
+                env_name: None,
+                args: vec![],
+                input_mounts: vec!["raw".into()],
+                timeout_sec: 30,
+                auto_inspect: false,
+                allow_constant_mask: false,
+                readonly_verify: false,
+                target: None,
+            },
+            Some("sess-sym"),
+            &cancel,
+        )
+        .expect("symlinked workspace execution succeeds");
+
+        assert_eq!(
+            res.status,
+            GeoComputeStatus::Succeeded,
+            "stderr={}",
+            res.logs.stderr
+        );
+        let parsed: Value = serde_json::from_str(res.logs.stdout.trim()).unwrap();
+        let expected_scratch = canonicalize_path_lossy(&real_ws.join("scratch"))
+            .to_string_lossy()
+            .into_owned();
+        let expected_outputs = canonicalize_path_lossy(&real_ws.join("scratch/outputs"))
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(parsed["scratch"], json!(expected_scratch));
+        assert_eq!(parsed["outputs"], json!(expected_outputs));
+        assert_eq!(parsed["home"], json!(expected_scratch));
+        assert_eq!(parsed["tmpdir"], json!(expected_scratch));
+        assert_eq!(parsed["cwd"], json!(expected_scratch));
+        assert_eq!(
+            fs::read_to_string(real_ws.join("scratch/rel_note.txt")).unwrap(),
+            "relative-ok"
+        );
+        assert!(real_ws.join("scratch/outputs/out_summary.json").is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
