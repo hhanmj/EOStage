@@ -10718,4 +10718,46 @@ with tempfile.TemporaryDirectory() as tmp:
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn active_run_registration_guard_tracks_cancels_and_unregisters_on_drop() {
+        let root = temp_test_dir("active_run_guard_cross_platform");
+        let ws_str = root.to_string_lossy().to_string();
+        let runtime = InsarMintpyRuntimeState::new();
+        assert!(!runtime.has_active_run(&ws_str));
+
+        let controller = Arc::new(ProcessTreeController::new());
+        {
+            let _guard = ActiveRunRegistrationGuard::register(
+                &runtime,
+                ws_str.clone(),
+                Arc::clone(&controller),
+            )
+            .expect("initial registration succeeds");
+            assert!(runtime.has_active_run(&ws_str));
+
+            let dup_err = ActiveRunRegistrationGuard::register(
+                &runtime,
+                ws_str.clone(),
+                Arc::new(ProcessTreeController::new()),
+            )
+            .err()
+            .expect("duplicate registration on same workspace must be rejected");
+            assert_eq!(dup_err.code, "INSAR_RUN_ALREADY_ACTIVE");
+
+            assert!(runtime.cancel_run(&ws_str).expect("cancel_run succeeds"));
+            assert!(controller.is_cancelled());
+        }
+
+        assert!(
+            !runtime.has_active_run(&ws_str),
+            "dropping ActiveRunRegistrationGuard must unregister active run"
+        );
+        assert!(
+            !runtime.cancel_run(&ws_str).expect("cancel_run after drop"),
+            "cancel_run returns false once unregistered"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
