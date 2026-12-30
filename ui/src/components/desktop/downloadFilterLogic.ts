@@ -1224,9 +1224,9 @@ function isGroupableSceneItem(
  *     always returns null even in a split-companion state.
  *   * When full un-truncated items are loaded, groups via `groupBurstCompanionItems`
  *     first and counts strictly against grouped logical Burst items.
- *   * When unloaded/truncated, never feeds 2x raw asset counts into `"scenes"`:
- *     uses paired logical Burst derivation when `items_count === 2 * burst_logical_count`
- *     and paused count is even, otherwise falls back to bounded `"files"` unit.
+ *   * When unloaded/truncated, never infers logical Burst scene counts from aggregate
+ *     raw counts without companion membership; returns the honest bounded `"files"`
+ *     unit count using disjoint raw summary fields (`completed` excludes `skipped`).
  * - For `items_unit === "files"` tasks (e.g. optical band subsets), returns `unit: "files"`.
  */
 export function computePartialPausedBadge(
@@ -1327,38 +1327,13 @@ export function computePartialPausedBadge(
       return boundedBadge(paused, remaining, task.items_unit === "files" ? "files" : "scenes");
     }
 
-    // Unloaded or truncated Burst task: never feed 2x raw asset counts into "scenes".
+    // Unloaded or truncated Burst task: never infer paired logical Burst counts
+    // from aggregate raw counts without companion membership. Store summary counts
+    // (`completed_items_count`, `skipped_items_count`, etc.) are disjoint raw totals.
     if (rawTotalItems <= 1) {
       return null;
     }
     const { paused: rawPaused, remaining: rawRemaining } = countRawSummary();
-    if (rawPaused <= 0 || rawRemaining <= 0 || rawPaused >= rawRemaining) {
-      return null;
-    }
-    if (
-      task.items_unit !== "files" &&
-      typeof logicalTotal === "number" &&
-      Number.isFinite(logicalTotal) &&
-      logicalTotal > 1 &&
-      rawTotalItems === logicalTotal * 2 &&
-      rawPaused % 2 === 0
-    ) {
-      const logicalCompleted =
-        typeof task.card_summary?.burst_completed_count === "number" &&
-        Number.isFinite(task.card_summary.burst_completed_count) &&
-        task.card_summary.burst_completed_count >= 0
-          ? Math.floor(task.card_summary.burst_completed_count)
-          : Math.floor(Math.max(0, Math.floor(task.completed_items_count ?? 0)) / 2);
-      const rawTerminalOther =
-        Math.max(0, Math.floor(task.failed_items_count ?? 0)) +
-        Math.max(0, Math.floor(task.skipped_items_count ?? 0)) +
-        Math.max(0, Math.floor(task.cancelled_items_count ?? 0));
-      const logicalRemaining = Math.max(
-        0,
-        Math.floor(logicalTotal) - logicalCompleted - Math.floor(rawTerminalOther / 2),
-      );
-      return boundedBadge(Math.floor(rawPaused / 2), logicalRemaining, "scenes");
-    }
     return boundedBadge(rawPaused, rawRemaining, "files");
   }
 

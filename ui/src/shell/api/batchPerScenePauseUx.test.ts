@@ -261,12 +261,12 @@ test("computePartialPausedBadge handles Sentinel-1 SLC-BURST tasks without false
     null,
   );
 
-  // (b) 2-Burst (4 raw items) with 1 Burst paused (2 raw paused) -> { count: 1, unit: "scenes" }
+  // (b) 2-Burst (4 raw items) with 1 Burst paused (2 raw paused):
+  // unloaded uses honest file-unit fallback, loaded groups to 1 logical scene
   const twoBurstItems = [
     ...makeBurstPair(burst1, "running", "running"),
     ...makeBurstPair(burst2, "paused", "paused"),
   ];
-  // Collapsed (unloaded) with burst_logical_count = 2
   assert.deepEqual(
     computePartialPausedBadge(
       {
@@ -280,9 +280,8 @@ test("computePartialPausedBadge handles Sentinel-1 SLC-BURST tasks without false
       null,
       { isBurstTask: true },
     ),
-    { count: 1, unit: "scenes" },
+    { count: 2, unit: "files" },
   );
-  // Expanded (loaded) with full raw items
   assert.deepEqual(
     computePartialPausedBadge(
       {
@@ -299,7 +298,8 @@ test("computePartialPausedBadge handles Sentinel-1 SLC-BURST tasks without false
     { count: 1, unit: "scenes" },
   );
 
-  // (c) 3-Burst (6 raw items) with 2 Bursts paused (4 raw paused) -> { count: 2, unit: "scenes" }
+  // (c) 3-Burst (6 raw items) with 2 Bursts paused (4 raw paused):
+  // unloaded uses honest file-unit fallback, loaded groups to 2 logical scenes
   const threeBurstItems = [
     ...makeBurstPair(burst1, "running", "running"),
     ...makeBurstPair(burst2, "paused", "paused"),
@@ -318,7 +318,7 @@ test("computePartialPausedBadge handles Sentinel-1 SLC-BURST tasks without false
       null,
       { isBurstTask: true },
     ),
-    { count: 2, unit: "scenes" },
+    { count: 4, unit: "files" },
   );
   assert.deepEqual(
     computePartialPausedBadge(
@@ -336,7 +336,64 @@ test("computePartialPausedBadge handles Sentinel-1 SLC-BURST tasks without false
     { count: 2, unit: "scenes" },
   );
 
-  // Truncated multi-page Burst without paired summary falls back to "files" (never 2x "scenes")
+  // (d) Unloaded 3-Burst with 2 split-paused Bursts (1 completed TIFF + 1 paused XML each):
+  // never guesses "1 scene paused" from even rawPaused === 2
+  assert.deepEqual(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 6,
+        completed_items_count: 2,
+        paused_items_count: 2,
+        card_summary: { is_burst_task: true, burst_logical_count: 3, burst_completed_count: 0 } as never,
+      },
+      null,
+      { isBurstTask: true },
+    ),
+    { count: 2, unit: "files" },
+  );
+
+  // (e) 3-Burst with 1 skipped pair + 1 paused pair + 1 running pair:
+  // burst_completed_count includes skipped, raw completed_items_count does NOT -> never double-subtract skipped
+  assert.deepEqual(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 6,
+        completed_items_count: 0,
+        skipped_items_count: 2,
+        paused_items_count: 2,
+        card_summary: { is_burst_task: true, burst_logical_count: 3, burst_completed_count: 1 } as never,
+      },
+      null,
+      { isBurstTask: true },
+    ),
+    { count: 2, unit: "files" },
+  );
+  assert.deepEqual(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 6,
+        completed_items_count: 0,
+        skipped_items_count: 2,
+        paused_items_count: 2,
+        card_summary: { is_burst_task: true, burst_logical_count: 3, burst_completed_count: 1 } as never,
+      },
+      [
+        ...makeBurstPair(burst1, "completed", "completed"),
+        ...makeBurstPair(burst2, "paused", "paused"),
+        ...makeBurstPair(burst3, "running", "running"),
+      ],
+      { isPageTruncated: false, isBurstTask: true },
+    ),
+    { count: 1, unit: "scenes" },
+  );
+
+  // Truncated multi-page Burst falls back to "files" (never 2x "scenes")
   assert.deepEqual(
     computePartialPausedBadge(
       {

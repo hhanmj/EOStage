@@ -366,7 +366,8 @@ test("Burst partial-paused badge is consistent across collapsed row, expanded ro
   });
   cleanup();
 
-  // (b) 2-Burst (4 raw items) with 1 Burst paused (2 raw paused) -> "1 景已暂停" everywhere (zero 2x jump)
+  // (b) 2-Burst (4 raw items) with 1 Burst paused (2 raw paused):
+  // unloaded row & TaskCard show honest file-unit count; expanded row & TaskDetailView group to "1 景已暂停"
   resetDownloadTaskRowSceneCache();
   const twoBurstTask = makeBurstTaskSummary("burst-2-one-paused", 2, 2);
   registerTaskPageBridge(
@@ -377,7 +378,8 @@ test("Burst partial-paused badge is consistent across collapsed row, expanded ro
   );
 
   const row2 = render(<I18nProvider><DownloadTaskRow task={twoBurstTask} /></I18nProvider>);
-  assert.equal(row2.getByTestId("partial-paused-badge").textContent?.trim(), "1 景已暂停");
+  assert.equal(row2.getByTestId("partial-paused-badge").textContent?.trim(), "2 个文件已暂停");
+  assert.equal(row2.getByTestId("partial-paused-badge").getAttribute("data-unit"), "files");
   fireEvent.click(row2.getByRole("button", { name: /展开/ }));
   await waitFor(() => {
     assert.equal(row2.getAllByTestId("burst-pair-badge").length, 2);
@@ -387,7 +389,8 @@ test("Burst partial-paused badge is consistent across collapsed row, expanded ro
   cleanup();
 
   const card2 = render(<I18nProvider><TaskCard task={twoBurstTask} /></I18nProvider>);
-  assert.equal(card2.getByTestId("partial-paused-badge").textContent?.trim(), "1 景已暂停");
+  assert.equal(card2.getByTestId("partial-paused-badge").textContent?.trim(), "2 个文件已暂停");
+  assert.equal(card2.getByTestId("partial-paused-badge").getAttribute("data-unit"), "files");
   cleanup();
 
   const detail2 = render(<I18nProvider><TaskDetailView task={twoBurstTask} /></I18nProvider>);
@@ -396,7 +399,8 @@ test("Burst partial-paused badge is consistent across collapsed row, expanded ro
   });
   cleanup();
 
-  // (c) 3-Burst (6 raw items) with 2 Bursts paused (4 raw paused) -> "2 景已暂停" everywhere
+  // (c) 3-Burst (6 raw items) with 2 Bursts paused (4 raw paused):
+  // unloaded row shows honest file-unit count; expanded row & TaskDetailView group to "2 景已暂停"
   resetDownloadTaskRowSceneCache();
   const threeBurstTask = makeBurstTaskSummary("burst-3-two-paused", 3, 4);
   registerTaskPageBridge(
@@ -408,18 +412,48 @@ test("Burst partial-paused badge is consistent across collapsed row, expanded ro
   );
 
   const row3 = render(<I18nProvider><DownloadTaskRow task={threeBurstTask} /></I18nProvider>);
-  assert.equal(row3.getByTestId("partial-paused-badge").textContent?.trim(), "2 景已暂停");
+  assert.equal(row3.getByTestId("partial-paused-badge").textContent?.trim(), "4 个文件已暂停");
+  assert.equal(row3.getByTestId("partial-paused-badge").getAttribute("data-unit"), "files");
   fireEvent.click(row3.getByRole("button", { name: /展开/ }));
   await waitFor(() => {
     assert.equal(row3.getAllByTestId("burst-pair-badge").length, 3);
   });
   assert.equal(row3.getByTestId("partial-paused-badge").textContent?.trim(), "2 景已暂停");
+  assert.equal(row3.getByTestId("partial-paused-badge").getAttribute("data-unit"), "scenes");
   cleanup();
 
   const detail3 = render(<I18nProvider><TaskDetailView task={threeBurstTask} /></I18nProvider>);
   await waitFor(() => {
     assert.equal(detail3.getByTestId("partial-paused-badge").textContent?.trim(), "2 景已暂停");
   });
+  cleanup();
+
+  // (d) Unloaded 3-Burst with 2 split-paused Bursts (1 completed TIFF + 1 paused XML each):
+  // shows honest "2 个文件已暂停" instead of guessing "1 景已暂停"
+  resetDownloadTaskRowSceneCache();
+  const splitThreeBurst = makeBurstTaskSummary("burst-3-split", 3, 2, {
+    completed_items_count: 2,
+  });
+  const cardSplit = render(<I18nProvider><TaskCard task={splitThreeBurst} /></I18nProvider>);
+  assert.equal(cardSplit.getByTestId("partial-paused-badge").textContent?.trim(), "2 个文件已暂停");
+  assert.equal(cardSplit.getByTestId("partial-paused-badge").getAttribute("data-unit"), "files");
+  cleanup();
+
+  // (e) Unloaded 3-Burst with 1 skipped pair + 1 paused pair + 1 running pair:
+  // does not double-subtract skipped items when burst_completed_count includes skipped
+  resetDownloadTaskRowSceneCache();
+  const skippedThreeBurst = makeBurstTaskSummary("burst-3-skipped", 3, 2, {
+    completed_items_count: 0,
+    skipped_items_count: 2,
+    card_summary: {
+      is_burst_task: true,
+      burst_logical_count: 3,
+      burst_completed_count: 1,
+    } as ApplicationTask["card_summary"],
+  });
+  const cardSkipped = render(<I18nProvider><TaskCard task={skippedThreeBurst} /></I18nProvider>);
+  assert.equal(cardSkipped.getByTestId("partial-paused-badge").textContent?.trim(), "2 个文件已暂停");
+  assert.equal(cardSkipped.getByTestId("partial-paused-badge").getAttribute("data-unit"), "files");
   cleanup();
 });
 
