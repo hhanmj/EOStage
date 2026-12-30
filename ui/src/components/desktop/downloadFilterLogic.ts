@@ -1183,6 +1183,99 @@ export function eligibleMemberIdsForAction(
   });
 }
 
+export type PartialPausedItemStatus = TaskLifecycleStatus | "active" | "skipped";
+
+export interface PartialPausedCountInput {
+  status: TaskLifecycleStatus;
+  items_count?: number;
+  completed_items_count?: number;
+  failed_items_count?: number;
+  paused_items_count?: number;
+  skipped_items_count?: number;
+  cancelled_items_count?: number;
+  scene_ids?: readonly string[] | null;
+  scene_items?: ReadonlyArray<{ status: PartialPausedItemStatus }> | null;
+}
+
+/**
+ * Returns the count of paused items for a multi-scene batch task ONLY when the
+ * task itself is still running or queued and at least one non-terminal item
+ * remains unpaused. Returns 0 when the task is already paused (all remaining
+ * items paused), single-scene, terminal, or has no paused items.
+ */
+export function computePartialPausedSceneCount(
+  task: PartialPausedCountInput,
+  loadedItems?: ReadonlyArray<{ status: PartialPausedItemStatus }> | null,
+  options?: { isPageTruncated?: boolean },
+): number {
+  if (task.status !== "running" && task.status !== "queued") {
+    return 0;
+  }
+
+  const totalItems =
+    typeof task.items_count === "number" && Number.isFinite(task.items_count) && task.items_count > 0
+      ? Math.floor(task.items_count)
+      : loadedItems && loadedItems.length > 0
+        ? loadedItems.length
+        : task.scene_items && task.scene_items.length > 0
+          ? task.scene_items.length
+          : task.scene_ids && task.scene_ids.length > 0
+            ? task.scene_ids.length
+            : 0;
+
+  if (totalItems <= 1) {
+    return 0;
+  }
+
+  const isTruncated = options?.isPageTruncated === true;
+  const candidateItems =
+    loadedItems && loadedItems.length > 0
+      ? loadedItems
+      : task.scene_items && task.scene_items.length > 0
+        ? task.scene_items
+        : null;
+
+  let pausedCount = 0;
+  let remainingCount = 0;
+
+  if (candidateItems && !isTruncated && candidateItems.length >= totalItems) {
+    for (const item of candidateItems) {
+      if (item.status === "paused") {
+        pausedCount += 1;
+        remainingCount += 1;
+      } else if (item.status === "running" || item.status === "active" || item.status === "queued") {
+        remainingCount += 1;
+      }
+    }
+  } else if (
+    typeof task.paused_items_count === "number" &&
+    Number.isFinite(task.paused_items_count)
+  ) {
+    pausedCount = Math.max(0, Math.floor(task.paused_items_count));
+    const completed = Math.max(0, Math.floor(task.completed_items_count ?? 0));
+    const failed = Math.max(0, Math.floor(task.failed_items_count ?? 0));
+    const skipped = Math.max(0, Math.floor(task.skipped_items_count ?? 0));
+    const cancelled = Math.max(0, Math.floor(task.cancelled_items_count ?? 0));
+    remainingCount = Math.max(0, totalItems - completed - failed - skipped - cancelled);
+  } else if (candidateItems) {
+    const completed = Math.max(0, Math.floor(task.completed_items_count ?? 0));
+    const failed = Math.max(0, Math.floor(task.failed_items_count ?? 0));
+    const skipped = Math.max(0, Math.floor(task.skipped_items_count ?? 0));
+    const cancelled = Math.max(0, Math.floor(task.cancelled_items_count ?? 0));
+    remainingCount = Math.max(0, totalItems - completed - failed - skipped - cancelled);
+    for (const item of candidateItems) {
+      if (item.status === "paused") {
+        pausedCount += 1;
+      }
+    }
+  }
+
+  if (pausedCount <= 0 || remainingCount <= 0 || pausedCount >= remainingCount) {
+    return 0;
+  }
+  return pausedCount;
+}
+
 /**
  * Compute task-wide logical Burst display counts without truncating multi-page
  * tasks to page 0 (`MAX_UI_TASK_PAGE_SIZE = 100`).

@@ -34,13 +34,13 @@ test("W5-2f R6 TaskCard 磁盘空间不足暂停", async (suite) => {
   await suite.test("1. 有 disk_low 原因：显示原因行且保留「继续」按钮", () => {
     const view = render(<TaskCard task={pausedTask(true)} onResume={() => {}} />);
     assert.ok(view.getByText("磁盘空间不足已暂停（D: 剩余 1.2 GB）"));
-    assert.ok(view.getByRole("button", { name: "继续任务" }));
+    assert.ok(view.getByRole("button", { name: "继续整个任务" }));
   });
 
   await suite.test("2. 无原因：不显示原因行", () => {
     const view = render(<TaskCard task={pausedTask(false)} onResume={() => {}} />);
     assert.strictEqual(view.queryByText(/磁盘空间不足已暂停/), null);
-    assert.ok(view.getByRole("button", { name: "继续任务" }));
+    assert.ok(view.getByRole("button", { name: "继续整个任务" }));
   });
 
   await suite.test("3. 点「继续」被后端以 DISK_LOW 拒绝：卡内出现中文解释，不出现错误码原文", async () => {
@@ -54,7 +54,7 @@ test("W5-2f R6 TaskCard 磁盘空间不足暂停", async (suite) => {
         }}
       />
     );
-    fireEvent.click(view.getByRole("button", { name: "继续任务" }));
+    fireEvent.click(view.getByRole("button", { name: "继续整个任务" }));
     await waitFor(() =>
       assert.ok(view.getByText("磁盘剩余空间不足，无法继续下载，请先清理该盘空间"))
     );
@@ -71,7 +71,7 @@ test("W5-2f R6 TaskCard 磁盘空间不足暂停", async (suite) => {
         }}
       />
     );
-    fireEvent.click(view.getByRole("button", { name: "继续任务" }));
+    fireEvent.click(view.getByRole("button", { name: "继续整个任务" }));
     await waitFor(() => assert.ok(view.getByText("操作未能完成")));
     assert.strictEqual(view.queryByText(/boom/), null);
   });
