@@ -485,34 +485,6 @@ fn resolve_session_bound_workspace_id(
     None
 }
 
-fn resolve_workspace_open_science_base_root(
-    ws: &insar_agent::WorkspaceRecord,
-    default_root: Option<&str>,
-) -> Option<PathBuf> {
-    if let Some(dir) = ws
-        .root_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return crate::open_science_commands::resolve_open_science_download_root(
-            Some(dir),
-            default_root,
-        )
-        .ok();
-    }
-    let scratch_parent = PathBuf::from(&ws.scratch_root)
-        .parent()
-        .map(Path::to_path_buf)
-        .filter(|p| !p.as_os_str().is_empty());
-    if let Some(parent) = scratch_parent {
-        if !crate::local_file_actions::sensitive_reason(&parent) {
-            return Some(parent);
-        }
-    }
-    crate::open_science_commands::resolve_open_science_download_root(None, default_root).ok()
-}
-
 fn resolve_confined_open_science_ro_dir(base_root: &Path) -> Option<PathBuf> {
     let base_meta = std::fs::symlink_metadata(base_root).ok()?;
     if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
@@ -540,34 +512,23 @@ fn collect_geo_compute_open_science_ro_mounts(
     ro_mounts: &mut Vec<PathBuf>,
     mount_bindings: &mut Vec<insar_agent::compute_target::MountBinding>,
 ) {
-    let mut candidate_bases = Vec::new();
-    if let Some(primary) = resolve_workspace_open_science_base_root(ws_rec, default_root) {
-        candidate_bases.push(primary);
+    let Ok(base) =
+        crate::open_science_commands::resolve_workspace_open_science_root(ws_rec, default_root)
+    else {
+        return;
+    };
+    let Some(canon_dir) = resolve_confined_open_science_ro_dir(&base) else {
+        return;
+    };
+    if !ro_mounts.iter().any(|existing| existing == &canon_dir) {
+        ro_mounts.push(canon_dir.clone());
     }
-    if let Ok(fallback) = crate::open_science_commands::resolve_open_science_download_root(
-        ws_rec.root_dir.as_deref(),
-        default_root,
-    ) {
-        if !candidate_bases.iter().any(|existing| existing == &fallback) {
-            candidate_bases.push(fallback);
-        }
-    }
-    let mut has_open_science_alias = mount_bindings.iter().any(|b| b.alias == "open_science");
-    for base in candidate_bases {
-        let Some(canon_dir) = resolve_confined_open_science_ro_dir(&base) else {
-            continue;
-        };
-        if !ro_mounts.iter().any(|existing| existing == &canon_dir) {
-            ro_mounts.push(canon_dir.clone());
-        }
-        if !has_open_science_alias {
-            mount_bindings.push(insar_agent::compute_target::MountBinding {
-                alias: "open_science".to_owned(),
-                uri: insar_agent::data_uri::DataURI::File { path: canon_dir },
-                read_only: true,
-            });
-            has_open_science_alias = true;
-        }
+    if !mount_bindings.iter().any(|b| b.alias == "open_science") {
+        mount_bindings.push(insar_agent::compute_target::MountBinding {
+            alias: "open_science".to_owned(),
+            uri: insar_agent::data_uri::DataURI::File { path: canon_dir },
+            read_only: true,
+        });
     }
 }
 
@@ -2230,7 +2191,12 @@ impl UnifiedApplication for DesktopGeeAgentService {
             let resolved_ws: Option<(String, PathBuf)> =
                 if crate::open_science_agent::is_side_effect(tool_id) {
                     let data_root = self.inner.data_root();
-                    let default_root = self.inner.application_default_output_root().ok().flatten();
+                    let default_root = self
+                        .inner
+                        .application_default_output_root()
+                        .ok()
+                        .flatten()
+                        .filter(|r| !r.trim().is_empty());
                     let session_scope = host_session_scope_from_input(input);
                     let requested_ws_id = clean
                         .get("workspace_id")
@@ -2252,7 +2218,11 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         )?;
                         let ws = store.get_workspace(&ws_id).ok().flatten()?;
                         let root =
-                            resolve_workspace_open_science_base_root(&ws, default_root.as_deref())?;
+                            crate::open_science_commands::resolve_workspace_open_science_root(
+                                &ws,
+                                default_root.as_deref(),
+                            )
+                            .ok()?;
                         if !root.exists() {
                             let _ = std::fs::create_dir_all(&root);
                         }
@@ -4845,7 +4815,12 @@ impl DesktopGeeAgentService {
                 }
             }
         }
-        let default_export_root = self.inner.application_default_output_root().ok().flatten();
+        let default_export_root = self
+            .inner
+            .application_default_output_root()
+            .ok()
+            .flatten()
+            .filter(|r| !r.trim().is_empty());
         collect_geo_compute_open_science_ro_mounts(
             &ws_rec,
             default_export_root.as_deref(),
@@ -11264,12 +11239,16 @@ data: [DONE]
         // + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools
         // + 1 open_geodata_query + 5 HyP3 tools + 2 controlled web tools (web_search, web_fetch)
         // + 7 InSAR assistant tools (Phase 3B) + 6 remote compute tools + 1 geo_compute
-        assert_eq!(tools.len(), 44);
+        // + 3 Open Science tools (open_science_discover, open_science_query_vector, open_science_materialize)
+        assert_eq!(tools.len(), 47);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));
         assert!(tools.iter().any(|t| t.name == "web_search"));
         assert!(tools.iter().any(|t| t.name == "web_fetch"));
+        assert!(tools.iter().any(|t| t.name == "open_science_discover"));
+        assert!(tools.iter().any(|t| t.name == "open_science_query_vector"));
+        assert!(tools.iter().any(|t| t.name == "open_science_materialize"));
         // The two local Burst -> .SAFE tools are registered and their envelopes
         // pass the run safe_value gate (a denied path still answers with a
         // structured, path-free envelope instead of throwing).
@@ -13650,9 +13629,16 @@ data: [DONE]
         }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
-        assert_eq!(gee_tools.len(), 44);
+        assert_eq!(gee_tools.len(), 47);
         assert!(gee_tools.iter().any(|t| t.name == "web_search"));
         assert!(gee_tools.iter().any(|t| t.name == "web_fetch"));
+        assert!(gee_tools.iter().any(|t| t.name == "open_science_discover"));
+        assert!(gee_tools
+            .iter()
+            .any(|t| t.name == "open_science_query_vector"));
+        assert!(gee_tools
+            .iter()
+            .any(|t| t.name == "open_science_materialize"));
         assert!(gee_tools
             .iter()
             .any(|t| t.name == "plan_local_s1_burst_safe"));
@@ -19504,7 +19490,16 @@ data: [DONE]
             insar_agent::local_files::WorkspaceZone::ReadOnlyMount
         );
 
-        // 2. Default Workspace (root_dir == None) aligns base root with scratch_root.parent()
+        // 2. Default Workspace (root_dir == None) uses the ONE unified authorized export root
+        // across desktop IPC (resolve_open_science_download_root), Agent materialization
+        // (resolve_workspace_open_science_root), and geo_compute's "open_science" RO mount,
+        // never diverging into scratch_root.parent() even when scratch_root.parent() also exists.
+        let default_export_root = tmp.join("authorized_export_dir");
+        std::fs::create_dir_all(default_export_root.join("downloads/open_science/owid")).unwrap();
+        let unified_default_csv = default_export_root.join("downloads/open_science/owid/co2.csv");
+        std::fs::write(&unified_default_csv, "Entity,Year,co2\nWorld,2024,10\n").unwrap();
+        let export_root_str = default_export_root.to_string_lossy().into_owned();
+
         let default_ws = insar_agent::WorkspaceRecord {
             workspace_id: "default".to_owned(),
             name: "Default".to_owned(),
@@ -19521,26 +19516,61 @@ data: [DONE]
             updated_at: "2026-01-01T00:00:00Z".to_owned(),
             archived: false,
         };
+        let desktop_ipc_root = crate::open_science_commands::resolve_open_science_download_root(
+            default_ws.root_dir.as_deref(),
+            Some(&export_root_str),
+        )
+        .expect("desktop IPC default root");
+        let agent_shared_root = crate::open_science_commands::resolve_workspace_open_science_root(
+            &default_ws,
+            Some(&export_root_str),
+        )
+        .expect("agent unified default root");
+        let expected_export_canon = std::fs::canonicalize(&default_export_root).unwrap();
         assert_eq!(
-            resolve_workspace_open_science_base_root(&default_ws, None),
-            Some(default_ws_root.clone())
+            std::fs::canonicalize(&desktop_ipc_root).unwrap(),
+            expected_export_canon
         );
+        assert_eq!(
+            std::fs::canonicalize(&agent_shared_root).unwrap(),
+            expected_export_canon
+        );
+        assert_eq!(desktop_ipc_root, agent_shared_root);
+
         let mut def_ro = Vec::new();
         let mut def_bindings = Vec::new();
         collect_geo_compute_open_science_ro_mounts(
             &default_ws,
-            None,
+            Some(&export_root_str),
             &mut def_ro,
             &mut def_bindings,
+        );
+        let expected_ro_dir =
+            std::fs::canonicalize(default_export_root.join("downloads/open_science")).unwrap();
+        assert_eq!(def_ro, vec![expected_ro_dir.clone()]);
+        assert_eq!(def_bindings.len(), 1);
+        assert_eq!(def_bindings[0].alias, "open_science");
+        assert!(def_bindings[0].read_only);
+        assert_eq!(
+            def_bindings[0].uri,
+            insar_agent::data_uri::DataURI::File {
+                path: expected_ro_dir,
+            }
         );
         let def_policy = insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(
             default_ws_root.clone(),
             def_ro,
         );
         assert_eq!(
-            insar_agent::local_files::classify_workspace_path(&default_csv, &def_policy)
+            insar_agent::local_files::classify_workspace_path(&unified_default_csv, &def_policy)
                 .expect("classify default open_science csv"),
             insar_agent::local_files::WorkspaceZone::ReadOnlyMount
+        );
+        // Ensure scratch_root.parent()/downloads/open_science does NOT shadow or mount for Default Workspace
+        assert_eq!(
+            insar_agent::local_files::classify_workspace_path(&default_csv, &def_policy)
+                .expect("classify non-unified scratch parent csv"),
+            insar_agent::local_files::WorkspaceZone::Forbidden
         );
 
         // 3. Session-bound workspace lookup reads session.json cleanly

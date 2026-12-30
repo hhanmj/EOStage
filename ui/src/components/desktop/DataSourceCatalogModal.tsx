@@ -223,6 +223,7 @@ export interface DataSourceCatalogModalProps {
   onSelectSource: (resourceId: string) => void;
   workingBbox?: Bbox | null;
   mapWorkspaceId?: MapWorkspaceId;
+  workspaceId?: string | null;
   onOpenAccountSettings?: () => void;
   accountStatuses?: Record<string, string>;
   /** Lock modal strictly to Google Earth Engine catalog items (e.g. when opened from GEE mode). */
@@ -245,6 +246,7 @@ export function DataSourceCatalogModal({
   onSelectSource,
   workingBbox,
   mapWorkspaceId,
+  workspaceId,
   onOpenAccountSettings,
   accountStatuses: externalAccountStatuses,
   lockedToGee = false,
@@ -1201,6 +1203,7 @@ export function DataSourceCatalogModal({
               initialQuery={openScienceSeedQuery}
               workingBbox={workingBbox}
               mapWorkspaceId={mapWorkspaceId}
+              workspaceId={workspaceId}
               invoker={openScienceInvoker}
             />
           ) : isCompareOpen && comparedItems.length >= 2 ? (

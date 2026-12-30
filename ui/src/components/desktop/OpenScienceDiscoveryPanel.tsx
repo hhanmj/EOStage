@@ -276,6 +276,7 @@ export interface OpenScienceDiscoveryPanelProps {
   workingBbox?: Bbox | null;
   invoker?: OpenScienceInvoker;
   mapWorkspaceId?: MapWorkspaceId;
+  workspaceId?: string | null;
   onRegisterLayer?: OpenScienceRegisterLayerFn;
 }
 
@@ -284,9 +285,11 @@ export function OpenScienceDiscoveryPanel({
   workingBbox,
   invoker,
   mapWorkspaceId = "manual",
+  workspaceId,
   onRegisterLayer = registerLayer,
 }: OpenScienceDiscoveryPanelProps) {
   const { t } = useI18n();
+  const effectiveWorkspaceId = workspaceId?.trim() || undefined;
 
   const [query, setQuery] = useState(initialQuery);
   const [selectedSources, setSelectedSources] = useState<OpenScienceSource[]>([
@@ -567,6 +570,7 @@ export function OpenScienceDiscoveryPanel({
           checksum: file.checksum ?? null,
           expected_size_bytes: file.size_bytes ?? null,
           dataset_id: hit.doi ?? hit.id,
+          ...(effectiveWorkspaceId ? { workspace_id: effectiveWorkspaceId } : {}),
         },
         invoker,
       );
@@ -596,7 +600,11 @@ export function OpenScienceDiscoveryPanel({
       return next;
     });
     try {
-      const saved = await downloadOwidToWorkspace(slug, undefined, invoker);
+      const saved = await downloadOwidToWorkspace(
+        slug,
+        effectiveWorkspaceId ? { workspaceId: effectiveWorkspaceId } : undefined,
+        invoker,
+      );
       if (!isMountedRef.current || gen !== fileResolveGenRef.current) return;
       setOwidSavedById((prev) => ({ ...prev, [hit.id]: saved }));
     } catch (err) {
@@ -628,6 +636,7 @@ export function OpenScienceDiscoveryPanel({
           layer_id: layerId,
           bbox: validBbox,
           save_to_workspace: true,
+          ...(effectiveWorkspaceId ? { workspace_id: effectiveWorkspaceId } : {}),
         },
         invoker,
       );

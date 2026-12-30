@@ -1769,6 +1769,19 @@ pub(crate) fn resolve_open_science_download_root(
         })
 }
 
+/// Unified workspace Open Science base-root resolver shared across desktop IPC
+/// (`open_science_download_file_to_workspace`, `open_science_download_owid_to_workspace`,
+/// `open_science_query_arcgis_layer`), Agent materialization (`open_science_materialize`),
+/// and `geo_compute` Zone-R read-only mounts so Default Workspace (`root_dir == None`)
+/// and named project workspaces always target the exact same `downloads/open_science` root.
+pub(crate) fn resolve_workspace_open_science_root(
+    ws: &insar_agent::WorkspaceRecord,
+    default_export_root: Option<&str>,
+) -> Result<PathBuf, ShellError> {
+    let clean_default = default_export_root.map(str::trim).filter(|s| !s.is_empty());
+    resolve_open_science_download_root(ws.root_dir.as_deref(), clean_default)
+}
+
 pub(crate) fn map_open_science_error(err: OpenScienceError) -> ShellError {
     let (code, key) = match &err {
         OpenScienceError::InvalidRequest(_) => (
@@ -1908,10 +1921,8 @@ pub async fn open_science_download_file_to_workspace(
                             format!("workspace '{ws_id}' not found"),
                         )
                     })?;
-                let root = resolve_open_science_download_root(
-                    ws.root_dir.as_deref(),
-                    default_export_root.as_deref(),
-                )?;
+                let root =
+                    resolve_workspace_open_science_root(&ws, default_export_root.as_deref())?;
                 Ok::<_, ShellError>((ws_id, root))
             })
             .map_err(agent_error)??;
@@ -2007,8 +2018,7 @@ fn resolve_and_prepare_workspace_for_ipc(
                         format!("workspace '{ws_id}' not found"),
                     )
                 })?;
-            let primary_root =
-                resolve_open_science_download_root(ws.root_dir.as_deref(), default_export_root)?;
+            let primary_root = resolve_workspace_open_science_root(&ws, default_export_root)?;
             let mut allowed = vec![primary_root.clone()];
             if let Ok(all_ws) = store.list_workspaces(false) {
                 for item in all_ws {
