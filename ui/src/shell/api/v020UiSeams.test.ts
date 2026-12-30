@@ -189,7 +189,7 @@ test("P2-1 & P2-2: ACP vector load failure sets error without empty ghost layer;
   );
 });
 
-test("Carbon R1 P1-2: 6 scientific basemaps wired across locale, estimator, planner, IPC, and Rust spec", () => {
+test("R1 P1-2: 6 scientific basemaps wired across locale, estimator, planner, IPC, and Rust spec", () => {
   const newBasemaps: ReadonlyArray<[string, number]> = [
     ["arcgis_hillshade", 16],
     ["arcgis_hillshade_dark", 16],
@@ -221,7 +221,7 @@ test("Carbon R1 P1-2: 6 scientific basemaps wired across locale, estimator, plan
   );
 });
 
-test("Carbon R1 P2-1: acpEventBridge executeAcpMapLayerLoad never registers empty vector ghost layer", () => {
+test("R1 P2-1: acpEventBridge executeAcpMapLayerLoad never registers empty vector ghost layer", () => {
   const bridgeSrc = readSrc("./acpEventBridge.ts");
   const fnStart = bridgeSrc.indexOf("export async function executeAcpMapLayerLoad");
   assert.ok(fnStart > 0);
@@ -236,7 +236,7 @@ test("Carbon R1 P2-1: acpEventBridge executeAcpMapLayerLoad never registers empt
   );
 });
 
-test("Carbon R1 P1-1 & P2-2: WorkbenchMap manual union path and AgentQuestionCard tri-lingual decision_axes", () => {
+test("R1 P1-1 & P2-2: WorkbenchMap manual union path and AgentQuestionCard tri-lingual decision_axes", () => {
   const mapSrc = readSrc("../../components/WorkbenchMap.tsx");
   assert.ok(
     mapSrc.includes("setWorkingAoiGeojsonFeatures("),
@@ -271,7 +271,7 @@ test("Carbon R1 P1-1 & P2-2: WorkbenchMap manual union path and AgentQuestionCar
   );
 });
 
-test("Carbon R2 P2-2: 6 scientific basemaps max_zoom, agent sync rewrite, and planner prefix matching", async () => {
+test("R2 P2-2: 6 scientific basemaps max_zoom, agent sync rewrite, and planner prefix matching", async () => {
   const specSrc = fs.readFileSync(
     path.resolve(__dirname, "../../../../src-tauri/src/xyz_tile_task/spec.rs"),
     "utf8",

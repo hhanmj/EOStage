@@ -16,7 +16,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later" height="20" /></a>
-  <a href="#快速开始"><img src="https://img.shields.io/badge/Platforms-macOS%20Apple%20Silicon%20%7C%20Windows%20x64-2563eb.svg" alt="Platforms: macOS Apple Silicon | Windows x64" height="20" /></a>
+  <a href="#快速开始"><img src="https://img.shields.io/badge/Platforms-macOS%20Apple%20Silicon%20%7C%20Windows%20x64%20%7C%20Linux%20x86__64-2563eb.svg" alt="Platforms: macOS Apple Silicon | Windows x64 | Linux x86_64" height="20" /></a>
   <a href="#从源码构建"><img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20Tauri%202-0f766e.svg" alt="Built with Rust + Tauri 2" height="20" /></a>
   <a href="#为什么用-eostage"><img src="https://img.shields.io/badge/UI-zh--CN%20%7C%20en%20%7C%20ja-475569.svg" alt="UI Languages: zh-CN | en | ja" height="20" /></a>
   <img src="https://img.shields.io/badge/Status-beta-orange.svg" alt="Status: beta" height="20" />
@@ -61,9 +61,10 @@ SAR、光学、SWOT L2 陆地水文、高程、60 年历史影像与 Google Eart
 
 ## 核心功能
 
-### 统一 2D/3D MapLibre GL 引擎与离线本地图层
+### 多源统一科研地图、免密钥科研底图与离线本地图层
 
 - 单一开源 **MapLibre GL** 引擎无缝切换 **2D 平面地图** 与 **3D 交互地球**：从 3D 切回 2D 时自动将方位角与俯仰角复位为正北水平，3D 模式按需显示指北针；研究区采用高对比度空心边框，严格处于栅格预览之上、影像覆盖范围之下。
+- **多源结果标签条与同屏叠显：** 支持多源卫星批次同屏对比与独立归组/筛选状态记忆，活跃源保留原生升降轨与光学配色，背景批次采用不冲突虚线叠加；内置 **6 套免密钥科研底图**（ArcGIS 晕渲 / 浅灰 / 深灰 / 海洋与 EOX 夜间黑大理石）及 **天地图全球境界（`ibo_w`）**，配合智能分流代理路由平滑接入。
 - 支持中国行政区本地秒级检索、复杂多边形（>2,048 顶点）精确拓扑校验、地图手绘框选与本地矢量多要素导入绑定研究区（AOI）。
 - **离线本地矢量与栅格拖拽加载：** 将 `GeoJSON`、`KML`、`KMZ`、`Shapefile (.shp/.zip)`、`GeoTIFF` 与 `PMTiles` 直接拖入画布即可零上传本地渲染、接入统一图层栈、绑定研究区或生成 GeoAgent 参考卡片。
 - 在同一张地图中回溯 **Esri Wayback 历史影像时间轴** 与 **USGS 锁眼（KeyHole CORONA / KH-7 / KH-9）解密档案**，检索结果支持 **平铺 / 同幅 / 同轨** 归组与按组显隐控制。
@@ -122,10 +123,16 @@ SAR、光学、SWOT L2 陆地水文、高程、60 年历史影像与 Google Eart
 - 集成 Copernicus DEM（GLO-30 / GLO-90）、NASADEM、SRTM、ALOS World 3D、FABDEM、ASTER GDEM v3、GEM-15（15m DTM/DSM）与 NISAR Ref DEM。
 - 在本机就绪受审原生 GDAL/PROJ 运行组件与垂直基准格网后，可将 `EGM96` / `EGM2008` 正高自动转换为 WGS84 椭球高。
 
-### GeoAgent 与扩展中心
+### InSAR 处理工作台（Beta）
 
-- **可折叠推理过程树与精简溯源：** 多步思考与工具调用统一收纳至可折叠工作过程树，网页引用精简为单行溯源胶囊；受控联网检索自带私网地址安全隔离。
-- **分屏地图工作区隔离：** GeoAgent 的检索结果、GEE 云端图层、卷帘对比与回合回滚与手动地图工作台完全隔离，互不污染，需要接续操作时可一键同步至工作台。
+- **云端 ASF HyP3 + 本地 MintPy SBAS 闭环：** 从检索结果直接提交按需 Sentinel-1 干涉作业至 ASF HyP3，后台轮询进度、自动对齐干涉栈并驱动本地 MintPy SBAS 时序反演，内置 6 类典型形变场景经验预设与物理质控红线。
+- **科研级可视化与 QGIS 互通：** 支持 **19 套 Fabio Crameri v8.0.1 零值锚定感知均匀色带**、地图交互式单点形变时序探针、内置 AI 诊断助手，以及一键导出自包含 **QGIS `.qgz/.qml`** 工程包。
+
+### Agent 2.0、Code Runner 与本机互联扩展
+
+- **多工作区项目隔离：** 通过可写 `Zone-W` 工作区与只读 `Zone-R` 原始数据挂载隔离不同项目，内置可编辑本地 Python / GEE **Code Runner**、**35+ 套内置地球观测科研技能**，并支持一键导出 **PROV-O / STAC** 血缘溯源复现包。
+- **本机 ACP 与零配置 MCP 桥接：** 原生接入 4 家本机 ACP 代理（**Gemini CLI**、**Claude Code**、**Codex CLI**、**OpenCode**），并通过内置回环 `mcp-bridge` 向 5 大外部客户端（Claude Desktop、Cursor、Gemini CLI、Codex、Claude Code）零配置开放 **10 个只读遥感科研 MCP 工具**。
+- **可折叠工作过程与分屏隔离：** 多步思考与工具调用收敛为清晰时间轴，网页引用精简为单行 `SourceLedger` 溯源胶囊（带私网地址 SSRF 防护），GeoAgent 分屏图层与手动地图工作台严格隔离，按需一键同步。
 
 <p align="center">
   <a href="docs/assets/agent-split.webp">
@@ -156,10 +163,10 @@ SAR、光学、SWOT L2 陆地水文、高程、60 年历史影像与 Google Eart
 
 ### 原生应用内自动更新与隐私安全
 
-- **应用内自动更新：** 支持自动检测新版本、SHA-256 完整性校验，以及 macOS 与 Windows 应用内一键更新。
+- **应用内自动更新：** 支持自动检测新版本、Ed25519 签名清单与 SHA-256 完整性校验，以及 macOS 与 Windows 应用内一键更新（Linux 跳转发布页下载对应安装包）。
 - **默认零遥测：** 不植入设备指纹、安装 ID 或后台活跃度上报。
-- **凭据只存本机：** 卫星账号、API Key 与模型令牌绝不上传至 EOStage 服务器（Windows 存入 **Windows 凭据管理器**，超长凭据带 SHA-256 清单分片校验；macOS 存入本机 `0600` 权限私有凭据库）。
-- **直连外部服务：** 网络请求仅发往你选择的遥感数据渠道、GEE 接口或你自己配置的模型服务，支持按渠道精细代理路由与一键切代理重试。
+- **凭据只存本机：** 卫星账号、API Key 与模型令牌绝不上传至 EOStage 服务器——支持 **macOS 钥匙串 / `0600` AES-256-GCM 加密保险箱**、**Windows 凭据管理器**（超长凭据带 SHA-256 清单分片校验），以及 **Linux `org.freedesktop.secrets` Secret Service**（无守护进程时自动回退至本机 `0600` AES-256-GCM 加密保险箱）。
+- **直连外部服务：** 网络请求仅发往你选择的遥感数据渠道、GEE 接口或你自己配置的模型服务，支持按渠道智能分流代理路由与一键切代理重试。
 
 ## 数据源速览
 
@@ -187,13 +194,14 @@ SAR、光学、SWOT L2 陆地水文、高程、60 年历史影像与 Google Eart
 - [x] **高程基准转换**：搭配按需原生 GDAL/PROJ 组件，支持 EGM96 / EGM2008 转 WGS84 椭球高
 - [x] **GeoAgent 与扩展中心**：可折叠推理过程树、精简 `SourceLedger` 溯源胶囊、分屏地图工作区隔离、带 SSRF 防护的受控联网检索、GEE 云端工作流，以及技能包、MCP 连接器与 `.zip` 插件
 - [x] **应用内自动更新**：支持 macOS 与 Windows 一键更新与 SHA-256 校验
-- [x] **隐私与多语言**：默认零遥测、凭据纯本地存储，支持简体中文、英文与日文（Windows & macOS）
+- [x] **隐私与多语言**：默认零遥测、凭据纯本地存储，支持简体中文、英文与日文（Windows、macOS 与 Linux）
 - [x] **新数据源：** SWOT L2 陆地水文（NASA PO.DAAC）、OPERA RTC-S1、MPC S1 RTC、GEM 活动断层与 Bhoonidhi
+- [x] **InSAR 处理与形变查看（Beta）**：云端 ASF HyP3 按需干涉、本地 MintPy SBAS 时序反演、Crameri v8.0.1 零值锚定色带、地图单点形变时序探针、AI 诊断助手与 QGIS `.qgz/.qml` 导出
+- [x] **STAC / PROV-O 血缘溯源导出**：一键导出 W3C PROV-O 与 STAC 1.0.0 血缘复现包，配套多工作区项目隔离
+- [x] **Linux `x86_64` 桌面端安装包**：提供预编译 `.AppImage` 与 `.deb` 安装包（Ubuntu 22.04+ / `glibc >= 2.35`）
 - [ ] **其余前沿观测数据源：** ICESat-2 / GEDI、UAVSAR 与 ALOS-4 / ESA Biomass
-- [ ] **InSAR 处理与形变查看**：接入云端 ASF HyP3 按需干涉处理与本地 MintPy 形变速率/单点时序上地图（推进中）
 - [ ] **三维卫星过境态势台**：卫星轨道追踪、晨昏线与历史影像范围联动视图（推进中；已交付统一 2D/3D MapLibre GL 地球、免费地形与自动回北）
-- [ ] **本地数据资产库与复现包导出**：按研究区管理已落盘数据，导出带血缘清单的可复现数据包（STAC / RO-Crate）
-- [ ] **Linux 桌面端适配与安装包**
+- [ ] **按研究区管理的本地数据资产库与 RO-Crate 归档包**
 
 ## 快速开始
 
@@ -202,6 +210,12 @@ SAR、光学、SWOT L2 陆地水文、高程、60 年历史影像与 Google Eart
 | **Windows 10 / 11** | `x86_64` (x64) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [国内镜像 GitCode (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
 | **macOS** | Apple Silicon (`arm64`) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [国内镜像 GitCode (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
 | **Linux** | `x86_64` (`.AppImage` / `.deb`) | [GitHub Releases (v0.2.0)](https://github.com/hhanmj/EOStage/releases) | [国内镜像 GitCode (v0.2.0)](https://gitcode.com/hhanmj/EOStage/releases) |
+
+> [!NOTE]
+> **InSAR 处理（Beta）前置环境说明：** 云端干涉需用户自备免费的 NASA Earthdata 账号（受 ASF HyP3 月度配额约束）；本地 SBAS 时序反演需本机配置含 `mintpy` 的 Conda / Mamba / Pixi 环境（如 `conda create -n mintpy -c conda-forge mintpy`）；本地单/多子条带 Burst L2 处理当前定位为实验性功能。
+
+> [!NOTE]
+> **Linux `x86_64` 使用说明：** 支持 Ubuntu 22.04+ / Debian 12+（`glibc >= 2.35`、`libwebkit2gtk-4.1-0`）。如需在应用内使用复制路径/文件等剪贴板操作，请安装 `wl-clipboard`（Wayland）或 `xclip`（X11）。可选的 Native GIS（GDAL/PROJ）一键运行组件目前仅提供 macOS Apple Silicon 与 Windows x64 安装包（Linux 版本将在后续支持）。
 
 > 如果当前提交尚未发布预编译安装包，请按下方 [从源码构建](#从源码构建) 在本机编译运行。
 

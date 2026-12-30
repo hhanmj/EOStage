@@ -56,7 +56,7 @@ impl Default for StitchOptions {
     fn default() -> Self {
         Self {
             image_description: None,
-            software: "EOStage insar-s1-safe 0.1.0".to_string(),
+            software: concat!("EOStage insar-s1-safe ", env!("CARGO_PKG_VERSION")).to_string(),
             date_time: None,
             model_tiepoints: None,
             max_reader_buffer_bytes: MAX_TIFF_BUFFER_BYTES,

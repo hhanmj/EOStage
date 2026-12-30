@@ -85,17 +85,17 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
       {
         category: "improvements",
         items: [
-          "新增 0-LLM 本地状态快通道与 6 项结构化错误处方，查询任务队列、服务与账号状态无需消耗模型 Token 即可毫秒响应。",
+          "新增 0-LLM 本地状态快通道及新增 6 项（累计 48 项）结构化错误处方，查询任务队列、服务与账号状态无需消耗模型 Token 即可毫秒响应。",
           "重构 COMET-LiCSAR 渠道：默认走智能分流系统代理、6 并发并行拉取、支持子产品筛选与无边框快视，并保持 Frame ID 完整展示。",
           "收敛极简顶栏并解除非 GEE 图层卷帘对比限制（支持本地栅格、DEM 与 Python 产物），优化原生 WGS84 DEM 选项、下载/转换分阶段提示与可取消运行时安装弹窗。",
         ],
         itemsEn: [
-          "Added a 0-LLM local status fast-path and 6 structured error prescriptions so read-only task queue, service, and account status queries respond instantly without model token usage.",
+          "Added a 0-LLM local status fast-path and 6 new (48 total) structured error prescriptions so read-only task queue, service, and account status queries respond instantly without model token usage.",
           "Rebuilt the COMET-LiCSAR channel with Smart Split system-proxy defaults, 6-worker parallel fetches, product subtype filtering, borderless quicklooks, and untruncated Frame ID cards.",
           "Streamlined the minimal topbar, unlocked L/R map swipe for non-GEE layers (local rasters, DEMs, and Python outputs), and refined native WGS84 DEM guards, split download/convert phases, and cancelable runtime installation.",
         ],
         itemsJa: [
-          "0-LLM ローカル状態ファストパスと 6 種の構造化エラー処方を追加し、タスクキュー・サービス・アカウント状態の参照をトークン消費なしで即座に応答できるようにしました。",
+          "0-LLM ローカル状態ファストパスと新規 6 種（累計 48 種）の構造化エラー処方を追加し、タスクキュー・サービス・アカウント状態の参照をトークン消費なしで即座に応答できるようにしました。",
           "COMET-LiCSAR を刷新し、スマート分割時のシステムプロキシ既定化、6 並列取得、サブプロダクト絞り込み、枠なしクイックルック、Frame ID 完全表示に対応しました。",
           "ミニマルなトップバーへ整理し、非 GEE レイヤー（ローカルラスター・DEM・Python 成果）の左右スワイプ比較を解放するとともに、WGS84 DEM ガード、ダウンロード／変換フェーズ分離、キャンセル可能なランタイム導入を改善しました。",
         ],
