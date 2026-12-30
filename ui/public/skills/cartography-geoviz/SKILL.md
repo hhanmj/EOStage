@@ -140,6 +140,12 @@ checks is not a reason to render again.
 - **Deliverables:** final map, legend and units, data/source note, projection and classification rationale, accessibility note, and reproducible style or code.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before using version-sensitive APIs and record the checked date.
 
+## Known Limitations
+
+- Perceptual colormaps and fixed class breaks cannot compensate for unnormalized count denominators, mismatched map projections, or misleading areal aggregation (MAUP).
+- Interactive web basemaps rendered in Web Mercator (`EPSG:3857`) distort high-latitude areas and should not be used for polar or continental area-comparison figures.
+- Static print-scale typography and legend layouts still require visual inspection at target publication column width to catch label collisions.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials or network access are required; cartography checks run offline on the data and layers the user already has.

@@ -6,6 +6,7 @@ import { within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import {
   ManualConditionsPanel,
+  resolveEffectiveDemSourceDatum,
   type ManualConditionsPanelProps,
 } from "./ManualConditionsPanel";
 import type { SourceDescriptor } from "../../shell/api/types";
@@ -196,4 +197,82 @@ test("Sentinel-2 and Landsat platform chips share the same all-selected and non-
     assert.ok(within(group).getByTestId("satellite-platform-info-trigger"));
     view.unmount();
   }
+});
+
+test("resolveEffectiveDemSourceDatum matches filename basename only and covers ASTER/GEM-15/FABDEM/NISAR", () => {
+  // Parent folder containing 'WGS84' must NEVER classify orthometric SRTM as WGS84_ELLIPSOID
+  assert.deepEqual(
+    resolveEffectiveDemSourceDatum("D:\\WGS84_Project\\srtm_30m.tif", "auto"),
+    { datum: "EGM96", inferredByFallback: false },
+  );
+  assert.deepEqual(
+    resolveEffectiveDemSourceDatum("/data/wgs84_utm/cop30_tile.tif", "auto"),
+    { datum: "EGM2008", inferredByFallback: false },
+  );
+  // Bare horizontal CRS 'wgs84' in filename must NOT be mistaken for vertical WGS84_ELLIPSOID
+  assert.deepEqual(
+    resolveEffectiveDemSourceDatum("/tmp/dem_wgs84.tif", "auto"),
+    { datum: "EGM2008", inferredByFallback: true },
+  );
+  // Explicit ellipsoidal markers & NISAR_DEM resolve to WGS84_ELLIPSOID
+  assert.deepEqual(
+    resolveEffectiveDemSourceDatum("/tmp/srtm_wgs84_ellipsoid.tif", "auto"),
+    { datum: "WGS84_ELLIPSOID", inferredByFallback: false },
+  );
+  assert.deepEqual(
+    resolveEffectiveDemSourceDatum("/tmp/nisar_dem_tile.tif", "auto"),
+    { datum: "WGS84_ELLIPSOID", inferredByFallback: false },
+  );
+  // ASTER / ASTGTM / GEM-15 -> EGM96; FABDEM -> EGM2008
+  assert.deepEqual(
+    resolveEffectiveDemSourceDatum("/tmp/ASTGTM_N30E103.tif", "auto"),
+    { datum: "EGM96", inferredByFallback: false },
+  );
+  assert.deepEqual(
+    resolveEffectiveDemSourceDatum("/tmp/aster_gdem_v3.tif", "auto"),
+    { datum: "EGM96", inferredByFallback: false },
+  );
+  assert.deepEqual(
+    resolveEffectiveDemSourceDatum("/tmp/gem-15_dtm.tif", "auto"),
+    { datum: "EGM96", inferredByFallback: false },
+  );
+  assert.deepEqual(
+    resolveEffectiveDemSourceDatum("/tmp/fabdem_v12.tif", "auto"),
+    { datum: "EGM2008", inferredByFallback: false },
+  );
+});
+
+test("native WGS84 ellipsoidal DEMs hide contradictory Geoid Model and ellipsoid conversion checkbox while keeping SARscape export", () => {
+  for (const nativeSource of ["SRTM_GL1_ELLIPSOIDAL", "AW3D30_ELLIPSOIDAL", "NISAR_DEM"]) {
+    const view = render(
+      <ManualConditionsPanel
+        {...panelProps({
+          scientificMode: "dem",
+          demSource: nativeSource,
+          autoConvertEllipsoid: true,
+        })}
+      />,
+    );
+    assert.ok(view.queryByTestId("dem-geoid-not-needed-badge") !== null, `${nativeSource} must show no-geoid-conversion badge`);
+    assert.ok(view.queryByTestId("dem-already-wgs84-ellipsoid-info") !== null, `${nativeSource} must show native WGS84 ellipsoid note`);
+    assert.ok(view.queryByTestId("dem-toggle-wgs84-ellipsoid") === null, `${nativeSource} must NOT show convert-to-WGS84 checkbox`);
+    assert.ok(view.queryByTestId("dem-toggle-export-sarscape") !== null, `${nativeSource} must keep SARscape export checkbox`);
+    assert.equal((view.container.textContent || "").includes("水准面模型：WGS84"), false);
+    view.unmount();
+  }
+
+  // Orthometric DEM (COP30) retains Geoid Model and ellipsoid conversion checkbox
+  const copView = render(
+    <ManualConditionsPanel
+      {...panelProps({
+        scientificMode: "dem",
+        demSource: "COP30",
+        autoConvertEllipsoid: true,
+      })}
+    />,
+  );
+  assert.ok(copView.queryByTestId("dem-toggle-wgs84-ellipsoid") !== null);
+  assert.ok(copView.queryByTestId("dem-already-wgs84-ellipsoid-info") === null);
+  assert.ok((copView.container.textContent || "").includes("EGM2008"));
+  copView.unmount();
 });

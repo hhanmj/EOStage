@@ -5,7 +5,7 @@
  */
 
 import React, { useState, useId, useMemo } from "react";
-import { MapPin, Download, ChevronRight, RotateCw, ShieldCheck } from "lucide-react";
+import { MapPin, Download, FileDown, ChevronRight, RotateCw, ShieldCheck } from "lucide-react";
 import { AgentStatusBadge, AgentStatusIcon, resolveAgentStatusPresentation } from "./agent/agentStatusPresentation";
 import { cn } from "@/lib/utils";
 import type {
@@ -15,6 +15,8 @@ import type {
 import type { AgentCardSnapshot } from "../../lib/generated/v3-contracts";
 import type { ApplicationTask } from "../../shell/api/types";
 import {
+  extractLocalFileExportMeta,
+  isLocalFileExportSnapshot,
   projectConfirmCard,
   buildConfirmCardTaskModels,
 } from "../../shell/api/agentConversationLogic";
@@ -256,6 +258,12 @@ export function AgentConfirmCard({
       ? (snapshotRecord.acp_permission_request as Record<string, unknown>)
       : null;
   const isAcpPermission = Boolean(acpPermissionReq);
+  const isLocalExport = !isAcpPermission && isLocalFileExportSnapshot(item.snapshot);
+  const localExportMeta = useMemo(
+    () => (isLocalExport ? extractLocalFileExportMeta(item.snapshot) : null),
+    [isLocalExport, item.snapshot]
+  );
+  const isSpatialVectorExport = localExportMeta?.exportKind === "export_spatial_vector";
   const acpActionTitle =
     asNonEmptyString(acpPermissionReq?.title) ??
     asNonEmptyString(acpPermissionReq?.toolName) ??
@@ -445,19 +453,41 @@ export function AgentConfirmCard({
       : baseRow;
   const defaultOffer = defaultDirOffer(defaultDownloadDir, row.dir);
 
-  // 目录已定（已批准，或在卡上选了目录）时「下载目录未知，请在卡上选择」不再成立
-  const approvalForDisplay =
-    (approved || row.dir !== null) && item.approval
-      ? {
-          ...item.approval,
-          card_reasons: (item.approval.card_reasons ?? []).filter(
-            (reason) => reason !== "output_dir_unknown"
-          ),
-        }
-      : item.approval;
+  // 过滤空串、generic 兜底文案（如「该操作需要确认」/ requires_confirmation），
+  // 以及目录已定时不再成立的 output_dir_unknown，避免弹出同义反复的黄色警示框。
+  const isGenericConfirmReason = (text: string): boolean => {
+    const trimmed = text.trim();
+    if (!trimmed) return true;
+    return (
+      trimmed === "tool_requires_confirm" ||
+      trimmed === "requires_confirmation" ||
+      trimmed === "该操作需要确认" ||
+      trimmed === "This operation requires confirmation" ||
+      trimmed === "This action requires confirmation" ||
+      trimmed === "この操作には確認が必要です"
+    );
+  };
+  const approvalForDisplay = item.approval
+    ? {
+        ...item.approval,
+        card_reasons: (item.approval.card_reasons ?? []).filter((reason) => {
+          if ((approved || row.dir !== null) && reason === "output_dir_unknown") {
+            return false;
+          }
+          if (reason === "tool_requires_confirm") {
+            return false;
+          }
+          return true;
+        }),
+      }
+    : item.approval;
   const approvalProj = projectApproval(approvalForDisplay, item.auto_executed);
   const isAuto = approvalProj.kind === "auto";
-  const hasReasons = approvalProj.kind === "reasons";
+  const effectiveReasonsZh =
+    approvalProj.kind === "reasons"
+      ? approvalProj.reasonsZh.filter((reason) => !isGenericConfirmReason(reason))
+      : [];
+  const hasReasons = approvalProj.kind === "reasons" && effectiveReasonsZh.length > 0;
   const suppressedTaskIdSet = useMemo(() => {
     if (!suppressedTaskIds) return null;
     const normalized = new Set<string>();
@@ -505,9 +535,11 @@ export function AgentConfirmCard({
         <span className="text-xs font-semibold text-sp-text flex-1 tracking-tight">
           {isAcpPermission
             ? t("agent.confirm.acpTitle")
-            : proj.hyp3
-              ? t("agent.confirm.hyp3Title")
-              : t("agent.confirm.title")}
+            : isLocalExport
+              ? t("agent.confirm.exportTitle")
+              : proj.hyp3
+                ? t("agent.confirm.hyp3Title")
+                : t("agent.confirm.title")}
         </span>
 
         {/* 状态 / 模式徽章 */}
@@ -554,12 +586,36 @@ export function AgentConfirmCard({
       <div className={cn("eo-concentric-inner p-3.5 flex flex-col gap-3", proj.state === "pending" && !isAuto && "eo-artifact-card-pulse")}>
       {/* 事实条目区 */}
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-xs items-baseline m-0">
-        <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.source")}</dt>
-        <dd className="m-0 text-sp-text flex flex-wrap gap-1.5 items-center">
-          <span>{sourceText}</span>
-        </dd>
+        {!isLocalExport && (
+          <>
+            <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.source")}</dt>
+            <dd className="m-0 text-sp-text flex flex-wrap gap-1.5 items-center">
+              <span>{sourceText}</span>
+            </dd>
+          </>
+        )}
 
-        {(allConditionBadges.length > 0 || proj.orbitBadges.length > 0) && (
+        {isLocalExport && localExportMeta?.filename && (
+          <>
+            <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.exportFilename")}</dt>
+            <dd className="m-0 text-sp-text font-mono text-xs break-all">
+              {localExportMeta.filename}
+            </dd>
+          </>
+        )}
+
+        {isLocalExport && localExportMeta?.format && (
+          <>
+            <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.exportFormat")}</dt>
+            <dd className="m-0 text-sp-text flex items-center">
+              <span className="inline-flex items-center rounded-sp-sm border border-slate-300/80 bg-slate-100/80 px-2 py-0.5 text-xs font-mono font-medium uppercase leading-none text-sp-text dark:border-white/15 dark:bg-white/[0.06]">
+                {localExportMeta.format}
+              </span>
+            </dd>
+          </>
+        )}
+
+        {!isLocalExport && (allConditionBadges.length > 0 || proj.orbitBadges.length > 0) && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.conditions")}</dt>
             <dd className="m-0 text-sp-text flex flex-wrap gap-1.5 items-center">
@@ -643,28 +699,28 @@ export function AgentConfirmCard({
           </>
         )}
 
-        {!proj.hyp3 && !isAcpPermission && proj.resultLine && (
+        {!proj.hyp3 && !isAcpPermission && !isLocalExport && proj.resultLine && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.resultCount")}</dt>
             <dd className="m-0 text-sp-text font-medium">{proj.resultLine}</dd>
           </>
         )}
 
-        {!proj.hyp3 && !isAcpPermission && proj.aoiLine && (
+        {!proj.hyp3 && !isAcpPermission && !isLocalExport && proj.aoiLine && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">AOI</dt>
             <dd className="m-0 text-sp-text">{proj.aoiLine}</dd>
           </>
         )}
 
-        {!proj.hyp3 && !isAcpPermission && (
+        {!proj.hyp3 && !isAcpPermission && !isLocalExport && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.estimatedSize")}</dt>
             <dd className="m-0 text-sp-text font-medium">{effectiveEstimatedSizeZh}</dd>
           </>
         )}
 
-        {!isAcpPermission && isNisarProduct && (
+        {!isAcpPermission && !isLocalExport && isNisarProduct && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.nisarSubsetLabel")}</dt>
             <dd className="m-0 text-sp-text flex flex-col gap-1">
@@ -789,33 +845,91 @@ export function AgentConfirmCard({
           </>
         )}
 
-        {/* 下载目录（editable：create_task 快照） */}
+        {/* 下载目录（editable：create_task 快照）/ 保存目录（local export 快照） */}
         {!isAcpPermission && row.editable && (
           <>
-            <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.downloadDirectory")}</dt>
-            <dd className="m-0 text-sp-text flex flex-col gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                {row.dir ? (
-                  <span
-                    className="font-mono text-xs break-all text-sp-text"
-                    title={row.dir}
-                  >
-                    {truncateMiddle(row.dir, 40)}
-                  </span>
-                ) : (
-                  <span className="text-xs text-sp-text-muted">{t(approved ? "agent.unknown" : "agent.confirm.notSelected")}</span>
-                )}
-                {row.sourceLabel && (
-                  <span className="rounded-full bg-sp-surface-muted text-sp-text-secondary border border-sp-line px-2 text-xs">
-                    {row.sourceLabel}
-                  </span>
+            <dt className="text-sp-text-muted whitespace-nowrap">
+              {t(isLocalExport ? "agent.confirm.saveLocation" : "agent.confirm.downloadDirectory")}
+            </dt>
+            <dd className="m-0 text-sp-text flex flex-col gap-2 min-w-0">
+              <div className="flex min-w-0 items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  {row.dir ? (
+                    <span
+                      className="min-w-0 flex-1 truncate font-mono text-xs text-sp-text"
+                      title={row.dir}
+                    >
+                      {truncateMiddle(row.dir, 40)}
+                    </span>
+                  ) : (
+                    <span className="text-xs text-sp-text-muted truncate">
+                      {t(
+                        isLocalExport
+                          ? "agent.confirm.useDefault"
+                          : approved
+                            ? "agent.unknown"
+                            : "agent.confirm.notSelected"
+                      )}
+                    </span>
+                  )}
+                  {row.sourceLabel && (
+                    <span className="shrink-0 rounded-full bg-sp-surface-muted text-sp-text-secondary border border-sp-line px-2 text-xs">
+                      {row.sourceLabel}
+                    </span>
+                  )}
+                </div>
+                {proj.state === "pending" && !isAuto && !editingDir && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      title={t("agent.confirm.changeDirectory")}
+                      onClick={async () => {
+                        if (onPickDirectory) {
+                          try {
+                            const picked = await onPickDirectory();
+                            if (picked !== null) {
+                              const err = validateLocalOutputDir(picked);
+                              if (err) {
+                                setDirError(err);
+                              } else {
+                                setChosenDir(picked);
+                                setDirError(null);
+                              }
+                            }
+                          } catch {
+                            // 外层处理
+                          }
+                        } else {
+                          setDirDraft(row.dir || "");
+                          setDirError(null);
+                          setEditingDir(true);
+                        }
+                      }}
+                      className="h-7 shrink-0 px-2.5 rounded-sp-sm border border-sp-line bg-sp-surface text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors duration-fast ease-sp"
+                    >
+                      {t("agent.confirm.change")}
+                    </button>
+                    {defaultOffer && (
+                      <button
+                        type="button"
+                        title={t("agent.confirm.useDefault")}
+                        onClick={() => {
+                          setChosenDir(defaultOffer);
+                          setDirError(null);
+                        }}
+                        className="h-7 shrink-0 px-2.5 rounded-sp-sm border border-sp-line bg-sp-surface text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors duration-fast ease-sp"
+                      >
+                        {t("agent.confirm.useDefault")}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
 
               {/* 只有在卡片待批且不是自动执行卡时显示操作 */}
               {proj.state === "pending" && !isAuto && (
                 <>
-                  {editingDir ? (
+                  {editingDir && (
                     <div className="flex flex-wrap items-center gap-2 w-full">
                       <label className="sr-only" htmlFor={inputId}>
                         {t("agent.confirm.downloadDirectory")}
@@ -859,51 +973,6 @@ export function AgentConfirmCard({
                         </button>
                       </div>
                     </div>
-                  ) : (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        title={t("agent.confirm.changeDirectory")}
-                        onClick={async () => {
-                          if (onPickDirectory) {
-                            try {
-                              const picked = await onPickDirectory();
-                              if (picked !== null) {
-                                const err = validateLocalOutputDir(picked);
-                                if (err) {
-                                  setDirError(err);
-                                } else {
-                                  setChosenDir(picked);
-                                  setDirError(null);
-                                }
-                              }
-                            } catch {
-                              // 外层处理
-                            }
-                          } else {
-                            setDirDraft(row.dir || "");
-                            setDirError(null);
-                            setEditingDir(true);
-                          }
-                        }}
-                        className="h-8 px-3 rounded-sp-sm border border-sp-line bg-sp-surface text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors duration-fast ease-sp"
-                      >
-                        {t("agent.confirm.change")}
-                      </button>
-                      {defaultOffer && (
-                        <button
-                          type="button"
-                          title={t("agent.confirm.useDefault")}
-                          onClick={() => {
-                            setChosenDir(defaultOffer);
-                            setDirError(null);
-                          }}
-                          className="h-8 px-3 rounded-sp-sm border border-sp-line bg-sp-surface text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors duration-fast ease-sp"
-                        >
-                          {t("agent.confirm.useDefault")}
-                        </button>
-                      )}
-                    </div>
                   )}
 
                   {dirError && (
@@ -924,22 +993,20 @@ export function AgentConfirmCard({
         )}
       </dl>
 
-      {/* 需要确认的原因（card_reasons，按后端顺序） */}
+      {/* 需要确认的原因（card_reasons，按后端顺序；剔除纯同义反复的通用文案） */}
       {hasReasons && (
         <div className="bg-sp-warning-bg text-sp-warning-text rounded-sp-md p-3 text-xs flex flex-col gap-1">
           <div className="font-medium">{t("agent.confirm.reasons")}</div>
-          {approvalProj.reasonsZh.length > 0 && (
-            <div className="flex flex-wrap gap-2 items-center">
-              {approvalProj.reasonsZh.map((itemZh, idx) => (
-                <span
-                  key={idx}
-                  className="px-2 py-1 rounded bg-sp-surface border border-sp-line text-xs font-medium text-sp-text"
-                >
-                  {itemZh}
-                </span>
-              ))}
-            </div>
-          )}
+          <div className="flex flex-wrap gap-2 items-center">
+            {effectiveReasonsZh.map((itemZh, idx) => (
+              <span
+                key={idx}
+                className="px-2 py-1 rounded bg-sp-surface border border-sp-line text-xs font-medium text-sp-text"
+              >
+                {itemZh}
+              </span>
+            ))}
+          </div>
         </div>
       )}
 
@@ -960,18 +1027,23 @@ export function AgentConfirmCard({
       <div className="cds-decision-footer flex items-center justify-between gap-3 pt-1 flex-wrap">
         <span className="text-xs text-sp-text-muted">
           {isAuto
-            ? t("agent.confirm.autoNote")
+            ? t(isLocalExport ? "agent.confirm.exportAutoNote" : "agent.confirm.autoNote")
             : isAcpPermission
               ? t("agent.confirm.acpManualNote")
-              : proj.hyp3
-                ? t("agent.confirm.hyp3ManualNote")
-                : proj.state === "expired"
-                  ? t("agent.confirm.regeneratePlanHint")
-                  : t("agent.confirm.manualNote")}
+              : isLocalExport
+                ? t("agent.confirm.exportManualNote")
+                : proj.hyp3
+                  ? t("agent.confirm.hyp3ManualNote")
+                  : proj.state === "expired"
+                    ? t("agent.confirm.regeneratePlanHint")
+                    : t("agent.confirm.manualNote")}
         </span>
 
         <div className="flex items-center gap-2 ml-auto">
-          {!isAuto && !isAcpPermission && onViewOnMap && (
+          {!isAuto &&
+            !isAcpPermission &&
+            (!isLocalExport || (isSpatialVectorExport && Boolean(localExportMeta?.hasGeometry))) &&
+            onViewOnMap && (
             <button
               type="button"
               onClick={onViewOnMap}
@@ -1040,15 +1112,19 @@ export function AgentConfirmCard({
                 >
                   {isAcpPermission ? (
                     <ShieldCheck className="h-3.5 w-3.5" />
+                  ) : isLocalExport ? (
+                    <FileDown className="h-3.5 w-3.5" />
                   ) : (
                     <Download className="h-3.5 w-3.5" />
                   )}
                   <span>
                     {isAcpPermission
                       ? t("agent.confirm.acpApprove")
-                      : proj.hyp3
-                        ? t("agent.confirm.hyp3Approve")
-                        : t("agent.confirm.enqueue")}
+                      : isLocalExport
+                        ? t("agent.confirm.exportApprove")
+                        : proj.hyp3
+                          ? t("agent.confirm.hyp3Approve")
+                          : t("agent.confirm.enqueue")}
                   </span>
                 </button>
               </>

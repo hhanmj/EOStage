@@ -590,7 +590,7 @@ impl BoundaryService {
         store: Option<&SharedTaskStore>,
     ) -> Result<AdminBoundaryResult, ApplicationServiceError> {
         let provider = request.provider.trim();
-        let provider_object_id = request.provider_object_id.trim();
+        let raw_object_id = request.provider_object_id.trim();
         if !matches!(provider, "nominatim" | "datav") {
             let context =
                 Map::from_iter([("reason".to_owned(), Value::String("provider".to_owned()))]);
@@ -603,6 +603,19 @@ impl BoundaryService {
                 .expect("bounded boundary error context"),
             ));
         }
+        let provider_object_id = if provider == "datav" {
+            raw_object_id
+                .strip_prefix("datav:")
+                .map(str::trim)
+                .unwrap_or(raw_object_id)
+        } else if provider == "nominatim" {
+            raw_object_id
+                .strip_prefix("nominatim:")
+                .map(str::trim)
+                .unwrap_or(raw_object_id)
+        } else {
+            raw_object_id
+        };
         if provider_object_id.is_empty() || provider_object_id.chars().count() > 128 {
             return Err(boundary_error(
                 "BOUNDARY_PROVIDER_IDENTITY_INVALID",
@@ -2008,5 +2021,89 @@ mod route_tests {
         assert_eq!(service.current_tianditu_token(), "tk_alpha");
         service.use_network_settings(ProxyPolicy::Direct, "   ");
         assert_eq!(service.current_tianditu_token(), "");
+    }
+
+    #[test]
+    fn resolve_strips_datav_prefix_before_gazetteer_lookup() {
+        use std::sync::Mutex;
+        struct RecordingChinaProvider {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+        impl insar_provider::boundary::ChinaBoundaryProvider for RecordingChinaProvider {
+            fn options(
+                &self,
+                _province: &str,
+                _city: &str,
+            ) -> insar_core::ProviderResult<insar_provider::boundary::ChinaAdminOptions>
+            {
+                unreachable!()
+            }
+            fn search(
+                &self,
+                _province: &str,
+                _city: &str,
+                _district: &str,
+                _query: &str,
+                _limit: usize,
+            ) -> insar_core::ProviderResult<Vec<insar_provider::boundary::ProviderBoundaryFeature>>
+            {
+                unreachable!()
+            }
+            fn resolve_adcode_with_fallback(
+                &self,
+                adcode: &str,
+                _parent_adcode: Option<&str>,
+            ) -> insar_core::ProviderResult<insar_provider::boundary::ProviderBoundaryFeature>
+            {
+                self.seen.lock().unwrap().push(adcode.to_owned());
+                Ok(insar_provider::boundary::ProviderBoundaryFeature {
+                    provider_object_id: adcode.to_owned(),
+                    name: "那曲市".to_owned(),
+                    display_name: "西藏自治区那曲市".to_owned(),
+                    country_code: Some("CN".to_owned()),
+                    admin_level: Some("city".to_owned()),
+                    bbox: [83.6, 29.9, 95.1, 36.5],
+                    geometry: serde_json::json!({
+                        "type": "Polygon",
+                        "coordinates": [[[83.6, 29.9], [95.1, 29.9], [95.1, 36.5], [83.6, 36.5], [83.6, 29.9]]]
+                    }),
+                    geometry_kind: "polygon".to_owned(),
+                    source: "DataV areas_v3".to_owned(),
+                    attribution: None,
+                })
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let base = BoundaryService::production();
+        let service = BoundaryService::with_providers(
+            base.global_provider(),
+            Arc::new(RecordingChinaProvider {
+                seen: Arc::clone(&seen),
+            }),
+        );
+        let req = super::AdminBoundaryResolveRequest {
+            provider: "datav".to_owned(),
+            provider_object_id: "datav:540600".to_owned(),
+        };
+        let resolved = service.resolve(&req, None).expect("datav prefix resolves");
+        assert_eq!(resolved.provider_object_id, "540600");
+        assert_eq!(seen.lock().unwrap().as_slice(), &["540600"]);
+
+        let empty_req = super::AdminBoundaryResolveRequest {
+            provider: "datav".to_owned(),
+            provider_object_id: "datav:".to_owned(),
+        };
+        assert!(service.resolve(&empty_req, None).is_err());
+
+        // P2-2: Nominatim prefix stripping symmetry check (fails cleanly on stubbed global lookup only if unstripped or unreachable; empty stripped ID must fail immediately as identity invalid)
+        let empty_nom_req = super::AdminBoundaryResolveRequest {
+            provider: "nominatim".to_owned(),
+            provider_object_id: "nominatim:".to_owned(),
+        };
+        let err = service
+            .resolve(&empty_nom_req, None)
+            .expect_err("empty stripped nominatim id must be rejected");
+        assert!(matches!(err, super::ApplicationServiceError::Provider(_)));
     }
 }

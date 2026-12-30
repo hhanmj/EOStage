@@ -253,7 +253,7 @@ export function buildOpenGeodataDownloadBatchRequest(
   } else if (resourceId === "science.aria.s1-gunw.v1") {
     keyword = `${openStartDate}..${openEndDate}|GUNW${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
   } else if (resourceId === "science.comet.licsar.v1") {
-    keyword = `${openStartDate}..${openEndDate}|${pickSub(["GEOCODED_UNW_COH", "UNW_GEOTIFF", "COH_GEOTIFF"], "GEOCODED_UNW_COH")}${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
+    keyword = `${openStartDate}..${openEndDate}|${pickSub(["coherence", "unwrapped", "wrapped", "dem", "all"], "coherence")}${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
   } else if (resourceId === "event.usgs.earthquake.v1") {
     const minMag = sanitizeToken(toolOptions.usgsMinMagnitude) || "4.5";
     const cleanMaxMag = sanitizeToken(toolOptions.usgsMaxMagnitude);

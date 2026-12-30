@@ -35,6 +35,8 @@ export const accounts: Messages["accounts"] = {
     invalidValue: "The content is too long or contains unsupported control characters.",
     autoSaveFailed: "Auto-save failed. Try again.",
     readSavedFailed: "Could not read saved content.",
+    applicationToken: "Application Token",
+    token: "Token",
   },
   surface: {
     localCredentials: "Local credentials",
@@ -181,6 +183,7 @@ export const accounts: Messages["accounts"] = {
     localLedgerSummary: "In-app usage ({month}): {total} requests (analysis {analysis} · chunk downloads {downloads} · scripts {scripts})",
     localLedgerProfiled: "Profiled compute {eecu} EECU-s · Wall time {wall}s",
     localLedgerWallOnly: "Total wall time {wall}s",
+    projectIdLabel: "Google Cloud / Earth Engine Project ID",
     projectIdPlaceholder: "e.g., ee-your-project-id",
     credentialTypeLabel: "Credential Type",
     modeServiceAccount: "Service Account JSON Key",

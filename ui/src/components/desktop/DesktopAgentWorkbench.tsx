@@ -35,19 +35,26 @@ import {
   extractLatestCompactionStatus,
 } from "@/shell/api/agentStreamLogic";
 import type {
+  GeoComputeOutput,
   SteerChannel,
   SteerItem,
   WorkspaceDetailView,
 } from "@/shell/api/workspaceComputeTypes";
-import { codeRunnerListScripts } from "@/lib/codeRunnerClient";
-import type {
-  CodeRunnerArtifactUpdatedEvent,
-  CodeRunnerFixContext,
-  ExecutableScriptArtifact,
+import {
+  codeRunnerListScripts,
+  codeRunnerRegisterScript,
+  subscribeCodeRunnerArtifactUpdated,
+} from "@/lib/codeRunnerClient";
+import {
+  resolveCloudGeeRegistrationBbox,
+  type CodeRunnerArtifactUpdatedEvent,
+  type CodeRunnerFixContext,
+  type ExecutableScriptArtifact,
 } from "@/shell/api/codeRunnerTypes";
 import {
   formatCodeRunnerFixPrompt,
   resolveWorkspaceRootDir,
+  resolveWorkspaceRootForCodeRunnerEvent,
   upsertCodeRunnerArtifactsToMapLayerRegistry,
 } from "./codeRunner/codeRunnerMapBridge";
 import {
@@ -210,7 +217,10 @@ import {
   projectPlanStepStatuses,
   progressStatusLineZh,
   exportedFilesByFinalReply,
+  isLocalFileExportSnapshot,
+  extractLocalFileExportMeta,
 } from "@/shell/api/agentConversationLogic";
+import { normalizeBoundaryResolveTarget } from "@/lib/spatial/aoiStyle";
 import { ORBIT_LEGEND_LABELS_EN } from "@/shell/api/orbitTerms";
 import {
   confirmCardSource,
@@ -1477,9 +1487,72 @@ function terminalReplyText(item: StreamItem): string | null {
     : null;
 }
 
+export interface ParkedPauseInterval {
+  startMs: number;
+  endMs: number | null;
+}
+
 export interface ParkedClockEntry {
   pausedAccumMs: number;
   pauseStartedAtMs: number | null;
+  intervals?: ParkedPauseInterval[];
+}
+
+const PARKED_CLOCK_CACHE_MAX = 128;
+const parkedClockSessionCache = new Map<string, ParkedClockEntry>();
+
+export function loadParkedClockCache(): Record<string, ParkedClockEntry> {
+  const out: Record<string, ParkedClockEntry> = {};
+  for (const [k, v] of parkedClockSessionCache.entries()) {
+    out[k] = v;
+  }
+  return out;
+}
+
+export function saveParkedClockCache(ledger: Record<string, ParkedClockEntry>): void {
+  for (const [k, v] of Object.entries(ledger)) {
+    if (parkedClockSessionCache.has(k)) {
+      parkedClockSessionCache.delete(k);
+    }
+    parkedClockSessionCache.set(k, v);
+  }
+  while (parkedClockSessionCache.size > PARKED_CLOCK_CACHE_MAX) {
+    const oldest = parkedClockSessionCache.keys().next().value;
+    if (oldest === undefined) break;
+    parkedClockSessionCache.delete(oldest);
+  }
+}
+
+export function clearParkedClockCache(): void {
+  parkedClockSessionCache.clear();
+}
+
+/**
+ * Compute closed pause duration overlapping `[segStartMs, segEndMs]` (or `[segStartMs, +Infinity)`
+ * when `segEndMs === null` to exclude only already-closed pauses while active).
+ */
+export function computePausedOverlapMs(
+  intervals: readonly ParkedPauseInterval[] | undefined,
+  segStartMs: number | null,
+  segEndMs: number | null
+): number {
+  if (!intervals || intervals.length === 0 || segStartMs === null || !Number.isFinite(segStartMs)) {
+    return 0;
+  }
+  const hasEnd = segEndMs !== null && Number.isFinite(segEndMs);
+  let total = 0;
+  for (const iv of intervals) {
+    if (!Number.isFinite(iv.startMs)) continue;
+    // Skip still-open interval when calculating accumulated closed pause time.
+    if (iv.endMs === null && !hasEnd) continue;
+    const ivEnd = iv.endMs !== null ? iv.endMs : (segEndMs as number);
+    const start = Math.max(iv.startMs, segStartMs);
+    const end = hasEnd ? Math.min(ivEnd, segEndMs as number) : ivEnd;
+    if (end > start) {
+      total += end - start;
+    }
+  }
+  return total;
 }
 
 /**
@@ -1519,9 +1592,18 @@ export function reconcileParkedClockLedger(
 
     const closeAtMs = hasTerminalEnd ? terminalEndMs : hasFrozen ? frozenMs : nowMs;
     const delta = Math.max(0, closeAtMs - entry.pauseStartedAtMs);
+    const prevIntervals = entry.intervals ?? [];
+    const closedIntervals =
+      prevIntervals.length > 0 && prevIntervals[prevIntervals.length - 1].endMs === null
+        ? [
+            ...prevIntervals.slice(0, -1),
+            { startMs: prevIntervals[prevIntervals.length - 1].startMs, endMs: closeAtMs },
+          ]
+        : [...prevIntervals, { startMs: entry.pauseStartedAtMs, endMs: closeAtMs }];
     ensureNext()[rid] = {
       pausedAccumMs: entry.pausedAccumMs + delta,
       pauseStartedAtMs: null,
+      intervals: closedIntervals,
     };
   }
 
@@ -1534,19 +1616,29 @@ export function reconcileParkedClockLedger(
       typeof frozenMs === "number" && Number.isFinite(frozenMs) && frozenMs > 0;
     if (!hasTerminalEnd && !hasFrozen) {
       const base = next ?? prev;
-      const cur = base[activeRunId] ?? { pausedAccumMs: 0, pauseStartedAtMs: null };
+      const cur = base[activeRunId] ?? { pausedAccumMs: 0, pauseStartedAtMs: null, intervals: [] };
+      const curIntervals = cur.intervals ?? [];
       if (activeRunParked) {
         if (cur.pauseStartedAtMs === null) {
           ensureNext()[activeRunId] = {
             pausedAccumMs: cur.pausedAccumMs,
             pauseStartedAtMs: nowMs,
+            intervals: [...curIntervals, { startMs: nowMs, endMs: null }],
           };
         }
       } else if (cur.pauseStartedAtMs !== null) {
         const delta = Math.max(0, nowMs - cur.pauseStartedAtMs);
+        const closedIntervals =
+          curIntervals.length > 0 && curIntervals[curIntervals.length - 1].endMs === null
+            ? [
+                ...curIntervals.slice(0, -1),
+                { startMs: curIntervals[curIntervals.length - 1].startMs, endMs: nowMs },
+              ]
+            : [...curIntervals, { startMs: cur.pauseStartedAtMs, endMs: nowMs }];
         ensureNext()[activeRunId] = {
           pausedAccumMs: cur.pausedAccumMs + delta,
           pauseStartedAtMs: null,
+          intervals: closedIntervals,
         };
       }
     }
@@ -2934,6 +3026,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     geometry: Record<string, unknown>;
     bbox: Bbox;
     key: string;
+    isBboxFallback?: boolean;
   } | null>(null);
   const boundaryPreviewSeqRef = useRef(0);
   const workingGeometryRef = useRef(workingGeometry);
@@ -3172,18 +3265,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
           const previewKey = `${round.call_id}:${round.preview_admin_code ?? ""}`;
           const reqSeq = ++boundaryPreviewSeqRef.current;
           const rawCode = round.preview_admin_code?.trim();
-          if (rawCode && !isFixtureMode) {
-            const isNom = rawCode.startsWith("nominatim:") || rawCode.startsWith("relation:");
-            const provider = round.preview_provider?.trim() || (isNom ? "nominatim" : "datav");
-            const providerObjectId = rawCode.startsWith("nominatim:")
-              ? rawCode.slice("nominatim:".length)
-              : rawCode;
+          const explicitObjectId = (
+            round as { preview_provider_object_id?: string | null }
+          ).preview_provider_object_id;
+          const resolveTarget = normalizeBoundaryResolveTarget(
+            rawCode,
+            round.preview_provider,
+            explicitObjectId
+          );
+          if (resolveTarget && !isFixtureMode) {
             try {
               const resolved = await resolveAdminBoundary({
-                label: round.preview_display_name ?? rawCode,
-                name: round.preview_display_name ?? rawCode,
-                provider,
-                provider_object_id: providerObjectId,
+                label: round.preview_display_name ?? rawCode ?? resolveTarget.providerObjectId,
+                name: round.preview_display_name ?? rawCode ?? resolveTarget.providerObjectId,
+                provider: resolveTarget.provider,
+                provider_object_id: resolveTarget.providerObjectId,
                 display_name: round.preview_display_name ?? undefined,
                 bbox: previewBbox,
               });
@@ -3225,6 +3321,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   geometry: resolvedGeom as Record<string, unknown>,
                   bbox: resolvedBbox,
                   key: previewKey,
+                  isBboxFallback: false,
                 });
                 triggerFocusBounds(resolvedBbox);
                 return;
@@ -3245,6 +3342,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 geometry: buildBboxPolygonGeometry(previewBbox),
                 bbox: previewBbox,
                 key: previewKey,
+                isBboxFallback: true,
               });
             } else {
               setAdminBoundaryPreview(null);
@@ -3277,7 +3375,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 挂起等待确认/问答的累计暂停时长账本（暂停外层读秒并从工作总时长中扣除发呆等待）
   const [parkedClockByRun, setParkedClockByRun] = useState<
     Record<string, ParkedClockEntry>
-  >({});
+  >(() => loadParkedClockCache());
   const [submittingQuestionId, setSubmittingQuestionId] = useState<string | null>(null);
   const [revertTarget, setRevertTarget] = useState<{
     beforeSeq: number;
@@ -3939,6 +4037,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const [isSteering, setIsSteering] = useState(false);
   const [activeWorkspaceV2, setActiveWorkspaceV2] = useState<WorkspaceDetailView | null>(null);
   const workspaceSyncReqSeqRef = useRef(0);
+  const workspaceRootByIdRef = useRef<Map<string, string | null>>(new Map());
   useEffect(() => {
     let alive = true;
     const syncActiveWorkspace = async () => {
@@ -3946,6 +4045,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
       try {
         const list = await workspaceV2List(false);
         if (!alive || reqSeq !== workspaceSyncReqSeqRef.current) return;
+        const nextRoots = new Map<string, string | null>();
+        for (const item of list) {
+          nextRoots.set(
+            item.workspace.workspace_id,
+            resolveWorkspaceRootDir(item.workspace.root_dir, item.workspace.scratch_root)
+          );
+        }
+        workspaceRootByIdRef.current = nextRoots;
         const active = list.find((item) => item.active) ?? list[0] ?? null;
         if (!active) {
           setActiveWorkspaceV2(null);
@@ -4003,6 +4110,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
   );
   const codeRunnerScriptsRef = useRef<ExecutableScriptArtifact[]>([]);
   codeRunnerScriptsRef.current = sessionScripts;
+  const activeWorkspaceV2IdRef = useRef<string | null>(activeWorkspaceV2Id);
+  activeWorkspaceV2IdRef.current = activeWorkspaceV2Id;
   const inlineCodeRunnerScriptRef = useRef<InlineCodeRunnerScriptOverride | null>(null);
   inlineCodeRunnerScriptRef.current = inlineCodeRunnerScript;
   const codeRunnerScriptRegistryRef = useRef<
@@ -4026,6 +4135,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
           workspaceRootDir: activeWorkspaceRootDir,
         }
       );
+    }
+    if (activeWorkspaceV2Id) {
+      workspaceRootByIdRef.current.set(activeWorkspaceV2Id, activeWorkspaceRootDir);
     }
   }, [activeWorkspaceV2Id, activeWorkspaceRootDir, sessionScripts, inlineCodeRunnerScript]);
 
@@ -4066,9 +4178,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const targetMapWorkspaceId: MapWorkspaceId =
         toAgentMapWorkspaceIdForSession(artifact.session_id, activeSessionId) ??
         agentMapWorkspaceId;
+      const resolvedWorkspaceRootDir = resolveWorkspaceRootForCodeRunnerEvent({
+        eventWorkspaceId: wsKey,
+        activeWorkspaceId: activeWorkspaceV2Id,
+        activeWorkspaceRootDir,
+        workspaceRootById: workspaceRootByIdRef.current,
+        registeredWorkspaceRootDir: sourceWorkspaceRootDir,
+      });
       void upsertCodeRunnerArtifactsToMapLayerRegistry(targetMapWorkspaceId, artifact, event, {
         autoZoom: false,
-        workspaceRootDir: sourceWorkspaceRootDir ?? activeWorkspaceRootDir,
+        workspaceRootDir: resolvedWorkspaceRootDir,
       })
         .then((res) => {
           setScriptRegisteredLayers(wsKey, artifact.script_id, res.count, res.bounds);
@@ -4105,47 +4224,207 @@ function saveStoredSessionDraft(key: string, value: string): void {
     });
   }, [activeWorkspaceV2Id, activeWorkspaceRootDir, handleCodeRunnerArtifactUpdated]);
 
+  useEffect(() => {
+    return subscribeCodeRunnerArtifactUpdated((event) => {
+      const eventWsId = event.workspace_id || activeWorkspaceV2Id || "__inline__";
+      const existingRegistered = codeRunnerScriptRegistryRef.current.get(
+        `${eventWsId}::${event.script_id}`
+      );
+      const eventWorkspaceRootDir = resolveWorkspaceRootForCodeRunnerEvent({
+        eventWorkspaceId: eventWsId,
+        activeWorkspaceId: activeWorkspaceV2Id,
+        activeWorkspaceRootDir,
+        workspaceRootById: workspaceRootByIdRef.current,
+        registeredWorkspaceRootDir: existingRegistered?.workspaceRootDir ?? null,
+      });
+      const embeddedArtifact = event.artifact ?? null;
+      if (embeddedArtifact) {
+        if (!activeWorkspaceV2Id || eventWsId === activeWorkspaceV2Id) {
+          setSessionScripts((prev) => [
+            embeddedArtifact,
+            ...prev.filter((s) => s.script_id !== embeddedArtifact.script_id),
+          ]);
+        }
+        codeRunnerScriptRegistryRef.current.set(`${eventWsId}::${embeddedArtifact.script_id}`, {
+          artifact: embeddedArtifact,
+          workspaceRootDir: eventWorkspaceRootDir,
+        });
+        handleCodeRunnerArtifactUpdated(embeddedArtifact, event, eventWsId, eventWorkspaceRootDir);
+        return;
+      }
+      const registered = codeRunnerScriptRegistryRef.current.get(`${eventWsId}::${event.script_id}`);
+      if (registered) {
+        handleCodeRunnerArtifactUpdated(
+          registered.artifact,
+          event,
+          eventWsId,
+          registered.workspaceRootDir
+        );
+        return;
+      }
+      if (!activeWorkspaceV2Id || eventWsId !== activeWorkspaceV2Id) return;
+      void codeRunnerListScripts(activeWorkspaceV2Id, toBackendSessionIdForAcp(activeSessionId))
+        .then((list) => {
+          if (!Array.isArray(list)) return;
+          setSessionScripts(list);
+          const matched = list.find((s) => s.script_id === event.script_id);
+          if (matched) {
+            handleCodeRunnerArtifactUpdated(matched, event, eventWsId, activeWorkspaceRootDir);
+          }
+        })
+        .catch(() => {});
+    });
+  }, [activeSessionId, activeWorkspaceV2Id, activeWorkspaceRootDir, handleCodeRunnerArtifactUpdated]);
+
+  const handleOpenGeoComputeInCodeRunner = useCallback(
+    (output: GeoComputeOutput) => {
+      const targetWsId = output.workspace_id || activeWorkspaceV2Id;
+      const normTargetPath = output.script.rel_path.replace(/\\/g, "/").replace(/^\.\//, "");
+      const findMatch = (list: readonly ExecutableScriptArtifact[]) =>
+        (output.script_id ? list.find((s) => s.script_id === output.script_id) : undefined) ??
+        list.find(
+          (s) => s.script_rel_path.replace(/\\/g, "/").replace(/^\.\//, "") === normTargetPath
+        ) ??
+        null;
+
+      const existing = findMatch(codeRunnerScriptsRef.current);
+      setInlineCodeRunnerScript(null);
+      if (existing) {
+        setFilesPanelSelectedScriptId(existing.script_id);
+        setFilesPanelSelectedPath(existing.script_rel_path);
+      } else {
+        setFilesPanelSelectedScriptId(output.script_id ?? null);
+        setFilesPanelSelectedPath(normTargetPath);
+      }
+      setPanelTab("files");
+      setDragPanelCollapsed(false);
+      setPanelIntent("file-preview");
+      setPanelRequested(true);
+      onPanelOpenChange?.(true);
+
+      if (targetWsId) {
+        const reqWsId = activeWorkspaceV2Id;
+        const reqSessionId = activeSessionId;
+        void codeRunnerListScripts(targetWsId, null)
+          .then((list) => {
+            if (
+              activeWorkspaceV2IdRef.current !== reqWsId ||
+              activeSessionIdRef.current !== reqSessionId
+            ) {
+              return;
+            }
+            if (!Array.isArray(list)) return;
+            const matched = findMatch(list);
+            if (matched) {
+              setSessionScripts((prev) => [
+                matched,
+                ...prev.filter((s) => s.script_id !== matched.script_id),
+              ]);
+              setFilesPanelSelectedScriptId(matched.script_id);
+              setFilesPanelSelectedPath(matched.script_rel_path);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [activeSessionId, activeWorkspaceV2Id, onPanelOpenChange]
+  );
+
   const handleOpenGeeInCodeRunner = useCallback(
     (payload: GeeOpenInCodeRunnerPayload) => {
-      const existing = payload.scriptId
-        ? codeRunnerScriptsRef.current.find((s) => s.script_id === payload.scriptId) ?? null
-        : null;
+      const rawScriptId =
+        payload.scriptId ||
+        (payload.approvalId ? `gee_${payload.approvalId}` : `gee_script_${Date.now()}`);
+      const sanitizedId = rawScriptId
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]+/g, "_")
+        .replace(/^[^a-zA-Z0-9]+/, "");
+      const scriptId = (sanitizedId ? sanitizedId : `gee_${Date.now()}`).slice(0, 64);
+      const existing = codeRunnerScriptsRef.current.find((s) => s.script_id === scriptId) ?? null;
+      const ext = payload.language === "javascript" ? "js" : "py";
+      const relPath = `scripts/gee/${scriptId}.${ext}`;
+      const backendSessionId = toBackendSessionIdForAcp(activeSessionId);
+      const registeredTarget = {
+        kind: "cloud_gee" as const,
+        language: payload.language,
+        project_id: payload.projectId ?? null,
+        bbox: resolveCloudGeeRegistrationBbox(payload.bbox),
+        scale_m: payload.scaleM ?? null,
+      };
+      const fallbackTarget = {
+        ...registeredTarget,
+        bbox: payload.bbox ?? ([-180, -85, 180, 85] as [number, number, number, number]),
+      };
+      const fallbackArtifact: ExecutableScriptArtifact = {
+        schema_version: 1,
+        script_id: scriptId,
+        title: payload.title,
+        session_id: backendSessionId ?? activeSessionId,
+        target: fallbackTarget,
+        script_rel_path: relPath,
+        current_version: 1,
+        parameters: [],
+        zone_r_inputs: [],
+        zone_w_output: {
+          workspace_id: activeWorkspaceV2Id ?? "__inline__",
+          output_rel_dir: `outputs/code_runs/${scriptId}`,
+          expected_layers: [],
+        },
+        timeout_sec: 120,
+        created_at_utc: new Date().toISOString(),
+        updated_at_utc: new Date().toISOString(),
+      };
+
       if (existing) {
         setInlineCodeRunnerScript(null);
         setFilesPanelSelectedScriptId(existing.script_id);
         setFilesPanelSelectedPath(existing.script_rel_path);
-      } else {
-        const scriptId =
-          payload.scriptId ||
-          (payload.approvalId ? `gee_${payload.approvalId}` : `gee_inline_${Date.now()}`);
-        const ext = payload.language === "javascript" ? "js" : "py";
-        const relPath = `scripts/gee/${scriptId.replace(/[^a-zA-Z0-9_-]+/g, "_")}.${ext}`;
-        const artifact: ExecutableScriptArtifact = {
-          schema_version: 1,
+      } else if (activeWorkspaceV2Id) {
+        const reqWsId = activeWorkspaceV2Id;
+        const reqSessionId = activeSessionId;
+        setInlineCodeRunnerScript(null);
+        setFilesPanelSelectedScriptId(scriptId);
+        setFilesPanelSelectedPath(relPath);
+        void codeRunnerRegisterScript({
+          workspace_id: activeWorkspaceV2Id,
           script_id: scriptId,
           title: payload.title,
-          session_id: activeSessionId,
-          target: {
-            kind: "cloud_gee",
-            language: payload.language,
-            project_id: payload.projectId ?? null,
-            bbox: payload.bbox ?? [-180, -85, 180, 85],
-            scale_m: payload.scaleM ?? null,
-          },
+          session_id: backendSessionId,
+          target: registeredTarget,
           script_rel_path: relPath,
-          current_version: 1,
+          code: payload.code,
           parameters: [],
-          zone_r_inputs: [],
-          zone_w_output: {
-            workspace_id: activeWorkspaceV2Id ?? "__inline__",
-            output_rel_dir: `outputs/code_runs/${scriptId}`,
-            expected_layers: [],
-          },
           timeout_sec: 120,
-          created_at_utc: new Date().toISOString(),
-          updated_at_utc: new Date().toISOString(),
-        };
-        setInlineCodeRunnerScript({ artifact, code: payload.code, revisions: [] });
+        })
+          .then((res) => {
+            if (
+              activeWorkspaceV2IdRef.current !== reqWsId ||
+              activeSessionIdRef.current !== reqSessionId
+            ) {
+              return;
+            }
+            setInlineCodeRunnerScript(null);
+            setSessionScripts((prev) => [
+              res.artifact,
+              ...prev.filter((s) => s.script_id !== res.artifact.script_id),
+            ]);
+            setFilesPanelSelectedScriptId(res.artifact.script_id);
+            setFilesPanelSelectedPath(res.artifact.script_rel_path);
+          })
+          .catch(() => {
+            if (
+              activeWorkspaceV2IdRef.current !== reqWsId ||
+              activeSessionIdRef.current !== reqSessionId
+            ) {
+              return;
+            }
+            // Graceful fallback to inline_gee outside Tauri runtime or in browser mock tests
+            setInlineCodeRunnerScript({ artifact: fallbackArtifact, code: payload.code, revisions: [] });
+            setFilesPanelSelectedScriptId(scriptId);
+            setFilesPanelSelectedPath(relPath);
+          });
+      } else {
+        setInlineCodeRunnerScript({ artifact: fallbackArtifact, code: payload.code, revisions: [] });
         setFilesPanelSelectedScriptId(scriptId);
         setFilesPanelSelectedPath(relPath);
       }
@@ -5674,15 +5953,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
         Number.isFinite(parsedEnd) && parsedEnd > 0 ? parsedEnd : nowMs
       );
     }
-    setParkedClockByRun((prev) =>
-      reconcileParkedClockLedger(prev, {
+    setParkedClockByRun((prev) => {
+      const next = reconcileParkedClockLedger(prev, {
         activeRunId,
         activeRunParked,
         nowMs,
         terminalEndMsByRun,
         frozenAtMsByRun: cancellingRunFrozenAt,
-      })
-    );
+      });
+      if (next !== prev) {
+        saveParkedClockCache(next);
+      }
+      return next;
+    });
   }, [activeRunId, activeRunParked, cancellingRunFrozenAt, runs]);
 
   // 当后端 runs 确认某 run 已离开 running 后清理取消冻结标记
@@ -6172,10 +6455,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
       let pausedAccumMs = 0;
       let pauseStartedAtMs: number | null = null;
       let frozenAtMs: number | null = null;
+      const turnPauseIntervals: ParkedPauseInterval[] = [];
       for (const rid of turnRunIds) {
         const p = parkedClockByRun[rid];
         if (p) {
           pausedAccumMs += p.pausedAccumMs;
+          if (Array.isArray(p.intervals) && p.intervals.length > 0) {
+            for (const iv of p.intervals) {
+              if (iv.endMs !== null) {
+                turnPauseIntervals.push(iv);
+              }
+            }
+          }
           if (p.pauseStartedAtMs !== null) {
             const runRow = runs.find((r) => r.run_id === rid);
             const runEndMs = runRow?.ended_at ? Date.parse(runRow.ended_at) : NaN;
@@ -6191,6 +6482,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     ? runMaxEndMs
                     : cancellingRunFrozenAt[rid] ?? Date.now();
               pausedAccumMs += Math.max(0, closeAtMs - p.pauseStartedAtMs);
+              turnPauseIntervals.push({ startMs: p.pauseStartedAtMs, endMs: closeAtMs });
             } else {
               pauseStartedAtMs =
                 pauseStartedAtMs === null
@@ -6333,6 +6625,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         let segSumThinkingMs = 0;
         let segSumToolMs = 0;
         let segStartedAtMs: number | null = null;
+        let segLatestEndMs: number | null = null;
         let segRunningToolHint: string | null = null;
         if (!hasQuestionInTurn) {
           segToolStepCount = toolStepCount;
@@ -6345,13 +6638,37 @@ function saveStoredSessionDraft(key: string, value: string): void {
               if (typeof sit.started_at_ms === "number" && sit.started_at_ms > 0) {
                 segStartedAtMs =
                   segStartedAtMs === null ? sit.started_at_ms : Math.min(segStartedAtMs, sit.started_at_ms);
+                if (typeof sit.thinking_ms === "number" && sit.thinking_ms > 0) {
+                  const endMs = sit.started_at_ms + sit.thinking_ms;
+                  segLatestEndMs = segLatestEndMs === null ? endMs : Math.max(segLatestEndMs, endMs);
+                }
               }
               if (typeof sit.thinking_ms === "number" && sit.thinking_ms > 0) {
                 segSumThinkingMs += sit.thinking_ms;
               }
             } else if (sit.kind === "tool_group") {
               for (const round of sit.rounds) {
-                const rec = round as unknown as { calls?: unknown[] };
+                const rec = round as unknown as {
+                  calls?: unknown[];
+                  started_at?: string | number | null;
+                  started_at_ms?: number | null;
+                };
+                const rawRoundStart =
+                  typeof rec.started_at_ms === "number" && Number.isFinite(rec.started_at_ms) && rec.started_at_ms > 0
+                    ? rec.started_at_ms
+                    : typeof rec.started_at === "string" && rec.started_at.trim()
+                      ? Date.parse(rec.started_at)
+                      : typeof rec.started_at === "number" && Number.isFinite(rec.started_at) && rec.started_at > 0
+                        ? rec.started_at
+                        : NaN;
+                if (Number.isFinite(rawRoundStart) && rawRoundStart > 0) {
+                  segStartedAtMs =
+                    segStartedAtMs === null ? rawRoundStart : Math.min(segStartedAtMs, rawRoundStart);
+                  if (typeof round.duration_ms === "number" && round.duration_ms > 0) {
+                    const endMs = rawRoundStart + round.duration_ms;
+                    segLatestEndMs = segLatestEndMs === null ? endMs : Math.max(segLatestEndMs, endMs);
+                  }
+                }
                 segToolStepCount += Array.isArray(rec.calls) ? Math.max(1, rec.calls.length) : 1;
                 if (typeof round.duration_ms === "number" && round.duration_ms > 0) {
                   segSumToolMs += round.duration_ms;
@@ -6370,16 +6687,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
               }
             }
           }
-          if (segStartedAtMs === null && isLastSegment && segIsAfterLastQuestion) {
+          // Only fall back to pre-question turn start when this segment precedes
+          // the first question card; continuation segments after any question MUST
+          // keep their own segment clock so pre-question wait/work time never leaks in.
+          const segIsBeforeFirstQuestion = !hasQuestionInTurn || segFirstIdx < questionIndices[0];
+          if (segStartedAtMs === null && isLastSegment && segIsAfterLastQuestion && segIsBeforeFirstQuestion) {
             segStartedAtMs = startedAtMs;
           }
         }
 
-        const segIsContinuation = hasQuestionInTurn && segIdx > 0 && segIsAfterLastQuestion;
+        const segIsContinuation = hasQuestionInTurn && segFirstIdx > questionIndices[0];
         const segIsInlineOnlyContinuation =
-          hasQuestionInTurn &&
-          segIdx > 0 &&
-          segIsAfterLastQuestion &&
+          segIsContinuation &&
           segToolStepCount === 0 &&
           segIndices.every((sIdx) => classifiedItems[sIdx].kind === "thinking");
 
@@ -6392,13 +6711,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const segIsCancelling = hasQuestionInTurn
           ? segIsAfterLastQuestion && isTurnCancelling
           : isTurnCancelling;
+        const segClosedPauseOverlapMs =
+          segStartedAtMs !== null
+            ? computePausedOverlapMs(turnPauseIntervals, segStartedAtMs, segLatestEndMs)
+            : 0;
+        const segWallClockMs =
+          segStartedAtMs !== null && segLatestEndMs !== null && segLatestEndMs > segStartedAtMs
+            ? Math.max(0, segLatestEndMs - segStartedAtMs - segClosedPauseOverlapMs)
+            : 0;
         const segDurationMs = !hasQuestionInTurn
           ? durationMs
           : segments.length === 1 && segIsAfterLastQuestion
             ? durationMs
             : segIsContinuation
-              ? segSumThinkingMs + segSumToolMs
-              : Math.max(segSumThinkingMs + segSumToolMs, segIsActive ? durationMs : 0);
+              ? Math.max(segWallClockMs, segSumThinkingMs + segSumToolMs)
+              : Math.max(segWallClockMs, segSumThinkingMs + segSumToolMs, segIsActive ? durationMs : 0);
 
         // 提问后若无新工具调用（仅有简短思考），不渲染独立的「已工作 X.X 秒」新计时条；
         // 直接把思考块以轻量单行「思考 · 持续了 X.X 秒」内联在回答后的卡片下方，保持同一轮连贯感。
@@ -6433,14 +6760,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
         }
 
+        const segPausedAccumMs = !segIsAfterLastQuestion
+          ? 0
+          : segIsContinuation
+            ? computePausedOverlapMs(turnPauseIntervals, segStartedAtMs, null)
+            : pausedAccumMs;
+        const segPauseStartedAtMs =
+          segIsAfterLastQuestion && segIsPaused ? pauseStartedAtMs : null;
+        const segFrozenAtMs =
+          segIsAfterLastQuestion && segIsCancelling ? frozenAtMs : null;
+
         processGroupByFirstIdx.set(segFirstIdx, {
           turnKey: segKey,
           isActive: segIsActive,
           isPaused: segIsPaused,
           isCancelling: segIsCancelling,
-          pausedAccumMs: segIsAfterLastQuestion ? pausedAccumMs : 0,
-          pauseStartedAtMs: segIsAfterLastQuestion ? pauseStartedAtMs : null,
-          frozenAtMs: segIsAfterLastQuestion ? frozenAtMs : null,
+          pausedAccumMs: segPausedAccumMs,
+          pauseStartedAtMs: segPauseStartedAtMs,
+          frozenAtMs: segFrozenAtMs,
           isExpanded,
           startedAtMs: segStartedAtMs,
           durationMs: segDurationMs,
@@ -6494,9 +6831,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
             isActive: segIsActive,
             isPaused: segIsPaused,
             isCancelling: segIsCancelling,
-            pausedAccumMs: segIsAfterLastQuestion ? pausedAccumMs : 0,
-            pauseStartedAtMs: segIsAfterLastQuestion ? pauseStartedAtMs : null,
-            frozenAtMs: segIsAfterLastQuestion ? frozenAtMs : null,
+            pausedAccumMs: segPausedAccumMs,
+            pauseStartedAtMs: segPauseStartedAtMs,
+            frozenAtMs: segFrozenAtMs,
             isExpanded,
             isFirst: cIdx === segFirstIdx,
             startedAtMs: segStartedAtMs,
@@ -9118,6 +9455,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   aoiGeometry={workingGeometry}
                   tiandituToken={tiandituToken}
                   adminPreviewGeometry={adminBoundaryPreview?.geometry ?? null}
+                  adminPreviewIsBboxFallback={Boolean(adminBoundaryPreview?.isBboxFallback)}
                   aoiName={aoiLabel}
                   geodataRasterOverlay={geodataRasterOverlay}
                   strictWorkspaceAoi={true}
@@ -9688,6 +10026,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   selectedPath={filesPanelSelectedPath}
                   onSelectPath={setFilesPanelSelectedPath}
                   workspaceId={activeWorkspaceV2Id}
+                  workspaceRootDir={activeWorkspaceRootDir}
                   sessionId={activeSessionId}
                   scripts={sessionScripts}
                   selectedScriptId={filesPanelSelectedScriptId}
@@ -9710,6 +10049,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onArtifactUpdated={(art, ev) =>
                     handleCodeRunnerArtifactUpdated(art, ev, activeWorkspaceV2Id ?? "__inline__", activeWorkspaceRootDir)
                   }
+                  onScriptRegistered={(art) => {
+                    setSessionScripts((prev) => [
+                      art,
+                      ...prev.filter((s) => s.script_id !== art.script_id),
+                    ]);
+                  }}
                   onScriptVersionChanged={(scriptId, ver) => {
                     setSessionScripts((prev) =>
                       prev.map((s) => (s.script_id === scriptId ? { ...s, current_version: ver } : s))
@@ -10528,6 +10873,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 onOpenLineage={(wsId, runId) =>
                                   setLineageDrawerState({ open: true, workspaceId: wsId, runId })
                                 }
+                                onOpenGeoComputeInCodeRunner={handleOpenGeoComputeInCodeRunner}
                               />
 
                               {mcpUiCards.length > 0 && (
@@ -10683,6 +11029,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             ? projectSearchCard(runSearchTool, ctx).conditionBadges
                             : undefined;
 
+                          const isLocalExportCard = isLocalFileExportSnapshot(item.snapshot);
+                          const localExportInfo = isLocalExportCard
+                            ? extractLocalFileExportMeta(item.snapshot)
+                            : null;
+                          const canShowMapForConfirm =
+                            !isLocalExportCard ||
+                            (localExportInfo?.exportKind === "export_spatial_vector" &&
+                              Boolean(
+                                localExportInfo?.hasGeometry ||
+                                  confirmFocus.itemIds.length > 0 ||
+                                  confirmFocus.batchId
+                              ));
+
                           return (
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full">
                               <AgentConfirmCard
@@ -10705,7 +11064,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 onReject={(planId) => handleRejectPlan(planId)}
                                 onRegeneratePlan={handleRegeneratePlan}
                                 regenerateDisabled={regenerateBlocked}
-                                onViewOnMap={() => void handleFocusScenesOnMap(confirmFocus)}
+                                onViewOnMap={
+                                  canShowMapForConfirm
+                                    ? () => void handleFocusScenesOnMap(confirmFocus)
+                                    : undefined
+                                }
                                 onCancelAuto={(runId, createdIds) =>
                                   handleCancelAuto(item.plan_id, runId, createdIds)
                                 }
@@ -11279,7 +11642,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       : item.kind === "plan_card"
                       ? t("agent.gee.timelinePlan")
                       : item.kind === "confirm_card"
-                      ? t("agent.confirm.title")
+                      ? isLocalFileExportSnapshot(item.snapshot)
+                        ? t("agent.confirm.exportTitle")
+                        : t("agent.confirm.title")
                       : item.kind === "gee_artifact"
                       ? t("agent.gee.timelineTick")
                       : item.kind === "conclusion"

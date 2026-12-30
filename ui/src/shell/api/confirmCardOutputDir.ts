@@ -8,43 +8,73 @@ export type OutputDirRow = {
   hint: string | null;
 };
 
+const LOCAL_EXPORT_TOOL_NAMES = new Set([
+  "export_local_table",
+  "write_local_document",
+  "export_spatial_vector",
+]);
+
+function isValidUnixOutputDir(raw: string): boolean {
+  if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) {
+    return false;
+  }
+  const firstSegment = raw.replace(/^\/+/, "").split("/")[0] ?? "";
+  if (firstSegment === "dev" || firstSegment === "proc" || firstSegment === "sys") {
+    return false;
+  }
+  return true;
+}
+
+export function isLocalExportSnapshot(snapshot: unknown): boolean {
+  if (snapshot === null || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    return false;
+  }
+  const rec = snapshot as Record<string, unknown>;
+  if (rec.source === "local_files") return true;
+  return typeof rec.export_kind === "string" && LOCAL_EXPORT_TOOL_NAMES.has(rec.export_kind);
+}
+
+export function isEditableOutputDirSnapshot(snapshot: unknown): boolean {
+  return isCreateTaskSnapshot(snapshot) || isLocalExportSnapshot(snapshot);
+}
+
 /**
- * 校验本地下载目录是否合法。
- * 逐条对齐 crates/insar-agent/src/permission.rs:68-80 valid_output_dir：
- * - 70-73 行：长度 ≥ 3、第 1 字符 ASCII 字母、第 2 字符 ':'、第 3 字符 '\' 或 '/'；拒绝相对路径、UNC、设备路径等；
- * - 74 行：去首尾空白后相等（不得以空格开头或结尾）；
- * - 75 行：UTF-8 字节长度 ≤ 1024；
- * - 76 行：不含控制字符；
- * - 77-79 行：按 '\' 和 '/' 切分后任何一段都不是 '.' 或 '..'。
- * 合法返回 null，否则返回用户友好的中文原因。
+ * 校验本地输出目录是否合法。
+ * 与 crates/insar-agent/src/permission.rs 的 valid_output_dir / valid_unix_dir /
+ * valid_drive_letter_dir 保持跨平台对称：
+ * - 允许 Windows 盘符路径（`C:\...` 或 `C:/...`）或 Unix 绝对路径（`/...`，拒绝 `//`、反斜杠及 `/dev`、`/proc`、`/sys`）；
+ * - 拒绝首尾空格、超 1024 UTF-8 字节、控制字符、以及 `.` / `..` 路径段。
+ * 合法返回 null，否则返回用户友好的原因。
  */
 export function validateLocalOutputDir(raw: string): string | null {
   if (typeof raw !== "string" || raw.length === 0) {
     return t("shared.confirmCardOutputDir.enterDownloadDir");
   }
 
-  // 74 行：path.trim() == path
+  // path.trim() == path
   if (raw.trim() !== raw) {
     return t("shared.confirmCardOutputDir.noLeadingTrailingSpaces");
   }
 
-  // 75 行：path.len() <= 1024（UTF-8 字节数）
+  // path.len() <= 1024（UTF-8 字节数）
   const byteLen = new TextEncoder().encode(raw).length;
   if (byteLen > 1024) {
     return t("shared.confirmCardOutputDir.dirTooLong");
   }
 
-  // 70-73 行：长度 ≥ 3，首字符 ASCII 字母，次字符 ':'，第三字符 '\' 或 '/'
-  if (raw.length < 3 || !/^[A-Za-z]:[\\/]/.test(raw)) {
+  // Windows drive-letter root OR safe Unix absolute path
+  const isWindowsRoot = raw.length >= 3 && /^[A-Za-z]:[\\/]/.test(raw);
+  const isUnixRoot = isValidUnixOutputDir(raw);
+  if (!isWindowsRoot && !isUnixRoot) {
     return t("shared.confirmCardOutputDir.localDrivePathOnly");
   }
 
-  // 76 行：!path.chars().any(char::is_control)
+  // !path.chars().any(char::is_control)
   if (/[\u0000-\u001f\u007f-\u009f]/.test(raw)) {
     return t("shared.confirmCardOutputDir.noControlChars");
   }
 
-  // 77-79 行：!path.split(['\\', '/']).any(|segment| segment == "." || segment == "..")
+  // !path.split(['\\', '/']).any(|segment| segment == "." || segment == "..")
   const segments = raw.split(/[\\/]/);
   for (const seg of segments) {
     if (seg === "." || seg === "..") {
@@ -89,7 +119,8 @@ export function projectOutputDirRow(
   snapshot: unknown,
   chosen: string | null,
 ): OutputDirRow {
-  const editable = isCreateTaskSnapshot(snapshot);
+  const isLocalExport = isLocalExportSnapshot(snapshot);
+  const editable = isEditableOutputDirSnapshot(snapshot);
 
   let dir: string | null = null;
   if (chosen !== null) {
@@ -116,7 +147,7 @@ export function projectOutputDirRow(
     }
   }
 
-  const approveBlocked = editable && dir === null;
+  const approveBlocked = editable && !isLocalExport && dir === null;
   const hint = approveBlocked ? t("shared.confirmCardOutputDir.selectDirFirstHint") : null;
 
   return {
@@ -136,7 +167,7 @@ export function approveOutputDirArg(
   snapshot: unknown,
   chosen: string | null,
 ): string | undefined {
-  if (!isCreateTaskSnapshot(snapshot)) {
+  if (!isEditableOutputDirSnapshot(snapshot)) {
     return undefined;
   }
   if (chosen === null) {

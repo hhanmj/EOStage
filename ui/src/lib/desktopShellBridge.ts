@@ -2049,12 +2049,22 @@ export interface LocalPmTilesInfo {
   bytes: number;
 }
 
+export interface RuntimeComponentCancelResult {
+  ok: boolean;
+  cancelled: boolean;
+  cancelled_count: number;
+  component_id: string | null;
+}
+
 export type DesktopApplicationBridge = {
   getRuntimeComponents?(): Promise<RuntimeComponentsReport>;
   fetchExtensionRegistry?(registryUrl?: string): Promise<ExtensionRegistryReport>;
   installRuntimeComponent?(
     request: RuntimeComponentInstallRequest,
   ): Promise<RuntimeComponentInstallResult>;
+  cancelRuntimeComponentInstall?(
+    componentId?: string,
+  ): Promise<RuntimeComponentCancelResult>;
   uninstallRuntimeComponent?(
     componentId: string,
   ): Promise<RuntimeComponentUninstallResult>;
@@ -2084,7 +2094,7 @@ export type DesktopApplicationBridge = {
   deleteCustomSkill?(skillId: string): Promise<any>;
   installCustomSkillFromUrl?(url: string, fallbackName?: string | null): Promise<any>;
   installCustomSkillFromFolder?(folderPath: string): Promise<any>;
-  getUsageStatistics?(): Promise<any>;
+  getUsageStatistics?(timeWindow?: string): Promise<any>;
   gisRasterInspect?(request: any): Promise<any>;
   gisRasterProbeSource?(request: { source: string }): Promise<any>;
   gisRasterPixelProbe?(request: { source: string; lon: number; lat: number }): Promise<any>;

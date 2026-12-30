@@ -59,6 +59,19 @@ export interface CodeRunnerGetScriptResponse {
   artifact: ExecutableScriptArtifact; code: string; revisions: ScriptRevisionSnapshot[];
 }
 
+export interface CodeRunnerRegisterScriptRequest {
+  workspace_id: string;
+  script_id?: string | null;
+  title: string;
+  session_id?: string | null;
+  target: ScriptComputeTarget;
+  script_rel_path: string;
+  code: string;
+  parameters?: ScriptParameterBinding[];
+  timeout_sec?: number | null;
+  truncated?: boolean;
+}
+
 export interface CodeRunnerInspectResponse {
   findings: CodeRunnerReviewFinding[]; blocked_reasons: string[]; approval_id?: string | null;
 }
@@ -85,6 +98,8 @@ export interface CodeRunnerStatusEvent {
 
 export interface CodeRunnerArtifactUpdatedEvent {
   run_id: string; script_id: string; source_kind: "geo_compute" | "gee_cloud";
+  workspace_id?: string | null;
+  artifact?: ExecutableScriptArtifact | null;
   layer_records?: Array<Record<string, unknown>>;
   files?: Array<{ rel_path: string; kind?: string; title?: string }>;
   lineage_entry_id: string;
@@ -98,6 +113,25 @@ export interface CodeRunnerFixContext {
 
 function sanitizeSegment(raw: string): string {
   return raw.trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "default";
+}
+
+/**
+ * Returns the CloudGee registration bbox: preserves an explicit finite WGS84 bbox,
+ * or returns `[0, 0, 0, 0]` sentinel when omitted so backend `run_in_background`
+ * falls back to `workspace_spatial_contexts` (`ctx.aoi`) instead of running planet-wide.
+ */
+export function resolveCloudGeeRegistrationBbox(
+  bbox?: [number, number, number, number] | null,
+): [number, number, number, number] {
+  if (
+    Array.isArray(bbox) &&
+    bbox.length === 4 &&
+    bbox.every((v) => typeof v === "number" && Number.isFinite(v)) &&
+    (bbox[0] !== 0 || bbox[1] !== 0 || bbox[2] !== 0 || bbox[3] !== 0)
+  ) {
+    return [bbox[0], bbox[1], bbox[2], bbox[3]];
+  }
+  return [0, 0, 0, 0];
 }
 
 /** Deterministic MapLayerRegistry ID; strictly prevents `geo_compute` from using `gee:` prefix. */

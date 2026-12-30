@@ -2,7 +2,37 @@ import React from "react";
 import { cn } from "@/lib/utils";
 import { segmentGraphemes, splitFilenameMiddle } from "@/lib/filenameTruncate";
 
-const FILE_EXTENSION_RE = /\.[A-Za-z0-9]{1,10}(?:\.[A-Za-z0-9]{1,6})?$/;
+const FILE_EXTENSION_RE =
+  /(?:\.geo\.[A-Za-z0-9_]{1,12}\.tiff?|\.cog\.tiff?|\.SAFE\.zip|\.tar\.(?:gz|bz2|xz|zst)|\.(?:tif|tiff|nc|h5|json|csv|xml)\.gz|\.v\d+\.\d+|\.[A-Za-z0-9]{1,10})$/i;
+
+function splitAtCleanBoundary(
+  chars: string[],
+  splitAt: number,
+  allowGrowTail: boolean
+): [string, string] {
+  let idx = splitAt;
+  // Never leave leading whitespace on `tail`.
+  while (idx < chars.length - 1 && /\s/.test(chars[idx]!)) {
+    idx += 1;
+  }
+  if (allowGrowTail) {
+    // For extension-preserving splits, avoid trailing whitespace on `head`
+    // without slicing into the pinned extension.
+    while (idx > 2 && (/\s/.test(chars[idx - 1]!) || /\s/.test(chars[idx]!))) {
+      idx -= 1;
+    }
+  } else if (idx > 2 && /\s/.test(chars[idx - 1]!) && idx < chars.length - 1) {
+    // For non-extension splits, advance one grapheme right so `tail` stays <= suffixLength
+    // while avoiding trailing whitespace on `head`.
+    if (!/\s/.test(chars[idx + 1]!)) {
+      idx += 1;
+    }
+  }
+  if (idx <= 0 || idx >= chars.length || /\s/.test(chars[idx]!)) {
+    return [chars.join(""), ""];
+  }
+  return [chars.slice(0, idx).join(""), chars.slice(idx).join("")];
+}
 
 /**
  * Splits a long filename or identifier into `[head, tail]` so CSS `truncate`
@@ -23,29 +53,19 @@ export function splitMiddleEllipsis(
   const hasExt = Boolean(extMatch && extMatch.index > 0);
   if (hasExt && extMatch) {
     const extLen = segmentGraphemes(extMatch[0]).length;
-    const extraStem = Math.max(4, suffixLength - extLen);
+    const extraStem =
+      extLen >= suffixLength - 2 ? 0 : Math.max(4, suffixLength - extLen);
     const [rawHead, rawTail] = splitFilenameMiddle(value, extraStem);
     if (rawTail) {
-      const trimmedTail = rawTail.replace(/^\s+/, "");
-      if (trimmedTail && trimmedTail.length < rawTail.length) {
-        const shift = rawTail.length - trimmedTail.length;
-        return [value.slice(0, rawHead.length + shift), trimmedTail];
-      }
-      return [rawHead, rawTail];
+      const headLen = segmentGraphemes(rawHead).length;
+      return splitAtCleanBoundary(chars, headLen, true);
     }
   }
   const clampedTail = Math.min(suffixLength, Math.floor(chars.length * 0.45));
   if (clampedTail <= 0 || clampedTail >= chars.length) {
     return [value, ""];
   }
-  let splitAt = chars.length - clampedTail;
-  while (splitAt < chars.length - 1 && /\s/.test(chars[splitAt]!)) {
-    splitAt += 1;
-  }
-  if (splitAt >= chars.length) {
-    return [value, ""];
-  }
-  return [chars.slice(0, splitAt).join(""), chars.slice(splitAt).join("")];
+  return splitAtCleanBoundary(chars, chars.length - clampedTail, false);
 }
 
 export interface MiddleTruncateTextProps {

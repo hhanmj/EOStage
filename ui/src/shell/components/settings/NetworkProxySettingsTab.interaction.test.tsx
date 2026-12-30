@@ -149,7 +149,7 @@ test("per-channel routing renders all 10 unified channels with subtitles, inline
     assert.match(view.getByTestId("network-channel-effective-gee").textContent || "", /系统代理/);
     assert.match(view.getByTestId("network-channel-effective-public_data").textContent || "", /系统代理/);
     assert.match(view.getByTestId("network-channel-effective-earthdata").textContent || "", /直连/);
-    assert.match(view.getByTestId("network-channel-effective-comet_licsar").textContent || "", /直连/);
+    assert.match(view.getByTestId("network-channel-effective-comet_licsar").textContent || "", /系统代理/);
   });
 
   // External portal link on channel row opens official site cleanly
@@ -203,7 +203,7 @@ test("per-channel routing renders all 10 unified channels with subtitles, inline
     assert.equal(overrides.gee, "system");
     assert.equal(overrides.bhoonidhi, "system");
     assert.equal(overrides.earthdata, "follow_global");
-    assert.equal(overrides.comet_licsar, "follow_global");
+    assert.equal(overrides.comet_licsar, "system");
     assert.equal(savedPayloads[2]!.global_mode, "direct");
   });
 });
@@ -535,5 +535,25 @@ test("three one-click scene presets switch all 10 channels cleanly while preserv
     assert.match(view.getByTestId("network-channel-effective-bhoonidhi").textContent || "", /系统代理/);
     assert.match(view.getByTestId("network-channel-effective-public_data").textContent || "", /系统代理/);
     assert.match(view.getByTestId("network-channel-effective-cdse").textContent || "", /直连/);
+  });
+});
+
+test("fresh clean profile shows COMET-LiCSAR as system proxy with smart_split preset active", async () => {
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      getNetworkSettings: async () => ({
+        ...directSettings,
+        global_mode: "direct",
+      }),
+      saveNetworkSettings: async (settings: Record<string, unknown>) => settings,
+    },
+  } as unknown as DesktopShellBridge);
+
+  const view = render(<ProxiedNetworkProxySettingsTab />);
+  await waitFor(() => {
+    assert.equal(view.getByTestId("network-preset-smart_split").getAttribute("aria-pressed"), "true");
+    assert.match(view.getByTestId("network-channel-select-comet_licsar").textContent || "", /系统代理/);
+    assert.match(view.getByTestId("network-channel-effective-comet_licsar").textContent || "", /当前生效：系统代理/);
   });
 });

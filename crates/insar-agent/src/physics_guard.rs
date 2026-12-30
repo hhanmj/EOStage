@@ -569,6 +569,21 @@ pub fn evaluate_preflight(ctx: &PhysicsPreflightContext) -> PhysicsGuardReport {
     PhysicsGuardReport::from_findings(findings)
 }
 
+/// Evaluates deterministic SAR metadata guardrails (`PHY-SAR-001..005`),
+/// including TOPS burst synchronization (`|delta_t| >= 5.0 ms`) and wrapped
+/// phase triplet closure (`median > 0.50 rad` with `valid_pixels > 100`).
+pub fn evaluate_sar_preflight_metrics(
+    sar_scenes: &[SarSceneMeta],
+    sar_interferometric_or_los_stack: bool,
+) -> PhysicsGuardReport {
+    let ctx = PhysicsPreflightContext {
+        sar_scenes: sar_scenes.to_vec(),
+        sar_interferometric_or_los_stack,
+        ..PhysicsPreflightContext::default()
+    };
+    evaluate_preflight(&ctx)
+}
+
 /// Evaluates post-flight artifact health summaries and physical invariants.
 pub fn evaluate_postflight(artifacts: &[PostflightArtifactContext]) -> PhysicsGuardReport {
     let mut findings = Vec::new();
@@ -2632,5 +2647,60 @@ area_m2, _ = geod.geometry_area_perimeter(poly)
             clean_post.passed && clean_post.findings.is_empty(),
             "{clean_post:?}"
         );
+    }
+
+    #[test]
+    fn phy_sar_005_enforces_exact_5ms_burst_sync_and_100px_closure_guard() {
+        let pass_sync = evaluate_sar_preflight_metrics(
+            &[SarSceneMeta {
+                scene_id: "PAIR_4_99MS".into(),
+                burst_start_delta_ms: Some(4.99),
+                ..Default::default()
+            }],
+            true,
+        );
+        assert!(pass_sync.passed && pass_sync.findings.is_empty());
+
+        let block_sync = evaluate_sar_preflight_metrics(
+            &[SarSceneMeta {
+                scene_id: "PAIR_5_00MS".into(),
+                burst_start_delta_ms: Some(-5.0),
+                ..Default::default()
+            }],
+            true,
+        );
+        assert!(!block_sync.passed);
+        assert!(block_sync
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Block));
+
+        // Exactly 100 valid pixels must NOT trigger phase closure warning (strictly > 100 required).
+        let guarded_closure = evaluate_sar_preflight_metrics(
+            &[SarSceneMeta {
+                scene_id: "TRIPLET_100PX".into(),
+                phase_closure_median_rad: Some(1.25),
+                phase_closure_valid_pixels: Some(100),
+                ..Default::default()
+            }],
+            true,
+        );
+        assert!(guarded_closure.passed && guarded_closure.findings.is_empty());
+
+        // 101 valid pixels with > 0.50 rad closure triggers PHY-SAR-005 warning.
+        let warned_closure = evaluate_sar_preflight_metrics(
+            &[SarSceneMeta {
+                scene_id: "TRIPLET_101PX".into(),
+                phase_closure_median_rad: Some(0.62),
+                phase_closure_valid_pixels: Some(101),
+                ..Default::default()
+            }],
+            true,
+        );
+        assert!(warned_closure.passed && warned_closure.has_warnings());
+        assert!(warned_closure
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "PHY-SAR-005" && f.severity == GuardrailSeverity::Warn));
     }
 }

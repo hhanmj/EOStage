@@ -11,6 +11,7 @@ import {
   getAccountStateLabel,
   filterRenderedAccounts,
   getTaskRunningLabel,
+  isDemTaskConvertingPhase,
 } from "./accountLogic.ts";
 import {
   INPLACE_LOGIN_HINT_KEY,
@@ -23,7 +24,7 @@ const INPLACE_LOGIN_SUCCESS_CONTINUE = translate("zh-CN", INPLACE_LOGIN_SUCCESS_
 import type { AccountId } from "./types.ts";
 
 describe("工作台调试 核心业务行为契约与自检", () => {
-  it("网络默认模式必须为智能分流（全局直连，GEE / GEM-15、ISRO Bhoonidhi 与公开科研数据仓默认走系统代理）", () => {
+  it("网络默认模式必须为智能分流（全局直连，GEE / GEM-15、ISRO Bhoonidhi、公开科研数据仓与 COMET-LiCSAR 默认走系统代理）", () => {
     assert.equal(DEFAULT_GLOBAL_PROXY_MODE, "direct", "全局网络默认必须为直连 direct");
     const defaults = getDefaultNetworkProxySettings();
     assert.equal(defaults.global_mode, "direct");
@@ -42,6 +43,11 @@ describe("工作台调试 核心业务行为契约与自检", () => {
       "system",
       "公开科研数据仓 (GitHub / HuggingFace) 默认必须为系统代理例外"
     );
+    assert.equal(
+      defaults.source_overrides["comet_licsar"],
+      "system",
+      "COMET-LiCSAR 默认必须为系统代理例外"
+    );
     for (const directChannel of [
       "earthdata",
       "cdse",
@@ -49,7 +55,6 @@ describe("工作台调试 核心业务行为契约与自检", () => {
       "dem",
       "gacos",
       "mpc",
-      "comet_licsar",
     ]) {
       assert.equal(
         defaults.source_overrides[directChannel],
@@ -135,9 +140,76 @@ describe("工作台调试 核心业务行为契约与自检", () => {
     }
   });
 
-  it("DEM 转换任务运行态必须显示「转换中」而非「下载中」", () => {
+  it("DEM 转换任务运行态按真实阶段显示「下载中」或「转换中」", () => {
     assert.equal(getTaskRunningLabel("dem_convert"), "转换中");
+    assert.equal(getTaskRunningLabel("dem_convert", true), "转换中");
+    assert.equal(getTaskRunningLabel("dem_convert", false), "下载中");
     assert.equal(getTaskRunningLabel("scene_download"), "下载中");
     assert.equal(getTaskRunningLabel(), "下载中");
+
+    // Active HTTP tile download for online DEM must stay in "下载中"
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        done_bytes: 5_000_000,
+        total_bytes: 20_000_000,
+        bytes_per_second: 1_200_000,
+      }),
+      false,
+    );
+    // Explicit backend active_progress.post_processing gate
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        done_bytes: 5_000_000,
+        total_bytes: 20_000_000,
+        active_progress: { without_progress: 0, transferring: 1, idle: 0, waiting: 0, post_processing: false },
+      }),
+      false,
+    );
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        done_bytes: 20_000_000,
+        total_bytes: 20_000_000,
+        active_progress: { without_progress: 0, transferring: 0, idle: 1, waiting: 0, post_processing: true },
+      }),
+      true,
+    );
+    // Pure local DEM convert always shows "转换中"
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        approved_worker_operation: "dem_convert",
+        done_bytes: 0,
+      }),
+      true,
+    );
+    // Raw-only online DEM never enters "转换中"
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        dem_convert_enabled: false,
+        done_bytes: 10_000_000,
+        total_bytes: 10_000_000,
+      }),
+      false,
+    );
+    // Fallback when bytes finished & speed dropped to 0
+    assert.equal(
+      isDemTaskConvertingPhase({
+        status: "running",
+        category: "dem_convert",
+        done_bytes: 10_000_000,
+        total_bytes: 10_000_000,
+        bytes_per_second: 0,
+      }),
+      true,
+    );
   });
 });

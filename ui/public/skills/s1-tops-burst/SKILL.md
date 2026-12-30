@@ -17,6 +17,12 @@ Standard Sentinel-1 SLC frames span $250\text{ km} \times 170\text{ km}$ (~4.5 G
 1. Specify working AOI, date window, flight direction (`ASCENDING` / `DESCENDING`), and relative orbit (`Path`).
 2. Group candidate bursts by `(relative_orbit, subswath, burst_index)` to verify multi-epoch temporal completeness before queueing downloads.
 
+## Known Limitations
+
+- Enhanced Spectral Diversity (ESD) azimuth coregistration requires at least two contiguous bursts with overlap; single-burst stacks rely solely on geometric orbit coregistration and can retain residual azimuth phase ramps.
+- Burst boundaries and subswath seamlines can cut directly across a target landslide or fault, requiring adjacent bursts or multi-subswath merging.
+- Mixing different relative orbits (Paths), look directions, or polarizations breaks coherent TOPS burst interferometry.
+
 ## Boundaries
 
 - **Auth prerequisites**: Searching and downloading bursts requires Copernicus CDSE or ASF Earthdata credentials; extracting bursts from already local SLC products needs none.

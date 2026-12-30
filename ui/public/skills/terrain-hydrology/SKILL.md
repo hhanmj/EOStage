@@ -144,6 +144,12 @@ large DEMs (no explicit fill needed — least-cost routing).
 - **Deliverables:** conditioned DEM, derivatives and hydrologic products, parameter and threshold record, CRS and vertical datum, QA maps, validation metrics, and limitations.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) before applying tool algorithms or product rules and record the checked date.
 
+## Known Limitations
+
+- Computing slope, aspect, or curvature on unprojected geographic degree grids (`EPSG:4326`) without z-factor conversion or reprojection produces physically invalid gradients.
+- Global 30 m radar/optical DEMs (SRTM, COP30, AW3D30) are Digital Surface Models (DSMs) containing forest canopy and building heights that distort low-relief drainage routing and viewsheds unless bare-earth DTM/FABDEM is used.
+- D8 single-flow routing forces flow into cardinal/diagonal directions and can artificially channelize flat floodplains or braided rivers compared to MFD algorithms.
+
 ## Boundaries
 
 - **Auth prerequisites**: No credentials are required; DEM terrain and drainage analysis runs locally with the bundled GIS runtime.

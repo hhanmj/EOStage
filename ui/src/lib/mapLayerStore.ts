@@ -363,10 +363,15 @@ function invalidateCloudSnapshotCache(workspaceIds: MapWorkspaceId[]): void {
  * two views can never drift apart.
  */
 function mirrorSwipeToRegistry(workspaceId: MapWorkspaceId, swipe: MapSwipeState): void {
+  const regLayersById = selectRegistryBucket(getMapLayerRegistrySnapshot(), workspaceId).layersById;
   const toRegistrySlot = (id: string | null): string | null => {
-    if (!id || !id.startsWith(GEE_LAYER_ID_PREFIX)) return null;
-    const bare = id.slice(GEE_LAYER_ID_PREFIX.length);
-    return bare.length > 0 ? bare : null;
+    if (!id) return null;
+    if (id.startsWith(GEE_LAYER_ID_PREFIX)) {
+      const bare = id.slice(GEE_LAYER_ID_PREFIX.length);
+      return bare.length > 0 ? bare : null;
+    }
+    if (regLayersById[id]) return id;
+    return null;
   };
   const left = toRegistrySlot(swipe.leftLayerId);
   const right = toRegistrySlot(swipe.rightLayerId);
@@ -379,24 +384,57 @@ function mirrorSwipeToRegistry(workspaceId: MapWorkspaceId, swipe: MapSwipeState
 }
 
 /**
+ * Maps a bare registry swipe slot ID to the canonical ID used in `workspace.swipe`:
+ * store-backed / legacy cloud facade / `gee_cloud` layers keep the `gee:<id>` shell,
+ * while registry-native non-GEE layers (e.g. `geo_compute`, `local_file`, `insar_deck`)
+ * keep their canonical bare registry key.
+ */
+function resolveStoreSwipeSlotFromRegistry(
+  regSlotId: string | null,
+  regLayersById: Record<string, RegistryMapLayerRecord>,
+  storeLayersById: Record<string, MapLayerRecord>,
+): string | null {
+  if (!regSlotId) return null;
+  const prefixed = mapLayerIdFromCloudId(regSlotId);
+  if (prefixed && storeLayersById[prefixed]) return prefixed;
+  const regRec = regLayersById[regSlotId];
+  if (regRec && !isLegacyCloudFacadeRecord(regRec) && regRec.sourceKind !== "gee_cloud") {
+    return regSlotId;
+  }
+  return prefixed;
+}
+
+/**
  * Derives the latest swipe baseline from MapLayerRegistry when the registry
- * holds an active or partially assigned cloud swipe state (e.g. immediately
+ * holds an active or partially assigned cloud/registry swipe state (e.g. immediately
  * after `migrateWorkspaceCloudLayers`), falling back to `currentSwipe` for
- * non-cloud swipe pairs.
+ * store-only swipe pairs.
  */
 function resolveSwipeMergeBaseline(
   workspaceId: MapWorkspaceId,
   currentSwipe: MapSwipeState,
+  storeLayersById: Record<string, MapLayerRecord> = {},
 ): MapSwipeState {
-  const regSwipe = selectRegistryBucket(getMapLayerRegistrySnapshot(), workspaceId).swipe;
+  const regBucket = selectRegistryBucket(getMapLayerRegistrySnapshot(), workspaceId);
+  const regSwipe = regBucket.swipe;
   const hasRegistrySwipe = Boolean(
     regSwipe.enabled || regSwipe.leftLayerId || regSwipe.rightLayerId,
   );
   if (!hasRegistrySwipe) return currentSwipe;
+  const leftLayerId =
+    resolveStoreSwipeSlotFromRegistry(regSwipe.leftLayerId, regBucket.layersById, storeLayersById) ??
+    (currentSwipe.leftLayerId && !currentSwipe.leftLayerId.startsWith(GEE_LAYER_ID_PREFIX)
+      ? currentSwipe.leftLayerId
+      : null);
+  const rightLayerId =
+    resolveStoreSwipeSlotFromRegistry(regSwipe.rightLayerId, regBucket.layersById, storeLayersById) ??
+    (currentSwipe.rightLayerId && !currentSwipe.rightLayerId.startsWith(GEE_LAYER_ID_PREFIX)
+      ? currentSwipe.rightLayerId
+      : null);
   return {
-    enabled: regSwipe.enabled,
-    leftLayerId: mapLayerIdFromCloudId(regSwipe.leftLayerId),
-    rightLayerId: mapLayerIdFromCloudId(regSwipe.rightLayerId),
+    enabled: Boolean(leftLayerId && rightLayerId && leftLayerId !== rightLayerId) || regSwipe.enabled,
+    leftLayerId,
+    rightLayerId,
     positionPct: regSwipe.positionPct,
   };
 }
@@ -1146,7 +1184,7 @@ export function setSwipePosition(workspaceId: MapWorkspaceId, positionPct: numbe
   const clamped = clamp(positionPct, 2, 98);
   runRegistryBatch(() => {
     const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
-    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe);
+    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe, current.layersById);
     if (baseSwipe.positionPct === clamped && sameMapSwipe(current.swipe, baseSwipe)) return;
     const nextSwipe = { ...baseSwipe, positionPct: clamped };
     mirrorSwipeToRegistry(workspaceId, nextSwipe);
@@ -1159,7 +1197,7 @@ export function setSwipePosition(workspaceId: MapWorkspaceId, positionPct: numbe
 export function clearSwipe(workspaceId: MapWorkspaceId): void {
   runRegistryBatch(() => {
     const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
-    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe);
+    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe, current.layersById);
     if (
       !baseSwipe.enabled &&
       baseSwipe.leftLayerId === null &&
@@ -1406,7 +1444,7 @@ export function setWorkspaceCloudSwipeState(
 ): void {
   runRegistryBatch(() => {
     const current = storeSnapshot.workspaces[workspaceId] ?? createEmptyWorkspace(workspaceId);
-    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe);
+    const baseSwipe = resolveSwipeMergeBaseline(workspaceId, current.swipe, current.layersById);
     const regSnap = getMapLayerRegistrySnapshot();
     const rasterCloudSlots = selectRegistryOrderedLayers(regSnap, workspaceId)
       .filter(

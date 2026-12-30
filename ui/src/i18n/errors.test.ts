@@ -108,6 +108,10 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     BOUNDARY_PROVIDER_CONFIGURATION_INVALID,
     V3_STORE_SCHEMA_NEWER,
     STORE_SCHEMA_NEWER,
+    LICSAR_JASMIN_UNAVAILABLE,
+    LICSAR_UPSTREAM_NOT_FOUND,
+    LICSAR_UPSTREAM_TIMEOUT,
+    LICSAR_TRACK_DISCOVERY_FAILED,
     ...bridge
   } = zh.bridge;
   assert.deepEqual(bridge, fixture.bridge);
@@ -123,8 +127,13 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.ok(BOUNDARY_PROVIDER_CONFIGURATION_INVALID.trim().length > 0);
   assert.ok(V3_STORE_SCHEMA_NEWER.trim().length > 0);
   assert.equal(STORE_SCHEMA_NEWER, V3_STORE_SCHEMA_NEWER);
+  assert.ok(LICSAR_JASMIN_UNAVAILABLE.includes("COMET-LiCSAR"));
+  assert.ok(LICSAR_UPSTREAM_NOT_FOUND.includes("COMET-LiCSAR"));
+  assert.ok(!LICSAR_UPSTREAM_NOT_FOUND.includes("代理"));
+  assert.ok(LICSAR_UPSTREAM_TIMEOUT.includes("COMET-LiCSAR"));
+  assert.ok(LICSAR_TRACK_DISCOVERY_FAILED.includes("CMR"));
   assert.equal(Object.keys(zh.explanations).length, 47);
-  assert.equal(Object.keys(zh.bridge).length, 269);
+  assert.equal(Object.keys(zh.bridge).length, 273);
 });
 
 test("zh-CN explainErrorCode, formatErrorWithCode and explainActionError match previous output for every code", () => {
