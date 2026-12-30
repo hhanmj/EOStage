@@ -4042,6 +4042,7 @@ export function clearLastKnownNetworkSettingsForTests(): void {
 
 function rememberNetworkSettings(settings: NetworkSettings): NetworkSettings {
   lastKnownNetworkSettings = settings;
+  rememberUnixStandaloneDemBaseDir(settings.cache_dir, true);
   for (const listener of networkSettingsListeners) {
     try {
       listener(settings);
@@ -4100,7 +4101,6 @@ export async function saveNetworkSettings(
     const result = await route(cleanSettings);
     if ("ok" in result && result.ok === false) return applicationError(result);
     const saved = result as DesktopNetworkSettings;
-    rememberUnixStandaloneDemBaseDir(saved.cache_dir, true);
     return rememberNetworkSettings({ ok: true, ...cleanSettings, ...saved });
   }
   if (hasBridge()) {

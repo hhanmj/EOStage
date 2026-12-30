@@ -942,7 +942,7 @@ fn apply_compute_sanitized_env(
     crate::local_file_actions::scrub_linux_appimage_env(cmd);
     if let Some(prefix) = &env_info.env_prefix {
         if env_info.kind == "conda" || env_info.kind == "pixi" {
-            cmd.env("CONDA_PREFIX", prefix);
+            cmd.env("CONDA_PREFIX", canonicalize_path_lossy(prefix));
         }
     }
     // Redirect home/cache directories into scratch so scripts never read real user profiles.
@@ -2016,15 +2016,17 @@ impl LocalHostTarget {
             req.network_policy,
             &py_args,
         )?;
-        cmd.current_dir(&working_dir)
+        let working_dir_canon = canonicalize_path_lossy(&working_dir);
+        let outputs_dir_canon = canonicalize_path_lossy(&outputs_dir);
+        cmd.current_dir(&working_dir_canon)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         apply_compute_sanitized_env(
             &mut cmd,
             chosen,
-            &working_dir,
-            &outputs_dir,
+            &working_dir_canon,
+            &outputs_dir_canon,
             &mounts_json,
             &allowed_read_roots_json,
             &forbidden_json,
@@ -4129,5 +4131,100 @@ conda_env = "insar-mintpy"
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executes_script_in_symlinked_workspace_writing_relative_and_outputs_dir_files() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-compute-local-symws-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let app_data = root.join("app_data");
+        let real_ws = root.join("real_ws");
+        let sym_ws = root.join("sym_ws");
+        let mount = root.join("raw_mount");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(real_ws.join("scripts")).unwrap();
+        fs::create_dir_all(real_ws.join("scratch/outputs")).unwrap();
+        fs::create_dir_all(&mount).unwrap();
+        std::os::unix::fs::symlink(&real_ws, &sym_ws).unwrap();
+
+        let policy = WorkspacePathPolicy::from_workspace_root(sym_ws.clone(), vec![mount.clone()]);
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let mounts = vec![MountBinding {
+            alias: "raw".to_owned(),
+            uri: DataURI::File { path: mount },
+            read_only: true,
+        }];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let script = r#"import json, os
+with open("rel_note.txt", "w", encoding="utf-8") as fh:
+    fh.write("relative-ok")
+out_path = os.path.join(os.environ["EOSTAGE_OUTPUTS_DIR"], "out_summary.json")
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump({"ok": True}, fh)
+print(json.dumps({
+    "cwd": os.getcwd(),
+    "scratch": os.environ["EOSTAGE_WORKSPACE_SCRATCH"],
+    "outputs": os.environ["EOSTAGE_OUTPUTS_DIR"],
+    "home": os.environ["HOME"],
+    "tmpdir": os.environ["TMPDIR"],
+}))
+"#;
+
+        let res = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &mounts,
+            &GeoComputeInput {
+                workspace_id: "ws-sym-test".into(),
+                script_rel_path: "scripts/sym_check.py".into(),
+                script_content: Some(script.into()),
+                env_name: None,
+                args: vec![],
+                input_mounts: vec!["raw".into()],
+                timeout_sec: 30,
+                auto_inspect: false,
+                allow_constant_mask: false,
+                readonly_verify: false,
+                target: None,
+            },
+            Some("sess-sym"),
+            &cancel,
+        )
+        .expect("symlinked workspace execution succeeds");
+
+        assert_eq!(
+            res.status,
+            GeoComputeStatus::Succeeded,
+            "stderr={}",
+            res.logs.stderr
+        );
+        let parsed: Value = serde_json::from_str(res.logs.stdout.trim()).unwrap();
+        let expected_scratch = canonicalize_path_lossy(&real_ws.join("scratch"))
+            .to_string_lossy()
+            .into_owned();
+        let expected_outputs = canonicalize_path_lossy(&real_ws.join("scratch/outputs"))
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(parsed["scratch"], json!(expected_scratch));
+        assert_eq!(parsed["outputs"], json!(expected_outputs));
+        assert_eq!(parsed["home"], json!(expected_scratch));
+        assert_eq!(parsed["tmpdir"], json!(expected_scratch));
+        assert_eq!(parsed["cwd"], json!(expected_scratch));
+        assert_eq!(
+            fs::read_to_string(real_ws.join("scratch/rel_note.txt")).unwrap(),
+            "relative-ok"
+        );
+        assert!(real_ws.join("scratch/outputs/out_summary.json").is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
