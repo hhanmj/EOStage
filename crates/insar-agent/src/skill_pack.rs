@@ -758,7 +758,7 @@ pub fn read_allowlisted_file_strict(
 
 /// Low-level strict confined file reader for a validated pack-relative path
 /// with exact expected size verification, component-by-component symlink
-/// rejection, and canonical root containment.
+/// rejection, post-open ancestor/inode TOCTOU checks, and canonical root containment.
 pub fn read_confined_pack_file_strict(
     pack_root: &Path,
     rel_path: &str,
@@ -771,6 +771,74 @@ pub fn read_confined_pack_file_strict(
         )));
     }
 
+    let (cursor, pre_leaf_meta) = walk_confined_pack_file(pack_root, rel_path)?;
+
+    let file = OpenOptions::new().read(true).open(&cursor).map_err(|e| {
+        SkillPackError::Io(format!("failed to open allowlisted file '{rel_path}': {e}"))
+    })?;
+    let opened_meta = file.metadata().map_err(|e| {
+        SkillPackError::Io(format!(
+            "failed to read metadata for allowlisted file '{rel_path}': {e}"
+        ))
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(SkillPackError::NotARegularFile {
+            path: rel_path.to_owned(),
+        });
+    }
+    if opened_meta.len() != expected_size {
+        return Err(SkillPackError::FileSizeMismatch {
+            path: rel_path.to_owned(),
+            expected: expected_size,
+            actual: opened_meta.len(),
+        });
+    }
+
+    // Re-walk pack_root and every relative component post-open to catch
+    // intermediate directory or leaf symlink swaps during open().
+    let (_post_cursor, post_leaf_meta) = walk_confined_pack_file(pack_root, rel_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let pre_id = (pre_leaf_meta.dev(), pre_leaf_meta.ino());
+        let opened_id = (opened_meta.dev(), opened_meta.ino());
+        let post_id = (post_leaf_meta.dev(), post_leaf_meta.ino());
+        if pre_id != opened_id || opened_id != post_id {
+            return Err(SkillPackError::SymlinkEscape {
+                path: rel_path.to_owned(),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (&pre_leaf_meta, &post_leaf_meta);
+    }
+
+    // Bounded read: at most expected_size + 1 bytes (and never above MAX_SKILL_PACK_FILE_BYTES + 1).
+    let read_cap = expected_size
+        .min(MAX_SKILL_PACK_FILE_BYTES)
+        .saturating_add(1);
+    let mut buf = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
+    file.take(read_cap).read_to_end(&mut buf).map_err(|e| {
+        SkillPackError::Io(format!("failed to read allowlisted file '{rel_path}': {e}"))
+    })?;
+
+    let actual_size = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+    if actual_size != expected_size {
+        return Err(SkillPackError::FileSizeMismatch {
+            path: rel_path.to_owned(),
+            expected: expected_size,
+            actual: actual_size,
+        });
+    }
+
+    Ok(buf)
+}
+
+fn walk_confined_pack_file(
+    pack_root: &Path,
+    rel_path: &str,
+) -> Result<(PathBuf, fs::Metadata), SkillPackError> {
     let root_meta = fs::symlink_metadata(pack_root).map_err(|e| {
         SkillPackError::Io(format!(
             "failed to stat pack root '{}': {e}",
@@ -798,6 +866,7 @@ pub fn read_confined_pack_file_strict(
 
     let segments: Vec<&str> = rel_path.split('/').collect();
     let mut cursor = canonical_root.clone();
+    let mut leaf_meta = None;
     for (idx, seg) in segments.iter().enumerate() {
         cursor.push(seg);
         let meta = fs::symlink_metadata(&cursor).map_err(|e| {
@@ -815,6 +884,7 @@ pub fn read_confined_pack_file_strict(
                     path: rel_path.to_owned(),
                 });
             }
+            leaf_meta = Some(meta);
         } else if !meta.file_type().is_dir() {
             return Err(SkillPackError::InvalidFilePath {
                 path: rel_path.to_owned(),
@@ -834,51 +904,11 @@ pub fn read_confined_pack_file_strict(
         });
     }
 
-    let file = OpenOptions::new().read(true).open(&cursor).map_err(|e| {
-        SkillPackError::Io(format!("failed to open allowlisted file '{rel_path}': {e}"))
+    let leaf_meta = leaf_meta.ok_or_else(|| SkillPackError::InvalidFilePath {
+        path: rel_path.to_owned(),
+        reason: "empty relative path".to_owned(),
     })?;
-    let opened_meta = file.metadata().map_err(|e| {
-        SkillPackError::Io(format!(
-            "failed to read metadata for allowlisted file '{rel_path}': {e}"
-        ))
-    })?;
-    if !opened_meta.file_type().is_file() {
-        return Err(SkillPackError::NotARegularFile {
-            path: rel_path.to_owned(),
-        });
-    }
-
-    // Re-check symlink_metadata after opening to narrow TOCTOU window.
-    let post_meta = fs::symlink_metadata(&cursor).map_err(|e| {
-        SkillPackError::Io(format!(
-            "failed to re-stat allowlisted file '{rel_path}': {e}"
-        ))
-    })?;
-    if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
-        return Err(SkillPackError::SymlinkEscape {
-            path: rel_path.to_owned(),
-        });
-    }
-
-    // Bounded read: at most expected_size + 1 bytes (and never above MAX_SKILL_PACK_FILE_BYTES + 1).
-    let read_cap = expected_size
-        .min(MAX_SKILL_PACK_FILE_BYTES)
-        .saturating_add(1);
-    let mut buf = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
-    file.take(read_cap).read_to_end(&mut buf).map_err(|e| {
-        SkillPackError::Io(format!("failed to read allowlisted file '{rel_path}': {e}"))
-    })?;
-
-    let actual_size = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-    if actual_size != expected_size {
-        return Err(SkillPackError::FileSizeMismatch {
-            path: rel_path.to_owned(),
-            expected: expected_size,
-            actual: actual_size,
-        });
-    }
-
-    Ok(buf)
+    Ok((cursor, leaf_meta))
 }
 
 /// Compute the deterministic canonical content digest over the normalized
@@ -990,6 +1020,7 @@ impl SkillPackGrantStore {
     /// Load a grant store from disk. Missing files initialize an empty
     /// default-deny store; symlinks, duplicate JSON keys, or corrupt files fail closed.
     pub fn load_from_path(path: &Path) -> Result<Self, SkillPackError> {
+        reject_symlink_parent(path)?;
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
@@ -1062,6 +1093,17 @@ impl SkillPackGrantStore {
             if key != &expected_key {
                 return Err(SkillPackError::GrantStoreInvalid(format!(
                     "grant map key '{key}' does not match expected '{expected_key}'"
+                )));
+            }
+            if parsed.pinned_digests.get(&rec.pack_id) != Some(&rec.canonical_content_digest) {
+                return Err(SkillPackError::GrantStoreInvalid(format!(
+                    "grant record '{key}' is not backed by active pinned_digests entry for '{}'",
+                    rec.pack_id
+                )));
+            }
+            if rec.enabled_for_local_read != rec.user_grant.data_read {
+                return Err(SkillPackError::GrantStoreInvalid(format!(
+                    "grant record '{key}' has inconsistent enabled_for_local_read vs user_grant['data.read']"
                 )));
             }
         }
@@ -1201,6 +1243,7 @@ impl SkillPackGrantStore {
                 user_grant: SkillPackPermissions::deny_all(),
             });
         record.user_grant = record.user_grant.with_capability(capability, allowed);
+        record.enabled_for_local_read = record.user_grant.data_read;
         Ok(record)
     }
 
@@ -1210,12 +1253,16 @@ impl SkillPackGrantStore {
     }
 
     /// Look up raw user grants strictly for `(pack_id, canonical_content_digest)`.
-    /// Returns `SkillPackPermissions::deny_all()` if no grant exists for that exact digest.
+    /// Returns `SkillPackPermissions::deny_all()` unless `canonical_content_digest`
+    /// matches the active `pinned_digests` entry for `pack_id`.
     pub fn user_grant_for(
         &self,
         pack_id: &str,
         canonical_content_digest: &str,
     ) -> SkillPackPermissions {
+        if self.pinned_digests.get(pack_id).map(String::as_str) != Some(canonical_content_digest) {
+            return SkillPackPermissions::deny_all();
+        }
         let key = Self::grant_key(pack_id, canonical_content_digest);
         self.grants
             .get(&key)
@@ -1269,10 +1316,35 @@ impl SkillPackGrantStore {
 // Shared Crash-Safe Atomic File Write & Duplicate JSON Key Scanner
 // ---------------------------------------------------------------------------
 
+pub(crate) fn reject_symlink_parent(path: &Path) -> Result<(), SkillPackError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            match fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(SkillPackError::SymlinkEscape {
+                            path: parent.display().to_string(),
+                        });
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(SkillPackError::Io(format!(
+                        "failed to stat parent directory '{}': {err}",
+                        parent.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), SkillPackError> {
     let parent = path.parent().ok_or_else(|| {
         SkillPackError::Io(format!("path '{}' has no parent directory", path.display()))
     })?;
+    reject_symlink_parent(path)?;
     if !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent).map_err(|e| {
             SkillPackError::Io(format!(
@@ -1280,6 +1352,7 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), SkillP
                 parent.display()
             ))
         })?;
+        reject_symlink_parent(path)?;
     }
 
     if let Ok(meta) = fs::symlink_metadata(path) {
@@ -1354,22 +1427,7 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), SkillP
 }
 
 fn replace_file_atomic(tmp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
-    match fs::rename(tmp_path, dest_path) {
-        Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            if dest_path.exists() {
-                fs::remove_file(dest_path)?;
-            }
-            fs::rename(tmp_path, dest_path)
-        }
-        Err(err) => Err(err),
-    }
+    fs::rename(tmp_path, dest_path)
 }
 
 /// Fail-closed RFC 8259 JSON duplicate-key scanner (bounded nesting depth 32,
@@ -2112,5 +2170,147 @@ mod tests {
             reject_duplicate_json_keys(json_with_unicode_dup),
             Err(SkillPackError::DuplicateJsonKey(_))
         ));
+    }
+
+    // Regression P1-4: Enforce active pinned_digests backing & enabled_for_local_read sync.
+    #[test]
+    fn grant_store_enforces_active_pin_backing_and_local_read_sync() {
+        let tmp = make_temp_dir("p1_4_grant_pin_sync");
+        let grants_path = tmp.join("grants.json");
+        let pack_id = "eostage.sar.coherence-qa";
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+
+        // 1. Unpinned grant record in grants.json fails closed on load.
+        let unpinned_json = format!(
+            r#"{{
+              "schema_version": 1,
+              "pinned_digests": {{}},
+              "grants": {{
+                "{pack_id}@{digest_a}": {{
+                  "pack_id": "{pack_id}",
+                  "canonical_content_digest": "{digest_a}",
+                  "enabled_for_local_read": true,
+                  "user_grant": {{
+                    "data.read": true,
+                    "task.commit": true,
+                    "script.run": false,
+                    "mcp.tools": true
+                  }}
+                }}
+              }}
+            }}"#
+        );
+        fs::write(&grants_path, unpinned_json).expect("write unpinned grants");
+        assert!(matches!(
+            SkillPackGrantStore::load_from_path(&grants_path),
+            Err(SkillPackError::GrantStoreInvalid(_))
+        ));
+
+        // 2. Grant record pinned to a different digest fails closed on load.
+        let mismatched_pin_json = format!(
+            r#"{{
+              "schema_version": 1,
+              "pinned_digests": {{ "{pack_id}": "{digest_b}" }},
+              "grants": {{
+                "{pack_id}@{digest_a}": {{
+                  "pack_id": "{pack_id}",
+                  "canonical_content_digest": "{digest_a}",
+                  "enabled_for_local_read": true,
+                  "user_grant": {{
+                    "data.read": true,
+                    "task.commit": false,
+                    "script.run": false,
+                    "mcp.tools": false
+                  }}
+                }}
+              }}
+            }}"#
+        );
+        fs::write(&grants_path, mismatched_pin_json).expect("write mismatched pin grants");
+        assert!(matches!(
+            SkillPackGrantStore::load_from_path(&grants_path),
+            Err(SkillPackError::GrantStoreInvalid(_))
+        ));
+
+        // 3. Desynchronized enabled_for_local_read vs user_grant["data.read"] fails closed.
+        let desync_json = format!(
+            r#"{{
+              "schema_version": 1,
+              "pinned_digests": {{ "{pack_id}": "{digest_a}" }},
+              "grants": {{
+                "{pack_id}@{digest_a}": {{
+                  "pack_id": "{pack_id}",
+                  "canonical_content_digest": "{digest_a}",
+                  "enabled_for_local_read": true,
+                  "user_grant": {{
+                    "data.read": false,
+                    "task.commit": false,
+                    "script.run": false,
+                    "mcp.tools": false
+                  }}
+                }}
+              }}
+            }}"#
+        );
+        fs::write(&grants_path, desync_json).expect("write desync grants");
+        assert!(matches!(
+            SkillPackGrantStore::load_from_path(&grants_path),
+            Err(SkillPackError::GrantStoreInvalid(_))
+        ));
+
+        // 4. set_permission keeps enabled_for_local_read strictly synced across toggle & reload,
+        //    and user_grant_for returns deny_all() for any non-pinned digest.
+        let mut store = SkillPackGrantStore::new();
+        let rec_granted = store
+            .set_permission(pack_id, &digest_a, SkillPackCapability::DataRead, true)
+            .expect("grant data.read");
+        assert!(rec_granted.enabled_for_local_read);
+        assert!(rec_granted.user_grant.data_read);
+        assert_eq!(
+            store.user_grant_for(pack_id, &digest_b),
+            SkillPackPermissions::deny_all()
+        );
+        assert!(store.user_grant_for(pack_id, &digest_a).data_read);
+
+        let rec_revoked = store
+            .set_permission(pack_id, &digest_a, SkillPackCapability::DataRead, false)
+            .expect("revoke data.read");
+        assert!(!rec_revoked.enabled_for_local_read);
+        assert!(!rec_revoked.user_grant.data_read);
+        store.save_atomic(&grants_path).expect("save synced store");
+        let reloaded = SkillPackGrantStore::load_from_path(&grants_path).expect("reload synced");
+        assert_eq!(
+            reloaded.user_grant_for(pack_id, &digest_a),
+            SkillPackPermissions::deny_all()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Regression P2-1: Symlinked parent directories rejected for atomic write & grant load.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_parent_directory_for_grant_store_and_atomic_write() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = make_temp_dir("p2_1_symlink_parent");
+        let real_dir = tmp.join("real_dir");
+        let link_dir = tmp.join("link_dir");
+        fs::create_dir_all(&real_dir).expect("create real_dir");
+        symlink(&real_dir, &link_dir).expect("create parent symlink");
+
+        let linked_grants = link_dir.join("grants.json");
+        let store = SkillPackGrantStore::new();
+        assert!(matches!(
+            store.save_atomic(&linked_grants),
+            Err(SkillPackError::SymlinkEscape { .. })
+        ));
+        assert!(matches!(
+            SkillPackGrantStore::load_from_path(&linked_grants),
+            Err(SkillPackError::SymlinkEscape { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

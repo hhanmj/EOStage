@@ -16,8 +16,8 @@ use thiserror::Error;
 
 use crate::semver_gate::{evaluate_host_compatibility, HostCompatibility, SemVer};
 use crate::skill_pack::{
-    reject_duplicate_json_keys, validate_sha256_hex, validate_skill_pack_id, write_bytes_atomic,
-    SkillPackError, SkillPackPermissions,
+    reject_duplicate_json_keys, reject_symlink_parent, validate_sha256_hex, validate_skill_pack_id,
+    write_bytes_atomic, SkillPackError, SkillPackPermissions,
 };
 
 /// Signed artifact type identifier for EOStage skill pack catalogs.
@@ -685,6 +685,7 @@ pub struct SkillCatalogManager {
     config: SkillCatalogConfig,
     resolved: ResolvedSkillCatalog,
     verified_cache_revision: u64,
+    has_verified_local_cache: bool,
     cache_meta: SkillCatalogCacheMetaV1,
 }
 
@@ -702,6 +703,7 @@ impl SkillCatalogManager {
         // floor stays intact even if Tier 1 offline_override is active.
         let verified_cache_attempt =
             load_verified_local_cache(&config, meta.applied_revision, now_utc_secs, verifier);
+        let has_verified_local_cache = verified_cache_attempt.as_ref().is_ok_and(Option::is_some);
         let verified_cache_revision = match &verified_cache_attempt {
             Ok(Some(verified)) => verified.catalog.revision.max(meta.applied_revision),
             Ok(None) => meta.applied_revision,
@@ -725,6 +727,7 @@ impl SkillCatalogManager {
                                 fallback_diagnostics: diagnostics,
                             },
                             verified_cache_revision,
+                            has_verified_local_cache,
                             cache_meta: meta,
                         });
                     }
@@ -750,6 +753,7 @@ impl SkillCatalogManager {
                     fallback_diagnostics: diagnostics,
                 },
                 verified_cache_revision,
+                has_verified_local_cache,
                 cache_meta: meta,
             });
         }
@@ -770,6 +774,7 @@ impl SkillCatalogManager {
                 fallback_diagnostics: diagnostics,
             },
             verified_cache_revision,
+            has_verified_local_cache,
             cache_meta: meta,
         })
     }
@@ -789,6 +794,21 @@ impl SkillCatalogManager {
         self.verified_cache_revision
     }
 
+    /// Re-evaluate whether the active `VerifiedLocalCache` has passed `expires_at`
+    /// at `now_utc_secs` and latch `stale_offline = true` when expired.
+    pub fn refresh_active_expiry_state(&mut self, now_utc_secs: i64) -> bool {
+        if self.resolved.active_tier == CatalogTier::VerifiedLocalCache {
+            let expired =
+                parse_rfc3339_utc_epoch_secs(&self.resolved.catalog.expires_at, "expires_at")
+                    .map(|exp| now_utc_secs > exp)
+                    .unwrap_or(true);
+            if expired {
+                self.resolved.stale_offline = true;
+            }
+        }
+        self.resolved.stale_offline
+    }
+
     /// Process a remote refresh outcome without ever blanking out or mutating
     /// the last known good catalog on failure.
     pub fn apply_refresh(
@@ -801,11 +821,26 @@ impl SkillCatalogManager {
         let current_tier = self.resolved.active_tier;
 
         match input {
-            CatalogRefreshInput::NotModified => CatalogRefreshOutcome::NotModified {
-                revision: current_revision,
-                active_tier: current_tier,
-            },
+            CatalogRefreshInput::NotModified => {
+                self.refresh_active_expiry_state(now_utc_secs);
+                if self.resolved.active_tier == CatalogTier::VerifiedLocalCache
+                    && self.resolved.stale_offline
+                {
+                    let code = "CATALOG_EXPIRED".to_owned();
+                    self.cache_meta.last_error_code = Some(code.clone());
+                    return CatalogRefreshOutcome::KeptCached {
+                        revision: current_revision,
+                        active_tier: current_tier,
+                        reason_code: code,
+                    };
+                }
+                CatalogRefreshOutcome::NotModified {
+                    revision: current_revision,
+                    active_tier: current_tier,
+                }
+            }
             CatalogRefreshInput::TransportFailure { reason_code } => {
+                self.refresh_active_expiry_state(now_utc_secs);
                 self.cache_meta.last_error_code = Some(reason_code.clone());
                 CatalogRefreshOutcome::KeptCached {
                     revision: current_revision,
@@ -830,6 +865,7 @@ impl SkillCatalogManager {
                 ) {
                     Ok(v) => v,
                     Err(err) => {
+                        self.refresh_active_expiry_state(now_utc_secs);
                         let code = err.code().to_owned();
                         self.cache_meta.last_error_code = Some(code.clone());
                         return CatalogRefreshOutcome::KeptCached {
@@ -840,9 +876,12 @@ impl SkillCatalogManager {
                     }
                 };
 
-                // Reject same-revision equivocation when a verified cache file already
-                // exists on disk, while treating byte-identical payloads as NotModified.
-                if self.verified_cache_revision > 0
+                // Reject same-revision equivocation only when a cryptographically
+                // verified local cache is already present on disk. When startup fell
+                // back due to a corrupted/missing cache file or signature, allow a
+                // valid signed same-revision payload to heal the cache cleanly.
+                if self.has_verified_local_cache
+                    && self.verified_cache_revision > 0
                     && verified.catalog.revision == self.verified_cache_revision
                 {
                     if let Ok(Some(existing)) = read_regular_file_bounded(
@@ -850,11 +889,15 @@ impl SkillCatalogManager {
                         MAX_SIGNED_JSON_BYTES,
                     ) {
                         if existing == raw_json {
+                            // `allow_expired_grace = false` above confirmed non-expiry at
+                            // `now_utc_secs` (e.g. after NTP clock recovery).
+                            self.resolved.stale_offline = false;
                             return CatalogRefreshOutcome::NotModified {
                                 revision: current_revision,
                                 active_tier: current_tier,
                             };
                         }
+                        self.refresh_active_expiry_state(now_utc_secs);
                         let code = "CATALOG_REVISION_ROLLBACK".to_owned();
                         self.cache_meta.last_error_code = Some(code.clone());
                         return CatalogRefreshOutcome::KeptCached {
@@ -877,6 +920,7 @@ impl SkillCatalogManager {
                 if let Err(err) =
                     self.commit_verified_cache_to_disk(&raw_json, &raw_sig, &next_meta)
                 {
+                    self.refresh_active_expiry_state(now_utc_secs);
                     let code = err.code().to_owned();
                     self.cache_meta.last_error_code = Some(code.clone());
                     return CatalogRefreshOutcome::KeptCached {
@@ -886,6 +930,7 @@ impl SkillCatalogManager {
                     };
                 }
 
+                self.has_verified_local_cache = true;
                 self.verified_cache_revision = new_revision;
                 self.cache_meta = next_meta;
 
@@ -1043,6 +1088,7 @@ fn read_regular_file_bounded(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, SkillCatalogError> {
+    reject_symlink_parent(path)?;
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1117,10 +1163,10 @@ pub fn parse_rfc3339_utc_epoch_secs(raw: &str, field: &str) -> Result<i64, Skill
         ))
     };
 
-    let bytes = raw.as_bytes();
-    if bytes.len() < 20 {
+    if !raw.is_ascii() || raw.len() < 20 {
         return Err(invalid());
     }
+    let bytes = raw.as_bytes();
     if bytes[4] != b'-'
         || bytes[7] != b'-'
         || !matches!(bytes[10], b'T' | b't')
@@ -1788,5 +1834,277 @@ mod tests {
         assert!(parse_rfc3339_utc_epoch_secs("2025-02-29T00:00:00Z", "t").is_err());
         assert!(parse_rfc3339_utc_epoch_secs("2026-06-01T00:00:00+08:00", "t").is_err());
         assert!(parse_rfc3339_utc_epoch_secs("2026-06-01T25:00:00Z", "t").is_err());
+    }
+
+    // Regression P1-1: Multi-byte UTF-8 at byte index 17..19 never panics and falls through cleanly.
+    #[test]
+    fn non_ascii_timestamp_never_panics_and_offline_override_falls_through() {
+        // Multi-byte UTF-8 codepoint straddling byte index 19 (17='0', 18..20='\u{00E9}', 20='Z').
+        let bad_ts = "2026-06-01T00:00:0\u{00E9}Z";
+        assert!(matches!(
+            parse_rfc3339_utc_epoch_secs(bad_ts, "published_at"),
+            Err(SkillCatalogError::SchemaInvalid(_))
+        ));
+
+        let tmp = make_temp_dir("p1_1_non_ascii_ts");
+        let cache_dir = tmp.join("control-plane");
+        let override_path = tmp.join(OFFLINE_OVERRIDE_FILENAME);
+        let mock = MockKeyedVerifier::new(KEY_ID_PRIMARY);
+        let now_jun = parse_rfc3339_utc_epoch_secs("2026-06-15T00:00:00Z", "now").expect("now_jun");
+
+        let malformed_override = make_catalog(0, bad_ts, "2099-01-01T00:00:00Z", vec![]);
+        fs::write(
+            &override_path,
+            serde_json::to_vec(&malformed_override).expect("ser malformed override"),
+        )
+        .expect("write malformed override");
+
+        let mut config = SkillCatalogConfig::new(cache_dir);
+        config.allow_offline_catalog_override = true;
+        config.offline_override_path = Some(override_path);
+
+        let mgr = SkillCatalogManager::resolve_startup(config, now_jun, &mock)
+            .expect("must not panic and must fall back cleanly");
+        assert_eq!(mgr.active_tier(), CatalogTier::BuiltinEmbedded);
+        assert!(mgr
+            .resolved()
+            .fallback_diagnostics
+            .iter()
+            .any(|d| d.contains("offline_override rejected")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Regression P1-2: Same-revision cache healing (corrupt .json / missing .sig) & NTP recovery.
+    #[test]
+    fn heals_corrupt_or_incomplete_cache_at_same_revision_and_recovers_after_clock_skew() {
+        let tmp = make_temp_dir("p1_2_same_rev_heal");
+        let cache_dir = tmp.join("control-plane");
+        let mock = MockKeyedVerifier::new(KEY_ID_PRIMARY);
+        let now_jun = parse_rfc3339_utc_epoch_secs("2026-06-15T00:00:00Z", "now").expect("now_jun");
+        let now_oct = parse_rfc3339_utc_epoch_secs("2026-10-01T00:00:00Z", "now").expect("now_oct");
+
+        let cat_rev5 = make_catalog(
+            5,
+            "2026-06-01T00:00:00Z",
+            "2026-09-01T00:00:00Z",
+            vec![make_entry(
+                "eostage.sar.coherence-qa",
+                "eostage.skill-pack.v1",
+                "0.2.0",
+                "0.3.0",
+            )],
+        );
+        let raw_rev5 = serde_json::to_vec(&cat_rev5).expect("ser rev5");
+        let sig_rev5 = mock.sign(&raw_rev5);
+        let config = SkillCatalogConfig::new(cache_dir);
+
+        // Seed valid rev 5 cache first.
+        let mut init_mgr =
+            SkillCatalogManager::resolve_startup(config.clone(), now_jun, &mock).expect("init");
+        assert!(matches!(
+            init_mgr.apply_refresh(
+                CatalogRefreshInput::Payload {
+                    raw_json: raw_rev5.clone(),
+                    raw_sig: sig_rev5.clone(),
+                    etag: Some("\"rev-5\"".to_owned()),
+                },
+                now_jun,
+                &mock,
+            ),
+            CatalogRefreshOutcome::Updated {
+                new_revision: 5,
+                ..
+            }
+        ));
+
+        // Case (a): Corrupted .json on disk with intact meta (applied_revision == 5).
+        fs::write(config.verified_cache_json_path(), b"{corrupt-json").expect("corrupt json");
+        let mut mgr_a = SkillCatalogManager::resolve_startup(config.clone(), now_jun, &mock)
+            .expect("startup corrupt json");
+        assert_eq!(mgr_a.active_tier(), CatalogTier::BuiltinEmbedded);
+        assert_eq!(mgr_a.verified_cache_revision(), 5);
+        let heal_a = mgr_a.apply_refresh(
+            CatalogRefreshInput::Payload {
+                raw_json: raw_rev5.clone(),
+                raw_sig: sig_rev5.clone(),
+                etag: Some("\"rev-5\"".to_owned()),
+            },
+            now_jun,
+            &mock,
+        );
+        assert_eq!(
+            heal_a,
+            CatalogRefreshOutcome::Updated {
+                previous_revision: 5,
+                new_revision: 5,
+                active_tier: CatalogTier::VerifiedLocalCache,
+            }
+        );
+        assert_eq!(mgr_a.active_tier(), CatalogTier::VerifiedLocalCache);
+        assert_eq!(
+            fs::read(config.verified_cache_json_path()).expect("healed json"),
+            raw_rev5
+        );
+
+        // Case (b): Intact .json + missing .sig with meta (applied_revision == 5).
+        fs::remove_file(config.verified_cache_sig_path()).expect("remove sig");
+        let mut mgr_b = SkillCatalogManager::resolve_startup(config.clone(), now_jun, &mock)
+            .expect("startup missing sig");
+        assert_eq!(mgr_b.active_tier(), CatalogTier::BuiltinEmbedded);
+        assert_eq!(mgr_b.verified_cache_revision(), 5);
+        let heal_b = mgr_b.apply_refresh(
+            CatalogRefreshInput::Payload {
+                raw_json: raw_rev5.clone(),
+                raw_sig: sig_rev5.clone(),
+                etag: Some("\"rev-5\"".to_owned()),
+            },
+            now_jun,
+            &mock,
+        );
+        assert_eq!(
+            heal_b,
+            CatalogRefreshOutcome::Updated {
+                previous_revision: 5,
+                new_revision: 5,
+                active_tier: CatalogTier::VerifiedLocalCache,
+            }
+        );
+        assert_eq!(mgr_b.active_tier(), CatalogTier::VerifiedLocalCache);
+        assert_eq!(
+            fs::read(config.verified_cache_sig_path()).expect("healed sig"),
+            sig_rev5
+        );
+
+        // Case (c): Startup under forward clock skew sets stale_offline = true; once NTP
+        // corrects the clock back inside validity window, same-revision signed refresh clears it.
+        let mut mgr_c = SkillCatalogManager::resolve_startup(config.clone(), now_oct, &mock)
+            .expect("startup skewed clock");
+        assert_eq!(mgr_c.active_tier(), CatalogTier::VerifiedLocalCache);
+        assert!(mgr_c.resolved().stale_offline);
+        assert!(!mgr_c.resolved().can_auto_install_new_remote_packs());
+        let recovered = mgr_c.apply_refresh(
+            CatalogRefreshInput::Payload {
+                raw_json: raw_rev5,
+                raw_sig: sig_rev5,
+                etag: Some("\"rev-5\"".to_owned()),
+            },
+            now_jun,
+            &mock,
+        );
+        assert_eq!(
+            recovered,
+            CatalogRefreshOutcome::NotModified {
+                revision: 5,
+                active_tier: CatalogTier::VerifiedLocalCache,
+            }
+        );
+        assert!(!mgr_c.resolved().stale_offline);
+        assert!(mgr_c.resolved().can_auto_install_new_remote_packs());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Regression P1-3: Advancing now_utc_secs past expires_at dynamically latches stale_offline.
+    #[test]
+    fn advancing_clock_past_expiry_latches_stale_offline_on_refresh() {
+        let tmp = make_temp_dir("p1_3_dynamic_expiry");
+        let cache_dir = tmp.join("control-plane");
+        let mock = MockKeyedVerifier::new(KEY_ID_PRIMARY);
+        let now_jun = parse_rfc3339_utc_epoch_secs("2026-06-15T00:00:00Z", "now").expect("now_jun");
+        let now_oct = parse_rfc3339_utc_epoch_secs("2026-10-01T00:00:00Z", "now").expect("now_oct");
+
+        let cat_rev5 = make_catalog(
+            5,
+            "2026-06-01T00:00:00Z",
+            "2026-09-01T00:00:00Z",
+            vec![make_entry(
+                "eostage.sar.coherence-qa",
+                "eostage.skill-pack.v1",
+                "0.2.0",
+                "0.3.0",
+            )],
+        );
+        let raw_rev5 = serde_json::to_vec(&cat_rev5).expect("ser rev5");
+        let sig_rev5 = mock.sign(&raw_rev5);
+        let config = SkillCatalogConfig::new(cache_dir);
+
+        let mut mgr = SkillCatalogManager::resolve_startup(config, now_jun, &mock).expect("start");
+        assert!(matches!(
+            mgr.apply_refresh(
+                CatalogRefreshInput::Payload {
+                    raw_json: raw_rev5,
+                    raw_sig: sig_rev5,
+                    etag: None,
+                },
+                now_jun,
+                &mock,
+            ),
+            CatalogRefreshOutcome::Updated { .. }
+        ));
+        assert!(!mgr.resolved().stale_offline);
+        assert!(mgr.resolved().can_auto_install_new_remote_packs());
+
+        // Advance time past expires_at (2026-09-01) and receive HTTP 304 NotModified.
+        let outcome = mgr.apply_refresh(CatalogRefreshInput::NotModified, now_oct, &mock);
+        assert_eq!(
+            outcome,
+            CatalogRefreshOutcome::KeptCached {
+                revision: 5,
+                active_tier: CatalogTier::VerifiedLocalCache,
+                reason_code: "CATALOG_EXPIRED".to_owned(),
+            }
+        );
+        assert!(mgr.resolved().stale_offline);
+        assert!(mgr.resolved().can_read_installed_packs());
+        assert!(!mgr.resolved().can_auto_install_new_remote_packs());
+        assert!(!mgr.resolved().can_use_pack_under_freshness_policy(false));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Regression P2-1: Symlinked cache parent directory rejected on catalog reads/writes.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_cache_parent_directory() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = make_temp_dir("p2_1_symlink_cache_dir");
+        let real_cache = tmp.join("real_cache");
+        let link_cache = tmp.join("link_cache");
+        fs::create_dir_all(&real_cache).expect("create real_cache");
+        symlink(&real_cache, &link_cache).expect("create cache symlink");
+
+        let mock = MockKeyedVerifier::new(KEY_ID_PRIMARY);
+        let now_jun = parse_rfc3339_utc_epoch_secs("2026-06-15T00:00:00Z", "now").expect("now_jun");
+        let config = SkillCatalogConfig::new(link_cache);
+
+        // Startup must fall back cleanly to BuiltinEmbedded (rejecting symlinked cache parent).
+        let mut mgr = SkillCatalogManager::resolve_startup(config, now_jun, &mock).expect("start");
+        assert_eq!(mgr.active_tier(), CatalogTier::BuiltinEmbedded);
+
+        // Writing a new signed catalog into a symlinked cache_dir must fail closed with KeptCached.
+        let cat_rev1 = make_catalog(1, "2026-06-01T00:00:00Z", "2026-09-01T00:00:00Z", vec![]);
+        let raw_rev1 = serde_json::to_vec(&cat_rev1).expect("ser rev1");
+        let sig_rev1 = mock.sign(&raw_rev1);
+        let res = mgr.apply_refresh(
+            CatalogRefreshInput::Payload {
+                raw_json: raw_rev1,
+                raw_sig: sig_rev1,
+                etag: None,
+            },
+            now_jun,
+            &mock,
+        );
+        assert_eq!(
+            res,
+            CatalogRefreshOutcome::KeptCached {
+                revision: 0,
+                active_tier: CatalogTier::BuiltinEmbedded,
+                reason_code: "CATALOG_SYMLINK_REJECTED".to_owned(),
+            }
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
