@@ -1,18 +1,25 @@
 //! Typed specification, validation, SSRF/allowlist guards, and deterministic
-//! resume fingerprinting for async XYZ / Wayback tile download tasks.
+//! resume fingerprinting for async XYZ / Wayback / NASA GIBS tile download tasks.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
+use insar_gis::{AoiClipMask, BigTiffCompression, BIGTIFF_DEFAULT_MAX_TILES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::geodata_tools::wayback;
 use crate::geodata_tools::{
     check_no_symlink_ancestors_io, extract_geojson_polygon_rings, is_gcj02_tile_source,
-    transform_rings_wgs84_to_gcj02, validate_custom_tile_headers,
-    validate_optional_absolute_output_path, validate_wgs84_bbox, xyz_source_max_zoom,
+    normalize_xyz_overlay_source, resolve_xyz_output_crs, transform_rings_wgs84_to_gcj02,
+    validate_custom_tile_headers, validate_optional_absolute_output_path, validate_wgs84_bbox,
+    xyz_source_max_zoom,
+};
+use crate::xyz_tile_task::overlay::overlay_requires_tianditu_token;
+use crate::xyz_tile_task::sources::{
+    build_nasa_gibs_tile_url, is_nasa_gibs_source, nasa_gibs_max_zoom, nasa_gibs_provider_label,
+    validate_nasa_gibs_date,
 };
 
 pub const XYZ_TILE_TASK_DATASET: &str = "xyz_tiles";
@@ -22,52 +29,98 @@ pub const XYZ_TILE_DEFAULT_MAX_QPS: f64 = 24.0;
 pub const XYZ_TILE_MAX_QPS_LIMIT: f64 = 128.0;
 pub const XYZ_TILE_MAX_ZOOM_LIMIT: u32 = 22;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Maximum tiles for single-file pure-Rust BigTIFF before auto-upgrading to Grid Split + VRT.
+pub const XYZ_SINGLE_BIGTIFF_MAX_TILES: u64 = BIGTIFF_DEFAULT_MAX_TILES;
+/// Maximum tiles for Grid Auto-Split + VRT, PMTiles, MBTiles, RawFolder, ZIP.
+pub const XYZ_GRID_SPLIT_MAX_TILES: u64 = 2_000_000;
+/// Maximum pixel count for a single stitched PNG / JPG raster canvas (256 MiB RGBA).
+pub const MAX_SINGLE_PNG_JPG_PIXELS: u64 = 64_000_000;
+/// Maximum single-axis pixel dimension supported by JPEG baseline SOF0 (`u16::MAX`).
+pub const MAX_JPEG_AXIS_PX: u64 = 65_535;
+/// Maximum tiles for single stitched PNG / JPG raster exports (`64_000_000 / 65_536 = 976`).
+pub const XYZ_SINGLE_IMAGE_MAX_TILES: u64 = MAX_SINGLE_PNG_JPG_PIXELS / (256 * 256);
+/// Default max pixel dimension per sub-BigTIFF when auto-splitting above 500,000 tiles.
+pub const XYZ_AUTO_GRID_SPLIT_DEFAULT_MAX_PX: u32 = 65_536;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum XyzExportFormat {
+    #[default]
+    #[serde(alias = "geotiff", alias = "tif", alias = "tiff")]
+    Gtiff,
+    Cog,
+    Png,
+    #[serde(alias = "jpeg")]
+    Jpg,
+    Envi,
+    Vrt,
+    Zip,
+    #[serde(alias = "raw", alias = "folder", alias = "tiles", alias = "directory")]
+    RawFolder,
+    #[serde(alias = "pmtiles_v2", alias = "pmtiles_v3")]
     Pmtiles,
     Mbtiles,
-    RawFolder,
-    Zip,
-    Gtiff,
 }
 
 impl XyzExportFormat {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Gtiff => "gtiff",
+            Self::Cog => "cog",
+            Self::Png => "png",
+            Self::Jpg => "jpg",
+            Self::Envi => "envi",
+            Self::Vrt => "vrt",
+            Self::Zip => "zip",
+            Self::RawFolder => "raw_folder",
             Self::Pmtiles => "pmtiles",
             Self::Mbtiles => "mbtiles",
-            Self::RawFolder => "raw_folder",
-            Self::Zip => "zip",
-            Self::Gtiff => "gtiff",
         }
     }
 
     pub fn parse_alias(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "gtiff" | "geotiff" | "tif" | "tiff" => Ok(Self::Gtiff),
+            "cog" => Ok(Self::Cog),
+            "png" => Ok(Self::Png),
+            "jpg" | "jpeg" => Ok(Self::Jpg),
+            "envi" => Ok(Self::Envi),
+            "vrt" => Ok(Self::Vrt),
+            "zip" => Ok(Self::Zip),
+            "raw_folder" | "raw" | "folder" | "tiles" | "directory" => Ok(Self::RawFolder),
             "pmtiles" | "pmtiles_v2" | "pmtiles_v3" => Ok(Self::Pmtiles),
             "mbtiles" => Ok(Self::Mbtiles),
-            "raw_folder" | "raw" | "folder" | "tiles" | "directory" => Ok(Self::RawFolder),
-            "zip" => Ok(Self::Zip),
-            "gtiff" | "geotiff" | "tif" | "tiff" => Ok(Self::Gtiff),
             other => Err(format!(
-                "XYZ_UNSUPPORTED_EXPORT_FORMAT: unsupported export_format '{other}' (expected pmtiles | mbtiles | raw_folder | zip | gtiff)"
+                "XYZ_UNSUPPORTED_EXPORT_FORMAT: unsupported export_format '{other}' (expected gtiff | cog | png | jpg | envi | vrt | zip | raw_folder | pmtiles | mbtiles)"
             )),
         }
     }
 
-    pub fn is_slice1_native(self) -> bool {
-        matches!(self, Self::Pmtiles | Self::Mbtiles | Self::RawFolder)
-    }
-
     pub fn default_extension(self) -> Option<&'static str> {
         match self {
+            Self::Gtiff | Self::Cog => Some("tif"),
+            Self::Png => Some("png"),
+            Self::Jpg => Some("jpg"),
+            Self::Envi => Some("bin"),
+            Self::Vrt => Some("vrt"),
+            Self::Zip => Some("zip"),
+            Self::RawFolder => None,
             Self::Pmtiles => Some("pmtiles"),
             Self::Mbtiles => Some("mbtiles"),
-            Self::RawFolder => None,
-            Self::Zip => Some("zip"),
-            Self::Gtiff => Some("tif"),
         }
+    }
+
+    /// True for raster/mosaic formats stitched per zoom grid.
+    pub fn is_raster_mosaic(self) -> bool {
+        matches!(
+            self,
+            Self::Gtiff | Self::Cog | Self::Png | Self::Jpg | Self::Envi | Self::Vrt
+        )
+    }
+
+    /// True for streaming tile container formats (`pmtiles`, `mbtiles`, `raw_folder`).
+    pub fn is_streaming_container(self) -> bool {
+        matches!(self, Self::Pmtiles | Self::Mbtiles | Self::RawFolder)
     }
 }
 
@@ -102,8 +155,64 @@ pub struct XyzTileTaskSpec {
     pub custom_headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub compression: BigTiffCompression,
+    #[serde(default)]
+    pub build_pyramids: Option<bool>,
+    #[serde(default)]
+    pub output_crs: Option<String>,
+    #[serde(default)]
+    pub overlay_source: Option<String>,
+    #[serde(default)]
+    pub rectify_gcj02: Option<bool>,
+    #[serde(default)]
+    pub coord_sys_override: Option<String>,
+    #[serde(default)]
+    pub grid_split_max_px: Option<u32>,
+    #[serde(default)]
+    pub allow_missing_tiles: bool,
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub repair_missing_only: bool,
+    #[serde(default)]
+    pub tile_cache_dir: Option<String>,
     #[serde(skip)]
     pub(crate) allow_loopback_for_test: bool,
+}
+
+impl Default for XyzTileTaskSpec {
+    fn default() -> Self {
+        Self {
+            source_key: String::new(),
+            wayback_release: None,
+            custom_url_template: None,
+            bbox: [0.0, 0.0, 0.0, 0.0],
+            aoi_polygon_rings: None,
+            aoi_geojson: None,
+            zoom_levels: Vec::new(),
+            export_format: XyzExportFormat::Gtiff,
+            output_dir: String::new(),
+            output_name: None,
+            max_qps: None,
+            concurrency: None,
+            resume: true,
+            custom_headers: None,
+            display_name: None,
+            compression: BigTiffCompression::Deflate,
+            build_pyramids: None,
+            output_crs: None,
+            overlay_source: None,
+            rectify_gcj02: None,
+            coord_sys_override: None,
+            grid_split_max_px: None,
+            allow_missing_tiles: false,
+            date: None,
+            repair_missing_only: false,
+            tile_cache_dir: None,
+            allow_loopback_for_test: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -111,12 +220,25 @@ pub struct ResolvedXyzTileSpec {
     pub raw_spec: XyzTileTaskSpec,
     pub effective_source_key: String,
     pub custom_url_template: String,
+    /// Active tile-fetch bbox (GCJ-02 shifted when `is_gcj02` is true, WGS84 otherwise).
     pub bbox: [f64; 4],
+    /// Original validated WGS84 bbox before any GCJ-02 shift.
+    pub wgs84_bbox: [f64; 4],
+    /// Active tile-fetch polygon rings (GCJ-02 shifted when `is_gcj02` is true, WGS84 otherwise).
     pub polygon_rings: Option<Vec<Vec<[f64; 2]>>>,
+    /// Original validated WGS84 polygon rings.
+    pub wgs84_polygon_rings: Option<Vec<Vec<[f64; 2]>>>,
+    /// Structured `(exterior, holes)` polygons in active tile-fetch CRS (GCJ-02 when `is_gcj02`, WGS84 otherwise).
+    pub aoi_polygons: Option<Vec<PolygonRingsWithHoles>>,
+    /// Structured `(exterior, holes)` polygons in original validated WGS84 CRS.
+    pub wgs84_aoi_polygons: Option<Vec<PolygonRingsWithHoles>>,
+    /// Preserved raw GeoJSON AOI geometry (MultiPolygon + inner holes).
+    pub aoi_geojson: Option<serde_json::Value>,
     pub zoom_levels: Vec<u32>,
     pub export_format: XyzExportFormat,
     pub output_dir: PathBuf,
     pub output_path: PathBuf,
+    pub tile_cache_dir: PathBuf,
     pub max_qps: f64,
     pub concurrency: usize,
     pub resume: bool,
@@ -124,7 +246,74 @@ pub struct ResolvedXyzTileSpec {
     pub display_name: String,
     pub resume_fingerprint: String,
     pub is_gcj02: bool,
+    pub rectify_gcj02: bool,
+    pub coord_sys_override: Option<String>,
+    pub compression: BigTiffCompression,
+    pub build_pyramids: bool,
+    pub output_crs: String,
+    pub overlay_source: Option<String>,
+    pub grid_split_max_px: Option<u32>,
+    pub allow_missing_tiles: bool,
+    pub date: String,
+    pub repair_missing_only: bool,
+    pub requires_native_gis: bool,
     pub allow_loopback_for_test: bool,
+}
+
+impl ResolvedXyzTileSpec {
+    /// Build a pure-Rust `EPSG:3857` `AoiClipMask` preserving MultiPolygons and
+    /// interior holes from `aoi_geojson` (preferred) or `polygon_rings`.
+    pub fn build_aoi_clip_mask(&self) -> Result<Option<AoiClipMask>, String> {
+        let apply_gcj_shift = self.is_gcj02 && !self.rectify_gcj02;
+        if let Some(ref gj) = self.aoi_geojson {
+            if !apply_gcj_shift {
+                return AoiClipMask::from_geojson(gj)
+                    .map(Some)
+                    .map_err(|e| format!("XYZ_INVALID_AOI_GEOJSON: {e}"));
+            }
+            if let Some(ref polys) = self.aoi_polygons {
+                if polys.is_empty() {
+                    return Ok(None);
+                }
+                return AoiClipMask::from_lonlat_polygons(polys)
+                    .map(Some)
+                    .map_err(|e| format!("XYZ_INVALID_AOI_GEOJSON: {e}"));
+            }
+            return Ok(None);
+        }
+
+        let polys_opt = if apply_gcj_shift {
+            self.aoi_polygons.as_ref()
+        } else {
+            self.wgs84_aoi_polygons.as_ref()
+        };
+        if let Some(polys) = polys_opt {
+            if polys.is_empty() {
+                return Ok(None);
+            }
+            return AoiClipMask::from_lonlat_polygons(polys)
+                .map(Some)
+                .map_err(|e| format!("XYZ_INVALID_AOI_RINGS: {e}"));
+        }
+        Ok(None)
+    }
+
+    /// True if either the primary tile source or the overlay source requires a Tianditu token.
+    pub fn requires_tianditu_token(&self) -> bool {
+        is_tianditu_source_spec(&self.effective_source_key, &self.custom_url_template)
+            || self
+                .overlay_source
+                .as_deref()
+                .is_some_and(overlay_requires_tianditu_token)
+    }
+
+    /// True when the task should run through the unified `tiles.sqlite`-backed
+    /// pipeline instead of direct single-pass container streaming.
+    pub fn uses_sqlite_tile_cache(&self) -> bool {
+        !self.export_format.is_streaming_container()
+            || self.overlay_source.is_some()
+            || self.rectify_gcj02
+    }
 }
 
 impl XyzTileTaskSpec {
@@ -184,6 +373,18 @@ impl XyzTileTaskSpec {
             None => String::new(),
         };
 
+        // Validate NASA GIBS date when targeting a NASA GIBS dated layer.
+        let resolved_date = if is_nasa_gibs_source(&effective_source_key) {
+            validate_nasa_gibs_date(self.date.as_deref())?
+        } else {
+            self.date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_owned()
+        };
+
         // Validate zoom levels.
         if self.zoom_levels.is_empty() {
             return Err("XYZ_EMPTY_ZOOM_LEVELS: at least one zoom level is required".to_owned());
@@ -200,6 +401,26 @@ impl XyzTileTaskSpec {
             if z > max_source_zoom {
                 return Err(format!(
                     "XYZ_ZOOM_OUT_OF_RANGE: zoom level {z} exceeds maximum {max_source_zoom} for source '{effective_source_key}'"
+                ));
+            }
+        }
+        if self.export_format.is_raster_mosaic() && zoom_levels.len() > 1 {
+            return Err(format!(
+                "XYZ_MULTI_ZOOM_NOT_SUPPORTED_FOR_RASTER: raster mosaic format '{}' requires exactly one zoom level (got {}); use pmtiles, mbtiles, raw_folder, or zip for multi-zoom exports",
+                self.export_format.as_str(),
+                zoom_levels.len()
+            ));
+        }
+
+        // Validate output CRS and overlay source via geodata_tools canonical validators.
+        let output_crs = resolve_xyz_output_crs(self.output_crs.as_deref(), bbox)?;
+        let overlay_source = normalize_xyz_overlay_source(self.overlay_source.as_deref())?;
+
+        // Validate optional grid_split_max_px.
+        if let Some(max_px) = self.grid_split_max_px {
+            if max_px < 256 {
+                return Err(format!(
+                    "XYZ_INVALID_GRID_SPLIT_MAX_PX: grid_split_max_px ({max_px}) must be >= 256"
                 ));
             }
         }
@@ -259,19 +480,114 @@ impl XyzTileTaskSpec {
             .unwrap_or(XYZ_TILE_DEFAULT_CONCURRENCY)
             .clamp(1, XYZ_TILE_MAX_CONCURRENCY);
 
-        // Substitute placeholders before checking GCJ-02 host patterns so
-        // templates with `{s}` subdomain placeholders parse cleanly.
+        // Validate `coord_sys_override` (`"wgs84"` | `"gcj02"`).
+        // When `"wgs84"`, explicitly suppress auto-detected GCJ-02 bbox/polygon
+        // shifting and rectification even on amap/autonavi/qq custom hosts.
+        let coord_sys_override = match self
+            .coord_sys_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(raw) if raw.eq_ignore_ascii_case("wgs84") => Some("wgs84".to_owned()),
+            Some(raw) if raw.eq_ignore_ascii_case("gcj02") => Some("gcj02".to_owned()),
+            Some(other) => {
+                return Err(format!(
+                    "XYZ_INVALID_COORD_SYS_OVERRIDE: unsupported coord_sys_override '{other}' (expected 'wgs84' or 'gcj02')"
+                ));
+            }
+        };
+
         let gcj02_probe_url = if custom_url_template.is_empty() {
             String::new()
         } else {
             substitute_sample_template(&custom_url_template)
         };
-        let is_gcj02 = is_gcj02_tile_source(&effective_source_key, &gcj02_probe_url);
+        let is_gcj02 = match coord_sys_override.as_deref() {
+            Some("wgs84") => false,
+            Some("gcj02") => true,
+            _ => {
+                is_gcj02_tile_source(&effective_source_key, &gcj02_probe_url)
+                    || is_additional_gcj02_custom_host(&effective_source_key, &gcj02_probe_url)
+            }
+        };
+        let rectify_gcj02 = if is_gcj02 {
+            self.rectify_gcj02.unwrap_or(true)
+        } else {
+            false
+        };
+
+        let build_pyramids = self.build_pyramids.unwrap_or(matches!(
+            self.export_format,
+            XyzExportFormat::Gtiff | XyzExportFormat::Cog
+        ));
+
+        let requires_native_gis = matches!(
+            self.export_format,
+            XyzExportFormat::Cog | XyzExportFormat::Envi
+        ) || !output_crs.eq_ignore_ascii_case("EPSG:3857")
+            || (is_gcj02 && rectify_gcj02);
+
+        // Eagerly validate GeoJSON AOI when provided so malformed or
+        // non-polygonal GeoJSON (Point, LineString, empty FeatureCollection)
+        // fails fast before task creation or network I/O.
+        let geojson_polygons = if let Some(gj) = &self.aoi_geojson {
+            let raw_gj_rings = extract_geojson_polygon_rings(gj);
+            for ring in &raw_gj_rings {
+                for &[lon, lat] in ring {
+                    if !lon.is_finite()
+                        || !lat.is_finite()
+                        || !(-180.0..=180.0).contains(&lon)
+                        || !(-90.0..=90.0).contains(&lat)
+                    {
+                        return Err(
+                            "XYZ_INVALID_POLYGON_COORD: GeoJSON polygon vertices must be finite WGS84 coordinates"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            AoiClipMask::from_geojson(gj).map_err(|e| format!("XYZ_INVALID_AOI_GEOJSON: {e}"))?;
+            let polys = extract_geojson_polygons_with_holes(gj);
+            if polys.is_empty() {
+                return Err(
+                    "XYZ_INVALID_AOI_GEOJSON: GeoJSON AOI must contain at least one valid Polygon or MultiPolygon"
+                        .to_owned(),
+                );
+            }
+            for (ext, holes) in &polys {
+                for ring in std::iter::once(ext).chain(holes.iter()) {
+                    for &[lon, lat] in ring {
+                        if !lon.is_finite()
+                            || !lat.is_finite()
+                            || !(-180.0..=180.0).contains(&lon)
+                            || !(-90.0..=90.0).contains(&lat)
+                        {
+                            return Err(
+                                "XYZ_INVALID_POLYGON_COORD: GeoJSON polygon vertices must be finite WGS84 coordinates"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+            }
+            Some(polys)
+        } else {
+            None
+        };
 
         // Extract, validate finite coordinates, and optionally transform AOI
-        // polygon rings and bbox into GCJ-02 so cursor bbox and rings share
+        // polygons/rings and bbox into GCJ-02 so cursor bbox and polygons share
         // the exact same CRS.
-        let raw_rings = if let Some(rings) = &self.aoi_polygon_rings {
+        let (wgs84_aoi_polygons, raw_rings) = if let Some(polys) = geojson_polygons {
+            let mut flat = Vec::new();
+            for (ext, holes) in &polys {
+                flat.push(ext.clone());
+                flat.extend(holes.iter().cloned());
+            }
+            (Some(polys), Some(flat))
+        } else if let Some(rings) = &self.aoi_polygon_rings {
             for ring in rings {
                 for &[lon, lat] in ring {
                     if !lon.is_finite()
@@ -289,55 +605,116 @@ impl XyzTileTaskSpec {
             let filtered: Vec<Vec<[f64; 2]>> =
                 rings.iter().filter(|r| r.len() >= 3).cloned().collect();
             if filtered.is_empty() {
-                None
+                (None, None)
             } else {
-                Some(filtered)
-            }
-        } else if let Some(gj) = &self.aoi_geojson {
-            let extracted = extract_geojson_polygon_rings(gj);
-            for ring in &extracted {
-                for &[lon, lat] in ring {
-                    if !lon.is_finite()
-                        || !lat.is_finite()
-                        || !(-180.0..=180.0).contains(&lon)
-                        || !(-90.0..=90.0).contains(&lat)
-                    {
-                        return Err(
-                            "XYZ_INVALID_POLYGON_COORD: GeoJSON polygon vertices must be finite WGS84 coordinates"
-                                .to_owned(),
-                        );
-                    }
-                }
-            }
-            if extracted.is_empty() {
-                None
-            } else {
-                Some(extracted)
+                let polys = vec![(filtered[0].clone(), filtered[1..].to_vec())];
+                (Some(polys), Some(filtered))
             }
         } else {
-            None
+            (None, None)
         };
         let resolved_bbox = if is_gcj02 {
             bbox_wgs84_to_gcj02(bbox)
         } else {
             bbox
         };
-        let polygon_rings = raw_rings.map(|rings| {
+        let aoi_polygons = wgs84_aoi_polygons.as_ref().map(|polys| {
             if is_gcj02 {
-                transform_rings_wgs84_to_gcj02(&rings)
+                polys
+                    .iter()
+                    .map(|(ext, holes)| {
+                        let s_ext = transform_rings_wgs84_to_gcj02(std::slice::from_ref(ext))
+                            .into_iter()
+                            .next()
+                            .unwrap_or_default();
+                        let s_holes = transform_rings_wgs84_to_gcj02(holes);
+                        (s_ext, s_holes)
+                    })
+                    .collect()
             } else {
-                rings
+                polys.clone()
+            }
+        });
+        let polygon_rings = raw_rings.as_ref().map(|rings| {
+            if is_gcj02 {
+                transform_rings_wgs84_to_gcj02(rings)
+            } else {
+                rings.clone()
             }
         });
 
-        let resume_fingerprint = compute_resume_fingerprint(
+        // Preflight exact stitched canvas dimensions for single-image PNG / JPG
+        // exports against the 64M-pixel budget and JPEG 65,535-px axis ceiling.
+        if matches!(
+            self.export_format,
+            XyzExportFormat::Png | XyzExportFormat::Jpg
+        ) {
+            let out_bbox = if is_gcj02 && !rectify_gcj02 {
+                resolved_bbox
+            } else {
+                bbox
+            };
+            for &z in &zoom_levels {
+                let (x_min, x_max, y_min, y_max) =
+                    crate::xyz_tile_task::cursor::zoom_tile_range(out_bbox, z);
+                let tiles_x = u64::from(x_max - x_min) + 1;
+                let tiles_y = u64::from(y_max - y_min) + 1;
+                let width_u64 = tiles_x.saturating_mul(insar_gis::BIGTIFF_TILE_SIZE as u64);
+                let height_u64 = tiles_y.saturating_mul(insar_gis::BIGTIFF_TILE_SIZE as u64);
+                if self.export_format == XyzExportFormat::Jpg
+                    && (width_u64 > MAX_JPEG_AXIS_PX || height_u64 > MAX_JPEG_AXIS_PX)
+                {
+                    return Err(format!(
+                        "XYZ_IMAGE_CANVAS_TOO_LARGE: JPEG export dimensions {width_u64}x{height_u64} exceed JPEG single-axis limit ({MAX_JPEG_AXIS_PX} px); use GeoTIFF (gtiff BigTIFF) for large areas"
+                    ));
+                }
+                let total_px = width_u64.saturating_mul(height_u64);
+                if total_px == 0 || total_px > MAX_SINGLE_PNG_JPG_PIXELS {
+                    return Err(format!(
+                        "XYZ_IMAGE_CANVAS_TOO_LARGE: stitched {width_u64}x{height_u64} ({total_px} px) exceeds safe single PNG/JPG canvas budget ({MAX_SINGLE_PNG_JPG_PIXELS} px); use GeoTIFF (gtiff BigTIFF) for large areas"
+                    ));
+                }
+            }
+        }
+
+        let resume_fingerprint = compute_resume_fingerprint_extended(
             &effective_source_key,
             &custom_url_template,
             resolved_bbox,
             polygon_rings.as_deref(),
             &zoom_levels,
             self.export_format,
+            self.compression,
+            build_pyramids,
+            &output_crs,
+            overlay_source.as_deref(),
+            rectify_gcj02,
+            coord_sys_override.as_deref(),
+            self.grid_split_max_px,
+            &resolved_date,
         );
+
+        // Validate optional explicit tile_cache_dir or default inside output_dir.
+        let tile_cache_dir = if let Some(raw_cache) = self
+            .tile_cache_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_optional_absolute_output_path(Some(raw_cache), "XYZ_TILE_CACHE_DIR")?;
+            let path = PathBuf::from(raw_cache);
+            if path.components().any(|c| matches!(c, Component::ParentDir)) {
+                return Err(
+                    "XYZ_INVALID_CACHE_DIR: tile_cache_dir must not contain '..'".to_owned(),
+                );
+            }
+            check_no_symlink_ancestors_io(&path.join("probe.tmp"), "XYZ_TILE_CACHE_DIR")?;
+            path
+        } else {
+            output_dir
+                .join(".eostage_tile_cache")
+                .join(&resume_fingerprint[..16])
+        };
 
         let default_stem = format!(
             "{}_z{}-z{}_{}",
@@ -353,7 +730,13 @@ impl XyzTileTaskSpec {
             .filter(|s| !s.is_empty())
             .unwrap_or(default_stem);
 
-        let output_path = match self.export_format.default_extension() {
+        let effective_ext =
+            if self.export_format == XyzExportFormat::Gtiff && self.grid_split_max_px.is_some() {
+                Some("vrt")
+            } else {
+                self.export_format.default_extension()
+            };
+        let output_path = match effective_ext {
             Some(ext) => {
                 let suffix = format!(".{ext}");
                 if stem.to_ascii_lowercase().ends_with(&suffix) {
@@ -388,11 +771,17 @@ impl XyzTileTaskSpec {
             effective_source_key,
             custom_url_template,
             bbox: resolved_bbox,
+            wgs84_bbox: bbox,
             polygon_rings,
+            wgs84_polygon_rings: raw_rings,
+            aoi_polygons,
+            wgs84_aoi_polygons,
+            aoi_geojson: self.aoi_geojson.clone(),
             zoom_levels,
             export_format: self.export_format,
             output_dir,
             output_path,
+            tile_cache_dir,
             max_qps,
             concurrency,
             resume: self.resume,
@@ -400,8 +789,119 @@ impl XyzTileTaskSpec {
             display_name,
             resume_fingerprint,
             is_gcj02,
+            rectify_gcj02,
+            coord_sys_override,
+            compression: self.compression,
+            build_pyramids,
+            output_crs,
+            overlay_source,
+            grid_split_max_px: self.grid_split_max_px,
+            allow_missing_tiles: self.allow_missing_tiles,
+            date: resolved_date,
+            repair_missing_only: self.repair_missing_only,
+            requires_native_gis,
             allow_loopback_for_test: allow_loopback,
         })
+    }
+}
+
+fn is_additional_gcj02_custom_host(source_key: &str, sample_url: &str) -> bool {
+    if !is_custom_xyz_source_key(source_key) || sample_url.is_empty() {
+        return false;
+    }
+    if let Ok(parsed) = reqwest::Url::parse(sample_url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let norm = host.trim_end_matches('.').to_ascii_lowercase();
+            return norm == "qq.com"
+                || norm.ends_with(".qq.com")
+                || norm == "gtimg.com"
+                || norm.ends_with(".gtimg.com");
+        }
+    }
+    false
+}
+
+pub type PolygonRingsWithHoles = (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>);
+
+/// Extract polygon rings preserving `(exterior_ring, Vec<interior_hole_ring>)`
+/// from GeoJSON `Polygon`, `MultiPolygon`, `Feature`, or `FeatureCollection`.
+fn extract_geojson_polygons_with_holes(val: &serde_json::Value) -> Vec<PolygonRingsWithHoles> {
+    let mut out = Vec::new();
+    collect_geojson_polygons_with_holes(val, &mut out);
+    out
+}
+
+fn collect_geojson_polygons_with_holes(
+    val: &serde_json::Value,
+    out: &mut Vec<PolygonRingsWithHoles>,
+) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "FeatureCollection" => {
+            if let Some(features) = obj.get("features").and_then(|v| v.as_array()) {
+                for feat in features {
+                    collect_geojson_polygons_with_holes(feat, out);
+                }
+            }
+        }
+        "Feature" => {
+            if let Some(geom) = obj.get("geometry") {
+                collect_geojson_polygons_with_holes(geom, out);
+            }
+        }
+        "GeometryCollection" => {
+            if let Some(geoms) = obj.get("geometries").and_then(|v| v.as_array()) {
+                for geom in geoms {
+                    collect_geojson_polygons_with_holes(geom, out);
+                }
+            }
+        }
+        "Polygon" => {
+            if let Some(rings_arr) = obj.get("coordinates").and_then(|v| v.as_array()) {
+                push_polygon_rings_array(rings_arr, out);
+            }
+        }
+        "MultiPolygon" => {
+            if let Some(polys_arr) = obj.get("coordinates").and_then(|v| v.as_array()) {
+                for poly_val in polys_arr {
+                    if let Some(rings_arr) = poly_val.as_array() {
+                        push_polygon_rings_array(rings_arr, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_polygon_rings_array(rings_arr: &[serde_json::Value], out: &mut Vec<PolygonRingsWithHoles>) {
+    let mut parsed_rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(rings_arr.len());
+    for ring_val in rings_arr {
+        let Some(pts_arr) = ring_val.as_array() else {
+            continue;
+        };
+        let mut ring = Vec::with_capacity(pts_arr.len());
+        for pt in pts_arr {
+            if let Some(arr) = pt.as_array() {
+                if let (Some(lon), Some(lat)) = (
+                    arr.first().and_then(|v| v.as_f64()),
+                    arr.get(1).and_then(|v| v.as_f64()),
+                ) {
+                    if lon.is_finite() && lat.is_finite() {
+                        ring.push([lon, lat]);
+                    }
+                }
+            }
+        }
+        if ring.len() >= 3 {
+            parsed_rings.push(ring);
+        }
+    }
+    if let Some((ext, holes)) = parsed_rings.split_first() {
+        out.push((ext.clone(), holes.to_vec()));
     }
 }
 
@@ -427,9 +927,7 @@ pub fn validate_custom_url_template(raw: &str, allow_loopback: bool) -> Result<S
         );
     }
 
-    // Substitute dummy values to parse with `reqwest::Url`.
     let sample = substitute_sample_template(trimmed);
-
     let parsed = reqwest::Url::parse(&sample)
         .map_err(|err| format!("XYZ_INVALID_CUSTOM_TEMPLATE: invalid URL template: {err}"))?;
 
@@ -439,8 +937,7 @@ pub fn validate_custom_url_template(raw: &str, allow_loopback: bool) -> Result<S
 
 pub fn validate_url_ssrf(url: &reqwest::Url, allow_loopback: bool) -> Result<(), String> {
     match url.scheme() {
-        "https" => {}
-        "http" => {}
+        "https" | "http" => {}
         other => {
             return Err(format!(
                 "XYZ_SSRF_BLOCKED_SCHEME: unsupported URL scheme '{other}'"
@@ -530,13 +1027,9 @@ pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
                 || v4.is_documentation()
                 || v4.is_unspecified()
                 || v4.is_multicast()
-                // CGNAT 100.64.0.0/10
                 || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
-                // RFC 2544 benchmarking / TUN Fake-IP 198.18.0.0/15 (blocked for literal IP URLs)
                 || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
-                // Reserved 240.0.0.0/4
                 || octets[0] >= 240
-                // Cloud metadata 169.254.169.254 (already link-local) & 0.0.0.0/8
                 || octets[0] == 0
         }
         IpAddr::V6(v6) => {
@@ -550,13 +1043,10 @@ pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
             let seg0 = segs[0];
             let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
             let is_nat64 = segs[0] == 0x0064
                 && segs[1] == 0xff9b
                 && (segs[2] == 1 || (segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0));
-            // 6to4 (2002::/16) can embed arbitrary private/loopback IPv4 addresses
             let is_6to4 = seg0 == 0x2002;
-            // Deprecated IPv4-compatible IPv6 (::/96)
             let is_ipv4_compat = segs[0] == 0
                 && segs[1] == 0
                 && segs[2] == 0
@@ -696,6 +1186,9 @@ pub fn is_known_source_key(source_key: &str) -> bool {
     if wayback::parse_wayback_version_id(source_key).is_some() {
         return true;
     }
+    if is_nasa_gibs_source(source_key) {
+        return true;
+    }
     matches!(
         source_key.trim().to_ascii_lowercase().as_str(),
         "custom"
@@ -811,6 +1304,9 @@ pub(crate) fn scientific_basemap_url_template(source_key: &str) -> Option<&'stat
 }
 
 pub(crate) fn effective_xyz_source_max_zoom(source_key: &str) -> u32 {
+    if let Some(gibs_max) = nasa_gibs_max_zoom(source_key) {
+        return gibs_max;
+    }
     match source_key.trim().to_ascii_lowercase().as_str() {
         "eox_black_marble" | "eoxblackmarble" => 8,
         "arcgis_ocean" | "arcgisocean" => 13,
@@ -871,18 +1367,21 @@ fn percent_encode_query_value(raw: &str) -> String {
     out
 }
 
-/// Self-contained URL builder for the async XYZ / Wayback engine supporting
-/// `{z}/{Z}`, `{x}/{X}`, `{y}/{Y}`, `{-y}/{-Y}` (and TMS Y for `custom_tms`),
-/// `{q}/{Q}` QuadKey, `{s}/{S}`, and percent-encoded `{tk}/{token}`, while
-/// delegating already-allowlisted built-in source keys cleanly.
-pub fn build_async_xyz_tile_url(
+/// Self-contained URL builder for the async XYZ / Wayback / NASA GIBS engine.
+/// Resolves built-in NASA GIBS sources before falling back to
+/// `geodata_tools::build_xyz_tile_url`.
+pub fn build_async_xyz_tile_url_with_date(
     source_key: &str,
     custom_url_template: &str,
+    date: &str,
     z: u32,
     x: u32,
     y: u32,
     tianditu_token: &str,
 ) -> String {
+    if let Some(gibs_url) = build_nasa_gibs_tile_url(source_key, date, z, x, y) {
+        return gibs_url;
+    }
     if let Some(version_id) = wayback::parse_wayback_version_id(source_key) {
         return wayback::wayback_tile_url(version_id, z, x, y);
     }
@@ -948,13 +1447,42 @@ pub fn build_async_xyz_tile_url(
     )
 }
 
-pub fn compute_resume_fingerprint(
+/// Convenience wrapper using `"default"` date token.
+pub fn build_async_xyz_tile_url(
+    source_key: &str,
+    custom_url_template: &str,
+    z: u32,
+    x: u32,
+    y: u32,
+    tianditu_token: &str,
+) -> String {
+    build_async_xyz_tile_url_with_date(
+        source_key,
+        custom_url_template,
+        "default",
+        z,
+        x,
+        y,
+        tianditu_token,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_resume_fingerprint_extended(
     source_key: &str,
     custom_url_template: &str,
     bbox: [f64; 4],
     polygon_rings: Option<&[Vec<[f64; 2]>]>,
     zoom_levels: &[u32],
     export_format: XyzExportFormat,
+    compression: BigTiffCompression,
+    build_pyramids: bool,
+    output_crs: &str,
+    overlay_source: Option<&str>,
+    rectify_gcj02: bool,
+    coord_sys_override: Option<&str>,
+    grid_split_max_px: Option<u32>,
+    date: &str,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"xyz_tile_task_v1|");
@@ -981,6 +1509,24 @@ pub fn compute_resume_fingerprint(
             hasher.update(b"]");
         }
     }
+    hasher.update(format!("|c:{}", compression.as_str()).as_bytes());
+    hasher.update(format!("|p:{}", u8::from(build_pyramids)).as_bytes());
+    hasher.update(format!("|crs:{}", output_crs.to_ascii_uppercase()).as_bytes());
+    if let Some(ov) = overlay_source {
+        hasher.update(format!("|ov:{ov}").as_bytes());
+    }
+    if rectify_gcj02 {
+        hasher.update(b"|rectify:1");
+    }
+    if let Some(cs) = coord_sys_override {
+        hasher.update(format!("|cs:{cs}").as_bytes());
+    }
+    if let Some(split) = grid_split_max_px {
+        hasher.update(format!("|split:{split}").as_bytes());
+    }
+    if !date.is_empty() && !date.eq_ignore_ascii_case("default") {
+        hasher.update(format!("|d:{date}").as_bytes());
+    }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -1004,10 +1550,13 @@ pub fn is_safe_existing_file(path: &Path) -> Result<bool, String> {
     Ok(meta.is_file())
 }
 
-/// Map an internal XYZ / Wayback source key to a clean human-readable provider label
-/// for Download Center persistence so raw snake_case tokens never leak into UI cards.
+/// Map an internal XYZ / Wayback / NASA GIBS source key to a clean human-readable
+/// provider label for Download Center persistence.
 pub fn human_xyz_provider_label(source_key: &str) -> String {
     let trimmed = source_key.trim();
+    if let Some(gibs_label) = nasa_gibs_provider_label(trimmed) {
+        return gibs_label.to_owned();
+    }
     if wayback::parse_wayback_version_id(trimmed).is_some()
         || trimmed.eq_ignore_ascii_case("esri_wayback")
     {
@@ -1046,12 +1595,8 @@ pub fn human_xyz_provider_label(source_key: &str) -> String {
     }
 }
 
-/// Convert an Agent `open_geodata_query` request for `xyz_satellite_tiles` into an
-/// async `XyzTileTaskSpec` when the target export format is natively supported by
-/// the Slice 1 streaming engine (`pmtiles`, `mbtiles`, `raw_folder`).
-///
-/// Returns `None` for mosaic / `gtiff` / `zip` / `vrt` requests so they stay on the
-/// existing synchronous path until Slice 3 streaming mosaic parity lands.
+/// Convert an Agent `open_geodata_query` request for `xyz_satellite_tiles` into
+/// a unified async `XyzTileTaskSpec` across all 10 supported export formats.
 pub fn try_build_agent_xyz_tile_spec(
     req: &crate::geodata_tools::OpenGeodataQueryRequest,
 ) -> Option<Result<XyzTileTaskSpec, String>> {
@@ -1061,16 +1606,6 @@ pub fn try_build_agent_xyz_tile_spec(
         .as_deref()
         .map(str::trim)
         .is_some_and(|t| t.eq_ignore_ascii_case("search") || t.eq_ignore_ascii_case("preview"))
-    {
-        return None;
-    }
-
-    // Label/road overlay compositing requires Slice 3 pixel blending.
-    if req
-        .overlay_source
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
     {
         return None;
     }
@@ -1091,62 +1626,18 @@ pub fn try_build_agent_xyz_tile_spec(
         .trim()
         .to_ascii_lowercase();
 
-    // GCJ-02 tile sources require pixel-level WGS84 rectification (Slice 3).
-    if is_gcj02_tile_source(&source_key, "") {
-        return None;
-    }
-
-    // Detect requested export format and mosaic flag from colon-separated tokens
-    // (e.g. `wayback_3692:15:nomosaic:pmtiles` or `arcgis_satellite:14:nomosaic:raw_folder`).
     let mut explicit_format: Option<XyzExportFormat> = None;
-    let mut explicitly_mosaic = false;
     let mut parsed_zooms: Vec<u32> = Vec::new();
 
     for (idx, token) in parts.iter().enumerate().skip(1) {
         let lower = token.to_ascii_lowercase();
-        if lower.is_empty() {
+        if lower.is_empty() || lower == "nomosaic" || lower == "mosaic" {
             continue;
         }
-        if lower == "nomosaic" {
+        if let Ok(fmt) = XyzExportFormat::parse_alias(&lower) {
+            explicit_format = Some(fmt);
             continue;
         }
-        if lower == "raw" || lower == "tiles" {
-            explicit_format = Some(XyzExportFormat::RawFolder);
-            continue;
-        }
-        if lower == "mosaic" {
-            explicitly_mosaic = true;
-            continue;
-        }
-        if matches!(lower.as_str(), "pmtiles" | "pmtiles_v2" | "pmtiles_v3") {
-            explicit_format = Some(XyzExportFormat::Pmtiles);
-            continue;
-        }
-        if lower == "mbtiles" {
-            explicit_format = Some(XyzExportFormat::Mbtiles);
-            continue;
-        }
-        if matches!(lower.as_str(), "raw_folder" | "folder" | "directory") {
-            explicit_format = Some(XyzExportFormat::RawFolder);
-            continue;
-        }
-        if matches!(
-            lower.as_str(),
-            "gtiff"
-                | "geotiff"
-                | "tif"
-                | "tiff"
-                | "cog"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "vrt"
-                | "zip"
-                | "envi"
-        ) {
-            return None;
-        }
-        // Parse zoom list token (e.g. "15" or "12,13,14" or "12-14")
         if idx == 1 || parsed_zooms.is_empty() {
             let mut token_zooms = Vec::new();
             let mut all_zoom_parts_valid = true;
@@ -1182,14 +1673,7 @@ pub fn try_build_agent_xyz_tile_spec(
         }
     }
 
-    if explicitly_mosaic {
-        return None;
-    }
-
-    let export_format = match explicit_format {
-        Some(fmt) if fmt.is_slice1_native() => fmt,
-        _ => return None,
-    };
+    let export_format = explicit_format?;
 
     if let Some(ref zooms_field) = req.zooms {
         let explicit_zooms: Vec<u32> = zooms_field
@@ -1275,6 +1759,18 @@ pub fn try_build_agent_xyz_tile_spec(
     } else {
         None
     };
+    let overlay_source = req
+        .overlay_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .map(ToOwned::to_owned);
+    let output_crs = req
+        .output_crs
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     Some(Ok(XyzTileTaskSpec {
         source_key,
@@ -1292,6 +1788,8 @@ pub fn try_build_agent_xyz_tile_spec(
         resume,
         custom_headers: None,
         display_name: Some(display_name),
-        allow_loopback_for_test: false,
+        output_crs,
+        overlay_source,
+        ..XyzTileTaskSpec::default()
     }))
 }

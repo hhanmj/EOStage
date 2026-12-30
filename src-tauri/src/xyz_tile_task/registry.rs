@@ -106,6 +106,10 @@ impl XyzTileControl {
         self.wake_cv.notify_all();
     }
 
+    pub fn clear_resumed_since_pause(&self) {
+        self.resumed_since_pause.store(false, Ordering::Release);
+    }
+
     pub fn request_cancel(&self) {
         self.rearm_pending.store(false, Ordering::Release);
         self.cancelled.store(true, Ordering::Release);
