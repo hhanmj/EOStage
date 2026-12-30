@@ -2,6 +2,8 @@ import "@/test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
+import fs from "node:fs";
+import path from "node:path";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import {
   InsarWorkbenchTopbar,
@@ -569,5 +571,333 @@ test("hyp3_dinsar QGIS export passes wrapped_phase_tif from wrapped_phase sub-la
   assert.ok(snap.inversion?.result_metrics !== null);
   for (const key of Object.keys(snap.inversion?.result_metrics ?? {})) {
     assert.ok(ALLOWED_RESULT_METRIC_KEYS.has(key), `unexpected v3 key: ${key}`);
+  }
+});
+
+const REAL_SOP05_RECIPE: InsarSopRecipe = {
+  recipe_id: "sop_05_hyp3_dinsar",
+  label_key: "panels.insarSop.sop05Label",
+  description_key: "panels.insarSop.sop05Desc",
+  default_l2_engine: "hyp3_cloud",
+  engine_support_state: "executable",
+  allowed_l2_engines: [
+    {
+      engine: "hyp3_cloud",
+      support_state: "executable",
+      label_key: "panels.insarSop.engineHyp3Cloud",
+    },
+  ],
+  nodes: [
+    {
+      node_id: "l1_pair_select",
+      layer: "L1",
+      order: 1,
+      label_key: "panels.insarPipeline.nodeScenePairing",
+      locked_params: [],
+      default_params: {},
+      upstream_node_ids: [],
+      affected_param_keys: [],
+    },
+    {
+      node_id: "l2_hyp3_single_pair",
+      layer: "L2",
+      order: 2,
+      label_key: "panels.insarPipeline.nodeHyp3CloudJobs",
+      locked_params: [],
+      default_params: {},
+      upstream_node_ids: ["l1_pair_select"],
+      affected_param_keys: [],
+    },
+    {
+      node_id: "l3_dinsar_map_qc",
+      layer: "L3",
+      order: 3,
+      label_key: "panels.insarPipeline.nodePostQc",
+      locked_params: [],
+      default_params: {},
+      upstream_node_ids: ["l2_hyp3_single_pair"],
+      affected_param_keys: [],
+    },
+  ],
+};
+
+test("R1 P1-1 & P1-2: Craft Workbench wires real 3-node sop_05_hyp3_dinsar recipe, syncs workflowFamily, hides MintPy warning and Run button, and keeps local HyP3 pair import accessible", async () => {
+  const familyChanges: Array<"dinsar" | "sbas"> = [];
+  const cloudJobsActiveChanges: boolean[] = [];
+  const openedLocalPaths: string[] = [];
+  let reopenCount = 0;
+  let mintpyRunCalled = 0;
+
+  setInsarProjectTestAdapterForTests({
+    listProjects: async () => [
+      {
+        project_id: "proj-dingri-dinsar",
+        name: "Dingri D-InSAR",
+        root_dir: "/tmp/proj_dingri",
+        updated_at: "2026-12-30T00:00:00Z",
+        exists_on_disk: true,
+      },
+    ],
+    inspectProject: async () => ({
+      manifest: {
+        schema_version: 1,
+        project_id: "proj-dingri-dinsar",
+        name: "Dingri D-InSAR",
+        root_dir: "/tmp/proj_dingri",
+        created_at: "2026-12-30T00:00:00Z",
+        updated_at: "2026-12-30T00:00:00Z",
+        active_recipe_id: "sop_05_hyp3_dinsar",
+        active_l2_engine: "hyp3_cloud",
+        param_overrides: {},
+        runs: [],
+      },
+      recipe: REAL_SOP05_RECIPE,
+      available_recipes: [REAL_SOP05_RECIPE, ...SAMPLE_RECIPES.filter((r) => r.recipe_id !== "sop_05_hyp3_dinsar")],
+      assets: {
+        project_root: "/tmp/proj_dingri",
+        scanned_at: "2026-12-30T00:00:00Z",
+        buckets: [],
+        total_entries_scanned: 0,
+        truncated: false,
+      },
+      qc_reports: [],
+      effective_params: {},
+    }),
+  });
+
+  const view = render(
+    React.createElement(InsarStandardWorkbenchView, {
+      active: true,
+      onSwitchToClassicStep: () => {},
+      earthdataReady: true,
+      creditsSummary: "500 cr",
+      mintpyReady: false,
+      mintpyLabel: "",
+      assistantOpen: false,
+      onToggleAssistant: () => {},
+      onOpenAccountSettings: () => {},
+      scenes: [],
+      pairingNetwork: null,
+      availableStacks: [],
+      jobsPanelNode: React.createElement("div", { "data-testid": "mock-hyp3-jobs-panel" }, "Jobs"),
+      pipelineState: null,
+      hasResults: false,
+      resultMeta: null,
+      modeQuality: null,
+      workspaceDir: null,
+      logsTail: [],
+      logsByStep: [],
+      onRequestRunPipeline: () => {
+        mintpyRunCalled += 1;
+      },
+      onOpenLocalHyp3DinsarPair: (p) => {
+        openedLocalPaths.push(p);
+      },
+      activeDinsarPair: SAMPLE_DINSAR_RESULT,
+      onReopenActiveDinsarMap: () => {
+        reopenCount += 1;
+      },
+      workflowFamily: "dinsar",
+      onChangeWorkflowFamily: (f) => familyChanges.push(f),
+      onCloudJobsNodeActiveChange: (sel) => cloudJobsActiveChanges.push(sel),
+    }),
+  );
+
+  try {
+    // Loads project, syncs workflowFamily to dinsar, hides MintPy warning & SBAS run button
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("insar-pipeline-node-l1_pair_select") !== null);
+    });
+    assert.ok(familyChanges.includes("dinsar"));
+    assert.ok(view.queryByTestId("insar-env-mintpy-btn") === null, "must hide MintPy warning on sop_05_hyp3_dinsar");
+    assert.ok(view.queryByTestId("insar-env-earthdata-btn") !== null);
+    assert.ok(view.queryByTestId("insar-pipeline-quick-run-btn") === null, "must hide MintPy SBAS run button on sop_05_hyp3_dinsar");
+
+    // Node 1: l1_pair_select -> L1 viewport + Step 01 CTA
+    assert.ok(view.queryByTestId("insar-viewport-l1") !== null);
+    assert.ok(view.queryByTestId("insar-node-open-step01-btn") !== null);
+
+    // Node 2: l2_hyp3_single_pair -> jobsPanelNode + cloud-jobs active callback + inspector import card
+    fireEvent.click(view.getByTestId("insar-pipeline-node-l2_hyp3_single_pair"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("insar-viewport-cloud-jobs") !== null);
+      assert.ok(view.queryByTestId("mock-hyp3-jobs-panel") !== null);
+    });
+    assert.ok(cloudJobsActiveChanges.includes(true));
+    assert.ok(view.queryByTestId("insar-node-open-step02-btn") !== null);
+    assert.ok(view.queryByTestId("insar-node-dinsar-import-card") !== null);
+
+    // Node 3: l3_dinsar_map_qc -> honest D-InSAR viewport (NEVER MintPy SBAS) + local import + reopen CTA
+    fireEvent.click(view.getByTestId("insar-pipeline-node-l3_dinsar_map_qc"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("insar-viewport-dinsar-map-qc") !== null);
+    });
+    assert.ok(view.queryByTestId("insar-viewport-inversion") === null, "must NOT fall through to MintPy SBAS");
+    fireEvent.click(view.getByTestId("insar-viewport-dinsar-open-map-btn"));
+    assert.equal(reopenCount, 1);
+
+    fireEvent.change(view.getByTestId("insar-viewport-dinsar-import-input"), {
+      target: { value: "/tmp/open_project_hyp3_pair.zip" },
+    });
+    fireEvent.click(view.getByTestId("insar-viewport-dinsar-import-submit-btn"));
+    assert.deepEqual(openedLocalPaths, ["/tmp/open_project_hyp3_pair.zip"]);
+    assert.equal(mintpyRunCalled, 0);
+  } finally {
+    setInsarProjectTestAdapterForTests(null);
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("R1 P1-3: INSAR_ISCE_MULTI_BURST exposes Open in D-InSAR Map button and DesktopWorkbench re-queries open pixel on mask/fringe change", async () => {
+  const opened: string[] = [];
+  const multiBurstJob: Hyp3TrackedJob = {
+    deployment: "basic",
+    last_synced_at: "2026-12-30T00:00:00Z",
+    local_project_name: "dingri-multiburst",
+    job: {
+      job_id: "job-mb-01",
+      job_type: "INSAR_ISCE_MULTI_BURST",
+      name: "dingri-multiburst",
+      status_code: "SUCCEEDED",
+      request_time: "2025-01-14T00:00:00Z",
+      credit_cost: 5,
+      job_parameters: {},
+      files: [
+        {
+          filename: "S1_multiburst_20250101_20250113.zip",
+          size: 88888888,
+          url: "https://example.invalid/mb.zip",
+        },
+      ],
+    },
+    local_downloads: {
+      "S1_multiburst_20250101_20250113.zip": {
+        saved_path: "/tmp/hyp3/mb.zip",
+        bytes_written: 88888888,
+        downloaded_at: "2025-01-14T01:00:00Z",
+        exists_on_disk: true,
+      },
+    },
+  };
+
+  setHyp3TestAdapter({
+    getState: async () => ({
+      earthdata_readiness: "ready",
+      prefs: { deployment: "basic", default_output_dir: "/tmp/hyp3" },
+      jobs: [multiBurstJob],
+      active_downloads: [],
+    }),
+  });
+
+  const view = render(
+    React.createElement(Hyp3JobsPanel, {
+      active: true,
+      deployment: "basic",
+      onOpenDinsarMap: (_job, savedPath) => {
+        opened.push(savedPath);
+      },
+    }),
+  );
+
+  try {
+    const btn = await waitFor(() => view.getByTestId("hyp3-open-dinsar-map-job-mb-01"));
+    fireEvent.click(btn);
+    assert.deepEqual(opened, ["/tmp/hyp3/mb.zip"]);
+  } finally {
+    setHyp3TestAdapter(null);
+    view.unmount();
+    cleanup();
+  }
+
+  // Verify DesktopWorkbench re-queries open D-InSAR pixel when mask or fringeScale changes
+  const desktopSrc = fs.readFileSync(
+    path.resolve(process.cwd(), "src/components/desktop/DesktopWorkbench.tsx"),
+    "utf8",
+  );
+  const displayIdx = desktopSrc.indexOf("const handleInsarMapDisplayOptions = useCallback");
+  const displaySlice = desktopSrc.slice(displayIdx, displayIdx + 7000);
+  assert.ok(displaySlice.includes("maskOrFringeChanged"));
+  assert.ok(displaySlice.includes("queryInsarMapPixel("));
+});
+
+test("R1 P2-1 & P2-3: unlocked Step 05 renders honest single-pair D-InSAR summary card with reopen CTA and Browse Folder / Browse ZIP buttons", async () => {
+  const pushedLayers: InsarMapOverlayLayer[] = [];
+  const downloadedJob: Hyp3TrackedJob = {
+    deployment: "basic",
+    last_synced_at: "2026-12-30T00:00:00Z",
+    local_project_name: "dingri-coseismic",
+    job: {
+      job_id: "job-step05-01",
+      job_type: "INSAR_GAMMA",
+      name: "dingri-coseismic",
+      status_code: "SUCCEEDED",
+      request_time: "2025-01-14T00:00:00Z",
+      credit_cost: 10,
+      job_parameters: {},
+      files: [
+        {
+          filename: "S1AA_20250101T001100_20250113T001100_VVP012_INT80_G_ueF_dingri.zip",
+          size: 123456789,
+          url: "https://example.invalid/dingri.zip",
+        },
+      ],
+    },
+    local_downloads: {
+      "S1AA_20250101T001100_20250113T001100_VVP012_INT80_G_ueF_dingri.zip": {
+        saved_path: "/tmp/hyp3/dingri.zip",
+        bytes_written: 123456789,
+        downloaded_at: "2025-01-14T01:00:00Z",
+        exists_on_disk: true,
+      },
+    },
+  };
+
+  setHyp3TestAdapter({
+    getState: async () => ({
+      earthdata_readiness: "ready",
+      prefs: { deployment: "basic", default_output_dir: "/tmp/hyp3" },
+      jobs: [downloadedJob],
+      active_downloads: [],
+    }),
+  });
+  setInsarDinsarTestAdapterForTests({
+    prepareHyp3Pair: async () => SAMPLE_DINSAR_RESULT,
+  });
+
+  const view = render(
+    React.createElement(InsarProcessingPage, {
+      scenes: [],
+      initialViewMode: "classic_steps",
+      focusTabRequest: { tab: "compose", composeView: "jobs", nonce: 7 },
+      onOpenAccountSettings: () => {},
+      onPushToMap: (layer) => pushedLayers.push(layer),
+      inspectExternalGisOverride: async () => null,
+    }),
+  );
+
+  try {
+    // Open D-InSAR map from Step 02 to populate activeDinsarPair
+    const openBtn = await waitFor(() => view.getByTestId("hyp3-open-dinsar-map-job-step05-01"));
+    fireEvent.click(openBtn);
+    await waitFor(() => assert.equal(pushedLayers.length, 1));
+
+    // Click unlocked Step 05 -> must show honest D-InSAR summary card (NOT MintPy empty state)
+    fireEvent.click(view.getByTestId("insar-module-05-btn"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("insar-step05-dinsar-summary-card") !== null);
+    });
+    assert.ok(view.queryByTestId("insar-step05-goto-pipeline-btn") === null);
+    assert.ok(view.queryByTestId("insar-step05-hyp3-pair-browse-folder-btn") !== null);
+    assert.ok(view.queryByTestId("insar-step05-hyp3-pair-browse-zip-btn") !== null);
+
+    // Reopen CTA pushes layer again
+    fireEvent.click(view.getByTestId("insar-step05-reopen-dinsar-map-btn"));
+    assert.equal(pushedLayers.length, 2);
+  } finally {
+    setHyp3TestAdapter(null);
+    setInsarDinsarTestAdapterForTests(null);
+    view.unmount();
+    cleanup();
   }
 });

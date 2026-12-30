@@ -1373,6 +1373,10 @@ test("hyp3_dinsar overlay renders HyP3 D-InSAR badge, layer switcher, display co
     assert.ok(view.getByTestId("insar-dinsar-pixel-coh").textContent?.includes("0.812"));
     assert.ok(view.getByTestId("insar-dinsar-pixel-dem").textContent?.includes("4312.5"));
     assert.ok(view.getByTestId("insar-dinsar-pixel-latlon").textContent?.includes("28.6012"));
+    assert.ok(
+      view.getByTestId("insar-dinsar-pixel-latlon").textContent?.includes("341,512"),
+      "P2-3: D-InSAR pixel readout must include row,col",
+    );
     assert.ok(view.queryByTestId("insar-map-pixel-timeseries-svg") === null);
     assert.ok(view.queryByTestId("insar-map-fit-linear-btn") === null);
 
@@ -1396,5 +1400,53 @@ test("hyp3_dinsar overlay renders HyP3 D-InSAR badge, layer switcher, display co
   } finally {
     view.unmount();
     cleanup();
+  }
+});
+
+test("R1 P2-2: hyp3_dinsar QGIS confirmation card reports mm unit even when exported from wrapped_phase or coherence sub-layers", async () => {
+  for (const activeKind of ["wrapped_phase", "coherence"] as const) {
+    const layer = buildHyp3DinsarOverlayLayer({
+      ...SAMPLE_HYP3_DINSAR_RESULT,
+      active_layer_kind: activeKind,
+      colormap: activeKind === "wrapped_phase" ? "romaO" : "grayC",
+      unit: activeKind === "wrapped_phase" ? "rad" : "",
+    });
+    const view = render(
+      React.createElement(InsarMapHudAndInspector, {
+        layer,
+        providerCrs: "WGS84",
+        inspectMode: "query",
+        pixelData: null,
+        dinsarPixelData: null,
+        queryingPixel: false,
+        inspectError: null,
+        compareReferenceLalo: null,
+        fitModel: "linear",
+        applyingFullRef: false,
+        qgisInvoker: async <T,>() =>
+          ({
+            package_dir: "/tmp/dinsar_dingri/exports/dingri_qgis",
+            qgz_path: "/tmp/dinsar_dingri/exports/dingri_qgis/dingri.qgz",
+            deformation_layer_rel: "layers/los_displacement_mm.tif",
+            deformation_qml_rel: "layers/los_displacement_mm.qml",
+            deformation_v_min: -420,
+            deformation_v_max: 420,
+            colormap_id: "vik",
+            blend_mode: 1,
+            included_layers: ["los_displacement_mm", "coherence", "wrapped_phase_rad"],
+          }) as unknown as T,
+      }),
+    );
+    try {
+      fireEvent.click(view.getByTestId("insar-map-qgis-export-btn"));
+      await waitFor(() => assert.ok(view.queryByTestId("insar-map-qgis-export-card") !== null));
+      const metaText = view.getByTestId("insar-map-qgis-export-meta").textContent ?? "";
+      assert.ok(metaText.includes("420.0 mm"), `expected 420.0 mm on ${activeKind}, got: ${metaText}`);
+      assert.equal(metaText.includes("rad"), false, `must not display rad on ${activeKind}, got: ${metaText}`);
+      assert.equal(metaText.includes("mm/yr"), false, `must not display mm/yr on ${activeKind}, got: ${metaText}`);
+    } finally {
+      view.unmount();
+      cleanup();
+    }
   }
 });

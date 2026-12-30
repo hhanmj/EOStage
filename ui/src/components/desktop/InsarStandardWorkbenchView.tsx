@@ -41,10 +41,12 @@ import {
 import type { InsarBaselineNetwork } from "@/lib/insarBaselinePlot";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
 import {
+  inferInsarWorkflowFamily,
   InsarWorkbenchTopbar,
   type InsarWorkbenchBackgroundJobStatus,
   type InsarWorkflowFamily,
 } from "./InsarWorkbenchTopbar";
+import type { Hyp3DinsarPairResult } from "@/shell/api/insarDinsar";
 import { InsarAssetExplorer } from "./InsarAssetExplorer";
 import { InsarStructuredPipeline } from "./InsarStructuredPipeline";
 import { InsarNodeInspector } from "./InsarNodeInspector";
@@ -139,6 +141,8 @@ export interface InsarStandardWorkbenchViewProps {
   onPushLocalBurstToMap?: (layer: InsarMapOverlayLayer) => void;
   onOpenLocalHyp3DinsarPair?: (inputPath: string) => void | Promise<void>;
   openingLocalHyp3Pair?: boolean;
+  activeDinsarPair?: Hyp3DinsarPairResult | null;
+  onReopenActiveDinsarMap?: () => void;
   workflowFamily?: InsarWorkflowFamily;
   onChangeWorkflowFamily?: (family: InsarWorkflowFamily) => void;
   backgroundJobStatus?: InsarWorkbenchBackgroundJobStatus | null;
@@ -211,6 +215,8 @@ export function InsarStandardWorkbenchView({
   onPushLocalBurstToMap,
   onOpenLocalHyp3DinsarPair,
   openingLocalHyp3Pair = false,
+  activeDinsarPair = null,
+  onReopenActiveDinsarMap,
   workflowFamily,
   onChangeWorkflowFamily,
   backgroundJobStatus = null,
@@ -284,6 +290,7 @@ export function InsarStandardWorkbenchView({
   const sbasPreflightReqIdByProjectRef = useRef<Record<string, number>>({});
   const sbasPreflightGenByProjectRef = useRef<Record<string, number>>({});
   const lastHydratedKeyRef = useRef<string | null>(null);
+  const lastSyncedFamilyKeyRef = useRef<string | null>(null);
 
   const invalidateSbasPreflight = useCallback((projectId: string) => {
     sbasPreflightGenByProjectRef.current[projectId] =
@@ -300,6 +307,11 @@ export function InsarStandardWorkbenchView({
       setInspection(next);
       onActiveProjectChange?.(next);
       if (next) {
+        const familyKey = `${next.manifest.project_id}::${next.manifest.active_recipe_id}`;
+        if (familyKey !== lastSyncedFamilyKeyRef.current) {
+          lastSyncedFamilyKeyRef.current = familyKey;
+          onChangeWorkflowFamily?.(inferInsarWorkflowFamily(next.manifest.active_recipe_id));
+        }
         onSyncEffectiveParams?.(next.effective_params);
         if (resetNode) {
           setSelectedNodeId(next.recipe.nodes[0]?.node_id ?? null);
@@ -329,10 +341,11 @@ export function InsarStandardWorkbenchView({
         }
       } else if (lastHydratedKeyRef.current !== null) {
         lastHydratedKeyRef.current = null;
+        lastSyncedFamilyKeyRef.current = null;
         onHydrateWorkspace?.(null, null);
       }
     },
-    [onActiveProjectChange, onHydrateWorkspace, onSyncEffectiveParams],
+    [onActiveProjectChange, onChangeWorkflowFamily, onHydrateWorkspace, onSyncEffectiveParams],
   );
 
   // Mutual exclusion with right assistant drawer on <1440px viewports (including 1080x760),
@@ -492,6 +505,7 @@ export function InsarStandardWorkbenchView({
           active_recipe_id: recipeId,
         });
         applyInspection(next, true);
+        onChangeWorkflowFamily?.(inferInsarWorkflowFamily(next.manifest.active_recipe_id));
       } catch (err) {
         emitTopToast({
           tone: "danger",
@@ -1274,7 +1288,9 @@ export function InsarStandardWorkbenchView({
     );
   }, [activeRecipe, selectedNodeId]);
 
-  const isCloudJobsNodeSelected = activeNode?.node_id === "l2_hyp3_cloud_jobs";
+  const isCloudJobsNodeSelected =
+    activeNode?.node_id === "l2_hyp3_cloud_jobs" ||
+    activeNode?.node_id === "l2_hyp3_single_pair";
   useEffect(() => {
     onCloudJobsNodeActiveChange?.(active && isCloudJobsNodeSelected);
     return () => {
@@ -1436,6 +1452,7 @@ export function InsarStandardWorkbenchView({
 
   const isSop01Local = inspection?.manifest.active_recipe_id === "sop_01_local_dinsar";
   const isSop02Local = inspection?.manifest.active_recipe_id === "sop_02_local_sbas";
+  const isSop05Hyp3Dinsar = inspection?.manifest.active_recipe_id === "sop_05_hyp3_dinsar";
   const hasBoundBurstInputs = Boolean(
     inspection?.manifest.local_burst_inputs?.master_tiff?.trim() &&
       inspection?.manifest.local_burst_inputs?.master_xml?.trim() &&
@@ -1477,18 +1494,20 @@ export function InsarStandardWorkbenchView({
       canRunSop02L3Mintpy,
   );
 
-  const canRunCurrentPipeline = isSop01Local
-    ? Boolean(inspection) && hasBoundBurstInputs && !activeBurstRunning
-    : isSop02Local
-      ? Boolean(inspection) &&
-        !activeSbasRunning &&
-        pipelineState !== "running" &&
-        (prefersSop02MintpyRun || hasBoundSbasInputs || (sbasStackReady && canRunSop02L3Mintpy))
-      : Boolean(inspection) &&
-        inspection?.recipe.engine_support_state === "executable" &&
-        mintpyReady &&
-        hasBoundSource &&
-        pipelineState !== "running";
+  const canRunCurrentPipeline = isSop05Hyp3Dinsar
+    ? false
+    : isSop01Local
+      ? Boolean(inspection) && hasBoundBurstInputs && !activeBurstRunning
+      : isSop02Local
+        ? Boolean(inspection) &&
+          !activeSbasRunning &&
+          pipelineState !== "running" &&
+          (prefersSop02MintpyRun || hasBoundSbasInputs || (sbasStackReady && canRunSop02L3Mintpy))
+        : Boolean(inspection) &&
+          inspection?.recipe.engine_support_state === "executable" &&
+          mintpyReady &&
+          hasBoundSource &&
+          pipelineState !== "running";
 
   const selectedEngineOption = activeRecipe?.allowed_l2_engines.find(
     (o) => o.engine === (inspection?.manifest.active_l2_engine ?? activeRecipe.default_l2_engine),
@@ -1803,9 +1822,10 @@ export function InsarStandardWorkbenchView({
               ? activeSbasRunning || pipelineState === "running"
               : pipelineState === "running"
         }
-        canCancelPipeline={!isSop01Local}
+        canCancelPipeline={!isSop01Local && !isSop05Hyp3Dinsar}
+        hideRunPipelineButton={isSop05Hyp3Dinsar}
         onRunPipeline={() => {
-          if (!inspection) return;
+          if (!inspection || isSop05Hyp3Dinsar) return;
           if (isSop01Local && inspection.manifest.local_burst_inputs) {
             void handleRunLocalBurst(inspection.manifest.local_burst_inputs);
             return;
@@ -2084,6 +2104,10 @@ export function InsarStandardWorkbenchView({
             projectAoiBbox={inspection?.manifest.aoi_summary?.bbox_wgs84 ?? null}
             activeRecipeId={inspection?.manifest.active_recipe_id ?? null}
             remoteComputeBinding={inspection?.manifest.remote_compute_binding ?? null}
+            onOpenLocalHyp3DinsarPair={onOpenLocalHyp3DinsarPair}
+            openingLocalHyp3Pair={openingLocalHyp3Pair}
+            activeDinsarPair={activeDinsarPair}
+            onReopenActiveDinsarMap={onReopenActiveDinsarMap}
             onRemotePullbackComplete={(receipt: RemotePullbackLandReceipt) => {
               if (activeProjectId) {
                 void inspectInsarProject({ project_id: activeProjectId })
@@ -2191,6 +2215,10 @@ export function InsarStandardWorkbenchView({
             onOpenClassicStep={(step) => onSwitchToClassicStep(step)}
             onInterpretResults={onInterpretResults}
             onPushToMap={isSop01Local ? handlePushLocalBurstOverlay : onRequestPushToMap}
+            activeDinsarPair={activeDinsarPair}
+            onOpenLocalHyp3DinsarPair={onOpenLocalHyp3DinsarPair}
+            openingLocalHyp3Pair={openingLocalHyp3Pair}
+            onReopenActiveDinsarMap={onReopenActiveDinsarMap}
           />
         </div>
           </>

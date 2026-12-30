@@ -1184,7 +1184,8 @@ export function Hyp3JobsPanel({
                                               {isOnDisk &&
                                                 onOpenDinsarMap &&
                                                 (job.job_type === "INSAR_GAMMA" ||
-                                                  job.job_type === "INSAR_ISCE_BURST") &&
+                                                  job.job_type === "INSAR_ISCE_BURST" ||
+                                                  job.job_type === "INSAR_ISCE_MULTI_BURST") &&
                                                 localRec?.saved_path && (
                                                   <button
                                                     type="button"

@@ -2162,6 +2162,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [insarMapPixelData, setInsarMapPixelData] = useState<MintpyPixelData | null>(null);
   const [insarMapDinsarPixelData, setInsarMapDinsarPixelData] =
     useState<Hyp3DinsarPixelQueryResult | null>(null);
+  const insarMapDinsarPixelRef = useRef<Hyp3DinsarPixelQueryResult | null>(null);
+  insarMapDinsarPixelRef.current = insarMapDinsarPixelData;
   const [insarMapQueryingPixel, setInsarMapQueryingPixel] = useState<boolean>(false);
   const [insarMapInspectError, setInsarMapInspectError] = useState<string | null>(null);
   const [insarMapCompareRefLalo, setInsarMapCompareRefLalo] = useState<string | null>(null);
@@ -5730,6 +5732,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             p98AbsMmYr: mergedOverlay.p98AbsMmYr,
             managedByInsarMapBinding: true,
           });
+          const maskOrFringeChanged =
+            patch.minSpatialCoh !== undefined ||
+            patch.applyWaterMask !== undefined ||
+            patch.fringeScale !== undefined;
+          const openDinsarPixel = insarMapDinsarPixelRef.current;
+          if (
+            maskOrFringeChanged &&
+            openDinsarPixel?.lat != null &&
+            openDinsarPixel?.lon != null
+          ) {
+            void queryInsarMapPixel(
+              mergedOverlay,
+              openDinsarPixel.lat,
+              openDinsarPixel.lon,
+            );
+          }
         } catch {
           // Keep previous rendered overlay & legend in lockstep on worker failure.
         }
@@ -5867,7 +5885,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         // Keep previous rendered overlay & legend in lockstep on worker failure.
       }
     },
-    [cancelInsarMapDisplayDebounce, insarMapOverlay],
+    [cancelInsarMapDisplayDebounce, insarMapOverlay, queryInsarMapPixel],
   );
 
   useEffect(() => {

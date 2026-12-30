@@ -1208,11 +1208,20 @@ export function InsarProcessingPage({
     [computedPairStats.multiBurstPairs, excludedPairIds]
   );
 
-  // Detect clean 2-scene differential pair (same track/direction, exactly 1 pair).
+  // Detect clean single differential pair (same track/direction, exactly 1 pair).
   const isTwoSceneSinglePair = useMemo(() => {
-    if (scenes.length !== 2 || jobType === "RTC_GAMMA") return false;
-    return groupReport.groups.length === 1 && activePairs.length === 1;
-  }, [activePairs.length, groupReport.groups.length, jobType, scenes.length]);
+    if (jobType === "RTC_GAMMA") return false;
+    if (jobType === "INSAR_ISCE_MULTI_BURST") {
+      return groupReport.groups.length === 1 && activeMultiBurstPairs.length === 1;
+    }
+    return scenes.length === 2 && groupReport.groups.length === 1 && activePairs.length === 1;
+  }, [
+    activeMultiBurstPairs.length,
+    activePairs.length,
+    groupReport.groups.length,
+    jobType,
+    scenes.length,
+  ]);
 
   // Auto-enable wrapped phase, DEM, and LOS displacement (0 extra HyP3 credits)
   // once per unique 2-scene differential pair without overriding subsequent manual toggles.
@@ -1268,6 +1277,11 @@ export function InsarProcessingPage({
     },
     [onPushToMap],
   );
+
+  const handleReopenActiveDinsarMap = useCallback(() => {
+    if (!activeDinsarPair || !onPushToMap) return;
+    onPushToMap(buildHyp3DinsarOverlayLayer(activeDinsarPair));
+  }, [activeDinsarPair, onPushToMap]);
 
   const temporalFilteredCount = computedPairStats.temporalFilteredCount;
   const perpFilteredCount = computedPairStats.perpFilteredCount;
@@ -2411,6 +2425,10 @@ export function InsarProcessingPage({
           onPushLocalBurstToMap={onPushToMap}
           onOpenLocalHyp3DinsarPair={(inputPath) => void handleOpenHyp3DinsarPair(inputPath)}
           openingLocalHyp3Pair={openingLocalHyp3Pair}
+          activeDinsarPair={activeDinsarPair}
+          onReopenActiveDinsarMap={
+            activeDinsarPair && onPushToMap ? handleReopenActiveDinsarMap : undefined
+          }
           workflowFamily={workflowFamily}
           onChangeWorkflowFamily={setWorkflowFamily}
         />
@@ -2699,6 +2717,10 @@ export function InsarProcessingPage({
             onManifestChanged={handleManifestChanged}
             onOpenLocalHyp3DinsarPair={(inputPath) => void handleOpenHyp3DinsarPair(inputPath)}
             openingLocalHyp3Pair={openingLocalHyp3Pair}
+            activeDinsarPair={activeDinsarPair}
+            onReopenActiveDinsarMap={
+              activeDinsarPair && onPushToMap ? handleReopenActiveDinsarMap : undefined
+            }
           />
         </div>
         {activeTab === "compose" &&

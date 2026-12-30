@@ -10,6 +10,7 @@ import {
   FolderPlus,
   Layers,
   Loader2,
+  Map as MapIcon,
   Minus,
   Play,
   RefreshCw,
@@ -85,6 +86,7 @@ import {
   createInsarMapGenerationTracker,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
+import type { Hyp3DinsarPairResult } from "@/shell/api/insarDinsar";
 import {
   normalizeVelocityColormap,
   type InsarStretchMode,
@@ -292,6 +294,10 @@ export interface InsarInversionTabProps {
   onOpenLocalHyp3DinsarPair?: (inputPath: string) => void | Promise<void>;
   /** True while a local HyP3 single-pair D-InSAR import is running. */
   openingLocalHyp3Pair?: boolean;
+  /** Active Cloud HyP3 single-pair D-InSAR result (renders honest summary on unlocked Step 05). */
+  activeDinsarPair?: Hyp3DinsarPairResult | null;
+  /** Re-pushes the active single-pair D-InSAR layer onto the Map Workbench. */
+  onReopenActiveDinsarMap?: () => void;
 }
 
 interface WorkspaceSummaryView {
@@ -397,6 +403,8 @@ export function InsarInversionTab({
   onManifestChanged,
   onOpenLocalHyp3DinsarPair,
   openingLocalHyp3Pair = false,
+  activeDinsarPair = null,
+  onReopenActiveDinsarMap,
 }: InsarInversionTabProps) {
   const { t } = useI18n();
   const [internalSubStep, setInternalSubStep] = useState<InsarInversionSubStep>("03");
@@ -4423,6 +4431,161 @@ export function InsarInversionTab({
                   : undefined
               }
             />
+          ) : activeDinsarPair ? (
+            <div
+              data-testid="insar-step05-dinsar-summary-card"
+              className="mx-auto max-w-3xl space-y-4 rounded-sp-md border border-sp-line bg-sp-card p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-sp-line pb-3">
+                <div className="space-y-0.5 min-w-0">
+                  <h2 className="text-sm font-semibold text-sp-text">
+                    {t("panels.hyp3.dinsarSummaryCardTitle")}
+                  </h2>
+                  <p className="font-mono text-xs text-sp-text-muted tabular-nums truncate">
+                    {activeDinsarPair.reference_date && activeDinsarPair.secondary_date
+                      ? `${activeDinsarPair.reference_date} → ${activeDinsarPair.secondary_date}`
+                      : activeDinsarPair.pair_id}
+                    {activeDinsarPair.pass_direction ? ` · ${activeDinsarPair.pass_direction}` : ""}
+                  </p>
+                </div>
+                {onReopenActiveDinsarMap && (
+                  <button
+                    type="button"
+                    data-testid="insar-step05-reopen-dinsar-map-btn"
+                    onClick={onReopenActiveDinsarMap}
+                    className="eo-settings-btn-primary h-8 px-3 text-xs whitespace-nowrap inline-flex items-center gap-1.5"
+                  >
+                    <MapIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    <span>{t("panels.hyp3.dinsarReopenOnMapBtn")}</span>
+                  </button>
+                )}
+              </div>
+
+              {typeof activeDinsarPair.overlay_data_url === "string" &&
+                /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(
+                  activeDinsarPair.overlay_data_url.trim(),
+                ) && (
+                  <img
+                    src={activeDinsarPair.overlay_data_url}
+                    alt={activeDinsarPair.pair_id}
+                    data-testid="insar-step05-dinsar-preview-img"
+                    className="w-full max-h-[360px] object-contain rounded-sp-sm border border-sp-line bg-sp-canvas"
+                  />
+                )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs tabular-nums">
+                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2">
+                  <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricRange")}</div>
+                  <div className="font-mono font-semibold text-sp-text">
+                    {typeof activeDinsarPair.stats?.min_mm === "number"
+                      ? activeDinsarPair.stats.min_mm.toFixed(1)
+                      : "—"}{" "}
+                    ..{" "}
+                    {typeof activeDinsarPair.stats?.max_mm === "number"
+                      ? activeDinsarPair.stats.max_mm.toFixed(1)
+                      : "—"}
+                  </div>
+                  {typeof activeDinsarPair.stats?.p98_mm === "number" && (
+                    <div className="font-mono text-sp-text-muted">
+                      p98: {activeDinsarPair.stats.p98_mm.toFixed(1)} mm
+                    </div>
+                  )}
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2">
+                  <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricMedianCoh")}</div>
+                  <div className="font-mono font-semibold text-sp-text">
+                    {typeof activeDinsarPair.stats?.median_coherence === "number"
+                      ? activeDinsarPair.stats.median_coherence.toFixed(3)
+                      : "—"}
+                  </div>
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2">
+                  <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricBaseline")}</div>
+                  <div className="font-mono font-semibold text-sp-text truncate">
+                    {typeof activeDinsarPair.baseline_m === "number"
+                      ? `${activeDinsarPair.baseline_m.toFixed(1)} m`
+                      : "—"}
+                    {activeDinsarPair.pass_direction ? ` · ${activeDinsarPair.pass_direction}` : ""}
+                  </div>
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2">
+                  <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricRefPoint")}</div>
+                  <div className="font-mono font-semibold text-sp-text truncate">
+                    {activeDinsarPair.reference_lat != null && activeDinsarPair.reference_lon != null
+                      ? `${activeDinsarPair.reference_lat.toFixed(3)}, ${activeDinsarPair.reference_lon.toFixed(3)}`
+                      : "—"}
+                  </div>
+                </div>
+              </div>
+
+              {onOpenLocalHyp3DinsarPair && (
+                <div
+                  data-testid="insar-step05-hyp3-pair-bar"
+                  className="rounded-sp-md border border-sp-line bg-sp-canvas p-2.5 space-y-2"
+                >
+                  <div className="text-xs font-medium text-sp-text">
+                    {t("panels.hyp3.openLocalHyp3PairBtn")}
+                  </div>
+                  <input
+                    type="text"
+                    data-testid="insar-step05-hyp3-pair-input"
+                    value={dinsarQuickPathText}
+                    onChange={(e) => setDinsarQuickPathText(e.target.value)}
+                    placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
+                    className="eo-settings-input h-8 w-full px-2.5 font-mono text-xs"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="insar-step05-hyp3-pair-browse-folder-btn"
+                        disabled={openingLocalHyp3Pair}
+                        onClick={async () => {
+                          if (!isTauriDesktopHost()) return;
+                          const picked = await pickDirectory(t("panels.hyp3.openLocalHyp3PairBtn"));
+                          if (picked?.ok && picked.path) {
+                            setDinsarQuickPathText(picked.path);
+                            void onOpenLocalHyp3DinsarPair(picked.path);
+                          }
+                        }}
+                        className="eo-settings-btn-secondary h-7 px-2 text-xs"
+                      >
+                        {t("panels.hyp3.openLocalHyp3PairBrowseFolder")}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="insar-step05-hyp3-pair-browse-zip-btn"
+                        disabled={openingLocalHyp3Pair}
+                        onClick={async () => {
+                          if (!isTauriDesktopHost()) return;
+                          const picked = await pickOpenFile(
+                            t("panels.hyp3.openLocalHyp3PairBtn"),
+                            ["zip"],
+                          );
+                          if (picked?.ok && picked.path) {
+                            setDinsarQuickPathText(picked.path);
+                            void onOpenLocalHyp3DinsarPair(picked.path);
+                          }
+                        }}
+                        className="eo-settings-btn-secondary h-7 px-2 text-xs"
+                      >
+                        {t("panels.hyp3.openLocalHyp3PairBrowseZip")}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="insar-step05-hyp3-pair-submit-btn"
+                      disabled={openingLocalHyp3Pair || !dinsarQuickPathText.trim()}
+                      onClick={() => void onOpenLocalHyp3DinsarPair(dinsarQuickPathText.trim())}
+                      className="eo-settings-btn-primary h-7 px-3 text-xs disabled:opacity-45"
+                    >
+                      {openingLocalHyp3Pair && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      <span>{t("panels.hyp3.openLocalHyp3PairSubmit")}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           ) : (
             <div className="h-full flex flex-col items-center justify-center py-12 gap-3">
               <EmptyState
@@ -4461,7 +4624,46 @@ export function InsarInversionTab({
                         placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
                         className="eo-settings-input h-8 w-full px-2.5 font-mono text-xs"
                       />
-                      <div className="flex items-center justify-end gap-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid="insar-step05-hyp3-pair-browse-folder-btn"
+                            disabled={openingLocalHyp3Pair}
+                            onClick={async () => {
+                              if (!isTauriDesktopHost()) return;
+                              const picked = await pickDirectory(
+                                t("panels.hyp3.openLocalHyp3PairBtn"),
+                              );
+                              if (picked?.ok && picked.path) {
+                                setDinsarQuickPathText(picked.path);
+                                void onOpenLocalHyp3DinsarPair(picked.path);
+                              }
+                            }}
+                            className="eo-settings-btn-secondary h-7 px-2 text-xs"
+                          >
+                            {t("panels.hyp3.openLocalHyp3PairBrowseFolder")}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="insar-step05-hyp3-pair-browse-zip-btn"
+                            disabled={openingLocalHyp3Pair}
+                            onClick={async () => {
+                              if (!isTauriDesktopHost()) return;
+                              const picked = await pickOpenFile(
+                                t("panels.hyp3.openLocalHyp3PairBtn"),
+                                ["zip"],
+                              );
+                              if (picked?.ok && picked.path) {
+                                setDinsarQuickPathText(picked.path);
+                                void onOpenLocalHyp3DinsarPair(picked.path);
+                              }
+                            }}
+                            className="eo-settings-btn-secondary h-7 px-2 text-xs"
+                          >
+                            {t("panels.hyp3.openLocalHyp3PairBrowseZip")}
+                          </button>
+                        </div>
                         <button
                           type="button"
                           data-testid="insar-step05-hyp3-pair-submit-btn"

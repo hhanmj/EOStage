@@ -689,6 +689,9 @@ export function InsarMapHudAndInspector({
                 className="font-mono font-semibold text-sp-text truncate"
               >
                 {dinsarPixelData.lat.toFixed(4)}, {dinsarPixelData.lon.toFixed(4)}
+                {dinsarPixelData.row != null && dinsarPixelData.col != null
+                  ? ` · ${dinsarPixelData.row},${dinsarPixelData.col}`
+                  : ""}
               </div>
             </div>
           </div>
@@ -1700,18 +1703,21 @@ export function InsarMapHudAndInspector({
                     hasFiniteMin &&
                     hasFiniteMax &&
                     Math.abs(qgisResult.deformation_v_min + qgisResult.deformation_v_max) > 1e-6;
+                  const qgisDeformationUnit = caps.isSinglePair
+                    ? "mm"
+                    : layer.unit || "mm/yr";
                   return isAsymmetricExport
                     ? t("panels.hyp3.mapQgisExportMetaRange", {
                         count: qgisResult.included_layers.length,
                         colormap: qgisResult.colormap_id || resolvedColormap,
                         vmin: qgisResult.deformation_v_min.toFixed(1),
                         vmax: qgisResult.deformation_v_max.toFixed(1),
-                        unit: layer.unit || "mm/yr",
+                        unit: qgisDeformationUnit,
                       })
                     : t("panels.hyp3.mapQgisExportMeta", {
                         count: qgisResult.included_layers.length,
                         vmax: qgisResult.deformation_v_max.toFixed(1),
-                        unit: layer.unit || "mm/yr",
+                        unit: qgisDeformationUnit,
                       });
                 })()}
               </div>

@@ -432,6 +432,51 @@ export function InsarWorkbenchTopbar({
               </span>
             </button>
           </div>
+        ) : activeRecipeId === "sop_05_hyp3_dinsar" ||
+          (!activeRecipeId && effectiveFamily === "dinsar") ? (
+          <div
+            data-testid="insar-env-readiness-pill"
+            className="inline-flex h-7 items-center gap-0.5 rounded-sp-sm border border-sp-line bg-sp-card/60 px-1 shrink-0"
+            title={`${earthdataReady ? t("panels.insarWorkbench.envEarthdataReady") : t("panels.insarWorkbench.envEarthdataMissing")} · ${creditsSummary}`}
+          >
+            <button
+              type="button"
+              data-testid="insar-env-earthdata-btn"
+              onClick={onOpenAccountSettings}
+              title={`${earthdataReady ? t("panels.insarWorkbench.envEarthdataReady") : t("panels.insarWorkbench.envEarthdataMissing")} · ${creditsSummary}`}
+              aria-label={earthdataReady ? t("panels.insarWorkbench.envEarthdataReady") : t("panels.insarWorkbench.envEarthdataMissing")}
+              className={cn(
+                "inline-flex h-5 items-center gap-1.5 rounded-[4px] px-1.5 text-xs transition-colors cursor-pointer whitespace-nowrap",
+                earthdataReady
+                  ? "text-sp-text-secondary hover:bg-sp-hover"
+                  : "bg-sp-warning-bg/70 text-sp-warning-text hover:bg-sp-warning-bg",
+              )}
+            >
+              <span
+                className={cn(
+                  "h-2 w-2 rounded-full shrink-0",
+                  earthdataReady ? "bg-sp-success-text" : "bg-sp-warning-text",
+                )}
+                aria-hidden="true"
+              />
+              <span className="hidden md:inline whitespace-nowrap">
+                {earthdataReady
+                  ? t("panels.insarWorkbench.envEarthdataReady")
+                  : `${t("panels.insarWorkbench.envEarthdataMissing")} →`}
+              </span>
+            </button>
+
+            <span
+              data-testid="insar-env-ready-count"
+              className="md:hidden pr-1 font-mono text-xs tabular-nums text-sp-text-secondary whitespace-nowrap"
+              aria-hidden="true"
+            >
+              {t("panels.insarWorkbench.envReadyShort", {
+                ready: String(earthdataReady ? 1 : 0),
+                total: "1",
+              })}
+            </span>
+          </div>
         ) : (
         <div
           data-testid="insar-env-readiness-pill"
