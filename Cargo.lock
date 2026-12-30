@@ -2516,6 +2516,7 @@ dependencies = [
  "insar-core",
  "libc",
  "libloading 0.8.9",
+ "png 0.17.16",
  "quick-xml",
  "rayon",
  "serde",
@@ -2524,6 +2525,7 @@ dependencies = [
  "thiserror 1.0.69",
  "windows-sys 0.61.2",
  "zip",
+ "zune-jpeg",
 ]
 
 [[package]]
