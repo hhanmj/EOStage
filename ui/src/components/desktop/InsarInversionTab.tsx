@@ -950,7 +950,7 @@ export function InsarInversionTab({
       mintpyDir: pipelineStatus?.mintpy_dir ?? null,
       previewPngDataUrl: overviewData?.preview_png_data_url ?? null,
       overviewStats: overviewData?.stats ?? null,
-      // Carbon Major-1 / Codex M3: bind rendered colorbar strictly to returned PNG colormap.
+      // Bind rendered colorbar strictly to the returned PNG colormap.
       velocityColormap: normalizeVelocityColormap(overviewData?.colormap ?? velocityColormap),
       velocityMinSpatialCoh:
         overviewData?.stats?.applied_min_spatial_coh ?? velocityMinSpatialCoh,
@@ -2596,7 +2596,7 @@ export function InsarInversionTab({
   };
 
   const handleOpenWorkspaceDir = async () => {
-    const dir = workspaceResult?.workspace_dir || activePipelineWs;
+    const dir = (workspaceResult?.workspace_dir || activePipelineWs || workspaceDir).trim();
     if (!dir) return;
     setWorkspaceError(null);
     setWorkspaceErrorCode(null);
@@ -2616,7 +2616,7 @@ export function InsarInversionTab({
   };
 
   const handleOpenGacosDir = async () => {
-    const baseDir = workspaceResult?.workspace_dir || activePipelineWs;
+    const baseDir = (workspaceResult?.workspace_dir || activePipelineWs || workspaceDir).trim();
     if (!baseDir) return;
     const sep = baseDir.includes("\\") ? "\\" : "/";
     const gacosDir = `${baseDir.replace(/[\\/]+$/, "")}${sep}GACOS`;
@@ -2633,7 +2633,7 @@ export function InsarInversionTab({
   };
 
   const handleCopyGacosPath = async () => {
-    const baseDir = workspaceResult?.workspace_dir || activePipelineWs;
+    const baseDir = (workspaceResult?.workspace_dir || activePipelineWs || workspaceDir).trim();
     if (!baseDir) return;
     const sep = baseDir.includes("\\") ? "\\" : "/";
     const gacosDir = `${baseDir.replace(/[\\/]+$/, "")}${sep}GACOS`;
@@ -3766,7 +3766,11 @@ export function InsarInversionTab({
                   {tropoMethod === "no" && t("panels.hyp3.inversionTropoNoHint")}
                 </p>
                 {tropoMethod === "gacos" && (() => {
-                  const baseDir = workspaceResult?.workspace_dir || activePipelineWs;
+                  const baseDir = (
+                    workspaceResult?.workspace_dir ||
+                    activePipelineWs ||
+                    workspaceDir
+                  ).trim();
                   const sep = baseDir && baseDir.includes("\\") ? "\\" : "/";
                   const expectedGacosPath = baseDir
                     ? `${baseDir.replace(/[\\/]+$/, "")}${sep}GACOS`
@@ -3804,6 +3808,11 @@ export function InsarInversionTab({
                           type="button"
                           data-testid="insar-open-gacos-dir-btn"
                           disabled={!baseDir}
+                          title={
+                            baseDir
+                              ? t("panels.hyp3.inversionOpenGacosDir")
+                              : t("panels.hyp3.inversionGacosOpenDisabledTooltip")
+                          }
                           onClick={() => void handleOpenGacosDir()}
                           className="eo-settings-btn-secondary h-7 flex-1 px-2 text-xs whitespace-nowrap disabled:opacity-45"
                         >

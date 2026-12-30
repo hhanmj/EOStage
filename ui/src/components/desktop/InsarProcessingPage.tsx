@@ -296,6 +296,7 @@ export function InsarProcessingPage({
     };
   }, [clearPendingVelocityDisplay]);
   const activeProjectRef = useRef<InsarProjectInspection | null>(null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
 
   const refreshEntryStackCount = useCallback(async () => {
     if (!(isTauriDesktopHost() || hasIfgManifestTestAdapterForTests())) return;
@@ -1956,17 +1957,55 @@ export function InsarProcessingPage({
     const stageRecords = inversionRuntime?.stageRecords ?? [];
     const completedSteps = countCompletedInsarSteps(stageRecords);
     const stageFailed = stageRecords.filter((record) => record.status === "failed").length;
+    const effectiveProjectId =
+      activeProjectId ?? activeProjectRef.current?.manifest.project_id ?? null;
 
-    const resultMetrics = inversionRuntime
-      ? {
-          epochs: inversionRuntime.epochCount,
-          pairs: inversionRuntime.pairCount,
-          steps_completed: completedSteps.length,
-          steps_total: INSAR_PIPELINE_DISPLAY_STAGE_COUNT,
-          steps_failed: stageFailed,
-          ...(inversionRuntime.resultMeta ? { summary: inversionRuntime.resultMeta } : {}),
-        }
-      : null;
+    const overviewStats = inversionRuntime?.overviewStats ?? null;
+    const stableRmsMetrics = inversionRuntime?.modeQuality?.metrics?.stable_rms ?? null;
+    const validPixels =
+      overviewStats?.full_valid_pixels ?? overviewStats?.valid_sampled_pixels ?? null;
+    const minSpatialCoh =
+      overviewStats?.applied_min_spatial_coh ?? inversionRuntime?.velocityMinSpatialCoh ?? null;
+
+    const resultMetrics =
+      inversionRuntime || effectiveProjectId
+        ? {
+            ...(inversionRuntime
+              ? {
+                  epochs: inversionRuntime.epochCount,
+                  pairs: inversionRuntime.pairCount,
+                  steps_completed: completedSteps.length,
+                  steps_total: INSAR_PIPELINE_DISPLAY_STAGE_COUNT,
+                  steps_failed: stageFailed,
+                  ...(inversionRuntime.resultMeta ? { summary: inversionRuntime.resultMeta } : {}),
+                  ...(typeof overviewStats?.min_mm_yr === "number"
+                    ? { min_mm_yr: overviewStats.min_mm_yr }
+                    : {}),
+                  ...(typeof overviewStats?.max_mm_yr === "number"
+                    ? { max_mm_yr: overviewStats.max_mm_yr }
+                    : {}),
+                  ...(typeof overviewStats?.mean_mm_yr === "number"
+                    ? { mean_mm_yr: overviewStats.mean_mm_yr }
+                    : {}),
+                  ...(typeof overviewStats?.p98_abs_mm_yr === "number"
+                    ? { p98_abs_mm_yr: overviewStats.p98_abs_mm_yr }
+                    : {}),
+                  ...(typeof overviewStats?.sigma_mad_mm_yr === "number"
+                    ? { sigma_mad_mm_yr: overviewStats.sigma_mad_mm_yr }
+                    : {}),
+                  ...(typeof validPixels === "number" ? { valid_pixels: validPixels } : {}),
+                  ...(typeof minSpatialCoh === "number" ? { min_spatial_coh: minSpatialCoh } : {}),
+                  ...(typeof stableRmsMetrics?.no_median_mm === "number"
+                    ? { rms_before_mm: stableRmsMetrics.no_median_mm }
+                    : {}),
+                  ...(typeof stableRmsMetrics?.corrected_median_mm === "number"
+                    ? { rms_after_mm: stableRmsMetrics.corrected_median_mm }
+                    : {}),
+                }
+              : {}),
+            ...(effectiveProjectId ? { project_id: effectiveProjectId } : {}),
+          }
+        : null;
 
     const summaryParts: string[] = [];
     if (inversionRuntime?.activeStackName) {
@@ -2009,6 +2048,7 @@ export function InsarProcessingPage({
       networkSummary: summaryParts.join("; "),
       pipelineStatus: inversionRuntime?.pipelineState ?? "idle",
       completedSteps,
+      activeProjectId: effectiveProjectId,
       resultMetrics,
       modeQuality: inversionRuntime?.modeQuality ?? null,
       recentErrors: insarErrorLog,
@@ -2219,6 +2259,7 @@ export function InsarProcessingPage({
               clearPendingVelocityDisplay();
             }
             activeProjectRef.current = insp;
+            setActiveProjectId((prev) => (prev === nextProjId ? prev : nextProjId));
           }}
           onRequestRunPipeline={(eff, linkedWs, linkedMid) => {
             const proj = activeProjectRef.current;

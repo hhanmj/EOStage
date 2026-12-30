@@ -134,6 +134,8 @@ export interface InsarLiveContextInput {
   networkSummary?: string | null;
   pipelineStatus?: string | null;
   completedSteps?: readonly string[];
+  /** Safe non-path active InSAR project identifier (scrubbed before serialization). */
+  activeProjectId?: string | null;
   resultMetrics?: Readonly<Record<string, unknown>> | null;
   /** Canonical correction verdict shown by the UI; never inferred from status. */
   modeQuality?: InsarModeQualityContextInput | null;
@@ -237,8 +239,17 @@ const RESULT_METRIC_NUMBER_KEYS = [
   "steps_completed",
   "steps_total",
   "steps_failed",
+  "min_mm_yr",
+  "max_mm_yr",
+  "mean_mm_yr",
+  "p98_abs_mm_yr",
+  "sigma_mad_mm_yr",
+  "valid_pixels",
+  "min_spatial_coh",
+  "rms_before_mm",
+  "rms_after_mm",
 ] as const;
-const RESULT_METRIC_STRING_KEYS = ["summary", "units", "stack"] as const;
+const RESULT_METRIC_STRING_KEYS = ["summary", "units", "stack", "project_id"] as const;
 const MODE_QUALITY_MAX_REASON_CODES = 3;
 const MODE_QUALITY_REASON_CODE_MAX = 32;
 
@@ -311,7 +322,12 @@ export function buildInsarLiveContextSnapshot(
         flags,
       ),
       completed_steps: buildCompletedSteps(input.completedSteps, flags),
-      result_metrics: buildResultMetrics(input.resultMetrics, input.modeQuality, flags),
+      result_metrics: buildResultMetrics(
+        input.resultMetrics,
+        input.modeQuality,
+        input.activeProjectId,
+        flags,
+      ),
     },
     recent_errors: buildRecentErrors(input.recentErrors, flags),
     truncated: flags.truncated,
@@ -473,6 +489,7 @@ function buildCompletedSteps(
 function buildResultMetrics(
   metrics: Readonly<Record<string, unknown>> | null | undefined,
   modeQuality: InsarModeQualityContextInput | null | undefined,
+  activeProjectId: string | null | undefined,
   flags: TrimFlags,
 ): Record<string, unknown> | null {
   const out: Record<string, unknown> = {};
@@ -488,8 +505,15 @@ function buildResultMetrics(
       if (!(key in metrics)) continue;
       const value = metrics[key];
       if (typeof value === "string") {
-        out[key] = text(value, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);
+        const cleaned = text(value, INSAR_LIVE_CONTEXT_MAX_MESSAGE_CHARS, flags);
+        if (cleaned) out[key] = cleaned;
       }
+    }
+  }
+  if (!("project_id" in out) && typeof activeProjectId === "string" && activeProjectId.trim()) {
+    const cleanedProjectId = text(activeProjectId, COMPLETED_STEP_MAX, flags);
+    if (cleanedProjectId) {
+      out.project_id = cleanedProjectId;
     }
   }
   if (modeQuality) {

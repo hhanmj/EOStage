@@ -495,3 +495,61 @@ test("preserves real Hyp3/MintPy error codes in the recent_errors identity", () 
     entries.join(" | "),
   );
 });
+
+test("preserves real velocity, coherence, RMS metrics and safe project_id while redacting local paths", () => {
+  const snapshot = buildInsarLiveContextSnapshot(
+    baseInput({
+      activeModule: "05",
+      activeProjectId: "proj_mexico_2025",
+      resultMetrics: {
+        epochs: 11,
+        pairs: 24,
+        min_mm_yr: -144.42,
+        max_mm_yr: 18.6,
+        mean_mm_yr: -22.3,
+        p98_abs_mm_yr: 121.5,
+        sigma_mad_mm_yr: 4.8,
+        valid_pixels: 84210,
+        min_spatial_coh: 0.45,
+        rms_before_mm: 5.12,
+        rms_after_mm: 2.84,
+        nan_drop: Number.NaN,
+        inf_drop: Number.POSITIVE_INFINITY,
+        secret_field: "must-be-dropped",
+      },
+    }),
+  );
+
+  assert.deepEqual(snapshot.inversion?.result_metrics, {
+    epochs: 11,
+    pairs: 24,
+    min_mm_yr: -144.42,
+    max_mm_yr: 18.6,
+    mean_mm_yr: -22.3,
+    p98_abs_mm_yr: 121.5,
+    sigma_mad_mm_yr: 4.8,
+    valid_pixels: 84210,
+    min_spatial_coh: 0.45,
+    rms_before_mm: 5.12,
+    rms_after_mm: 2.84,
+    project_id: "proj_mexico_2025",
+  });
+  assert.equal(validateInsarLiveContextSnapshot(snapshot).ok, true);
+
+  // Local filesystem paths supplied as project_id or activeProjectId must always be redacted.
+  const leakedPathSnapshot = buildInsarLiveContextSnapshot(
+    baseInput({
+      activeModule: "05",
+      activeProjectId: "/Users/demo/eostage/mexico-city",
+      resultMetrics: {
+        min_mm_yr: -120.5,
+        project_id: "C:\\Users\\demo\\eostage\\mexico-city",
+      },
+    }),
+  );
+  const serialized = serializeInsarLiveContext(leakedPathSnapshot);
+  assert.ok(!serialized.includes("/Users/demo"), `POSIX path leaked: ${serialized}`);
+  assert.ok(!serialized.includes("C:\\\\Users\\\\demo"), `Windows path leaked: ${serialized}`);
+  assert.equal(leakedPathSnapshot.inversion?.result_metrics?.min_mm_yr, -120.5);
+  assert.equal(validateInsarLiveContextSnapshot(leakedPathSnapshot).ok, true);
+});

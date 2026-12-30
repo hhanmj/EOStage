@@ -701,3 +701,102 @@ test("P1 #10: Configuring NASA Earthdata dispatches eostage:credentials-changed 
     clearTestDesktopShellBridge();
   }
 });
+
+test("P2-INSAR-5: Step 04 gacos open-folder button is disabled with tooltip when unbound and opens workspace GACOS dir when bound", async () => {
+  setCurrentLocale("zh-CN");
+  const openedDirs: string[] = [];
+  setHyp3TestAdapter({
+    getState: async () => ({
+      earthdata_readiness: "ready",
+      prefs: { deployment: "basic", default_output_dir: null },
+      jobs: [],
+      active_downloads: [],
+    }),
+    refreshAccountAndCosts: async () => { throw new Error("unused"); },
+    submitJobs: async () => { throw new Error("unused"); },
+    syncJobs: async () => ({ deployment: "basic", jobs: [], truncated: false }),
+    downloadFile: async () => { throw new Error("unused"); },
+    cancelDownload: async () => undefined,
+    savePrefs: async (p) => p,
+    openOutputDir: async (_deployment, _jobId, overridePath) => {
+      if (overridePath) openedDirs.push(overridePath);
+    },
+    inspectLocalProduct: async () => { throw new Error("unused"); },
+    prepareMintpyWorkspace: async () => { throw new Error("unused"); },
+    fetchOrbitVectors: async () => ({ vectors: {}, missing: [] }),
+  });
+  setIfgManifestTestAdapterForTests({
+    list: async () => [],
+    importLocalDir: async () => { throw new Error("unused"); },
+    verifyStack: async () => { throw new Error("unused"); },
+    removeStack: async () => undefined,
+    prepareWorkspace: async () => { throw new Error("unused"); },
+    openDir: async () => undefined,
+  });
+  setInsarMintpyTestAdapterForTests({
+    runPipeline: async () => { throw new Error("unused"); },
+    getRunStatus: async (ws) => ({
+      run_id: "run-gacos-1",
+      workspace_dir: ws,
+      mintpy_dir: `${ws}/mintpy`,
+      state: "completed",
+      stages: [],
+      logs_tail: [],
+    }),
+    applyCorrections: async () => { throw new Error("unused"); },
+    queryResult: async () => ({
+      ok: true,
+      shape: [10, 10],
+      dates: ["20241001", "20241101"],
+      stats: { min_mm_yr: -20, max_mm_yr: 10, mean_mm_yr: -2, p98_abs_mm_yr: 18 },
+    }),
+    queryPixel: async () => { throw new Error("unused"); },
+    checkWeather: async () => { throw new Error("unused"); },
+    exportProduct: async () => { throw new Error("unused"); },
+    cancelRun: async () => undefined,
+  });
+
+  const controllerRef: { current: InsarInversionWorkbenchController | null } = { current: null };
+  const view = render(
+    React.createElement(InsarInversionTab, {
+      active: true,
+      pageActive: true,
+      activeSubStep: "04",
+      jobs: [],
+      workbenchControllerRef: controllerRef,
+    }),
+  );
+
+  try {
+    await waitFor(() => assert.ok(view.queryByTestId("insar-tropo-method-select") !== null));
+    fireEvent.click(view.getByTestId("insar-tropo-method-select"));
+    fireEvent.click(view.getByRole("option", { name: "GACOS" }));
+
+    const openBtnUnbound = await waitFor(
+      () => view.getByTestId("insar-open-gacos-dir-btn") as HTMLButtonElement,
+    );
+    assert.equal(openBtnUnbound.disabled, true);
+    assert.ok(
+      (openBtnUnbound.getAttribute("title") ?? "").includes("工作区"),
+      `Disabled GACOS button must expose tooltip, got: ${openBtnUnbound.getAttribute("title")}`,
+    );
+
+    await act(async () => {
+      await controllerRef.current?.hydrateWorkspace("/tmp/eostage-test/cdmx-ws", "proj_mexico");
+    });
+
+    await waitFor(() => {
+      const btn = view.getByTestId("insar-open-gacos-dir-btn") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+    });
+    fireEvent.click(view.getByTestId("insar-open-gacos-dir-btn"));
+    await waitFor(() => {
+      assert.deepEqual(openedDirs, ["/tmp/eostage-test/cdmx-ws/GACOS"]);
+    });
+  } finally {
+    cleanup();
+    setHyp3TestAdapter(null);
+    setIfgManifestTestAdapterForTests(null);
+    setInsarMintpyTestAdapterForTests(null);
+  }
+});
