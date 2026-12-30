@@ -84,6 +84,178 @@ interface QuestionDraft {
 
 const EMPTY_DRAFT: QuestionDraft = { values: [], customActive: false, customText: "" };
 
+const CJK_IDEOGRAPH_RE = /[\u3400-\u9FFF\uF900-\uFAFF]/;
+
+const DECISION_AXIS_HEADER_LOCALE: Record<string, { "zh-CN": string; en: string; ja: string }> = {
+  purpose: {
+    "zh-CN": "研究目的（根决策）",
+    en: "Research Purpose",
+    ja: "研究目的",
+  },
+  sar_product_level: {
+    "zh-CN": "SAR 产品级别与相位能力",
+    en: "SAR Product Level & Phase Capability",
+    ja: "SAR プロダクトレベル・位相対応",
+  },
+  sar_sensor_family: {
+    "zh-CN": "SAR 传感器家族",
+    en: "SAR Sensor Family",
+    ja: "SAR センサー系統",
+  },
+  optical_sensor_route: {
+    "zh-CN": "光学传感器与获取路线",
+    en: "Optical Sensor & Access Route",
+    ja: "光学センサー・取得ルート",
+  },
+  time_window: {
+    "zh-CN": "检索时间窗口",
+    en: "Search Time Window",
+    ja: "検索時間ウィンドウ",
+  },
+};
+
+const DECISION_CHOICE_LABEL_LOCALE: Record<string, { "zh-CN": string; en: string; ja: string }> = {
+  insar_deformation: {
+    "zh-CN": "InSAR 地表形变与干涉测量",
+    en: "InSAR Surface Deformation & Interferometry",
+    ja: "InSAR 地表変動・干渉解析",
+  },
+  surface_water_backscatter: {
+    "zh-CN": "地表水体、洪涝与后向散射变化",
+    en: "Surface Water, Flooding & Backscatter Change",
+    ja: "地表水域・洪水・後方散乱変化",
+  },
+  optical_monitoring: {
+    "zh-CN": "光学植被、真彩色与热红外监测",
+    en: "Optical Vegetation, True-Color & Thermal Monitoring",
+    ja: "光学植生・トゥルーカラー・熱赤外観測",
+  },
+  multi_sensor_inventory: {
+    "zh-CN": "多源可用数据盘点对比",
+    en: "Multi-Sensor Data Availability Inventory",
+    ja: "マルチソース利用可能データ棚卸し",
+  },
+  SLC: {
+    "zh-CN": "Sentinel-1 SLC（保留复数相位）",
+    en: "Sentinel-1 SLC (Complex Phase Preserved)",
+    ja: "Sentinel-1 SLC（複素位相保持）",
+  },
+  "SLC-BURST": {
+    "zh-CN": "Sentinel-1 SLC-Burst（轻量化子条带）",
+    en: "Sentinel-1 SLC-Burst (Lightweight Sub-Swath)",
+    ja: "Sentinel-1 SLC-Burst（軽量サブスワス）",
+  },
+  NISAR_RSLC_GSLC_GUNW: {
+    "zh-CN": "NISAR RSLC / GSLC / GUNW",
+    en: "NISAR RSLC / GSLC / GUNW",
+    ja: "NISAR RSLC / GSLC / GUNW",
+  },
+  NISAR_RSLC: {
+    "zh-CN": "NISAR L 与 S 波段 L1 RSLC",
+    en: "NISAR L/S-Band L1 RSLC",
+    ja: "NISAR L/Sバンド L1 RSLC",
+  },
+  ALOS2_L1_1: {
+    "zh-CN": "ALOS-2 PALSAR-2 ScanSAR L1.1",
+    en: "ALOS-2 PALSAR-2 ScanSAR L1.1",
+    ja: "ALOS-2 PALSAR-2 ScanSAR L1.1",
+  },
+  GRD: {
+    "zh-CN": "Sentinel-1 GRD（仅幅度，不可干涉）",
+    en: "Sentinel-1 GRD (Amplitude Only, Non-Interferometric)",
+    ja: "Sentinel-1 GRD（振幅のみ・干渉不可）",
+  },
+  "sentinel-1": {
+    "zh-CN": "Sentinel-1（C 波段）",
+    en: "Sentinel-1 (C-Band)",
+    ja: "Sentinel-1（Cバンド）",
+  },
+  nisar: {
+    "zh-CN": "NISAR（L 与 S 波段）",
+    en: "NISAR (L & S-Band)",
+    ja: "NISAR（L・Sバンド）",
+  },
+  "alos-2": {
+    "zh-CN": "ALOS-2 PALSAR-2（L 波段）",
+    en: "ALOS-2 PALSAR-2 (L-Band)",
+    ja: "ALOS-2 PALSAR-2（Lバンド）",
+  },
+  "sentinel-2-l2a": {
+    "zh-CN": "Sentinel-2 L2A（10m 整景下载）",
+    en: "Sentinel-2 L2A (10m Full Scene Download)",
+    ja: "Sentinel-2 L2A（10m フルシーン取得）",
+  },
+  "landsat-c2-l2-download": {
+    "zh-CN": "Landsat Collection 2 L2（30m 整景下载）",
+    en: "Landsat Collection 2 L2 (30m Full Scene Download)",
+    ja: "Landsat Collection 2 L2（30m フルシーン取得）",
+  },
+  "gee-cloud-optical": {
+    "zh-CN": "GEE 云端 L8 / L9 C2 T1 L2 与 S2 SR",
+    en: "GEE Cloud L8/L9 C2 T1 L2 & S2 SR",
+    ja: "GEE クラウド L8/L9 C2 T1 L2・S2 SR",
+  },
+  "optical-compare-both": {
+    "zh-CN": "并列检索 Sentinel-2 与 Landsat C2",
+    en: "Compare Sentinel-2 & Landsat C2 Side by Side",
+    ja: "Sentinel-2 と Landsat C2 を並列検索",
+  },
+  recent_3m: {
+    "zh-CN": "最近 3 个月",
+    en: "Last 3 Months",
+    ja: "直近3か月",
+  },
+  recent_6m: {
+    "zh-CN": "最近 6 个月",
+    en: "Last 6 Months",
+    ja: "直近6か月",
+  },
+  recent_1y: {
+    "zh-CN": "最近 1 年",
+    en: "Last 1 Year",
+    ja: "直近1年",
+  },
+};
+
+export function localizeDecisionAxisHeader(
+  questionId: string,
+  rawHeader: string | null | undefined,
+  locale: "zh-CN" | "en" | "ja",
+): string {
+  const mapped = DECISION_AXIS_HEADER_LOCALE[questionId];
+  if (locale === "zh-CN") {
+    return (rawHeader && rawHeader.trim()) || mapped?.["zh-CN"] || "";
+  }
+  if (mapped) return mapped[locale];
+  const trimmed = rawHeader?.trim() || "";
+  if (trimmed && !CJK_IDEOGRAPH_RE.test(trimmed)) return trimmed;
+  return questionId && questionId !== "q1" ? questionId.replace(/[_-]+/g, " ") : "";
+}
+
+export function localizeDecisionOptionLabel(
+  opt: Pick<AgentQuestionOption, "value" | "label_zh">,
+  locale: "zh-CN" | "en" | "ja",
+): string {
+  const mapped = DECISION_CHOICE_LABEL_LOCALE[opt.value];
+  if (locale === "zh-CN") {
+    return (opt.label_zh && opt.label_zh.trim()) || mapped?.["zh-CN"] || opt.value;
+  }
+  if (mapped) return mapped[locale];
+  const trimmed = opt.label_zh?.trim() || "";
+  if (trimmed && !CJK_IDEOGRAPH_RE.test(trimmed)) return trimmed;
+  return opt.value;
+}
+
+export function localizeDecisionOptionDescription(
+  rawDesc: string | null | undefined,
+  locale: "zh-CN" | "en" | "ja",
+): string | null {
+  const trimmed = typeof rawDesc === "string" ? rawDesc.trim() : "";
+  if (!trimmed) return null;
+  if (locale === "zh-CN") return trimmed;
+  return CJK_IDEOGRAPH_RE.test(trimmed) ? null : trimmed;
+}
+
 function draftHasAnswer(draft: QuestionDraft | undefined): boolean {
   if (!draft) return false;
   return draft.values.length > 0 || (draft.customActive && draft.customText.trim().length > 0);
@@ -113,7 +285,9 @@ export function AgentQuestionCard({
   onDismiss,
   className,
 }: AgentQuestionCardProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const colonSep = locale === "zh-CN" ? "：" : ": ";
+  const listSep = locale === "zh-CN" ? "、" : ", ";
   const [internalSelected, setInternalSelected] = useState<string | null>(null);
   const [internalMulti, setInternalMulti] = useState<string[]>([]);
   const [draftByQid, setDraftByQid] = useState<Record<string, QuestionDraft>>({});
@@ -182,20 +356,21 @@ export function AgentQuestionCard({
     for (const q of normalizedQuestions) {
       const draft = source[q.id] ?? EMPTY_DRAFT;
       const chosenOpts = q.options.filter((opt) => draft.values.includes(opt.value));
-      const labelsZh = chosenOpts.map((opt) => opt.label_zh || opt.value);
+      const localizedLabels = chosenOpts.map((opt) => localizeDecisionOptionLabel(opt, locale));
       const customTrimmed = draft.customActive ? draft.customText.trim() : "";
       if (chosenOpts.length > 0 || customTrimmed.length > 0) {
         answeredCount += 1;
         list.push({
           question_id: q.id,
           values: chosenOpts.map((opt) => opt.value),
-          labels_zh: labelsZh,
+          labels_zh: localizedLabels,
           custom_text: customTrimmed.length > 0 ? customTrimmed : null,
         });
-        const itemParts = [...labelsZh];
+        const itemParts = [...localizedLabels];
         if (customTrimmed.length > 0) itemParts.push(customTrimmed);
-        const prefix = q.header_zh ? `${q.header_zh}：` : "";
-        summaryParts.push(`${prefix}${itemParts.join("、")}`);
+        const localizedHeader = localizeDecisionAxisHeader(q.id, q.header_zh, locale);
+        const prefix = localizedHeader ? `${localizedHeader}${colonSep}` : "";
+        summaryParts.push(`${prefix}${itemParts.join(listSep)}`);
       }
     }
     return {
@@ -261,13 +436,14 @@ export function AgentQuestionCard({
       setDraftByQid(nextDraftMap);
 
       if (!isMultiQuestion) {
+        const localizedLabel = localizeDecisionOptionLabel(opt, locale);
         const answer: AgentQuestionAnswer = {
           question_id: q.id,
           values: [opt.value],
-          labels_zh: [opt.label_zh || opt.value],
+          labels_zh: [localizedLabel],
           custom_text: null,
         };
-        void onSubmitAnswers([answer], opt.label_zh || opt.value);
+        void onSubmitAnswers([answer], localizedLabel);
         return;
       }
 
@@ -473,29 +649,37 @@ export function AgentQuestionCard({
     <Lock className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
   );
 
-  const headerTitleText =
-    titleZh && titleZh.trim().length > 0 ? titleZh : t("agent.question.badge");
+  const localizedTitle =
+    titleZh && titleZh.trim().length > 0
+      ? locale === "zh-CN" || !CJK_IDEOGRAPH_RE.test(titleZh)
+        ? titleZh.trim()
+        : t("agent.question.badge")
+      : t("agent.question.badge");
+  const headerTitleText = localizedTitle;
   const normalizedSummary = answerSummaryZh?.trim() ?? "";
 
   // Compact summary line for settled state when no explicit summary string was provided
   const computedSettledSummary = useMemo(() => {
-    if (normalizedSummary.length > 0) return normalizedSummary;
+    if (normalizedSummary.length > 0 && (locale === "zh-CN" || !CJK_IDEOGRAPH_RE.test(normalizedSummary))) {
+      return normalizedSummary;
+    }
     if (!isLocked || isDismissed) return "";
     const parts: string[] = [];
     for (const q of normalizedQuestions) {
       const { values, customText } = resolvedSelectedForQuestion(q);
       const labels = q.options
         .filter((opt) => values.includes(opt.value))
-        .map((opt) => opt.label_zh || opt.value);
+        .map((opt) => localizeDecisionOptionLabel(opt, locale));
       if (customText && customText.trim()) labels.push(customText.trim());
       if (labels.length > 0) {
-        const prefix = isMultiQuestion && q.header_zh ? `${q.header_zh}：` : "";
-        parts.push(`${prefix}${labels.join("、")}`);
+        const localizedHeader = localizeDecisionAxisHeader(q.id, q.header_zh, locale);
+        const prefix = isMultiQuestion && localizedHeader ? `${localizedHeader}${colonSep}` : "";
+        parts.push(`${prefix}${labels.join(listSep)}`);
       }
     }
     return parts.join(" · ");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [answers, effectiveMulti, effectiveSelected, isDismissed, isLocked, isMultiQuestion, normalizedQuestions, normalizedSummary]);
+  }, [answers, colonSep, effectiveMulti, effectiveSelected, isDismissed, isLocked, isMultiQuestion, listSep, locale, normalizedQuestions, normalizedSummary]);
 
   const hasAnyOptionsToInspect = normalizedQuestions.some((q) => q.options.length > 0);
   const currentDraft = getDraft(currentQuestion.id);
@@ -613,10 +797,10 @@ export function AgentQuestionCard({
                   <div className="flex flex-wrap items-baseline gap-1.5">
                     {isMultiQuestion && (
                       <span className="text-xs font-semibold text-sp-text-secondary tabular-nums">
-                        {qIdx + 1}. {q.header_zh || ""}
+                        {qIdx + 1}. {localizeDecisionAxisHeader(q.id, q.header_zh, locale)}
                       </span>
                     )}
-                    {q.question_zh && (
+                    {q.question_zh && (locale === "zh-CN" || !CJK_IDEOGRAPH_RE.test(q.question_zh)) && (
                       <span className="text-xs text-sp-text-secondary select-text">
                         {q.question_zh}
                       </span>
@@ -629,10 +813,8 @@ export function AgentQuestionCard({
                     >
                       {q.options.map((opt, idx) => {
                         const isSelected = qSelectedValues.includes(opt.value);
-                        const optDesc =
-                          typeof opt.description_zh === "string" && opt.description_zh.trim()
-                            ? opt.description_zh.trim()
-                            : null;
+                        const optLabel = localizeDecisionOptionLabel(opt, locale);
+                        const optDesc = localizeDecisionOptionDescription(opt.description_zh, locale);
                         return (
                           <button
                             key={`${opt.value}-${idx}`}
@@ -653,7 +835,7 @@ export function AgentQuestionCard({
                               <Check className="mt-0.5 h-3 w-3 shrink-0 text-sp-accent" />
                             )}
                             <span className="flex flex-col gap-0.5 min-w-0">
-                              <span>{opt.label_zh}</span>
+                              <span>{optLabel}</span>
                               {optDesc && (
                                 <span className="text-xs font-normal leading-[1.4] text-sp-text-muted">
                                   {optDesc}
@@ -770,24 +952,37 @@ export function AgentQuestionCard({
         data-testid={`agent-question-item-${safeQuestionIdx}`}
         className="flex flex-col px-4 py-3 gap-2.5"
       >
-        {(currentQuestion.header_zh && currentQuestion.header_zh !== headerTitleText) ||
-        showCurrentPrompt ? (
-          <div className="flex flex-wrap items-baseline gap-2">
-            {currentQuestion.header_zh && currentQuestion.header_zh !== headerTitleText && (
-              <span className="inline-flex items-center rounded-md bg-sp-surface-muted border border-sp-line/60 px-1.5 py-0.5 text-xs font-semibold text-sp-text-secondary shrink-0">
-                {currentQuestion.header_zh}
-              </span>
-            )}
-            {showCurrentPrompt && (
-              <div
-                data-testid="agent-question-prompt"
-                className="text-sm leading-[1.55] text-sp-text select-text break-words"
-              >
-                {currentQuestion.question_zh}
-              </div>
-            )}
-          </div>
-        ) : null}
+        {(() => {
+          const currentHeader = localizeDecisionAxisHeader(
+            currentQuestion.id,
+            currentQuestion.header_zh,
+            locale,
+          );
+          const showHeaderBadge = Boolean(currentHeader && currentHeader !== headerTitleText);
+          const currentPromptText =
+            currentQuestion.question_zh &&
+            (locale === "zh-CN" || !CJK_IDEOGRAPH_RE.test(currentQuestion.question_zh))
+              ? currentQuestion.question_zh
+              : null;
+          if (!showHeaderBadge && !(showCurrentPrompt && currentPromptText)) return null;
+          return (
+            <div className="flex flex-wrap items-baseline gap-2">
+              {showHeaderBadge && (
+                <span className="inline-flex items-center rounded-md bg-sp-surface-muted border border-sp-line/60 px-1.5 py-0.5 text-xs font-semibold text-sp-text-secondary shrink-0">
+                  {currentHeader}
+                </span>
+              )}
+              {showCurrentPrompt && currentPromptText && (
+                <div
+                  data-testid="agent-question-prompt"
+                  className="text-sm leading-[1.55] text-sp-text select-text break-words"
+                >
+                  {currentPromptText}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {currentQuestion.options.length > 0 && (
           <div
@@ -797,10 +992,8 @@ export function AgentQuestionCard({
             {currentQuestion.options.map((opt, idx) => {
               const isSelected = qSelectedValues.includes(opt.value);
               const isKeyFocused = activeOptionIdx === idx;
-              const optDesc =
-                typeof opt.description_zh === "string" && opt.description_zh.trim()
-                  ? opt.description_zh.trim()
-                  : null;
+              const optLabel = localizeDecisionOptionLabel(opt, locale);
+              const optDesc = localizeDecisionOptionDescription(opt.description_zh, locale);
 
               return (
                 <button
@@ -842,7 +1035,7 @@ export function AgentQuestionCard({
                   <span className="flex-1 min-w-0 flex flex-col gap-0.5">
                     <span className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-medium leading-[1.45] text-sp-text">
-                        {opt.label_zh}
+                        {optLabel}
                       </span>
                       {!hasAnySettledSelection && opt.recommended && !isSelected && (
                         <span className="inline-flex items-center rounded bg-sp-accent/10 px-1.5 py-0.5 text-xs font-medium text-sp-accent leading-none">

@@ -2,9 +2,9 @@ import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
-import { render, cleanup } from "../../test-utils/render-harness";
+import { render, cleanup, fireEvent } from "../../test-utils/render-harness";
 import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
-import { MiddleTruncateText } from "../ui/MiddleTruncateText";
+import { computeFittedHeadWidth, MiddleTruncateText, splitMiddleEllipsis } from "../ui/MiddleTruncateText";
 import {
   ScenePopup,
   PROVIDER_TO_XYZ_DOWNLOAD_SOURCE,
@@ -12,6 +12,7 @@ import {
   isSarTrackScene,
 } from "../WorkbenchMap";
 import { AgentPlanCard } from "./AgentPlanCard";
+import { AgentQuestionCard, type AgentQuestionAnswer } from "./agent/AgentQuestionCard";
 import type { SceneRow } from "../../lib/bridge";
 
 test.afterEach(() => {
@@ -192,4 +193,153 @@ test("P1-5 interaction: ScenePopup uses same-frame wording for SAR and overlappi
   assert.ok(s2View.container.textContent?.includes("Overlapping scenes (3)"));
   assert.ok(s2View.container.textContent?.includes("Relative orbit"));
   assert.ok(!s2View.container.textContent?.includes("Track"));
+});
+
+test("Carbon R1 P1-1 interaction: extractPolygonGeometryFromGeoJson validates all rings, strips 3D, auto-closes, and rejects malformed inner rings safely", () => {
+  const unclosed3d = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [100, 30, 500],
+        [101, 30, 510],
+        [101, 31, 520],
+        [100, 31, 530],
+      ],
+    ],
+  };
+  const res3d = extractPolygonGeometryFromGeoJson(unclosed3d);
+  assert.ok(res3d, "unclosed 3D polygon should normalize cleanly");
+  const ring = (res3d!.geometry.coordinates as number[][][])[0]!;
+  assert.equal(ring.length, 5, "unclosed ring should be auto-closed");
+  assert.deepEqual(ring[0], [100, 30]);
+  assert.deepEqual(ring[4], [100, 30]);
+  assert.ok(ring.every((pt) => pt.length === 2), "3D z-coordinate must be stripped to 2D");
+
+  const malformedHole = {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            [[10, 10], [11, 10], [11, 11], [10, 11], [10, 10]],
+            null,
+          ],
+        },
+      },
+      {
+        type: "Feature",
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            [[20, 20], [21, 20], [21, 21], [20, 21], [20, 20]],
+          ],
+        },
+      },
+    ],
+  };
+  const resMixed = extractPolygonGeometryFromGeoJson(malformedHole);
+  assert.ok(resMixed, "valid sibling polygon should still be extracted when another feature has a malformed hole");
+  assert.equal(resMixed!.geometry.type, "Polygon");
+  assert.deepEqual(resMixed!.bbox, { west: 20, south: 20, east: 21, north: 21, crs: "EPSG:4326" });
+
+  const collinear = {
+    type: "Polygon",
+    coordinates: [[[0, 0], [1, 0], [2, 0], [0, 0]]],
+  };
+  assert.equal(extractPolygonGeometryFromGeoJson(collinear), null);
+});
+
+test("Carbon R1 P2-2 interaction: AgentQuestionCard localizes decision_axes and separators in en and ja without Chinese leakage", () => {
+  const questions = [
+    {
+      id: "purpose",
+      header_zh: "研究目的（根决策）",
+      question_zh: "请选择您的研究目的",
+      multi_select: false,
+      options: [
+        {
+          value: "insar_deformation",
+          label_zh: "InSAR 地表形变与干涉测量",
+          description_zh: "派生必须保留复数相位的 SAR 产品",
+        },
+      ],
+    },
+    {
+      id: "time_window",
+      header_zh: "检索时间窗口",
+      question_zh: "请选择时间范围",
+      multi_select: true,
+      options: [
+        { value: "recent_3m", label_zh: "最近 3 个月" },
+        { value: "recent_6m", label_zh: "最近 6 个月" },
+      ],
+    },
+  ];
+
+  for (const loc of ["en", "ja"] as const) {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, loc);
+    setCurrentLocale(loc);
+    const submitted: Array<{ answers: AgentQuestionAnswer[]; summary: string }> = [];
+    const view = render(
+      <I18nProvider>
+        <AgentQuestionCard
+          titleZh="检索范围确认"
+          questionZh="请选择"
+          options={[]}
+          questions={questions}
+          onSubmitAnswers={(answers, summary) => {
+            submitted.push({ answers, summary });
+          }}
+        />
+      </I18nProvider>,
+    );
+    const text = view.container.textContent ?? "";
+    assert.ok(!text.includes("研究目的（根决策）"), `${loc} must not leak zh-CN axis header`);
+    assert.ok(!text.includes("地表形变"), `${loc} must not leak zh-CN option label`);
+    assert.ok(!text.includes("复数相位"), `${loc} must not leak zh-CN option description`);
+    if (loc === "en") {
+      assert.ok(text.includes("InSAR Surface Deformation & Interferometry"));
+    } else {
+      assert.ok(text.includes("InSAR 地表変動・干渉解析"));
+    }
+    const opt0 = view.container.querySelector('[data-option-value="insar_deformation"]') as HTMLButtonElement;
+    assert.ok(opt0);
+    fireEvent.click(opt0);
+    const q2Opt0 = view.container.querySelector('[data-option-value="recent_3m"]') as HTMLButtonElement;
+    const q2Opt1 = view.container.querySelector('[data-option-value="recent_6m"]') as HTMLButtonElement;
+    assert.ok(q2Opt0 && q2Opt1);
+    fireEvent.click(q2Opt0);
+    fireEvent.click(q2Opt1);
+    const submitBtn = view.container.querySelector('[data-testid="agent-question-submit-btn"]') as HTMLButtonElement;
+    assert.ok(submitBtn);
+    fireEvent.click(submitBtn);
+    assert.equal(submitted.length, 1);
+    assert.ok(!submitted[0]!.summary.includes("："), `${loc} summary must not use fullwidth Chinese colon`);
+    assert.ok(!submitted[0]!.summary.includes("、"), `${loc} summary must not use Chinese enumeration comma`);
+    assert.ok(submitted[0]!.summary.includes(": "), `${loc} summary must use locale colon separator`);
+    assert.ok(submitted[0]!.summary.includes(", "), `${loc} summary must use locale list separator`);
+    cleanup();
+  }
+});
+
+test("Visual QA P1 #2 regression: MiddleTruncateText eliminates stray slack gap between ellipsis and tail", () => {
+  const swotName = "SWOT_L2_HR_LakeSP_Prior_020_345_NA_20250615T012345_20250615T012355_PID2_01.zip";
+  const [head, tail] = splitMiddleEllipsis(swotName, 12);
+  assert.equal(head + tail, swotName);
+  assert.equal(tail, "_PID2_01.zip");
+  assert.ok(!/\s$/.test(head) && !/^\s/.test(tail), "split boundary must have zero whitespace");
+
+  const monoMeasure = (s: string) => Array.from(s).length * 8;
+  const fitted = computeFittedHeadWidth(head, 118, monoMeasure);
+  assert.ok(fitted !== null, "overflowing head must compute tight fitted maxWidth");
+  assert.ok(
+    fitted! >= 112 && fitted! <= 113,
+    `fitted maxWidth should hug rendered ellipsis (112..113px) instead of leaving 6px slack at 118px, got ${fitted}`,
+  );
+
+  const spaced = "Sentinel-1     Orbit_Track_128_20250615";
+  const fittedSpaced = computeFittedHeadWidth(spaced, 108, monoMeasure);
+  assert.ok(fittedSpaced !== null && fittedSpaced <= 89, `trailing spaces before ellipsis must be stripped, got ${fittedSpaced}`);
 });

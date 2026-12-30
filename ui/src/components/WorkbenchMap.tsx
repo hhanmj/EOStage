@@ -68,6 +68,7 @@ import {
   previewAoiFile,
   revealLocalFile,
   setWorkingAoi,
+  setWorkingAoiGeojsonFeatures,
   type AoiPreviewOk,
   type Bbox,
   type ExportWorkbenchVectorResult,
@@ -539,30 +540,57 @@ export function extractPolygonGeometryFromGeoJson(
   geojson: unknown,
 ): { geometry: Record<string, unknown>; bbox: Bbox | null } | null {
   if (!geojson || typeof geojson !== "object") return null;
-  const polygons: number[][][][] = [];
-  const isRing = (ring: unknown): ring is number[][] =>
-    Array.isArray(ring) &&
-    ring.length >= 3 &&
-    ring.every(
-      (pt) =>
-        Array.isArray(pt) &&
-        pt.length >= 2 &&
-        typeof pt[0] === "number" &&
-        Number.isFinite(pt[0]) &&
-        typeof pt[1] === "number" &&
-        Number.isFinite(pt[1]),
-    );
-  const isPolygonCoords = (coords: unknown): coords is number[][][] =>
-    Array.isArray(coords) && coords.length > 0 && isRing(coords[0]);
+  const polygons: [number, number][][][] = [];
+  const normalizeRing = (ring: unknown): [number, number][] | null => {
+    if (!Array.isArray(ring) || ring.length < 3) return null;
+    const pts: [number, number][] = [];
+    for (const pt of ring) {
+      if (
+        !Array.isArray(pt) ||
+        pt.length < 2 ||
+        typeof pt[0] !== "number" ||
+        !Number.isFinite(pt[0]) ||
+        typeof pt[1] !== "number" ||
+        !Number.isFinite(pt[1])
+      ) {
+        return null;
+      }
+      pts.push([pt[0], pt[1]]);
+    }
+    const first = pts[0]!;
+    const last = pts[pts.length - 1]!;
+    if (first[0] !== last[0] || first[1] !== last[1]) {
+      pts.push([first[0], first[1]]);
+    }
+    if (pts.length < 4) return null;
+    let twiceArea = 0;
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      twiceArea += pts[i]![0] * pts[i + 1]![1] - pts[i + 1]![0] * pts[i]![1];
+    }
+    if (Math.abs(twiceArea) <= 1e-18) return null;
+    return pts;
+  };
+  const normalizePolygonCoords = (coords: unknown): [number, number][][] | null => {
+    if (!Array.isArray(coords) || coords.length === 0) return null;
+    const rings: [number, number][][] = [];
+    for (const rawRing of coords) {
+      const normalized = normalizeRing(rawRing);
+      if (!normalized) return null;
+      rings.push(normalized);
+    }
+    return rings.length > 0 ? rings : null;
+  };
   const visit = (node: unknown) => {
     if (!node || typeof node !== "object") return;
     const rec = node as Record<string, unknown>;
     const kind = rec.type;
-    if (kind === "Polygon" && isPolygonCoords(rec.coordinates)) {
-      polygons.push(rec.coordinates);
+    if (kind === "Polygon") {
+      const poly = normalizePolygonCoords(rec.coordinates);
+      if (poly) polygons.push(poly);
     } else if (kind === "MultiPolygon" && Array.isArray(rec.coordinates)) {
-      for (const poly of rec.coordinates) {
-        if (isPolygonCoords(poly)) polygons.push(poly);
+      for (const rawPoly of rec.coordinates) {
+        const poly = normalizePolygonCoords(rawPoly);
+        if (poly) polygons.push(poly);
       }
     } else if (kind === "GeometryCollection" && Array.isArray(rec.geometries)) {
       for (const g of rec.geometries) visit(g);
@@ -3451,11 +3479,75 @@ function WorkbenchMapComponent({
           effectiveBbox.west < effectiveBbox.east &&
           effectiveBbox.south < effectiveBbox.north
         ) {
-          if (onVectorAoiImported) {
-            onVectorAoiImported(extracted.geometry, effectiveBbox, layer.title);
+          const applyExtractedLocally = () => {
+            if (onVectorAoiImported) {
+              onVectorAoiImported(extracted.geometry, effectiveBbox, layer.title);
+              return;
+            }
+            onRectDraw(effectiveBbox);
+          };
+          const hasNormalizeBridge =
+            mapWorkspaceId === "manual" &&
+            isTauriDesktopHost() &&
+            typeof getDesktopShellBridge().application.aoiNormalize === "function";
+          if (hasNormalizeBridge) {
+            const version = ++vectorImportVersionRef.current;
+            const epoch = advanceWorkingAoiMutationEpoch();
+            const isCurrent = () =>
+              version === vectorImportVersionRef.current &&
+              epoch === captureWorkingAoiMutationEpoch();
+            const polygonFeatures =
+              extracted.geometry.type === "MultiPolygon" &&
+              Array.isArray(extracted.geometry.coordinates)
+                ? (extracted.geometry.coordinates as unknown[]).map((coords, idx) => ({
+                    type: "Feature",
+                    properties: { _fid: String(idx) },
+                    geometry: { type: "Polygon", coordinates: coords },
+                  }))
+                : [
+                    {
+                      type: "Feature",
+                      properties: { _fid: "0" },
+                      geometry: extracted.geometry,
+                    },
+                  ];
+            const featureCollection: Json = {
+              type: "FeatureCollection",
+              features: polygonFeatures,
+            };
+            void setWorkingAoiGeojsonFeatures(
+              featureCollection,
+              [],
+              "",
+              "merge",
+              layer.title,
+              { shouldCommit: isCurrent },
+            )
+              .then((res) => {
+                if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
+                if (res.ok && res.geometry && typeof res.geometry === "object") {
+                  const normalizedBbox =
+                    parseTupleOrObjectBbox(res.bbox) ?? effectiveBbox;
+                  if (onVectorAoiImported) {
+                    onVectorAoiImported(
+                      res.geometry as Record<string, unknown>,
+                      normalizedBbox,
+                      layer.title,
+                    );
+                    return;
+                  }
+                  onRectDraw(normalizedBbox);
+                  return;
+                }
+                applyExtractedLocally();
+              })
+              .catch(() => {
+                if (!isCurrent()) return;
+                applyExtractedLocally();
+              });
             return;
           }
-          onRectDraw(effectiveBbox);
+          applyExtractedLocally();
           return;
         }
       }
@@ -3479,7 +3571,7 @@ function WorkbenchMapComponent({
       }
       onRectDraw(bbox);
     },
-    [geeLayerSnap.layers, handleSetLayerAsAoi, onVectorAoiImported, onRectDraw],
+    [geeLayerSnap.layers, handleSetLayerAsAoi, mapWorkspaceId, onVectorAoiImported, onRectDraw],
   );
 
   const handleSetVectorFeatureAsAoi = useCallback(

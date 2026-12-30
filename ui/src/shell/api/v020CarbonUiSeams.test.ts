@@ -44,7 +44,7 @@ test("P1-2: WorkbenchMap handleSetGisLayerAsAoi extracts real Polygon/MultiPolyg
   );
   const fnAt = map.indexOf("const handleSetGisLayerAsAoi = useCallback(");
   assert.ok(fnAt >= 0);
-  const slice = map.slice(fnAt, fnAt + 1400);
+  const slice = map.slice(fnAt, fnAt + 3600);
   const extractAt = slice.indexOf("extractPolygonGeometryFromGeoJson(layer.source.geojson)");
   const rectAt = slice.indexOf("const rectGeometry:");
   assert.ok(extractAt > 0, "handleSetGisLayerAsAoi must extract polygon geometry from layer.source.geojson");
@@ -186,5 +186,73 @@ test("P2-1 & P2-2: ACP vector load failure sets error without empty ghost layer;
   assert.ok(
     !conditions.includes('geoid: "WGS84"'),
     "DEM_DATASET_SPECS must not store WGS84 as a geoid model",
+  );
+});
+
+test("Carbon R1 P1-2: 6 scientific basemaps wired across locale, estimator, planner, IPC, and Rust spec", () => {
+  const newBasemaps: ReadonlyArray<[string, number]> = [
+    ["arcgis_hillshade", 16],
+    ["arcgis_hillshade_dark", 16],
+    ["arcgis_light_gray", 16],
+    ["arcgis_dark_gray", 16],
+    ["arcgis_ocean", 13],
+    ["eox_black_marble", 8],
+  ];
+  const localeSrc = readSrc("../../lib/manualWorkbenchLocale.ts");
+  const estimatorSrc = readSrc("../../lib/xyzTileEstimator.ts");
+  const plannerSrc = readSrc("../../lib/xyzTileSubmitPlanner.ts");
+  const panelSrc = readSrc("../../components/desktop/ManualConditionsPanel.tsx");
+  const desktopSrc = readSrc("../../components/desktop/DesktopWorkbench.tsx");
+  const specSrc = fs.readFileSync(
+    path.resolve(__dirname, "../../../../src-tauri/src/xyz_tile_task/spec.rs"),
+    "utf8",
+  );
+  for (const [key, maxZoom] of newBasemaps) {
+    assert.ok(localeSrc.includes(`${key}:`), `manualWorkbenchLocale must include ${key}`);
+    assert.ok(estimatorSrc.includes(`${key}: ${maxZoom}`), `xyzTileEstimator must set ${key} maxZoom=${maxZoom}`);
+    assert.ok(plannerSrc.includes(`${key}:`), `xyzTileSubmitPlanner must label ${key}`);
+    assert.ok(panelSrc.includes(`"${key}"`), `ManualConditionsPanel must offer ${key}`);
+    assert.ok(desktopSrc.includes(`${key}:`), `DesktopWorkbench IPC mapper must map ${key}`);
+    assert.ok(specSrc.includes(`"${key}"`), `spec.rs must support ${key}`);
+  }
+  assert.ok(
+    desktopSrc.includes('const ipcSrcPart = scientificBuiltinTemplate ? "custom|wgs84" : periodSrcPart;'),
+    "DesktopWorkbench must map the 6 scientific basemaps to custom|wgs84 for frozen geodata_tools IPC",
+  );
+});
+
+test("Carbon R1 P2-1: acpEventBridge executeAcpMapLayerLoad never registers empty vector ghost layer", () => {
+  const bridgeSrc = readSrc("./acpEventBridge.ts");
+  const fnStart = bridgeSrc.indexOf("export async function executeAcpMapLayerLoad");
+  assert.ok(fnStart > 0);
+  const fnBody = bridgeSrc.slice(fnStart, fnStart + 2500);
+  assert.ok(
+    !fnBody.includes("registerVectorFallbackLayer("),
+    "executeAcpMapLayerLoad must not call registerVectorFallbackLayer on vector load failure",
+  );
+  assert.ok(
+    fnBody.includes("deps.onError?.("),
+    "executeAcpMapLayerLoad must report errors via deps.onError on vector load failure",
+  );
+});
+
+test("Carbon R1 P1-1 & P2-2: WorkbenchMap manual union path and AgentQuestionCard tri-lingual decision_axes", () => {
+  const mapSrc = readSrc("../../components/WorkbenchMap.tsx");
+  assert.ok(
+    mapSrc.includes("setWorkingAoiGeojsonFeatures("),
+    "WorkbenchMap handleSetGisLayerAsAoi must use setWorkingAoiGeojsonFeatures on manual workbench",
+  );
+  const qCardSrc = readSrc("../../components/desktop/agent/AgentQuestionCard.tsx");
+  assert.ok(
+    qCardSrc.includes("localizeDecisionAxisHeader") && qCardSrc.includes("localizeDecisionOptionLabel"),
+    "AgentQuestionCard must localize decision_axes headers and options across locales",
+  );
+  assert.ok(
+    qCardSrc.includes('const colonSep = locale === "zh-CN" ? "：" : ": ";'),
+    "AgentQuestionCard must use locale-aware colon separator",
+  );
+  assert.ok(
+    qCardSrc.includes('const listSep = locale === "zh-CN" ? "、" : ", ";'),
+    "AgentQuestionCard must use locale-aware list separator",
   );
 });

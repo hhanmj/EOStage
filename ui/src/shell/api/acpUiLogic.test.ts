@@ -1275,7 +1275,7 @@ test("[Codex PR268 P2] subscribeExternalMcpMapLayerLoad dispatches external MCP 
     { west: 103.1, south: 30.1, east: 103.9, north: 30.9, crs: "EPSG:4326" },
   ]);
 
-  // 3. Vector fallback registers into "manual" on inspect failure; raster failure reports error without registering empty raster.
+  // 3. Vector and raster inspect failures both report errors without registering empty ghost layers.
   emit({
     source: "acp_mcp_bridge",
     sessionId: EXTERNAL_MCP_HOST_SESSION_ID,
@@ -1303,10 +1303,8 @@ test("[Codex PR268 P2] subscribeExternalMcpMapLayerLoad dispatches external MCP 
     },
   });
   await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(fallbackVectors, [
-    { workspace: "manual", id: "ext-vec-1", title: "AOI Boundary" },
-  ]);
-  assert.deepEqual(errors, ["raster preview unavailable"]);
+  assert.deepEqual(fallbackVectors, []);
+  assert.deepEqual([...errors].sort(), ["raster preview unavailable", "vector inspect error"]);
 
   unlisten();
   assert.equal(unlistenCalled, 1);

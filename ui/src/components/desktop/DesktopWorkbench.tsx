@@ -7210,9 +7210,29 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           let lastRecordErr = "";
           lastXyzProducedOutputRef.current = false;
 
+          const SCIENTIFIC_BUILTIN_XYZ_TEMPLATES: Readonly<Record<string, string>> = {
+            arcgis_hillshade:
+              "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}",
+            arcgis_hillshade_dark:
+              "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade_Dark/MapServer/tile/{z}/{y}/{x}",
+            arcgis_light_gray:
+              "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+            arcgis_dark_gray:
+              "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+            arcgis_ocean:
+              "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}",
+            eox_black_marble:
+              "https://tiles.maps.eox.at/wmts/1.0.0/blackmarble_3857/default/g/{z}/{y}/{x}.jpg",
+          };
           const singleMultiZoomCall = isSingleFileTileArchive || !toolOpts.xyzTileStitchMosaic;
           for (const period of periodList) {
             const periodSrcPart = period ? `wayback_${period.releaseNum}` : srcPart;
+            const scientificBuiltinTemplate =
+              !isCustom && !period
+                ? SCIENTIFIC_BUILTIN_XYZ_TEMPLATES[periodSrcPart.toLowerCase()]
+                : undefined;
+            const ipcSrcPart = scientificBuiltinTemplate ? "custom|wgs84" : periodSrcPart;
+            const ipcCode = isCustom ? customUrl : scientificBuiltinTemplate;
             const wbSuffix = period ? `_wb_${period.releaseNum}` : "";
             const periodOutDir =
               period && targetOut.trim()
@@ -7233,10 +7253,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 resume: requestedResume,
                 overlay_source: requestedOverlaySource,
                 custom_headers: requestedCustomHeaders,
-                code: isCustom ? customUrl : undefined,
+                code: ipcCode,
                 year: primaryZoom,
                 zooms: zoomList,
-                keyword: `${periodSrcPart}:${primaryZoom}:${modeFlag}:${toolOpts.xyzTileExportFormat}:${toolOpts.xyzTileCompression}:${pyrFlag}`,
+                keyword: `${ipcSrcPart}:${primaryZoom}:${modeFlag}:${toolOpts.xyzTileExportFormat}:${toolOpts.xyzTileCompression}:${pyrFlag}`,
                 output_path: periodOutDir,
               });
               if (!isCurrentSearch()) {
@@ -7319,9 +7339,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   output_crs: requestedOutputCrs,
                   overlay_source: requestedOverlaySource,
                   custom_headers: requestedCustomHeaders,
-                  code: isCustom ? customUrl : undefined,
+                  code: ipcCode,
                   year: zoom,
-                  keyword: `${periodSrcPart}:${zoom}:${modeFlag}:${toolOpts.xyzTileExportFormat}:${toolOpts.xyzTileCompression}:${pyrFlag}`,
+                  keyword: `${ipcSrcPart}:${zoom}:${modeFlag}:${toolOpts.xyzTileExportFormat}:${toolOpts.xyzTileCompression}:${pyrFlag}`,
                   output_path: periodOutDir,
                 });
                 if (!isCurrentSearch()) {
