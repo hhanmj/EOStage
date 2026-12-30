@@ -365,11 +365,13 @@ export function GeeLayerStackHud({
   const hasLocalLayers = layers.some(
     (l) => getLayerSourceBadgeKind(l) !== "gee_cloud"
   );
+  const showSwipeStatusBar = Boolean(hasControlledPin && onClearSwipe);
+  const statusBarOverlapsLayerStackRow = hasExternalTopRightToolbar || hasTopSplitHeader;
   const swipeBadgesTopClass = hasExternalTopRightToolbar
-    ? hasControlledPin && onClearSwipe
+    ? showSwipeStatusBar
       ? "top-[8.5rem]"
       : "top-24"
-    : hasTopSplitHeader && hasControlledPin && onClearSwipe
+    : hasTopSplitHeader && showSwipeStatusBar
       ? "top-24"
       : "top-14";
   const effectivePanelOpen = panelOpen && !suppressExpandedStack;
@@ -383,33 +385,39 @@ export function GeeLayerStackHud({
       {/* Interactive Split-Screen Swipe Vertical Divider */}
       {activeSwipePair && leftLayer && rightLayer && (
         <>
-          <div
-            className={cn(
-              "pointer-events-none absolute z-[625] truncate rounded-full border border-sp-line bg-sp-surface px-3 py-1 text-xs font-semibold text-sp-text shadow-overlay backdrop-blur-md transition-[left,max-width] duration-fast ease-sp",
-              suppressExpandedStack
-                ? "left-[380px] max-w-[calc(50%-24.5rem)]"
-                : "left-16 max-w-[calc(50%-5rem)]",
-              swipeBadgesTopClass
-            )}
-            data-testid="gee-swipe-left-badge"
-            title={formatLayerBadgeTitle(leftLayer as MapSwipeLayerSpec)}
-          >
-            {t("mapWorkbench.gee.swipeLeftBadge", {
-              title: formatLayerBadgeTitle(leftLayer as MapSwipeLayerSpec),
-            })}
-          </div>
-          <div
-            className={cn(
-              "pointer-events-none absolute right-16 z-[625] max-w-[calc(50%-5rem)] truncate rounded-full border border-sp-line bg-sp-surface px-3 py-1 text-xs font-semibold text-sp-text shadow-overlay backdrop-blur-md",
-              swipeBadgesTopClass
-            )}
-            data-testid="gee-swipe-right-badge"
-            title={formatLayerBadgeTitle(rightLayer as MapSwipeLayerSpec)}
-          >
-            {t("mapWorkbench.gee.swipeRightBadge", {
-              title: formatLayerBadgeTitle(rightLayer as MapSwipeLayerSpec),
-            })}
-          </div>
+          {/* Deduplicate map-edge L/R pills whenever the top-center swipe status bar is rendered
+              so swipe labels do not repeat in 3 places or collide behind an open Layer Stack drawer. */}
+          {!showSwipeStatusBar && (
+            <>
+              <div
+                className={cn(
+                  "pointer-events-none absolute z-[625] truncate rounded-full border border-sp-line bg-sp-surface px-3 py-1 text-xs font-semibold text-sp-text shadow-overlay backdrop-blur-md transition-[left,max-width] duration-fast ease-sp",
+                  suppressExpandedStack
+                    ? "left-[420px] max-w-[calc(50%-27rem)]"
+                    : "left-16 max-w-[calc(50%-5rem)]",
+                  swipeBadgesTopClass
+                )}
+                data-testid="gee-swipe-left-badge"
+                title={formatLayerBadgeTitle(leftLayer as MapSwipeLayerSpec)}
+              >
+                {t("mapWorkbench.gee.swipeLeftBadge", {
+                  title: formatLayerBadgeTitle(leftLayer as MapSwipeLayerSpec),
+                })}
+              </div>
+              <div
+                className={cn(
+                  "pointer-events-none absolute right-16 z-[625] max-w-[calc(50%-5rem)] truncate rounded-full border border-sp-line bg-sp-surface px-3 py-1 text-xs font-semibold text-sp-text shadow-overlay backdrop-blur-md",
+                  swipeBadgesTopClass
+                )}
+                data-testid="gee-swipe-right-badge"
+                title={formatLayerBadgeTitle(rightLayer as MapSwipeLayerSpec)}
+              >
+                {t("mapWorkbench.gee.swipeRightBadge", {
+                  title: formatLayerBadgeTitle(rightLayer as MapSwipeLayerSpec),
+                })}
+              </div>
+            </>
+          )}
           <div
             role="slider"
             tabIndex={0}
@@ -464,11 +472,13 @@ export function GeeLayerStackHud({
         </>
       )}
 
-      {hasControlledPin && onClearSwipe && (
+      {showSwipeStatusBar && (
         <div
           className={cn(
             "pointer-events-none absolute z-[630] flex justify-center transition-[left] duration-fast ease-sp",
-            suppressExpandedStack ? "left-[380px] right-16" : "left-16 right-36",
+            suppressExpandedStack && statusBarOverlapsLayerStackRow
+              ? "left-[420px] right-16"
+              : "left-16 right-36",
             hasExternalTopRightToolbar ? "top-24" : hasTopSplitHeader ? "top-14" : "top-3"
           )}
         >
@@ -480,7 +490,7 @@ export function GeeLayerStackHud({
           >
             <Columns2 className="h-3.5 w-3.5 text-sp-accent shrink-0" />
             <span
-              className="min-w-0 truncate max-w-[240px]"
+              className="min-w-0 truncate max-w-[340px]"
               title={
                 swipeLeftLayer
                   ? formatCleanSwipeLayerTitle(swipeLeftLayer.title, swipeLeftLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))
@@ -494,7 +504,7 @@ export function GeeLayerStackHud({
             </span>
             <span className="text-sp-text-muted">|</span>
             <span
-              className="min-w-0 truncate max-w-[240px]"
+              className="min-w-0 truncate max-w-[340px]"
               title={
                 swipeRightLayer
                   ? formatCleanSwipeLayerTitle(swipeRightLayer.title, swipeRightLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))

@@ -226,28 +226,31 @@ test("P2-5: COMET-LiCSAR provider label maps cleanly and strips internal hex has
   assert.equal(cleaned.includes("20240606_20240712"), true);
 });
 
-test("P2-6 & Visual QA P1 #3: LiCSAR swipe labels expose distinct date pairs and offset past open Layer Stack drawer", () => {
+test("P2-6 & Visual QA R2 Shot 07: deduplicated top-center swipe bar avoids Layer Stack occlusion and keeps full LiCSAR pair dates", () => {
   const leftClean = formatCleanSwipeLayerTitle("LiCSAR_062D_05831_131313_20240606_20240712_cc");
   const rightClean = formatCleanSwipeLayerTitle("LiCSAR_062D_05831_131313_20240618_20240712_cc");
   assert.notEqual(leftClean, rightClean);
   assert.equal(leftClean.includes("2024-06-06"), true);
   assert.equal(rightClean.includes("2024-06-18"), true);
 
+  const leftLayer = {
+    id: "preview:left",
+    title: "LiCSAR_062D_05831_131313_20240606_20240712_cc",
+    previewDataUrl: "data:image/png;base64,AA==",
+    bbox: SAMPLE_BBOX,
+  };
+  const rightLayer = {
+    id: "preview:right",
+    title: "LiCSAR_062D_05831_131313_20240618_20240712_cc",
+    previewDataUrl: "data:image/png;base64,AA==",
+    bbox: SAMPLE_BBOX,
+  };
+
   const view = render(
     <GeeLayerStackHud
       workspaceId="manual"
-      swipeLeftLayer={{
-        id: "preview:left",
-        title: "LiCSAR_062D_05831_131313_20240606_20240712_cc",
-        previewDataUrl: "data:image/png;base64,AA==",
-        bbox: SAMPLE_BBOX,
-      }}
-      swipeRightLayer={{
-        id: "preview:right",
-        title: "LiCSAR_062D_05831_131313_20240618_20240712_cc",
-        previewDataUrl: "data:image/png;base64,AA==",
-        bbox: SAMPLE_BBOX,
-      }}
+      swipeLeftLayer={leftLayer}
+      swipeRightLayer={rightLayer}
       swipePosition={50}
       onClearSwipe={() => {}}
       suppressExpandedStack={true}
@@ -255,43 +258,85 @@ test("P2-6 & Visual QA P1 #3: LiCSAR swipe labels expose distinct date pairs and
     />,
   );
 
-  const leftBadge = view.getByTestId("gee-swipe-left-badge");
-  assert.equal(leftBadge.className.includes("left-[380px]"), true);
-  assert.equal(leftBadge.textContent?.includes("2024-06-06"), true);
+  // Redundant floating map-edge L/R pills are suppressed whenever the top-center swipe bar is active
+  // so nothing can ever sit occluded behind an open Layer Stack drawer.
+  assert.equal(view.queryByTestId("gee-swipe-left-badge") === null, true);
+  assert.equal(view.queryByTestId("gee-swipe-right-badge") === null, true);
+  assert.ok(view.queryByTestId("gee-swipe-divider") !== null);
+
   const statusBar = view.getByTestId("scene-swipe-status-bar");
-  assert.equal(statusBar.textContent?.includes("2024-06-06"), true);
-  assert.equal(statusBar.textContent?.includes("2024-06-18"), true);
+  const statusCorridor = statusBar.parentElement as HTMLElement;
+  assert.equal(statusCorridor.className.includes("top-3"), true);
+  assert.equal(statusCorridor.className.includes("left-16"), true);
+  assert.equal(statusBar.textContent?.includes("062D_05831 2024-06-06→07-12 (cc)"), true);
+  assert.equal(statusBar.textContent?.includes("062D_05831 2024-06-18→07-12 (cc)"), true);
+  const labelSpans = Array.from(statusBar.querySelectorAll("span[title]"));
+  assert.equal(labelSpans.length, 2);
+  for (const span of labelSpans) {
+    assert.equal(span.className.includes("max-w-[340px]"), true);
+  }
+
+  // When an external top-right toolbar shifts the swipe bar down into the Layer Stack vertical zone,
+  // its left bound must clear the 60px + 348px = 408px open Layer Stack drawer cleanly.
+  view.rerender(
+    <GeeLayerStackHud
+      workspaceId="manual"
+      swipeLeftLayer={leftLayer}
+      swipeRightLayer={rightLayer}
+      swipePosition={50}
+      onClearSwipe={() => {}}
+      suppressExpandedStack={true}
+      hideFloatingStack={true}
+      hasExternalTopRightToolbar={true}
+    />,
+  );
+  const shiftedCorridor = view.getByTestId("scene-swipe-status-bar").parentElement as HTMLElement;
+  assert.equal(shiftedCorridor.className.includes("top-24"), true);
+  assert.equal(shiftedCorridor.className.includes("left-[420px]"), true);
 });
 
-test("Visual QA P1 #2: SWOT CatalogResultRow renders secondary size/scale row without dangling leading middot", () => {
+test("Visual QA R2 Shot 05: SWOT CatalogResultRow renders LakeSP (Unassigned) without literal middot separators on wrapped lines", () => {
   setCurrentLocale("zh-CN");
   const swotScene: CatalogScene = {
     scene_id: "swot-1",
     file_name: "SWOT_L2_HR_LakeSP_Unassigned_060_549_AS_20261222T201503_20261222T202822_PID2_01.zip",
-    dataset: "swot_l2_hydrology",
+    dataset: "science.swot.l2-hr.hydrology.v1",
     provider: "NASA_PODAAC_CMR",
-    acquisition_time: "2026-12-22T20:15:03Z",
+    platform: "SWOT",
+    product_type: "LakeSP (Unassigned)",
+    acquisition_datetime: "2026-12-22T20:15:03Z",
     file_size_remote: 66_584_576,
     footprint_bbox: SAMPLE_BBOX,
     native_metadata: {
+      subproduct: "LakeSP",
+      is_continental_pass: true,
       swot_subproduct: "LakeSP_Unassigned",
       swot_scale_kind: "continental_pass_vector",
     },
-  };
+  } as unknown as CatalogScene;
 
   const view = render(
     <CatalogResultRow
       scene={swotScene}
-      checked={false}
-      selected={false}
-      onToggleCheck={() => {}}
-      onSelect={() => {}}
+      family="thematic"
+      isChecked={false}
+      isSelected={false}
+      onToggleCheckScene={() => {}}
+      onSelectScene={() => {}}
     />,
   );
+
+  const primary = view.getByTestId("row-swot-meta-primary");
+  const primaryText = (primary.textContent || "").trim();
+  assert.equal(primaryText.includes("2026-12-22 20:15 UTC"), true);
+  assert.equal(primaryText.includes("SWOT"), true);
+  assert.equal(primaryText.includes("LakeSP (Unassigned)"), true);
+  assert.equal(primaryText.includes("·"), false, `Expected no literal middots in wrapped SWOT primary row, got: ${primaryText}`);
 
   const secondary = view.getByTestId("row-swot-meta-secondary");
   const text = (secondary.textContent || "").trim();
   assert.equal(text.startsWith("·"), false, `Expected no leading middot, got: ${text}`);
+  assert.equal(text.includes("·"), false, `Expected no literal middots in SWOT secondary row, got: ${text}`);
   assert.equal(text.includes("MB"), true);
   assert.ok(view.getByTestId("row-swot-scale-badge") !== null);
 });

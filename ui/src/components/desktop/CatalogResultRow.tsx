@@ -720,21 +720,14 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
 
           {/* Line 2: compact category-aware scientific metadata */}
           {(() => {
-            const renderDotSeparated = (items: React.ReactNode[], testId?: string) => (
+            // Render wrapped metadata tokens via gap spacing instead of literal "·" spans
+            // so a wrapped line can never start with an orphaned leading middot.
+            const renderMetaTokens = (items: React.ReactNode[], testId?: string) => (
               <div
                 data-testid={testId}
-                className="flex flex-wrap items-center gap-x-1.5 text-xs leading-5 text-sp-text-muted"
+                className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-5 text-sp-text-muted"
               >
-                {items.map((item, idx) => (
-                  <span key={idx} className="inline-flex items-center gap-x-1.5">
-                    {idx > 0 && (
-                      <span aria-hidden="true" className="select-none text-sp-text-muted/60">
-                        ·
-                      </span>
-                    )}
-                    {item}
-                  </span>
-                ))}
+                {items}
               </div>
             );
 
@@ -852,46 +845,23 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                   {(acqDate || orbitNode || trackNode) && (
                     <div
                       data-testid="row-meta-sar-primary"
-                      className="flex flex-wrap items-center gap-x-1.5"
+                      className="flex flex-wrap items-center gap-x-2 gap-y-0.5"
                     >
                       {acqDate && (
-                        <span key="date" className="tabular-nums">
+                        <span key="date" className="tabular-nums whitespace-nowrap">
                           {acqDate}
                         </span>
                       )}
-                      {acqDate && (orbitNode || trackNode) && (
-                        <span aria-hidden="true" className="select-none text-sp-text-muted/60">
-                          ·
-                        </span>
-                      )}
-                      {(orbitNode || trackNode) && (
-                        <span className="inline-flex items-center gap-x-1.5">
-                          {orbitNode}
-                          {orbitNode && trackNode && (
-                            <span aria-hidden="true" className="select-none text-sp-text-muted/60">
-                              ·
-                            </span>
-                          )}
-                          {trackNode}
-                        </span>
-                      )}
+                      {orbitNode}
+                      {trackNode}
                     </div>
                   )}
                   {(secondaryItems.length > 0 || secondaryBadges.length > 0) && (
                     <div
                       data-testid="row-meta-sar-secondary"
-                      className="flex flex-wrap items-center gap-1.5 text-xs leading-5 text-sp-text-muted"
+                      className="flex flex-wrap items-center gap-1.5 gap-x-2 text-xs leading-5 text-sp-text-muted"
                     >
-                      {secondaryItems.map((item, idx) => (
-                        <span key={idx} className="inline-flex items-center gap-x-1.5">
-                          {idx > 0 && (
-                            <span aria-hidden="true" className="select-none text-sp-text-muted/60">
-                              ·
-                            </span>
-                          )}
-                          {item}
-                        </span>
-                      ))}
+                      {secondaryItems}
                       {secondaryBadges}
                     </div>
                   )}
@@ -901,37 +871,49 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
 
             const line2Items: React.ReactNode[] = [];
             if (acqDate) {
-              line2Items.push(<span key="date" className="tabular-nums">{acqDate}</span>);
+              line2Items.push(<span key="date" className="tabular-nums whitespace-nowrap">{acqDate}</span>);
             }
             if (metaDisplay.category === "optical") {
-              if (metaDisplay.platform) line2Items.push(<span key="plat">{metaDisplay.platform}</span>);
-              if (opticalTile) line2Items.push(<span key="tile" className="font-mono">{opticalTile}</span>);
+              if (metaDisplay.platform) line2Items.push(<span key="plat" className="font-medium text-sp-text-secondary whitespace-nowrap">{metaDisplay.platform}</span>);
+              if (opticalTile) line2Items.push(<span key="tile" className="font-mono whitespace-nowrap">{opticalTile}</span>);
               for (const badge of opticalBadges) {
                 line2Items.push(
-                  <span key={badge.key} className={badge.key === "size" ? "font-mono tabular-nums" : undefined}>
+                  <span key={badge.key} className={badge.key === "size" ? "font-mono tabular-nums whitespace-nowrap" : "whitespace-nowrap"}>
                     {badge.value}
                   </span>
                 );
               }
             } else {
-              if (metaDisplay.platform) line2Items.push(<span key="plat">{metaDisplay.platform}</span>);
-              if (metaDisplay.placeOrStation) line2Items.push(<span key="loc">{metaDisplay.placeOrStation}</span>);
-              if (metaDisplay.levelOrType) line2Items.push(<span key="type">{metaDisplay.levelOrType}</span>);
-              if (metaDisplay.polarization) line2Items.push(<span key="pol">{metaDisplay.polarization}</span>);
-              if (metaDisplay.scaleOrSpanText) line2Items.push(<span key="span">{metaDisplay.scaleOrSpanText}</span>);
-              if (metaDisplay.cloudText) line2Items.push(<span key="cloud">{metaDisplay.cloudText}</span>);
-              if (metaDisplay.sizeLabel) line2Items.push(<span key="size" className="font-mono tabular-nums">{metaDisplay.sizeLabel}</span>);
+              if (metaDisplay.platform) line2Items.push(<span key="plat" className="font-medium text-sp-text-secondary whitespace-nowrap">{metaDisplay.platform}</span>);
+              if (metaDisplay.placeOrStation) line2Items.push(<span key="loc" className="whitespace-nowrap">{metaDisplay.placeOrStation}</span>);
+              if (metaDisplay.levelOrType) line2Items.push(<span key="type" className="whitespace-nowrap">{metaDisplay.levelOrType}</span>);
+              if (metaDisplay.polarization) line2Items.push(<span key="pol" className="whitespace-nowrap">{metaDisplay.polarization}</span>);
+              if (metaDisplay.scaleOrSpanText) line2Items.push(<span key="span" className="whitespace-nowrap">{metaDisplay.scaleOrSpanText}</span>);
+              if (metaDisplay.cloudText) line2Items.push(<span key="cloud" className="whitespace-nowrap">{metaDisplay.cloudText}</span>);
+              if (metaDisplay.sizeLabel) line2Items.push(<span key="size" className="font-mono tabular-nums whitespace-nowrap">{metaDisplay.sizeLabel}</span>);
             }
             if (swotScaleBadge) {
               const primaryRowItems: React.ReactNode[] = [];
               if (acqDate) {
                 primaryRowItems.push(<span key="date" className="tabular-nums whitespace-nowrap">{acqDate}</span>);
               }
-              if (metaDisplay.platform) primaryRowItems.push(<span key="plat" className="whitespace-nowrap">{metaDisplay.platform}</span>);
-              if (metaDisplay.levelOrType) primaryRowItems.push(<span key="type" className="whitespace-nowrap">{metaDisplay.levelOrType}</span>);
+              if (metaDisplay.platform) {
+                primaryRowItems.push(
+                  <span key="plat" className="font-medium text-sp-text-secondary whitespace-nowrap">
+                    {metaDisplay.platform}
+                  </span>
+                );
+              }
+              if (metaDisplay.levelOrType) {
+                primaryRowItems.push(
+                  <span key="type" className="whitespace-nowrap">
+                    {metaDisplay.levelOrType}
+                  </span>
+                );
+              }
               return (
                 <div className="flex flex-col gap-0.5">
-                  {renderDotSeparated(primaryRowItems)}
+                  {renderMetaTokens(primaryRowItems, "row-swot-meta-primary")}
                   <div
                     data-testid="row-swot-meta-secondary"
                     className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-5 text-sp-text-muted"
@@ -946,7 +928,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                 </div>
               );
             }
-            return renderDotSeparated(line2Items);
+            return renderMetaTokens(line2Items);
           })()}
 
           {/* 失败首句及展开切换 */}
