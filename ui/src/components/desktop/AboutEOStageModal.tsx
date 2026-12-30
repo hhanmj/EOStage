@@ -20,6 +20,7 @@ import { modShortcut } from "@/lib/platformShortcuts";
 import {
   type AppUpdateCheckResultView,
   type CoordinatedUpdateCheckOutcome,
+  canInstallInApp,
   isCoordinatedUpdateOutcome,
 } from "@/shell/api/appUpdateUi";
 
@@ -343,11 +344,14 @@ export function AboutEOStageModal({
                             }}
                             className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sp-sm bg-[#18181b] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[#27272a] cursor-pointer whitespace-nowrap dark:bg-[#f4f4f5] dark:text-[#18181b] dark:hover:bg-[#e4e4e7]"
                           >
-                            {t("shell.appUpdate.downloadUpdateBtn")}
+                            {canInstallInApp(updateState.updateResult)
+                              ? t("shell.appUpdate.downloadUpdateBtn")
+                              : t("shell.about.openReleasePage")}
                           </button>
                         )}
                         {updateState.releaseUrl &&
-                          (updateState.status === "update_available" ||
+                          ((updateState.status === "update_available" &&
+                            updateState.updateResult?.install_strategy !== "open_release_page") ||
                             updateState.status === "no_release" ||
                             updateState.status === "offline_error") && (
                             <button

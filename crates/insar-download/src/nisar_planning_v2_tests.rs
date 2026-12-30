@@ -13683,6 +13683,81 @@ fn production_route_v2_post_promotion_crash_recovers_sidecar_before_store_comple
     assert_eq!(final_json["state"], json!("Complete"));
 }
 
+#[test]
+fn production_route_v2_shutdown_while_worker_running_preserves_recovery_workspace_and_resumes() {
+    let _hdf5_guard = crate::hdf5_plugin_isolation::HDF5_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::establish_hdf5_plugin_isolation().unwrap();
+    let case = route_fixture(
+        "production-route-shutdown-preserves-recovery",
+        NisarSubsetFrequency::A,
+    );
+    let source = fs::read(&case.source_path).unwrap();
+    let intent = route_prepared_intent(&case, NisarSubsetFrequency::A, &["HH"]);
+    let server = RouteRangeServer::start(source, ROUTE_ETAG, RouteServerMode::Exact);
+    let work = route_ready_work(&case, &intent);
+    let database = case
+        ._root
+        .0
+        .join("production-route-shutdown-preserves-recovery.sqlite");
+    let mut initial_store = TaskStore::open(&database).unwrap();
+    seed_scheduler_task(&mut initial_store, &work);
+    resume_scheduler_task(&mut initial_store, &work);
+    let store: SharedTaskStore = Arc::new(Mutex::new(initial_store));
+
+    let (boundary_tx, boundary_rx) = mpsc::channel();
+    let worker = route_worker(server.url.clone(), &case, &work.item)
+        .with_nisar_subset_v2_after_science_commit_hook_for_test(Arc::new(
+            move |index, control| {
+                assert_eq!(index, 0);
+                boundary_tx.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !control.is_cancelled() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "shutdown stop was not observed by running V2 worker"
+                    );
+                    wait_for_route_progress();
+                }
+            },
+        ));
+    let scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&store),
+        Arc::new(worker),
+        Duration::from_millis(25),
+    );
+    scheduler.wake();
+    boundary_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    let recovery_root = route_recovery_root(&work);
+    assert!(
+        recovery_root.join("ranges.part").is_file(),
+        "ranges.part must exist while anchored science transfer is in progress"
+    );
+
+    // Non-destructive scheduler shutdown while the worker is actively running
+    // must unwind the worker promptly WITHOUT wiping the recovery workspace.
+    scheduler.shutdown();
+    assert!(
+        recovery_root.join("ranges.part").is_file(),
+        "scheduler shutdown must preserve anchored NISAR V2 recovery workspace on disk"
+    );
+
+    let reopened = Arc::try_unwrap(store).ok().unwrap().into_inner().unwrap();
+    drop(reopened);
+    let reopened: SharedTaskStore = Arc::new(Mutex::new(TaskStore::open(&database).unwrap()));
+    let resumed_scheduler = DownloadScheduler::start_with_store(
+        Arc::clone(&reopened),
+        Arc::new(route_worker(server.url.clone(), &case, &work.item)),
+        Duration::from_millis(25),
+    );
+    resumed_scheduler.wake();
+    wait_for_route_completed(&reopened, &work.task.task_id);
+    resumed_scheduler.shutdown();
+    let _ = server.finish();
+}
+
 #[derive(Clone, Copy, Debug)]
 enum RouteRecoveryCorruption {
     CorruptPlanningCheckpoint,

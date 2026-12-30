@@ -1048,9 +1048,39 @@ pub(crate) fn apply_sanitized_subprocess_env(cmd: &mut Command, executable: Opti
     ];
     for key in SAFE_KEYS {
         if let Some(val) = std::env::var_os(key) {
+            #[cfg(target_os = "linux")]
+            if *key == "PATH" {
+                if let Some(appdir) = std::env::var("APPDIR")
+                    .ok()
+                    .map(|v| v.trim().trim_end_matches('/').to_string())
+                    .filter(|v| !v.is_empty())
+                {
+                    let cleaned: Vec<String> = val
+                        .to_string_lossy()
+                        .split(':')
+                        .filter(|seg| {
+                            if seg.is_empty() {
+                                return false;
+                            }
+                            let norm = seg.trim_end_matches('/');
+                            !(norm == appdir
+                                || norm
+                                    .strip_prefix(&appdir)
+                                    .is_some_and(|rest| rest.starts_with('/')))
+                        })
+                        .map(str::to_string)
+                        .collect();
+                    if !cleaned.is_empty() {
+                        cmd.env("PATH", cleaned.join(":"));
+                    }
+                    continue;
+                }
+            }
             cmd.env(key, val);
         }
     }
+    #[cfg(target_os = "linux")]
+    crate::local_file_actions::scrub_linux_appimage_env(cmd);
     #[cfg(windows)]
     if let Some(exe) = executable {
         if let Some(parent) = exe.parent() {
@@ -1094,6 +1124,168 @@ pub(crate) fn apply_sanitized_subprocess_env(cmd: &mut Command, executable: Opti
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = executable;
+}
+
+const LOOPBACK_NO_PROXY_HOSTS: &[&str] = &["127.0.0.1", "localhost", "::1"];
+
+fn sanitize_proxy_url_env(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://")
+        || lower.starts_with("socks4://")
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn merge_no_proxy_with_loopback(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            return;
+        }
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+            entries.push(trimmed.to_owned());
+        }
+    };
+    if let Some(raw) = existing {
+        if !raw.chars().any(char::is_control) {
+            for part in raw.split(',') {
+                push_unique(part);
+            }
+        }
+    }
+    for host in LOOPBACK_NO_PROXY_HOSTS {
+        push_unique(host);
+    }
+    entries.join(",")
+}
+
+fn resolve_subprocess_proxy_env_entries(
+    explicit_proxy: Option<&str>,
+    suppress_host_proxy: bool,
+    host_env: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let host_lookup = |upper: &str, lower: &str| -> Option<String> {
+        host_env
+            .iter()
+            .find(|(k, _)| k == upper)
+            .or_else(|| host_env.iter().find(|(k, _)| k == lower))
+            .map(|(_, v)| v.clone())
+    };
+    let existing_no_proxy = host_lookup("NO_PROXY", "no_proxy");
+    let merged_no_proxy = merge_no_proxy_with_loopback(existing_no_proxy.as_deref());
+
+    if let Some(explicit) = explicit_proxy.and_then(sanitize_proxy_url_env) {
+        out.push(("HTTPS_PROXY".to_owned(), explicit.clone()));
+        out.push(("https_proxy".to_owned(), explicit.clone()));
+        out.push(("HTTP_PROXY".to_owned(), explicit.clone()));
+        out.push(("http_proxy".to_owned(), explicit));
+    } else if !suppress_host_proxy {
+        for (upper, lower) in [
+            ("HTTPS_PROXY", "https_proxy"),
+            ("HTTP_PROXY", "http_proxy"),
+            ("ALL_PROXY", "all_proxy"),
+        ] {
+            if let Some(clean) = host_lookup(upper, lower)
+                .as_deref()
+                .and_then(sanitize_proxy_url_env)
+            {
+                out.push((upper.to_owned(), clean.clone()));
+                out.push((lower.to_owned(), clean));
+            }
+        }
+    }
+    out.push(("NO_PROXY".to_owned(), merged_no_proxy.clone()));
+    out.push(("no_proxy".to_owned(), merged_no_proxy));
+    out
+}
+
+/// Resolves `(explicit_proxy, suppress_host_proxy)` from EOStage's persisted
+/// `network-settings.json` for external scientific / package-installer channels.
+fn resolve_subprocess_proxy_policy_for_app_data_dir(
+    app_data_dir: Option<&Path>,
+) -> (Option<String>, bool) {
+    let Some(dir) = app_data_dir else {
+        return (None, false);
+    };
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(dir);
+    if parsed.test_loopback {
+        return (None, true);
+    }
+    let mut explicit_proxy: Option<String> = None;
+    if matches!(parsed.global_mode, insar_core::GlobalProxyMode::Manual) {
+        explicit_proxy = sanitize_proxy_url_env(&parsed.proxy_url);
+        if explicit_proxy.is_some() {
+            return (explicit_proxy, false);
+        }
+    }
+    let mut any_system_channel = false;
+    for channel in [
+        insar_core::NetworkSourceChannel::Earthdata,
+        insar_core::NetworkSourceChannel::PublicData,
+        insar_core::NetworkSourceChannel::Gacos,
+        insar_core::NetworkSourceChannel::Gee,
+    ] {
+        match insar_core::resolve_channel_proxy(&parsed, channel) {
+            insar_core::ResolvedProxyPolicy::Manual(url) => {
+                if let Some(clean) = sanitize_proxy_url_env(&url) {
+                    explicit_proxy = Some(clean);
+                    break;
+                }
+            }
+            insar_core::ResolvedProxyPolicy::System => {
+                any_system_channel = true;
+            }
+            insar_core::ResolvedProxyPolicy::Direct => {}
+        }
+    }
+    let suppress_host_proxy = explicit_proxy.is_none()
+        && !any_system_channel
+        && !matches!(parsed.global_mode, insar_core::GlobalProxyMode::System);
+    (explicit_proxy, suppress_host_proxy)
+}
+
+/// Injects EOStage's configured external proxy (or sanitized host proxy vars
+/// when none is configured) into isolated Conda / MintPy / package-installer
+/// subprocesses while preserving loopback exclusions in `NO_PROXY`/`no_proxy`.
+pub(crate) fn apply_subprocess_network_proxy_env(cmd: &mut Command, app_data_dir: Option<&Path>) {
+    let (explicit_proxy, suppress_host_proxy) =
+        resolve_subprocess_proxy_policy_for_app_data_dir(app_data_dir);
+
+    let mut host_env: Vec<(String, String)> = Vec::new();
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            host_env.push((key.to_owned(), val));
+        }
+    }
+
+    for (k, v) in resolve_subprocess_proxy_env_entries(
+        explicit_proxy.as_deref(),
+        suppress_host_proxy,
+        &host_env,
+    ) {
+        cmd.env(k, v);
+    }
 }
 
 fn create_isolated_scratch_dir(app_data_dir: &Path, tag: &str) -> Result<ScratchDirGuard, String> {
@@ -1221,15 +1413,44 @@ fn redact_prefixed_tokens(input: &str) -> String {
             text.replace_range(pos..end, "[REDACTED]");
         }
     }
-    if let Some(scheme_pos) = text.find("://") {
-        if let Some(at_rel) = text[scheme_pos + 3..].find('@') {
-            let creds_slice = &text[scheme_pos + 3..scheme_pos + 3 + at_rel];
-            if creds_slice.contains(':') && !creds_slice.contains(' ') {
-                text.replace_range(scheme_pos + 3..scheme_pos + 3 + at_rel, "[REDACTED]");
+    redact_proxy_url_userinfo(&mut text);
+    text
+}
+
+fn redact_proxy_url_userinfo(text: &mut String) {
+    let mut search_from = 0usize;
+    while search_from < text.len() {
+        let Some(rel) = text[search_from..].find("://") else {
+            break;
+        };
+        let scheme_end = search_from + rel;
+        let scheme_start = text[..scheme_end]
+            .rfind(|c: char| !c.is_ascii_alphanumeric())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let scheme = text[scheme_start..scheme_end].to_ascii_lowercase();
+        let auth_start = scheme_end + 3;
+        if matches!(
+            scheme.as_str(),
+            "http" | "https" | "socks5" | "socks5h" | "socks4"
+        ) {
+            let auth_end = text[auth_start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '/' | '"' | '\'' | ')' | ',' | ';')
+                })
+                .map(|r| auth_start + r)
+                .unwrap_or(text.len());
+            if let Some(at_rel) = text[auth_start..auth_end].rfind('@') {
+                let userinfo_end = auth_start + at_rel;
+                if userinfo_end > auth_start {
+                    text.replace_range(auth_start..userinfo_end, "[REDACTED]");
+                    search_from = auth_start + "[REDACTED]".len() + 1;
+                    continue;
+                }
             }
         }
+        search_from = auth_start;
     }
-    text
 }
 
 fn probe_rustgis_mcp_version(executable: &Path, app_data_dir: &Path) -> Option<String> {
@@ -2026,6 +2247,18 @@ pub(crate) fn discover_conda_environments(
         for abs in [
             "/opt/homebrew/Caskroom/miniforge/base",
             "/opt/homebrew/Caskroom/miniconda/base",
+            "/opt/anaconda3",
+        ] {
+            standard_roots.push(PathBuf::from(abs));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for abs in [
+            "/opt/conda",
+            "/opt/miniforge3",
+            "/opt/mambaforge",
+            "/opt/miniconda3",
             "/opt/anaconda3",
         ] {
             standard_roots.push(PathBuf::from(abs));
@@ -3837,6 +4070,7 @@ pub fn install_conda_geo_package(
         );
         let mut c = Command::new(&conda_exe);
         apply_sanitized_subprocess_env(&mut c, Some(&conda_exe));
+        apply_subprocess_network_proxy_env(&mut c, Some(app_data_dir));
         c.args([
             "install",
             "-y",
@@ -3852,6 +4086,7 @@ pub fn install_conda_geo_package(
         let preview_str = format!("{} -m pip install {pip_target}", env_info.python_path);
         let mut c = Command::new(exe);
         apply_sanitized_subprocess_env(&mut c, Some(exe));
+        apply_subprocess_network_proxy_env(&mut c, Some(app_data_dir));
         prepend_conda_env_path(&mut c, prefix);
         c.args(["-m", "pip", "install", pip_target]);
         (c, preview_str)
@@ -5510,5 +5745,169 @@ exit 2
         assert!(candidates.contains(&fake_root.join("bin").join("conda")));
         assert!(candidates.contains(&fake_root.join("condabin").join("conda")));
         assert!(!candidates.contains(&PathBuf::from("conda")));
+    }
+
+    #[test]
+    fn subprocess_proxy_env_passes_explicit_and_sanitized_host_proxy_with_loopback_no_proxy() {
+        // 1. Explicit EOStage manual proxy overrides host proxy and sets both cases + loopback NO_PROXY.
+        let explicit = resolve_subprocess_proxy_env_entries(
+            Some("http://127.0.0.1:7890"),
+            false,
+            &[
+                ("HTTPS_PROXY".into(), "http://127.0.0.1:9999".into()),
+                ("NO_PROXY".into(), ".internal.corp,localhost".into()),
+            ],
+        );
+        let map: std::collections::BTreeMap<String, String> = explicit.into_iter().collect();
+        assert_eq!(
+            map.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            map.get("https_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            map.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            map.get("http_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        let no_proxy = map.get("NO_PROXY").expect("NO_PROXY present");
+        assert!(no_proxy.contains(".internal.corp"), "{no_proxy}");
+        assert!(no_proxy.contains("127.0.0.1"), "{no_proxy}");
+        assert!(no_proxy.contains("localhost"), "{no_proxy}");
+        assert!(no_proxy.contains("::1"), "{no_proxy}");
+        assert_eq!(map.get("no_proxy"), Some(no_proxy));
+
+        // 2. Host fallback preserves sanitized proxy vars and rejects CR/LF / control-char injection.
+        let host_fallback = resolve_subprocess_proxy_env_entries(
+            None,
+            false,
+            &[
+                ("https_proxy".into(), "socks5h://127.0.0.1:7891".into()),
+                (
+                    "HTTP_PROXY".into(),
+                    "http://127.0.0.1:7890\r\nX-Injected: 1".into(),
+                ),
+                ("ALL_PROXY".into(), "not-a-proxy-scheme".into()),
+                ("NO_PROXY".into(), "bad\nvalue".into()),
+            ],
+        );
+        let host_map: std::collections::BTreeMap<String, String> =
+            host_fallback.into_iter().collect();
+        assert_eq!(
+            host_map.get("HTTPS_PROXY").map(String::as_str),
+            Some("socks5h://127.0.0.1:7891")
+        );
+        assert_eq!(
+            host_map.get("https_proxy").map(String::as_str),
+            Some("socks5h://127.0.0.1:7891")
+        );
+        assert!(
+            !host_map.contains_key("HTTP_PROXY"),
+            "CR/LF injected HTTP_PROXY must be dropped"
+        );
+        assert!(
+            !host_map.contains_key("ALL_PROXY"),
+            "invalid proxy scheme must be dropped"
+        );
+        assert_eq!(
+            host_map.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost,::1"),
+            "CR/LF NO_PROXY must be discarded while keeping loopback defaults"
+        );
+
+        // 3. Explicit loopback/direct suppression drops host proxy while keeping loopback NO_PROXY.
+        let suppressed = resolve_subprocess_proxy_env_entries(
+            None,
+            true,
+            &[("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into())],
+        );
+        let sup_map: std::collections::BTreeMap<String, String> = suppressed.into_iter().collect();
+        assert!(!sup_map.contains_key("HTTPS_PROXY"));
+        assert!(!sup_map.contains_key("https_proxy"));
+        assert_eq!(
+            sup_map.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost,::1")
+        );
+    }
+
+    #[test]
+    fn subprocess_proxy_policy_honors_all_direct_and_redacts_proxy_userinfo_in_logs() {
+        let dir_path = std::env::temp_dir().join(format!(
+            "eostage_proxy_all_direct_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir_path);
+        fs::create_dir_all(&dir_path).expect("create temp dir");
+
+        // 1. Fresh app (no network-settings.json -> SmartSplit default) preserves host proxy.
+        let (explicit_default, suppress_default) =
+            resolve_subprocess_proxy_policy_for_app_data_dir(Some(&dir_path));
+        assert!(explicit_default.is_none());
+        assert!(
+            !suppress_default,
+            "SmartSplit default has System channels and must allow host proxy fallback"
+        );
+
+        // 2. Explicit All Direct suppresses host shell proxy env vars even in release mode.
+        fs::write(
+            dir_path.join("network-settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "global_mode": "direct",
+                "proxy_url": "",
+                "source_overrides": {
+                    "earthdata": "follow_global",
+                    "public_data": "follow_global",
+                    "gacos": "follow_global",
+                    "gee": "follow_global"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (explicit_direct, suppress_direct) =
+            resolve_subprocess_proxy_policy_for_app_data_dir(Some(&dir_path));
+        let _ = fs::remove_dir_all(&dir_path);
+        assert!(explicit_direct.is_none());
+        assert!(
+            suppress_direct,
+            "All Direct must suppress dead/blocked host shell proxy env vars"
+        );
+        let direct_entries = resolve_subprocess_proxy_env_entries(
+            explicit_direct.as_deref(),
+            suppress_direct,
+            &[
+                ("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into()),
+                ("HTTP_PROXY".into(), "http://127.0.0.1:7890".into()),
+            ],
+        );
+        let direct_map: std::collections::BTreeMap<String, String> =
+            direct_entries.into_iter().collect();
+        assert!(!direct_map.contains_key("HTTPS_PROXY"));
+        assert!(!direct_map.contains_key("HTTP_PROXY"));
+        assert_eq!(
+            direct_map.get("NO_PROXY").map(String::as_str),
+            Some("127.0.0.1,localhost,::1")
+        );
+
+        // 3. Authenticated HTTP and SOCKS5h proxy credentials are redacted from subprocess logs.
+        let raw_log = "ProxyError: tunnel failed via http://alice:s3cr3t@proxy.corp:8080 and socks5h://bob:p4ss@127.0.0.1:1080/path";
+        let redacted = redact_sensitive_text(raw_log);
+        assert!(!redacted.contains("alice"), "{redacted}");
+        assert!(!redacted.contains("s3cr3t"), "{redacted}");
+        assert!(!redacted.contains("bob"), "{redacted}");
+        assert!(!redacted.contains("p4ss"), "{redacted}");
+        assert!(
+            redacted.contains("http://[REDACTED]@proxy.corp:8080"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("socks5h://[REDACTED]@127.0.0.1:1080/path"),
+            "{redacted}"
+        );
     }
 }

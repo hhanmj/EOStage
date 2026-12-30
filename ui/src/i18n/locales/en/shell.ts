@@ -522,6 +522,7 @@ export const shell: Messages["shell"] = {
     noNotifications: "No new notifications",
     unread: "Unread",
     windowControls: "Window controls (native Windows)",
+    desktopWindowControls: "Window controls",
     macosWindowControls: "Window controls",
     minimize: "Minimize",
     maximizeRestore: "Maximize / Restore",
@@ -1028,6 +1029,7 @@ export const shell: Messages["shell"] = {
     cancellingBtn: "Cancelling…",
     cancelledNotice: "Installation cancelled. You can retry anytime or download the raw GeoTIFF only.",
     errorNoRegistryEntry: "No matching package was found for {id} in the registry. Open Runtime & Tools to choose a mirror or local archive.",
+    platformUnavailableNotice: "{name} does not yet have a prebuilt package for {platform}. Open Runtime & Tools to view options or import a local archive.",
     errorInstallFailed: "Component installation failed. Check your network connection or try another mirror.",
     componentNames: {
       nativeGis: "Native GIS Engine",

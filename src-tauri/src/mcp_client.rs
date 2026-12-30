@@ -601,6 +601,8 @@ impl StdioSession {
         };
         let mut cmd = Command::new(program);
         insar_gis::apply_no_window(&mut cmd);
+        #[cfg(target_os = "linux")]
+        crate::local_file_actions::scrub_linux_appimage_env(&mut cmd);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

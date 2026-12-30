@@ -1673,7 +1673,7 @@ export function InsarAssistantDrawer({
                       const wording =
                         eItem.code === "cancelled"
                           ? errorCancelledWording("cancelled")
-                          : explainErrorCode(eItem.code) ?? eItem.message_zh;
+                          : eItem.message_zh?.trim() || explainErrorCode(eItem.code) || eItem.code;
                       return (
                         <div
                           key={`err-${group.turnKey}-${eIdx}`}

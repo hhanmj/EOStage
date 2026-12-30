@@ -1016,7 +1016,7 @@ fn apply_non_conda_path_scrub(cmd: &mut Command) {
 fn probe_python_has_gdal(env_prefix: Option<&Path>, python_path: &Path) -> bool {
     let mut cmd = Command::new(python_path);
     if let Some(prefix) = env_prefix {
-        configure_isolated_conda_command(&mut cmd, prefix, python_path);
+        configure_isolated_conda_command(&mut cmd, prefix, python_path, None);
     } else {
         apply_sanitized_subprocess_env(&mut cmd, Some(python_path));
         apply_non_conda_path_scrub(&mut cmd);
@@ -1175,7 +1175,7 @@ fn run_dinsar_worker_json(
 
     let mut cmd = Command::new(&python_path);
     if let Some(ref prefix) = env_prefix {
-        configure_isolated_conda_command(&mut cmd, prefix, &python_path);
+        configure_isolated_conda_command(&mut cmd, prefix, &python_path, Some(app_data_dir));
     } else {
         apply_sanitized_subprocess_env(&mut cmd, Some(&python_path));
         apply_non_conda_path_scrub(&mut cmd);
