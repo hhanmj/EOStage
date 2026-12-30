@@ -32,9 +32,11 @@ use crate::remote_transport::{
     PulledArtifactReceipt, RecordedRemoteCall, RemoteCommandOutput, RemoteTransportExecutor,
     TransportError,
 };
+#[cfg(target_os = "windows")]
+use crate::wsl2_target::parse_wsl_status;
 use crate::wsl2_target::{
-    decode_wsl_output, evaluate_wsl2_preflight_with_exit_codes, is_drvfs_path,
-    validate_ext4_dir_path, validate_wsl2_distro_name, Wsl2PreflightReport, DEFAULT_WSL2_USER,
+    decode_wsl_output, evaluate_wsl2_preflight_raw, is_drvfs_path, validate_ext4_dir_path,
+    validate_wsl2_distro_name, Wsl2PreflightRaw, Wsl2PreflightReport, DEFAULT_WSL2_USER,
     DEFAULT_WSL2_WORK_ROOT_POSIX, WSL2_REQUIRES_WINDOWS_HOST_CODE,
 };
 
@@ -49,6 +51,76 @@ static WSL_ARTIFACT_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(target_os = "windows"))]
 const WSL2_NON_WINDOWS_BLOCKER: &str = "WSL2_REQUIRES_WINDOWS_HOST: LocalWSL2 is only supported on Windows 10/11 hosts. Use LocalHost (Linux) or RemoteSsh/SlurmHpc instead.";
+
+/// Pure-stdlib Python 3 helper executed inside WSL2 (`--exec /usr/bin/env python3 -I -s -c`)
+/// to read a single regular file artifact strictly beneath `work_root_posix`:
+/// - Rejects any symlink anywhere in `work_root_posix` (`os.path.realpath` + `O_NOFOLLOW` walk)
+/// - Rejects any symlink in intermediate directories or the target leaf (`O_DIRECTORY | O_NOFOLLOW`
+///   via `dir_fd` per path component, plus `O_NONBLOCK` so FIFOs/devices never hang)
+/// - Verifies `S_ISREG` and enforces `max_bytes` before and during streaming reads
+pub const WSL2_SAFE_PULL_PY_SCRIPT: &str = r#"import errno,os,stat,sys
+root_arg,rel_arg,max_b=sys.argv[1],sys.argv[2],int(sys.argv[3])
+if not root_arg.startswith("/") or "\0" in root_arg or "\0" in rel_arg or max_b<0:
+ sys.exit(2)
+root_parts=[p for p in root_arg.split("/") if p]
+if not root_parts or root_parts[0] in ("mnt","etc","proc","sys","dev","root","tmp","zone_w","zone_r") or root_parts[:2]==["var","tmp"]:
+ sys.stderr.write("WSL2 pull rejected: disallowed work_root_posix\n")
+ sys.exit(2)
+if os.path.realpath(root_arg)!="/"+"/".join(root_parts):
+ sys.stderr.write("WSL2 pull rejected: work_root_posix resolves through symlink\n")
+ sys.exit(3)
+rel_parts=[p for p in rel_arg.split("/") if p]
+if not rel_parts or any(p in (".","..") for p in rel_parts):
+ sys.exit(2)
+o_dir=getattr(os,"O_DIRECTORY",0)
+o_nf=os.O_NOFOLLOW
+o_clo=getattr(os,"O_CLOEXEC",0)
+o_nb=getattr(os,"O_NONBLOCK",0)
+dir_fd=os.open("/",os.O_RDONLY|o_dir|o_clo)
+try:
+ for seg in root_parts:
+  nxt=os.open(seg,os.O_RDONLY|o_dir|o_nf|o_clo,dir_fd=dir_fd)
+  os.close(dir_fd)
+  dir_fd=nxt
+ for seg in rel_parts[:-1]:
+  nxt=os.open(seg,os.O_RDONLY|o_dir|o_nf|o_clo,dir_fd=dir_fd)
+  os.close(dir_fd)
+  dir_fd=nxt
+ leaf_fd=os.open(rel_parts[-1],os.O_RDONLY|o_nf|o_clo|o_nb,dir_fd=dir_fd)
+except OSError as exc:
+ if exc.errno==errno.ELOOP:
+  sys.stderr.write("WSL2 pull rejected: symlink encountered (ELOOP)\n")
+  sys.exit(3)
+ if exc.errno==errno.ENOTDIR:
+  sys.stderr.write("WSL2 pull rejected: non-directory ancestor\n")
+  sys.exit(4)
+ sys.stderr.write(f"WSL2 pull failed: {exc}\n")
+ sys.exit(1)
+finally:
+ os.close(dir_fd)
+try:
+ st=os.fstat(leaf_fd)
+ if not stat.S_ISREG(st.st_mode):
+  sys.stderr.write("WSL2 pull rejected: target is not a regular file\n")
+  sys.exit(4)
+ if st.st_size>max_b:
+  sys.stderr.write("WSL2 pull rejected: file exceeds max_bytes\n")
+  sys.exit(5)
+ out=sys.stdout.buffer
+ total=0
+ while True:
+  chunk=os.read(leaf_fd,min(65536,max_b-total+1))
+  if not chunk:
+   break
+  total+=len(chunk)
+  if total>max_b:
+   sys.stderr.write("WSL2 pull rejected: stream exceeded max_bytes\n")
+   sys.exit(5)
+  out.write(chunk)
+ out.flush()
+finally:
+ os.close(leaf_fd)
+"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -323,6 +395,47 @@ impl Wsl2LocalTransport {
         ])
     }
 
+    /// Builds direct-argv `wsl.exe` arguments for symlink-proof artifact reads
+    /// strictly confined under `self.config.work_root_posix`. Executes
+    /// `/usr/bin/env python3 -I -s -c <WSL2_SAFE_PULL_PY_SCRIPT> <work_root> <rel_path> <max_bytes>`
+    /// using per-component `O_NOFOLLOW | O_DIRECTORY` traversal via `dir_fd` so
+    /// no symlink in `work_root_posix`, intermediate directories, or the target
+    /// leaf can escape to `/mnt/...` or host/user files.
+    pub fn build_wsl_pull_argv(
+        &self,
+        remote_path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<String>, TE> {
+        self.config.validate()?;
+        validate_wsl2_work_root_path(remote_path, &self.config.work_root_posix, "pull_artifact")?;
+        let norm_root = self.config.work_root_posix.trim_end_matches('/');
+        let rel = remote_path
+            .strip_prefix(norm_root)
+            .and_then(|s| s.strip_prefix('/'))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                TE::SecurityRejected(format!(
+                    "WSL2 pull_artifact target '{remote_path}' must be a file beneath work_root_posix '{norm_root}'"
+                ))
+            })?;
+        Ok(vec![
+            "-d".to_owned(),
+            self.config.distro_name.clone(),
+            "-u".to_owned(),
+            self.config.linux_user.clone(),
+            "--exec".to_owned(),
+            "/usr/bin/env".to_owned(),
+            "python3".to_owned(),
+            "-I".to_owned(),
+            "-s".to_owned(),
+            "-c".to_owned(),
+            WSL2_SAFE_PULL_PY_SCRIPT.to_owned(),
+            norm_root.to_owned(),
+            rel.to_owned(),
+            max_bytes.to_string(),
+        ])
+    }
+
     /// Runs WSL2 host & distro preflight. On non-Windows hosts, returns a
     /// structured fail-closed `Wsl2PreflightReport` with
     /// `WSL2_REQUIRES_WINDOWS_HOST` without panicking.
@@ -344,6 +457,26 @@ impl Wsl2LocalTransport {
                 decode_wsl_output(&status_bytes),
                 decode_wsl_output(&status_err)
             );
+            // Modern packaged Microsoft Store WSL2 omits the kernel line from
+            // `wsl --status` and emits it in `wsl --version` instead.
+            let (version_exit, version_output) =
+                if status_exit == 0 && parse_wsl_status(&status_text).kernel_semver.is_none() {
+                    let (ver_exit, ver_bytes, ver_err, _) = self.run_wsl_raw(
+                        &["--version".to_owned()],
+                        None,
+                        MAX_WSL_STDIO_BYTES,
+                        WSL_PREFLIGHT_TIMEOUT,
+                        cancel,
+                    )?;
+                    let ver_text = format!(
+                        "{}\n{}",
+                        decode_wsl_output(&ver_bytes),
+                        decode_wsl_output(&ver_err)
+                    );
+                    (Some(ver_exit), Some(ver_text))
+                } else {
+                    (None, None)
+                };
             let (list_exit, list_bytes, list_err, _) = self.run_wsl_raw(
                 &["--list".to_owned(), "--verbose".to_owned()],
                 None,
@@ -356,12 +489,16 @@ impl Wsl2LocalTransport {
                 decode_wsl_output(&list_bytes),
                 decode_wsl_output(&list_err)
             );
-            Ok(evaluate_wsl2_preflight_with_exit_codes(
+            Ok(evaluate_wsl2_preflight_raw(
                 &self.config.distro_name,
-                status_exit,
-                &status_text,
-                list_exit,
-                &list_text,
+                &Wsl2PreflightRaw {
+                    status_exit,
+                    status_output: status_text,
+                    version_exit,
+                    version_output,
+                    list_exit,
+                    list_output: list_text,
+                },
             ))
         }
         #[cfg(not(target_os = "windows"))]
@@ -582,7 +719,6 @@ impl RemoteTransportExecutor for Wsl2LocalTransport {
         if cancel.load(Ordering::Acquire) {
             return Err(TE::Cancelled);
         }
-        validate_wsl2_work_root_path(remote_path, &self.config.work_root_posix, "pull_artifact")?;
         if let Ok(meta) = fs::symlink_metadata(local_dest) {
             if meta.file_type().is_symlink() {
                 return Err(TE::SecurityRejected(
@@ -590,19 +726,23 @@ impl RemoteTransportExecutor for Wsl2LocalTransport {
                 ));
             }
         }
-        let wsl_argv = self.build_wsl_exec_argv(
-            AllowedRemoteCommand::ReadBoundedArtifact,
-            &["cat".to_owned(), "--".to_owned(), remote_path.to_owned()],
-        )?;
+        let wsl_argv = self.build_wsl_pull_argv(remote_path, max_bytes)?;
         #[cfg(target_os = "windows")]
         {
             let (exit_code, buf, err_b, _) =
                 self.run_wsl_raw(&wsl_argv, None, max_bytes, Duration::from_secs(60), cancel)?;
             if exit_code != 0 {
-                return Err(TE::CommandFailed {
-                    exit_code,
-                    stderr: decode_wsl_output(&err_b),
-                });
+                let stderr = decode_wsl_output(&err_b);
+                if exit_code == 5 {
+                    return Err(TE::SizeLimitExceeded {
+                        actual: max_bytes.saturating_add(1),
+                        limit: max_bytes,
+                    });
+                }
+                if matches!(exit_code, 2..=4) || stderr.contains("ELOOP") {
+                    return Err(TE::SecurityRejected(stderr));
+                }
+                return Err(TE::CommandFailed { exit_code, stderr });
             }
             write_artifact_atomically(local_dest, &buf)?;
             Ok(PulledArtifactReceipt {
@@ -614,7 +754,7 @@ impl RemoteTransportExecutor for Wsl2LocalTransport {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (wsl_argv, max_bytes);
+            let _ = wsl_argv;
             Err(TE::Disconnected(WSL2_NON_WINDOWS_BLOCKER.to_owned()))
         }
     }
@@ -632,6 +772,8 @@ impl RemoteTransportExecutor for Wsl2LocalTransport {
 struct MockWsl2State {
     raw_status_exit: i32,
     raw_status_bytes: Option<Vec<u8>>,
+    raw_version_exit: Option<i32>,
+    raw_version_bytes: Option<Vec<u8>>,
     raw_list_exit: i32,
     raw_list_bytes: Option<Vec<u8>>,
     connect_responses: VecDeque<Result<(), TE>>,
@@ -689,8 +831,16 @@ impl MockWsl2Transport {
         let mut st = self.state.lock().unwrap();
         st.raw_status_exit = status_exit;
         st.raw_status_bytes = Some(status_bytes);
+        st.raw_version_exit = None;
+        st.raw_version_bytes = None;
         st.raw_list_exit = list_exit;
         st.raw_list_bytes = Some(list_bytes);
+    }
+
+    pub fn set_raw_version_output(&self, version_exit: i32, version_bytes: Vec<u8>) {
+        let mut st = self.state.lock().unwrap();
+        st.raw_version_exit = Some(version_exit);
+        st.raw_version_bytes = Some(version_bytes);
     }
 
     pub fn preflight(&self, cancel: &Arc<AtomicBool>) -> Result<Wsl2PreflightReport, TE> {
@@ -703,17 +853,22 @@ impl MockWsl2Transport {
             .as_deref()
             .map(decode_wsl_output)
             .unwrap_or_default();
+        let version_output = st.raw_version_bytes.as_deref().map(decode_wsl_output);
         let list_text = st
             .raw_list_bytes
             .as_deref()
             .map(decode_wsl_output)
             .unwrap_or_default();
-        Ok(evaluate_wsl2_preflight_with_exit_codes(
+        Ok(evaluate_wsl2_preflight_raw(
             &self.distro_name,
-            st.raw_status_exit,
-            &status_text,
-            st.raw_list_exit,
-            &list_text,
+            &Wsl2PreflightRaw {
+                status_exit: st.raw_status_exit,
+                status_output: status_text,
+                version_exit: st.raw_version_exit,
+                version_output,
+                list_exit: st.raw_list_exit,
+                list_output: list_text,
+            },
         ))
     }
 
@@ -845,6 +1000,11 @@ impl RemoteTransportExecutor for MockWsl2Transport {
             return Err(TE::Cancelled);
         }
         validate_wsl2_work_root_path(remote_path, &self.work_root_posix, "pull_artifact")?;
+        if remote_path.trim_end_matches('/') == self.work_root_posix.trim_end_matches('/') {
+            return Err(TE::SecurityRejected(
+                "WSL2 pull_artifact target must be a file beneath work_root_posix".to_owned(),
+            ));
+        }
         let data = self
             .state
             .lock()
@@ -976,6 +1136,164 @@ mod tests {
                 matches!(bad_cfg.validate(), Err(TE::SecurityRejected(_))),
                 "expected Wsl2TransportConfig rejection for work_root_posix '{bad_work_root}'"
             );
+        }
+
+        // PR #304 P1: build_wsl_pull_argv uses O_NOFOLLOW python3 helper with direct argv (zero cat/shell interpolation)
+        let pull_argv = tx
+            .build_wsl_pull_argv("/var/eostage/runs/r01/qc/report.json", 4096)
+            .unwrap();
+        assert_eq!(pull_argv[4], "--exec");
+        assert_eq!(pull_argv[5], "/usr/bin/env");
+        assert_eq!(pull_argv[6], "python3");
+        assert_eq!(pull_argv[7], "-I");
+        assert_eq!(pull_argv[8], "-s");
+        assert_eq!(pull_argv[9], "-c");
+        assert!(pull_argv[10].contains("O_NOFOLLOW"));
+        assert!(pull_argv[10].contains("os.path.realpath"));
+        assert!(pull_argv[10].contains("S_ISREG"));
+        assert_eq!(pull_argv[11], "/var/eostage");
+        assert_eq!(pull_argv[12], "runs/r01/qc/report.json");
+        assert_eq!(pull_argv[13], "4096");
+        assert!(!pull_argv.iter().any(|a| a == "cat"));
+
+        // Reject root itself, DrvFS /mnt, traversal, and outside paths
+        for bad_pull in [
+            "/var/eostage",
+            "/mnt/d/SAR/secret.h5",
+            "/var/eostage/runs/../etc/passwd",
+            "/etc/passwd",
+        ] {
+            assert!(
+                matches!(
+                    tx.build_wsl_pull_argv(bad_pull, 1024),
+                    Err(TE::SecurityRejected(_))
+                ),
+                "expected build_wsl_pull_argv rejection for '{bad_pull}'"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wsl2_safe_pull_helper_blocks_leaf_and_ancestor_symlinks_in_real_os_kernel() {
+        use std::process::Command;
+
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_canon =
+            fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let parent_base = if temp_canon.starts_with("/tmp") || temp_canon.starts_with("/var/tmp") {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".cache"))
+                .unwrap_or(temp_canon)
+        } else {
+            temp_canon
+        };
+        let base = parent_base.join(format!(
+            "eostage-wsl-pull-py-{}-{nonce}",
+            std::process::id()
+        ));
+        let _cleanup = CleanupDir(base.clone());
+        let work_root_raw = base.join("work_root");
+        let outside_dir_raw = base.join("outside_secret");
+        fs::create_dir_all(work_root_raw.join("runs/r01/qc")).unwrap();
+        fs::create_dir_all(&outside_dir_raw).unwrap();
+
+        let work_root = fs::canonicalize(&work_root_raw).unwrap();
+        let outside_dir = fs::canonicalize(&outside_dir_raw).unwrap();
+        let work_root_str = work_root.to_str().unwrap();
+
+        let ok_file = work_root.join("runs/r01/qc/report.json");
+        fs::write(&ok_file, b"{\"status\":\"ok\"}").unwrap();
+        let secret_file = outside_dir.join("id_rsa");
+        fs::write(&secret_file, b"TOP-SECRET-KEY").unwrap();
+
+        // 1. Leaf symlink inside work_root pointing outside -> rejected by O_NOFOLLOW
+        let leaf_link = work_root.join("runs/r01/qc/leak.json");
+        std::os::unix::fs::symlink(&secret_file, &leaf_link).unwrap();
+
+        // 2. Intermediate directory symlink inside work_root pointing outside -> rejected by O_DIRECTORY | O_NOFOLLOW
+        let dir_link = work_root.join("runs/r01/escaped_dir");
+        std::os::unix::fs::symlink(&outside_dir, &dir_link).unwrap();
+
+        // 3. Symlinked work_root itself -> rejected by realpath + O_NOFOLLOW
+        let root_link_raw = base.join("symlink_root");
+        std::os::unix::fs::symlink(&work_root, &root_link_raw).unwrap();
+        let root_link_str = format!(
+            "{}/symlink_root",
+            fs::canonicalize(&base).unwrap().to_str().unwrap()
+        );
+
+        let run_helper = |root: &str, rel: &str, max_b: &str| {
+            Command::new("/usr/bin/env")
+                .args([
+                    "python3",
+                    "-I",
+                    "-s",
+                    "-c",
+                    WSL2_SAFE_PULL_PY_SCRIPT,
+                    root,
+                    rel,
+                    max_b,
+                ])
+                .output()
+                .expect("python3 available for Unix pull helper test")
+        };
+
+        // Valid regular file succeeds with exact bytes
+        let ok_out = run_helper(work_root_str, "runs/r01/qc/report.json", "1024");
+        assert!(
+            ok_out.status.success(),
+            "expected valid pull to succeed, stderr={}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        assert_eq!(ok_out.stdout, b"{\"status\":\"ok\"}");
+
+        // Oversized regular file fails closed with exit 5 and empty stdout
+        let big_out = run_helper(work_root_str, "runs/r01/qc/report.json", "4");
+        assert_eq!(big_out.status.code(), Some(5));
+        assert!(big_out.stdout.is_empty());
+
+        // Directory target fails closed (not S_ISREG, exit 4)
+        let dir_out = run_helper(work_root_str, "runs/r01/qc", "1024");
+        assert_eq!(dir_out.status.code(), Some(4));
+        assert!(dir_out.stdout.is_empty());
+
+        // Leaf symlink escape fails closed with exit 3 (ELOOP) and empty stdout
+        let leaf_out = run_helper(work_root_str, "runs/r01/qc/leak.json", "1024");
+        assert_eq!(leaf_out.status.code(), Some(3));
+        assert!(leaf_out.stdout.is_empty());
+
+        // Intermediate directory symlink escape fails closed with exit 3 (Linux ELOOP)
+        // or exit 4 (macOS/BSD ENOTDIR on O_DIRECTORY|O_NOFOLLOW), both mapped to SecurityRejected.
+        let ancestor_out = run_helper(work_root_str, "runs/r01/escaped_dir/id_rsa", "1024");
+        assert!(
+            matches!(ancestor_out.status.code(), Some(3 | 4)),
+            "expected exit 3 or 4, got {:?}, stderr={}",
+            ancestor_out.status.code(),
+            String::from_utf8_lossy(&ancestor_out.stderr)
+        );
+        assert!(ancestor_out.stdout.is_empty());
+
+        // Symlinked work_root fails closed with exit 3 and empty stdout
+        let root_sym_out = run_helper(&root_link_str, "runs/r01/qc/report.json", "1024");
+        assert_eq!(root_sym_out.status.code(), Some(3));
+        assert!(root_sym_out.stdout.is_empty());
+
+        // Disallowed /mnt and /tmp roots fail closed with exit 2
+        for bad_root in ["/mnt/d/SAR", "/tmp/eostage"] {
+            let bad_out = run_helper(bad_root, "report.json", "1024");
+            assert_eq!(bad_out.status.code(), Some(2));
+            assert!(bad_out.stdout.is_empty());
         }
     }
 
@@ -1186,6 +1504,33 @@ mod tests {
             mock_nz.ensure_connected(&cancel),
             Err(TE::Disconnected(ref s)) if s.contains("WSL2_NOT_ENABLED")
         ));
+
+        // PR #304 P1: Store WSL2 where `wsl --status` omits kernel version and `wsl --version` supplies it
+        let mock_store = MockWsl2Transport::new("local_wsl2:EOStage-ISCE3", "EOStage-ISCE3");
+        mock_store.set_raw_preflight_outputs(
+            encode_utf16le(
+                "Default Distribution: Ubuntu\r\nDefault Version: 2\r\n",
+                true,
+            ),
+            encode_utf16le(
+                "  NAME STATE VERSION\r\n  EOStage-ISCE3 Stopped 2\r\n",
+                false,
+            ),
+        );
+        mock_store.set_raw_version_output(
+            0,
+            encode_utf16le(
+                "WSL version: 2.3.26.0\r\nKernel version: 5.15.153.1-2\r\n",
+                false,
+            ),
+        );
+        let store_report = mock_store.preflight(&cancel).unwrap();
+        assert!(
+            store_report.available,
+            "blockers: {:?}",
+            store_report.blockers
+        );
+        assert!(mock_store.ensure_connected(&cancel).is_ok());
 
         // Missing distro preflight fails ensure_connected cleanly
         let mock_missing = MockWsl2Transport::new("local_wsl2:EOStage-ISCE3", "EOStage-ISCE3");

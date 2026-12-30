@@ -699,10 +699,15 @@ pub fn parse_wsl_status(raw: &str) -> Wsl2HostStatus {
             }
         } else if key_lower == "wsl version"
             || key_lower == "wsl 版本"
+            || key_lower == "wsl版本"
             || key_lower == "wsl バージョン"
+            || key_lower == "wslバージョン"
         {
             status.wsl_version = Some(val.to_owned());
-        } else if key_lower == "kernel version" || key == "内核版本" || key == "カーネル バージョン"
+        } else if key_lower == "kernel version"
+            || key == "内核版本"
+            || key == "カーネル バージョン"
+            || key == "カーネルバージョン"
         {
             status.kernel_semver = parse_kernel_semver(val);
             status.kernel_version = Some(val.to_owned());
@@ -710,6 +715,43 @@ pub fn parse_wsl_status(raw: &str) -> Wsl2HostStatus {
     }
 
     status
+}
+
+/// Parses `wsl --version` output (emitted by packaged Microsoft Store WSL2
+/// installations where `wsl --status` omits the kernel version line) into a
+/// `Wsl2HostStatus`.
+pub fn parse_wsl_version(raw: &str) -> Wsl2HostStatus {
+    parse_wsl_status(raw)
+}
+
+impl Wsl2HostStatus {
+    /// Merges missing `wsl_version` and `kernel_version`/`kernel_semver` fields
+    /// from a `wsl --version` probe into a `wsl --status` result without
+    /// overwriting values already parsed from `wsl --status`.
+    pub fn merge_version_fallback(&mut self, version_status: &Wsl2HostStatus) {
+        if self.wsl_version.is_none() && version_status.wsl_version.is_some() {
+            self.wsl_version = version_status.wsl_version.clone();
+        }
+        if self.kernel_semver.is_none() && version_status.kernel_semver.is_some() {
+            self.kernel_semver = version_status.kernel_semver;
+            self.kernel_version = version_status.kernel_version.clone();
+        }
+        if version_status.virtualization_disabled {
+            self.virtualization_disabled = true;
+        }
+    }
+}
+
+/// Raw decoded outputs and exit codes from `wsl --status`, optional
+/// `wsl --version`, and `wsl --list --verbose` preflight probes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Wsl2PreflightRaw {
+    pub status_exit: i32,
+    pub status_output: String,
+    pub version_exit: Option<i32>,
+    pub version_output: Option<String>,
+    pub list_exit: i32,
+    pub list_output: String,
 }
 
 /// Parses `wsl --list --verbose` output into structured `Wsl2DistroEntry` rows,
@@ -755,6 +797,49 @@ pub fn evaluate_wsl2_preflight(
     status_output: &str,
     list_output: &str,
 ) -> Wsl2PreflightReport {
+    evaluate_wsl2_preflight_raw(
+        target_distro,
+        &Wsl2PreflightRaw {
+            status_exit: 0,
+            status_output: status_output.to_owned(),
+            version_exit: None,
+            version_output: None,
+            list_exit: 0,
+            list_output: list_output.to_owned(),
+        },
+    )
+}
+
+/// Evaluates `wsl --status` and `wsl --list --verbose` outputs along with
+/// subprocess exit codes, failing closed when either `wsl.exe` invocation exits
+/// non-zero even if localized error text did not match a known pattern.
+pub fn evaluate_wsl2_preflight_with_exit_codes(
+    target_distro: &str,
+    status_exit: i32,
+    status_output: &str,
+    list_exit: i32,
+    list_output: &str,
+) -> Wsl2PreflightReport {
+    evaluate_wsl2_preflight_raw(
+        target_distro,
+        &Wsl2PreflightRaw {
+            status_exit,
+            status_output: status_output.to_owned(),
+            version_exit: None,
+            version_output: None,
+            list_exit,
+            list_output: list_output.to_owned(),
+        },
+    )
+}
+
+/// Evaluates `wsl --status`, optional `wsl --version` fallback (required on
+/// packaged Microsoft Store WSL2 installs where `wsl --status` omits the kernel
+/// version line), and `wsl --list --verbose` with strict fail-closed semantics.
+pub fn evaluate_wsl2_preflight_raw(
+    target_distro: &str,
+    raw: &Wsl2PreflightRaw,
+) -> Wsl2PreflightReport {
     let mut blockers = Vec::new();
     let mut warnings = Vec::new();
 
@@ -762,8 +847,16 @@ pub fn evaluate_wsl2_preflight(
         blockers.push(format!("WSL2_INVALID_DISTRO_NAME: {err}"));
     }
 
-    let host_status = parse_wsl_status(status_output);
-    let installed_distros = parse_wsl_list_verbose(list_output);
+    let mut host_status = parse_wsl_status(&raw.status_output);
+    if let Some(version_output) = raw.version_output.as_deref() {
+        let version_status = parse_wsl_version(version_output);
+        if raw.version_exit.unwrap_or(0) == 0 {
+            host_status.merge_version_fallback(&version_status);
+        } else if version_status.virtualization_disabled {
+            host_status.virtualization_disabled = true;
+        }
+    }
+    let installed_distros = parse_wsl_list_verbose(&raw.list_output);
 
     if host_status.virtualization_disabled {
         blockers.push(format!(
@@ -781,7 +874,7 @@ pub fn evaluate_wsl2_preflight(
         }
         None if !host_status.virtualization_disabled => {
             blockers.push(format!(
-                "{WSL2_KERNEL_TOO_OLD_CODE}: unable to verify WSL2 kernel version from `wsl --status` (minimum {}.{}.{} required). Run `wsl --update`.",
+                "{WSL2_KERNEL_TOO_OLD_CODE}: unable to verify WSL2 kernel version from `wsl --status` or `wsl --version` (minimum {}.{}.{} required). Run `wsl --update`.",
                 MIN_WSL2_KERNEL_VERSION.0, MIN_WSL2_KERNEL_VERSION.1, MIN_WSL2_KERNEL_VERSION.2
             ));
         }
@@ -817,10 +910,37 @@ pub fn evaluate_wsl2_preflight(
         }
     };
 
+    let mut host_supported = !host_status.virtualization_disabled;
+    let has_not_enabled = |list: &[String]| list.iter().any(|b| b.contains(WSL2_NOT_ENABLED_CODE));
+    if raw.status_exit != 0 {
+        host_supported = false;
+        if !has_not_enabled(&blockers) {
+            blockers.push(format!(
+                "{WSL2_NOT_ENABLED_CODE}: `wsl.exe --status` exited with status {}.",
+                raw.status_exit
+            ));
+        }
+    }
+    if raw.list_exit != 0 {
+        host_supported = false;
+        if !has_not_enabled(&blockers) {
+            let list_status = parse_wsl_status(&raw.list_output);
+            let detail = if list_status.virtualization_disabled {
+                "virtualization or WSL service error reported"
+            } else {
+                "command failed"
+            };
+            blockers.push(format!(
+                "{WSL2_NOT_ENABLED_CODE}: `wsl.exe --list --verbose` exited with status {} ({detail}).",
+                raw.list_exit
+            ));
+        }
+    }
+
     let available = blockers.is_empty();
     Wsl2PreflightReport {
         available,
-        host_supported: !host_status.virtualization_disabled,
+        host_supported,
         target_distro: target_distro.to_owned(),
         distro_state,
         distro_version,
@@ -831,46 +951,6 @@ pub fn evaluate_wsl2_preflight(
         blockers,
         warnings,
     }
-}
-
-/// Evaluates `wsl --status` and `wsl --list --verbose` outputs along with
-/// subprocess exit codes, failing closed when either `wsl.exe` invocation exits
-/// non-zero even if localized error text did not match a known pattern.
-pub fn evaluate_wsl2_preflight_with_exit_codes(
-    target_distro: &str,
-    status_exit: i32,
-    status_output: &str,
-    list_exit: i32,
-    list_output: &str,
-) -> Wsl2PreflightReport {
-    let mut report = evaluate_wsl2_preflight(target_distro, status_output, list_output);
-    let has_not_enabled =
-        |blockers: &[String]| blockers.iter().any(|b| b.contains(WSL2_NOT_ENABLED_CODE));
-    if status_exit != 0 {
-        report.host_supported = false;
-        if !has_not_enabled(&report.blockers) {
-            report.blockers.push(format!(
-                "{WSL2_NOT_ENABLED_CODE}: `wsl.exe --status` exited with status {status_exit}."
-            ));
-        }
-    }
-    if list_exit != 0 {
-        report.host_supported = false;
-        if !has_not_enabled(&report.blockers) {
-            let list_status = parse_wsl_status(list_output);
-            let detail = if list_status.virtualization_disabled {
-                "virtualization or WSL service error reported"
-            } else {
-                "command failed"
-            };
-            report.blockers.push(format!(
-                "{WSL2_NOT_ENABLED_CODE}: `wsl.exe --list --verbose` exited with status {list_exit} ({detail})."
-            ));
-        }
-    }
-    report.available = report.blockers.is_empty();
-    report.supports_dockerless_linux = report.available;
-    report
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,15 +1216,19 @@ pub fn build_bwrap_sandbox_argv(spec: &BwrapSandboxSpec) -> Result<Vec<String>, 
         }
     }
 
-    let mut argv = vec!["bwrap".to_owned()];
-    if spec.network_policy == NetworkPolicy::Deny {
-        argv.push("--unshare-net".to_owned());
+    if spec.network_policy != NetworkPolicy::Deny {
+        return Err(Wsl2PathError::SandboxPolicyRejected(
+            "LocalWsl2 bwrap sandbox requires NetworkPolicy::Deny (--unshare-net); loopback-only network namespace isolation (AllowLocalhost) is not yet supported".to_owned(),
+        ));
     }
-    argv.extend([
+
+    let mut argv = vec![
+        "bwrap".to_owned(),
+        "--unshare-net".to_owned(),
         "--unshare-pid".to_owned(),
         "--die-with-parent".to_owned(),
         "--new-session".to_owned(),
-    ]);
+    ];
 
     for sys_dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc"] {
         argv.push("--ro-bind".to_owned());
@@ -1663,6 +1747,80 @@ Kernel version: 5.15.153.1-2\r\n";
             .blockers
             .iter()
             .any(|b| b.contains(WSL2_NOT_ENABLED_CODE)));
+
+        // PR #304 P1: Packaged Microsoft Store WSL2 omits kernel version in `wsl --status`
+        // and reports it in `wsl --version` (EN, ZH, JA).
+        let store_status_no_kernel = "Default Distribution: Ubuntu-22.04\r\nDefault Version: 2\r\n";
+        for (lang, ver_out) in [
+            (
+                "en",
+                "WSL version: 2.3.26.0\r\nKernel version: 5.15.153.1-2\r\nWSLg version: 1.0.65\r\n",
+            ),
+            ("zh", "WSL 版本: 2.3.26.0\r\n内核版本: 5.15.153.1-2\r\n"),
+            (
+                "ja",
+                "WSL バージョン: 2.3.26.0\r\nカーネル バージョン: 5.15.153.1-2\r\n",
+            ),
+        ] {
+            let store_ok = evaluate_wsl2_preflight_raw(
+                "EOStage-ISCE3",
+                &Wsl2PreflightRaw {
+                    status_exit: 0,
+                    status_output: store_status_no_kernel.to_owned(),
+                    version_exit: Some(0),
+                    version_output: Some(ver_out.to_owned()),
+                    list_exit: 0,
+                    list_output: list_decoded.clone(),
+                },
+            );
+            assert!(
+                store_ok.available,
+                "expected Store WSL2 {lang} fallback to succeed, blockers: {:?}",
+                store_ok.blockers
+            );
+            assert_eq!(
+                store_ok.host_status.as_ref().unwrap().kernel_semver,
+                Some((5, 15, 153))
+            );
+        }
+
+        // Store WSL2 where `wsl --version` reports kernel < 5.15 still fails closed.
+        let store_old_kernel = evaluate_wsl2_preflight_raw(
+            "EOStage-ISCE3",
+            &Wsl2PreflightRaw {
+                status_exit: 0,
+                status_output: store_status_no_kernel.to_owned(),
+                version_exit: Some(0),
+                version_output: Some(
+                    "WSL version: 2.0.0.0\r\nKernel version: 5.10.102.1\r\n".to_owned(),
+                ),
+                list_exit: 0,
+                list_output: list_decoded.clone(),
+            },
+        );
+        assert!(!store_old_kernel.available);
+        assert!(store_old_kernel
+            .blockers
+            .iter()
+            .any(|b| b.contains(WSL2_KERNEL_TOO_OLD_CODE)));
+
+        // When BOTH `wsl --status` and `wsl --version` omit kernel version or fail, fail closed.
+        let both_missing = evaluate_wsl2_preflight_raw(
+            "EOStage-ISCE3",
+            &Wsl2PreflightRaw {
+                status_exit: 0,
+                status_output: store_status_no_kernel.to_owned(),
+                version_exit: Some(1),
+                version_output: Some("Invalid command line option: --version\r\n".to_owned()),
+                list_exit: 0,
+                list_output: list_decoded,
+            },
+        );
+        assert!(!both_missing.available);
+        assert!(both_missing
+            .blockers
+            .iter()
+            .any(|b| b.contains(WSL2_KERNEL_TOO_OLD_CODE)));
     }
 
     #[test]
@@ -1796,6 +1954,14 @@ Kernel version: 5.15.153.1-2\r\n";
         }];
         assert!(matches!(
             build_bwrap_sandbox_argv(&zone_r_on_conda),
+            Err(Wsl2PathError::SandboxPolicyRejected(_))
+        ));
+
+        // PR #304 P2: AllowLocalhost must fail closed instead of silently dropping --unshare-net
+        let mut allow_localhost = base_spec.clone();
+        allow_localhost.network_policy = NetworkPolicy::AllowLocalhost;
+        assert!(matches!(
+            build_bwrap_sandbox_argv(&allow_localhost),
             Err(Wsl2PathError::SandboxPolicyRejected(_))
         ));
 

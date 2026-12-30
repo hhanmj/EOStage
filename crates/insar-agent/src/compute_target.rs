@@ -1705,6 +1705,11 @@ impl LocalWsl2Target {
                 "work_root_posix and conda_env_dir must be disjoint directories".to_owned(),
             ));
         }
+        if self.network_policy != NetworkPolicy::Deny {
+            return Err(ComputeTargetError::SecurityRejected(
+                "LocalWsl2Target requires NetworkPolicy::Deny (--unshare-net); loopback-only network namespace isolation (AllowLocalhost) is not yet supported".to_owned(),
+            ));
+        }
 
         Ok(())
     }
@@ -1879,13 +1884,11 @@ impl LocalWsl2Target {
         let mounts_json = serde_json::to_string(&mounts_map)
             .map_err(|e| ComputeTargetError::InvalidRequest(e.to_string()))?;
 
-        let effective_policy = if spec.network_policy == NetworkPolicy::Deny
-            || self.network_policy == NetworkPolicy::Deny
-        {
-            NetworkPolicy::Deny
-        } else {
-            NetworkPolicy::AllowLocalhost
-        };
+        if spec.network_policy != NetworkPolicy::Deny {
+            return Err(ComputeTargetError::SecurityRejected(
+                "LocalWsl2Target requires NetworkPolicy::Deny (--unshare-net); loopback-only network namespace isolation (AllowLocalhost) is not yet supported".to_owned(),
+            ));
+        }
 
         let python_bin = format!("{}/bin/python3", self.conda_env_dir.trim_end_matches('/'));
         let mut command_argv = vec![python_bin, "-I".to_owned(), "-s".to_owned(), sandbox_script];
@@ -1897,7 +1900,7 @@ impl LocalWsl2Target {
             conda_env_dir: self.conda_env_dir.clone(),
             work_subdir_rel,
             gpu_enabled: self.gpu_enabled && spec.gpus > 0,
-            network_policy: effective_policy,
+            network_policy: NetworkPolicy::Deny,
             workspace_scratch_dir: Some(sandbox_work.clone()),
             outputs_dir: Some(sandbox_out.clone()),
             mounts_json: Some(mounts_json.clone()),
@@ -4805,10 +4808,18 @@ mod tests {
                 "expected work_root_posix rejection for '{bad_work}'"
             );
         }
-        let mut overlapping_conda = target;
+        let mut overlapping_conda = target.clone();
         overlapping_conda.conda_env_dir = "/var/eostage/conda".to_owned();
         assert!(matches!(
             overlapping_conda.validate(),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+
+        // PR #304 P2: AllowLocalhost fails closed on LocalWsl2Target::validate()
+        let mut allow_localhost_target = target;
+        allow_localhost_target.network_policy = NetworkPolicy::AllowLocalhost;
+        assert!(matches!(
+            allow_localhost_target.validate(),
             Err(ComputeTargetError::SecurityRejected(_))
         ));
     }
@@ -4927,6 +4938,14 @@ mod tests {
         }];
         assert!(matches!(
             reg.plan_job(DEFAULT_WSL2_TARGET_ID, &zone_w_input),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+
+        // PR #304 P2: AllowLocalhost in ComputeJobSpec MUST fail closed on LocalWsl2Target::plan_job
+        let mut allow_localhost_spec = wsl_spec.clone();
+        allow_localhost_spec.network_policy = NetworkPolicy::AllowLocalhost;
+        assert!(matches!(
+            reg.plan_job(DEFAULT_WSL2_TARGET_ID, &allow_localhost_spec),
             Err(ComputeTargetError::SecurityRejected(_))
         ));
 
