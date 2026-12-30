@@ -320,8 +320,9 @@ pub(crate) fn provider_probe_targets() -> Vec<ProviderProbeTarget> {
         },
         ProviderProbeTarget {
             id: "comet_licsar",
-            endpoint: "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/"
-                .into(),
+            endpoint:
+                "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products.public/"
+                    .into(),
             site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/",
         },
         ProviderProbeTarget {
@@ -1024,7 +1025,7 @@ mod tests {
         );
         assert_eq!(
             policy_for_channel(insar_core::NetworkSourceChannel::CometLicsar, &direct),
-            ProviderNetworkPolicy::direct()
+            ProviderNetworkPolicy::system()
         );
     }
 
@@ -1186,14 +1187,11 @@ mod tests {
             probe_policy_for("public_data", &direct),
             insar_core::ProxyPolicy::System
         );
-        for id in [
-            "earthdata",
-            "usgs_m2m",
-            "mpc",
-            "opentopography",
-            "gacos",
-            "comet_licsar",
-        ] {
+        assert_eq!(
+            probe_policy_for("comet_licsar", &direct),
+            insar_core::ProxyPolicy::System
+        );
+        for id in ["earthdata", "usgs_m2m", "mpc", "opentopography", "gacos"] {
             assert_eq!(
                 probe_policy_for(id, &direct),
                 insar_core::ProxyPolicy::Direct,
@@ -1392,11 +1390,21 @@ mod tests {
         );
         let settings_path = root.join("network-settings.json");
 
-        // 1. Fresh install (no file) -> Direct globally, System for GEE & Bhoonidhi
+        // 1. Fresh install (no file) -> Direct globally, System for GEE, Bhoonidhi, PublicData & COMET-LiCSAR, SmartSplit active
         let fresh = service.get_network_settings().unwrap();
         assert_eq!(
             fresh.effective_global_mode(),
             insar_core::GlobalProxyMode::Direct
+        );
+        assert_eq!(
+            fresh
+                .source_overrides
+                .get(&insar_core::NetworkSourceChannel::CometLicsar),
+            Some(&insar_core::SourceProxyOverride::System)
+        );
+        assert_eq!(
+            insar_core::detect_network_scene_preset(&fresh),
+            Some(insar_core::NetworkScenePreset::SmartSplit)
         );
         assert_eq!(
             service.channel_proxy_policy(insar_core::NetworkSourceChannel::Gee),
@@ -1404,6 +1412,10 @@ mod tests {
         );
         assert_eq!(
             service.channel_proxy_policy(insar_core::NetworkSourceChannel::Bhoonidhi),
+            insar_core::ProxyPolicy::System
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::CometLicsar),
             insar_core::ProxyPolicy::System
         );
         assert_eq!(

@@ -958,10 +958,10 @@ test("OpenTopography, GACOS, GEE, and Tianditu cards render status feedback inli
   fireEvent.click(view.getByTestId("gee-account-expand-btn"));
   fireEvent.click(view.getByTestId("tianditu-account-expand-btn"));
 
-  // 1. OpenTopography: inline feedback slot sits on the Clear button row
+  // 1. OpenTopography: inline feedback slot sits on the action buttons row
   const otgSlot = await view.findByTestId("opentopography-inline-feedback");
   const otgRow = otgSlot.parentElement as HTMLElement;
-  const otgClearBtn = otgRow.querySelector("button") as HTMLButtonElement;
+  const otgClearBtn = view.getByTestId("opentopography-clear-btn") as HTMLButtonElement;
   await waitFor(() => assert.equal(otgClearBtn.disabled, false));
   const otgBody = otgRow.parentElement as HTMLElement;
   const otgInitialChildren = otgBody.children.length;
@@ -971,10 +971,10 @@ test("OpenTopography, GACOS, GEE, and Tianditu cards render status feedback inli
   });
   assert.equal(otgBody.children.length, otgInitialChildren);
 
-  // 2. GACOS: inline feedback slot sits on the Clear button row
+  // 2. GACOS: inline feedback slot sits on the action buttons row
   const gacosSlot = view.getByTestId("gacos-inline-feedback");
   const gacosRow = gacosSlot.parentElement as HTMLElement;
-  const gacosClearBtn = gacosRow.querySelector("button") as HTMLButtonElement;
+  const gacosClearBtn = view.getByTestId("gacos-clear-btn") as HTMLButtonElement;
   await waitFor(() => assert.equal(gacosClearBtn.disabled, false));
   const gacosBody = gacosRow.parentElement as HTMLElement;
   const gacosInitialChildren = gacosBody.children.length;
@@ -1590,4 +1590,132 @@ test("passive auth failure or status refresh for unrelated accounts preserves in
   assert.equal(savedGeeRequests[0]!.code, "ee-edited-in-progress");
   assert.equal(savedGeeRequests[0]!.keyword, "oauth_token");
   assert.equal(savedGeeRequests[0]!.sql, "synthetic-oauth-draft-token-42");
+});
+
+test("OpenTopography & GACOS expose explicit Save buttons, validate GACOS email before auto-saving, flush pending draft on unmount, and localize zh-CN labels", async () => {
+  const fixture = createAccountSettingsFixture();
+  const savedOtgKeys: string[] = [];
+  const savedGacosEmails: string[] = [];
+  fixture.bridge.credentials!.saveOpentopographyKey = async (key: string) => {
+    savedOtgKeys.push(key);
+    fixture.values.set("opentopography_key", key);
+    return { ok: true };
+  };
+  fixture.bridge.credentials!.saveGacosEmail = async (email: string) => {
+    savedGacosEmails.push(email);
+    fixture.values.set("gacos_email", email);
+    return { ok: true };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const view = render(<AccountsSettingsTab />);
+
+  // Expand OpenTopography, GACOS, and GEE cards
+  const otgCard = view.container.querySelector("#account-card-opentopography") as HTMLElement;
+  fireEvent.click(otgCard.querySelector("button") as HTMLButtonElement);
+  const gacosCard = view.container.querySelector("#account-card-gacos") as HTMLElement;
+  fireEvent.click(gacosCard.querySelector("button") as HTMLButtonElement);
+  fireEvent.click(view.getByTestId("gee-account-expand-btn"));
+
+  // Localized zh-CN field labels (zero hardcoded English API Key / Project ID leaks)
+  assert.ok(within(otgCard).getByText("API 密钥"));
+  assert.equal(within(otgCard).queryByText("API Key"), null);
+  assert.ok(view.getByText("Google Cloud / Earth Engine 项目 ID"));
+  assert.equal(view.queryByText("Google Cloud / Earth Engine Project ID"), null);
+
+  // Explicit Save button on OpenTopography saves immediately with feedback
+  const otgInput = otgCard.querySelector("#opentopography-key") as HTMLInputElement;
+  fireEvent.change(otgInput, { target: { value: "otg-key-explicit-123" } });
+  const otgSaveBtn = view.getByTestId("opentopography-save-btn") as HTMLButtonElement;
+  assert.equal(otgSaveBtn.disabled, false);
+  fireEvent.click(otgSaveBtn);
+  await waitFor(() => {
+    assert.deepEqual(savedOtgKeys, ["otg-key-explicit-123"]);
+    assert.ok((view.getByTestId("opentopography-inline-feedback").textContent || "").includes("已保存"));
+  });
+
+  // GACOS rejects mid-keystroke invalid email (no invalid auto-save; explicit Save shows error)
+  const gacosInput = gacosCard.querySelector("#gacos-email") as HTMLInputElement;
+  fireEvent.change(gacosInput, { target: { value: "incomplete-email@" } });
+  await new Promise((r) => setTimeout(r, 700));
+  assert.deepEqual(savedGacosEmails, [], "mid-keystroke invalid GACOS email must NOT fire saveGacosEmail");
+
+  fireEvent.click(view.getByTestId("gacos-save-btn"));
+  await waitFor(() => {
+    assert.ok((view.getByTestId("gacos-inline-feedback").textContent || "").includes("有效的电子邮箱"));
+  });
+  assert.deepEqual(savedGacosEmails, []);
+
+  // Valid GACOS email saves cleanly via explicit Save button
+  fireEvent.change(gacosInput, { target: { value: "researcher@geo.edu.cn" } });
+  fireEvent.click(view.getByTestId("gacos-save-btn"));
+  await waitFor(() => {
+    assert.deepEqual(savedGacosEmails, ["researcher@geo.edu.cn"]);
+    assert.ok((view.getByTestId("gacos-inline-feedback").textContent || "").includes("已保存"));
+  });
+
+  // Unmount (e.g., pressing Esc within 600ms of pasting a new OpenTopography key) flushes pending draft!
+  fireEvent.change(otgInput, { target: { value: "otg-key-flushed-on-esc" } });
+  assert.equal(savedOtgKeys.length, 1);
+  view.unmount();
+  await waitFor(() => {
+    assert.deepEqual(savedOtgKeys, ["otg-key-explicit-123", "otg-key-flushed-on-esc"]);
+  });
+});
+
+test("blurring GACOS email before unmount still executes onSaved, refreshes snapshot cache, and dispatches credentials-changed", async () => {
+  const fixture = createAccountSettingsFixture();
+  let resolveGacosSave: ((value: { ok: boolean }) => void) | null = null;
+  const savedEmails: string[] = [];
+  fixture.bridge.credentials!.saveGacosEmail = (email: string) =>
+    new Promise((resolve) => {
+      savedEmails.push(email);
+      fixture.values.set("gacos_email", email);
+      resolveGacosSave = resolve;
+    });
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const changedAccounts: string[] = [];
+  const onChanged = (event: Event) => {
+    const detail = (event as CustomEvent<{ accountId?: string }>).detail;
+    if (detail?.accountId) changedAccounts.push(detail.accountId);
+  };
+  window.addEventListener("eostage:credentials-changed", onChanged);
+  try {
+    const view = render(<AccountsSettingsTab />);
+    const gacosCard = view.container.querySelector("#account-card-gacos") as HTMLElement;
+    fireEvent.click(gacosCard.querySelector("button") as HTMLButtonElement);
+    const gacosInput = gacosCard.querySelector("#gacos-email") as HTMLInputElement;
+
+    // Type a valid email and blur to start an in-flight saveNow()
+    fireEvent.change(gacosInput, { target: { value: "blur-race@geo.edu.cn" } });
+    fireEvent.blur(gacosInput);
+    await waitFor(() => {
+      assert.deepEqual(savedEmails, ["blur-race@geo.edu.cn"]);
+      assert.ok(resolveGacosSave !== null);
+    });
+
+    // Immediately unmount (e.g., user hits Esc while IPC save is still in flight)
+    view.unmount();
+
+    // Now resolve the in-flight save IPC after unmount
+    resolveGacosSave!({ ok: true });
+    await waitFor(() => {
+      assert.ok(
+        changedAccounts.includes("gacos"),
+        "onSaved must still dispatch eostage:credentials-changed when save finishes after unmount",
+      );
+    });
+
+    // Remounting AccountsSettingsTab immediately reflects the saved GACOS email from cache
+    const remounted = render(<AccountsSettingsTab />);
+    const remountedGacosCard = remounted.container.querySelector("#account-card-gacos") as HTMLElement;
+    fireEvent.click(remountedGacosCard.querySelector("button") as HTMLButtonElement);
+    const remountedInput = remountedGacosCard.querySelector("#gacos-email") as HTMLInputElement;
+    await waitFor(() => {
+      assert.equal(remountedInput.value, "blur-race@geo.edu.cn");
+    });
+  } finally {
+    window.removeEventListener("eostage:credentials-changed", onChanged);
+  }
 });

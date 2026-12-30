@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Download, HardDrive, Loader2, Settings2, X } from "lucide-react";
 import { useI18n } from "@/i18n";
 import {
+  cancelRuntimeComponentInstall,
   fetchExtensionRegistry,
   getRuntimeComponents,
   installRuntimeComponent,
@@ -33,6 +34,7 @@ export interface RuntimeComponentPromptModalProps {
   installRuntimeComponentOverride?: (
     request: RuntimeComponentInstallRequest,
   ) => Promise<RuntimeComponentInstallResult>;
+  cancelRuntimeComponentInstallOverride?: (componentId?: string) => Promise<unknown>;
 }
 
 function formatByteSize(bytes: number | undefined): string {
@@ -61,6 +63,26 @@ function extractInstallErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+function isInstallCancelledError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === "string") {
+    return err.includes("E_COMPONENT_INSTALL_CANCELLED");
+  }
+  if (err instanceof Error) {
+    return err.message.includes("E_COMPONENT_INSTALL_CANCELLED");
+  }
+  if (typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    for (const key of ["code", "context", "message", "error", "detail"] as const) {
+      const value = rec[key];
+      if (typeof value === "string" && value.includes("E_COMPONENT_INSTALL_CANCELLED")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function RuntimeComponentPromptModal({
   open,
   missingComponents,
@@ -73,22 +95,34 @@ export function RuntimeComponentPromptModal({
   fetchRegistryOverride,
   getRuntimeComponentsOverride,
   installRuntimeComponentOverride,
+  cancelRuntimeComponentInstallOverride,
 }: RuntimeComponentPromptModalProps) {
   const { t } = useI18n();
   const [registryEntries, setRegistryEntries] = useState<ExtensionRegistryEntry[]>([]);
   const [hostPlatform, setHostPlatform] = useState<string>("");
   const [installing, setInstalling] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [progressText, setProgressText] = useState<string | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
+  const [cancelledNotice, setCancelledNotice] = useState<string | null>(null);
+  const cancelledRef = useRef(false);
+  const activeComponentIdRef = useRef<string | null>(null);
+  const installGenRef = useRef(0);
 
   const fetchReg = fetchRegistryOverride ?? fetchExtensionRegistry;
   const getRuntime = getRuntimeComponentsOverride ?? getRuntimeComponents;
   const runInstall = installRuntimeComponentOverride ?? installRuntimeComponent;
+  const runCancel = cancelRuntimeComponentInstallOverride ?? cancelRuntimeComponentInstall;
 
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    cancelledRef.current = false;
+    activeComponentIdRef.current = null;
+    setInstalling(false);
+    setCancelling(false);
     setInstallError(null);
+    setCancelledNotice(null);
     setProgressText(null);
     const mirrorUrl = loadPersistedExtensionMirror().url || undefined;
     void Promise.all([
@@ -107,6 +141,61 @@ export function RuntimeComponentPromptModal({
       cancelled = true;
     };
   }, [open, fetchReg, getRuntime]);
+
+  const handleCancelInstall = useCallback(async () => {
+    if (!installing) return;
+    cancelledRef.current = true;
+    installGenRef.current += 1;
+    const activeId = activeComponentIdRef.current?.trim() || "";
+    setCancelling(true);
+    try {
+      // Only signal backend cancellation when this modal actually has an
+      // in-flight component install; never pass undefined/null while fetching
+      // registry.json, which would cancel unrelated Settings installs.
+      if (activeId) {
+        await runCancel(activeId);
+      }
+    } catch {
+      // Best-effort cancel signal; still release UI immediately so the user is never trapped.
+    } finally {
+      activeComponentIdRef.current = null;
+      setInstalling(false);
+      setCancelling(false);
+      setProgressText(null);
+      setInstallError(null);
+      setCancelledNotice(t("shell.runtimeComponentPrompt.cancelledNotice"));
+    }
+  }, [installing, runCancel, t]);
+
+  const handleCloseOrCancel = useCallback(() => {
+    if (installing) {
+      cancelledRef.current = true;
+      installGenRef.current += 1;
+      const activeId = activeComponentIdRef.current?.trim() || "";
+      activeComponentIdRef.current = null;
+      setInstalling(false);
+      setCancelling(false);
+      setProgressText(null);
+      if (activeId) {
+        void Promise.resolve(runCancel(activeId)).catch(() => {});
+      }
+    }
+    onClose();
+  }, [installing, onClose, runCancel]);
+
+  useEffect(() => {
+    if (!open || missingComponents.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        handleCloseOrCancel();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, missingComponents.length, handleCloseOrCancel]);
 
   if (!open || missingComponents.length === 0) {
     return null;
@@ -156,8 +245,13 @@ export function RuntimeComponentPromptModal({
 
   const handleInstallAll = async () => {
     if (installing) return;
+    cancelledRef.current = false;
+    activeComponentIdRef.current = null;
+    const currentGen = ++installGenRef.current;
     setInstalling(true);
+    setCancelling(false);
     setInstallError(null);
+    setCancelledNotice(null);
     try {
       let entries = registryEntries;
       let platform = hostPlatform;
@@ -167,6 +261,9 @@ export function RuntimeComponentPromptModal({
           fetchReg(mirrorUrl).catch(() => null),
           platform ? Promise.resolve(null) : getRuntime().catch(() => null),
         ]);
+        if (cancelledRef.current || currentGen !== installGenRef.current) {
+          return;
+        }
         if (reg?.entries) {
           entries = reg.entries;
           setRegistryEntries(reg.entries);
@@ -179,7 +276,11 @@ export function RuntimeComponentPromptModal({
 
       const total = missingComponents.length;
       for (let i = 0; i < total; i += 1) {
+        if (cancelledRef.current || currentGen !== installGenRef.current) {
+          return;
+        }
         const componentId = missingComponents[i];
+        activeComponentIdRef.current = componentId;
         const meta = labelForComponent(componentId);
         setProgressText(
           t("shell.runtimeComponentPrompt.installingStatus", {
@@ -192,7 +293,7 @@ export function RuntimeComponentPromptModal({
         const resolvedPkg = entry ? resolveRegistryPackageForHost(entry, platform) : null;
         if (!resolvedPkg) {
           throw new Error(
-            t("shell.runtimeComponentPrompt.errorNoRegistryEntry", { id: componentId }),
+            t("shell.runtimeComponentPrompt.errorNoRegistryEntry", { id: meta.name }),
           );
         }
         const installRes = await runInstall({
@@ -200,11 +301,19 @@ export function RuntimeComponentPromptModal({
           source: resolvedPkg.url,
           expected_sha256: resolvedPkg.sha256,
         });
+        if (cancelledRef.current || currentGen !== installGenRef.current) {
+          return;
+        }
         if (!installRes.ok) {
           throw new Error(installRes.detail || t("shell.runtimeComponentPrompt.errorInstallFailed"));
         }
       }
 
+      if (cancelledRef.current || currentGen !== installGenRef.current) {
+        return;
+      }
+
+      activeComponentIdRef.current = null;
       setProgressText(null);
       onClose();
       if (onInstalledContinue) {
@@ -215,6 +324,14 @@ export function RuntimeComponentPromptModal({
         }
       }
     } catch (err) {
+      if (cancelledRef.current || currentGen !== installGenRef.current || isInstallCancelledError(err)) {
+        if (currentGen === installGenRef.current) {
+          setInstallError(null);
+          setCancelledNotice(t("shell.runtimeComponentPrompt.cancelledNotice"));
+          setProgressText(null);
+        }
+        return;
+      }
       setInstallError(
         extractInstallErrorMessage(
           err,
@@ -223,7 +340,11 @@ export function RuntimeComponentPromptModal({
       );
       setProgressText(null);
     } finally {
-      setInstalling(false);
+      if (currentGen === installGenRef.current) {
+        activeComponentIdRef.current = null;
+        setInstalling(false);
+        setCancelling(false);
+      }
     }
   };
 
@@ -245,10 +366,10 @@ export function RuntimeComponentPromptModal({
       >
         <button
           type="button"
-          disabled={installing}
-          onClick={onClose}
+          data-testid="runtime-prompt-close-btn"
+          onClick={handleCloseOrCancel}
           aria-label={t("shell.runtimeComponentPrompt.closeAria")}
-          className="absolute right-4 top-4 rounded-sp-sm p-1 text-sp-text-muted hover:bg-sp-hover hover:text-sp-text disabled:opacity-40 cursor-pointer"
+          className="absolute right-4 top-4 rounded-sp-sm p-1 text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer"
         >
           <X className="h-4 w-4" />
         </button>
@@ -309,6 +430,16 @@ export function RuntimeComponentPromptModal({
           </div>
         )}
 
+        {cancelledNotice && !installing && !installError && (
+          <div
+            role="status"
+            data-testid="runtime-prompt-cancelled-notice"
+            className="mt-3 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-3 py-2 text-[13px] text-sp-text-secondary break-words"
+          >
+            {cancelledNotice}
+          </div>
+        )}
+
         {installError && (
           <div
             role="alert"
@@ -347,26 +478,40 @@ export function RuntimeComponentPromptModal({
             <Settings2 className="h-3.5 w-3.5" />
             <span>{t("shell.runtimeComponentPrompt.openSettingsBtn")}</span>
           </button>
-          <button
-            type="button"
-            disabled={installing}
-            data-testid="runtime-prompt-install-btn"
-            onClick={() => void handleInstallAll()}
-            className="inline-flex h-sp-control items-center gap-2 rounded-sp-sm bg-sp-accent-fill px-4 text-[13px] font-semibold text-white hover:opacity-90 disabled:opacity-60 cursor-pointer"
-          >
-            {installing ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
+          {installing ? (
+            <button
+              type="button"
+              disabled={cancelling}
+              data-testid="runtime-prompt-cancel-install-btn"
+              onClick={() => void handleCancelInstall()}
+              className="inline-flex h-sp-control items-center gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-4 text-[13px] font-semibold text-sp-danger-text hover:bg-sp-hover disabled:opacity-60 cursor-pointer"
+            >
+              {cancelling ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <X className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {cancelling
+                  ? t("shell.runtimeComponentPrompt.cancellingBtn")
+                  : t("shell.runtimeComponentPrompt.cancelInstallBtn")}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="runtime-prompt-install-btn"
+              onClick={() => void handleInstallAll()}
+              className="inline-flex h-sp-control items-center gap-2 rounded-sp-sm bg-sp-accent-fill px-4 text-[13px] font-semibold text-white hover:opacity-90 cursor-pointer"
+            >
               <Download className="h-3.5 w-3.5" />
-            )}
-            <span>
-              {installing
-                ? t("shell.runtimeComponentPrompt.installingBtn")
-                : installError
+              <span>
+                {installError || cancelledNotice
                   ? t("shell.runtimeComponentPrompt.retryInstallBtn")
                   : t("shell.runtimeComponentPrompt.installBtn")}
-            </span>
-          </button>
+              </span>
+            </button>
+          )}
         </div>
       </div>
     </div>

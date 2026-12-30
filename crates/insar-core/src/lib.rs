@@ -5,6 +5,7 @@ mod catalog_identity;
 pub mod control_plane_overlay;
 mod coordinate;
 mod dataset_presentation;
+pub mod decision_axes;
 pub mod ed25519_trust;
 mod error;
 mod frozen_task_graph;

@@ -499,6 +499,9 @@ impl insar_application_service::DemOperationPort for NativeGisOperationPort {
                 interrupted,
                 progress,
             )
+        } else if operation == "dem_finalize_windows" {
+            progress(insar_application_service::DemTransferEvent::PostProcessingStarted);
+            native_dem_finalize_windows(&engine, &payload)
         } else if operation == "optical_derived_execute" {
             native_optical_derived_execute(
                 &engine,
@@ -1041,6 +1044,11 @@ fn native_dem_download_with_progress(
         );
     }
 
+    if export_options.requires_native_gis() && window_count <= 1 {
+        progress(insar_application_service::DemTransferEvent::PostProcessingStarted);
+    } else {
+        progress(insar_application_service::DemTransferEvent::TransferPhaseFinished);
+    }
     let preparation =
         prepare_native_dem_download_output(engine, &provider, &source_paths, &input, bbox)?;
     let final_inspection = if engine.is_discovered() {
@@ -8126,6 +8134,113 @@ const MAX_ZIP_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ZIP_TOTAL_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 static RUNTIME_COMPONENT_INSTALL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
+pub const E_COMPONENT_INSTALL_CANCELLED: &str = "E_COMPONENT_INSTALL_CANCELLED";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RuntimeComponentCancelResult {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub cancelled_count: usize,
+    pub component_id: Option<String>,
+}
+
+#[derive(Default)]
+struct RuntimeComponentCancelRegistry {
+    next_token_id: u64,
+    active: std::collections::HashMap<u64, (String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+}
+
+static RUNTIME_COMPONENT_CANCEL_REGISTRY: std::sync::OnceLock<
+    std::sync::Mutex<RuntimeComponentCancelRegistry>,
+> = std::sync::OnceLock::new();
+
+pub(crate) struct RuntimeComponentInstallCancelGuard {
+    token_id: u64,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RuntimeComponentInstallCancelGuard {
+    pub(crate) fn register(component_id: &str) -> Self {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registry = RUNTIME_COMPONENT_CANCEL_REGISTRY
+            .get_or_init(|| std::sync::Mutex::new(RuntimeComponentCancelRegistry::default()));
+        let mut guard = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.next_token_id = guard.next_token_id.wrapping_add(1);
+        if guard.next_token_id == 0 {
+            guard.next_token_id = 1;
+        }
+        let token_id = guard.next_token_id;
+        guard.active.insert(
+            token_id,
+            (
+                component_id.trim().to_string(),
+                std::sync::Arc::clone(&flag),
+            ),
+        );
+        Self { token_id, flag }
+    }
+
+    pub(crate) fn flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.flag)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        check_component_install_cancelled(&self.flag)
+    }
+}
+
+impl Drop for RuntimeComponentInstallCancelGuard {
+    fn drop(&mut self) {
+        if let Some(registry) = RUNTIME_COMPONENT_CANCEL_REGISTRY.get() {
+            let mut guard = registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.active.remove(&self.token_id);
+        }
+    }
+}
+
+fn check_component_install_cancelled(
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(format!(
+            "{E_COMPONENT_INSTALL_CANCELLED}: 用户已取消组件安装"
+        ));
+    }
+    Ok(())
+}
+
+fn is_component_install_cancelled_err(err: &str) -> bool {
+    err.starts_with(E_COMPONENT_INSTALL_CANCELLED)
+}
+
+pub fn cancel_runtime_component_install(
+    component_id: Option<&str>,
+) -> RuntimeComponentCancelResult {
+    let target = component_id.map(str::trim).filter(|s| !s.is_empty());
+    let registry = RUNTIME_COMPONENT_CANCEL_REGISTRY
+        .get_or_init(|| std::sync::Mutex::new(RuntimeComponentCancelRegistry::default()));
+    let guard = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cancelled_count = 0usize;
+    for (active_id, flag) in guard.active.values() {
+        if target.is_none() || target == Some(active_id.as_str()) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            cancelled_count += 1;
+        }
+    }
+    RuntimeComponentCancelResult {
+        ok: true,
+        cancelled: cancelled_count > 0,
+        cancelled_count,
+        component_id: target.map(str::to_string),
+    }
+}
+
 const MAX_REGISTRY_BYTES: u64 = 12 * 1024 * 1024;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -9781,43 +9896,108 @@ fn fetch_gitcode_wire_v2_blob(
     rel_path: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    fetch_gitcode_wire_v2_blob_cancellable(owner, repo, rel_path, max_bytes, None)
+}
+
+fn fetch_gitcode_wire_v2_blob_cancellable(
+    owner: &str,
+    repo: &str,
+    rel_path: &str,
+    max_bytes: usize,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    if let Some(flag) = cancel_flag {
+        check_component_install_cancelled(flag)?;
+    }
     let endpoint = format!("https://gitcode.com/{owner}/{repo}.git/git-upload-pack");
-    let client = reqwest::blocking::Client::builder()
+    let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| format!("GIT_WIRE_HTTP_CLIENT_ERROR: {e}"))?;
+    let cancel_arc = cancel_flag.map(|flag| {
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            flag.load(std::sync::atomic::Ordering::SeqCst),
+        ))
+    });
 
     let post_wire = |body: Vec<u8>| -> Result<Vec<u8>, String> {
-        let resp = client
-            .post(&endpoint)
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                "application/x-git-upload-pack-request",
-            )
-            .header(
-                reqwest::header::ACCEPT,
-                "application/x-git-upload-pack-result",
-            )
-            .header("Git-Protocol", "version=2")
-            .header(reqwest::header::USER_AGENT, "git/2.43.0")
-            .body(body)
-            .send()
-            .map_err(|e| format!("GIT_WIRE_POST_FAILED: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("GIT_WIRE_HTTP_STATUS_{}", resp.status().as_u16()));
+        if let Some(flag) = cancel_flag {
+            check_component_install_cancelled(flag)?;
         }
         let read_cap = (max_bytes as u64).saturating_add(16 * 1024 * 1024);
-        let mut buf = Vec::new();
-        let mut limited = std::io::Read::take(resp, read_cap.saturating_add(1));
-        std::io::Read::read_to_end(&mut limited, &mut buf)
-            .map_err(|e| format!("GIT_WIRE_READ_FAILED: {e}"))?;
-        if (buf.len() as u64) > read_cap {
-            return Err(format!(
-                "GIT_WIRE_RESPONSE_TOO_LARGE: GitCode 传输流超过限制 ({read_cap} bytes)"
-            ));
+        let req_client = client.clone();
+        let req_endpoint = endpoint.clone();
+        let worker_flag = cancel_arc.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+        let handle = tauri::async_runtime::spawn(async move {
+            let res: Result<Vec<u8>, String> = async {
+                if let Some(flag) = worker_flag.as_deref() {
+                    check_component_install_cancelled(flag)?;
+                }
+                let mut resp = req_client
+                    .post(&req_endpoint)
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        "application/x-git-upload-pack-request",
+                    )
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "application/x-git-upload-pack-result",
+                    )
+                    .header("Git-Protocol", "version=2")
+                    .header(reqwest::header::USER_AGENT, "git/2.43.0")
+                    .body(body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("GIT_WIRE_POST_FAILED: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("GIT_WIRE_HTTP_STATUS_{}", resp.status().as_u16()));
+                }
+                let mut buf = Vec::new();
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| format!("GIT_WIRE_READ_FAILED: {e}"))?
+                {
+                    if let Some(flag) = worker_flag.as_deref() {
+                        check_component_install_cancelled(flag)?;
+                    }
+                    if (buf.len() as u64).saturating_add(chunk.len() as u64) > read_cap {
+                        return Err(format!(
+                            "GIT_WIRE_RESPONSE_TOO_LARGE: GitCode 传输流超过限制 ({read_cap} bytes)"
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(buf)
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+        loop {
+            if let Some(flag) = cancel_flag {
+                if let Err(cancel_err) = check_component_install_cancelled(flag) {
+                    if let Some(arc) = cancel_arc.as_deref() {
+                        arc.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    handle.abort();
+                    let _ = tauri::async_runtime::block_on(handle);
+                    return Err(cancel_err);
+                }
+            }
+            match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(res) => {
+                    let _ = tauri::async_runtime::block_on(handle);
+                    return res;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = tauri::async_runtime::block_on(handle);
+                    return Err("GIT_WIRE_READ_FAILED: 传输任务意外中断".to_string());
+                }
+            }
         }
-        Ok(buf)
     };
 
     let mut ls_body = Vec::new();
@@ -9977,11 +10157,25 @@ fn extract_git_repo_rel_path(source: &str, file_name: &str) -> String {
     format!("components/{file_name}")
 }
 
-fn fetch_gitcode_wire_v2_component(source_hint: &str, rel_path: &str) -> Result<Vec<u8>, String> {
+fn fetch_gitcode_wire_v2_component(
+    source_hint: &str,
+    rel_path: &str,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<u8>, String> {
     let mut last_err = "GIT_WIRE_NO_GITCODE_COMPONENT_CANDIDATES".to_string();
     for (owner, repo) in expand_gitcode_repo_pairs(source_hint) {
-        match fetch_gitcode_wire_v2_blob(&owner, &repo, rel_path, MAX_COMPONENT_BYTES as usize) {
+        if let Some(flag) = cancel_flag {
+            check_component_install_cancelled(flag)?;
+        }
+        match fetch_gitcode_wire_v2_blob_cancellable(
+            &owner,
+            &repo,
+            rel_path,
+            MAX_COMPONENT_BYTES as usize,
+            cancel_flag,
+        ) {
             Ok(bytes) => return Ok(bytes),
+            Err(err) if is_component_install_cancelled_err(&err) => return Err(err),
             Err(err) => {
                 last_err = err;
             }
@@ -10517,71 +10711,241 @@ pub fn fetch_extension_registry(
     parse_and_filter_extension_registry(&final_source, &registry_raw, blocklist_raw.as_deref())
 }
 
+#[cfg(test)]
 fn read_https_component_candidate(
     client: &reqwest::blocking::Client,
     cand: &str,
     loopback_only: bool,
     expected_sha256: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    read_https_component_candidate_cancellable(
+        client,
+        cand,
+        loopback_only,
+        expected_sha256,
+        None,
+        None,
+    )
+}
+
+fn build_async_hub_http_client(
+    loopback_only: bool,
+    connect_secs: u64,
+    timeout_secs: u64,
+    err_prefix: &str,
+) -> Result<reqwest::Client, String> {
+    let prefix = err_prefix.to_string();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error(std::io::Error::other(format!(
+                "{prefix}: 重定向次数超过上限 (5)"
+            )));
+        }
+        if let Err(reason) = validate_hub_http_url(attempt.url(), loopback_only, &prefix) {
+            return attempt.error(std::io::Error::other(reason));
+        }
+        attempt.follow()
+    });
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(connect_secs))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirect(policy);
+    if loopback_only {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| format!("{err_prefix}: {e}"))
+}
+
+fn read_https_component_candidate_cancellable(
+    _client: &reqwest::blocking::Client,
+    cand: &str,
+    loopback_only: bool,
+    expected_sha256: Option<&str>,
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    temp_part_dir: Option<&std::path::Path>,
+) -> Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
-    use std::io::Read;
+    use std::io::Write;
+
+    if let Some(flag) = cancel_flag.as_deref() {
+        check_component_install_cancelled(flag)?;
+    }
     let parsed = reqwest::Url::parse(cand.trim())
         .map_err(|e| format!("RUNTIME_COMPONENT_INVALID_URL: {e}"))?;
     validate_hub_http_url(&parsed, loopback_only, "RUNTIME_COMPONENT_UNSAFE_URL")?;
-    let resp = client
-        .get(parsed)
-        .header(reqwest::header::USER_AGENT, "EOStage-Desktop/2.2")
-        .send()
-        .map_err(|e| format!("RUNTIME_COMPONENT_DOWNLOAD_FAILED: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "RUNTIME_COMPONENT_DOWNLOAD_HTTP_{}",
-            resp.status().as_u16()
-        ));
-    }
-    if is_html_content_type(resp.headers()) {
-        return Err(
-            "RUNTIME_COMPONENT_UNEXPECTED_HTML: 镜像地址返回 HTML 页面而非组件包".to_string(),
-        );
-    }
-    let expected_content_length = resp.content_length();
-    if let Some(cl) = expected_content_length {
-        if cl > MAX_COMPONENT_BYTES {
-            return Err("RUNTIME_COMPONENT_TOO_LARGE: 安装包体积超过 512 MiB 上限".to_string());
+
+    let async_client = build_async_hub_http_client(
+        loopback_only,
+        15,
+        300,
+        "RUNTIME_COMPONENT_HTTP_CLIENT_ERROR",
+    )?;
+    let part_path = temp_part_dir.map(|dir| {
+        dir.join(format!(
+            ".download-{}-{}.part",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    });
+    let worker_cand = cand.to_string();
+    let worker_expected_sha = expected_sha256.map(str::to_string);
+    let worker_cancel = cancel_flag.clone();
+    let worker_part_path = part_path.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Option<Vec<u8>>, String>>();
+
+    // Stream chunks on the async runtime so `handle.abort()` drops the HTTP
+    // socket and closes `.part` immediately (<= 25ms), preventing Windows NTFS
+    // DELETE_PENDING locks and eliminating 512 MiB double-buffering during transfer.
+    let handle = tauri::async_runtime::spawn(async move {
+        let res: Result<Option<Vec<u8>>, String> = async {
+            if let Some(flag) = worker_cancel.as_deref() {
+                check_component_install_cancelled(flag)?;
+            }
+            let mut resp = async_client
+                .get(parsed)
+                .header(reqwest::header::USER_AGENT, "EOStage-Desktop/2.2")
+                .send()
+                .await
+                .map_err(|e| format!("RUNTIME_COMPONENT_DOWNLOAD_FAILED: {e}"))?;
+            if let Some(flag) = worker_cancel.as_deref() {
+                check_component_install_cancelled(flag)?;
+            }
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "RUNTIME_COMPONENT_DOWNLOAD_HTTP_{}",
+                    resp.status().as_u16()
+                ));
+            }
+            if is_html_content_type(resp.headers()) {
+                return Err(
+                    "RUNTIME_COMPONENT_UNEXPECTED_HTML: 镜像地址返回 HTML 页面而非组件包"
+                        .to_string(),
+                );
+            }
+            let expected_content_length = resp.content_length();
+            if let Some(cl) = expected_content_length {
+                if cl > MAX_COMPONENT_BYTES {
+                    return Err("RUNTIME_COMPONENT_TOO_LARGE: 安装包体积超过 512 MiB 上限".to_string());
+                }
+            }
+            let mut part_file = worker_part_path
+                .as_ref()
+                .and_then(|p| std::fs::File::create(p).ok());
+            let mut mem_buf = if part_file.is_none() {
+                Some(Vec::new())
+            } else {
+                None
+            };
+            let mut head_sample = Vec::with_capacity(512);
+            let mut hasher = Sha256::new();
+            let mut total_written: u64 = 0;
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("RUNTIME_COMPONENT_DOWNLOAD_READ_FAILED: {e}"))?
+            {
+                if let Some(flag) = worker_cancel.as_deref() {
+                    check_component_install_cancelled(flag)?;
+                }
+                if total_written.saturating_add(chunk.len() as u64) > MAX_COMPONENT_BYTES {
+                    return Err("RUNTIME_COMPONENT_TOO_LARGE: 安装包体积超过 512 MiB 上限".to_string());
+                }
+                if head_sample.len() < 512 {
+                    let take = (512 - head_sample.len()).min(chunk.len());
+                    head_sample.extend_from_slice(&chunk[..take]);
+                }
+                hasher.update(&chunk);
+                total_written = total_written.saturating_add(chunk.len() as u64);
+                if let Some(file) = part_file.as_mut() {
+                    file.write_all(&chunk)
+                        .map_err(|e| format!("RUNTIME_COMPONENT_DOWNLOAD_WRITE_FAILED: {e}"))?;
+                } else if let Some(buf) = mem_buf.as_mut() {
+                    buf.extend_from_slice(&chunk);
+                }
+            }
+            // Explicitly drop `.part` handle before returning so caller can read & remove cleanly.
+            drop(part_file);
+            if let Some(expected_len) = expected_content_length {
+                if total_written != expected_len {
+                    return Err(format!(
+                        "RUNTIME_COMPONENT_DOWNLOAD_TRUNCATED: 下载内容不完整（预期 {expected_len} 字节，实际 {total_written} 字节）"
+                    ));
+                }
+            }
+            if is_likely_html_payload(&head_sample) {
+                return Err(
+                    "RUNTIME_COMPONENT_UNEXPECTED_HTML: 下载内容为 HTML 页面而非组件包".to_string(),
+                );
+            }
+            if url_expects_zip(&worker_cand) && !head_sample.starts_with(b"PK\x03\x04") {
+                return Err("RUNTIME_COMPONENT_INVALID_ZIP: 下载内容不是有效的 ZIP 归档包".to_string());
+            }
+            if let Some(exp) = worker_expected_sha.as_deref() {
+                let actual_sha = format!("{:x}", hasher.finalize());
+                if !actual_sha.eq_ignore_ascii_case(exp) {
+                    return Err(format!(
+                        "RUNTIME_COMPONENT_SHA256_MISMATCH: 期望 {exp}，实际 {actual_sha}"
+                    ));
+                }
+            }
+            Ok(mem_buf)
+        }
+        .await;
+        let _ = tx.send(res);
+    });
+
+    await_cancellable_download_task(handle, rx, cancel_flag.as_deref(), part_path.as_deref())
+}
+
+fn await_cancellable_download_task(
+    handle: tauri::async_runtime::JoinHandle<()>,
+    rx: std::sync::mpsc::Receiver<Result<Option<Vec<u8>>, String>>,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    part_path: Option<&std::path::Path>,
+) -> Result<Vec<u8>, String> {
+    loop {
+        if let Some(flag) = cancel_flag {
+            if let Err(cancel_err) = check_component_install_cancelled(flag) {
+                handle.abort();
+                let _ = tauri::async_runtime::block_on(handle);
+                if let Some(path) = part_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(cancel_err);
+            }
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+            Ok(res) => {
+                let _ = tauri::async_runtime::block_on(handle);
+                let out = match res {
+                    Ok(Some(mem_buf)) => Ok(mem_buf),
+                    Ok(None) => {
+                        let path = part_path.ok_or_else(|| {
+                            "RUNTIME_COMPONENT_DOWNLOAD_FAILED: 临时下载文件丢失".to_string()
+                        })?;
+                        std::fs::read(path)
+                            .map_err(|e| format!("RUNTIME_COMPONENT_FILE_READ_FAILED: {e}"))
+                    }
+                    Err(err) => Err(err),
+                };
+                if let Some(path) = part_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return out;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = tauri::async_runtime::block_on(handle);
+                if let Some(path) = part_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err("RUNTIME_COMPONENT_DOWNLOAD_FAILED: 下载任务意外中断".to_string());
+            }
         }
     }
-    let mut buf = Vec::new();
-    resp.take(MAX_COMPONENT_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("RUNTIME_COMPONENT_DOWNLOAD_READ_FAILED: {e}"))?;
-    if buf.len() as u64 > MAX_COMPONENT_BYTES {
-        return Err("RUNTIME_COMPONENT_TOO_LARGE: 安装包体积超过 512 MiB 上限".to_string());
-    }
-    if let Some(expected_len) = expected_content_length {
-        if buf.len() as u64 != expected_len {
-            return Err(format!(
-                "RUNTIME_COMPONENT_DOWNLOAD_TRUNCATED: 下载内容不完整（预期 {expected_len} 字节，实际 {} 字节）",
-                buf.len()
-            ));
-        }
-    }
-    if is_likely_html_payload(&buf) {
-        return Err(
-            "RUNTIME_COMPONENT_UNEXPECTED_HTML: 下载内容为 HTML 页面而非组件包".to_string(),
-        );
-    }
-    if url_expects_zip(cand) && !buf.starts_with(b"PK\x03\x04") {
-        return Err("RUNTIME_COMPONENT_INVALID_ZIP: 下载内容不是有效的 ZIP 归档包".to_string());
-    }
-    if let Some(exp) = expected_sha256 {
-        let actual_sha = format!("{:x}", Sha256::digest(&buf));
-        if !actual_sha.eq_ignore_ascii_case(exp) {
-            return Err(format!(
-                "RUNTIME_COMPONENT_SHA256_MISMATCH: 期望 {exp}，实际 {actual_sha}"
-            ));
-        }
-    }
-    Ok(buf)
 }
 
 fn validate_staged_component_platform(
@@ -10696,6 +11060,7 @@ fn validate_staged_component_platform(
     Ok(())
 }
 
+#[cfg(test)]
 fn download_component_with_plan(
     root: &std::path::Path,
     client: &reqwest::blocking::Client,
@@ -10704,18 +11069,56 @@ fn download_component_with_plan(
     loopback_only: bool,
     expected_sha: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    download_component_with_plan_cancellable(
+        root,
+        client,
+        source,
+        plan,
+        loopback_only,
+        expected_sha,
+        None,
+    )
+}
+
+fn download_component_with_plan_cancellable(
+    root: &std::path::Path,
+    client: &reqwest::blocking::Client,
+    source: &str,
+    plan: &ComponentDownloadPlan,
+    loopback_only: bool,
+    expected_sha: Option<&str>,
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
+
+    let temp_part_dir = root.join("runtime");
+    let part_dir_opt = if std::fs::create_dir_all(&temp_part_dir).is_ok() {
+        Some(temp_part_dir.as_path())
+    } else {
+        None
+    };
 
     let mut downloaded: Option<Vec<u8>> = None;
     let mut primary_err: Option<String> = None;
     let mut fallback_err: Option<String> = None;
 
     for cand in &plan.primary_urls {
-        match read_https_component_candidate(client, cand, loopback_only, expected_sha) {
+        if let Some(flag) = cancel_flag.as_deref() {
+            check_component_install_cancelled(flag)?;
+        }
+        match read_https_component_candidate_cancellable(
+            client,
+            cand,
+            loopback_only,
+            expected_sha,
+            cancel_flag.clone(),
+            part_dir_opt,
+        ) {
             Ok(buf) => {
                 downloaded = Some(buf);
                 break;
             }
+            Err(err) if is_component_install_cancelled_err(&err) => return Err(err),
             Err(err) => {
                 if primary_err.is_none() {
                     primary_err = Some(err);
@@ -10725,9 +11128,15 @@ fn download_component_with_plan(
     }
 
     if downloaded.is_none() && plan.allow_gitcode_wire_v2 && !plan.file_name.is_empty() {
+        if let Some(flag) = cancel_flag.as_deref() {
+            check_component_install_cancelled(flag)?;
+        }
         let rel_path = extract_git_repo_rel_path(source, &plan.file_name);
-        match fetch_gitcode_wire_v2_component(source, &rel_path) {
+        match fetch_gitcode_wire_v2_component(source, &rel_path, cancel_flag.as_deref()) {
             Ok(buf) => {
+                if let Some(flag) = cancel_flag.as_deref() {
+                    check_component_install_cancelled(flag)?;
+                }
                 if let Some(exp) = expected_sha {
                     let actual_sha = format!("{:x}", Sha256::digest(&buf));
                     if !actual_sha.eq_ignore_ascii_case(exp) {
@@ -10743,6 +11152,7 @@ fn download_component_with_plan(
                     downloaded = Some(buf);
                 }
             }
+            Err(err) if is_component_install_cancelled_err(&err) => return Err(err),
             Err(err) => {
                 if primary_err.is_none() {
                     primary_err = Some(err);
@@ -10753,11 +11163,22 @@ fn download_component_with_plan(
 
     if downloaded.is_none() {
         for cand in &plan.fallback_urls {
-            match read_https_component_candidate(client, cand, loopback_only, expected_sha) {
+            if let Some(flag) = cancel_flag.as_deref() {
+                check_component_install_cancelled(flag)?;
+            }
+            match read_https_component_candidate_cancellable(
+                client,
+                cand,
+                loopback_only,
+                expected_sha,
+                cancel_flag.clone(),
+                part_dir_opt,
+            ) {
                 Ok(buf) => {
                     downloaded = Some(buf);
                     break;
                 }
+                Err(err) if is_component_install_cancelled_err(&err) => return Err(err),
                 Err(err) => {
                     fallback_err = Some(err);
                 }
@@ -10766,10 +11187,16 @@ fn download_component_with_plan(
     }
 
     if let Some(buf) = downloaded {
+        if let Some(flag) = cancel_flag.as_deref() {
+            check_component_install_cancelled(flag)?;
+        }
         return Ok(buf);
     }
 
     if plan.allow_local_hub_fallback && !plan.file_name.is_empty() {
+        if let Some(flag) = cancel_flag.as_deref() {
+            check_component_install_cancelled(flag)?;
+        }
         let local_fallback = root.join("_hub_dist/components").join(&plan.file_name);
         if local_fallback.is_file() {
             let meta = std::fs::metadata(&local_fallback)
@@ -10804,9 +11231,18 @@ fn download_component_with_plan(
 /// Probe a staged `native-gis-runtime` directory inside an isolated child
 /// process (`--probe-gis-runtime <staged_dir>`) with scrubbed loader/GIS env
 /// vars and a bounded wall-time budget before touching live `runtime/gis`.
-fn probe_native_gis_runtime_subprocess(staged_dir: &std::path::Path) -> Result<(), String> {
+fn probe_native_gis_runtime_subprocess_with_cancel(
+    staged_dir: &std::path::Path,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    if let Some(flag) = cancel_flag {
+        check_component_install_cancelled(flag)?;
+    }
     insar_gis::validate_gis_runtime_dir(staged_dir)
         .map_err(|err| format!("RUNTIME_COMPONENT_VERIFY_FAILED: 清单或文件闭包校验失败: {err}"))?;
+    if let Some(flag) = cancel_flag {
+        check_component_install_cancelled(flag)?;
+    }
     let exe = std::env::current_exe()
         .map_err(|err| format!("RUNTIME_COMPONENT_PROBE_FAILED: 无法定位宿主可执行文件: {err}"))?;
     let mut cmd = std::process::Command::new(exe);
@@ -10839,10 +11275,19 @@ fn probe_native_gis_runtime_subprocess(staged_dir: &std::path::Path) -> Result<(
         timeout: std::time::Duration::from_secs(30),
         poll_interval: std::time::Duration::from_millis(25),
     };
-    let outcome = budget.execute_command(&mut cmd, &scratch_dir);
+    let outcome = budget.execute_command_cancellable(&mut cmd, &scratch_dir, cancel_flag);
     let _ = std::fs::remove_dir_all(&scratch_dir);
-    let outcome = outcome
-        .map_err(|err| format!("RUNTIME_COMPONENT_VERIFY_FAILED: 隔离进程探测异常终止: {err}"))?;
+    if let Some(flag) = cancel_flag {
+        check_component_install_cancelled(flag)?;
+    }
+    let outcome = outcome.map_err(|err| {
+        let err_str = err.to_string();
+        if err_str.contains(E_COMPONENT_INSTALL_CANCELLED) {
+            format!("{E_COMPONENT_INSTALL_CANCELLED}: 用户已取消组件安装")
+        } else {
+            format!("RUNTIME_COMPONENT_VERIFY_FAILED: 隔离进程探测异常终止: {err_str}")
+        }
+    })?;
     if outcome.status_code != Some(0) {
         let stderr = String::from_utf8_lossy(&outcome.stderr).trim().to_string();
         return Err(format!(
@@ -10865,12 +11310,23 @@ fn probe_native_gis_runtime_subprocess(staged_dir: &std::path::Path) -> Result<(
     Ok(())
 }
 
-pub fn install_runtime_component(
+pub(crate) fn install_runtime_component_with_cancel_guard(
     request: &RuntimeComponentInstallRequest,
+    cancel_guard: RuntimeComponentInstallCancelGuard,
 ) -> Result<RuntimeComponentInstallResult, String> {
+    cancel_guard.check()?;
     wait_active_startup_warmup();
+    cancel_guard.check()?;
     let root = discover_writable_runtime_root()?;
-    install_runtime_component_at(&root, request)
+    let probe_flag = cancel_guard.flag();
+    install_runtime_component_at_with_probe_and_cancel_guard(
+        &root,
+        request,
+        cancel_guard,
+        move |staged_dir| {
+            probe_native_gis_runtime_subprocess_with_cancel(staged_dir, Some(&probe_flag))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -10878,17 +11334,38 @@ pub(crate) fn install_runtime_component_with(
     inputs: &insar_gis::RuntimeRootInputs,
     request: &RuntimeComponentInstallRequest,
 ) -> Result<RuntimeComponentInstallResult, String> {
+    let cancel_guard = RuntimeComponentInstallCancelGuard::register(request.component_id.trim());
+    cancel_guard.check()?;
     let root = discover_writable_runtime_root_with(inputs)?;
-    install_runtime_component_at(&root, request)
+    let probe_flag = cancel_guard.flag();
+    install_runtime_component_at_with_probe_and_cancel_guard(
+        &root,
+        request,
+        cancel_guard,
+        move |staged_dir| {
+            probe_native_gis_runtime_subprocess_with_cancel(staged_dir, Some(&probe_flag))
+        },
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn install_runtime_component_at(
     root: &std::path::Path,
     request: &RuntimeComponentInstallRequest,
 ) -> Result<RuntimeComponentInstallResult, String> {
-    install_runtime_component_at_with_probe(root, request, probe_native_gis_runtime_subprocess)
+    let cancel_guard = RuntimeComponentInstallCancelGuard::register(request.component_id.trim());
+    let probe_flag = cancel_guard.flag();
+    install_runtime_component_at_with_probe_and_cancel_guard(
+        root,
+        request,
+        cancel_guard,
+        move |staged_dir| {
+            probe_native_gis_runtime_subprocess_with_cancel(staged_dir, Some(&probe_flag))
+        },
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn install_runtime_component_at_with_probe<F>(
     root: &std::path::Path,
     request: &RuntimeComponentInstallRequest,
@@ -10897,8 +11374,27 @@ pub(crate) fn install_runtime_component_at_with_probe<F>(
 where
     F: Fn(&std::path::Path) -> Result<(), String>,
 {
+    let cancel_guard = RuntimeComponentInstallCancelGuard::register(request.component_id.trim());
+    install_runtime_component_at_with_probe_and_cancel_guard(
+        root,
+        request,
+        cancel_guard,
+        staged_gis_probe,
+    )
+}
+
+pub(crate) fn install_runtime_component_at_with_probe_and_cancel_guard<F>(
+    root: &std::path::Path,
+    request: &RuntimeComponentInstallRequest,
+    cancel_guard: RuntimeComponentInstallCancelGuard,
+    staged_gis_probe: F,
+) -> Result<RuntimeComponentInstallResult, String>
+where
+    F: Fn(&std::path::Path) -> Result<(), String>,
+{
     use sha2::{Digest, Sha256};
 
+    cancel_guard.check()?;
     insar_gis::RuntimeRootInputs::from_process().ensure_writable_target_not_legacy(root)?;
 
     let component_id = request.component_id.trim();
@@ -10941,6 +11437,8 @@ where
         return Err("RUNTIME_COMPONENT_SOURCE_EMPTY: 安装包路径或 URL 不能为空".to_string());
     }
 
+    cancel_guard.check()?;
+
     // 1. Read bytes from local file or HTTPS/loopback URL with MAX_COMPONENT_BYTES limit
     let is_loopback = is_loopback_http_url(source);
     let bytes: Vec<u8> = if source.starts_with("https://") || is_loopback {
@@ -10950,12 +11448,21 @@ where
         let client =
             build_hub_http_client(is_loopback, 15, 300, "RUNTIME_COMPONENT_HTTP_CLIENT_ERROR")?;
         let plan = expand_component_download_plan(source);
-        download_component_with_plan(root, &client, source, &plan, is_loopback, expected_sha)?
+        download_component_with_plan_cancellable(
+            root,
+            &client,
+            source,
+            &plan,
+            is_loopback,
+            expected_sha,
+            Some(cancel_guard.flag()),
+        )?
     } else if source.starts_with("http://") {
         return Err(
             "RUNTIME_COMPONENT_INSECURE_URL: 仅允许从 HTTPS 或本地回环地址下载运行组件".to_string(),
         );
     } else {
+        cancel_guard.check()?;
         let clean_path = source
             .strip_prefix("file:///")
             .or_else(|| source.strip_prefix("file://"))
@@ -10969,6 +11476,7 @@ where
             .map_err(|e| format!("RUNTIME_COMPONENT_FILE_READ_FAILED ({clean_path}): {e}"))?
     };
 
+    cancel_guard.check()?;
     if bytes.is_empty() {
         return Err("RUNTIME_COMPONENT_EMPTY_PAYLOAD: 安装包内容为空".to_string());
     }
@@ -10986,12 +11494,16 @@ where
         }
     }
 
+    cancel_guard.check()?;
+
     // 3. Stage and apply under the install mutex so concurrent inspections or
     // installs can never delete or collide with an active `.staging-*` dir.
     let _install_guard = RUNTIME_COMPONENT_INSTALL_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    cancel_guard.check()?;
 
     let runtime_dir = root.join("runtime");
     std::fs::create_dir_all(&runtime_dir).map_err(|e| format!("RUNTIME_DIR_CREATE_FAILED: {e}"))?;
@@ -11012,9 +11524,16 @@ where
     // even if extraction or platform validation fails below.
     recover_interrupted_runtime_swaps_locked(root, Some(&staging_dir));
 
+    if let Err(err) = cancel_guard.check() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
     let is_zip = bytes.starts_with(b"PK\x03\x04");
     if is_zip {
-        if let Err(err) = extract_zip_safely(&bytes, &staging_dir) {
+        if let Err(err) =
+            extract_zip_safely_with_cancel(&bytes, &staging_dir, Some(&cancel_guard.flag()))
+        {
             let _ = std::fs::remove_dir_all(&staging_dir);
             return Err(err);
         }
@@ -11031,6 +11550,11 @@ where
             "RUNTIME_COMPONENT_PLATFORM_MISMATCH: 该兼容进程包仅适用于 Windows x64 系统"
                 .to_string(),
         );
+    }
+
+    if let Err(err) = cancel_guard.check() {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
     }
 
     let apply_res = match component_id {
@@ -11061,8 +11585,19 @@ where
 }
 
 fn extract_zip_safely(bytes: &[u8], dest: &std::path::Path) -> Result<(), String> {
-    use std::io::Read;
+    extract_zip_safely_with_cancel(bytes, dest, None)
+}
 
+fn extract_zip_safely_with_cancel(
+    bytes: &[u8],
+    dest: &std::path::Path,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+
+    if let Some(flag) = cancel_flag {
+        check_component_install_cancelled(flag)?;
+    }
     let cursor = std::io::Cursor::new(bytes);
     let mut archive =
         zip::ZipArchive::new(cursor).map_err(|e| format!("RUNTIME_COMPONENT_INVALID_ZIP: {e}"))?;
@@ -11080,6 +11615,9 @@ fn extract_zip_safely(bytes: &[u8], dest: &std::path::Path) -> Result<(), String
     let mut total_extracted: u64 = 0;
 
     for idx in 0..archive.len() {
+        if let Some(flag) = cancel_flag {
+            check_component_install_cancelled(flag)?;
+        }
         let mut entry = archive
             .by_index(idx)
             .map_err(|e| format!("RUNTIME_COMPONENT_ZIP_ENTRY_ERROR: {e}"))?;
@@ -11166,8 +11704,28 @@ fn extract_zip_safely(bytes: &[u8], dest: &std::path::Path) -> Result<(), String
                 let mut out_file = std::fs::File::create(&out_path)
                     .map_err(|e| format!("RUNTIME_COMPONENT_FILE_CREATE_FAILED: {e}"))?;
                 let mut limited = (&mut entry).take(file_budget.saturating_add(1));
-                std::io::copy(&mut limited, &mut out_file)
-                    .map_err(|e| format!("RUNTIME_COMPONENT_EXTRACT_WRITE_FAILED: {e}"))?
+                let mut copy_buf = [0u8; 64 * 1024];
+                let mut copied: u64 = 0;
+                loop {
+                    if let Some(flag) = cancel_flag {
+                        if let Err(cancel_err) = check_component_install_cancelled(flag) {
+                            drop(out_file);
+                            let _ = std::fs::remove_file(&out_path);
+                            return Err(cancel_err);
+                        }
+                    }
+                    let n = limited
+                        .read(&mut copy_buf)
+                        .map_err(|e| format!("RUNTIME_COMPONENT_EXTRACT_WRITE_FAILED: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    out_file
+                        .write_all(&copy_buf[..n])
+                        .map_err(|e| format!("RUNTIME_COMPONENT_EXTRACT_WRITE_FAILED: {e}"))?;
+                    copied = copied.saturating_add(n as u64);
+                }
+                copied
             };
             if written > file_budget {
                 let _ = std::fs::remove_file(&out_path);
@@ -14311,18 +14869,53 @@ pub fn uninstall_plugin_package_at(
 // 真实「数据与统计 -> 使用统计」后端聚合 (application_usage_statistics)
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageTimeWindow {
+    Day,
+    Week,
+    Month,
+    Year,
+    #[default]
+    All,
+}
+
+impl UsageTimeWindow {
+    pub fn parse_optional(raw: Option<&str>) -> Result<Self, String> {
+        match raw {
+            None => Ok(Self::All),
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "day" => Ok(Self::Day),
+                "week" => Ok(Self::Week),
+                "month" => Ok(Self::Month),
+                "year" => Ok(Self::Year),
+                "all" => Ok(Self::All),
+                other => Err(format!(
+                    "unsupported usage time_window '{other}' (expected day|week|month|year|all)"
+                )),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ModelUsageBreakdownRow {
     pub route: String,
     pub channel_id: String,
     pub model_id: String,
+    #[serde(default)]
+    pub is_local: bool,
     pub run_count: u64,
     pub model_calls: u64,
     pub tool_calls: u64,
     pub prompt_tokens: u64,
+    #[serde(default)]
+    pub input_new_tokens: u64,
     pub completion_tokens: u64,
     pub reasoning_tokens: u64,
     pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
     pub total_tokens: u64,
 }
 
@@ -14330,10 +14923,37 @@ pub struct ModelUsageBreakdownRow {
 pub struct DailyUsageSeriesPoint {
     pub date: String,
     pub prompt_tokens: u64,
+    #[serde(default)]
+    pub input_new_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
     pub completion_tokens: u64,
     pub reasoning_tokens: u64,
     pub runs: u64,
     pub download_bytes: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct TopSessionUsageRow {
+    pub session_id: String,
+    pub title: String,
+    pub model: String,
+    pub run_count: u64,
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub input_new_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    pub cache_hit_ratio: f64,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq, Default)]
@@ -14366,6 +14986,8 @@ pub struct ApplicationUsageStatisticsResponse {
     pub ok: bool,
     pub collected_at: String,
     pub data_root: String,
+    #[serde(default)]
+    pub time_window: UsageTimeWindow,
     pub sqlite_size_bytes: u64,
     #[serde(default)]
     pub disk_free_bytes: Option<u64>,
@@ -14375,9 +14997,13 @@ pub struct ApplicationUsageStatisticsResponse {
     pub completed_run_count: u64,
     pub tool_call_count: u64,
     pub prompt_tokens: u64,
+    #[serde(default)]
+    pub input_new_tokens: u64,
     pub completion_tokens: u64,
     pub reasoning_tokens: u64,
     pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
     pub total_tokens: u64,
     pub model_breakdown: Vec<ModelUsageBreakdownRow>,
     pub download_total_tasks: usize,
@@ -14395,6 +15021,8 @@ pub struct ApplicationUsageStatisticsResponse {
     #[serde(default)]
     pub provider_download_breakdown: Vec<ProviderDownloadBreakdownRow>,
     #[serde(default)]
+    pub top_sessions: Vec<TopSessionUsageRow>,
+    #[serde(default)]
     pub gee_quota_status: Option<GeeQuotaStatusSummary>,
 }
 
@@ -14407,37 +15035,279 @@ fn sqlite_bundle_size_bytes(base_path: &std::path::Path) -> Option<u64> {
     Some(main_len.saturating_add(wal_len).saturating_add(shm_len))
 }
 
-fn extract_utc_date_from_timestamp(raw: &str) -> Option<String> {
+fn parse_utc_datetime_from_timestamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() >= 10 {
-        let head = &trimmed[..10];
-        if chrono::NaiveDate::parse_from_str(head, "%Y-%m-%d").is_ok() {
-            return Some(head.to_string());
-        }
-    }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return Some(
-            dt.with_timezone(&chrono::Utc)
-                .format("%Y-%m-%d")
-                .to_string(),
-        );
+        return Some(dt.with_timezone(&chrono::Utc));
     }
     if let Ok(num) = trimmed.parse::<i64>() {
-        let dt = if num > 10_000_000_000 {
-            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(num)
+        if num > 10_000_000_000 {
+            return chrono::DateTime::<chrono::Utc>::from_timestamp_millis(num);
         } else if num > 0 {
-            chrono::DateTime::<chrono::Utc>::from_timestamp(num, 0)
-        } else {
-            None
-        };
-        if let Some(resolved) = dt {
-            return Some(resolved.format("%Y-%m-%d").to_string());
+            return chrono::DateTime::<chrono::Utc>::from_timestamp(num, 0);
+        }
+    }
+    if let Some(head) = trimmed.get(..10) {
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(head, "%Y-%m-%d") {
+            if let Some(ndt) = date.and_hms_opt(0, 0, 0) {
+                return Some(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+                    ndt,
+                    chrono::Utc,
+                ));
+            }
         }
     }
     None
+}
+
+#[cfg(test)]
+fn extract_utc_date_from_timestamp(raw: &str) -> Option<String> {
+    parse_utc_datetime_from_timestamp(raw).map(|dt| dt.format("%Y-%m-%d").to_string())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FiveWayTokens {
+    prompt_total: u64,
+    input_new: u64,
+    cache_read: u64,
+    cache_creation: u64,
+    output: u64,
+    reasoning: u64,
+    total: u64,
+}
+
+fn decompose_five_way_tokens(
+    route: &str,
+    raw_prompt: u64,
+    raw_cached: u64,
+    raw_cache_creation: u64,
+    raw_output: u64,
+    reasoning: u64,
+) -> FiveWayTokens {
+    let route_lower = route.trim().to_ascii_lowercase();
+    let channel_prefix = route_lower.split('/').next().unwrap_or("");
+    let is_anthropic_additive = channel_prefix == "anthropic"
+        || route_lower.starts_with("anthropic")
+        || raw_cached.saturating_add(raw_cache_creation) > raw_prompt;
+
+    let (input_new, prompt_total) = if is_anthropic_additive {
+        (
+            raw_prompt,
+            raw_prompt
+                .saturating_add(raw_cached)
+                .saturating_add(raw_cache_creation),
+        )
+    } else {
+        (
+            raw_prompt
+                .saturating_sub(raw_cached)
+                .saturating_sub(raw_cache_creation),
+            raw_prompt,
+        )
+    };
+
+    // Google Gemini reports candidatesTokenCount (output) and thoughtsTokenCount (reasoning)
+    // additively, whereas OpenAI ChatCompletions/Responses, DeepSeek, and Anthropic report
+    // reasoning tokens as a subset of completion/output_tokens.
+    let is_reasoning_additive = channel_prefix == "google_gemini"
+        || channel_prefix == "gemini"
+        || route_lower.starts_with("google_gemini")
+        || reasoning > raw_output;
+    let visible_output = if is_reasoning_additive {
+        raw_output
+    } else {
+        raw_output.saturating_sub(reasoning)
+    };
+
+    let total = prompt_total
+        .saturating_add(visible_output)
+        .saturating_add(reasoning);
+
+    FiveWayTokens {
+        prompt_total,
+        input_new,
+        cache_read: raw_cached,
+        cache_creation: raw_cache_creation,
+        output: visible_output,
+        reasoning,
+        total,
+    }
+}
+
+fn shift_year_month(year: i32, month: u32, delta_months: i32) -> (i32, u32) {
+    let total = year * 12 + (month as i32 - 1) + delta_months;
+    let target_year = total.div_euclid(12);
+    let target_month = (total.rem_euclid(12) + 1) as u32;
+    (target_year, target_month)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageBucketGranularity {
+    Hourly,
+    Daily,
+    Monthly,
+}
+
+fn usage_window_bounds(
+    window: UsageTimeWindow,
+    today_utc: chrono::NaiveDate,
+) -> (Option<chrono::NaiveDate>, chrono::NaiveDate) {
+    use chrono::Datelike;
+    match window {
+        UsageTimeWindow::Day => (Some(today_utc), today_utc),
+        UsageTimeWindow::Week => (Some(today_utc - chrono::Duration::days(6)), today_utc),
+        UsageTimeWindow::Month => (Some(today_utc - chrono::Duration::days(29)), today_utc),
+        UsageTimeWindow::Year => {
+            let (start_y, start_m) = shift_year_month(today_utc.year(), today_utc.month(), -11);
+            let start = chrono::NaiveDate::from_ymd_opt(start_y, start_m, 1)
+                .unwrap_or(today_utc - chrono::Duration::days(364));
+            (Some(start), today_utc)
+        }
+        UsageTimeWindow::All => (None, today_utc),
+    }
+}
+
+fn timestamp_in_usage_window(
+    dt: Option<chrono::DateTime<chrono::Utc>>,
+    window: UsageTimeWindow,
+    today_utc: chrono::NaiveDate,
+) -> bool {
+    if window == UsageTimeWindow::All {
+        return true;
+    }
+    let Some(resolved) = dt else {
+        return false;
+    };
+    let date = resolved.date_naive();
+    let (start_opt, end_date) = usage_window_bounds(window, today_utc);
+    let after_start = start_opt.is_none_or(|start| date >= start);
+    after_start && date <= end_date
+}
+
+fn build_usage_bucket_scaffold(
+    window: UsageTimeWindow,
+    today_utc: chrono::NaiveDate,
+    earliest_date: Option<chrono::NaiveDate>,
+) -> (
+    UsageBucketGranularity,
+    std::collections::BTreeMap<String, DailyUsageSeriesPoint>,
+) {
+    use chrono::Datelike;
+    let mut map = std::collections::BTreeMap::new();
+    match window {
+        UsageTimeWindow::Day => {
+            let day_str = today_utc.format("%Y-%m-%d").to_string();
+            for hour in 0..24u32 {
+                let key = format!("{day_str} {hour:02}:00");
+                map.insert(
+                    key.clone(),
+                    DailyUsageSeriesPoint {
+                        date: key,
+                        ..Default::default()
+                    },
+                );
+            }
+            (UsageBucketGranularity::Hourly, map)
+        }
+        UsageTimeWindow::Week => {
+            for days_ago in (0..7).rev() {
+                let key = (today_utc - chrono::Duration::days(days_ago))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                map.insert(
+                    key.clone(),
+                    DailyUsageSeriesPoint {
+                        date: key,
+                        ..Default::default()
+                    },
+                );
+            }
+            (UsageBucketGranularity::Daily, map)
+        }
+        UsageTimeWindow::Month => {
+            for days_ago in (0..30).rev() {
+                let key = (today_utc - chrono::Duration::days(days_ago))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                map.insert(
+                    key.clone(),
+                    DailyUsageSeriesPoint {
+                        date: key,
+                        ..Default::default()
+                    },
+                );
+            }
+            (UsageBucketGranularity::Daily, map)
+        }
+        UsageTimeWindow::Year => {
+            for offset in -11..=0 {
+                let (y, m) = shift_year_month(today_utc.year(), today_utc.month(), offset);
+                let key = format!("{y:04}-{m:02}");
+                map.insert(
+                    key.clone(),
+                    DailyUsageSeriesPoint {
+                        date: key,
+                        ..Default::default()
+                    },
+                );
+            }
+            (UsageBucketGranularity::Monthly, map)
+        }
+        UsageTimeWindow::All => {
+            let default_start = today_utc - chrono::Duration::days(29);
+            let min_date = earliest_date
+                .map(|d| d.min(today_utc))
+                .unwrap_or(default_start);
+            let span_days = (today_utc - min_date).num_days();
+            if span_days > 89 {
+                let floor_ym = shift_year_month(today_utc.year(), today_utc.month(), -119);
+                let mut cur = (min_date.year(), min_date.month()).max(floor_ym);
+                let end = (today_utc.year(), today_utc.month());
+                while cur <= end {
+                    let key = format!("{:04}-{:02}", cur.0, cur.1);
+                    map.insert(
+                        key.clone(),
+                        DailyUsageSeriesPoint {
+                            date: key,
+                            ..Default::default()
+                        },
+                    );
+                    cur = shift_year_month(cur.0, cur.1, 1);
+                }
+                (UsageBucketGranularity::Monthly, map)
+            } else {
+                let start = min_date.min(default_start);
+                let total_days = (today_utc - start).num_days().max(0);
+                for offset in 0..=total_days {
+                    let key = (start + chrono::Duration::days(offset))
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    map.insert(
+                        key.clone(),
+                        DailyUsageSeriesPoint {
+                            date: key,
+                            ..Default::default()
+                        },
+                    );
+                }
+                (UsageBucketGranularity::Daily, map)
+            }
+        }
+    }
+}
+
+fn format_bucket_key(
+    dt: chrono::DateTime<chrono::Utc>,
+    granularity: UsageBucketGranularity,
+) -> String {
+    match granularity {
+        UsageBucketGranularity::Hourly => dt.format("%Y-%m-%d %H:00").to_string(),
+        UsageBucketGranularity::Daily => dt.format("%Y-%m-%d").to_string(),
+        UsageBucketGranularity::Monthly => dt.format("%Y-%m").to_string(),
+    }
 }
 
 fn format_provider_display_name(source_id: &str) -> String {
@@ -14465,29 +15335,260 @@ fn session_json_is_ephemeral(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn compute_application_usage_statistics(
-    state: &ApplicationServiceState,
-) -> Result<ApplicationUsageStatisticsResponse, String> {
-    let data_root = resolve_app_data_dir(state);
-    let mut sqlite_candidates = Vec::with_capacity(5);
-    if let Some(configured_store) = state.service.store_path() {
-        sqlite_candidates.push(configured_store.to_path_buf());
-    }
-    sqlite_candidates.push(data_root.join("tasks.sqlite3"));
-    sqlite_candidates.push(data_root.join("store.sqlite"));
-    sqlite_candidates.push(resolve_existing_store_path());
-    sqlite_candidates.push(data_root.join("insar.sqlite"));
-    let sqlite_size_bytes = sqlite_candidates
-        .iter()
-        .find_map(|p| sqlite_bundle_size_bytes(p))
-        .unwrap_or(0);
-    let disk_free_bytes = {
-        use insar_download::disk_guard::{FreeSpaceProbe, SystemFreeSpaceProbe};
-        SystemFreeSpaceProbe
-            .volume_space(&data_root)
-            .map(|space| space.free_bytes)
-    };
+#[derive(Debug, Clone, Default)]
+struct UsageSessionMeta {
+    title: String,
+    updated_at: String,
+    ephemeral: bool,
+    run_ids: Vec<String>,
+}
 
+fn parse_usage_session_meta(session_id: &str, raw: &str) -> UsageSessionMeta {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return UsageSessionMeta {
+            title: session_id.to_string(),
+            updated_at: String::new(),
+            ephemeral: false,
+            run_ids: Vec::new(),
+        };
+    };
+    let ephemeral = value
+        .get("ephemeral")
+        .and_then(|flag| flag.as_bool())
+        .unwrap_or(false);
+    let title = value
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(session_id)
+        .to_string();
+    let updated_at = value
+        .get("updated_at")
+        .or_else(|| value.get("created_at"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let run_ids = value
+        .get("run_ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    UsageSessionMeta {
+        title,
+        updated_at,
+        ephemeral,
+        run_ids,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct UsageRunSeed {
+    run_id: String,
+    session_id: String,
+    status: String,
+    model_route: String,
+    started_at: String,
+    db_prompt: u64,
+    db_completion: u64,
+    db_cached: u64,
+    db_cache_creation: u64,
+    db_reasoning: u64,
+}
+
+#[derive(Debug, Clone)]
+struct UsageTaskSeed {
+    task_id: String,
+    status: insar_core::TaskLifecycleStatus,
+    bytes: u64,
+    selected_count: usize,
+    provider_id: String,
+    timestamp_raw: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct UsageChannelModelRecord {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    protocol: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct UsageChannelRecord {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    protocol: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    models: Vec<UsageChannelModelRecord>,
+}
+
+fn load_usage_channel_records(data_root: &std::path::Path) -> Vec<UsageChannelRecord> {
+    let path = data_root.join("agent").join("agent-channels.json");
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<Vec<UsageChannelRecord>>(&bytes).unwrap_or_default()
+}
+
+fn is_local_channel_identifier(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "local" | "ollama" | "vllm" | "lmstudio" | "lm-studio" | "llamacpp" | "llama.cpp"
+    ) || [
+        "local-",
+        "local_",
+        "ollama-",
+        "ollama_",
+        "vllm-",
+        "vllm_",
+        "lmstudio-",
+        "lmstudio_",
+        "lm-studio-",
+        "lm-studio_",
+        "llamacpp-",
+        "llamacpp_",
+        "llama.cpp-",
+        "llama.cpp_",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn is_local_host_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority).trim();
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host_lower = host.trim().to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return false;
+    }
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower == "host.docker.internal"
+    {
+        return true;
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (seg0 & 0xfe00) == 0xfc00
+                    || (seg0 & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+fn is_local_channel_record(ch: &UsageChannelRecord) -> bool {
+    is_local_channel_identifier(&ch.id) || is_local_host_url(&ch.base_url)
+}
+
+fn channel_matches_protocol_and_model(
+    ch: &UsageChannelRecord,
+    protocol: &str,
+    model_id: &str,
+) -> bool {
+    let ch_proto = ch.protocol.trim().to_ascii_lowercase();
+    if ch.model.trim().eq_ignore_ascii_case(model_id) && ch_proto == protocol {
+        return true;
+    }
+    ch.models.iter().any(|m| {
+        let effective_proto = m
+            .protocol
+            .as_deref()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| ch_proto.clone());
+        m.id.trim().eq_ignore_ascii_case(model_id) && effective_proto == protocol
+    })
+}
+
+fn resolve_run_channel_provenance(
+    route_prefix: &str,
+    model_id: &str,
+    channels: &[UsageChannelRecord],
+) -> (String, bool) {
+    let prefix_trimmed = route_prefix.trim();
+    let prefix_lower = prefix_trimmed.to_ascii_lowercase();
+    if is_local_channel_identifier(prefix_trimmed)
+        || is_local_host_url(prefix_trimmed)
+        || is_local_host_url(model_id)
+    {
+        return (prefix_trimmed.to_string(), true);
+    }
+    if let Some(ch) = channels
+        .iter()
+        .find(|c| c.id.trim().eq_ignore_ascii_case(prefix_trimmed))
+    {
+        return (ch.id.clone(), is_local_channel_record(ch));
+    }
+    let is_protocol_prefix = matches!(
+        prefix_lower.as_str(),
+        "chat_completions" | "responses" | "anthropic_messages" | "google_gemini"
+    );
+    if is_protocol_prefix {
+        let matches: Vec<&UsageChannelRecord> = channels
+            .iter()
+            .filter(|c| channel_matches_protocol_and_model(c, &prefix_lower, model_id))
+            .collect();
+        if matches.len() == 1 {
+            let ch = matches[0];
+            return (ch.id.clone(), is_local_channel_record(ch));
+        }
+        if !matches.is_empty() && matches.iter().all(|c| is_local_channel_record(c)) {
+            return (prefix_trimmed.to_string(), true);
+        }
+    }
+    (prefix_trimmed.to_string(), false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_application_usage_statistics_from_inputs(
+    data_root: &std::path::Path,
+    now_utc: chrono::DateTime<chrono::Utc>,
+    window: UsageTimeWindow,
+    sqlite_size_bytes: u64,
+    disk_free_bytes: Option<u64>,
+    db_run_seeds: Vec<UsageRunSeed>,
+    task_seeds: Vec<UsageTaskSeed>,
+    installed_plugins_count: usize,
+    custom_skills_count: usize,
+    gee_quota_status: Option<GeeQuotaStatusSummary>,
+) -> ApplicationUsageStatisticsResponse {
     let workspaces_path = data_root.join("agent").join("workspaces.json");
     let workspace_count = std::fs::read_to_string(&workspaces_path)
         .ok()
@@ -14501,90 +15602,47 @@ pub fn compute_application_usage_statistics(
         .max(1);
 
     let sessions_dir = data_root.join("agent").join("sessions");
-    // Every session id still feeds the run records below, so real model
-    // usage and cost keep counting runs of ephemeral chats; only the visible
-    // session count skips them.
-    let mut session_ids = Vec::new();
+    let mut session_meta_map: std::collections::HashMap<String, UsageSessionMeta> =
+        std::collections::HashMap::new();
+    let mut run_to_session_fallback: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut visible_session_count = 0usize;
     if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() && p.join("session.json").is_file() {
-                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                    let raw = std::fs::read_to_string(p.join("session.json")).unwrap_or_default();
-                    if !session_json_is_ephemeral(&raw) {
-                        visible_session_count += 1;
-                    }
-                    session_ids.push(name.to_string());
-                }
+            let (sid_opt, raw_opt) = if p.is_dir() && p.join("session.json").is_file() {
+                (
+                    p.file_name().and_then(|s| s.to_str()).map(str::to_string),
+                    std::fs::read_to_string(p.join("session.json")).ok(),
+                )
             } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    let raw = std::fs::read_to_string(&p).unwrap_or_default();
-                    if !session_json_is_ephemeral(&raw) {
-                        visible_session_count += 1;
-                    }
-                    session_ids.push(stem.to_string());
+                (
+                    p.file_stem().and_then(|s| s.to_str()).map(str::to_string),
+                    std::fs::read_to_string(&p).ok(),
+                )
+            } else {
+                (None, None)
+            };
+            if let Some(sid) = sid_opt {
+                let raw = raw_opt.unwrap_or_default();
+                let meta = parse_usage_session_meta(&sid, &raw);
+                if !meta.ephemeral && !session_json_is_ephemeral(&raw) {
+                    visible_session_count += 1;
                 }
+                for rid in &meta.run_ids {
+                    run_to_session_fallback
+                        .entry(rid.clone())
+                        .or_insert_with(|| sid.clone());
+                }
+                session_meta_map.insert(sid, meta);
             }
         }
     }
-    let session_count = visible_session_count;
 
-    let today_utc = chrono::Utc::now().date_naive();
-    let mut daily_map: std::collections::BTreeMap<String, DailyUsageSeriesPoint> =
-        std::collections::BTreeMap::new();
-    for days_ago in (0..30).rev() {
-        let d = (today_utc - chrono::Duration::days(days_ago))
-            .format("%Y-%m-%d")
-            .to_string();
-        daily_map.insert(
-            d.clone(),
-            DailyUsageSeriesPoint {
-                date: d,
-                ..Default::default()
-            },
-        );
-    }
-
-    #[derive(Default)]
-    struct RunRecordAccum {
-        status: String,
-        model_route: String,
-        started_at: String,
-        db_prompt: u64,
-        db_completion: u64,
-    }
-    let mut run_map: std::collections::HashMap<String, RunRecordAccum> =
+    let mut run_map: std::collections::HashMap<String, UsageRunSeed> =
         std::collections::HashMap::new();
-
-    if let Ok(Ok(db_runs)) = state.agent_application().with_task_store(|store| {
-        let mut rows = Vec::new();
-        for sid in &session_ids {
-            if let Ok(rids) = store.agent_session_run_ids(sid) {
-                for rid in rids {
-                    if let Ok(Some(row)) = store.agent_run(&rid) {
-                        rows.push(row);
-                    }
-                }
-            }
-        }
-        Ok::<_, String>(rows)
-    }) {
-        for row in db_runs {
-            run_map.insert(
-                row.run_id.clone(),
-                RunRecordAccum {
-                    status: row.status,
-                    model_route: row
-                        .model_route
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "default/auto".to_string()),
-                    started_at: row.started_at,
-                    db_prompt: row.usage_prompt.unwrap_or(0),
-                    db_completion: row.usage_completion.unwrap_or(0),
-                },
-            );
-        }
+    for seed in db_run_seeds {
+        run_map.insert(seed.run_id.clone(), seed);
     }
 
     let runs_dir = data_root.join("agent").join("runs");
@@ -14598,7 +15656,18 @@ pub fn compute_application_usage_statistics(
             let run_json_path = p.join("run.json");
             if let Ok(raw) = std::fs::read_to_string(&run_json_path) {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    let entry_ref = run_map.entry(rid).or_default();
+                    let entry_ref = run_map.entry(rid.clone()).or_insert_with(|| UsageRunSeed {
+                        run_id: rid.clone(),
+                        ..Default::default()
+                    });
+                    if entry_ref.session_id.is_empty() {
+                        entry_ref.session_id = val
+                            .get("session_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_string();
+                    }
                     if entry_ref.status.is_empty() {
                         entry_ref.status = val
                             .get("status")
@@ -14634,48 +15703,81 @@ pub fn compute_application_usage_statistics(
                         .get("usage_completion")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
+                    let cached_tok = val
+                        .get("usage_cached_input")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let cache_creation_tok = val
+                        .get("usage_cache_creation_input")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let reasoning_tok = val
+                        .get("usage_reasoning")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
                     entry_ref.db_prompt = entry_ref.db_prompt.max(p_tok);
                     entry_ref.db_completion = entry_ref.db_completion.max(c_tok);
+                    entry_ref.db_cached = entry_ref.db_cached.max(cached_tok);
+                    entry_ref.db_cache_creation =
+                        entry_ref.db_cache_creation.max(cache_creation_tok);
+                    entry_ref.db_reasoning = entry_ref.db_reasoning.max(reasoning_tok);
                 }
             }
         }
     }
 
-    let mut run_count = 0u64;
-    let mut completed_run_count = 0u64;
-    let mut tool_call_count = 0u64;
-    let mut total_prompt = 0u64;
-    let mut total_completion = 0u64;
-    let mut total_reasoning = 0u64;
-    let mut total_cached = 0u64;
+    let today_utc = now_utc.date_naive();
+    let channel_records = load_usage_channel_records(data_root);
 
-    let mut route_map: std::collections::BTreeMap<String, ModelUsageBreakdownRow> =
-        std::collections::BTreeMap::new();
-    let mut tool_map: std::collections::HashMap<String, ToolUsageBreakdownRow> =
-        std::collections::HashMap::new();
+    struct ParsedRun {
+        session_id: String,
+        status: String,
+        route: String,
+        channel_id: String,
+        model_id: String,
+        is_local: bool,
+        dt: Option<chrono::DateTime<chrono::Utc>>,
+        timestamp_iso: String,
+        tokens: FiveWayTokens,
+        model_calls: u64,
+        tool_calls: u64,
+        tools: Vec<(String, u64, u64)>,
+    }
+
+    let mut parsed_runs: Vec<ParsedRun> = Vec::with_capacity(run_map.len());
+    let mut earliest_date: Option<chrono::NaiveDate> = None;
 
     for (rid, rinfo) in &run_map {
-        run_count = run_count.saturating_add(1);
-        if rinfo.status == "completed" {
-            completed_run_count = completed_run_count.saturating_add(1);
+        // Short-circuit out-of-window runs before opening and parsing trace.jsonl on disk.
+        let started_dt = parse_utc_datetime_from_timestamp(&rinfo.started_at);
+        if let Some(dt) = started_dt {
+            if !timestamp_in_usage_window(Some(dt), window, today_utc) {
+                continue;
+            }
         }
+
         let route = if rinfo.model_route.trim().is_empty() {
             "default/auto".to_string()
         } else {
             rinfo.model_route.clone()
         };
-        let (channel_id, model_id) = match route.split_once('/') {
+        let (route_prefix, model_id) = match route.split_once('/') {
             Some((c, m)) => (c.to_string(), m.to_string()),
             None => ("default".to_string(), route.clone()),
         };
+        let (channel_id, is_local) =
+            resolve_run_channel_provenance(&route_prefix, &model_id, &channel_records);
 
         let mut trace_prompt = 0u64;
         let mut trace_completion = 0u64;
         let mut trace_reasoning = 0u64;
         let mut trace_cached = 0u64;
+        let mut trace_cache_creation = 0u64;
         let mut trace_model_calls = 0u64;
         let mut trace_tool_calls = 0u64;
-        let mut first_trace_ts: Option<String> = None;
+        let mut first_trace_dt: Option<chrono::DateTime<chrono::Utc>> = None;
+        let mut run_tool_calls_map: std::collections::HashMap<String, (u64, u64)> =
+            std::collections::HashMap::new();
 
         let trace_path = runs_dir.join(rid).join("trace.jsonl");
         if let Ok(trace_raw) = std::fs::read_to_string(&trace_path) {
@@ -14683,7 +15785,7 @@ pub fn compute_application_usage_statistics(
                 let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) else {
                     continue;
                 };
-                if first_trace_ts.is_none() {
+                if first_trace_dt.is_none() {
                     if let Some(ts_str) = ev
                         .get("ts")
                         .or_else(|| ev.get("timestamp"))
@@ -14694,8 +15796,8 @@ pub fn compute_application_usage_statistics(
                                 .or_else(|| v.as_i64().map(|n| n.to_string()))
                         })
                     {
-                        if extract_utc_date_from_timestamp(&ts_str).is_some() {
-                            first_trace_ts = Some(ts_str);
+                        if let Some(parsed_dt) = parse_utc_datetime_from_timestamp(&ts_str) {
+                            first_trace_dt = Some(parsed_dt);
                         }
                     }
                 }
@@ -14708,14 +15810,10 @@ pub fn compute_application_usage_statistics(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or("unknown");
-                    let t_entry = tool_map.entry(tool_id.to_string()).or_insert_with(|| {
-                        ToolUsageBreakdownRow {
-                            tool_id: tool_id.to_string(),
-                            call_count: 0,
-                            success_count: 0,
-                        }
-                    });
-                    t_entry.call_count = t_entry.call_count.saturating_add(1);
+                    let entry = run_tool_calls_map
+                        .entry(tool_id.to_string())
+                        .or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(1);
                 } else if kind == "tool_result" {
                     let tool_id = ev
                         .pointer("/payload/tool_id")
@@ -14730,91 +15828,329 @@ pub fn compute_application_usage_statistics(
                         None => !has_error,
                     };
                     if is_success {
-                        let t_entry = tool_map.entry(tool_id.to_string()).or_insert_with(|| {
-                            ToolUsageBreakdownRow {
-                                tool_id: tool_id.to_string(),
-                                call_count: 0,
-                                success_count: 0,
-                            }
-                        });
-                        t_entry.success_count = t_entry.success_count.saturating_add(1);
+                        let entry = run_tool_calls_map
+                            .entry(tool_id.to_string())
+                            .or_insert((0, 0));
+                        entry.1 = entry.1.saturating_add(1);
                     }
                 } else if kind == "model_reply" {
                     trace_model_calls = trace_model_calls.saturating_add(1);
                     if let Some(u) = ev.pointer("/payload/usage") {
-                        trace_prompt = trace_prompt
-                            .saturating_add(u.get("prompt").and_then(|v| v.as_u64()).unwrap_or(0));
+                        trace_prompt = trace_prompt.saturating_add(
+                            u.get("prompt")
+                                .or_else(|| u.get("input_tokens"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                        );
                         trace_completion = trace_completion.saturating_add(
-                            u.get("completion").and_then(|v| v.as_u64()).unwrap_or(0),
+                            u.get("completion")
+                                .or_else(|| u.get("output_tokens"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
                         );
                         trace_reasoning = trace_reasoning.saturating_add(
-                            u.get("reasoning").and_then(|v| v.as_u64()).unwrap_or(0),
+                            u.get("reasoning")
+                                .or_else(|| u.get("reasoning_tokens"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
                         );
-                        trace_cached = trace_cached
-                            .saturating_add(u.get("cached").and_then(|v| v.as_u64()).unwrap_or(0));
+                        trace_cached = trace_cached.saturating_add(
+                            u.get("cached")
+                                .or_else(|| u.get("cache_read"))
+                                .or_else(|| u.get("cached_input_tokens"))
+                                .or_else(|| u.get("cache_read_input_tokens"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                        );
+                        trace_cache_creation = trace_cache_creation.saturating_add(
+                            u.get("cache_creation")
+                                .or_else(|| u.get("cache_creation_input_tokens"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                        );
                     }
                 }
             }
         }
 
-        let run_prompt = trace_prompt.max(rinfo.db_prompt);
-        let run_completion = trace_completion.max(rinfo.db_completion);
-        let run_model_calls = if trace_model_calls > 0 {
+        let run_tools: Vec<(String, u64, u64)> = run_tool_calls_map
+            .into_iter()
+            .map(|(tid, (calls, ok))| (tid, calls, ok))
+            .collect();
+
+        let run_dt = started_dt.or(first_trace_dt);
+        if !timestamp_in_usage_window(run_dt, window, today_utc) {
+            continue;
+        }
+        if let Some(dt) = run_dt {
+            let d = dt.date_naive();
+            earliest_date = Some(earliest_date.map_or(d, |cur| cur.min(d)));
+        }
+
+        let raw_prompt = trace_prompt.max(rinfo.db_prompt);
+        let raw_completion = trace_completion.max(rinfo.db_completion);
+        let raw_reasoning = trace_reasoning.max(rinfo.db_reasoning);
+        let raw_cached = trace_cached.max(rinfo.db_cached);
+        let raw_cache_creation = trace_cache_creation.max(rinfo.db_cache_creation);
+
+        let tokens = decompose_five_way_tokens(
+            &route,
+            raw_prompt,
+            raw_cached,
+            raw_cache_creation,
+            raw_completion,
+            raw_reasoning,
+        );
+
+        let model_calls = if trace_model_calls > 0 {
             trace_model_calls
-        } else if run_prompt > 0 || run_completion > 0 {
+        } else if tokens.total > 0 {
             1
         } else {
             0
         };
 
-        tool_call_count = tool_call_count.saturating_add(trace_tool_calls);
-        total_prompt = total_prompt.saturating_add(run_prompt);
-        total_completion = total_completion.saturating_add(run_completion);
-        total_reasoning = total_reasoning.saturating_add(trace_reasoning);
-        total_cached = total_cached.saturating_add(trace_cached);
+        let resolved_session_id = if !rinfo.session_id.trim().is_empty() {
+            rinfo.session_id.trim().to_string()
+        } else {
+            run_to_session_fallback
+                .get(rid)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let timestamp_iso = run_dt
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|| rinfo.started_at.clone());
 
-        if let Some(day_key) = extract_utc_date_from_timestamp(&rinfo.started_at).or_else(|| {
-            first_trace_ts
-                .as_deref()
-                .and_then(extract_utc_date_from_timestamp)
-        }) {
-            if let Some(day_point) = daily_map.get_mut(&day_key) {
+        parsed_runs.push(ParsedRun {
+            session_id: resolved_session_id,
+            status: rinfo.status.clone(),
+            route,
+            channel_id,
+            model_id,
+            is_local,
+            dt: run_dt,
+            timestamp_iso,
+            tokens,
+            model_calls,
+            tool_calls: trace_tool_calls,
+            tools: run_tools,
+        });
+    }
+
+    let mut filtered_tasks: Vec<(UsageTaskSeed, Option<chrono::DateTime<chrono::Utc>>)> =
+        Vec::new();
+    let mut seen_task_ids = std::collections::HashSet::new();
+    for t in task_seeds {
+        if !seen_task_ids.insert(t.task_id.clone()) {
+            continue;
+        }
+        let dt = t
+            .timestamp_raw
+            .as_deref()
+            .and_then(parse_utc_datetime_from_timestamp);
+        if !timestamp_in_usage_window(dt, window, today_utc) {
+            continue;
+        }
+        if let Some(resolved_dt) = dt {
+            let d = resolved_dt.date_naive();
+            earliest_date = Some(earliest_date.map_or(d, |cur| cur.min(d)));
+        }
+        filtered_tasks.push((t, dt));
+    }
+
+    let (granularity, mut daily_map) =
+        build_usage_bucket_scaffold(window, today_utc, earliest_date);
+
+    let mut run_count = 0u64;
+    let mut completed_run_count = 0u64;
+    let mut tool_call_count = 0u64;
+    let mut total_prompt = 0u64;
+    let mut total_input_new = 0u64;
+    let mut total_completion = 0u64;
+    let mut total_reasoning = 0u64;
+    let mut total_cached = 0u64;
+    let mut total_cache_creation = 0u64;
+
+    let mut route_map: std::collections::BTreeMap<String, ModelUsageBreakdownRow> =
+        std::collections::BTreeMap::new();
+    let mut tool_map: std::collections::HashMap<String, ToolUsageBreakdownRow> =
+        std::collections::HashMap::new();
+
+    #[derive(Default)]
+    struct SessionUsageAccum {
+        run_count: u64,
+        prompt_total: u64,
+        input_new: u64,
+        cached: u64,
+        cache_creation: u64,
+        completion: u64,
+        reasoning: u64,
+        total_tokens: u64,
+        model_tokens: std::collections::BTreeMap<String, u64>,
+        latest_ts: String,
+    }
+    let mut session_accum_map: std::collections::HashMap<String, SessionUsageAccum> =
+        std::collections::HashMap::new();
+    let mut active_visible_sessions: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    for run in parsed_runs {
+        run_count = run_count.saturating_add(1);
+        if run.status == "completed" {
+            completed_run_count = completed_run_count.saturating_add(1);
+        }
+        tool_call_count = tool_call_count.saturating_add(run.tool_calls);
+        total_prompt = total_prompt.saturating_add(run.tokens.prompt_total);
+        total_input_new = total_input_new.saturating_add(run.tokens.input_new);
+        total_completion = total_completion.saturating_add(run.tokens.output);
+        total_reasoning = total_reasoning.saturating_add(run.tokens.reasoning);
+        total_cached = total_cached.saturating_add(run.tokens.cache_read);
+        total_cache_creation = total_cache_creation.saturating_add(run.tokens.cache_creation);
+
+        for (tid, calls, ok) in run.tools {
+            let t_entry = tool_map
+                .entry(tid.clone())
+                .or_insert_with(|| ToolUsageBreakdownRow {
+                    tool_id: tid,
+                    call_count: 0,
+                    success_count: 0,
+                });
+            t_entry.call_count = t_entry.call_count.saturating_add(calls);
+            t_entry.success_count = t_entry.success_count.saturating_add(ok);
+        }
+
+        if let Some(dt) = run.dt {
+            let key = format_bucket_key(dt, granularity);
+            if let Some(day_point) = daily_map.get_mut(&key) {
                 day_point.runs = day_point.runs.saturating_add(1);
-                day_point.prompt_tokens = day_point.prompt_tokens.saturating_add(run_prompt);
-                day_point.completion_tokens =
-                    day_point.completion_tokens.saturating_add(run_completion);
-                day_point.reasoning_tokens =
-                    day_point.reasoning_tokens.saturating_add(trace_reasoning);
+                day_point.prompt_tokens = day_point
+                    .prompt_tokens
+                    .saturating_add(run.tokens.prompt_total);
+                day_point.input_new_tokens = day_point
+                    .input_new_tokens
+                    .saturating_add(run.tokens.input_new);
+                day_point.cached_tokens = day_point
+                    .cached_tokens
+                    .saturating_add(run.tokens.cache_read);
+                day_point.cache_creation_tokens = day_point
+                    .cache_creation_tokens
+                    .saturating_add(run.tokens.cache_creation);
+                day_point.completion_tokens = day_point
+                    .completion_tokens
+                    .saturating_add(run.tokens.output);
+                day_point.reasoning_tokens = day_point
+                    .reasoning_tokens
+                    .saturating_add(run.tokens.reasoning);
             }
         }
 
         let row = route_map
-            .entry(route.clone())
+            .entry(run.route.clone())
             .or_insert_with(|| ModelUsageBreakdownRow {
-                route: route.clone(),
-                channel_id,
-                model_id,
+                route: run.route.clone(),
+                channel_id: run.channel_id.clone(),
+                model_id: run.model_id.clone(),
+                is_local: run.is_local,
                 run_count: 0,
                 model_calls: 0,
                 tool_calls: 0,
                 prompt_tokens: 0,
+                input_new_tokens: 0,
                 completion_tokens: 0,
                 reasoning_tokens: 0,
                 cached_tokens: 0,
+                cache_creation_tokens: 0,
                 total_tokens: 0,
             });
+        row.is_local |= run.is_local;
         row.run_count = row.run_count.saturating_add(1);
-        row.model_calls = row.model_calls.saturating_add(run_model_calls);
-        row.tool_calls = row.tool_calls.saturating_add(trace_tool_calls);
-        row.prompt_tokens = row.prompt_tokens.saturating_add(run_prompt);
-        row.completion_tokens = row.completion_tokens.saturating_add(run_completion);
-        row.reasoning_tokens = row.reasoning_tokens.saturating_add(trace_reasoning);
-        row.cached_tokens = row.cached_tokens.saturating_add(trace_cached);
-        row.total_tokens = row
-            .prompt_tokens
-            .saturating_add(row.completion_tokens)
-            .saturating_add(row.reasoning_tokens);
+        row.model_calls = row.model_calls.saturating_add(run.model_calls);
+        row.tool_calls = row.tool_calls.saturating_add(run.tool_calls);
+        row.prompt_tokens = row.prompt_tokens.saturating_add(run.tokens.prompt_total);
+        row.input_new_tokens = row.input_new_tokens.saturating_add(run.tokens.input_new);
+        row.completion_tokens = row.completion_tokens.saturating_add(run.tokens.output);
+        row.reasoning_tokens = row.reasoning_tokens.saturating_add(run.tokens.reasoning);
+        row.cached_tokens = row.cached_tokens.saturating_add(run.tokens.cache_read);
+        row.cache_creation_tokens = row
+            .cache_creation_tokens
+            .saturating_add(run.tokens.cache_creation);
+        row.total_tokens = row.total_tokens.saturating_add(run.tokens.total);
+
+        if !run.session_id.is_empty() {
+            let is_ephemeral = session_meta_map
+                .get(&run.session_id)
+                .is_some_and(|m| m.ephemeral);
+            if !is_ephemeral {
+                active_visible_sessions.insert(run.session_id.clone());
+                let s_acc = session_accum_map.entry(run.session_id).or_default();
+                s_acc.run_count = s_acc.run_count.saturating_add(1);
+                s_acc.prompt_total = s_acc.prompt_total.saturating_add(run.tokens.prompt_total);
+                s_acc.input_new = s_acc.input_new.saturating_add(run.tokens.input_new);
+                s_acc.cached = s_acc.cached.saturating_add(run.tokens.cache_read);
+                s_acc.cache_creation = s_acc
+                    .cache_creation
+                    .saturating_add(run.tokens.cache_creation);
+                s_acc.completion = s_acc.completion.saturating_add(run.tokens.output);
+                s_acc.reasoning = s_acc.reasoning.saturating_add(run.tokens.reasoning);
+                s_acc.total_tokens = s_acc.total_tokens.saturating_add(run.tokens.total);
+                let model_entry = s_acc.model_tokens.entry(run.route).or_insert(0);
+                *model_entry = model_entry.saturating_add(run.tokens.total);
+                if run.timestamp_iso > s_acc.latest_ts {
+                    s_acc.latest_ts = run.timestamp_iso;
+                }
+            }
+        }
     }
+
+    let mut top_sessions: Vec<TopSessionUsageRow> = session_accum_map
+        .into_iter()
+        .filter(|(_, acc)| acc.total_tokens > 0)
+        .map(|(sid, acc)| {
+            let meta = session_meta_map.get(&sid);
+            let title = meta
+                .map(|m| m.title.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| sid.clone());
+            let updated_at = if !acc.latest_ts.is_empty() {
+                acc.latest_ts
+            } else {
+                meta.map(|m| m.updated_at.clone()).unwrap_or_default()
+            };
+            let dominant_model = acc
+                .model_tokens
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(route, _)| route)
+                .unwrap_or_else(|| "default/auto".to_string());
+            let cache_hit_ratio = if acc.prompt_total > 0 {
+                (acc.cached as f64 / acc.prompt_total as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            TopSessionUsageRow {
+                session_id: sid,
+                title,
+                model: dominant_model,
+                run_count: acc.run_count,
+                total_tokens: acc.total_tokens,
+                input_new_tokens: acc.input_new,
+                cached_tokens: acc.cached,
+                cache_creation_tokens: acc.cache_creation,
+                completion_tokens: acc.completion,
+                reasoning_tokens: acc.reasoning,
+                cache_hit_ratio,
+                updated_at,
+            }
+        })
+        .collect();
+    top_sessions.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    top_sessions.truncate(5);
 
     let mut tool_breakdown: Vec<ToolUsageBreakdownRow> = tool_map
         .into_values()
@@ -14832,72 +16168,7 @@ pub fn compute_application_usage_statistics(
     });
     tool_breakdown.truncate(15);
 
-    struct TaskStatAccum {
-        status: insar_core::TaskLifecycleStatus,
-        bytes: u64,
-        selected_count: usize,
-        provider_id: String,
-        date_str: Option<String>,
-    }
-
-    let mut task_map: std::collections::HashMap<String, TaskStatAccum> =
-        std::collections::HashMap::new();
-    if let Ok(overview) = state.task_overview() {
-        for t in overview.queue {
-            let bytes = t
-                .transferred_bytes
-                .max(t.terminal_bytes.saturating_add(t.active_bytes));
-            let date_str = extract_utc_date_from_timestamp(&t.updated_at)
-                .or_else(|| extract_utc_date_from_timestamp(&t.created_at));
-            task_map.insert(
-                t.task_id,
-                TaskStatAccum {
-                    status: t.status,
-                    bytes,
-                    selected_count: t.selected_count as usize,
-                    provider_id: t.provider_id,
-                    date_str,
-                },
-            );
-        }
-        for item in overview.history_page.items {
-            let bytes = item
-                .transferred_bytes
-                .max(item.terminal_bytes.saturating_add(item.active_bytes));
-            let date_str = extract_utc_date_from_timestamp(&item.updated_at)
-                .or_else(|| extract_utc_date_from_timestamp(&item.created_at));
-            task_map.entry(item.task_id).or_insert(TaskStatAccum {
-                status: item.status,
-                bytes,
-                selected_count: item.selected_count as usize,
-                provider_id: item.provider_id,
-                date_str,
-            });
-        }
-    }
-    if let Ok(history) = state.task_history_page(&StoreTaskHistoryPageRequest {
-        page_size: 200,
-        after_archived_at_epoch_ms: None,
-        after_task_id: None,
-    }) {
-        for item in history.items {
-            let t = item.task;
-            let bytes = t
-                .transferred_bytes
-                .max(t.terminal_bytes.saturating_add(t.active_bytes));
-            let date_str = extract_utc_date_from_timestamp(&t.updated_at)
-                .or_else(|| extract_utc_date_from_timestamp(&t.created_at));
-            task_map.entry(t.task_id).or_insert(TaskStatAccum {
-                status: t.status,
-                bytes,
-                selected_count: t.selected_count,
-                provider_id: t.provider_id,
-                date_str,
-            });
-        }
-    }
-
-    let download_total_tasks = task_map.len();
+    let download_total_tasks = filtered_tasks.len();
     let mut download_completed_tasks = 0usize;
     let mut download_active_tasks = 0usize;
     let mut download_failed_tasks = 0usize;
@@ -14906,7 +16177,7 @@ pub fn compute_application_usage_statistics(
     let mut provider_map: std::collections::HashMap<String, ProviderDownloadBreakdownRow> =
         std::collections::HashMap::new();
 
-    for t in task_map.values() {
+    for (t, dt) in &filtered_tasks {
         match t.status {
             insar_core::TaskLifecycleStatus::Completed => {
                 download_completed_tasks += 1;
@@ -14923,8 +16194,9 @@ pub fn compute_application_usage_statistics(
         }
         download_transferred_bytes = download_transferred_bytes.saturating_add(t.bytes);
         download_selected_items = download_selected_items.saturating_add(t.selected_count);
-        if let Some(ref day_key) = t.date_str {
-            if let Some(day_point) = daily_map.get_mut(day_key) {
+        if let Some(resolved_dt) = dt {
+            let key = format_bucket_key(*resolved_dt, granularity);
+            if let Some(day_point) = daily_map.get_mut(&key) {
                 day_point.download_bytes = day_point.download_bytes.saturating_add(t.bytes);
             }
         }
@@ -14950,6 +16222,212 @@ pub fn compute_application_usage_statistics(
             .then_with(|| b.task_count.cmp(&a.task_count))
             .then_with(|| a.source_id.cmp(&b.source_id))
     });
+
+    let session_count = if window == UsageTimeWindow::All {
+        visible_session_count
+    } else {
+        for (sid, meta) in &session_meta_map {
+            if meta.ephemeral {
+                continue;
+            }
+            let updated_dt = parse_utc_datetime_from_timestamp(&meta.updated_at);
+            if timestamp_in_usage_window(updated_dt, window, today_utc) {
+                active_visible_sessions.insert(sid.clone());
+            }
+        }
+        active_visible_sessions.len()
+    };
+
+    let total_tokens = total_prompt
+        .saturating_add(total_completion)
+        .saturating_add(total_reasoning);
+
+    ApplicationUsageStatisticsResponse {
+        ok: true,
+        collected_at: now_utc.to_rfc3339(),
+        data_root: data_root.to_string_lossy().to_string(),
+        time_window: window,
+        sqlite_size_bytes,
+        disk_free_bytes,
+        workspace_count,
+        session_count,
+        run_count,
+        completed_run_count,
+        tool_call_count,
+        prompt_tokens: total_prompt,
+        input_new_tokens: total_input_new,
+        completion_tokens: total_completion,
+        reasoning_tokens: total_reasoning,
+        cached_tokens: total_cached,
+        cache_creation_tokens: total_cache_creation,
+        total_tokens,
+        model_breakdown: route_map.into_values().collect(),
+        download_total_tasks,
+        download_completed_tasks,
+        download_active_tasks,
+        download_failed_tasks,
+        download_transferred_bytes,
+        download_selected_items,
+        installed_plugins_count,
+        custom_skills_count,
+        daily_series: daily_map.into_values().collect(),
+        tool_breakdown,
+        provider_download_breakdown,
+        top_sessions,
+        gee_quota_status,
+    }
+}
+
+pub fn compute_application_usage_statistics(
+    state: &ApplicationServiceState,
+) -> Result<ApplicationUsageStatisticsResponse, String> {
+    compute_application_usage_statistics_for_window(state, UsageTimeWindow::All)
+}
+
+pub fn compute_application_usage_statistics_for_window(
+    state: &ApplicationServiceState,
+    window: UsageTimeWindow,
+) -> Result<ApplicationUsageStatisticsResponse, String> {
+    let data_root = resolve_app_data_dir(state);
+    let mut sqlite_candidates = Vec::with_capacity(5);
+    if let Some(configured_store) = state.service.store_path() {
+        sqlite_candidates.push(configured_store.to_path_buf());
+    }
+    sqlite_candidates.push(data_root.join("tasks.sqlite3"));
+    sqlite_candidates.push(data_root.join("store.sqlite"));
+    sqlite_candidates.push(resolve_existing_store_path());
+    sqlite_candidates.push(data_root.join("insar.sqlite"));
+    let sqlite_size_bytes = sqlite_candidates
+        .iter()
+        .find_map(|p| sqlite_bundle_size_bytes(p))
+        .unwrap_or(0);
+    let disk_free_bytes = {
+        use insar_download::disk_guard::{FreeSpaceProbe, SystemFreeSpaceProbe};
+        SystemFreeSpaceProbe
+            .volume_space(&data_root)
+            .map(|space| space.free_bytes)
+    };
+
+    let sessions_dir = data_root.join("agent").join("sessions");
+    let mut session_ids = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("session.json").is_file() {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    session_ids.push(name.to_string());
+                }
+            } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    session_ids.push(stem.to_string());
+                }
+            }
+        }
+    }
+
+    let mut db_run_seeds = Vec::new();
+    if let Ok(Ok(db_runs)) = state.agent_application().with_task_store(|store| {
+        let mut rows = Vec::new();
+        for sid in &session_ids {
+            if let Ok(rids) = store.agent_session_run_ids(sid) {
+                for rid in rids {
+                    if let Ok(Some(row)) = store.agent_run(&rid) {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        Ok::<_, String>(rows)
+    }) {
+        for row in db_runs {
+            db_run_seeds.push(UsageRunSeed {
+                run_id: row.run_id,
+                session_id: row.session_id,
+                status: row.status,
+                model_route: row
+                    .model_route
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "default/auto".to_string()),
+                started_at: row.started_at,
+                db_prompt: row.usage_prompt.unwrap_or(0),
+                db_completion: row.usage_completion.unwrap_or(0),
+                db_cached: 0,
+                db_cache_creation: 0,
+                db_reasoning: 0,
+            });
+        }
+    }
+
+    let mut task_seeds = Vec::new();
+    if let Ok(overview) = state.task_overview() {
+        for t in overview.queue {
+            let bytes = t
+                .transferred_bytes
+                .max(t.terminal_bytes.saturating_add(t.active_bytes));
+            let timestamp_raw = if !t.updated_at.trim().is_empty() {
+                Some(t.updated_at)
+            } else if !t.created_at.trim().is_empty() {
+                Some(t.created_at)
+            } else {
+                None
+            };
+            task_seeds.push(UsageTaskSeed {
+                task_id: t.task_id,
+                status: t.status,
+                bytes,
+                selected_count: t.selected_count as usize,
+                provider_id: t.provider_id,
+                timestamp_raw,
+            });
+        }
+        for item in overview.history_page.items {
+            let bytes = item
+                .transferred_bytes
+                .max(item.terminal_bytes.saturating_add(item.active_bytes));
+            let timestamp_raw = if !item.updated_at.trim().is_empty() {
+                Some(item.updated_at)
+            } else if !item.created_at.trim().is_empty() {
+                Some(item.created_at)
+            } else {
+                None
+            };
+            task_seeds.push(UsageTaskSeed {
+                task_id: item.task_id,
+                status: item.status,
+                bytes,
+                selected_count: item.selected_count as usize,
+                provider_id: item.provider_id,
+                timestamp_raw,
+            });
+        }
+    }
+    if let Ok(history) = state.task_history_page(&StoreTaskHistoryPageRequest {
+        page_size: 200,
+        after_archived_at_epoch_ms: None,
+        after_task_id: None,
+    }) {
+        for item in history.items {
+            let t = item.task;
+            let bytes = t
+                .transferred_bytes
+                .max(t.terminal_bytes.saturating_add(t.active_bytes));
+            let timestamp_raw = if !t.updated_at.trim().is_empty() {
+                Some(t.updated_at)
+            } else if !t.created_at.trim().is_empty() {
+                Some(t.created_at)
+            } else {
+                None
+            };
+            task_seeds.push(UsageTaskSeed {
+                task_id: t.task_id,
+                status: t.status,
+                bytes,
+                selected_count: t.selected_count,
+                provider_id: t.provider_id,
+                timestamp_raw,
+            });
+        }
+    }
 
     let gee_raw = crate::gee_cloud_suite::gee_account_status(&data_root);
     let gee_quota_status = Some(GeeQuotaStatusSummary {
@@ -14984,40 +16462,18 @@ pub fn compute_application_usage_statistics(
         .map(|s| s.custom_skills.len())
         .unwrap_or(0);
 
-    let total_tokens = total_prompt
-        .saturating_add(total_completion)
-        .saturating_add(total_reasoning);
-
-    Ok(ApplicationUsageStatisticsResponse {
-        ok: true,
-        collected_at: now_iso_timestamp(),
-        data_root: data_root.to_string_lossy().to_string(),
+    Ok(compute_application_usage_statistics_from_inputs(
+        &data_root,
+        chrono::Utc::now(),
+        window,
         sqlite_size_bytes,
         disk_free_bytes,
-        workspace_count,
-        session_count,
-        run_count,
-        completed_run_count,
-        tool_call_count,
-        prompt_tokens: total_prompt,
-        completion_tokens: total_completion,
-        reasoning_tokens: total_reasoning,
-        cached_tokens: total_cached,
-        total_tokens,
-        model_breakdown: route_map.into_values().collect(),
-        download_total_tasks,
-        download_completed_tasks,
-        download_active_tasks,
-        download_failed_tasks,
-        download_transferred_bytes,
-        download_selected_items,
+        db_run_seeds,
+        task_seeds,
         installed_plugins_count,
         custom_skills_count,
-        daily_series: daily_map.into_values().collect(),
-        tool_breakdown,
-        provider_download_breakdown,
         gee_quota_status,
-    })
+    ))
 }
 
 // ============================================================================
@@ -16423,6 +17879,321 @@ mod extension_hub_and_component_install_tests {
         );
 
         let _ = server.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    static CANCEL_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn cancel_runtime_component_install_aborts_stalled_download_and_cleans_part_files() {
+        use std::io::{Read, Write};
+
+        let _test_lock = CANCEL_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "eostage-cancel-download-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let runtime_dir = root.join("runtime");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        // 1. Deterministic, sandbox-safe async task abort + open `.part` handle drop + cleanup.
+        let direct_part = runtime_dir.join(".download-direct-stalled.part");
+        let dropped_handle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (direct_started_tx, direct_started_rx) = std::sync::mpsc::channel::<()>();
+        let direct_part_clone = direct_part.clone();
+        let dropped_clone = std::sync::Arc::clone(&dropped_handle);
+        let direct_thread = std::thread::spawn(move || {
+            struct DropProbe {
+                _file: std::fs::File,
+                dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl Drop for DropProbe {
+                fn drop(&mut self) {
+                    self.dropped
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let guard = RuntimeComponentInstallCancelGuard::register("vertical-grid-egm96");
+            let (_tx, rx) = std::sync::mpsc::channel::<Result<Option<Vec<u8>>, String>>();
+            let task_part = direct_part_clone.clone();
+            let handle = tauri::async_runtime::spawn(async move {
+                let mut file = std::fs::File::create(&task_part).unwrap();
+                let _ = file.write_all(b"PK\x03\x04partial-stream-bytes");
+                let _ = file.flush();
+                let _probe = DropProbe {
+                    _file: file,
+                    dropped: dropped_clone,
+                };
+                let _ = direct_started_tx.send(());
+                // Stall forever until aborted by cancellation.
+                std::future::pending::<()>().await;
+            });
+            await_cancellable_download_task(
+                handle,
+                rx,
+                Some(guard.flag().as_ref()),
+                Some(&direct_part_clone),
+            )
+        });
+        direct_started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("stalled async writer should open .part file");
+        assert!(
+            direct_part.is_file(),
+            ".part file should exist before cancel"
+        );
+
+        let direct_cancel_started = std::time::Instant::now();
+        let direct_cancel_res = cancel_runtime_component_install(Some("vertical-grid-egm96"));
+        assert!(direct_cancel_res.ok);
+        assert!(direct_cancel_res.cancelled);
+        assert!(direct_cancel_res.cancelled_count >= 1);
+        let direct_err = direct_thread
+            .join()
+            .expect("direct cancel thread should join")
+            .unwrap_err();
+        assert!(
+            direct_cancel_started.elapsed() < std::time::Duration::from_secs(1),
+            "direct cancellation must react within 1s"
+        );
+        assert!(
+            direct_err.starts_with(E_COMPONENT_INSTALL_CANCELLED),
+            "expected {E_COMPONENT_INSTALL_CANCELLED}, got: {direct_err}"
+        );
+        assert!(
+            dropped_handle.load(std::sync::atomic::Ordering::SeqCst),
+            "aborted async task must drop its .part file handle before returning"
+        );
+        assert!(
+            !direct_part.exists(),
+            ".part file must be removed immediately after handle drop"
+        );
+
+        // 2. End-to-end real loopback HTTP stalled download (when loopback bind is permitted).
+        if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") {
+            let addr = listener.local_addr().unwrap();
+            let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+            let server_thread = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\n\r\n";
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(b"PK\x03\x04partial-stream-bytes");
+                    let _ = stream.flush();
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+            });
+
+            let url = format!("http://127.0.0.1:{}/component.zip", addr.port());
+            let runtime_dir_clone = runtime_dir.clone();
+            let install_thread = std::thread::spawn(move || {
+                let guard = RuntimeComponentInstallCancelGuard::register("vertical-grid-egm96");
+                let dummy_client = build_hub_http_client(true, 5, 30, "TEST_HTTP").unwrap();
+                read_https_component_candidate_cancellable(
+                    &dummy_client,
+                    &url,
+                    true,
+                    None,
+                    Some(guard.flag()),
+                    Some(&runtime_dir_clone),
+                )
+            });
+
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("stalled HTTP server should send first chunk");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+
+            let cancel_started = std::time::Instant::now();
+            let cancel_res = cancel_runtime_component_install(Some("vertical-grid-egm96"));
+            assert!(cancel_res.ok);
+            assert!(cancel_res.cancelled);
+            assert!(cancel_res.cancelled_count >= 1);
+
+            let install_err = install_thread
+                .join()
+                .expect("install thread should join")
+                .unwrap_err();
+            let elapsed = cancel_started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(1),
+                "cancellation must react within 1s, took {:?}",
+                elapsed
+            );
+            assert!(
+                install_err.starts_with(E_COMPONENT_INSTALL_CANCELLED),
+                "expected {E_COMPONENT_INSTALL_CANCELLED}, got: {install_err}"
+            );
+
+            let leftovers: Vec<_> = std::fs::read_dir(&runtime_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|name| name.ends_with(".part") || name.starts_with(".staging-"))
+                .collect();
+            let _ = release_tx.send(());
+            let _ = server_thread.join();
+            assert!(
+                leftovers.is_empty(),
+                "expected partial/staging files to be cleaned up, found: {:?}",
+                leftovers
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_runtime_component_install_token_scoping_and_idle_noop() {
+        let _test_lock = CANCEL_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let idle = cancel_runtime_component_install(Some("non-existent-component"));
+        assert!(idle.ok);
+        assert!(!idle.cancelled);
+        assert_eq!(idle.cancelled_count, 0);
+
+        let guard_a = RuntimeComponentInstallCancelGuard::register("vertical-grid-egm96");
+        let guard_b = RuntimeComponentInstallCancelGuard::register("vertical-grid-egm2008");
+
+        let only_a = cancel_runtime_component_install(Some("vertical-grid-egm96"));
+        assert!(only_a.ok);
+        assert!(only_a.cancelled);
+        assert!(guard_a.check().is_err());
+        assert!(guard_b.check().is_ok());
+
+        let all = cancel_runtime_component_install(None);
+        assert!(all.ok);
+        assert!(all.cancelled);
+        assert!(guard_b.check().is_err());
+    }
+
+    #[test]
+    fn cancel_runtime_component_install_preregistered_guard_and_generation_isolation() {
+        let _test_lock = CANCEL_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "eostage-cancel-prereg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Simulate rapid cancel arriving right after command registration,
+        // before the blocking worker even starts.
+        let guard_first = RuntimeComponentInstallCancelGuard::register("vertical-grid-egm96");
+        let cancel_res = cancel_runtime_component_install(Some("vertical-grid-egm96"));
+        assert!(cancel_res.ok);
+        assert!(cancel_res.cancelled);
+
+        let req = RuntimeComponentInstallRequest {
+            component_id: "vertical-grid-egm96".to_string(),
+            source: "https://example.invalid/never-fetched.tif".to_string(),
+            expected_sha256: None,
+        };
+        let err = install_runtime_component_at_with_probe_and_cancel_guard(
+            &root,
+            &req,
+            guard_first,
+            |_| Ok(()),
+        )
+        .expect_err("pre-cancelled guard must abort before any network/file I/O");
+        assert!(
+            err.starts_with(E_COMPONENT_INSTALL_CANCELLED),
+            "expected {E_COMPONENT_INSTALL_CANCELLED}, got: {err}"
+        );
+
+        // Next install generation for the same component must NOT be poisoned.
+        let guard_next = RuntimeComponentInstallCancelGuard::register("vertical-grid-egm96");
+        assert!(guard_next.check().is_ok());
+        drop(guard_next);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_runtime_component_install_aborts_zip_extraction_and_subprocess_probe() {
+        let _test_lock = CANCEL_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "eostage-cancel-stages-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Build a small valid ZIP in memory and cancel before extraction.
+        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("payload.txt", options).unwrap();
+            use std::io::Write;
+            writer.write_all(b"hello world").unwrap();
+            writer.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let dest = root.join("extract");
+        let zip_err = extract_zip_safely_with_cancel(&zip_bytes, &dest, Some(&flag))
+            .expect_err("cancelled flag must abort zip extraction");
+        assert!(
+            zip_err.starts_with(E_COMPONENT_INSTALL_CANCELLED),
+            "expected {E_COMPONENT_INSTALL_CANCELLED}, got: {zip_err}"
+        );
+        assert!(!dest.join("payload.txt").exists());
+
+        // 2. Verify SubprocessScratchBudget::execute_command_cancellable terminates a slow child promptly.
+        #[cfg(unix)]
+        {
+            let scratch = root.join("probe-scratch");
+            std::fs::create_dir_all(&scratch).unwrap();
+            let probe_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let trigger_flag = std::sync::Arc::clone(&probe_flag);
+            let trigger = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                trigger_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let budget = insar_gis::SubprocessScratchBudget {
+                max_scratch_bytes: 16 * 1024 * 1024,
+                max_scratch_files: 32,
+                timeout: std::time::Duration::from_secs(10),
+                poll_interval: std::time::Duration::from_millis(20),
+            };
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("10");
+            let started = std::time::Instant::now();
+            let err = budget
+                .execute_command_cancellable(&mut cmd, &scratch, Some(&probe_flag))
+                .expect_err("cancelling probe subprocess must abort immediately");
+            let elapsed = started.elapsed();
+            let _ = trigger.join();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "probe cancellation took too long: {:?}",
+                elapsed
+            );
+            assert!(
+                err.to_string().contains(E_COMPONENT_INSTALL_CANCELLED),
+                "expected {E_COMPONENT_INSTALL_CANCELLED}, got: {err}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -17851,17 +19622,525 @@ mod extension_hub_and_component_install_tests {
         assert!(parsed.daily_series.is_empty());
         assert!(parsed.tool_breakdown.is_empty());
         assert!(parsed.provider_download_breakdown.is_empty());
+        assert!(parsed.top_sessions.is_empty());
         assert!(parsed.gee_quota_status.is_none());
+        assert_eq!(parsed.time_window, UsageTimeWindow::All);
+        assert_eq!(parsed.input_new_tokens, 0);
+        assert_eq!(parsed.cache_creation_tokens, 0);
 
         assert_eq!(
             extract_utc_date_from_timestamp("2026-11-14T12:34:56Z").as_deref(),
             Some("2026-11-14")
         );
         assert_eq!(
+            extract_utc_date_from_timestamp("2026-12-29T01:00:00+08:00").as_deref(),
+            Some("2026-12-28")
+        );
+        assert_eq!(
             extract_utc_date_from_timestamp("1763123456000").as_deref(),
             Some("2025-11-14")
         );
+        // Non-ASCII malformed timestamp must never panic on UTF-8 byte boundary
+        assert_eq!(
+            extract_utc_date_from_timestamp("二零二六年十二月二十九日"),
+            None
+        );
+        // Ancient timestamps in All window must clamp to <= 120 monthly buckets
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let ancient = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        let (_, clamped_buckets) =
+            build_usage_bucket_scaffold(UsageTimeWindow::All, today, Some(ancient));
+        assert_eq!(clamped_buckets.len(), 120);
         assert_eq!(format_provider_display_name("asf"), "ASF Sentinel-1 SAR");
+        assert_eq!(
+            UsageTimeWindow::parse_optional(None).unwrap(),
+            UsageTimeWindow::All
+        );
+        assert_eq!(
+            UsageTimeWindow::parse_optional(Some("week")).unwrap(),
+            UsageTimeWindow::Week
+        );
+        assert!(UsageTimeWindow::parse_optional(Some("")).is_err());
+        assert!(UsageTimeWindow::parse_optional(Some("quarter")).is_err());
+    }
+
+    #[test]
+    fn usage_statistics_preserves_cache_creation_five_way_windows_and_top_five_sessions() {
+        let root = temp_test_root("usage-stats-five-way-windows");
+        let sessions_dir = root.join("agent").join("sessions");
+        let runs_dir = root.join("agent").join("runs");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&runs_dir).unwrap();
+
+        let now_utc = chrono::DateTime::parse_from_rfc3339("2026-12-29T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let write_session = |sid: &str, title: &str, updated_at: &str, ephemeral: bool| {
+            let sdir = sessions_dir.join(sid);
+            std::fs::create_dir_all(&sdir).unwrap();
+            let payload = serde_json::json!({
+                "session_id": sid,
+                "title": title,
+                "updated_at": updated_at,
+                "ephemeral": ephemeral,
+            });
+            std::fs::write(sdir.join("session.json"), payload.to_string()).unwrap();
+        };
+
+        let write_run = |rid: &str,
+                         sid: &str,
+                         route: &str,
+                         started_at: &str,
+                         prompt: u64,
+                         cached: u64,
+                         cache_creation: u64,
+                         completion: u64,
+                         reasoning: u64| {
+            let rdir = runs_dir.join(rid);
+            std::fs::create_dir_all(&rdir).unwrap();
+            let run_json = serde_json::json!({
+                "run_id": rid,
+                "session_id": sid,
+                "status": "completed",
+                "started_at": started_at,
+                "model_route": route,
+                "usage_prompt": prompt,
+                "usage_completion": completion,
+            });
+            std::fs::write(rdir.join("run.json"), run_json.to_string()).unwrap();
+            let trace_line = serde_json::json!({
+                "kind": "model_reply",
+                "ts": started_at,
+                "payload": {
+                    "usage": {
+                        "prompt": prompt,
+                        "cached": cached,
+                        "cache_creation": cache_creation,
+                        "completion": completion,
+                        "reasoning": reasoning
+                    }
+                }
+            });
+            std::fs::write(rdir.join("trace.jsonl"), format!("{trace_line}\n")).unwrap();
+        };
+
+        // 6 visible sessions + 1 ephemeral session across day, week, month, year, and older
+        write_session(
+            "s1",
+            "Sentinel-1 Burst Study",
+            "2026-12-29T10:00:00Z",
+            false,
+        );
+        write_session(
+            "s2",
+            "NISAR Subsidence Basin",
+            "2026-12-26T09:00:00Z",
+            false,
+        );
+        write_session("s3", "SWOT River Hydro", "2026-12-10T11:00:00Z", false);
+        write_session("s4", "MintPy Coherence QC", "2026-06-15T08:00:00Z", false);
+        write_session("s5", "DEM Vertical Datum", "2026-03-04T12:00:00Z", false);
+        write_session("s6", "Legacy 2025 Survey", "2025-05-01T12:00:00Z", false);
+        write_session("s_ephem", "Hidden Ephemeral", "2026-12-29T11:00:00Z", true);
+
+        // Today (Anthropic additive input, inclusive output: input_new=400, cached=3600, cache_creation=1000 => prompt_total=5000; visible_output=300, reasoning=200 => total=5500)
+        write_run(
+            "r1",
+            "s1",
+            "anthropic/claude-sonnet-4",
+            "2026-12-29T10:15:00Z",
+            400,
+            3600,
+            1000,
+            500,
+            200,
+        );
+        // Today ephemeral run (OpenAI inclusive: prompt=2000, output=300 incl. reasoning=100 => visible_output=200, total=2300)
+        write_run(
+            "r_ephem",
+            "s_ephem",
+            "openai/gpt-5.2",
+            "2026-12-29T11:30:00Z",
+            2000,
+            500,
+            0,
+            300,
+            100,
+        );
+        // Within week (OpenAI inclusive: prompt=10000, cached=2000, cache_creation=1000 => input_new=7000; output=1000 incl. reasoning=500 => visible_output=500, total=11000)
+        write_run(
+            "r2",
+            "s2",
+            "openai/gpt-5.2",
+            "2026-12-26T09:00:00Z",
+            10000,
+            2000,
+            1000,
+            1000,
+            500,
+        );
+        // Within month (30 days, DeepSeek inclusive: prompt=3000, output=1000 incl. reasoning=500 => visible_output=500, total=4000)
+        write_run(
+            "r3",
+            "s3",
+            "deepseek/deepseek-reasoner",
+            "2026-12-10T11:00:00Z",
+            3000,
+            1000,
+            0,
+            1000,
+            500,
+        );
+        // Within year (Jun 2026, OpenAI inclusive: prompt=20000, output=1500 incl. reasoning=500 => visible_output=1000, total=21500)
+        write_run(
+            "r4",
+            "s4",
+            "openai/gpt-5.2",
+            "2026-06-15T08:00:00Z",
+            20000,
+            10000,
+            0,
+            1500,
+            500,
+        );
+        // Within year (Mar 2026): total=1500
+        write_run(
+            "r5",
+            "s5",
+            "local/ollama-qwen",
+            "2026-03-04T12:00:00Z",
+            1000,
+            0,
+            0,
+            500,
+            0,
+        );
+        // Older than 1 year (May 2025): total=9000
+        write_run(
+            "r6",
+            "s6",
+            "openai/gpt-4o",
+            "2025-05-01T12:00:00Z",
+            8000,
+            2000,
+            0,
+            1000,
+            0,
+        );
+
+        let day_stats = compute_application_usage_statistics_from_inputs(
+            &root,
+            now_utc,
+            UsageTimeWindow::Day,
+            4096,
+            Some(1024),
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+            None,
+        );
+        assert_eq!(day_stats.time_window, UsageTimeWindow::Day);
+        assert_eq!(day_stats.daily_series.len(), 24);
+        assert_eq!(day_stats.run_count, 2);
+        // r1 (input_new=400, cached=3600, cache_creation=1000, visible_output=300, reasoning=200)
+        // + r_ephem (input_new=1500, cached=500, cache_creation=0, visible_output=200, reasoning=100)
+        assert_eq!(day_stats.input_new_tokens, 1900);
+        assert_eq!(day_stats.cached_tokens, 4100);
+        assert_eq!(day_stats.cache_creation_tokens, 1000);
+        assert_eq!(day_stats.prompt_tokens, 7000);
+        assert_eq!(day_stats.completion_tokens, 500);
+        assert_eq!(day_stats.reasoning_tokens, 300);
+        assert_eq!(day_stats.total_tokens, 7800);
+        // Ephemeral session excluded from top_sessions
+        assert_eq!(day_stats.top_sessions.len(), 1);
+        assert_eq!(day_stats.top_sessions[0].session_id, "s1");
+        assert_eq!(day_stats.top_sessions[0].total_tokens, 5500);
+        assert!((day_stats.top_sessions[0].cache_hit_ratio - 0.72).abs() < 1e-6);
+
+        let week_stats = compute_application_usage_statistics_from_inputs(
+            &root,
+            now_utc,
+            UsageTimeWindow::Week,
+            4096,
+            None,
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+            None,
+        );
+        assert_eq!(week_stats.daily_series.len(), 7);
+        assert_eq!(week_stats.run_count, 3);
+        assert_eq!(week_stats.cache_creation_tokens, 2000);
+        // r2 visible_output=500 + reasoning=500 (never double-counted as 1500)
+        assert_eq!(week_stats.completion_tokens, 1000);
+        assert_eq!(week_stats.reasoning_tokens, 800);
+        assert_eq!(week_stats.total_tokens, 18800);
+
+        let month_stats = compute_application_usage_statistics_from_inputs(
+            &root,
+            now_utc,
+            UsageTimeWindow::Month,
+            4096,
+            None,
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+            None,
+        );
+        assert_eq!(month_stats.daily_series.len(), 30);
+        assert_eq!(month_stats.run_count, 4);
+
+        let year_stats = compute_application_usage_statistics_from_inputs(
+            &root,
+            now_utc,
+            UsageTimeWindow::Year,
+            4096,
+            None,
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+            None,
+        );
+        assert_eq!(year_stats.daily_series.len(), 12);
+        assert_eq!(year_stats.run_count, 6);
+
+        let all_stats = compute_application_usage_statistics_from_inputs(
+            &root,
+            now_utc,
+            UsageTimeWindow::All,
+            4096,
+            None,
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+            None,
+        );
+        assert_eq!(all_stats.run_count, 7);
+        assert_eq!(all_stats.session_count, 6);
+        // Top-5 ranking across 6 visible sessions: s4 (21500), s2 (11000), s6 (9000), s1 (5500), s3 (4000); s5 (1500) truncated
+        assert_eq!(all_stats.top_sessions.len(), 5);
+        let ranked_ids: Vec<&str> = all_stats
+            .top_sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(ranked_ids, vec!["s4", "s2", "s6", "s1", "s3"]);
+        assert_eq!(all_stats.top_sessions[0].title, "MintPy Coherence QC");
+        assert_eq!(all_stats.top_sessions[0].model, "openai/gpt-5.2");
+        assert_eq!(all_stats.top_sessions[0].total_tokens, 21500);
+        assert!((all_stats.top_sessions[0].cache_hit_ratio - 0.5).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_statistics_reasoning_decomposition_and_out_of_window_trace_short_circuit() {
+        // 1. OpenAI Responses inclusive: output=1000 includes reasoning=500 -> visible_output=500
+        let responses = decompose_five_way_tokens("responses/gpt-5.2", 10000, 2000, 0, 1000, 500);
+        assert_eq!(responses.input_new, 8000);
+        assert_eq!(responses.output, 500);
+        assert_eq!(responses.reasoning, 500);
+        assert_eq!(responses.total, 11000);
+
+        // 2. OpenAI ChatCompletions 100%-reasoning (output == reasoning == 400 -> visible_output=0)
+        let chat_all_reason =
+            decompose_five_way_tokens("chat_completions/o4-mini", 2000, 0, 0, 400, 400);
+        assert_eq!(chat_all_reason.output, 0);
+        assert_eq!(chat_all_reason.reasoning, 400);
+        assert_eq!(chat_all_reason.total, 2400);
+
+        // 3. DeepSeek inclusive: output=800 includes reasoning=600 -> visible_output=200
+        let deepseek =
+            decompose_five_way_tokens("deepseek/deepseek-reasoner", 3000, 1000, 0, 800, 600);
+        assert_eq!(deepseek.output, 200);
+        assert_eq!(deepseek.reasoning, 600);
+        assert_eq!(deepseek.total, 3800);
+
+        // 4. Google Gemini additive: candidates=400 and thoughts=300 are additive -> total=prompt+700
+        let gemini =
+            decompose_five_way_tokens("google_gemini/gemini-2.5-flash", 2000, 500, 0, 400, 300);
+        assert_eq!(gemini.input_new, 1500);
+        assert_eq!(gemini.output, 400);
+        assert_eq!(gemini.reasoning, 300);
+        assert_eq!(gemini.total, 2700);
+
+        // 5. Out-of-window started_at short-circuits before reading trace.jsonl
+        let root = temp_test_root("usage-stats-trace-short-circuit");
+        let rdir_old = root.join("agent").join("runs").join("run_old");
+        std::fs::create_dir_all(&rdir_old).unwrap();
+        std::fs::write(
+            rdir_old.join("run.json"),
+            serde_json::json!({
+                "run_id": "run_old",
+                "session_id": "s_old",
+                "status": "completed",
+                "started_at": "2025-01-01T10:00:00Z",
+                "model_route": "responses/gpt-5.2",
+                "usage_prompt": 5000,
+                "usage_completion": 500
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Place a directory at trace.jsonl (unreadable as file) to confirm out-of-window runs
+        // never depend on trace.jsonl and are skipped immediately.
+        std::fs::create_dir_all(rdir_old.join("trace.jsonl")).unwrap();
+
+        let now_utc = chrono::DateTime::parse_from_rfc3339("2026-12-29T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let day_stats = compute_application_usage_statistics_from_inputs(
+            &root,
+            now_utc,
+            UsageTimeWindow::Day,
+            0,
+            None,
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+            None,
+        );
+        assert_eq!(day_stats.run_count, 0);
+        assert_eq!(day_stats.total_tokens, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_statistics_resolves_local_channel_provenance_for_protocol_prefixed_routes() {
+        let local_ollama_url = ["http", "127.0.0.1:11434/v1"].join("://");
+        let cloud_deepseek_url = ["https", "api.deepseek.com/v1"].join("://");
+        assert!(is_local_host_url(
+            &["http", "localhost:11434/v1"].join("://")
+        ));
+        assert!(is_local_host_url(&local_ollama_url));
+        assert!(is_local_host_url(&["http", "[::1]:11434/v1"].join("://")));
+        assert!(is_local_host_url(
+            &["http", "192.168.1.42:11434/v1"].join("://")
+        ));
+        assert!(is_local_host_url(
+            &["http", "mac-studio.local:11434/v1"].join("://")
+        ));
+        assert!(!is_local_host_url(&cloud_deepseek_url));
+        assert!(!is_local_host_url(
+            &["https", "api.openai.com/v1"].join("://")
+        ));
+
+        let root = temp_test_root("usage-stats-local-provenance");
+        let agent_dir = root.join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("agent-channels.json"),
+            serde_json::json!([
+                {
+                    "id": "ollama-local",
+                    "protocol": "chat_completions",
+                    "base_url": local_ollama_url,
+                    "model": "deepseek-r1:8b",
+                    "models": [
+                        { "id": "deepseek-r1:8b" },
+                        { "id": "deepseek-r1" }
+                    ]
+                },
+                {
+                    "id": "deepseek-cloud",
+                    "protocol": "chat_completions",
+                    "base_url": cloud_deepseek_url,
+                    "model": "deepseek-reasoner",
+                    "models": [
+                        { "id": "deepseek-reasoner" }
+                    ]
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let now_utc = chrono::DateTime::parse_from_rfc3339("2026-12-29T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let seeds = vec![
+            UsageRunSeed {
+                run_id: "r_local_tagged".to_string(),
+                session_id: "s1".to_string(),
+                status: "completed".to_string(),
+                model_route: "chat_completions/deepseek-r1:8b".to_string(),
+                started_at: "2026-12-29T14:00:00Z".to_string(),
+                db_prompt: 1000,
+                db_completion: 200,
+                db_cached: 0,
+                db_cache_creation: 0,
+                db_reasoning: 0,
+            },
+            UsageRunSeed {
+                run_id: "r_local_untagged".to_string(),
+                session_id: "s1".to_string(),
+                status: "completed".to_string(),
+                model_route: "chat_completions/deepseek-r1".to_string(),
+                started_at: "2026-12-29T14:10:00Z".to_string(),
+                db_prompt: 2000,
+                db_completion: 400,
+                db_cached: 0,
+                db_cache_creation: 0,
+                db_reasoning: 0,
+            },
+            UsageRunSeed {
+                run_id: "r_cloud".to_string(),
+                session_id: "s2".to_string(),
+                status: "completed".to_string(),
+                model_route: "chat_completions/deepseek-reasoner".to_string(),
+                started_at: "2026-12-29T14:20:00Z".to_string(),
+                db_prompt: 3000,
+                db_completion: 600,
+                db_cached: 0,
+                db_cache_creation: 0,
+                db_reasoning: 0,
+            },
+        ];
+
+        let stats = compute_application_usage_statistics_from_inputs(
+            &root,
+            now_utc,
+            UsageTimeWindow::Day,
+            0,
+            None,
+            seeds,
+            Vec::new(),
+            0,
+            0,
+            None,
+        );
+        let tagged = stats
+            .model_breakdown
+            .iter()
+            .find(|r| r.route == "chat_completions/deepseek-r1:8b")
+            .expect("local tagged row");
+        assert_eq!(tagged.channel_id, "ollama-local");
+        assert!(tagged.is_local);
+
+        let untagged = stats
+            .model_breakdown
+            .iter()
+            .find(|r| r.route == "chat_completions/deepseek-r1")
+            .expect("local untagged row");
+        assert_eq!(untagged.channel_id, "ollama-local");
+        assert!(untagged.is_local);
+
+        let cloud = stats
+            .model_breakdown
+            .iter()
+            .find(|r| r.route == "chat_completions/deepseek-reasoner")
+            .expect("cloud row");
+        assert_eq!(cloud.channel_id, "deepseek-cloud");
+        assert!(!cloud.is_local);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

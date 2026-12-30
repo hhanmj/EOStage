@@ -125,7 +125,16 @@ import {
   type InsarStretchMode,
   type InsarVelocityColormap,
 } from "@/lib/insarMintpyPlot";
-import { syncInsarOverlayToMapLayerRegistry } from "@/lib/mapLayers/mapLayerRegistry";
+import {
+  getMapLayerRegistrySnapshot,
+  removeLayer as removeRegistryLayer,
+  selectWorkspaceBucket as selectRegistryWorkspaceBucket,
+  setOpacity as setRegistryLayerOpacity,
+  setVisibility as setRegistryLayerVisibility,
+  subscribeMapLayerRegistry,
+  syncInsarOverlayToMapLayerRegistry,
+  upsertInsarOverlayInMapLayerRegistry,
+} from "@/lib/mapLayers/mapLayerRegistry";
 import {
   buildInsarMapOverlayFromResult,
   createInsarMapGenerationTracker,
@@ -2067,7 +2076,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     searchingRef.current = next;
     setSearchingState(next);
   }, []);
-  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchError, setSearchErrorState] = useState<string | null>(null);
+  const [searchErrorCode, setSearchErrorCode] = useState<string | null>(null);
+  const setSearchError = useCallback((next: string | null, code?: string | null) => {
+    setSearchErrorState(next);
+    setSearchErrorCode(next ? (code ?? null) : null);
+  }, []);
   const [failoverBanner, setFailoverBanner] = useState<{
     datasetKey: string;
     message: string;
@@ -2100,6 +2114,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const insarMapGenTrackerRef = useRef(createInsarMapGenerationTracker());
   const insarMapDisplayGenRef = useRef(0);
   const insarMapOverlayActiveIdRef = useRef<string | null>(null);
+  const insarMapOverlayRegisteredRef = useRef<boolean>(false);
   const insarMapDisplayDebounceRef = useRef<{
     timer: ReturnType<typeof setTimeout>;
     flushCancel: () => void;
@@ -4935,7 +4950,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       insarMapGenTrackerRef.current.resetOverlay();
       insarMapDisplayGenRef.current += 1;
       cancelInsarMapDisplayDebounce();
+      const prevActiveId = insarMapOverlayActiveIdRef.current;
+      const wasRegistered = insarMapOverlayRegisteredRef.current;
+      if (wasRegistered && prevActiveId && prevActiveId !== layer.id) {
+        removeRegistryLayer("manual", prevActiveId);
+      }
       insarMapOverlayActiveIdRef.current = layer.id;
+      insarMapOverlayRegisteredRef.current = true;
       requestedMapDisplayRef.current = {
         colormap: normalizeVelocityColormap(layer.colormap),
         minSpatialCoh: layer.minSpatialCoh ?? 0.4,
@@ -4946,9 +4967,37 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         vmaxOverrideMmYr: layer.vmaxMmYr ?? null,
       };
       setInsarMapOverlay(layer);
-      syncInsarOverlayToMapLayerRegistry("manual", {
-        ...layer,
+      upsertInsarOverlayInMapLayerRegistry("manual", {
+        id: layer.id,
+        title: layer.title,
+        subtitle: layer.provenance.engine
+          ? `${layer.provenance.engine} · ${layer.unit || "mm/yr"}`
+          : layer.unit || "mm/yr",
+        insarProjectId: layer.stackId || layer.workspaceDir || layer.id,
+        productKind: isSinglePairLocal
+          ? (layer.layerKind ?? "los_displacement")
+          : "los_velocity",
+        workspaceDir: layer.workspaceDir,
+        boundsWgs84: [
+          layer.boundsWgs84.west,
+          layer.boundsWgs84.south,
+          layer.boundsWgs84.east,
+          layer.boundsWgs84.north,
+        ],
+        unit: layer.unit || "mm/yr",
+        visible: layer.visible,
+        opacity: layer.opacity,
+        sourceKind: layer.provenance.sourceKind,
+        referenceLat: layer.referenceLat,
+        referenceLon: layer.referenceLon,
+        operation: isSinglePairLocal ? "local_burst_dinsar" : layer.provenance.sourceKind,
         colormap: normalizeVelocityColormap(layer.colormap),
+        stretchMode: layer.stretchMode,
+        vabsOverrideMmYr: layer.vabsOverrideMmYr,
+        p98AbsMmYr: layer.p98AbsMmYr,
+        vminMmYr: layer.vminMmYr,
+        vmaxMmYr: layer.vmaxMmYr,
+        managedByInsarMapBinding: true,
       });
       setInsarMapInspectMode(isSinglePairLocal ? "off" : "query");
       setInsarMapPixelData(null);
@@ -5135,6 +5184,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             syncInsarOverlayToMapLayerRegistry("manual", {
               ...mergedRefOverlay,
               colormap: normalizeVelocityColormap(mergedRefOverlay.colormap),
+              referenceLat: mergedRefOverlay.referenceLat,
+              referenceLon: mergedRefOverlay.referenceLon,
             });
           }
         }
@@ -5304,6 +5355,41 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     [cancelInsarMapDisplayDebounce, insarMapOverlay],
   );
 
+  useEffect(() => {
+    return subscribeMapLayerRegistry(() => {
+      if (!insarMapOverlayRegisteredRef.current) return;
+      const activeId = insarMapOverlayActiveIdRef.current;
+      if (!activeId) return;
+      const record = selectRegistryWorkspaceBucket(
+        getMapLayerRegistrySnapshot(),
+        "manual",
+      ).layersById[activeId];
+      if (!record) {
+        cancelInsarMapDisplayDebounce();
+        insarMapDisplayGenRef.current += 1;
+        insarMapOverlayActiveIdRef.current = null;
+        insarMapOverlayRegisteredRef.current = false;
+        requestedMapDisplayRef.current = null;
+        insarMapGenTrackerRef.current.resetOverlay();
+        setInsarMapOverlay(null);
+        setInsarMapInspectMode("off");
+        setInsarMapPixelData(null);
+        setInsarMapInspectError(null);
+        setInsarMapCompareRefLalo(null);
+        setInsarMapQueryingPixel(false);
+        setInsarMapApplyingRef(false);
+        return;
+      }
+      setInsarMapOverlay((prev) => {
+        if (!prev || prev.id !== activeId) return prev;
+        if (prev.visible === record.visible && Math.abs(prev.opacity - record.opacity) < 1e-6) {
+          return prev;
+        }
+        return { ...prev, visible: record.visible, opacity: record.opacity };
+      });
+    });
+  }, [cancelInsarMapDisplayDebounce]);
+
   const insarMapBinding = useMemo<InsarMapOverlayBinding | null>(() => {
     if (!insarMapOverlay) return null;
     return {
@@ -5316,12 +5402,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       fitModel: insarMapFitModel,
       applyingFullRef: insarMapApplyingRef,
       onMapInspectClick: (lat, lon) => void handleInsarMapInspectClick(lat, lon),
-      onToggleVisibility: () =>
+      onToggleVisibility: () => {
+        const nextVisible = !insarMapOverlay.visible;
         setInsarMapOverlay((prev) =>
-          prev ? { ...prev, visible: !prev.visible } : null,
-        ),
-      onChangeOpacity: (opacity) =>
-        setInsarMapOverlay((prev) => (prev ? { ...prev, opacity } : null)),
+          prev ? { ...prev, visible: nextVisible } : null,
+        );
+        if (insarMapOverlayRegisteredRef.current) {
+          setRegistryLayerVisibility("manual", insarMapOverlay.id, nextVisible);
+        }
+      },
+      onChangeOpacity: (opacity) => {
+        setInsarMapOverlay((prev) => (prev ? { ...prev, opacity } : null));
+        if (insarMapOverlayRegisteredRef.current) {
+          setRegistryLayerOpacity("manual", insarMapOverlay.id, opacity);
+        }
+      },
       onChangeInspectMode: setInsarMapInspectMode,
       onLocateLayer: () => {
         setInsarMapFocusRequest((prev) => ({
@@ -5330,9 +5425,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }));
       },
       onRemoveLayer: () => {
+        const removedId = insarMapOverlayActiveIdRef.current ?? insarMapOverlay.id;
+        const wasRegistered = insarMapOverlayRegisteredRef.current;
         cancelInsarMapDisplayDebounce();
         insarMapDisplayGenRef.current += 1;
         insarMapOverlayActiveIdRef.current = null;
+        insarMapOverlayRegisteredRef.current = false;
         requestedMapDisplayRef.current = null;
         insarMapGenTrackerRef.current.resetOverlay();
         setInsarMapOverlay(null);
@@ -5342,6 +5440,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setInsarMapCompareRefLalo(null);
         setInsarMapQueryingPixel(false);
         setInsarMapApplyingRef(false);
+        if (wasRegistered && removedId) {
+          removeRegistryLayer("manual", removedId);
+        }
       },
       onChangeFitModel: (m) => {
         setInsarMapFitModel(m);
@@ -7596,7 +7697,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           } else if (effectiveResourceId === "science.aria.s1-gunw.v1") {
             keyword = `${openStartDate}..${openEndDate}|GUNW${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
           } else if (effectiveResourceId === "science.comet.licsar.v1") {
-            keyword = `${openStartDate}..${openEndDate}|${pickSub(["GEOCODED_UNW_COH", "UNW_GEOTIFF", "COH_GEOTIFF"], "GEOCODED_UNW_COH")}${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
+            keyword = `${openStartDate}..${openEndDate}|${pickSub(["coherence", "unwrapped", "wrapped", "dem", "all"], "coherence")}${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
           } else if (effectiveResourceId === "event.usgs.earthquake.v1") {
             const minMag = sanitizeToken(toolOpts.usgsMinMagnitude) || "4.5";
             const cleanMaxMag = sanitizeToken(toolOpts.usgsMaxMagnitude);
@@ -8124,9 +8225,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 setBatchDelivery(null);
                 setRowStates(new Map());
               }
-              setInlineToolResult({ ok: false, message: errMsg });
-              setTaskOutcomeNotice({ tone: "danger", text: errMsg });
-              setSearchError(errMsg);
+              if (isExplicitDownload) {
+                setInlineToolResult({ ok: false, message: errMsg });
+                setTaskOutcomeNotice({ tone: "danger", text: errMsg });
+              } else {
+                // Search errors render once in the right-hand results EmptyState card (avoid triple echo).
+                const openGeodataErrCode =
+                  typeof res?.error_code === "string" && res.error_code.trim()
+                    ? res.error_code.trim()
+                    : typeof res?.code === "string" &&
+                        res.code.trim() &&
+                        res.code.trim() !== "V3_OPEN_GEODATA_QUERY_FAILED"
+                      ? res.code.trim()
+                      : null;
+                setInlineToolResult(null);
+                setTaskOutcomeNotice(null);
+                setSearchError(errMsg, openGeodataErrCode);
+              }
             }
             finishSearchBusy();
             return false;
@@ -8383,8 +8498,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           finishSearchBusy();
           return false;
         }
-        const effectiveAutoConvert =
-          typeof overrideAutoConvertEllipsoid === "boolean"
+        const isAlreadyEllipsoidDem =
+          effectiveDemSource === "NISAR_DEM" || effectiveDemSource.endsWith("_ELLIPSOIDAL");
+        const effectiveAutoConvert = isAlreadyEllipsoidDem
+          ? false
+          : typeof overrideAutoConvertEllipsoid === "boolean"
             ? overrideAutoConvertEllipsoid
             : frozenDem
               ? frozenDem.autoConvertEllipsoid
@@ -13446,14 +13564,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const groupedC1Tasks = useMemo(() => groupOrbitCompanionTasks(c1Tasks), [c1Tasks]);
 
   const activeDownloadCount = useMemo(() => {
-    if (groupedC1Tasks.length > 0) {
-      return groupedC1Tasks.filter((group) => {
-        const status = effectiveGroupStatus(group);
-        return status === "running" || status === "queued";
-      }).length;
-    }
-    return tasks.filter((t: any) => t.status === "running").length;
-  }, [groupedC1Tasks, tasks]);
+    return groupedC1Tasks.filter((group) => {
+      const status = effectiveGroupStatus(group);
+      return status === "running" || status === "queued";
+    }).length;
+  }, [groupedC1Tasks]);
 
   const activeSourceView = useMemo(() => {
     return sourceViews.find((v) => v.resource_id === activeResourceId) || null;
@@ -15708,11 +15823,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         onStartNewChat={handleStartNewChat}
         onOpenDataCatalog={() => handleOpenDataCatalog()}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-        workspaces={paletteWorkspaces}
-        activeWorkspaceId={activeWorkspace?.workspace_id ?? null}
-        activeWorkspaceName={activeWorkspace?.name ?? null}
-        onSelectWorkspace={(wsId) => void handleSelectWorkspace(wsId)}
-        onCreateWorkspace={() => void handleCreateWorkspace()}
         aoiSummary={aoiSummaryText}
         onOpenAoiModal={() => {
           adminModalCallerRef.current = useAgentTopbarAoi ? "agent" : "workbench";
@@ -16218,6 +16328,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onFrameChange={setFrame}
               searching={searching}
               searchError={searchError}
+              searchErrorCode={searchErrorCode}
               onTriggerSearch={() => void handleTriggerSearch({ bypassCache: true })}
               onRefreshSearch={() => void handleTriggerSearch({ bypassCache: true })}
               activeSourceView={activeSourceView}
@@ -16450,6 +16561,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   const { generation: _generation, ...retryRequest } = retry;
                   await executeDownloadTask(retryRequest);
                 }
+              }}
+              onOpenNetworkProxySettings={() => {
+                setSettingsCategory("network_proxy");
+                navigate("settings");
               }}
               onOpenSettings={(accountId) => {
                 const fromCompanion = Boolean(

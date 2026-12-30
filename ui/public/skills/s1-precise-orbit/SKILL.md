@@ -41,6 +41,12 @@ Activate this skill whenever matching, validating, or batch-downloading orbit ep
 
 Consult `references/s1-orbit-matching.md` for canonical `.SAFE` and `.EOF` naming conventions, and report a per-scene match table (`Scene ID`, `Platform`, `Sensing UTC`, `Matched Orbit Class POEORB/RESORB`, `EOF Filename / Validity Enclosure`, `Plan Status`).
 
+## Known Limitations
+
+- ESA `AUX_POEORB` precise orbits are published ~20 days after acquisition; for newer scenes only `AUX_RESORB` restituted orbits are available, which have coarser orbit accuracy (~10 cm vs <5 cm).
+- An orbit file must cover the full acquisition UTC start/end window with margin; matching by calendar date alone fails for scenes crossing UTC midnight.
+- Precise orbit files eliminate orbital baseline errors but do not correct tropospheric delay, ionospheric ramps, or DEM topographic height residuals.
+
 ## Boundaries
 
 - **Auth prerequisites**: Downloading AUX_POEORB or AUX_RESORB files requires Copernicus CDSE or ASF Earthdata credentials; scanning local SAFE directories needs none.

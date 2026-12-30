@@ -12,6 +12,7 @@ import type { StreamPlanCardItem } from "../../shell/api/agentStreamLogic";
 import { projectApproval } from "../../shell/api/approvalLogic";
 import { disclosureLine } from "../../shell/api/planDisclosure";
 import {
+  classifyPlanKind,
   projectPlanStepStatus,
   planStepStatusLabelZh,
 } from "../../shell/api/agentConversationLogic";
@@ -52,6 +53,13 @@ export function AgentPlanCard({
   const isRunning = effectiveStepStatuses.some((status) => status === "running");
   const headerStatus = resolvePlanHeaderStatus(effectiveStepStatuses);
   const headerStatusLabel = t(resolveAgentStatusPresentation(headerStatus).labelKey);
+  const planKind = classifyPlanKind(item.steps);
+  const planTitle =
+    planKind === "export"
+      ? t("agent.plan.exportTitle")
+      : planKind === "mixed"
+        ? t("agent.plan.mixedTitle")
+        : t("agent.plan.retrievalTitle");
 
   return (
     <div
@@ -64,30 +72,34 @@ export function AgentPlanCard({
       aria-label="计划卡"
     >
       {/* Concentric Top Eyebrow Header */}
-      <div className="cds-decision-header flex items-center gap-2 px-3 py-1.5">
-        <AgentStatusIcon
-          status={headerStatus}
-          label={headerStatusLabel}
-          animated={false}
-        />
-        <span className="text-xs font-semibold text-sp-text tracking-tight">
-          遥感检索与执行计划
-        </span>
-        <span className="text-xs font-mono text-sp-text-muted">
-          ({item.steps.length} 步)
-        </span>
-        {isAuto && (
-          <div className="ml-auto flex items-center gap-1.5">
-            <span className="rounded-full bg-sp-card text-sp-text-secondary border border-sp-line px-2 py-0.5 text-xs font-medium">
-              已自动执行
-            </span>
-            {approvalProj.modeLabel && (
+      <div className="cds-decision-header flex items-center justify-between gap-2 px-3 py-1.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <AgentStatusIcon
+            status={headerStatus}
+            label={headerStatusLabel}
+            animated={false}
+          />
+          <span className="truncate text-xs font-semibold text-sp-text tracking-tight">
+            {planTitle}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="text-xs font-mono text-sp-text-muted tabular-nums">
+            ({item.steps.length} 步)
+          </span>
+          {isAuto && (
+            <>
               <span className="rounded-full bg-sp-card text-sp-text-secondary border border-sp-line px-2 py-0.5 text-xs font-medium">
-                {approvalProj.modeLabel}
+                已自动执行
               </span>
-            )}
-          </div>
-        )}
+              {approvalProj.modeLabel && (
+                <span className="rounded-full bg-sp-card text-sp-text-secondary border border-sp-line px-2 py-0.5 text-xs font-medium">
+                  {approvalProj.modeLabel}
+                </span>
+              )}
+            </>
+          )}
+        </div>
       </div>
 
       {/* Concentric Inner Surface */}

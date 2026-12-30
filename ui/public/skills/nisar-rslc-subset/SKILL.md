@@ -28,6 +28,12 @@ Both EOStage search routes—the Agent/Workbench typed `search_start` route (`sc
 - **L3 Soil Moisture (`SME2`)**: `NISAR_L3_SME2_PROVISIONAL_V1` (`C2854344945-ASF`) remains active through the present (carrying `P05036` granules); `NISAR_L3_SME2_V1` is not yet published on CMR.
 - Never infer release tier from `_PR_` in a NISAR granule filename (`PR` means science Product in both Validated and Provisional collections); always derive tier from CMR collection identity.
 
+## Known Limitations
+
+- Remote HDF5 HTTP Range subsetting requires valid NASA Earthdata credentials and range-capable endpoints; small AOIs intersecting large internal HDF5 chunks still transfer full intersecting chunks.
+- Early-mission NISAR `Provisional` collections remain under calibration/validation and must never be presented as final `Validated` science products without explicit maturity caveats.
+- Subsetting extracts radar-coordinate complex arrays and geolocation grids without performing interferometric coregistration, unwrapping, or geocoding; downstream InSAR tools must respect preserved metadata subtrees.
+
 ## Boundaries
 
 - **Auth prerequisites**: Remote NISAR and ALOS-2 HTTP Range access requires NASA Earthdata credentials; subsetting granules that are already local needs none.

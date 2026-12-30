@@ -26,6 +26,7 @@ import {
   buildSceneSummaryRows,
   buildSceneFullCopyText,
   formatSceneRowDisplayTitle,
+  formatSceneRowTooltipTitle,
 } from "@/lib/catalogProductInfo";
 import {
   canSceneShowMapPreview,
@@ -241,6 +242,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
   const metaDisplay = buildSceneRowMetaDisplay(scene, family);
   const badges = buildResultRowBadges(scene, metaDisplay.category);
   const displayTitle = formatSceneRowDisplayTitle(scene);
+  const tooltipTitle = formatSceneRowTooltipTitle(scene);
   const acqDate = metaDisplay.compactTime;
   const isOptical = metaDisplay.category === "optical";
   const opticalBadges = isOptical
@@ -269,7 +271,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
     <div
       tabIndex={0}
       data-scene-id={scene.scene_id}
-      title={displayTitle}
+      title={tooltipTitle}
       onClick={() => onSelectScene?.(scene.scene_id)}
       onDoubleClick={(e) => {
         const target = e.target as HTMLElement | null;
@@ -357,9 +359,9 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
             <div
               data-testid="product-name"
               className="min-w-0 flex-1 font-mono text-xs leading-5 text-sp-text"
-              title={displayTitle}
+              title={tooltipTitle}
             >
-              <MiddleTruncateText text={displayTitle} className="w-full" title={displayTitle} />
+              <MiddleTruncateText text={displayTitle} className="w-full" title={tooltipTitle} />
             </div>
 
             {/* 右侧状态徽章与操作按钮 */}
@@ -841,11 +843,16 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
                   {(acqDate || orbitNode || trackNode) && (
                     <div
                       data-testid="row-meta-sar-primary"
-                      className="flex flex-wrap items-center gap-x-2"
+                      className="flex flex-wrap items-center gap-x-1.5"
                     >
                       {acqDate && (
                         <span key="date" className="tabular-nums">
                           {acqDate}
+                        </span>
+                      )}
+                      {acqDate && (orbitNode || trackNode) && (
+                        <span aria-hidden="true" className="select-none text-sp-text-muted/60">
+                          ·
                         </span>
                       )}
                       {(orbitNode || trackNode) && (

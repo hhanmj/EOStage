@@ -6750,11 +6750,37 @@ pub async fn application_runtime_component_install(
 ) -> Result<crate::application::RuntimeComponentInstallResult, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
+    // Register the cancel token synchronously BEFORE entering spawn_blocking /
+    // wait_startup_warmup so a rapid cancel immediately after invoke never
+    // races ahead of registration.
+    let cancel_guard = crate::application::RuntimeComponentInstallCancelGuard::register(
+        request.component_id.trim(),
+    );
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<ApplicationServiceState>().wait_startup_warmup();
-        let result = crate::application::install_runtime_component(&request).map_err(|err| {
-            ShellError::application_service_with_context("V3_RUNTIME_COMPONENT_INSTALL_FAILED", err)
+        cancel_guard.check().map_err(|err| {
+            ShellError::application_service_with_context(
+                crate::application::E_COMPONENT_INSTALL_CANCELLED,
+                err,
+            )
         })?;
+        app.state::<ApplicationServiceState>().wait_startup_warmup();
+        cancel_guard.check().map_err(|err| {
+            ShellError::application_service_with_context(
+                crate::application::E_COMPONENT_INSTALL_CANCELLED,
+                err,
+            )
+        })?;
+        let result =
+            crate::application::install_runtime_component_with_cancel_guard(&request, cancel_guard)
+                .map_err(|err| {
+                    let code = if err.starts_with(crate::application::E_COMPONENT_INSTALL_CANCELLED)
+                    {
+                        crate::application::E_COMPONENT_INSTALL_CANCELLED
+                    } else {
+                        "V3_RUNTIME_COMPONENT_INSTALL_FAILED"
+                    };
+                    ShellError::application_service_with_context(code, err)
+                })?;
         if matches!(
             request.component_id.trim(),
             "native-gis-runtime" | "vertical-grid-egm96" | "vertical-grid-egm2008"
@@ -6766,6 +6792,17 @@ pub async fn application_runtime_component_install(
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_cancel_runtime_component_install(
+    window: tauri::WebviewWindow,
+    component_id: Option<String>,
+) -> Result<crate::application::RuntimeComponentCancelResult, ShellError> {
+    validate_application_window(&window)?;
+    Ok(crate::application::cancel_runtime_component_install(
+        component_id.as_deref(),
+    ))
 }
 
 #[tauri::command]
@@ -7279,12 +7316,23 @@ pub async fn application_install_custom_skill_from_folder(
 #[tauri::command]
 pub async fn application_usage_statistics(
     window: tauri::WebviewWindow,
+    time_window: Option<String>,
 ) -> Result<crate::application::ApplicationUsageStatisticsResponse, ShellError> {
     validate_application_window(&window)?;
+    let parsed_window = crate::application::UsageTimeWindow::parse_optional(time_window.as_deref())
+        .map_err(|err| ShellError::application_service_with_context("V3_INVALID_ARGS", err))?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
-        crate::application::compute_application_usage_statistics(&state).map_err(|err| {
+        let result = if time_window.is_none() {
+            crate::application::compute_application_usage_statistics(&state)
+        } else {
+            crate::application::compute_application_usage_statistics_for_window(
+                &state,
+                parsed_window,
+            )
+        };
+        result.map_err(|err| {
             ShellError::application_service_with_context("V3_USAGE_STATISTICS_FAILED", err)
         })
     })
@@ -12749,6 +12797,21 @@ pub fn dispatch_macos_cdp_command(
                 )),
             }
         }
+        "application_cancel_runtime_component_install" => {
+            let arg_component_id: Option<String> =
+                extract_cdp_arg(args, "component_id", "componentId")?;
+            match tauri::async_runtime::block_on(application_cancel_runtime_component_install(
+                window.clone(),
+                arg_component_id,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
         "application_runtime_component_uninstall" => {
             let arg_component_id: String = extract_cdp_arg(args, "component_id", "componentId")?;
             match tauri::async_runtime::block_on(application_runtime_component_uninstall(
@@ -13013,7 +13076,12 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_usage_statistics" => {
-            match tauri::async_runtime::block_on(application_usage_statistics(window.clone())) {
+            let arg_time_window: Option<String> =
+                extract_cdp_arg(args, "time_window", "timeWindow")?;
+            match tauri::async_runtime::block_on(application_usage_statistics(
+                window.clone(),
+                arg_time_window,
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

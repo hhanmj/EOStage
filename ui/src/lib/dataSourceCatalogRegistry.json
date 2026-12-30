@@ -116,15 +116,15 @@
       "primary-sar"
     ],
     "defaultStatus": "available",
-    "description": "英国国家地球观测中心 COMET 自动化生产的全球构造活跃带 Sentinel-1 InSAR 标准帧干涉图 (.geo.unw.tif / .geo.cc.tif)，公开免账号直连，适合断层形变、火山与滑坡快速研判。",
+    "description": "英国国家地球观测中心 COMET 自动化生产的全球构造活跃带 Sentinel-1 InSAR 标准帧干涉图（相干图 .geo.cc.tif / 解缠相位 .geo.unw.tif / 滤波缠绕相位 .geo.diff_pha.tif / 帧级高程 DEM），公开免账号访问（默认走系统代理），适合断层形变、火山与滑坡快速研判。",
     "satellites": "Sentinel-1 InSAR Frame",
     "timeRange": "2014-10 至今",
     "accountRequirement": "free",
     "accountText": "免账号",
     "filters": [
-      "LiCSAR Frame ID",
-      "主从影像日期对",
-      "产物类型 (解缠相位 / 相干图 / DEM)"
+      "产物类型 (相干图 / 解缠相位 / 滤波缠绕相位 / 帧级 DEM / 全部)",
+      "LiCSAR Track / Frame ID",
+      "主从影像日期对"
     ],
     "companionDownloads": [
       "GACOS 对流层延迟",

@@ -1,4 +1,5 @@
 import { formatTaskEta } from "../../lib/loadingStateMachine.ts";
+import { isDemTaskConvertingPhase } from "../../shell/api/accountLogic.ts";
 import { emitTopToast } from "../ui/TopCenterToast.tsx";
 import React, { useCallback, useState, useEffect, useId, useMemo, useRef } from "react";
 import { useVirtualList } from "../../lib/useVirtualList.ts";
@@ -2361,6 +2362,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
               status={task.status}
               category={task.category}
               finalizing={isTaskFinalizing}
+              converting={isDemTaskConvertingPhase(task, runningSceneItems)}
             />
           )}
 

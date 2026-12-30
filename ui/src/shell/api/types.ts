@@ -203,6 +203,15 @@ export interface StoreTaskSummary {
   source_total_bytes?: number | null;
   /** Actual HTTP body bytes observed by the native transfer engine. */
   network_bytes_received?: number | null;
+  /** Active items grouped by live progress row (transferring vs idle/post-processing). */
+  active_progress?: {
+    without_progress: number;
+    transferring: number;
+    idle: number;
+    waiting: number;
+    /** True only while the worker explicitly signalled local post-processing. */
+    post_processing?: boolean;
+  } | null;
   /** Frozen operation metadata; absent on older task-overview payloads. */
   operation?: GeneratedTaskOverviewOperation | null;
   bytes_per_second?: number;
@@ -472,6 +481,19 @@ export interface ApplicationTask {
   source_total_bytes?: number | null;
   /** Actual network body bytes, never the final cropped-raster size. */
   network_bytes_received?: number | null;
+  /** Frozen worker operation from StoreTaskSummary.operation (e.g. 'dem_convert', 'dem_download'). */
+  approved_worker_operation?: string | null;
+  /** Frozen DEM conversion flag from StoreTaskSummary.operation.convert. */
+  dem_convert_enabled?: boolean | null;
+  /** Live active-progress counts projected from StoreTaskSummary.active_progress. */
+  active_progress?: {
+    without_progress: number;
+    transferring: number;
+    idle: number;
+    waiting: number;
+    /** True only while the worker explicitly signalled local post-processing. */
+    post_processing?: boolean;
+  } | null;
   /** Frozen source-provider code used for the truthful data-channel badge. */
   data_channel?: string;
   /** Frozen task AOI bounds in WGS84 [west, south, east, north]. */

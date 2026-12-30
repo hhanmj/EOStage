@@ -2519,8 +2519,21 @@ let mockCredentials: CredentialStatus = {
 };
 let mockNetworkSettings: NetworkSettings = {
   ok: true,
-  proxy_enabled: true,
+  proxy_enabled: false,
   proxy_url: "",
+  global_mode: "direct",
+  source_overrides: {
+    gee: "system",
+    bhoonidhi: "system",
+    public_data: "system",
+    earthdata: "follow_global",
+    cdse: "follow_global",
+    usgs_m2m: "follow_global",
+    dem: "follow_global",
+    gacos: "follow_global",
+    mpc: "follow_global",
+    comet_licsar: "system",
+  },
   cache_enabled: true,
   cache_dir: "C:\\Users\\<user>\\AppData\\Local\\EOStage\\cache",
   cache_limit_mb: 10240,
@@ -6736,8 +6749,13 @@ function mockDemPlan(
   options?: DemExportOptions,
 ): Json {
   const b = bbox;
-  const flags = resolveDemExportFlags(options, true);
+  const rawFlags = resolveDemExportFlags(options, true);
   const sourceDatum = mockSourceDatum(dataset);
+  const flags = {
+    convertToWgs84Ellipsoid:
+      sourceDatum === "WGS84_ELLIPSOID" ? false : rawFlags.convertToWgs84Ellipsoid,
+    exportSarscape: rawFlags.exportSarscape,
+  };
   const targetDatum = flags.convertToWgs84Ellipsoid ? "WGS84_ELLIPSOID" : sourceDatum;
   const stem = demSourceStem(dataset);
   const rawDemPath = `${root}\\${stem}.tif`;
@@ -8337,11 +8355,13 @@ async function startTauriDemForCurrentAoi(
       code: "RESOURCE_REGISTRY_UNAVAILABLE",
     };
   }
+  const isAlreadyEllipsoidDataset =
+    identity.dataset === "NISAR_DEM" || identity.dataset.endsWith("_ELLIPSOIDAL");
   const hasExplicitFlags =
     options &&
     (typeof options.convertToWgs84Ellipsoid === "boolean" ||
       typeof options.exportSarscape === "boolean");
-  const flags = hasExplicitFlags
+  const rawFlags = hasExplicitFlags
     ? {
         convertToWgs84Ellipsoid: Boolean(options?.convertToWgs84Ellipsoid),
         exportSarscape: Boolean(options?.exportSarscape),
@@ -8350,6 +8370,12 @@ async function startTauriDemForCurrentAoi(
         convertToWgs84Ellipsoid: Boolean(convert),
         exportSarscape: Boolean(convert),
       };
+  const flags = {
+    convertToWgs84Ellipsoid: isAlreadyEllipsoidDataset
+      ? false
+      : rawFlags.convertToWgs84Ellipsoid,
+    exportSarscape: rawFlags.exportSarscape,
+  };
   const root = standaloneDemOutputRoot(outputDir);
   const taskId = stableUiNodeId(
     "dem-task-standalone",
@@ -9385,17 +9411,21 @@ export function standaloneDemOutputRoot(outputDir: string): string {
   return outputDir.trim() || (isWindowsRuntime() ? "C:\\EOStage\\standalone-dem" : "/eostage/standalone-dem");
 }
 
-function standaloneDemSourceDatum(inputPath: string, dataset: string, requested: string): string {
+export function standaloneDemSourceDatum(inputPath: string, dataset: string, requested: string): string {
   const normalized = requested.trim().toUpperCase();
   if (normalized && normalized !== "AUTO") return normalized;
   const datasetKey = dataset.trim().toUpperCase();
   if (datasetKey === "COP30" || datasetKey === "COP90" || datasetKey === "FABDEM") return "EGM2008";
   if (datasetKey === "SRTM_GL1_ELLIPSOIDAL" || datasetKey === "AW3D30_ELLIPSOIDAL" || datasetKey === "NISAR_DEM") return "WGS84_ELLIPSOID";
   if (["NASADEM", "SRTM_GL3", "SRTM_GL1", "AW3D30", "GEM15_DTM", "GEM15_DSM", "ASTER_GDEM_V3", "ASTGTM"].includes(datasetKey)) return "EGM96";
-  const lower = inputPath.toLowerCase();
-  if (lower.includes("ellipsoid")) return "WGS84_ELLIPSOID";
-  if (/egm2008|cop30|cop90|fabdem|copernicus|glo[-_ ]?30|glo[-_ ]?90/.test(lower)) return "EGM2008";
-  if (/egm96|nasadem|srtm|aw3d30|gem15|gem-15|aster|astgtm/.test(lower)) return "EGM96";
+  // Inspect ONLY the filename basename (never parent directory segments like D:\WGS84\srtm.tif).
+  const baseName = (inputPath.split(/[\\/]/).pop() || inputPath).toLowerCase();
+  // Match explicit ellipsoidal markers only; never treat bare horizontal CRS 'wgs84' as vertical ellipsoid.
+  if (/(^|[^a-z0-9])(ellipsoid|ellipsoidal|wgs84[-_ ]?ellipsoid|ellipsoid[-_ ]?height|nisar[-_ ]?dem)([^a-z0-9]|$)/.test(baseName)) {
+    return "WGS84_ELLIPSOID";
+  }
+  if (/egm2008|cop30|cop90|fabdem|copernicus|glo[-_ ]?30|glo[-_ ]?90/.test(baseName)) return "EGM2008";
+  if (/egm96|nasadem|srtm|aw3d30|gem[-_ ]?15|aster|astgtm/.test(baseName)) return "EGM96";
   return "UNKNOWN";
 }
 
@@ -9431,7 +9461,7 @@ async function planStandaloneDemConversion(
   if (!identity) {
     return { ok: false, error: "该 DEM 数据集未在 ResourceRegistry 中登记正式任务路由", code: "RESOURCE_REGISTRY_UNAVAILABLE" };
   }
-  const flags = resolveDemExportFlags(options, true);
+  const rawFlags = resolveDemExportFlags(options, true);
   const root = standaloneDemOutputRoot(outputDir);
   const source = standaloneDemSourceDatum(inputPath, dataset, sourceVerticalDatum);
   if (source === "UNKNOWN") {
@@ -9441,6 +9471,11 @@ async function planStandaloneDemConversion(
       code: "DEM_SOURCE_DATUM_REQUIRED",
     };
   }
+  const flags = {
+    convertToWgs84Ellipsoid:
+      source === "WGS84_ELLIPSOID" ? false : rawFlags.convertToWgs84Ellipsoid,
+    exportSarscape: rawFlags.exportSarscape,
+  };
   const targetDatum = flags.convertToWgs84Ellipsoid ? "WGS84_ELLIPSOID" : source;
   const response = await runApplicationStandaloneDem({
     request_id: stableUiNodeId("standalone-dem-plan", `${dataset}-${inputPath}-${flags.convertToWgs84Ellipsoid ? "wgs84" : "raw"}-${flags.exportSarscape ? "sar" : "nosar"}`),
@@ -9544,6 +9579,15 @@ async function runStandaloneDemConversion(
       code: "DEM_SOURCE_DATUM_REQUIRED",
     };
   }
+  const convertToWgs84Ellipsoid = source !== "WGS84_ELLIPSOID";
+  const exportSarscape = outputMode === "sarscape";
+  if (!convertToWgs84Ellipsoid && !exportSarscape) {
+    return {
+      ok: false,
+      error: "源 DEM 已是 WGS84 椭球高，无需重复执行椭球高转换；如需 SARscape 格式请切换为 SARscape 导出模式。",
+      code: "DEM_ALREADY_WGS84_ELLIPSOID",
+    };
+  }
   const response = await runApplicationStandaloneDem({
     request_id: stableUiNodeId("standalone-dem-convert", `${dataset}-${inputPath}-${outputMode}`),
     dataset: identity.dataset,
@@ -9555,8 +9599,8 @@ async function runStandaloneDemConversion(
     source_vertical_datum: source,
     target_vertical_datum: "WGS84_ELLIPSOID",
     output_mode: outputMode,
-    convert_to_wgs84_ellipsoid: true,
-    export_sarscape: outputMode === "sarscape",
+    convert_to_wgs84_ellipsoid: convertToWgs84Ellipsoid,
+    export_sarscape: exportSarscape,
   });
   if ("ok" in response && response.ok === false) return applicationError(response);
   const envelope = recordValue(response);
@@ -11653,6 +11697,26 @@ export async function installRuntimeComponent(
   };
 }
 
+export async function cancelRuntimeComponentInstall(
+  componentId?: string,
+): Promise<{ ok: boolean; cancelled: boolean; cancelled_count: number; component_id: string | null }> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (
+      bridge?.application &&
+      typeof bridge.application.cancelRuntimeComponentInstall === "function"
+    ) {
+      return await bridge.application.cancelRuntimeComponentInstall(componentId);
+    }
+  }
+  return {
+    ok: true,
+    cancelled: false,
+    cancelled_count: 0,
+    component_id: componentId ?? null,
+  };
+}
+
 export async function getRuntimeComponents(): Promise<RuntimeComponentsReport> {
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();
@@ -11820,20 +11884,41 @@ export interface ModelUsageBreakdownRow {
   route: string;
   channel_id: string;
   model_id: string;
+  is_local?: boolean;
   run_count: number;
   model_calls: number;
   tool_calls: number;
   prompt_tokens: number;
+  input_new_tokens?: number;
   completion_tokens: number;
   reasoning_tokens: number;
   cached_tokens: number;
+  cache_creation_tokens?: number;
   total_tokens: number;
+}
+
+export type UsageTimeWindow = "day" | "week" | "month" | "year" | "all";
+
+export interface TopSessionUsageRow {
+  session_id: string;
+  title: string;
+  model: string;
+  run_count: number;
+  total_tokens: number;
+  input_new_tokens?: number;
+  cached_tokens?: number;
+  cache_creation_tokens?: number;
+  completion_tokens?: number;
+  reasoning_tokens?: number;
+  cache_hit_ratio: number;
+  updated_at: string;
 }
 
 export interface ApplicationUsageStatisticsResponse {
   ok: boolean;
   collected_at: string;
   data_root: string;
+  time_window?: UsageTimeWindow;
   sqlite_size_bytes: number;
   disk_free_bytes?: number | null;
   workspace_count: number;
@@ -11842,9 +11927,11 @@ export interface ApplicationUsageStatisticsResponse {
   completed_run_count: number;
   tool_call_count: number;
   prompt_tokens: number;
+  input_new_tokens?: number;
   completion_tokens: number;
   reasoning_tokens: number;
   cached_tokens: number;
+  cache_creation_tokens?: number;
   total_tokens: number;
   model_breakdown: ModelUsageBreakdownRow[];
   download_total_tasks: number;
@@ -11855,6 +11942,35 @@ export interface ApplicationUsageStatisticsResponse {
   download_selected_items: number;
   installed_plugins_count: number;
   custom_skills_count: number;
+  daily_series?: Array<{
+    date: string;
+    prompt_tokens: number;
+    input_new_tokens?: number;
+    cached_tokens?: number;
+    cache_creation_tokens?: number;
+    completion_tokens: number;
+    reasoning_tokens: number;
+    runs: number;
+    download_bytes: number;
+  }>;
+  tool_breakdown?: Array<{
+    tool_id: string;
+    call_count: number;
+    success_count: number;
+  }>;
+  provider_download_breakdown?: Array<{
+    source_id: string;
+    display_name: string;
+    task_count: number;
+    bytes_transferred: number;
+  }>;
+  top_sessions?: TopSessionUsageRow[];
+  gee_quota_status?: {
+    configured: boolean;
+    verified: boolean;
+    project_id?: string | null;
+    auth_mode: string;
+  } | null;
 }
 
 export async function getPluginsStatus(): Promise<ApplicationPluginsStatusResponse | null> {
@@ -12121,17 +12237,20 @@ export async function testAgentWebSearchConnection(): Promise<
   };
 }
 
-export async function getApplicationUsageStatistics(): Promise<ApplicationUsageStatisticsResponse> {
+export async function getApplicationUsageStatistics(
+  timeWindow?: UsageTimeWindow,
+): Promise<ApplicationUsageStatisticsResponse> {
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();
     if (bridge?.application && typeof (bridge.application as any).getUsageStatistics === "function") {
-      return await (bridge.application as any).getUsageStatistics();
+      return await (bridge.application as any).getUsageStatistics(timeWindow);
     }
   }
   return {
     ok: true,
     collected_at: new Date().toISOString(),
     data_root: "D:\\EOStage",
+    time_window: timeWindow ?? "all",
     sqlite_size_bytes: 0,
     workspace_count: 1,
     session_count: 0,
@@ -12139,11 +12258,18 @@ export async function getApplicationUsageStatistics(): Promise<ApplicationUsageS
     completed_run_count: 0,
     tool_call_count: 0,
     prompt_tokens: 0,
+    input_new_tokens: 0,
     completion_tokens: 0,
     reasoning_tokens: 0,
     cached_tokens: 0,
+    cache_creation_tokens: 0,
     total_tokens: 0,
     model_breakdown: [],
+    top_sessions: [],
+    daily_series: [],
+    tool_breakdown: [],
+    provider_download_breakdown: [],
+    gee_quota_status: null,
     download_total_tasks: 0,
     download_completed_tasks: 0,
     download_active_tasks: 0,
@@ -12507,9 +12633,20 @@ export async function queryOpenGeodata(request: OpenGeodataQueryRequest): Promis
         const record = error && typeof error === "object"
           ? error as Record<string, unknown>
           : null;
+        const rawContext =
+          typeof record?.context === "string"
+            ? record.context
+            : typeof record?.error === "string"
+              ? record.error
+              : typeof error === "string"
+                ? error
+                : "";
+        const extractedSubCode =
+          rawContext.trim().match(/^([A-Z][A-Z0-9_]{3,})\s*:/)?.[1] ?? null;
         return {
           ok: false,
           code: typeof record?.code === "string" ? record.code : "V3_OPEN_GEODATA_QUERY_FAILED",
+          ...(extractedSubCode ? { error_code: extractedSubCode } : {}),
           error: formatBridgeErrorValue(error),
         };
       }

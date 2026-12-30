@@ -22,7 +22,8 @@ pub enum ProxyPolicy {
 
 /// Global outbound routing mode persisted in user network settings.
 /// Default is `Direct` so domestic/high-throughput providers connect directly
-/// while only explicit proxy-required exceptions (`gee`, `bhoonidhi`) use proxy.
+/// while only explicit proxy-required exceptions (`gee`, `bhoonidhi`, `public_data`,
+/// `comet_licsar`) use proxy.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GlobalProxyMode {
@@ -101,27 +102,23 @@ impl NetworkSourceChannel {
 
     pub const fn default_override(self) -> SourceProxyOverride {
         match self {
-            Self::Gee | Self::Bhoonidhi | Self::PublicData => SourceProxyOverride::System,
-            Self::Earthdata
-            | Self::Cdse
-            | Self::UsgsM2m
-            | Self::Dem
-            | Self::Gacos
-            | Self::Mpc
-            | Self::CometLicsar => SourceProxyOverride::FollowGlobal,
+            Self::Gee | Self::Bhoonidhi | Self::PublicData | Self::CometLicsar => {
+                SourceProxyOverride::System
+            }
+            Self::Earthdata | Self::Cdse | Self::UsgsM2m | Self::Dem | Self::Gacos | Self::Mpc => {
+                SourceProxyOverride::FollowGlobal
+            }
         }
     }
 
     pub const fn default_fallback_policy(self) -> ProviderNetworkPolicy {
         match self {
-            Self::Gee | Self::Bhoonidhi | Self::PublicData => ProviderNetworkPolicy::system(),
-            Self::Earthdata
-            | Self::Cdse
-            | Self::UsgsM2m
-            | Self::Dem
-            | Self::Gacos
-            | Self::Mpc
-            | Self::CometLicsar => ProviderNetworkPolicy::direct(),
+            Self::Gee | Self::Bhoonidhi | Self::PublicData | Self::CometLicsar => {
+                ProviderNetworkPolicy::system()
+            }
+            Self::Earthdata | Self::Cdse | Self::UsgsM2m | Self::Dem | Self::Gacos | Self::Mpc => {
+                ProviderNetworkPolicy::direct()
+            }
         }
     }
 
@@ -510,7 +507,7 @@ impl Default for ChannelProxyPolicies {
             dem: ProviderNetworkPolicy::direct(),
             gacos: ProviderNetworkPolicy::direct(),
             mpc: ProviderNetworkPolicy::direct(),
-            comet_licsar: ProviderNetworkPolicy::direct(),
+            comet_licsar: ProviderNetworkPolicy::system(),
             fallback: ProviderNetworkPolicy::direct(),
         }
     }
@@ -972,24 +969,28 @@ mod tests {
     }
 
     #[test]
-    fn default_per_channel_routing_is_direct_except_gee_bhoonidhi_and_public_data() {
+    fn default_per_channel_routing_is_direct_except_gee_bhoonidhi_public_data_and_licsar() {
         let settings = ParsedNetworkProxyFile::default();
         assert_eq!(settings.global_proxy_mode(), GlobalProxyMode::Direct);
         assert_eq!(
             detect_network_scene_preset(&settings),
             Some(NetworkScenePreset::SmartSplit)
         );
+        for proxy_ch in [
+            NetworkSourceChannel::Gee,
+            NetworkSourceChannel::Bhoonidhi,
+            NetworkSourceChannel::PublicData,
+            NetworkSourceChannel::CometLicsar,
+        ] {
+            assert_eq!(
+                resolve_channel_proxy(&settings, proxy_ch),
+                ResolvedProxyPolicy::System,
+                "channel {proxy_ch:?} must default to system proxy"
+            );
+        }
         assert_eq!(
-            resolve_channel_proxy(&settings, NetworkSourceChannel::Gee),
-            ResolvedProxyPolicy::System
-        );
-        assert_eq!(
-            resolve_channel_proxy(&settings, NetworkSourceChannel::Bhoonidhi),
-            ResolvedProxyPolicy::System
-        );
-        assert_eq!(
-            resolve_channel_proxy(&settings, NetworkSourceChannel::PublicData),
-            ResolvedProxyPolicy::System
+            ChannelProxyPolicies::default().comet_licsar,
+            ProviderNetworkPolicy::system()
         );
         for ch in [
             NetworkSourceChannel::Earthdata,
@@ -998,7 +999,6 @@ mod tests {
             NetworkSourceChannel::Dem,
             NetworkSourceChannel::Gacos,
             NetworkSourceChannel::Mpc,
-            NetworkSourceChannel::CometLicsar,
         ] {
             assert_eq!(
                 resolve_channel_proxy(&settings, ch),
@@ -1289,7 +1289,8 @@ mod tests {
                         let expected = match ch {
                             NetworkSourceChannel::Gee
                             | NetworkSourceChannel::Bhoonidhi
-                            | NetworkSourceChannel::PublicData => ResolvedProxyPolicy::System,
+                            | NetworkSourceChannel::PublicData
+                            | NetworkSourceChannel::CometLicsar => ResolvedProxyPolicy::System,
                             _ => ResolvedProxyPolicy::Direct,
                         };
                         assert_eq!(resolve_channel_proxy(&settings, ch), expected);

@@ -94,7 +94,7 @@ export const KNOWN_NETWORK_SOURCES: SourceProxyMeta[] = [
     probeId: "comet_licsar",
     name_zh: "COMET-LiCSAR",
     site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/",
-    default_override: "follow_global",
+    default_override: "system",
   },
 ];
 
@@ -692,17 +692,11 @@ export function resolveNetworkChannelForContext(
     const fromUrl = matchChannelByUrlOrHost(ctx.errorText);
     if (fromUrl) return fromUrl;
   }
-  for (const specific of [ctx.datasetId, ctx.resourceId, ctx.demSource]) {
-    const matched = matchChannelByToken(specific);
-    if (matched === "gee" || matched === "public_data") {
-      return matched;
-    }
-  }
   for (const candidate of [
-    ctx.demSource,
-    ctx.providerId,
     ctx.datasetId,
     ctx.resourceId,
+    ctx.demSource,
+    ctx.providerId,
   ]) {
     const matched = matchChannelByToken(candidate);
     if (matched) return matched;
@@ -717,10 +711,10 @@ const NON_TRANSPORT_MESSAGE_RE =
   /(?:\b401\b|\b403\b|\b404\b|\b429\b|unauthorized|forbidden|未登录|需要登录|凭据缺失|账号未配置|空间不足|磁盘不可写|已取消|参数无效|请选择研究区|ログインが必要|認証失敗)/i;
 
 const TRANSPORT_CODE_RE =
-  /(?:TIMEOUT|TRANSPORT|NETWORK|CONNECT|TLS|SSL|DNS|UNREACHABLE|UPSTREAM_UNAVAILABLE|CONNECTION_RESET|EOF|GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED|GEE_OAUTH_TOKEN_EXCHANGE_NETWORK_ERROR|SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST)/i;
+  /(?:TIMEOUT|TRANSPORT|NETWORK|CONNECT|TLS|SSL|DNS|UNREACHABLE|UPSTREAM_UNAVAILABLE|JASMIN_UNAVAILABLE|LICSAR_TRACK_DISCOVERY_FAILED|CONNECTION_RESET|EOF|GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED|GEE_OAUTH_TOKEN_EXCHANGE_NETWORK_ERROR|SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST)/i;
 
 const TRANSPORT_MESSAGE_RE =
-  /(?:dns|failed to lookup address|nodename nor servname|name or service not known|no such host|getaddrinfo|域名解析|无法解析|connection reset|tcp reset|econnreset|econnrefused|connection refused|connection closed before message|unexpected eof|broken pipe|network is unreachable|no route to host|error sending request|client error \(connect\)|tcp connect error|GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED|GEE_OAUTH_TOKEN_EXCHANGE_NETWORK_ERROR|SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST|连接重置|连接被重置|连接失败|连接中断|拒绝连接|网络不可达|无法连接|无法建立连接|连接暂时失败|服务不可达|timed?\s*out|etimedout|deadline elapsed|超时|タイムアウト|tls|ssl|handshake|certificate|invalid peer certificate|unexpected message|握手失败|证书|ハンドシェイク|接続できません|ネットワークに到達)/i;
+  /(?:dns|failed to lookup address|nodename nor servname|name or service not known|no such host|getaddrinfo|域名解析|无法解析|connection reset|tcp reset|econnreset|econnrefused|connection refused|connection failed|connection closed before message|unexpected eof|broken pipe|network is unreachable|no route to host|unable to reach|check your network or proxy settings|error sending request|client error \(connect\)|tcp connect error|GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED|GEE_OAUTH_TOKEN_EXCHANGE_NETWORK_ERROR|SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST|连接重置|连接被重置|连接失败|连接中断|拒绝连接|网络不可达|无法连接|无法建立连接|连接暂时失败|服务不可达|请检查网络或代理设置|timed?\s*out|etimedout|deadline elapsed|超时|タイムアウト|tls|ssl|handshake|certificate|invalid peer certificate|unexpected message|握手失败|证书|ハンドシェイク|接続できません|接続に失敗|到達できません|ネットワークに到達|ネットワークまたはプロキシ設定を確認)/i;
 
 export function isNetworkTransportFailure(input: {
   codes?: readonly (string | null | undefined)[] | null;

@@ -99,7 +99,7 @@ fn is_valid_wgs84_bbox(b: [f64; 4]) -> bool {
         && b[3] > b[1]
 }
 
-fn parse_workspace_aoi_bbox_json(raw: &str) -> Option<[f64; 4]> {
+pub(crate) fn parse_workspace_aoi_bbox_json(raw: &str) -> Option<[f64; 4]> {
     let val: Value = serde_json::from_str(raw).ok()?;
     let bbox = if let Some(arr) = val.as_array() {
         if arr.len() != 4 {
@@ -131,6 +131,166 @@ fn parse_workspace_aoi_bbox_json(raw: &str) -> Option<[f64; 4]> {
     } else {
         None
     }
+}
+
+pub(crate) fn upsert_geo_compute_script_in_code_runner(
+    ws_root: &Path,
+    policy: &insar_agent::local_files::WorkspacePathPolicy,
+    input: &insar_agent::geo_compute::GeoComputeInput,
+    mount_bindings: &[insar_agent::compute_target::MountBinding],
+    session_id: Option<&str>,
+    output: Option<&insar_agent::geo_compute::GeoComputeOutput>,
+) -> Option<insar_agent::script_artifact::ExecutableScriptArtifact> {
+    use insar_agent::geo_compute::sha256_hex;
+    use insar_agent::local_files::{classify_workspace_path, WorkspaceZone};
+    use insar_agent::script_artifact::{
+        validate_script_artifact, validate_script_rel_path_for_target, ExecutableScriptArtifact,
+        NetworkPolicy, ScriptComputeTarget, ScriptInputMount, ScriptOutputZoneW,
+        ScriptRevisionSource,
+    };
+
+    let raw_rel_path = output
+        .map(|o| o.script.rel_path.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(input.script_rel_path.as_str());
+
+    let resolved_env_name = output
+        .map(|o| o.env_fingerprint.name.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            input
+                .env_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| crate::compute_local::resolve_workspace_conda_env(ws_root))
+        .unwrap_or_else(|| "auto".to_owned());
+
+    let target = ScriptComputeTarget::LocalPythonGeoCompute {
+        env_name: resolved_env_name,
+        network_policy: NetworkPolicy::Deny,
+    };
+    let norm_rel = validate_script_rel_path_for_target(raw_rel_path, &target).ok()?;
+
+    if std::fs::symlink_metadata(ws_root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let script_abs = ws_root.join(&norm_rel);
+    if !script_abs.is_file()
+        || std::fs::symlink_metadata(&script_abs).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return None;
+    }
+    if !matches!(
+        classify_workspace_path(&script_abs, policy),
+        Ok(WorkspaceZone::WritableScripts | WorkspaceZone::WritableScratch)
+    ) {
+        return None;
+    }
+
+    let code = std::fs::read_to_string(&script_abs).ok()?;
+    if code.trim().is_empty() || code.contains('\0') || code.len() > target.max_script_bytes() {
+        return None;
+    }
+
+    let store = crate::code_runner_store::CodeRunnerStore::from_workspace_root(ws_root);
+    let script_id =
+        crate::code_runner_commands::resolve_auto_script_id(&store, &input.workspace_id, &norm_rel);
+
+    let default_title = norm_rel
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&script_id)
+        .to_owned();
+    let sid_owned = session_id.unwrap_or("").trim().to_owned();
+    let selected_mounts: Vec<ScriptInputMount> = mount_bindings
+        .iter()
+        .filter(|m| input.input_mounts.is_empty() || input.input_mounts.contains(&m.alias))
+        .map(|m| ScriptInputMount {
+            mount_name: m.alias.clone(),
+            data_uri: m.uri.to_canonical_string(),
+            read_only: true,
+            expected_sha256: None,
+        })
+        .collect();
+    let timeout_sec = input.timeout_sec.clamp(5, 1800);
+
+    let (saved_art, saved_version) = match store.get_script(&script_id, None) {
+        Ok((mut existing_art, existing_snap, _, _))
+            if existing_art.zone_w_output.workspace_id == input.workspace_id =>
+        {
+            let next_sha = sha256_hex(code.as_bytes());
+            if existing_snap.script_sha256 == next_sha && existing_art.target == target {
+                (existing_art, existing_snap.version)
+            } else {
+                if !sid_owned.is_empty() {
+                    existing_art.session_id = sid_owned;
+                }
+                existing_art.target = target;
+                existing_art.script_rel_path = norm_rel;
+                existing_art.zone_r_inputs = selected_mounts;
+                existing_art.timeout_sec = timeout_sec;
+                validate_script_artifact(&existing_art).ok()?;
+                let (art, snap) = store
+                    .save_revision(
+                        existing_art,
+                        &code,
+                        ScriptRevisionSource::AgentGenerated,
+                        None,
+                    )
+                    .ok()?;
+                (art, snap.version)
+            }
+        }
+        _ => {
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let artifact = ExecutableScriptArtifact {
+                schema_version: 1,
+                script_id: script_id.clone(),
+                title: default_title,
+                session_id: sid_owned,
+                origin_event_seq: None,
+                target,
+                script_rel_path: norm_rel,
+                current_version: 1,
+                parameters: Vec::new(),
+                zone_r_inputs: selected_mounts,
+                zone_w_output: ScriptOutputZoneW {
+                    workspace_id: input.workspace_id.clone(),
+                    output_rel_dir: format!("outputs/code_runs/{script_id}"),
+                    expected_layers: Vec::new(),
+                },
+                timeout_sec,
+                created_at_utc: now.clone(),
+                updated_at_utc: now,
+                last_run_id: None,
+                last_run_status: None,
+            };
+            validate_script_artifact(&artifact).ok()?;
+            let (art, snap) = store
+                .save_revision(artifact, &code, ScriptRevisionSource::AgentGenerated, None)
+                .ok()?;
+            (art, snap.version)
+        }
+    };
+
+    if let Some(out) = output {
+        let _ = store.record_run_result(
+            &saved_art.script_id,
+            saved_version,
+            &out.run_id,
+            out.status,
+            out.duration_ms,
+        );
+        if let Ok((refreshed_art, _, _, _)) = store.get_script(&saved_art.script_id, None) {
+            return Some(refreshed_art);
+        }
+    }
+    Some(saved_art)
 }
 
 const PHYSICS_CIRCUIT_BREAKER_REGISTRY_CAPACITY: usize = 256;
@@ -1365,7 +1525,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if open_geodata_active {
             tools.push(ToolDescription {
                 name: "open_geodata_query".into(),
-                description: "地学与遥感数据源检索与下载工具，支持白名单数据源：AWS Open Data（aws_sentinel1_grd、noaa_aws_weather、overture_maps）、Microsoft Planetary Computer Sentinel-1 RTC（mpc_s1_rtc）、NASA OPERA RTC-S1（opera_rtc_s1）、GEM 全球活动断层（gem_active_faults）、open_dem_tiles、whu_clcd、tum_eot20、gebco_2026、noaa_etopo_2022、Esri 历史影像元信息检索（esri_wayback_versions、esri_wayback_probe_zoom、esri_wayback_scan_start、esri_wayback_scan_status、esri_wayback_scan_cancel）、ISRO Bhoonidhi（bhoonidhi_eos04_mrs_l2b、bhoonidhi_resourcesat_liss4、bhoonidhi_irs1a_liss、bhoonidhi_eos04_sm）以及白名单底图瓦片下载（xyz_satellite_tiles）".into(),
+                description: "地学与遥感数据源检索与下载工具，支持白名单数据源：AWS Open Data（aws_sentinel1_grd、noaa_aws_weather、overture_maps）、Microsoft Planetary Computer Sentinel-1 RTC（mpc_s1_rtc）、NASA OPERA RTC-S1（opera_rtc_s1）、COMET-LiCSAR 全球干涉图与相干图（comet_licsar）、GEM 全球活动断层（gem_active_faults）、open_dem_tiles、whu_clcd、tum_eot20、gebco_2026、noaa_etopo_2022、Esri 历史影像元信息检索（esri_wayback_versions、esri_wayback_probe_zoom、esri_wayback_scan_start、esri_wayback_scan_status、esri_wayback_scan_cancel）、ISRO Bhoonidhi（bhoonidhi_eos04_mrs_l2b、bhoonidhi_resourcesat_liss4、bhoonidhi_irs1a_liss、bhoonidhi_eos04_sm）以及白名单底图瓦片下载（xyz_satellite_tiles）".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -1373,7 +1533,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "properties": {
                         "dataset": {
                             "type": "string",
-                            "description": "白名单数据源标识：aws_sentinel1_grd | mpc_s1_rtc | noaa_aws_weather | overture_maps | opera_rtc_s1 | gem_active_faults | open_dem_tiles | whu_clcd | tum_eot20 | gebco_2026 | noaa_etopo_2022 | esri_wayback_versions | esri_wayback_probe_zoom | esri_wayback_scan_start | esri_wayback_scan_status | esri_wayback_scan_cancel | bhoonidhi_eos04_mrs_l2b | bhoonidhi_resourcesat_liss4 | bhoonidhi_irs1a_liss | bhoonidhi_eos04_sm | xyz_satellite_tiles"
+                            "description": "白名单数据源标识：aws_sentinel1_grd | mpc_s1_rtc | noaa_aws_weather | overture_maps | opera_rtc_s1 | comet_licsar | gem_active_faults | open_dem_tiles | whu_clcd | tum_eot20 | gebco_2026 | noaa_etopo_2022 | esri_wayback_versions | esri_wayback_probe_zoom | esri_wayback_scan_start | esri_wayback_scan_status | esri_wayback_scan_cancel | bhoonidhi_eos04_mrs_l2b | bhoonidhi_resourcesat_liss4 | bhoonidhi_irs1a_liss | bhoonidhi_eos04_sm | xyz_satellite_tiles"
                         },
                         "bbox": {
                             "type": "array",
@@ -1391,6 +1551,11 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         "keyword": { "type": "string", "description": "可选：检索筛选关键词，或用于 xyz_satellite_tiles 指定内置图源与导出规约（如 arcgis_satellite:15:mosaic:gtiff 或 wayback_3692:15:nomosaic:pmtiles）与 esri_wayback_scan_start 扫描模式（fast | fine）" },
                         "code": { "type": "string", "description": "可选：Wayback 历史版本 ID（esri_wayback_probe_zoom）或扫描任务 scan_id（esri_wayback_scan_status 与 esri_wayback_scan_cancel）" },
                         "dem_product": { "type": "string", "description": "可选：子产品或模式（如 gfs | goes19 | buildings | places | cop30）" },
+                        "product_type": {
+                            "type": "string",
+                            "enum": ["coherence", "unwrapped", "wrapped", "dem", "all"],
+                            "description": "可选：COMET-LiCSAR 子产物类型（coherence 相干图 / unwrapped 解缠相位 / wrapped 滤波缠绕相位 / dem 帧级高程 DEM / all 全部）"
+                        },
                         "osm_tag": { "type": "string", "description": "可选：下载指定条目 item_id" },
                         "year": { "type": "integer", "description": "可选：缩放层级整数（用于 esri_wayback_scan_start 或 xyz_satellite_tiles）" },
                         "zooms": {
@@ -2324,6 +2489,8 @@ struct BuiltinSkillManifestEntry {
     #[serde(default)]
     name_zh: String,
     #[serde(default)]
+    discipline: String,
+    #[serde(default)]
     slash_command: String,
     #[serde(default)]
     files: Vec<BuiltinSkillManifestFile>,
@@ -2488,19 +2655,22 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
         .unwrap_or_default();
     // Deduplicate skills deterministically with strict precedence:
     // custom (2) > plugin (1, sorted by plugin.id ascending) > builtin (0).
-    // Iterating the BTreeMap emits exactly one authoritative entry per skill_id
-    // in stable byte-identical order to maximize prompt-cache hit rate.
-    let mut resolved_skills: std::collections::BTreeMap<String, (u8, String)> =
+    // Group resolved entries by L1 domain category in fixed rank order with a
+    // bounded character budget to preserve prompt-cache stability.
+    const AVAILABLE_SKILLS_MAX_CHARS: usize = 8192;
+    const AVAILABLE_SKILL_DESC_MAX_CHARS: usize = 160;
+    let mut resolved_skills: std::collections::BTreeMap<String, (u8, (u8, &'static str), String)> =
         std::collections::BTreeMap::new();
     for skill in builtin_skill_entries() {
         if disabled_skills.contains(&skill.id) {
             continue;
         }
+        let category = l1_skill_category(&skill.discipline);
         let line = format!(
             "- `{}` ({}, {})\n",
             skill.id, skill.name_zh, skill.slash_command
         );
-        resolved_skills.insert(skill.id.clone(), (0, line));
+        resolved_skills.insert(skill.id.clone(), (0, category, line));
     }
     if let Some(data_dir) = app_data_dir {
         if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
@@ -2522,18 +2692,20 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
                         // matching resolve_skill_dir_and_source.
                         if resolved_skills
                             .get(&skill.id)
-                            .is_some_and(|(prio, _)| *prio >= 1)
+                            .is_some_and(|(prio, _, _)| *prio >= 1)
                         {
                             continue;
                         }
                         let safe_name = insar_agent::history::outbound_text(skill.name.trim());
-                        let safe_desc =
-                            insar_agent::history::outbound_text(skill.description.trim());
+                        let safe_desc = truncate_skill_summary(
+                            &insar_agent::history::outbound_text(skill.description.trim()),
+                            AVAILABLE_SKILL_DESC_MAX_CHARS,
+                        );
                         let line = format!(
                             "- `{}` ({}, resolved_source=plugin:{}): {}\n",
                             skill.id, safe_name, plugin.id, safe_desc
                         );
-                        resolved_skills.insert(skill.id, (1, line));
+                        resolved_skills.insert(skill.id, (1, l1_skill_category("plugin"), line));
                     }
                 }
             }
@@ -2546,21 +2718,105 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
             }
             let safe_name = insar_agent::history::outbound_text(custom.name.trim());
             let safe_slash = insar_agent::history::outbound_text(custom.slash_command.trim());
-            let safe_desc = insar_agent::history::outbound_text(custom.description.trim());
+            let safe_desc = truncate_skill_summary(
+                &insar_agent::history::outbound_text(custom.description.trim()),
+                AVAILABLE_SKILL_DESC_MAX_CHARS,
+            );
             let line = format!(
                 "- `{}` ({}, {}, resolved_source=custom): {}\n",
                 custom.id, safe_name, safe_slash, safe_desc
             );
-            resolved_skills.insert(custom.id, (2, line));
+            resolved_skills.insert(custom.id, (2, l1_skill_category("custom"), line));
         }
     }
-    prompt.push_str("<available_skills>\n");
-    prompt.push_str("需要专业遥感/InSAR/GIS/灾害规程时先调用 `skill_read(skill_id)`：\n");
-    for (_, (_, line)) in resolved_skills {
-        prompt.push_str(&line);
-    }
-    prompt.push_str("</available_skills>");
+    prompt.push_str(&render_grouped_available_skills(
+        &resolved_skills,
+        AVAILABLE_SKILLS_MAX_CHARS,
+    ));
     prompt
+}
+
+fn l1_skill_category(discipline: &str) -> (u8, &'static str) {
+    match discipline.trim() {
+        "insar-sar" => (0, "SAR & Remote Sensing"),
+        "gis-spatial" => (1, "GIS & Spatial Analysis"),
+        "earth-env" => (2, "Earth & Environmental Science"),
+        "skill-engineering" => (3, "Workflow & Skill Engineering"),
+        "plugin" => (4, "Plugin Skills"),
+        "custom" => (5, "Custom Skills"),
+        _ => (6, "Other Skills"),
+    }
+}
+
+fn truncate_skill_summary(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = trimmed.chars().take(keep).collect();
+    format!("{prefix}...")
+}
+
+fn render_grouped_available_skills(
+    resolved_skills: &std::collections::BTreeMap<String, (u8, (u8, &'static str), String)>,
+    max_chars: usize,
+) -> String {
+    let mut grouped: std::collections::BTreeMap<(u8, &'static str), Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for (_, category, line) in resolved_skills.values() {
+        grouped.entry(*category).or_default().push(line.as_str());
+    }
+    let total_skills = resolved_skills.len();
+    let mut body =
+        String::from("需要专业遥感/InSAR/GIS/灾害规程时先调用 `skill_read(skill_id)`：\n");
+    let mut body_chars = body.chars().count();
+    let mut emitted = 0usize;
+    let footer_reserve = 96usize;
+    let mut truncated = false;
+
+    for ((_, heading), lines) in grouped {
+        let heading_line = format!("### {heading}\n");
+        let heading_chars = heading_line.chars().count();
+        let mut heading_written = false;
+        for line in lines {
+            let line_chars = line.chars().count();
+            let extra = if heading_written {
+                line_chars
+            } else {
+                heading_chars + line_chars
+            };
+            let needs_reserve = emitted + 1 < total_skills;
+            let limit = if needs_reserve {
+                max_chars.saturating_sub(footer_reserve)
+            } else {
+                max_chars
+            };
+            if emitted > 0 && body_chars + extra > limit {
+                truncated = true;
+                break;
+            }
+            if !heading_written {
+                body.push_str(&heading_line);
+                body_chars += heading_chars;
+                heading_written = true;
+            }
+            body.push_str(line);
+            body_chars += line_chars;
+            emitted += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    let omitted = total_skills.saturating_sub(emitted);
+    if omitted > 0 {
+        body.push_str(&format!(
+            "- ... ({omitted} more skills omitted by char budget; call skill_read(skill_id) by id)\n"
+        ));
+    }
+    format!("<available_skills>\n{body}</available_skills>")
 }
 
 fn is_safe_skill_id(id: &str) -> bool {
@@ -4290,7 +4546,7 @@ impl DesktopGeeAgentService {
             obj.remove("_eostage_run_id");
             obj.remove("_eostage_approval_plan_id");
         }
-        let parsed: insar_agent::geo_compute::GeoComputeInput =
+        let mut parsed: insar_agent::geo_compute::GeoComputeInput =
             match serde_json::from_value(stripped) {
                 Ok(v) => v,
                 Err(err) => {
@@ -4363,6 +4619,12 @@ impl DesktopGeeAgentService {
             }
         }
         let ws_root_for_scrub = ws_root.clone();
+        let ws_root_for_store = ws_root.clone();
+        parsed.env_name = crate::compute_local::resolve_default_env_name(
+            &app_data_dir,
+            &ws_root,
+            parsed.env_name.as_deref(),
+        );
         let policy =
             insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(ws_root, ro_mounts);
         let breaker_key = run_id.map(|rid| {
@@ -4402,12 +4664,53 @@ impl DesktopGeeAgentService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.upsert(key, breaker);
         }
+        let registered_artifact = upsert_geo_compute_script_in_code_runner(
+            &ws_root_for_store,
+            &policy,
+            &parsed,
+            &mount_bindings,
+            session_id,
+            exec_res.as_ref().ok(),
+        );
+        if let (Ok(ref out), Some(ref art)) = (&exec_res, &registered_artifact) {
+            if out.status == insar_agent::geo_compute::GeoComputeStatus::Succeeded {
+                let files: Vec<Value> = out
+                    .artifacts
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "rel_path": a.rel_path,
+                            "size_bytes": a.size_bytes,
+                            "kind": a.kind,
+                        })
+                    })
+                    .collect();
+                if let Some(ref rt) = self.insar_runtime {
+                    rt.emit(
+                        "code_runner:artifact_updated",
+                        json!({
+                            "run_id": out.run_id,
+                            "script_id": art.script_id,
+                            "workspace_id": out.workspace_id,
+                            "source_kind": "geo_compute",
+                            "lineage_entry_id": out.lineage_entry_id,
+                            "files": files,
+                            "layer_records": [],
+                            "artifact": art,
+                        }),
+                    );
+                }
+            }
+        }
         Ok(match exec_res {
             Ok(out) => {
                 let is_ok = out.status == insar_agent::geo_compute::GeoComputeStatus::Succeeded;
                 let mut val = serde_json::to_value(&out).unwrap_or_else(|_| json!({"ok": false}));
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("ok".to_owned(), json!(is_ok));
+                    if let Some(ref art) = registered_artifact {
+                        obj.insert("script_id".to_owned(), json!(art.script_id));
+                    }
                 }
                 // Strip local file:/// URIs and scrub absolute path tokens inline
                 // inside stdout/stderr so multi-line Python tracebacks survive
@@ -5092,6 +5395,7 @@ fn is_agent_allowlisted_open_geodata_dataset(dataset_norm: &str) -> bool {
             | "bhoonidhi_eos04_sm"
             | "opera_rtc_s1"
             | "mpc_s1_rtc"
+            | "comet_licsar"
             | "gem_active_faults"
     )
 }
@@ -12050,7 +12354,7 @@ data: [DONE]
         assert!(prompt.contains("Disaster Response Playbooks"));
 
         let manifest_skills = builtin_skill_entries();
-        assert_eq!(manifest_skills.len(), 29);
+        assert_eq!(manifest_skills.len(), 35);
         for skill in &manifest_skills {
             assert!(
                 prompt.contains(&format!("`{}`", skill.id)),
@@ -12425,6 +12729,21 @@ data: [DONE]
         assert!(og.description.contains("opera_rtc_s1"));
         assert!(og.description.contains("mpc_s1_rtc"));
         assert!(og.description.contains("gem_active_faults"));
+        assert!(og.description.contains("comet_licsar"));
+        assert_eq!(
+            og.parameters["properties"]["product_type"]["enum"],
+            json!(["coherence", "unwrapped", "wrapped", "dem", "all"])
+        );
+        validate_open_geodata_agent_input(
+            &root,
+            &json!({
+                "dataset": "comet_licsar",
+                "tool_name": "search",
+                "product_type": "unwrapped",
+                "bbox": [116.8, 31.4, 117.7, 32.2]
+            }),
+        )
+        .expect("comet_licsar search with structured product_type must pass allowlist");
 
         // Unsupported crop and invalid filters on gem_active_faults via outer entrypoint must reject with zero disk side effects
         for bad_gem in [
@@ -13086,7 +13405,7 @@ data: [DONE]
     #[test]
     fn six_textbook_skills_pass_outbound_nested_value_without_collapsing() {
         let entries = builtin_skill_entries();
-        assert_eq!(entries.len(), 29, "expected all 29 public builtin skills");
+        assert_eq!(entries.len(), 35, "expected all 35 public builtin skills");
         for entry in &entries {
             let skill_id = entry.id.as_str();
             let res = execute_skill_read(None, &json!({ "skill_id": skill_id }));
@@ -13498,6 +13817,71 @@ data: [DONE]
         assert!(sar_after[0].contains("resolved_source=plugin:a-plugin-first"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn available_skills_groups_by_l1_category_and_enforces_char_budget() {
+        let prompt = build_desktop_extension_system_prompt(None);
+        let catalog_slice = prompt
+            .split("<available_skills>")
+            .nth(1)
+            .and_then(|s| s.split("</available_skills>").next())
+            .expect("available_skills block");
+
+        let pos_sar = catalog_slice
+            .find("### SAR & Remote Sensing\n")
+            .expect("SAR & Remote Sensing L1 category header");
+        let pos_gis = catalog_slice
+            .find("### GIS & Spatial Analysis\n")
+            .expect("GIS & Spatial Analysis L1 category header");
+        let pos_earth = catalog_slice
+            .find("### Earth & Environmental Science\n")
+            .expect("Earth & Environmental Science L1 category header");
+        let pos_eng = catalog_slice
+            .find("### Workflow & Skill Engineering\n")
+            .expect("Workflow & Skill Engineering L1 category header");
+        assert!(
+            pos_sar < pos_gis && pos_gis < pos_earth && pos_earth < pos_eng,
+            "L1 categories must appear in deterministic canonical order"
+        );
+        assert!(
+            !catalog_slice.contains("more skills omitted"),
+            "all built-in skills should fit comfortably inside the default char budget"
+        );
+
+        let mut synthetic = std::collections::BTreeMap::new();
+        for idx in 0..12 {
+            let id = format!("demo-skill-{idx:02}");
+            let disc = match idx % 3 {
+                0 => "insar-sar",
+                1 => "gis-spatial",
+                _ => "earth-env",
+            };
+            let line = format!(
+                "- `{id}` (Demo Skill {idx:02}, /{id}): {}\n",
+                "x".repeat(40)
+            );
+            synthetic.insert(id, (0u8, l1_skill_category(disc), line));
+        }
+        let bounded = render_grouped_available_skills(&synthetic, 420);
+        let inner = bounded
+            .strip_prefix("<available_skills>\n")
+            .and_then(|s| s.strip_suffix("</available_skills>"))
+            .expect("wrapped in <available_skills>");
+        assert!(
+            inner.chars().count() <= 420,
+            "bounded catalog exceeded max_chars: {}",
+            inner.chars().count()
+        );
+        assert!(
+            inner.contains("more skills omitted by char budget"),
+            "bounded catalog must report omitted skills: {inner}"
+        );
+        assert_eq!(
+            bounded,
+            render_grouped_available_skills(&synthetic, 420),
+            "grouped catalog rendering must be deterministic"
+        );
     }
 
     #[test]
@@ -18194,5 +18578,116 @@ data: [DONE]
             unsafe_sanitized["physics_guard"]["findings"][0]["message"].as_str(),
             Some("[local]")
         );
+    }
+
+    #[test]
+    fn upsert_geo_compute_script_registers_on_success_and_failed_run_when_script_exists() {
+        let tmp = std::env::temp_dir().join(format!("eostage-agent-gc-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws_root = tmp.join("ws");
+        std::fs::create_dir_all(ws_root.join("scripts")).unwrap();
+        let policy = insar_agent::local_files::WorkspacePathPolicy::from_workspace_root(
+            ws_root.clone(),
+            Vec::new(),
+        );
+        let input = insar_agent::geo_compute::GeoComputeInput {
+            workspace_id: "ws-native".to_owned(),
+            script_rel_path: "scripts/compute_slope.py".to_owned(),
+            script_content: Some("print('slope')\n".to_owned()),
+            env_name: Some("geo-py311".to_owned()),
+            timeout_sec: 120,
+            ..Default::default()
+        };
+
+        // 1. Before script exists on disk (e.g. preflight blocked before write), must NOT register.
+        assert!(upsert_geo_compute_script_in_code_runner(
+            &ws_root,
+            &policy,
+            &input,
+            &[],
+            Some("sess-native"),
+            None,
+        )
+        .is_none());
+
+        // 2. Write script to disk and simulate a failed run -> still registers so user can fix/re-run!
+        std::fs::write(
+            ws_root.join("scripts/compute_slope.py"),
+            "raise RuntimeError('boom')\n",
+        )
+        .unwrap();
+        let failed_out = insar_agent::geo_compute::GeoComputeOutput {
+            run_id: "gc_fail_1".to_owned(),
+            workspace_id: "ws-native".to_owned(),
+            target_id: "local".to_owned(),
+            status: insar_agent::geo_compute::GeoComputeStatus::Failed,
+            exit_code: 1,
+            duration_ms: 120,
+            script: insar_agent::geo_compute::GeoComputeScriptInfo {
+                rel_path: "scripts/compute_slope.py".to_owned(),
+                sha256: "abc".to_owned(),
+            },
+            env_fingerprint: insar_agent::compute_target::EnvFingerprint {
+                kind: "conda".to_owned(),
+                name: "geo-py311".to_owned(),
+                python_version: "3.11.9".to_owned(),
+                key_packages: Default::default(),
+            },
+            logs: insar_agent::geo_compute::GeoComputeLogs {
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+                complete: true,
+                full_log_rel_path: None,
+            },
+            artifacts: Vec::new(),
+            lineage_entry_id: "lin_fail_1".to_owned(),
+            physics_guard: None,
+        };
+        let art_fail = upsert_geo_compute_script_in_code_runner(
+            &ws_root,
+            &policy,
+            &input,
+            &[],
+            Some("sess-native"),
+            Some(&failed_out),
+        )
+        .expect("failed run with script on disk must register");
+        assert_eq!(art_fail.script_id, "compute_slope");
+        assert_eq!(art_fail.script_rel_path, "scripts/compute_slope.py");
+        assert_eq!(art_fail.current_version, 1);
+        assert_eq!(
+            art_fail.last_run_status,
+            Some(insar_agent::geo_compute::GeoComputeStatus::Failed)
+        );
+
+        // 3. Fix script and simulate succeeded run -> creates v2 and updates last_run_status.
+        std::fs::write(ws_root.join("scripts/compute_slope.py"), "print('ok')\n").unwrap();
+        let mut ok_out = failed_out;
+        ok_out.run_id = "gc_ok_2".to_owned();
+        ok_out.status = insar_agent::geo_compute::GeoComputeStatus::Succeeded;
+        ok_out.exit_code = 0;
+        let art_ok = upsert_geo_compute_script_in_code_runner(
+            &ws_root,
+            &policy,
+            &input,
+            &[],
+            Some("sess-native"),
+            Some(&ok_out),
+        )
+        .expect("succeeded run must update revision");
+        assert_eq!(art_ok.script_id, "compute_slope");
+        assert_eq!(art_ok.current_version, 2);
+        assert_eq!(
+            art_ok.last_run_status,
+            Some(insar_agent::geo_compute::GeoComputeStatus::Succeeded)
+        );
+
+        let store = crate::code_runner_store::CodeRunnerStore::from_workspace_root(&ws_root);
+        let listed = store.list_scripts().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].script_id, "compute_slope");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
