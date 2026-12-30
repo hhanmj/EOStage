@@ -2854,9 +2854,12 @@ fn sanitize_skill_rel_path(raw: Option<&str>) -> Result<PathBuf, &'static str> {
 
 fn candidate_builtin_skills_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    roots.push(manifest_dir.join("../ui/public/skills"));
-    roots.push(manifest_dir.join("../ui/dist/skills"));
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        roots.push(manifest_dir.join("../ui/public/skills"));
+        roots.push(manifest_dir.join("../ui/dist/skills"));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             roots.push(parent.join("skills"));
@@ -5338,10 +5341,16 @@ impl DesktopGeeAgentService {
                 };
             }
         }
+        let rewritten_sync_req = if is_xyz_tiles {
+            rewrite_scientific_basemap_sync_xyz_request(&req)
+        } else {
+            None
+        };
+        let exec_req = rewritten_sync_req.as_ref().unwrap_or(&req);
         let started = std::time::Instant::now();
         match crate::geodata_tools::execute_open_geodata_query_with_cancel(
             app_data_dir,
-            &req,
+            exec_req,
             cancel_flag,
         ) {
             Ok(mut val) => {
@@ -5363,6 +5372,54 @@ impl DesktopGeeAgentService {
             })),
         }
     }
+}
+
+fn rewrite_scientific_basemap_sync_xyz_request(
+    req: &crate::geodata_tools::OpenGeodataQueryRequest,
+) -> Option<crate::geodata_tools::OpenGeodataQueryRequest> {
+    if req
+        .code
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    let rewrite_spec = |raw: &str| -> Option<(String, &'static str)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (first_token, rest) = match trimmed.split_once(':') {
+            Some((head, tail)) => (head.trim(), Some(tail)),
+            None => (trimmed, None),
+        };
+        let source_key = first_token
+            .split('|')
+            .next()
+            .unwrap_or(first_token)
+            .trim()
+            .to_ascii_lowercase();
+        let template = crate::xyz_tile_task::spec::scientific_basemap_url_template(&source_key)?;
+        let rewritten = match rest {
+            Some(tail) if !tail.is_empty() => format!("custom|wgs84:{tail}"),
+            _ => "custom|wgs84".to_owned(),
+        };
+        Some((rewritten, template))
+    };
+    if let Some((rewritten_spec, template)) = req.keyword.as_deref().and_then(rewrite_spec) {
+        let mut cloned = req.clone();
+        cloned.keyword = Some(rewritten_spec);
+        cloned.code = Some(template.to_owned());
+        return Some(cloned);
+    }
+    if let Some((rewritten_spec, template)) = req.dem_product.as_deref().and_then(rewrite_spec) {
+        let mut cloned = req.clone();
+        cloned.dem_product = Some(rewritten_spec);
+        cloned.code = Some(template.to_owned());
+        return Some(cloned);
+    }
+    None
 }
 
 fn is_agent_allowlisted_open_geodata_dataset(dataset_norm: &str) -> bool {
@@ -6229,23 +6286,24 @@ fn validate_agent_xyz_tile_request(
         .unwrap_or(first_token)
         .trim()
         .to_ascii_lowercase();
-    let allowed_builtin = matches!(
-        source_key.as_str(),
-        "arcgis_satellite"
-            | "arcgis_topo"
-            | "arcgis_street"
-            | "google_satellite"
-            | "google_hybrid"
-            | "google_map"
-            | "gaode_satellite"
-            | "gaode_map"
-            | "tianditu_satellite"
-            | "tianditu_vector"
-            | "osm"
-            | "opentopomap"
-            | "carto_light"
-            | "carto_dark"
-    );
+    let allowed_builtin =
+        matches!(
+            source_key.as_str(),
+            "arcgis_satellite"
+                | "arcgis_topo"
+                | "arcgis_street"
+                | "google_satellite"
+                | "google_hybrid"
+                | "google_map"
+                | "gaode_satellite"
+                | "gaode_map"
+                | "tianditu_satellite"
+                | "tianditu_vector"
+                | "osm"
+                | "opentopomap"
+                | "carto_light"
+                | "carto_dark"
+        ) || crate::xyz_tile_task::spec::scientific_basemap_url_template(&source_key).is_some();
     let allowed_wayback =
         crate::geodata_tools::wayback::parse_wayback_version_id(&source_key).is_some();
     if !allowed_builtin && !allowed_wayback {

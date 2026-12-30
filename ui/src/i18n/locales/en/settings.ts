@@ -242,7 +242,7 @@ export const settings: Messages["settings"] = {
     shareCardCopied: "Usage card copied to clipboard",
     shareCardCopyUnsupported: "Image clipboard copy is unavailable here; use Export PNG instead",
     shareCardExportFailed: "Failed to export usage card. Try again later.",
-    shareCardBrandFooter: "EOStage Offline Telemetry Summary · Scrubbed Aggregates Only",
+    shareCardBrandFooter: "EOStage Offline Usage Summary · Scrubbed Aggregates Only",
     shareCardEoSummary: "EO Transfers: {tasks} tasks · {bytes}",
     shareCardRunsMetric: "{runs} runs",
     shareCardTopModelsHeading: "Top models",
@@ -290,6 +290,9 @@ export const settings: Messages["settings"] = {
     disabledStatus: "Auto-upload disabled; diagnostics remain local only.",
     saveFailedStatus: "Could not save setting; restored previous state.",
     uploadFailedStatus: "Upload failed; local records were kept.",
+    uploadCompleteStatus: "Uploaded {uploaded}/{attempted} diagnostic records.",
+    uploadNonePendingStatus: "No pending diagnostic records to upload.",
+    uploadPartialFailedStatus: "Uploaded {uploaded}, {failed} failed; local records were kept.",
     clearedStatus: "Cleared locally cached diagnostic records.",
     clearFailedStatus: "Could not clear records. Try again later.",
     viewerTitle: "Local sanitized diagnostic records",
@@ -708,7 +711,7 @@ export const settings: Messages["settings"] = {
         },
         admin_boundary_cache: {
           label: "Boundary cache",
-          description: "Resolved administrative boundary polygons for regions and countries (auto-evicted after 30d TTL or size cap)",
+          description: "Resolved administrative boundary polygons for regions and countries (auto-evicted after 90d TTL or size cap)",
         },
         catalog_and_preview_cache: {
           label: "Catalog & preview cache",

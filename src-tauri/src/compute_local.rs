@@ -946,16 +946,26 @@ fn apply_compute_sanitized_env(
     }
 }
 
+fn strip_windows_verbatim_disk_prefix_path(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") || raw.starts_with("//?/") {
+        if let Ok(clean) = crate::workspace_commands::strip_windows_verbatim_disk_prefix(&raw) {
+            return PathBuf::from(clean);
+        }
+    }
+    path
+}
+
 fn canonicalize_path_lossy(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
+        return strip_windows_verbatim_disk_prefix_path(canon);
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         if let Ok(canon_parent) = fs::canonicalize(parent) {
-            return canon_parent.join(name);
+            return strip_windows_verbatim_disk_prefix_path(canon_parent).join(name);
         }
     }
-    path.to_path_buf()
+    strip_windows_verbatim_disk_prefix_path(path.to_path_buf())
 }
 
 #[cfg(target_os = "macos")]
@@ -1944,7 +1954,7 @@ impl ComputeTarget for LocalHostTarget {
 
     fn resolve_uri(&self, uri: &DataURI) -> Result<PathBuf, ComputeTargetError> {
         match uri {
-            DataURI::File { path } => Ok(path.clone()),
+            DataURI::File { path } => Ok(strip_windows_verbatim_disk_prefix_path(path.clone())),
             other => Err(ComputeTargetError::UnsupportedUriScheme(
                 other.scheme().to_owned(),
             )),
@@ -3704,5 +3714,27 @@ conda_env = "insar-mintpy"
         assert!(found.iter().all(|p| !is_windows_store_python_stub_path(p)));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn canonicalize_path_lossy_strips_windows_verbatim_disk_prefix_without_weakening_unc_or_device()
+    {
+        assert_eq!(
+            strip_windows_verbatim_disk_prefix_path(PathBuf::from(
+                r"\\?\C:\Users\alice\mount\dem.tif"
+            )),
+            PathBuf::from(r"C:\Users\alice\mount\dem.tif")
+        );
+        // UNC and device namespace paths are preserved untouched so upstream policy gates reject them.
+        assert_eq!(
+            strip_windows_verbatim_disk_prefix_path(PathBuf::from(
+                r"\\?\UNC\fileserver\share\dem.tif"
+            )),
+            PathBuf::from(r"\\?\UNC\fileserver\share\dem.tif")
+        );
+        assert_eq!(
+            strip_windows_verbatim_disk_prefix_path(PathBuf::from(r"\\.\PhysicalDrive0")),
+            PathBuf::from(r"\\.\PhysicalDrive0")
+        );
     }
 }

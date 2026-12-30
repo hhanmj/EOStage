@@ -1049,3 +1049,115 @@ test("splitMiddleEllipsis preserves .geo.*.tif compound extensions with zero str
   assert.equal(/^\s/.test(titleTail), false);
   assert.equal(/\s$/.test(titleHead), false);
 });
+
+test("long Sentinel-2 optical and SAR filenames enforce overflow containment against preview/clip/download controls while keeping COMET-LiCSAR 17-char Frame ID untruncated", () => {
+  const s2Granule = "S2B_MSIL2A_20261124T030031_N0513_R032_T50SNB_20261124T062550.SAFE";
+  const opticalRow: SceneRow = {
+    ...scene,
+    scene_id: "S2B_OPT_LONG_OVERFLOW_TEST",
+    file_name: s2Granule,
+    platform: "Sentinel-2B",
+    product_type: "S2MSI2A",
+    provider: "microsoft.planetary-computer",
+    dataset: "optical.sentinel-2.l2a",
+    footprint_bbox: { west: 117.1, south: 31.6, east: 117.9, north: 32.2, crs: "EPSG:4326" },
+    assets: [
+      {
+        role: "thumbnail",
+        url: "https://planetarycomputer.microsoft.com/thumb.png",
+        file_name: "thumb.png",
+        media_type: "image/png",
+        size_bytes: null,
+      },
+    ],
+    native_metadata: { logical_dataset: "optical.sentinel-2.l2a" },
+  };
+
+  const optView = render(
+    <CatalogResultRow
+      scene={opticalRow}
+      family="optical"
+      canOpticalAoiClip
+      onOpticalAoiClip={() => {}}
+      onTogglePinPreview={() => {}}
+      onRowAction={() => {}}
+    />,
+  );
+  const optRowRoot = optView.container.querySelector("[data-scene-id]") as HTMLElement | null;
+  assert.ok(optRowRoot !== null && optRowRoot.className.includes("@container"));
+  const optName = optView.getByTestId("product-name");
+  assert.equal(optName.className.includes("min-w-0"), true);
+  assert.equal(optName.className.includes("flex-1"), true);
+  assert.equal(optName.className.includes("overflow-hidden"), true);
+  assert.equal(optName.className.includes("truncate"), false);
+  const optTail = optName.querySelector("span.shrink-0");
+  assert.ok(optTail !== null && optTail.textContent?.endsWith(".SAFE"));
+  assert.equal(optTail.textContent.length <= 10, true, `expected compact optical suffix, got ${optTail.textContent}`);
+
+  const actionsEl = optView.getByTestId("row-actions");
+  assert.equal(actionsEl.className.includes("shrink-0"), true);
+  const previewBtn = optView.getByTestId("row-preview-toggle");
+  const infoBtn = optView.getByTestId("row-info-copy");
+  const clipBtn = optView.getByTestId("btn-optical-aoi-clip-row");
+  const dlBtn = optView.getByRole("button", { name: "下载" });
+  for (const btn of [previewBtn, clipBtn, dlBtn]) {
+    assert.equal(btn.className.includes("shrink-0"), true);
+    assert.equal(btn.className.includes("whitespace-nowrap"), true);
+  }
+  for (const compactBtn of [previewBtn, clipBtn]) {
+    assert.ok(compactBtn.getAttribute("aria-label"), "compact icon-only button must keep aria-label");
+    assert.ok(compactBtn.getAttribute("title"), "compact icon-only button must keep title");
+    const labelSpan = compactBtn.querySelector("span");
+    assert.ok(labelSpan !== null && labelSpan.className.includes("hidden @[480px]:inline"));
+  }
+  assert.equal(infoBtn.className.includes("shrink-0"), true);
+  cleanup();
+
+  // Long SAR granule with preview toggle enforces identical containment
+  const sarView = render(
+    <CatalogResultRow
+      scene={{
+        ...scene,
+        footprint_bbox: { west: 117.1, south: 31.6, east: 117.9, north: 32.2, crs: "EPSG:4326" },
+        assets: [
+          {
+            role: "thumbnail",
+            url: "https://datapool.asf.alaska.edu/thumb.png",
+            file_name: "thumb.png",
+            media_type: "image/png",
+            size_bytes: null,
+          },
+        ],
+      }}
+      family="sar"
+      onTogglePinPreview={() => {}}
+      onRowAction={() => {}}
+    />,
+  );
+  const sarName = sarView.getByTestId("product-name");
+  assert.equal(sarName.className.includes("min-w-0"), true);
+  assert.equal(sarName.className.includes("flex-1"), true);
+  assert.equal(sarName.className.includes("overflow-hidden"), true);
+  assert.equal(sarView.getByTestId("row-preview-toggle").className.includes("shrink-0"), true);
+  cleanup();
+
+  // COMET-LiCSAR 17-char Frame ID stays intact without middle-split while contained by overflow-hidden
+  const licsarRow: SceneRow = {
+    ...scene,
+    scene_id: "LiCSAR_062D_05831_131313_20240606_20240712_unw",
+    file_name: "LiCSAR_062D_05831_131313_bb772b242895c9528d2b8f1a6c_20240606_20240712.geo.unw.tif",
+    dataset: "science.comet.licsar.v1",
+    native_metadata: {
+      frame_id: "062D_05831_131313",
+      pair: "20240606_20240712",
+      track: 62,
+      flight_direction: "DESCENDING",
+      product_type: "GEOCODED_UNW_GEOTIFF",
+    },
+  };
+  const licsarView = render(<CatalogResultRow scene={licsarRow} family="sar" />);
+  const licsarName = licsarView.getByTestId("product-name");
+  assert.equal(licsarName.textContent, "062D_05831_131313");
+  assert.equal(licsarName.className.includes("overflow-hidden"), true);
+  assert.equal(licsarName.querySelector("span.shrink-0") === null, true);
+});

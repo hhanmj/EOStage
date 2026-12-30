@@ -863,6 +863,72 @@ fn apply_replacements(bytes: &[u8], mut replacements: Vec<(ByteSpan, Vec<u8>)>) 
     output
 }
 
+#[cfg(windows)]
+fn replace_file_atomic(
+    tmp: &Path,
+    target: &Path,
+    original_permissions: fs::Permissions,
+) -> io::Result<()> {
+    const BACKOFF_MS: [u64; 5] = [10, 20, 40, 80, 120];
+    let mut last_err = None;
+    let mut cleared_target_readonly = false;
+    for attempt in 0..=BACKOFF_MS.len() {
+        match fs::rename(tmp, target) {
+            Ok(()) => {
+                if original_permissions.readonly() {
+                    let _ = fs::set_permissions(target, original_permissions);
+                }
+                return Ok(());
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32 | 33)) =>
+            {
+                if let Ok(meta) = fs::metadata(target) {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        // Windows FILE_ATTRIBUTE_READONLY has no Unix world-writable bit semantics.
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        if fs::set_permissions(target, perms).is_ok() {
+                            cleared_target_readonly = true;
+                        }
+                    }
+                }
+                last_err = Some(err);
+                if let Some(&delay_ms) = BACKOFF_MS.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+            Err(err) => {
+                if cleared_target_readonly {
+                    let _ = fs::set_permissions(target, original_permissions);
+                }
+                return Err(err);
+            }
+        }
+    }
+    if cleared_target_readonly {
+        let _ = fs::set_permissions(target, original_permissions);
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "failed to replace SAFE XML file atomically",
+        )
+    }))
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(
+    tmp: &Path,
+    target: &Path,
+    original_permissions: fs::Permissions,
+) -> io::Result<()> {
+    fs::set_permissions(tmp, original_permissions)?;
+    fs::rename(tmp, target)
+}
+
 fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), SafePreflightError> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let permissions = fs::metadata(path)?.permissions();
@@ -882,8 +948,7 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), SafePreflightError> {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            fs::set_permissions(&temp, permissions)?;
-            fs::rename(&temp, path)
+            replace_file_atomic(&temp, path, permissions.clone())
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
@@ -1099,4 +1164,54 @@ pub fn validate_or_patch_safe_dir(
         },
         issues,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn atomic_replace_replaces_readonly_target_and_leaves_no_temp_files() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-safe-preflight-ro-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("s1a-iw1-slc.xml");
+        fs::write(&target, b"<old/>").unwrap();
+
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target, perms).unwrap();
+
+        atomic_replace(&target, b"<patched/>")
+            .expect("atomic_replace must succeed on readonly target");
+        assert_eq!(fs::read(&target).unwrap(), b"<patched/>");
+        assert!(
+            fs::metadata(&target).unwrap().permissions().readonly(),
+            "atomic_replace must preserve readonly permission on target"
+        );
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "must not leave temporary files behind"
+        );
+
+        // Restore writable bit before cleanup on Windows.
+        let mut cleanup_perms = fs::metadata(&target).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        cleanup_perms.set_readonly(false);
+        let _ = fs::set_permissions(&target, cleanup_perms);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

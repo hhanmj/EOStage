@@ -34,6 +34,150 @@ export const RELEASE_CHANGELOG_STORAGE_KEY = "eostage.changelog.lastSeenVersion"
 
 export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
+    version: "0.2.0",
+    date: "2026-12-30",
+    title: "EOStage v0.2.0 正式版",
+    titleEn: "EOStage v0.2.0",
+    titleJa: "EOStage v0.2.0",
+    sections: [
+      {
+        category: "fixes",
+        items: [
+          "修复含中文或空格本地文件路径的 URI 解码、旧版工程无损升级迁移，以及直连下载本地校验阻塞传输槽位的问题。",
+          "修复行政区边界快速切换时的异步串写与模糊报错，现在会在网络或缓存异常时如实展示本地化原因。",
+          "修复智能体分屏研究区不同步、审批状态标签、续传计时器与标题栏计数不一致，以及窄列表宽度下长文件名与右侧预览按钮重叠的问题。",
+          "同步修复 SWOT 跨日期变更线筛选、Sentinel-1 Burst 配套轨道包络、代理更新超时与 3D 地球缩放稳定性问题。",
+        ],
+        itemsEn: [
+          "Fixed CJK and space file URI decoding, lossless legacy project upgrade migration, and local checksum verification blocking direct-download transfer slots.",
+          "Fixed stale async overwrites and generic errors during fast administrative boundary searches, now surfacing truthful localized error details.",
+          "Fixed assistant split-screen AOI sync, approval labels, continuation timers, titlebar counts, and long optical/SAR filenames overlapping row preview actions at narrow widths.",
+          "Fixed SWOT antimeridian filtering, Sentinel-1 Burst companion orbit envelopes, updater proxy timeouts, and 3D globe zoom stability.",
+        ],
+        itemsJa: [
+          "日本語・中国語やスペースを含むローカルファイル URI の復号、旧形式プロジェクトの無損失アップグレード、直接ダウンロード検証による転送スロット詰まりを修正しました。",
+          "行政境界の高速切替時に発生していた非同期上書きと曖昧なエラー表示を修正し、ローカライズされた正確な原因を表示するようにしました。",
+          "アシスタント分割地図の解析領域同期、承認ラベル、継続タイマー、タイトルバー件数、および狭い幅で長いファイル名がプレビューボタンと重なる問題を修正しました。",
+          "SWOT の日付変更線フィルタリング、Sentinel-1 Burst 随伴軌道範囲、プロキシ更新タイムアウト、3D 地球ズーム安定性を修正しました。",
+        ],
+      },
+      {
+        category: "features",
+        items: [
+          "升级为 AI-Native 遥感科研工作台：推出多工作区（项目即工作区）、科研检索决策轴与澄清门、可编辑 Python/GEE Code Runner，并扩充至 35 套内置开放科研技能（新增 6 套洁净室地学技能）。",
+          "推出 InSAR 处理工作台 Beta（ASF HyP3 云端干涉 + 本地 MintPy 时序反演五步闭环），内置 6 类典型形变场景预设与物理红线、InSAR 诊断助手、Sentinel-1 ANX 同步预检、缠绕相位三元组闭合差 QC 与一键 QGIS 工程导出。",
+          "升级多源统一科研地图：支持多源结果标签条与同屏叠显（活跃源实线保升降轨语义、背景源虚线不冲突），新增 6 套免密钥科研底图、天地图全球境界（ibo_w）与 19 套 Crameri v8.0.1 语义配色体系。",
+          "打通开放科研生态与本机互联：主程序内置零配置 5 客户端 MCP 桥接与 4 家本机 ACP 代理接入，新增开放科研一键下载、PROV-O/STAC 血缘导出、一键脱敏诊断包、科研风 SVG 使用统计仪表盘与离线分享卡。",
+        ],
+        itemsEn: [
+          "Upgraded to an AI-Native EO research workbench with multi-workspace projects, scientific retrieval decision axes and clarification gates, an editable Python/GEE Code Runner, and 35 built-in open skills (including 6 new clean-room scientific skills).",
+          "Launched the InSAR Processing Workbench Beta (cloud ASF HyP3 + local MintPy five-step closed loop) with 6 study-area presets and physical redlines, an InSAR diagnostic assistant, Sentinel-1 ANX burst-sync preflight, wrapped phase triplet closure QC, and one-click QGIS export.",
+          "Upgraded the unified scientific map with a multi-source capsule bar and simultaneous overlays (solid native orbit colors for active scenes, non-colliding dashed overlays for background batches), 6 keyless scientific basemaps, Tianditu global boundaries (ibo_w), and 19 Crameri v8.0.1 semantic colormaps.",
+          "Opened local and research ecosystem connectivity with a zero-config 5-client bundled MCP bridge and 4 local ACP agents, plus 1-click Open Science download, PROV-O/STAC lineage export, scrubbed diagnostics bundles, and a quiet SVG usage analytics dashboard with offline share cards.",
+        ],
+        itemsJa: [
+          "マルチワークスペース、科学検索の意思決定軸と明確化ゲート、編集可能な Python/GEE Code Runner、35 種の内蔵オープンスキル（新規クリーンルーム科学スキル 6 種を含む）を備えた AI-Native リモートセンシング研究ワークベンチへ刷新しました。",
+          "InSAR 処理ワークベンチ Beta（ASF HyP3 クラウド干渉＋ローカル MintPy 時系列解析の 5 ステップ閉ループ）を追加し、6 種の典型変動プリセットと物理レッドライン、InSAR 診断アシスタント、Sentinel-1 ANX 同期事前検証、位相トリプレット閉合差 QC、ワンクリック QGIS 出力に対応しました。",
+          "マルチソース結果タブと同時オーバーレイ（アクティブソースは軌道色実線、背景バッチは衝突しない破線）、API キー不要の 6 種の科学ベースマップ、天地図国境レイヤー（ibo_w）、19 種の Crameri v8.0.1 カラーマップを追加しました。",
+          "ゼロ設定の 5 クライアント対応内蔵 MCP ブリッジと 4 種のローカル ACP エージェント連携、オープンサイエンスワンクリック取得、PROV-O/STAC 系譜エクスポート、匿名化診断バンドル、SVG 利用統計ダッシュボードとオフライン共有カードを追加しました。",
+        ],
+      },
+      {
+        category: "improvements",
+        items: [
+          "新增 0-LLM 本地状态快通道与 6 项结构化错误处方，查询任务队列、服务与账号状态无需消耗模型 Token 即可毫秒响应。",
+          "重构 COMET-LiCSAR 渠道：默认走智能分流系统代理、6 并发并行拉取、支持子产品筛选与无边框快视，并保持 Frame ID 完整展示。",
+          "收敛极简顶栏并解除非 GEE 图层卷帘对比限制（支持本地栅格、DEM 与 Python 产物），优化原生 WGS84 DEM 选项、下载/转换分阶段提示与可取消运行时安装弹窗。",
+        ],
+        itemsEn: [
+          "Added a 0-LLM local status fast-path and 6 structured error prescriptions so read-only task queue, service, and account status queries respond instantly without model token usage.",
+          "Rebuilt the COMET-LiCSAR channel with Smart Split system-proxy defaults, 6-worker parallel fetches, product subtype filtering, borderless quicklooks, and untruncated Frame ID cards.",
+          "Streamlined the minimal topbar, unlocked L/R map swipe for non-GEE layers (local rasters, DEMs, and Python outputs), and refined native WGS84 DEM guards, split download/convert phases, and cancelable runtime installation.",
+        ],
+        itemsJa: [
+          "0-LLM ローカル状態ファストパスと 6 種の構造化エラー処方を追加し、タスクキュー・サービス・アカウント状態の参照をトークン消費なしで即座に応答できるようにしました。",
+          "COMET-LiCSAR を刷新し、スマート分割時のシステムプロキシ既定化、6 並列取得、サブプロダクト絞り込み、枠なしクイックルック、Frame ID 完全表示に対応しました。",
+          "ミニマルなトップバーへ整理し、非 GEE レイヤー（ローカルラスター・DEM・Python 成果）の左右スワイプ比較を解放するとともに、WGS84 DEM ガード、ダウンロード／変換フェーズ分離、キャンセル可能なランタイム導入を改善しました。",
+        ],
+      },
+    ],
+  },
+  {
+    version: "0.1.5",
+    date: "2026-12-28",
+    title: "EOStage v0.1.5 正式版",
+    titleEn: "EOStage v0.1.5",
+    titleJa: "EOStage v0.1.5",
+    sections: [
+      {
+        category: "fixes",
+        items: [
+          "修复自动更新在代理环境下的响应头超时、镜像切换计时未重置与异常文案不清的问题，补充可复制的 GitHub/GitCode 发布页链接与冷启动新版本提醒弹窗。",
+          "中国行政区搜索优先使用内置离线地名库，补充中文输入法组词态防护、数据库降级与边界服务三语错误提示，并补齐桌面端 dialog:allow-message 权限。",
+          "修复 2D 模式下矩形/多边形大圆弧形加密畸变，3D 地球下矩形东西边改沿等纬线加密以保持标准经纬矩形。",
+          "修复分景完成导致任务版本前移时误报「分景明细刷新失败」的问题，并实现下载占位卡片到真实任务的零闪烁原子交接。",
+          "修复凭据设置失焦自动保存吞掉首次点击的问题，支持输入后一键「登录」（原子保存并验证），并统一 CDSE、Earthdata、Bhoonidhi 与 USGS 主按钮为「登录」。",
+          "修复下载目录记忆在异步回滚时可能覆盖用户最新选择的问题，并避免地图左下角宽中文图例标签被裁切。",
+        ],
+        itemsEn: [
+          "Fixed auto-updater response-header timeouts under proxies, mirror failover timer resets, and unclear error messages, adding copyable GitHub/GitCode release links and a cold-start update toast.",
+          "Consulted the bundled China gazetteer before opening the task store, added IME composition guards, localized boundary and newer-schema store errors, and added dialog:allow-message ACL.",
+          "Fixed great-circle bowing in 2D Mercator rectangles/polygons and densified 3D globe rectangle east-west edges along constant-latitude parallels.",
+          "Fixed spurious scene-detail refresh failure banners on monotonic revision advances and enabled zero-flicker atomic handoff from placeholder cards to real task rows.",
+          "Fixed the blur auto-save race that swallowed the first click on account panels so clicking once saves and verifies atomically, unifying CDSE, Earthdata, Bhoonidhi, and USGS buttons to Sign in.",
+          "Fixed download-directory persistence rollbacks overwriting newer user selections and prevented wide localized map legend labels from clipping.",
+        ],
+        itemsJa: [
+          "プロキシ環境での自動更新の応答ヘッダータイムアウト、ミラー切替時のタイマー未リセット、エラー文言の分かりにくさを修正し、コピー可能な GitHub/GitCode リリースリンクと起動時の更新通知トーストを追加しました。",
+          "中国行政区の検索で内蔵オフライン地名辞書を優先し、IME 変換中ガード、境界サービスおよび新スキーマ DB の多言語エラー表示、dialog:allow-message 権限を追加しました。",
+          "2D 平面での大圏曲線による矩形・ポリゴンの歪みを修正し、3D 地球では矩形の東西辺を等緯度線に沿って細分化するようにしました。",
+          "シーン完了によるリビジョン進行時の誤った「詳細更新失敗」バナーを解消し、仮カードから実タスク行へのちらつきゼロ切り替えを実装しました。",
+          "認証設定のフォーカス外れ自動保存が初回クリックを吸収する問題を修正し、1 クリックで保存と検証を連続実行できるよう改善するとともに、CDSE・Earthdata・Bhoonidhi・USGS の主ボタンを「ログイン」に統一しました。",
+          "ダウンロード先記憶の非同期ロールバックが新しい選択を上書きする問題と、地図左下の長い凡例ラベルが切れる問題を修正しました。",
+        ],
+      },
+      {
+        category: "features",
+        items: [
+          "为 Sentinel-1 SLC-BURST 多轨混选新增警告横幅、分轨 SBAS 公共 Burst 栈摘要、快捷单轨筛选胶囊与默认分轨子目录输出（如 T062_DESC/），保持单一批次任务不拆分。",
+          "折叠收敛单 Burst 重构 .SAFE 提示，新增可选的 ASF 相邻 Burst 实时查询（用于 ESD 精密配准）并预览补全期数、方向、Burst ID 与估算体积。",
+          "扩展配套 DEM、GACOS 与精密轨道规划范围以覆盖最终重构 .SAFE 栈（含 ASF 补全邻近 Burst 及跨反日界线区域）的空间与时间并集。",
+        ],
+        itemsEn: [
+          "Added Sentinel-1 SLC-BURST multi-track mix warnings, per-track SBAS common burst stack summaries, quick single-track filter pills, and default per-track subfolder output (e.g., T062_DESC/) without splitting batch jobs.",
+          "Collapsed the single-burst .SAFE reconstruction notice and added opt-in live ASF adjacent-burst lookup for ESD coregistration with epoch, direction, burst ID, and size previews.",
+          "Expanded companion DEM, GACOS, and precise-orbit planning envelopes to cover the full spatial/temporal union of the reconstructed .SAFE stack, including ASF-added ESD neighbors and antimeridian-wrapped AOIs.",
+        ],
+        itemsJa: [
+          "Sentinel-1 SLC-BURST の複数軌道混在時に警告バナー、軌道別 SBAS 共通バースト要約、単一軌道フィルタ、既定の軌道別サブフォルダ出力（例: T062_DESC/）を追加し、バッチジョブは分割せず維持します。",
+          "単一バースト .SAFE 再構成通知を折りたたんで整理し、ESD 精密位置合わせ向けに ASF 隣接バーストのオプトイン取得（期数・方向・Burst ID・容量プレビュー付き）を追加しました。",
+          "再構成後 .SAFE スタック全体（ASF 追加の ESD 隣接バーストおよび日付変更線跨ぎ AOI を含む）の時空間和集合を覆うよう DEM・GACOS・精密軌道の計画範囲を拡張しました。",
+        ],
+      },
+      {
+        category: "improvements",
+        items: [
+          "解耦下载网络并发槽与磁盘校验/合并/哈希尾阶段（含 NISAR 子集下载），缓解多景批量下载尾部速度骤降为 0 的停顿。",
+          "统一移除所有任务类型标题中的冗余 (N个产品) 后缀（含历史任务），并去重标题与右侧产品徽章的重复词条。",
+          "升级智能体模型选择器为顶部对齐的双卡片渠道切换布局（零跳动高度、宽屏悬停/点击展开、返回操作与 6px 可见滚动条）。",
+          "研究区边界升级为纯白主线配深炭灰底衬描边并同步更新图例色点，统一青色 XYZ 瓦片覆盖范围样式与紧凑图例标签。",
+        ],
+        itemsEn: [
+          "Decoupled download network slots from the disk merge/verify/hash/promote tail phase (including NISAR subset transfers) to reduce end-of-file speed drops to 0.",
+          "Removed redundant (N products) suffixes from all task card titles (including historical tasks) and deduplicated tokens shared with the product pill.",
+          "Upgraded the assistant model picker to a top-aligned dual-card provider switching layout with zero-jump stability, wide-screen hover/click expansion, a Back control, and a visible 6px scrollbar.",
+          "Upgraded AOI outlines to pure white over deep charcoal casing with synced legend swatches, and unified the cyan XYZ tile coverage extent style with a compact legend.",
+        ],
+        itemsJa: [
+          "ダウンロードのネットワーク枠とディスク検証・結合・ハッシュ処理（NISAR サブセット含む）を切り離し、末尾での速度 0 停滞を緩和しました。",
+          "すべてのタスクカードタイトルから冗長な件数サフィックスを削除（過去タスク含む）し、右側の製品バッジと重複する語句を整理しました。",
+          "アシスタントのモデル選択を上揃えのデュアルカード切替レイアウトに刷新し、高さの揺れ解消、ワイド画面でのホバー/クリック展開、戻る操作、6px の視認しやすいスクロールバーを備えました。",
+          "解析領域アウトラインを白線と濃炭色の縁取りに強化して凡例色点を同期し、XYZ タイル範囲を統一シアン表示とコンパクトな凡例に整えました。",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.1.4",
     date: "2026-12-24",
     title: "EOStage v0.1.4 正式版",

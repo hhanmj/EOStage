@@ -70,7 +70,8 @@ function formatHumanEvidenceRefLabel(
   rf: { kind: string; id: string; label: string; responseZh: string | null },
   index: number,
   batchLabelsById: Readonly<Record<string, string>> | undefined,
-  agentTasks: ApplicationTask[]
+  agentTasks: ApplicationTask[],
+  t: ReturnType<typeof useI18n>["t"]
 ): string {
   const rawLabel = (rf.label || "").trim();
   const refId = typeof rf.id === "string" ? rf.id.trim() : "";
@@ -81,8 +82,11 @@ function formatHumanEvidenceRefLabel(
       return rawLabel;
     }
     return rf.responseZh
-      ? `数据检索记录 #${index + 1}（${rf.responseZh}）`
-      : `数据检索记录 #${index + 1}`;
+      ? t("agent.conclusion.searchRecordWithSummary", {
+          index: index + 1,
+          summary: rf.responseZh,
+        })
+      : t("agent.conclusion.searchRecord", { index: index + 1 });
   }
   if (rf.kind === "task") {
     const matched = agentTasks.find(
@@ -96,7 +100,7 @@ function formatHumanEvidenceRefLabel(
     if (rawLabel && !RAW_TASK_UUID_RE.test(rawLabel)) {
       return rawLabel;
     }
-    return `下载任务记录 #${index + 1}`;
+    return t("agent.conclusion.downloadTaskRecord", { index: index + 1 });
   }
   return rawLabel || refId;
 }
@@ -181,7 +185,7 @@ export function AgentConclusionCard({
         reason: summary.reasonZh,
         uncitedClaims: summary.uncitedClaims,
         refs: displayEvidenceRefs.map((rf, rIdx) => ({
-          label: formatHumanEvidenceRefLabel(rf, rIdx, batchLabelsById, agentTasks),
+          label: formatHumanEvidenceRefLabel(rf, rIdx, batchLabelsById, agentTasks, t),
           kindZh: rf.kind_zh,
           verified: rf.verified,
           reasonZh: rf.reasonZh,

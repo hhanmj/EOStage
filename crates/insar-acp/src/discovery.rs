@@ -450,7 +450,7 @@ pub fn parse_windows_npm_cmd_shim(shim_path: &Path, content: &str) -> AcpResult<
 fn is_cmd_shim(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
 }
 
 pub fn resolve_windows_cmd_launch(
@@ -1130,5 +1130,15 @@ mod tests {
                 .join("nodejs")
         ));
         assert!(win_cands.contains(&PathBuf::from("/win/programfiles").join("nodejs")));
+    }
+
+    #[test]
+    fn is_cmd_shim_recognizes_both_cmd_and_bat_case_insensitively() {
+        assert!(is_cmd_shim(Path::new(r"C:\npm\claude-agent-acp.cmd")));
+        assert!(is_cmd_shim(Path::new(r"C:\npm\codex-acp.CMD")));
+        assert!(is_cmd_shim(Path::new(r"C:\npm\gemini.bat")));
+        assert!(is_cmd_shim(Path::new(r"C:\npm\gemini.BAT")));
+        assert!(!is_cmd_shim(Path::new(r"C:\npm\node.exe")));
+        assert!(!is_cmd_shim(Path::new(r"C:\npm\cli.js")));
     }
 }

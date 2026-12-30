@@ -242,7 +242,7 @@ export const settings: Messages["settings"] = {
     shareCardCopied: "統計カードをクリップボードにコピーしました",
     shareCardCopyUnsupported: "この環境では画像のコピーに対応していません。PNG 書き出しをご利用ください",
     shareCardExportFailed: "統計カードの書き出しに失敗しました。再試行してください",
-    shareCardBrandFooter: "EOStage オフライン統計サマリー · 集計値のみ",
+    shareCardBrandFooter: "EOStage オフライン利用サマリー · 集計値のみ",
     shareCardEoSummary: "EO転送: {tasks} タスク · {bytes}",
     shareCardRunsMetric: "{runs} 回実行",
     shareCardTopModelsHeading: "主要モデル比率",
@@ -290,6 +290,9 @@ export const settings: Messages["settings"] = {
     disabledStatus: "自動送信を無効にしました。診断記録はローカルのみに保持されます。",
     saveFailedStatus: "設定の保存に失敗したため、元の状態に戻しました。",
     uploadFailedStatus: "送信に失敗しました。ローカル記録は保持されています。",
+    uploadCompleteStatus: "{uploaded}/{attempted} 件の診断記録を送信しました。",
+    uploadNonePendingStatus: "送信待ちの診断記録はありません。",
+    uploadPartialFailedStatus: "{uploaded} 件を送信、{failed} 件が失敗しました。ローカル記録は保持されています。",
     clearedStatus: "ローカルに保存された診断記録を消去しました。",
     clearFailedStatus: "記録の消去に失敗しました。しばらくしてから再試行してください。",
     viewerTitle: "ローカル匿名化診断記録",
@@ -709,7 +712,7 @@ export const settings: Messages["settings"] = {
         },
         admin_boundary_cache: {
           label: "行政境界キャッシュ",
-          description: "解決済みの省・市・区および各国の行政界ポリゴンキャッシュ（30日 TTL・容量上限で自動削除）",
+          description: "解決済みの省・市・区および各国の行政界ポリゴンキャッシュ（90日 TTL・容量上限で自動削除）",
         },
         catalog_and_preview_cache: {
           label: "カタログ・プレビューキャッシュ",

@@ -4,6 +4,8 @@ import type { Bbox, SceneRow } from "./bridge.ts";
 import {
   MAX_RESULT_BATCH_VIEW_STATES,
   MULTI_SOURCE_BATCH_COLORS,
+  agentBatchViewKey,
+  agentMergedBatchViewKey,
   clearResultBatchViewStateStoreForTest,
   copyResultBatchViewState,
   getMultiSourceBatchColor,
@@ -11,13 +13,17 @@ import {
   getResultBatchViewStateStoreSize,
   peekResultBatchViewState,
   pickNextMultiSourceBatchColor,
+  pruneResultBatchCheckedIds,
   removeResultBatchViewState,
+  removeResultBatchViewStatesByPrefix,
   setResultBatchCheckedIds,
   setResultBatchCollapsedKeys,
   setResultBatchFilterText,
+  setResultBatchGroupMapVisibility,
   setResultBatchGroupMode,
   setResultBatchScrollTop,
   setResultBatchSort,
+  workbenchBatchViewKey,
 } from "./resultBatchViewStateStore.ts";
 import {
   bboxesIntersect,
@@ -26,6 +32,7 @@ import {
   computeSmartWorkbenchReferenceState,
   geometriesOrBboxesIntersect,
   resolveAllAgentReverseSyncBatches,
+  resolveReverseSyncViewStateKeys,
 } from "../shell/api/workbenchAgentHandoff.ts";
 
 function makeScene(id: string, platform: string, productType: string, day: string): SceneRow {
@@ -502,4 +509,67 @@ test("Round 1 regression: removeResultBatchViewState, NISAR multi-level preserva
     }).visible,
     false,
   );
+});
+
+test("P1-11: surface namespacing isolates workbench vs agent session keys, prunes checked IDs cleanly, and persists Eye/Solo map filters", () => {
+  const wbKeyA = workbenchBatchViewKey("batch-shared");
+  const wbKeyB = workbenchBatchViewKey("batch-other");
+  const agentKeyA = agentBatchViewKey("sess-1", "batch-shared");
+  const agentMergedKey = agentMergedBatchViewKey("sess-1");
+  const agentOtherSessionKey = agentBatchViewKey("sess-2", "batch-shared");
+
+  assert.equal(wbKeyA, "workbench:batch-shared");
+  assert.equal(agentKeyA, "agent:sess-1:batch-shared");
+  assert.equal(agentMergedKey, "agent-all:sess-1");
+  assert.deepEqual(resolveReverseSyncViewStateKeys("sess-1", "batch-shared"), {
+    agentKey: "agent:sess-1:batch-shared",
+    workbenchKey: "workbench:batch-shared",
+  });
+
+  // Independent mutations never cross-contaminate across surfaces sharing raw batchId
+  setResultBatchGroupMode(wbKeyA, "track");
+  setResultBatchCollapsedKeys(wbKeyA, ["track:asc:113"]);
+  setResultBatchCheckedIds(wbKeyA, ["s1", "s2", "s3"]);
+  setResultBatchGroupMapVisibility(wbKeyA, {
+    hiddenGroupKeys: ["track:desc:40"],
+    soloGroupKey: "track:asc:113",
+  });
+  setResultBatchCheckedIds(wbKeyB, ["other-1", "other-2"]);
+
+  setResultBatchGroupMode(agentKeyA, "frame");
+  setResultBatchCheckedIds(agentKeyA, ["s1"]);
+  setResultBatchGroupMode(agentMergedKey, "flat");
+  setResultBatchGroupMode(agentOtherSessionKey, "track");
+
+  // Deleting sess-1 keys wipes agent:sess-1:* and agent-all:sess-1 without touching workbench:* or sess-2
+  const removedCount = removeResultBatchViewStatesByPrefix("agent:sess-1:");
+  assert.equal(removedCount, 1);
+  assert.equal(removeResultBatchViewState(agentMergedKey), true);
+  assert.equal(peekResultBatchViewState(agentKeyA), null);
+  assert.equal(peekResultBatchViewState(agentMergedKey), null);
+  assert.equal(peekResultBatchViewState(agentOtherSessionKey)?.groupMode, "track");
+
+  const wbA = peekResultBatchViewState(wbKeyA);
+  assert.equal(wbA?.groupMode, "track");
+  assert.deepEqual(wbA?.collapsedGroupKeys, ["track:asc:113"]);
+  assert.deepEqual(wbA?.hiddenGroupKeys, ["track:desc:40"]);
+  assert.equal(wbA?.soloGroupKey, "track:asc:113");
+  assert.deepEqual(wbA?.checkedSceneIds, ["s1", "s2", "s3"]);
+
+  // Direct store pruning removes downloaded scenes from batchA without affecting batchB
+  assert.equal(pruneResultBatchCheckedIds(wbKeyA, ["s1", "s3"]), true);
+  assert.deepEqual(peekResultBatchViewState(wbKeyA)?.checkedSceneIds, ["s2"]);
+  assert.deepEqual(peekResultBatchViewState(wbKeyB)?.checkedSceneIds, ["other-1", "other-2"]);
+  assert.equal(pruneResultBatchCheckedIds(wbKeyA, ["missing-id"]), false);
+
+  // Copy preserves hiddenGroupKeys & soloGroupKey and clears them when reset to empty
+  copyResultBatchViewState(wbKeyA, workbenchBatchViewKey("batch-copied"));
+  const copied = peekResultBatchViewState(workbenchBatchViewKey("batch-copied"));
+  assert.deepEqual(copied?.hiddenGroupKeys, ["track:desc:40"]);
+  assert.equal(copied?.soloGroupKey, "track:asc:113");
+
+  setResultBatchGroupMapVisibility(wbKeyA, { hiddenGroupKeys: [], soloGroupKey: null });
+  const clearedVis = peekResultBatchViewState(wbKeyA);
+  assert.equal(clearedVis?.hiddenGroupKeys, undefined);
+  assert.equal(clearedVis?.soloGroupKey, undefined);
 });

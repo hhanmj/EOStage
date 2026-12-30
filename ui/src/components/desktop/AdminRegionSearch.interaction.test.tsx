@@ -6,7 +6,7 @@ import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { AdminRegionSearch } from "./AdminRegionSearch";
 import type { AdminBoundary, AdminBoundaryResult, ApiError, Bbox, Json, NormalizedAoiGeometryResult } from "../../lib/bridge";
-import { clearAoiSearchHistory, saveAoiSearchHistory } from "../../lib/aoiBookmarksAndMerge";
+import { clearAoiSearchHistory, saveAoiBookmark, saveAoiSearchHistory } from "../../lib/aoiBookmarksAndMerge";
 import { setCurrentLocale } from "../../i18n";
 
 const oldGeometry = {
@@ -1413,4 +1413,51 @@ test("AdminBoundaryModal cancels pending 300ms debounced search on candidate sel
   } finally {
     t.mock.timers.reset();
   }
+});
+
+test("P2-5: handleApplyBookmark clears active draft, candidates, history, and hover preview so Undo renders immediately", async () => {
+  window.localStorage.clear();
+  const bookmarkGeom = {
+    type: "Polygon",
+    coordinates: [[[120, 30], [121, 30], [121, 31], [120, 31], [120, 30]]],
+  };
+  saveAoiBookmark({
+    label: "杭州市收藏",
+    bbox: { west: 120, south: 30, east: 121, north: 31, crs: "EPSG:4326" },
+    geometry: bookmarkGeom,
+  });
+
+  const view = render(<Harness services={{
+    search: async () => ok([candidate]),
+    resolve: async (value) => ({ ...value, geometry: newGeometry }),
+  }} />);
+
+  // Focus input, type a draft query, load candidate dropdown, and hover to activate dashed map preview
+  const input = view.getByRole("textbox", { name: "空间范围" }) as HTMLInputElement;
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "朝阳区" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  const option = await view.findByRole("option");
+  fireEvent.mouseEnter(option);
+  await view.findByText("虚线预览");
+
+  // Open Bookmarks while input still holds draft !== null (onMouseDown preventDefault preserves focus/draft)
+  const bookmarksTrigger = view.getByTestId("aoi-bookmarks-trigger");
+  fireEvent.mouseDown(bookmarksTrigger);
+  fireEvent.click(bookmarksTrigger);
+  const popover = await view.findByTestId("aoi-bookmarks-popover");
+  const bmBtn = Array.from(popover.querySelectorAll("button")).find((el) =>
+    el.textContent?.includes("杭州市收藏"),
+  ) as HTMLButtonElement;
+  assert.ok(bmBtn);
+  fireEvent.click(bmBtn);
+
+  // AOI updates, draft clears so input displays new bookmark label, hover preview & candidates clear, and Undo is visible
+  await waitFor(() => {
+    assert.equal(view.getByTestId("aoi").textContent, "杭州市收藏");
+    assert.equal(input.value, "杭州市收藏");
+    assert.equal(view.getByTestId("preview").textContent, "无预览");
+    assert.equal(view.queryAllByRole("option").length, 0);
+    assert.ok(view.queryByTestId("aoi-undo-replace-btn") !== null);
+  });
 });

@@ -110,6 +110,18 @@ export function formatCleanSwipeLayerTitle(
     return `${sat.toUpperCase()} ${mode.toUpperCase()} ${prod.toUpperCase()} (${dateStr})`;
   }
 
+  const licsarMatch = cleaned.match(
+    /^LiCSAR_(\d{3}[AD]_\d{5}_\d{6})(?:_[0-9a-f]{12,})?_(\d{4})(\d{2})(\d{2})_(\d{4})(\d{2})(\d{2})(?:[._-](?:geo\.)?([a-z0-9]+))?/i
+  );
+  if (licsarMatch) {
+    const [, frameId, y1, m1, d1, y2, m2, d2, subtype] = licsarMatch;
+    const shortFrame = frameId.split("_").slice(0, 2).join("_");
+    const pairStr = `${y1}-${m1}-${d1}→${y2 === y1 ? `${m2}-${d2}` : `${y2}-${m2}-${d2}`}`;
+    return subtype
+      ? `${shortFrame} ${pairStr} (${subtype.toLowerCase()})`
+      : `${shortFrame} ${pairStr}`;
+  }
+
   const landsatMatch = cleaned.match(
     /^(L[CE]0[89])_(L[12][A-Z]+)_(\d{6})_(\d{4})(\d{2})(\d{2})_/i
   );
@@ -373,7 +385,10 @@ export function GeeLayerStackHud({
         <>
           <div
             className={cn(
-              "pointer-events-none absolute left-16 z-[625] max-w-[calc(50%-5rem)] truncate rounded-full border border-sp-line bg-sp-surface px-3 py-1 text-xs font-semibold text-sp-text shadow-overlay backdrop-blur-md",
+              "pointer-events-none absolute z-[625] truncate rounded-full border border-sp-line bg-sp-surface px-3 py-1 text-xs font-semibold text-sp-text shadow-overlay backdrop-blur-md transition-[left,max-width] duration-fast ease-sp",
+              suppressExpandedStack
+                ? "left-[380px] max-w-[calc(50%-24.5rem)]"
+                : "left-16 max-w-[calc(50%-5rem)]",
               swipeBadgesTopClass
             )}
             data-testid="gee-swipe-left-badge"
@@ -452,7 +467,8 @@ export function GeeLayerStackHud({
       {hasControlledPin && onClearSwipe && (
         <div
           className={cn(
-            "pointer-events-none absolute left-16 right-36 z-[630] flex justify-center",
+            "pointer-events-none absolute z-[630] flex justify-center transition-[left] duration-fast ease-sp",
+            suppressExpandedStack ? "left-[380px] right-16" : "left-16 right-36",
             hasExternalTopRightToolbar ? "top-24" : hasTopSplitHeader ? "top-14" : "top-3"
           )}
         >
@@ -464,7 +480,7 @@ export function GeeLayerStackHud({
           >
             <Columns2 className="h-3.5 w-3.5 text-sp-accent shrink-0" />
             <span
-              className="min-w-0 truncate max-w-[160px]"
+              className="min-w-0 truncate max-w-[240px]"
               title={
                 swipeLeftLayer
                   ? formatCleanSwipeLayerTitle(swipeLeftLayer.title, swipeLeftLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))
@@ -478,7 +494,7 @@ export function GeeLayerStackHud({
             </span>
             <span className="text-sp-text-muted">|</span>
             <span
-              className="min-w-0 truncate max-w-[160px]"
+              className="min-w-0 truncate max-w-[240px]"
               title={
                 swipeRightLayer
                   ? formatCleanSwipeLayerTitle(swipeRightLayer.title, swipeRightLayer.acquisitionDate, t("mapWorkbench.gee.fallbackLayerTitle"))

@@ -64,10 +64,12 @@ import {
   exportWorkbenchVector,
   isCancelledWorkingAoiResult,
   isTauriDesktopHost,
+  normalizeMergedAoiGeometry,
   openExternalUrl,
   previewAoiFile,
   revealLocalFile,
   setWorkingAoi,
+  setWorkingAoiGeojsonFeatures,
   type AoiPreviewOk,
   type Bbox,
   type ExportWorkbenchVectorResult,
@@ -491,13 +493,18 @@ const PLACE_LABEL_OPTIONS: ReadonlyArray<{
   { mode: "terrain", labelKey: "panels.map.placeLabelsTerrain" },
 ];
 
-const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Partial<Record<MapProviderKey, string>> = {
+export const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Partial<Record<MapProviderKey, string>> = {
   osm: "osm",
   cartoLight: "carto_light",
   cartoDark: "carto_dark",
   arcgisSatellite: "arcgis_satellite",
   arcgisTopo: "arcgis_topo",
   arcgisStreet: "arcgis_street",
+  arcgisHillshade: "arcgis_hillshade",
+  arcgisHillshadeDark: "arcgis_hillshade_dark",
+  arcgisLightGray: "arcgis_light_gray",
+  arcgisDarkGray: "arcgis_dark_gray",
+  arcgisOcean: "arcgis_ocean",
   openTopoMap: "opentopomap",
   googleSatellite: "google_satellite",
   googleMap: "google_map",
@@ -508,8 +515,123 @@ const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Partial<Record<MapProviderKey, string>> =
   tiandituVector: "tianditu_vector",
   tiandituTerrain: "tianditu_terrain",
   eoxSentinel2: "eox_sentinel2_2024",
+  eoxBlackMarble: "eox_black_marble",
   nasaBlueMarble: "nasa_blue_marble",
 };
+
+export function isSarTrackScene(scene: Partial<SceneRow> | null | undefined): boolean {
+  if (!scene) return false;
+  const sig = [
+    scene.product_family,
+    scene.dataset,
+    scene.platform,
+    scene.instrument,
+    scene.scene_id,
+  ]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .join(" ");
+  if (!sig) return false;
+  if (/sentinel[-_ ]?2|\bs2[a-c]\b|landsat|\blc0[89]\b|\ble07\b|\blt0[45]\b|\bhls\b|modis|viirs|enmap|swot/i.test(sig)) {
+    return false;
+  }
+  return /sentinel[-_ ]?1|\bs1[a-d]\b|nisar|\bsar\b|alos|palsar|terrasar|radarsat|cosmo/i.test(sig);
+}
+
+export function extractPolygonGeometryFromGeoJson(
+  geojson: unknown,
+): { geometry: Record<string, unknown>; bbox: Bbox | null } | null {
+  if (!geojson || typeof geojson !== "object") return null;
+  const polygons: [number, number][][][] = [];
+  const normalizeRing = (ring: unknown): [number, number][] | null => {
+    if (!Array.isArray(ring) || ring.length < 3) return null;
+    const pts: [number, number][] = [];
+    for (const pt of ring) {
+      if (
+        !Array.isArray(pt) ||
+        pt.length < 2 ||
+        typeof pt[0] !== "number" ||
+        !Number.isFinite(pt[0]) ||
+        typeof pt[1] !== "number" ||
+        !Number.isFinite(pt[1])
+      ) {
+        return null;
+      }
+      pts.push([pt[0], pt[1]]);
+    }
+    const first = pts[0]!;
+    const last = pts[pts.length - 1]!;
+    if (first[0] !== last[0] || first[1] !== last[1]) {
+      pts.push([first[0], first[1]]);
+    }
+    if (pts.length < 4) return null;
+    let twiceArea = 0;
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      twiceArea += pts[i]![0] * pts[i + 1]![1] - pts[i + 1]![0] * pts[i]![1];
+    }
+    if (Math.abs(twiceArea) <= 1e-18) return null;
+    return pts;
+  };
+  const normalizePolygonCoords = (coords: unknown): [number, number][][] | null => {
+    if (!Array.isArray(coords) || coords.length === 0) return null;
+    const rings: [number, number][][] = [];
+    for (const rawRing of coords) {
+      const normalized = normalizeRing(rawRing);
+      if (!normalized) return null;
+      rings.push(normalized);
+    }
+    return rings.length > 0 ? rings : null;
+  };
+  const visit = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    const rec = node as Record<string, unknown>;
+    const kind = rec.type;
+    if (kind === "Polygon") {
+      const poly = normalizePolygonCoords(rec.coordinates);
+      if (poly) polygons.push(poly);
+    } else if (kind === "MultiPolygon" && Array.isArray(rec.coordinates)) {
+      for (const rawPoly of rec.coordinates) {
+        const poly = normalizePolygonCoords(rawPoly);
+        if (poly) polygons.push(poly);
+      }
+    } else if (kind === "GeometryCollection" && Array.isArray(rec.geometries)) {
+      for (const g of rec.geometries) visit(g);
+    } else if (kind === "Feature") {
+      visit(rec.geometry);
+    } else if (kind === "FeatureCollection" && Array.isArray(rec.features)) {
+      for (const f of rec.features) visit(f);
+    }
+  };
+  visit(geojson);
+  if (polygons.length === 0) return null;
+  let west = Infinity;
+  let south = Infinity;
+  let east = -Infinity;
+  let north = -Infinity;
+  for (const poly of polygons) {
+    for (const ring of poly) {
+      for (const pt of ring) {
+        if (pt[0] < west) west = pt[0];
+        if (pt[0] > east) east = pt[0];
+        if (pt[1] < south) south = pt[1];
+        if (pt[1] > north) north = pt[1];
+      }
+    }
+  }
+  const bbox: Bbox | null =
+    Number.isFinite(west) &&
+    Number.isFinite(south) &&
+    Number.isFinite(east) &&
+    Number.isFinite(north) &&
+    west < east &&
+    south < north
+      ? { west, south, east, north, crs: "EPSG:4326" }
+      : null;
+  const geometry: Record<string, unknown> =
+    polygons.length === 1
+      ? { type: "Polygon", coordinates: polygons[0] }
+      : { type: "MultiPolygon", coordinates: polygons };
+  return { geometry, bbox };
+}
 
 function tileUrlWithUserToken(template: string, token: string): string {
   return template.replaceAll("{token}", encodeURIComponent(token.trim()));
@@ -992,7 +1114,12 @@ export function ScenePopup({
           )}
           {stackSize !== undefined && stackSize >= 2 && (
             <div className="mt-1 font-medium text-sp-accent-strong">
-              {t("panels.map.sameTrackStack", { scenes: stackSize })}
+              {t(
+                isSarTrackScene(scene)
+                  ? "panels.map.sameTrackStack"
+                  : "panels.map.overlappingScenesStack",
+                { scenes: stackSize },
+              )}
             </div>
           )}
         </div>
@@ -1008,7 +1135,13 @@ export function ScenePopup({
         )}
         {(scene.path !== null && scene.path !== undefined) || (scene.relative_orbit !== null && scene.relative_orbit !== undefined) ? (
           <>
-            <span className="text-muted-foreground">Path</span>
+            <span className="text-muted-foreground">
+              {scene.path !== null && scene.path !== undefined
+                ? "Path"
+                : isSarTrackScene(scene)
+                  ? "Track"
+                  : t("panels.map.relativeOrbit")}
+            </span>
             <span className="text-right">{scene.path ?? scene.relative_orbit}</span>
           </>
         ) : null}
@@ -3339,6 +3472,121 @@ function WorkbenchMapComponent({
           return;
         }
       }
+      const extracted = extractPolygonGeometryFromGeoJson(layer.source.geojson);
+      if (extracted) {
+        const effectiveBbox = extracted.bbox ?? layer.source.bbox;
+        if (
+          effectiveBbox &&
+          effectiveBbox.west < effectiveBbox.east &&
+          effectiveBbox.south < effectiveBbox.north
+        ) {
+          const applyExtractedLocally = () => {
+            if (onVectorAoiImported) {
+              onVectorAoiImported(extracted.geometry, effectiveBbox, layer.title);
+              return;
+            }
+            onRectDraw(effectiveBbox);
+          };
+          const hasAoiNormalizeBridge =
+            isTauriDesktopHost() &&
+            typeof getDesktopShellBridge().application.aoiNormalize === "function";
+          const buildFeatureCollection = (): Json => {
+            const polygonFeatures =
+              extracted.geometry.type === "MultiPolygon" &&
+              Array.isArray(extracted.geometry.coordinates)
+                ? (extracted.geometry.coordinates as unknown[]).map((coords, idx) => ({
+                    type: "Feature",
+                    properties: { _fid: String(idx) },
+                    geometry: { type: "Polygon", coordinates: coords },
+                  }))
+                : [
+                    {
+                      type: "Feature",
+                      properties: { _fid: "0" },
+                      geometry: extracted.geometry,
+                    },
+                  ];
+            return {
+              type: "FeatureCollection",
+              features: polygonFeatures,
+            };
+          };
+          if (mapWorkspaceId === "manual" && hasAoiNormalizeBridge) {
+            const version = ++vectorImportVersionRef.current;
+            const epoch = advanceWorkingAoiMutationEpoch();
+            const isCurrent = () =>
+              version === vectorImportVersionRef.current &&
+              epoch === captureWorkingAoiMutationEpoch();
+            const featureCollection = buildFeatureCollection();
+            void setWorkingAoiGeojsonFeatures(
+              featureCollection,
+              [],
+              "",
+              "merge",
+              layer.title,
+              { shouldCommit: isCurrent },
+            )
+              .then((res) => {
+                if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
+                if (res.ok && res.geometry && typeof res.geometry === "object") {
+                  const normalizedBbox =
+                    parseTupleOrObjectBbox(res.bbox) ?? effectiveBbox;
+                  if (onVectorAoiImported) {
+                    onVectorAoiImported(
+                      res.geometry as Record<string, unknown>,
+                      normalizedBbox,
+                      layer.title,
+                    );
+                    return;
+                  }
+                  onRectDraw(normalizedBbox);
+                  return;
+                }
+                applyExtractedLocally();
+              })
+              .catch(() => {
+                if (!isCurrent()) return;
+                applyExtractedLocally();
+              });
+            return;
+          }
+          if (
+            mapWorkspaceId !== "manual" &&
+            hasAoiNormalizeBridge &&
+            extracted.geometry.type === "MultiPolygon"
+          ) {
+            const version = ++vectorImportVersionRef.current;
+            const isCurrent = () => version === vectorImportVersionRef.current;
+            const featureCollection = buildFeatureCollection();
+            void normalizeMergedAoiGeometry(featureCollection, extracted.geometry)
+              .then((res) => {
+                if (!isCurrent()) return;
+                if (res.ok && res.geometry && typeof res.geometry === "object") {
+                  const normalizedBbox =
+                    parseTupleOrObjectBbox(res.bbox) ?? effectiveBbox;
+                  if (onVectorAoiImported) {
+                    onVectorAoiImported(
+                      res.geometry as Record<string, unknown>,
+                      normalizedBbox,
+                      layer.title,
+                    );
+                    return;
+                  }
+                  onRectDraw(normalizedBbox);
+                  return;
+                }
+                applyExtractedLocally();
+              })
+              .catch(() => {
+                if (!isCurrent()) return;
+                applyExtractedLocally();
+              });
+            return;
+          }
+          applyExtractedLocally();
+          return;
+        }
+      }
       const bbox = layer.source.bbox;
       if (!bbox || bbox.west >= bbox.east || bbox.south >= bbox.north) return;
       const rectGeometry: Record<string, unknown> = {
@@ -3359,7 +3607,7 @@ function WorkbenchMapComponent({
       }
       onRectDraw(bbox);
     },
-    [geeLayerSnap.layers, handleSetLayerAsAoi, onVectorAoiImported, onRectDraw],
+    [geeLayerSnap.layers, handleSetLayerAsAoi, mapWorkspaceId, onVectorAoiImported, onRectDraw],
   );
 
   const handleSetVectorFeatureAsAoi = useCallback(
@@ -5906,7 +6154,7 @@ function WorkbenchMapComponent({
         }}
         terrainEnabled={terrainEnabled}
         placeLabelMode={effectivePlaceLabelMode}
-        worldBoundaryEnabled={effectiveWorldBoundaryEnabled}
+        worldBoundaryEnabled={effectiveAnnotations.boundary}
         drawMode={editingVertices ? "edit" : drawMode}
         drawActive={drawDisabled ? false : (editingVertices || drawActive)}
         isVisible={isVisible}
@@ -6193,16 +6441,21 @@ function WorkbenchMapComponent({
               {t("panels.map.footprintHoverHint")}
             </div>
           )}
-          {activeStackScenes && (
+          {activeStackScenes && (() => {
+            const isSarStack = activeStackScenes.every((s) => isSarTrackScene(s));
+            return (
             <div
               ref={stackPopoverRef}
               role="dialog"
-              aria-label={t("panels.map.sameTrackList")}
+              aria-label={t(isSarStack ? "panels.map.sameTrackList" : "panels.map.overlappingScenesList")}
               className="pointer-events-auto flex flex-col min-h-0 max-h-full rounded-sp-md border border-sp-line bg-sp-surface shadow-overlay overflow-hidden w-full max-w-full min-w-0"
             >
               <div className="flex shrink-0 items-center justify-between px-3 py-2 border-b border-sp-line bg-sp-surface-muted select-none">
                 <span className="text-[13px] font-semibold text-sp-text">
-                  {t("panels.map.sameTrackStack", { scenes: activeStackScenes.length })}
+                  {t(
+                    isSarStack ? "panels.map.sameTrackStack" : "panels.map.overlappingScenesStack",
+                    { scenes: activeStackScenes.length },
+                  )}
                 </span>
                 <button
                   type="button"
@@ -6256,7 +6509,8 @@ function WorkbenchMapComponent({
                 })}
               </div>
             </div>
-          )}
+            );
+          })()}
         </div>
       )}
 
@@ -6845,11 +7099,11 @@ function WorkbenchMapComponent({
             footerSummary={{
               basemapLabel: MAP_LAYERS[effectiveLayerKey]?.label ?? effectiveLayerKey,
               labelsLabel: t(
-                placeLabelMode === "off"
+                effectivePlaceLabelMode === "off"
                   ? "panels.map.basemapLabelsNone"
-                  : placeLabelMode === "image"
+                  : effectivePlaceLabelMode === "image"
                     ? "panels.map.basemapLabelsImage"
-                    : placeLabelMode === "vector"
+                    : effectivePlaceLabelMode === "vector"
                       ? "panels.map.basemapLabelsVector"
                       : "panels.map.basemapLabelsTerrain",
               ),
@@ -6946,20 +7200,21 @@ function WorkbenchMapComponent({
                 <button
                   type="button"
                   role="switch"
-                  aria-checked={effectiveWorldBoundaryEnabled}
+                  disabled={effectiveLayerKey === "googleHybrid"}
+                  aria-checked={effectiveAnnotations.boundary}
                   data-testid="gis-world-boundary-toggle"
-                  data-active={effectiveWorldBoundaryEnabled ? "true" : "false"}
+                  data-active={effectiveAnnotations.boundary ? "true" : "false"}
                   onClick={() => setWorldBoundaryEnabled(!worldBoundaryEnabled)}
                   className={cn(
-                    "mt-1.5 flex h-7 w-full items-center justify-between gap-2 rounded-sp-sm border px-2 text-xs transition-colors cursor-pointer",
-                    effectiveWorldBoundaryEnabled
+                    "mt-1.5 flex h-7 w-full items-center justify-between gap-2 rounded-sp-sm border px-2 text-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-default",
+                    effectiveAnnotations.boundary
                       ? "border-sp-accent-fill bg-sp-accent-fill font-medium text-sp-accent-ink"
                       : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
                   )}
                 >
                   <span className="truncate">{t("panels.map.annotationLabelTiandituWorldBoundary")}</span>
                   <span className="shrink-0 text-[11px] opacity-85">
-                    {effectiveWorldBoundaryEnabled
+                    {effectiveAnnotations.boundary
                       ? t("panels.map.annotationShown")
                       : t("panels.map.annotationHidden")}
                   </span>

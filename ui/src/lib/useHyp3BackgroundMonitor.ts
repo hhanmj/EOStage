@@ -83,6 +83,20 @@ export function useHyp3BackgroundMonitor({
   const seededRef = useRef(false);
   const backoffMsRef = useRef(baseIntervalMs);
   const generationRef = useRef(0);
+  const mountedRef = useRef(true);
+  const accountRefreshEpochRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      accountRefreshEpochRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    accountRefreshEpochRef.current += 1;
+  }, [deployment]);
 
   const onJobsSyncedRef = useRef(onJobsSynced);
   onJobsSyncedRef.current = onJobsSynced;
@@ -210,6 +224,7 @@ export function useHyp3BackgroundMonitor({
         backoffMsRef.current = baseIntervalMs;
         setAuthPaused(false);
         setLastSyncedAt(new Date().toISOString());
+        const accountRefreshEpoch = accountRefreshEpochRef.current;
         onJobsSyncedRef.current(res.jobs);
 
         const stillActive = res.jobs.some(
@@ -218,10 +233,12 @@ export function useHyp3BackgroundMonitor({
         );
         if (!stillActive) {
           // Refresh account credits once after active jobs finish so header credits stay accurate.
+          // Guard with unmount/deployment epoch (decoupled from activeCount effect cleanup, which
+          // immediately fires when onJobsSynced drops activeCount from >0 to 0).
           refreshAccountFnRef
             .current(deployment)
             .then((acc) => {
-              if (!cancelled && generationRef.current === effectGen) {
+              if (mountedRef.current && accountRefreshEpochRef.current === accountRefreshEpoch) {
                 onAccountSyncedRef.current?.(acc);
               }
             })

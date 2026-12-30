@@ -191,7 +191,7 @@ impl XyzTileTaskSpec {
         let max_source_zoom = if is_custom {
             XYZ_TILE_MAX_ZOOM_LIMIT
         } else {
-            xyz_source_max_zoom(&effective_source_key).min(XYZ_TILE_MAX_ZOOM_LIMIT)
+            effective_xyz_source_max_zoom(&effective_source_key).min(XYZ_TILE_MAX_ZOOM_LIMIT)
         };
         let mut zoom_levels = self.zoom_levels.clone();
         zoom_levels.sort_unstable();
@@ -708,6 +708,16 @@ pub fn is_known_source_key(source_key: &str) -> bool {
             | "arcgis_topo"
             | "arcgistopo"
             | "esri_topo"
+            | "arcgis_hillshade"
+            | "arcgishillshade"
+            | "arcgis_hillshade_dark"
+            | "arcgishillshadedark"
+            | "arcgis_light_gray"
+            | "arcgislightgray"
+            | "arcgis_dark_gray"
+            | "arcgisdarkgray"
+            | "arcgis_ocean"
+            | "arcgisocean"
             | "arcgis_street"
             | "arcgisstreet"
             | "esri_street"
@@ -716,6 +726,8 @@ pub fn is_known_source_key(source_key: &str) -> bool {
             | "eox_sentinel2"
             | "eoxsentinel2"
             | "s2cloudless"
+            | "eox_black_marble"
+            | "eoxblackmarble"
             | "nasa_blue_marble"
             | "nasabluemarble"
             | "blue_marble"
@@ -772,6 +784,46 @@ pub fn is_known_source_key(source_key: &str) -> bool {
             | "osm"
             | "openstreetmap"
     )
+}
+
+pub(crate) fn scientific_basemap_url_template(source_key: &str) -> Option<&'static str> {
+    match source_key.trim().to_ascii_lowercase().as_str() {
+        "arcgis_hillshade" | "arcgishillshade" => Some(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}",
+        ),
+        "arcgis_hillshade_dark" | "arcgishillshadedark" => Some(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade_Dark/MapServer/tile/{z}/{y}/{x}",
+        ),
+        "arcgis_light_gray" | "arcgislightgray" => Some(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        ),
+        "arcgis_dark_gray" | "arcgisdarkgray" => Some(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        ),
+        "arcgis_ocean" | "arcgisocean" => Some(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/{z}/{y}/{x}",
+        ),
+        "eox_black_marble" | "eoxblackmarble" => Some(
+            "https://tiles.maps.eox.at/wmts/1.0.0/blackmarble_3857/default/g/{z}/{y}/{x}.jpg",
+        ),
+        _ => None,
+    }
+}
+
+pub(crate) fn effective_xyz_source_max_zoom(source_key: &str) -> u32 {
+    match source_key.trim().to_ascii_lowercase().as_str() {
+        "eox_black_marble" | "eoxblackmarble" => 8,
+        "arcgis_ocean" | "arcgisocean" => 13,
+        "arcgis_hillshade"
+        | "arcgishillshade"
+        | "arcgis_hillshade_dark"
+        | "arcgishillshadedark"
+        | "arcgis_light_gray"
+        | "arcgislightgray"
+        | "arcgis_dark_gray"
+        | "arcgisdarkgray" => 16,
+        _ => xyz_source_max_zoom(source_key),
+    }
 }
 
 pub fn is_tianditu_source_spec(source_key: &str, custom_url_template: &str) -> bool {
@@ -880,6 +932,12 @@ pub fn build_async_xyz_tile_url(
             .replace("{tk}", &encoded_tk)
             .replace("{token}", &encoded_tk);
     }
+    if let Some(scientific_template) = scientific_basemap_url_template(&normalized_key) {
+        return scientific_template
+            .replace("{z}", &z.to_string())
+            .replace("{y}", &y.to_string())
+            .replace("{x}", &x.to_string());
+    }
     crate::geodata_tools::build_xyz_tile_url(
         source_key,
         custom_url_template,
@@ -960,9 +1018,15 @@ pub fn human_xyz_provider_label(source_key: &str) -> String {
             "Esri World Imagery".to_owned()
         }
         "arcgis_topo" | "arcgistopo" | "esri_topo" => "Esri World Topo".to_owned(),
+        "arcgis_hillshade" | "arcgishillshade" => "Esri World Hillshade".to_owned(),
+        "arcgis_hillshade_dark" | "arcgishillshadedark" => "Esri World Hillshade Dark".to_owned(),
+        "arcgis_light_gray" | "arcgislightgray" => "Esri Light Gray Canvas".to_owned(),
+        "arcgis_dark_gray" | "arcgisdarkgray" => "Esri Dark Gray Canvas".to_owned(),
+        "arcgis_ocean" | "arcgisocean" => "Esri World Ocean".to_owned(),
         "arcgis_street" | "arcgisstreet" | "esri_street" => "Esri World Street".to_owned(),
         "eox_sentinel2_2024" | "eoxsentinel22024" | "eox_sentinel2" | "eoxsentinel2"
         | "s2cloudless" => "EOX Sentinel-2 Cloudless".to_owned(),
+        "eox_black_marble" | "eoxblackmarble" => "EOX Black Marble".to_owned(),
         "nasa_blue_marble" | "nasabluemarble" | "blue_marble" => "NASA Blue Marble".to_owned(),
         "opentopomap" | "opentopo" => "OpenTopoMap".to_owned(),
         "carto_light" | "cartolight" => "CARTO Positron".to_owned(),

@@ -1694,12 +1694,10 @@ export function DataSourceCatalogModal({
                 return (
                   <div
                     key={item.resourceId}
-                    role="button"
-                    tabIndex={item.disabled ? -1 : 0}
-                    aria-disabled={item.disabled || undefined}
                     data-resource-id={item.resourceId}
+                    aria-disabled={item.disabled || undefined}
                     className={cn(
-                      "relative p-2.5 rounded-[10px] flex items-center justify-between gap-2.5 cursor-pointer select-none transition-colors duration-fast border outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                      "relative p-2.5 rounded-[10px] flex items-center justify-between gap-2.5 select-none transition-colors duration-fast border",
                       isSelected
                         ? "bg-sp-selected border-sp-line shadow-xs"
                         : "border-transparent hover:bg-sp-hover",
@@ -1711,63 +1709,80 @@ export function DataSourceCatalogModal({
                     onDoubleClick={() => {
                       if (!item.disabled) handleConfirmSelect(item);
                     }}
-                    onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget) return;
-                      if (e.key === " ") {
-                        e.preventDefault();
-                        setHighlightedId(item.resourceId);
-                      } else if (e.key === "Enter" && !item.disabled) {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        handleConfirmSelect(item);
-                      }
-                    }}
                   >
-                    <div className="flex flex-col gap-0.5 min-w-0 flex-1">
-                      <div className="flex items-start gap-1.5 flex-wrap">
-                        <span className="inline-flex items-start gap-1 min-w-0 max-w-full">
-                          <span className="text-xs font-semibold leading-snug text-sp-text">
-                            {item.name}
+                    <button
+                      type="button"
+                      data-testid={`catalog-select-btn-${item.resourceId}`}
+                      disabled={item.disabled}
+                      aria-pressed={isSelected}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setHighlightedId(item.resourceId);
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        if (!item.disabled) handleConfirmSelect(item);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === " ") {
+                          e.preventDefault();
+                          setHighlightedId(item.resourceId);
+                        } else if (e.key === "Enter" && !item.disabled) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          handleConfirmSelect(item);
+                        }
+                      }}
+                      className={cn(
+                        "flex flex-1 min-w-0 items-center justify-between gap-2.5 text-left rounded-[6px] outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                        item.disabled ? "cursor-not-allowed" : "cursor-pointer"
+                      )}
+                    >
+                      <div className="flex flex-col gap-0.5 min-w-0 flex-1">
+                        <div className="flex items-start gap-1.5 flex-wrap">
+                          <span className="inline-flex items-start gap-1 min-w-0 max-w-full">
+                            <span className="text-xs font-semibold leading-snug text-sp-text">
+                              {item.name}
+                            </span>
+                            {item.supportsOnlineCropping && (
+                              <SubsetCornerBadge
+                                testId={`catalog-crop-badge-${item.resourceId}`}
+                                title={t("panels.catalogModal.onlineClipTitle")}
+                                className="h-3.5 w-3.5 shrink-0 -mt-0.5"
+                              />
+                            )}
                           </span>
-                          {item.supportsOnlineCropping && (
-                            <SubsetCornerBadge
-                              testId={`catalog-crop-badge-${item.resourceId}`}
-                              title={t("panels.catalogModal.onlineClipTitle")}
-                              className="h-3.5 w-3.5 shrink-0 -mt-0.5"
-                            />
+                          {itemProfile.verticalDatum && (
+                            <span
+                              data-testid={`catalog-datum-badge-${item.resourceId}`}
+                              className="text-xs px-1.5 py-0 rounded border border-sp-line bg-sp-surface-muted text-sp-text-secondary font-medium shrink-0"
+                            >
+                              {formatVerticalDatumBadge(itemProfile.verticalDatum, locale)}
+                            </span>
                           )}
+                          {isCrossCategorySearch && item.category !== activeCategory && (
+                            <span className="text-xs px-1.5 py-0.5 rounded-full bg-sp-surface-muted text-sp-text-muted border border-sp-line shrink-0">
+                              {categoryShortLabel(item.category)}
+                            </span>
+                          )}
+                          {isCurrentActive && (
+                            <span
+                              data-testid={`catalog-current-source-badge-${item.resourceId}`}
+                              className="text-xs px-1.5 py-0.5 rounded-full bg-sp-surface-muted text-sp-text-secondary border border-sp-line shrink-0"
+                            >
+                              {t("panels.catalogModal.currentSource")}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-xs text-sp-text-muted truncate">
+                          {item.subtitle}
                         </span>
-                        {itemProfile.verticalDatum && (
-                          <span
-                            data-testid={`catalog-datum-badge-${item.resourceId}`}
-                            className="text-xs px-1.5 py-0 rounded border border-sp-line bg-sp-surface-muted text-sp-text-secondary font-medium shrink-0"
-                          >
-                            {formatVerticalDatumBadge(itemProfile.verticalDatum, locale)}
-                          </span>
-                        )}
-                        {isCrossCategorySearch && item.category !== activeCategory && (
-                          <span className="text-xs px-1.5 py-0.5 rounded-full bg-sp-surface-muted text-sp-text-muted border border-sp-line shrink-0">
-                            {categoryShortLabel(item.category)}
-                          </span>
-                        )}
-                        {isCurrentActive && (
-                          <span
-                            data-testid={`catalog-current-source-badge-${item.resourceId}`}
-                            className="text-xs px-1.5 py-0.5 rounded-full bg-sp-surface-muted text-sp-text-secondary border border-sp-line shrink-0"
-                          >
-                            {t("panels.catalogModal.currentSource")}
-                          </span>
-                        )}
                       </div>
-                      <span className="text-xs text-sp-text-muted truncate">
-                        {item.subtitle}
-                      </span>
-                    </div>
+                      <span className="shrink-0">{renderStatusBadge(item)}</span>
+                    </button>
 
-                    <div className="flex items-center gap-1 shrink-0">
-                      {renderStatusBadge(item)}
-                      {!lockedToGee && (
-                        <>
+                    {!lockedToGee && (
+                      <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
                             data-testid={`catalog-pin-btn-${item.resourceId}`}
@@ -1837,9 +1852,8 @@ export function DataSourceCatalogModal({
                           >
                             <Columns2 className="h-3.5 w-3.5" />
                           </button>
-                        </>
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </div>
                 );
               })

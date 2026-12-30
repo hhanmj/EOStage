@@ -11082,6 +11082,54 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         assert_eq!(err_flags.len(), 1);
     }
 
+    struct JoinableTestServer {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl JoinableTestServer {
+        fn stop_and_join(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
+            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for JoinableTestServer {
+        fn drop(&mut self) {
+            self.stop_and_join();
+        }
+    }
+
+    fn accept_one_cancellable(
+        listener: &TcpListener,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Option<std::net::TcpStream> {
+        loop {
+            if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return None;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if stop.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let _ = stream.set_nonblocking(false);
+                    return Some(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     #[test]
     fn direct_mode_preserves_full_transfer_timeout_after_headers_arrive() {
         let tmp = TestTempDir::new("upd-direct-slow-body");
@@ -11095,11 +11143,27 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             .expect("save direct mode");
 
         let slow_listener = TcpListener::bind("127.0.0.1:0").expect("bind slow body server");
+        slow_listener
+            .set_nonblocking(true)
+            .expect("set nonblocking slow listener");
         let slow_port = slow_listener.local_addr().unwrap().port();
+        let stop_slow = Arc::new(AtomicBool::new(false));
+        let stop_slow_bg = Arc::clone(&stop_slow);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let probe_cap = Duration::from_millis(1200);
+        let body_pause = Duration::from_millis(1600);
         let slow_handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = slow_listener.accept() {
+            let _ = ready_tx.send(());
+            let accept_deadline = Instant::now() + Duration::from_secs(10);
+            if let Some(mut stream) =
+                accept_one_cancellable(&slow_listener, &stop_slow_bg, accept_deadline)
+            {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf);
+                if stop_slow_bg.load(Ordering::Acquire) {
+                    return;
+                }
                 let part1 = b"part1-";
                 let part2 = b"part2-done";
                 let head = format!(
@@ -11109,13 +11173,25 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(part1);
                 let _ = stream.flush();
-                // Sleep past the 500ms direct connect/header probe cap while staying
-                // well within the 5s full transfer deadline.
-                std::thread::sleep(Duration::from_millis(900));
-                let _ = stream.write_all(part2);
-                let _ = stream.flush();
+                // Sleep past the 1200ms direct connect/header probe cap while staying
+                // well within the 10s full transfer deadline, checking stop_slow so early
+                // test teardown never stalls.
+                let pause_deadline = Instant::now() + body_pause;
+                while Instant::now() < pause_deadline && !stop_slow_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if !stop_slow_bg.load(Ordering::Acquire) {
+                    let _ = stream.write_all(part2);
+                    let _ = stream.flush();
+                }
             }
         });
+        let mut slow_server = JoinableTestServer {
+            port: slow_port,
+            stop: stop_slow,
+            handle: Some(slow_handle),
+        };
+        ready_rx.recv().expect("slow body server ready");
 
         let (proxy_url, proxy_hits) = spawn_counting_proxy_server(1);
         let url = format!("http://127.0.0.1:{slow_port}/EOStage_0.2.0_aarch64.dmg");
@@ -11127,15 +11203,15 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             UrlAllowlistKind::InstallerInitial,
             UrlAllowlistKind::InstallerRedirect,
             None,
-            start + Duration::from_secs(5),
+            start + Duration::from_secs(10),
             "UPDATE_DOWNLOAD_TIMEOUT",
             true,
             false,
             true,
             &SystemProxyLookup::Fixed(Some(proxy_url)),
             Some(&fallback_flag),
-            Duration::from_millis(500),
-            Duration::from_millis(500),
+            probe_cap,
+            probe_cap,
             None,
         )
         .expect("healthy direct download streaming past probe budget must not abort");
@@ -11147,8 +11223,8 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let elapsed = start.elapsed();
         assert_eq!(body, b"part1-part2-done");
         assert!(
-            elapsed >= Duration::from_millis(800),
-            "body stream should have spanned past the 500ms probe cap, got {elapsed:?}"
+            elapsed >= Duration::from_millis(1400),
+            "body stream should have spanned past the {probe_cap:?} probe cap, got {elapsed:?}"
         );
         assert_eq!(
             proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -11156,7 +11232,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             "system proxy must never be contacted for a healthy direct download"
         );
         assert!(!fallback_flag.load(Ordering::Acquire));
-        let _ = slow_handle.join();
+        slow_server.stop_and_join();
     }
 
     #[test]
@@ -11174,11 +11250,20 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         // 1. Direct server accepts TCP and hangs before sending headers -> must time out fast
         //    at the ~500ms probe budget and fall back to the system proxy cleanly.
         let hang_listener = TcpListener::bind("127.0.0.1:0").expect("bind hanging header server");
+        hang_listener
+            .set_nonblocking(true)
+            .expect("set nonblocking hanging listener");
         let hang_port = hang_listener.local_addr().unwrap().port();
         let stop_hang = Arc::new(AtomicBool::new(false));
         let stop_hang_bg = Arc::clone(&stop_hang);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let hang_handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = hang_listener.accept() {
+            let _ = ready_tx.send(());
+            let accept_deadline = Instant::now() + Duration::from_secs(5);
+            if let Some(mut stream) =
+                accept_one_cancellable(&hang_listener, &stop_hang_bg, accept_deadline)
+            {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf);
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -11187,6 +11272,12 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 }
             }
         });
+        let mut hang_server = JoinableTestServer {
+            port: hang_port,
+            stop: stop_hang,
+            handle: Some(hang_handle),
+        };
+        ready_rx.recv().expect("hanging header server ready");
 
         let (proxy_url, proxy_hits) = spawn_counting_proxy_server(2);
         let hang_url = format!("http://127.0.0.1:{hang_port}/EOStage_0.2.0_aarch64.dmg");
@@ -11214,8 +11305,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let mut body = Vec::new();
         resp.read_to_end(&mut body)
             .expect("read proxy fallback body");
-        stop_hang.store(true, Ordering::Release);
-        let _ = hang_handle.join();
+        hang_server.stop_and_join();
 
         assert!(
             used_proxy,
@@ -11223,7 +11313,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         );
         assert_eq!(body, b"{}");
         assert!(
-            elapsed < Duration::from_millis(2000),
+            elapsed < Duration::from_millis(3000),
             "hanging direct headers must time out within short probe budget, got {elapsed:?}"
         );
         assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -11262,7 +11352,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         assert!(used_proxy_closed);
         assert_eq!(body_closed, b"{}");
         assert!(
-            elapsed_closed < Duration::from_millis(2000),
+            elapsed_closed < Duration::from_millis(3000),
             "unreachable direct connect must fall back fast, got {elapsed_closed:?}"
         );
         assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 2);

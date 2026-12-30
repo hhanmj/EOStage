@@ -106,12 +106,30 @@ jobs:
       - name: Run public repository hygiene gate
         run: python3 scripts/check_public_hygiene.py
 
+      - name: Verify bundled skills contract and catalog sync
+        run: |
+          python3 scripts/check_skills_contract.py
+          python3 scripts/sync_builtin_skills_catalog.py --check
+          python3 scripts/sync_builtin_skills_catalog.py --check-boundaries
+
+      - name: Verify geodata_tools freeze gate
+        run: python3 scripts/check_geodata_tools_freeze.py
+
+      - name: Fetch locked Cargo manifests for offline license audit
+        run: cargo fetch --locked
+
+      - name: Audit distribution third-party licenses
+        run: python3 scripts/audit_tauri_host_licenses.py --mode distribution
+
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
           node-version: "24.14.1"
           cache: npm
           cache-dependency-path: ui/package-lock.json
+
+      - name: Verify generated v3 contracts
+        run: node scripts/generate_v3_contracts.mjs --check
 
       - name: Verify frontend build
         working-directory: ui

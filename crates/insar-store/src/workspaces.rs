@@ -285,9 +285,10 @@ impl Default for WorkspaceManifestLocalCompute {
 pub(crate) fn migrate_v46_to_v47(
     transaction: &Transaction<'_>,
     store_path: Option<&Path>,
-) -> Result<(), StoreError> {
+) -> Result<Vec<PathBuf>, StoreError> {
     transaction.execute_batch(SCHEMA_V47_WORKSPACES_SQL)?;
 
+    let mut post_commit_scratch_dirs: Vec<PathBuf> = Vec::new();
     let default_scratch = default_scratch_root_for_store_path(store_path);
     // Ensure the default Zone-W scratch directory exists on disk for file-backed
     // stores so fresh and v46->v47 upgraded startups report exists_on_disk: true.
@@ -296,11 +297,7 @@ pub(crate) fn migrate_v46_to_v47(
         .and_then(Path::parent)
         .is_some_and(|parent| !parent.as_os_str().is_empty())
     {
-        if let Err(err) = fs::create_dir_all(&default_scratch) {
-            eprintln!(
-                "[insar-store] warning: failed to create default workspace scratch dir: {err}"
-            );
-        }
+        post_commit_scratch_dirs.push(default_scratch.clone());
     }
     let default_scratch_str = default_scratch.to_string_lossy().into_owned();
     let default_scratch_uri = local_path_to_file_uri(&default_scratch);
@@ -354,41 +351,127 @@ pub(crate) fn migrate_v46_to_v47(
 
     // Idempotently import sibling legacy `experiment_projects.sqlite3` during v46 -> v47
     // migration when present on disk, guarded by a persisted idempotency marker so
-    // already-upgraded databases never resurrect user-deleted workspaces.
-    if let Some(db_path) = store_path {
-        let legacy_db_path = crate::ExperimentProjectStore::sibling_path_for_task_store(db_path);
-        if legacy_db_path.is_file()
-            && !has_legacy_experiment_import_marker(transaction, &default_ws_id)?
-        {
-            let store_parent = db_path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map(strip_windows_verbatim_path_buf);
-            match import_legacy_experiment_projects_in_tx(
-                transaction,
-                store_parent.as_deref(),
-                &default_ws_id,
-                &legacy_db_path,
-                MIGRATION_TIMESTAMP,
-            ) {
-                Ok(_report) => {
-                    mark_legacy_experiment_import_completed_tx(
-                        transaction,
-                        &default_ws_id,
-                        MIGRATION_TIMESTAMP,
-                    )?;
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[insar-store] warning: skipping unreadable legacy experiment_projects.sqlite3 during v46->v47 upgrade: {err}"
-                    );
-                }
-            }
-        }
-    }
+    // already-upgraded databases never resurrect user-deleted workspaces. If a transient
+    // WAL/lock error occurs, the marker is NOT written so the next open retries cleanly.
+    post_commit_scratch_dirs.extend(retry_pending_legacy_experiment_import_in_default_tx(
+        transaction,
+        store_path,
+        &default_ws_id,
+    )?);
 
     transaction.pragma_update(None, "user_version", 47)?;
+    Ok(post_commit_scratch_dirs)
+}
+
+/// Retries importing sibling `experiment_projects.sqlite3` on an already-v47 store
+/// if `experiment_projects.sqlite3` exists on disk and `legacy_experiment_projects_imported_at`
+/// was never persisted (for example, because a prior v46->v47 upgrade encountered a
+/// transient WAL lock or `SQLITE_BUSY` error).
+///
+/// Fast-paths with zero write locks when no sibling legacy DB exists or the marker
+/// is already persisted.
+pub(crate) fn retry_pending_legacy_experiment_import(
+    connection: &mut Connection,
+) -> Result<(), StoreError> {
+    let Some(db_path) = connection
+        .path()
+        .filter(|path| !path.is_empty() && *path != ":memory:")
+        .map(PathBuf::from)
+    else {
+        return Ok(());
+    };
+    let legacy_db_path = crate::ExperimentProjectStore::sibling_path_for_task_store(&db_path);
+    if !legacy_db_path.is_file() {
+        return Ok(());
+    }
+    let default_ws_id: Option<String> = connection
+        .query_row(
+            "SELECT workspace_id FROM workspaces WHERE is_default = 1 LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(default_ws_id) = default_ws_id else {
+        return Ok(());
+    };
+    // Read-only fast-path check before acquiring any SQLite write lock.
+    let existing_extra: Option<String> = connection
+        .query_row(
+            "SELECT extra_context_json FROM workspace_spatial_contexts WHERE workspace_id = ?1",
+            [&default_ws_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let already_imported = existing_extra.is_some_and(|raw| {
+        serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| {
+                v.get(LEGACY_EXPERIMENT_IMPORT_MARKER_KEY)
+                    .and_then(Value::as_str)
+                    .map(|ts| !ts.trim().is_empty())
+            })
+            .unwrap_or(false)
+    });
+    if already_imported {
+        return Ok(());
+    }
+
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let post_commit_dirs =
+        retry_pending_legacy_experiment_import_in_default_tx(&tx, Some(&db_path), &default_ws_id)?;
+    tx.commit()?;
+    for dir in post_commit_dirs {
+        if let Err(err) = fs::create_dir_all(&dir) {
+            eprintln!(
+                "[insar-store] warning: failed to create retried workspace scratch dir '{}': {err}",
+                dir.display()
+            );
+        }
+    }
     Ok(())
+}
+
+fn retry_pending_legacy_experiment_import_in_default_tx(
+    transaction: &Transaction<'_>,
+    store_path: Option<&Path>,
+    default_ws_id: &str,
+) -> Result<Vec<PathBuf>, StoreError> {
+    let Some(db_path) = store_path else {
+        return Ok(Vec::new());
+    };
+    let legacy_db_path = crate::ExperimentProjectStore::sibling_path_for_task_store(db_path);
+    if !legacy_db_path.is_file() || has_legacy_experiment_import_marker(transaction, default_ws_id)?
+    {
+        return Ok(Vec::new());
+    }
+    let store_parent = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(strip_windows_verbatim_path_buf);
+    match import_legacy_experiment_projects_in_tx(
+        transaction,
+        store_parent.as_deref(),
+        default_ws_id,
+        &legacy_db_path,
+        MIGRATION_TIMESTAMP,
+    ) {
+        Ok((_report, imported_scratch_dirs)) => {
+            mark_legacy_experiment_import_completed_tx(
+                transaction,
+                default_ws_id,
+                MIGRATION_TIMESTAMP,
+            )?;
+            Ok(imported_scratch_dirs)
+        }
+        Err(err) => {
+            // Leave `legacy_experiment_projects_imported_at` unset so the next
+            // store open retries once the transient WAL/lock condition clears.
+            eprintln!(
+                "[insar-store] warning: skipping unreadable legacy experiment_projects.sqlite3 during v47 open (will retry on next startup): {err}"
+            );
+            Ok(Vec::new())
+        }
+    }
 }
 
 fn migrate_legacy_spatial_context_tx(
@@ -1067,7 +1150,7 @@ impl TaskStore {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let report = import_legacy_experiment_projects_in_tx(
+        let (report, created_scratch_dirs) = import_legacy_experiment_projects_in_tx(
             &tx,
             store_parent.as_deref(),
             &default_ws.workspace_id,
@@ -1076,6 +1159,14 @@ impl TaskStore {
         )?;
         mark_legacy_experiment_import_completed_tx(&tx, &default_ws.workspace_id, &now)?;
         tx.commit()?;
+        for dir in created_scratch_dirs {
+            if let Err(err) = fs::create_dir_all(&dir) {
+                eprintln!(
+                    "[insar-store] warning: failed to create migrated workspace scratch dir '{}': {err}",
+                    dir.display()
+                );
+            }
+        }
         Ok(report)
     }
 
@@ -1090,28 +1181,7 @@ impl TaskStore {
         let spatial =
             self.get_workspace_spatial_context(workspace_id)?
                 .map(|ctx| {
-                    let bbox = ctx
-                        .aoi_bbox_json
-                        .as_deref()
-                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                        .and_then(|val| {
-                            if let Some(arr) = val.as_array() {
-                                if arr.len() == 4 {
-                                    return Some([
-                                        arr[0].as_f64()?,
-                                        arr[1].as_f64()?,
-                                        arr[2].as_f64()?,
-                                        arr[3].as_f64()?,
-                                    ]);
-                                }
-                            }
-                            Some([
-                                val.get("west")?.as_f64()?,
-                                val.get("south")?.as_f64()?,
-                                val.get("east")?.as_f64()?,
-                                val.get("north")?.as_f64()?,
-                            ])
-                        });
+                    let bbox = ctx.aoi_bbox_json.as_deref().and_then(parse_bbox_json);
                     let time_range = ctx.time_range_json.as_deref().and_then(|raw| {
                         serde_json::from_str::<WorkspaceManifestTimeRange>(raw).ok()
                     });
@@ -1252,6 +1322,24 @@ impl TaskStore {
             )?;
         }
         if let Some(ref sp) = manifest.spatial {
+            let prev_spatial: Option<(Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT aoi_bbox_json, aoi_geometry_json
+                     FROM workspace_spatial_contexts WHERE workspace_id = ?1",
+                    [workspace_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let prev_bbox = prev_spatial
+                .as_ref()
+                .and_then(|(raw, _)| raw.as_deref())
+                .and_then(parse_bbox_json);
+            let next_geometry_json =
+                if sp.bbox.is_some() && bboxes_semantically_equal(prev_bbox, sp.bbox) {
+                    prev_spatial.and_then(|(_, geom)| geom)
+                } else {
+                    None
+                };
             let bbox_json = sp.bbox.map(|b| {
                 json!({
                     "west": b[0],
@@ -1273,22 +1361,48 @@ impl TaskStore {
                 "INSERT INTO workspace_spatial_contexts (
                      workspace_id, aoi_name, aoi_bbox_json, aoi_geometry_json,
                      time_range_json, active_basemap, viewport_json, extra_context_json, updated_at
-                 ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, '{}', ?6)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, '{}', ?7)
                  ON CONFLICT(workspace_id) DO UPDATE SET
                      aoi_name = excluded.aoi_name,
                      aoi_bbox_json = excluded.aoi_bbox_json,
+                     aoi_geometry_json = excluded.aoi_geometry_json,
                      time_range_json = excluded.time_range_json,
                      updated_at = excluded.updated_at",
                 params![
                     workspace_id,
                     sp.aoi_name,
                     bbox_json,
+                    next_geometry_json,
                     time_range_json,
                     DEFAULT_BASEMAP_ID,
                     updated_at,
                 ],
             )?;
             if ws.is_default && table_exists(&tx, "workspace_context")? {
+                let synced_ctx = tx.query_row(
+                    "SELECT workspace_id, aoi_name, aoi_bbox_json, aoi_geometry_json,
+                            time_range_json, active_basemap, viewport_json, extra_context_json, updated_at
+                     FROM workspace_spatial_contexts WHERE workspace_id = ?1",
+                    [workspace_id],
+                    map_spatial_context_row,
+                )?;
+                mirror_default_spatial_to_legacy_context_tx(&tx, &synced_ctx)?;
+            }
+        } else {
+            // Removing [spatial] from workspace.toml clears AOI/time-range fields while
+            // preserving active_basemap, viewport_json, and extra_context_json
+            // (including legacy_experiment_projects_imported_at).
+            let cleared_rows = tx.execute(
+                "UPDATE workspace_spatial_contexts
+                 SET aoi_name = '',
+                     aoi_bbox_json = NULL,
+                     aoi_geometry_json = NULL,
+                     time_range_json = NULL,
+                     updated_at = ?2
+                 WHERE workspace_id = ?1",
+                params![workspace_id, updated_at],
+            )?;
+            if ws.is_default && cleared_rows > 0 && table_exists(&tx, "workspace_context")? {
                 let synced_ctx = tx.query_row(
                     "SELECT workspace_id, aoi_name, aoi_bbox_json, aoi_geometry_json,
                             time_range_json, active_basemap, viewport_json, extra_context_json, updated_at
@@ -1929,21 +2043,54 @@ fn mark_legacy_experiment_import_completed_tx(
     Ok(())
 }
 
+fn parse_bbox_json(raw: &str) -> Option<[f64; 4]> {
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    if let Some(arr) = val.as_array() {
+        if arr.len() == 4 {
+            let bbox = [
+                arr[0].as_f64()?,
+                arr[1].as_f64()?,
+                arr[2].as_f64()?,
+                arr[3].as_f64()?,
+            ];
+            return bbox.iter().all(|v| v.is_finite()).then_some(bbox);
+        }
+    }
+    let bbox = [
+        val.get("west")?.as_f64()?,
+        val.get("south")?.as_f64()?,
+        val.get("east")?.as_f64()?,
+        val.get("north")?.as_f64()?,
+    ];
+    bbox.iter().all(|v| v.is_finite()).then_some(bbox)
+}
+
+fn bboxes_semantically_equal(a: Option<[f64; 4]>, b: Option<[f64; 4]>) -> bool {
+    const EPSILON: f64 = 1e-9;
+    match (a, b) {
+        (Some(lhs), Some(rhs)) => lhs
+            .iter()
+            .zip(rhs.iter())
+            .all(|(x, y)| (x - y).abs() <= EPSILON),
+        _ => false,
+    }
+}
+
 fn import_legacy_experiment_projects_in_tx(
     tx: &Transaction<'_>,
     store_parent: Option<&Path>,
     default_ws_id: &str,
     legacy_db_path: &Path,
     now: &str,
-) -> Result<LegacyExperimentImportReport, StoreError> {
+) -> Result<(LegacyExperimentImportReport, Vec<PathBuf>), StoreError> {
     if !legacy_db_path.is_file() {
-        return Ok(LegacyExperimentImportReport::default());
+        return Ok((LegacyExperimentImportReport::default(), Vec::new()));
     }
 
     let legacy = Connection::open_with_flags(legacy_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let _ = legacy.busy_timeout(std::time::Duration::from_secs(2));
     if !table_exists(&legacy, "experiment_projects")? {
-        return Ok(LegacyExperimentImportReport::default());
+        return Ok((LegacyExperimentImportReport::default(), Vec::new()));
     }
 
     struct LegacyProject {
@@ -1973,6 +2120,7 @@ fn import_legacy_experiment_projects_in_tx(
     }
 
     let mut report = LegacyExperimentImportReport::default();
+    let mut created_scratch_dirs: Vec<PathBuf> = Vec::new();
 
     let mut projects: Vec<LegacyProject> = Vec::new();
     {
@@ -2081,8 +2229,8 @@ fn import_legacy_experiment_projects_in_tx(
             };
 
         tx.execute_batch("SAVEPOINT legacy_exp_project")?;
-        let row_result: Result<Option<String>, StoreError> = (|| {
-            let mut newly_inserted_slug: Option<String> = None;
+        let row_result: Result<Option<(String, Option<PathBuf>)>, StoreError> = (|| {
+            let mut newly_inserted: Option<(String, Option<PathBuf>)> = None;
             let target_ws_id = if proj.project_id == crate::DEFAULT_EXPERIMENT_PROJECT_ID {
                 default_ws_id.to_owned()
             } else {
@@ -2100,6 +2248,9 @@ fn import_legacy_experiment_projects_in_tx(
                         .unwrap_or_else(|| {
                             PathBuf::from("workspaces").join(&ws_id).join("scratch")
                         });
+                    let scratch_str = scratch.to_string_lossy().into_owned();
+                    let scratch_uri = local_path_to_file_uri(&scratch);
+                    let scratch_mount_id = format!("mount-{ws_id}-scratch");
                     tx.execute(
                         "INSERT INTO workspaces (
                              workspace_id, name, slug, root_dir, scratch_root, default_target_id,
@@ -2109,13 +2260,27 @@ fn import_legacy_experiment_projects_in_tx(
                             ws_id,
                             safe_title,
                             slug,
-                            scratch.to_string_lossy().into_owned(),
+                            scratch_str,
                             DEFAULT_WORKSPACE_TARGET_ID,
                             safe_created_at,
                             safe_updated_at,
                         ],
                     )?;
-                    newly_inserted_slug = Some(slug);
+                    tx.execute(
+                        "INSERT OR IGNORE INTO workspace_data_mounts (
+                             mount_id, workspace_id, alias, uri, access_mode, media_hint, note, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, 'scratch_root', NULL, 'Default writable scratch root', ?5, ?6)",
+                        params![
+                            scratch_mount_id,
+                            ws_id,
+                            DEFAULT_SCRATCH_MOUNT_ALIAS,
+                            scratch_uri,
+                            safe_created_at,
+                            safe_updated_at,
+                        ],
+                    )?;
+                    let disk_scratch = store_parent.map(|_| scratch);
+                    newly_inserted = Some((slug, disk_scratch));
                 }
                 ws_id
             };
@@ -2151,13 +2316,16 @@ fn import_legacy_experiment_projects_in_tx(
                     ],
                 )?;
             }
-            Ok(newly_inserted_slug)
+            Ok(newly_inserted)
         })();
         match row_result {
-            Ok(newly_inserted_slug) => {
+            Ok(newly_inserted) => {
                 tx.execute_batch("RELEASE SAVEPOINT legacy_exp_project")?;
-                if let Some(slug) = newly_inserted_slug {
+                if let Some((slug, disk_scratch)) = newly_inserted {
                     used_slugs.insert(slug.to_ascii_lowercase());
+                    if let Some(dir) = disk_scratch {
+                        created_scratch_dirs.push(dir);
+                    }
                     report.projects_imported += 1;
                 }
             }
@@ -2307,7 +2475,7 @@ fn import_legacy_experiment_projects_in_tx(
         }
     }
 
-    Ok(report)
+    Ok((report, created_scratch_dirs))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2900,21 +3068,32 @@ fn validate_safe_relative_path(raw: &str, field: &str) -> Result<(), StoreError>
 
 fn sanitize_identifier(raw: &str) -> String {
     let mut out = String::new();
+    let mut altered = false;
     for ch in raw.chars() {
+        if out.len() >= 96 {
+            altered = true;
+            break;
+        }
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
             out.push(ch);
         } else {
             out.push('_');
-        }
-        if out.len() >= 96 {
-            break;
+            altered = true;
         }
     }
     if out.is_empty() {
-        "item".to_owned()
-    } else {
-        out
+        return "item".to_owned();
     }
+    if altered {
+        // Append an 8-hex deterministic SHA-256 suffix whenever non-ASCII or
+        // special characters are replaced (or truncated) so equal-length CJK
+        // IDs like "武汉实验" and "林芝实验" never collide into "ws-exp-____".
+        let suffix = &sha256_hex_of_str(raw)[..8];
+        out.truncate(87);
+        out.push('-');
+        out.push_str(suffix);
+    }
+    out
 }
 
 fn sanitize_slug(raw: &str) -> String {
@@ -3249,7 +3428,8 @@ mod unit_tests {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
-        migrate_v46_to_v47(&tx, None).unwrap();
+        let pending_dirs = migrate_v46_to_v47(&tx, None).unwrap();
+        assert!(pending_dirs.is_empty());
         verify_workspace_schema(&tx).unwrap();
         tx.commit().unwrap();
     }

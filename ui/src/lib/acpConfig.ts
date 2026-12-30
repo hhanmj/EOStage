@@ -375,7 +375,12 @@ export function parseStaticArgsInput(
     if (quote) {
       if (ch === quote) {
         quote = null;
-      } else if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
+      } else if (
+        ch === "\\" &&
+        quote === '"' &&
+        i + 1 < raw.length &&
+        (raw[i + 1] === '"' || raw[i + 1] === "\\")
+      ) {
         i += 1;
         current += raw[i];
       } else {

@@ -126,7 +126,7 @@ export interface InsarStandardWorkbenchViewProps {
     linkedManifestId: string | null,
   ) => void;
   onRequestCancelPipeline?: (linkedWorkspaceDir: string | null) => void;
-  onHydrateWorkspace?: (workspaceDir: string | null) => void;
+  onHydrateWorkspace?: (workspaceDir: string | null, projectId?: string | null) => void;
   onSyncEffectiveParams?: (effectiveParams: Record<string, unknown>) => void;
   onRequestImportLocalDir?: () => void;
   onRequestVerifyStack?: (stackId: string) => void;
@@ -306,11 +306,11 @@ export function InsarStandardWorkbenchView({
         const hydrateKey = `${next.manifest.project_id}::${ws ?? ""}::${latestRunId}`;
         if (hydrateKey !== lastHydratedKeyRef.current) {
           lastHydratedKeyRef.current = hydrateKey;
-          onHydrateWorkspace?.(ws);
+          onHydrateWorkspace?.(ws, next.manifest.project_id);
         }
       } else if (lastHydratedKeyRef.current !== null) {
         lastHydratedKeyRef.current = null;
-        onHydrateWorkspace?.(null);
+        onHydrateWorkspace?.(null, null);
       }
     },
     [onActiveProjectChange, onHydrateWorkspace, onSyncEffectiveParams],

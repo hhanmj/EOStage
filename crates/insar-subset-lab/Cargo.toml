@@ -1,6 +1,6 @@
 [package]
 name = "insar-subset-lab"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version = "1.95.0"
 license.workspace = true

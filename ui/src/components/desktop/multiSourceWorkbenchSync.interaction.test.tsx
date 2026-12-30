@@ -19,11 +19,15 @@ import {
 import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
 import {
   MULTI_SOURCE_BATCH_COLORS,
+  agentBatchViewKey,
+  agentMergedBatchViewKey,
   clearResultBatchViewStateStoreForTest,
   peekResultBatchViewState,
+  setResultBatchCheckedIds,
   setResultBatchFilterText,
   setResultBatchGroupMode,
   setResultBatchSort,
+  workbenchBatchViewKey,
 } from "@/lib/resultBatchViewStateStore";
 import { createMapLibreRuntime } from "../../test-utils/mapLibreRuntime";
 import { MAP_ASC_COLOR, MAP_DESC_COLOR } from "@/lib/sceneFootprintColor";
@@ -1459,4 +1463,310 @@ test("Carbon delta P1-1 / P2-1 / P2-2: Agent default all mode wraps with neutral
     assert.equal(document.querySelector('[data-testid="legend-ms-active-swatch"]'), null);
     assert.ok(text.includes("NISAR RSLC (1)"), "Visible background overlay legend must remain visible");
   });
+});
+
+test("P1-11: ManualWorkbench preserves per-orbit Eye/Solo map filters across multi-source capsule switches", () => {
+  function OrbitEyeHarness() {
+    const [batches] = useState(makeInitialMultiBatches);
+    const [activeId, setActiveId] = useState<string | null>("b-s1");
+    const active = batches.find((b) => b.batchId === activeId) ?? batches[0];
+    return (
+      <I18nProvider>
+        <div style={{ width: 1400, height: 800 }}>
+          <ManualWorkbench
+            isVisible={true}
+            scientificMode="sar"
+            onScientificModeChange={() => {}}
+            onResetParams={() => {}}
+            availableSources={[
+              { resource_id: "science.sentinel-1.standard.v1", display_name: "Sentinel-1" } as any,
+              { resource_id: "science.nisar.l.rslc.provisional.v1", display_name: "NISAR L-Band" } as any,
+            ]}
+            activeResourceId={active.resourceId}
+            onSelectSource={() => {}}
+            productType={active.searchParams.productType ?? "SLC"}
+            onProductTypeChange={() => {}}
+            workingAoi={WUHAN_BBOX}
+            workingGeometry={WUHAN_GEO}
+            aoiLabel="武汉市"
+            onReplaceAoi={async () => {}}
+            onImportVectorSuccess={() => {}}
+            startDate="2026-12-01"
+            endDate="2026-12-13"
+            onStartDateChange={() => {}}
+            onEndDateChange={() => {}}
+            orbitDirection="all"
+            onOrbitDirectionChange={() => {}}
+            relativeOrbit=""
+            onRelativeOrbitChange={() => {}}
+            frame=""
+            onFrameChange={() => {}}
+            searching={false}
+            onTriggerSearch={() => {}}
+            activeSourceView={{
+              resource_id: active.resourceId,
+              batch_id: active.batchId,
+              revision: active.revision,
+              item_count: active.totalCount,
+              searched_at: "2026-12-13T10:00:00Z",
+              pending_request_id: null,
+              last_error: null,
+            }}
+            scenes={active.scenes}
+            resultTotalCount={active.totalCount}
+            selectedSceneId={null}
+            onSelectScene={() => {}}
+            checkedSceneIds={new Set()}
+            onToggleCheckScene={() => {}}
+            onToggleCheckAll={() => {}}
+            onRowAction={() => {}}
+            onDownloadChecked={() => {}}
+            downloadBusy={false}
+            creatingItemIds={new Set()}
+            batchCreating={false}
+            drawMode="none"
+            drawActive={false}
+            onDrawModeChange={() => {}}
+            onDrawActiveChange={() => {}}
+            onClearLayers={() => {}}
+            onRectDraw={() => {}}
+            onPolygonDraw={() => {}}
+            onPointDraw={() => {}}
+            mapLayerKey="osm"
+            onLayerChange={() => {}}
+            multiSourceBatches={batches}
+            activeMultiSourceBatchId={activeId}
+            onSelectMultiSourceBatch={(id) => setActiveId(id)}
+            onToggleMultiSourceBatchVisibility={() => {}}
+            onRemoveMultiSourceBatch={() => {}}
+          />
+        </div>
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<OrbitEyeHarness />);
+  const s1TrackKey = trackKey(S1_SCENES[0])!;
+
+  // Switch Sentinel-1 to "同轨" and hide Track 113 on the map via Eye toggle
+  fireEvent.click(view.getByTestId("grouping-mode-track"));
+  fireEvent.click(view.getByTestId(`group-map-eye-${s1TrackKey}`));
+  assert.equal(
+    view.getByTestId(`sar-stack-group-${s1TrackKey}`).getAttribute("data-map-hidden"),
+    "true",
+  );
+  assert.deepEqual(
+    peekResultBatchViewState(workbenchBatchViewKey("b-s1"))?.hiddenGroupKeys,
+    [s1TrackKey],
+  );
+
+  // Switch to NISAR capsule (different resourceId & flat mode) and back to Sentinel-1
+  fireEvent.click(view.getByTestId("btn-select-multi-source-b-nisar"));
+  fireEvent.click(view.getByTestId("btn-select-multi-source-b-s1"));
+
+  // Per-orbit Eye map filter MUST remain persisted on Sentinel-1
+  assert.equal(
+    view.getByTestId(`sar-stack-group-${s1TrackKey}`).getAttribute("data-map-hidden"),
+    "true",
+  );
+  assert.ok(view.queryByTestId("map-hidden-groups-banner") !== null);
+  assert.deepEqual(
+    peekResultBatchViewState(workbenchBatchViewKey("b-s1"))?.hiddenGroupKeys,
+    [s1TrackKey],
+  );
+});
+
+test("P1-11: DesktopWorkbench cold Agent session restore re-hydrates checkedSceneIds and session deletion never wipes Map Workbench state", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  const originalScrollTo = HTMLElement.prototype.scrollTo;
+  HTMLElement.prototype.scrollIntoView = () => {};
+  HTMLElement.prototype.scrollTo = () => {};
+
+  try {
+    const s1ResourceId = "science.sentinel-1.standard.v1";
+    const session = {
+      session_id: "sess-cold-restore",
+      title: "冷恢复勾选测试",
+      created_at: "2026-12-20T05:00:00Z",
+      updated_at: "2026-12-20T05:10:00Z",
+      run_ids: ["run-1"],
+    };
+    const events = [
+      {
+        seq: 1,
+        ts: "2026-12-20T05:00:01Z",
+        kind: "message",
+        payload: { run_id: "run-1", role: "user", text: "检索 Sentinel-1 影像", context: null },
+      },
+      {
+        seq: 2,
+        ts: "2026-12-20T05:00:10Z",
+        kind: "message",
+        payload: { run_id: "run-1", role: "assistant", text: "已找到 3 景 Sentinel-1 影像。", context: null },
+      },
+    ];
+    const agentBridge = {
+      channelsGet: async () => [
+        {
+          id: "main",
+          protocol: "chat_completions",
+          base_url: "",
+          model: "test-model",
+          reasoning_mode: "default",
+          models: [{ id: "test-model", name: "Test Model", context_window: 128000, input_types: ["text"], reasoning_levels: [] }],
+          key_ready: true,
+          is_default: true,
+        },
+      ],
+      channelsModels: async () => ["test-model"],
+      channelsProbeDraft: async () => ({ result: { ok: true, code: null, status: null, model_count: 1 }, models: ["test-model"] }),
+      channelsSave: async () => [],
+      channelsTest: async () => ({ ok: true, code: null, status: null, model_count: 1 }),
+      channelsTestDraft: async () => ({ ok: true, code: null, status: null, model_count: 1 }),
+      channelsSetDefault: async () => [],
+      channelsDelete: async () => [],
+      sessionsList: async () => [session],
+      sessionsCreate: async () => session,
+      sessionsDelete: async () => {},
+      sessionsRename: async (sid: string, title: string) => ({ ...session, session_id: sid, title }),
+      sessionsSetPinned: async () => session,
+      sessionsSetArchived: async () => session,
+      sessionsMove: async () => session,
+      sessionsExport: async () => ({ format: "markdown", content: "", filename: "export.md" }),
+      sessionsExportTo: async () => "/tmp/export.md",
+      workspacesList: async () => [],
+      workspacesCreate: async (name: string) => ({ workspace_id: "ws-1", name, folder: null }),
+      workspacesUpdate: async (workspaceId: string) => ({ workspace_id: workspaceId, name: "ws", folder: null }),
+      workspacesDelete: async () => {},
+      sessionTruncate: async (_sid: string, beforeSeq: number) => ({ session, cursor: Math.max(0, beforeSeq - 1), aoi_restored: false }),
+      send: async () => "run-1",
+      runCancel: async () => true,
+      stopAll: async () => ({ requested_at: "2026-12-20T05:00:00Z", cancelled_runs: [], cancelled_tasks: [], errors: [] }),
+      streamPoll: async (_sid: string, cursor: number) => ({ events: events.filter((e) => e.seq > cursor), cursor: events.length }),
+      planApprove: async () => {},
+      planReject: async () => {},
+      runsList: async () => [],
+      runsOpen: async () => ({ run_id: "run-1", session_id: session.session_id, status: "completed", started_at: "2026-12-20T05:00:00Z", ended_at: "2026-12-20T05:00:12Z", steps: [] }),
+      sessionWork: async () => [],
+      permissionModeGet: async () => ({ effective: "auto_approve" }),
+      permissionModeSet: async () => ({ effective: "auto_approve" }),
+      answerQuestion: async () => ({ ok: true, question_id: "q-1" }),
+      skillsList: async () => [],
+      pluginsList: async () => [],
+      mcpList: async () => [],
+    } as unknown as DesktopAgentBridge;
+
+    const s1Source: SourceDescriptor = {
+      resource_id: s1ResourceId,
+      group_id: "sentinel-1",
+      display_name_zh: "Sentinel-1 SAR",
+      family: "sar",
+      search_mode: "sar",
+      filter_schema_id: null,
+      filter_schema_revision: null,
+      result_cap: 250,
+      accounts: ["earthdata"],
+      network_default: "direct",
+      availability: "available",
+      availability_reason_zh: null,
+    };
+
+    const base = createWorkbenchTestDesktopShellBridge();
+    registerTestDesktopShellBridge({
+      ...base,
+      agent: agentBridge,
+      application: {
+        ...base.application,
+        getWorkingAoi: async () => ({
+          state: "working",
+          source_kind: "drawn",
+          geometry: WUHAN_GEO,
+          bbox: [WUHAN_BBOX.west, WUHAN_BBOX.south, WUHAN_BBOX.east, WUHAN_BBOX.north],
+          crs: "EPSG:4326",
+          display_name: "武汉市",
+        }),
+        unified: {
+          ...base.application.unified,
+          listSources: async () => [s1Source],
+          sourceViews: async () => [],
+          batchPage: async (requestedBatchId, requestedRevision, page, pageSize) => ({
+            batch_id: requestedBatchId,
+            revision: requestedRevision,
+            page,
+            page_size: pageSize,
+            total_count: S1_SCENES.length,
+            items: S1_SCENES.map((row) => ({
+              item_id: row.scene_id,
+              provider_id: "asf",
+              display_name: row.scene_id,
+              acquisition_datetime: row.acquisition_datetime,
+              footprint_geojson: WUHAN_GEO,
+              metadata: {
+                logical_dataset: s1ResourceId,
+                product_kind: "sar_scene",
+                product_type: row.product_type,
+                platform: row.platform,
+                beam_mode: row.beam_mode,
+                polarization: row.polarization,
+                orbit_direction: row.orbit_direction,
+                path: row.path,
+                frame: row.frame,
+                properties: {},
+              },
+              payload: {},
+              asset_access: { expected_size_bytes: row.file_size_remote },
+              execution_policy: null,
+            })),
+            rows: [],
+          }),
+        },
+      },
+    });
+
+    // Seed persisted Agent session workspace with batchId + EMPTY scenes (cold state
+    // requiring async hydrateAgentSessionBatch to load scenes from batchPage!)
+    await setAgentSessionWorkspaceState(session.session_id, {
+      workingAoi: WUHAN_BBOX,
+      workingGeometry: WUHAN_GEO,
+      aoiLabel: "武汉市",
+      resourceId: s1ResourceId,
+      batchId: "batch-cold-1",
+      scenes: [],
+      batchTotalCount: S1_SCENES.length,
+      batches: [],
+    });
+
+    // Pre-seed namespaced Agent checked scene & Map Workbench view state sharing raw batchId
+    setResultBatchCheckedIds(agentBatchViewKey(session.session_id, "batch-cold-1"), ["s1-t113-f19-a"]);
+    setResultBatchGroupMode(agentMergedBatchViewKey(session.session_id), "track");
+    setResultBatchGroupMode(workbenchBatchViewKey("batch-cold-1"), "track");
+    setResultBatchCheckedIds(workbenchBatchViewKey("batch-cold-1"), ["s1-t40-f10-c"]);
+
+    window.location.hash = "#/agent";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+
+    fireEvent.click(await waitFor(() => view.getByText(/冷恢复勾选测试/)));
+    await waitFor(() => {
+      const checkedPill = view.queryByTestId("agent-context-checked-pill");
+      assert.ok(
+        checkedPill !== null && (checkedPill.textContent ?? "").includes("1"),
+        `Cold Agent session restore must restore checkedSceneIds after hydrateAgentSessionBatch, got: ${checkedPill?.textContent}`,
+      );
+    });
+
+    // Map Workbench namespaced view state remains completely isolated from Agent
+    assert.deepEqual(
+      peekResultBatchViewState(workbenchBatchViewKey("batch-cold-1"))?.checkedSceneIds,
+      ["s1-t40-f10-c"],
+    );
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    HTMLElement.prototype.scrollTo = originalScrollTo;
+  }
 });

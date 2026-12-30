@@ -32,7 +32,7 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useI18n, type MessageKey } from "@/i18n";
+import { getCurrentLocale, useI18n, type MessageKey } from "@/i18n";
 import { getDesktopShellBridge, type DesktopAgentBridge } from "@/lib/desktopShellBridge";
 import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import type {
@@ -410,7 +410,10 @@ function buildTurnRenderGroups(
       const runningStep = item.steps.find((s) => s.status === "running");
       if (runningStep) {
         g.hasRunningProcess = true;
-        g.runningToolHint = runningStep.label_zh || resolveAgentToolDisplayName(runningStep.tool_id);
+        g.runningToolHint =
+          getCurrentLocale() === "zh-CN"
+            ? runningStep.label_zh || resolveAgentToolDisplayName(runningStep.tool_id)
+            : resolveAgentToolDisplayName(runningStep.tool_id);
       }
     } else if (item.kind === "confirm_card") {
       g.confirmItems.push(item);

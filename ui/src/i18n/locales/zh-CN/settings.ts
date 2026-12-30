@@ -253,7 +253,7 @@ export const settings = {
     shareCardCopied: "统计卡片已复制到剪贴板",
     shareCardCopyUnsupported: "当前环境不支持图片剪贴板复制，请使用导出 PNG",
     shareCardExportFailed: "导出统计卡片失败，请稍后重试",
-    shareCardBrandFooter: "EOStage 离线本地遥测摘要 · 仅含脱敏聚合统计",
+    shareCardBrandFooter: "EOStage 离线本地用量摘要 · 仅含脱敏聚合统计",
     shareCardEoSummary: "遥感传输：{tasks} 任务 · {bytes}",
     shareCardRunsMetric: "{runs} 次运行",
     shareCardTopModelsHeading: "主要模型占比",
@@ -301,6 +301,9 @@ export const settings = {
     disabledStatus: "已关闭自动上报，异常仅保留在本机。",
     saveFailedStatus: "保存设置失败，已恢复原状态。",
     uploadFailedStatus: "上传失败，本地记录已保留。",
+    uploadCompleteStatus: "已上传 {uploaded}/{attempted} 条诊断记录。",
+    uploadNonePendingStatus: "当前没有待上传的诊断记录。",
+    uploadPartialFailedStatus: "已上传 {uploaded} 条，{failed} 条失败，本地记录已保留。",
     clearedStatus: "已清空本机缓存的诊断记录。",
     clearFailedStatus: "清空记录失败，请稍后重试。",
     viewerTitle: "本地脱敏诊断记录",
@@ -845,7 +848,7 @@ export const settings = {
         },
         admin_boundary_cache: {
           label: "行政区边界缓存",
-          description: "已解析的中国省市县与全球行政区矢量边界缓存（按 30 天 TTL 与容量上限自动淘汰）",
+          description: "已解析的中国省市县与全球行政区矢量边界缓存（按 90 天 TTL 与容量上限自动淘汰）",
         },
         catalog_and_preview_cache: {
           label: "目录与缩略图缓存",

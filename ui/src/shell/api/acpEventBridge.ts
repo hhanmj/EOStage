@@ -639,37 +639,10 @@ export async function executeAcpMapLayerLoad(
       const msgs = deps.getMessages?.();
 
       const handleFallbackOrError = (reason?: string) => {
-        if (!isVector) {
-          deps.onError?.(
-            reason?.trim() ||
-              msgs?.rasterPreviewMissing ||
-              "Failed to render raster preview for map layer",
-          );
-          return;
-        }
-        deps.registerVectorFallbackLayer(
-          deps.targetWorkspace,
-          {
-            id: layer.layerId,
-            title: layer.title,
-            sourceKind: "local_file",
-            localSubkind: "local_vector",
-            localPath: layer.sourcePath || null,
-            renderKind: "vector_geojson",
-            renderSpec: {
-              renderKind: "vector_geojson",
-              data: { type: "FeatureCollection", features: [] },
-            },
-            bbox: validBbox ?? null,
-            visible: true,
-            opacity: typeof layer.opacity === "number" ? layer.opacity : 1,
-            provenance: {
-              localPath: layer.sourcePath,
-              toolName: "eostage_load_map_layer",
-            },
-          },
-          { autoZoom: Boolean(layer.flyTo), placeOnTop: true },
-        );
+        const fallbackMsg = isVector
+          ? msgs?.readFailed || "Failed to load vector map layer"
+          : msgs?.rasterPreviewMissing || "Failed to render raster preview for map layer";
+        deps.onError?.(reason?.trim() || fallbackMsg);
       };
 
       if (layer.sourcePath && deps.hasInspectBridge()) {

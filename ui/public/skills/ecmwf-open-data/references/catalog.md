@@ -7,8 +7,7 @@ Modified by EOStage contributors, 2026 (adapted for desktop environment).
 
 # Open Data catalogue
 
-Verify against the live server before relying on details — `python3 <skill-dir>/ecmwf-open-data/scripts/odcatalog.py fields`
-lists exactly what a run contains. (The companion `fields.md` is a snapshot taken upstream in October 2026.)
+Verify against the live server before relying on details — extract `scripts/odcatalog.py` via `skill_read` and run `python3 scripts/odcatalog.py fields` in an online local or ACP Python environment to list exactly what a run contains. (The companion `fields.md` is a snapshot taken upstream in October 2026.)
 
 ## Roots
 

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "EOStage",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "identifier": "org.eostage.desktop",
   "build": {
     "frontendDist": "../ui/dist-tauri",
@@ -150,7 +150,7 @@
   },
   "bundle": {
     "active": false,
-    "category": "Science",
+    "category": "DeveloperTool",
     "shortDescription": "Earth observation and InSAR desktop workbench",
     "longDescription": "EOStage is a cross-platform desktop workbench for Earth observation, SAR/InSAR scene discovery, download orchestration, and local geospatial workflows.",
     "icon": [

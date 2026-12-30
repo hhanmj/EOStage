@@ -9,6 +9,7 @@ import { Globe } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { StreamPlanCardItem } from "../../shell/api/agentStreamLogic";
+import { resolveAgentToolDisplayName } from "../../shell/api/agentLogic";
 import { projectApproval } from "../../shell/api/approvalLogic";
 import { disclosureLine } from "../../shell/api/planDisclosure";
 import {
@@ -39,7 +40,7 @@ export function AgentPlanCard({
   progressCode = null,
   stepStatuses,
 }: AgentPlanCardProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const approvalProj = projectApproval(
     item.approval,
     item.auto_executed
@@ -69,7 +70,7 @@ export function AgentPlanCard({
         isRunning ? "eo-concentric-band eo-artifact-card-pulse" : "eo-concentric-neutral",
         "w-full"
       )}
-      aria-label="计划卡"
+      aria-label={t("agent.planCard.ariaLabel")}
     >
       {/* Concentric Top Eyebrow Header */}
       <div className="cds-decision-header flex items-center justify-between gap-2 px-3 py-1.5">
@@ -85,12 +86,12 @@ export function AgentPlanCard({
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           <span className="text-xs font-mono text-sp-text-muted tabular-nums">
-            ({item.steps.length} 步)
+            {t("agent.planCard.stepsCount", { count: item.steps.length })}
           </span>
           {isAuto && (
             <>
               <span className="rounded-full bg-sp-card text-sp-text-secondary border border-sp-line px-2 py-0.5 text-xs font-medium">
-                已自动执行
+                {t("agent.planCard.autoExecuted")}
               </span>
               {approvalProj.modeLabel && (
                 <span className="rounded-full bg-sp-card text-sp-text-secondary border border-sp-line px-2 py-0.5 text-xs font-medium">
@@ -126,7 +127,9 @@ export function AgentPlanCard({
                 </span>
                 <div className="flex flex-col gap-0.5 min-w-0 flex-1">
                   <span className="text-sp-text font-medium break-words">
-                    {st.label_zh}
+                    {locale === "zh-CN"
+                      ? st.label_zh || resolveAgentToolDisplayName(st.tool_id)
+                      : resolveAgentToolDisplayName(st.tool_id)}
                   </span>
                   {disclosureText && (
                     <div className="flex items-center gap-1 text-xs text-sp-text-muted break-words">

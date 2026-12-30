@@ -4,7 +4,7 @@
   "description": "Single-host production shell permissions for the local main window.",
   "local": true,
   "windows": ["main"],
-  "platforms": ["windows", "macOS"],
+  "platforms": ["windows", "macOS", "linux"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",

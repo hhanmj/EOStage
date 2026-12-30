@@ -8,7 +8,11 @@
 
 import type { Bbox, Json, SceneRow } from "../../lib/bridge.ts";
 import { deriveWrappedAoiEnvelope } from "../../lib/antimeridian.ts";
-import { getMultiSourceBatchColor } from "../../lib/resultBatchViewStateStore.ts";
+import {
+  agentBatchViewKey,
+  getMultiSourceBatchColor,
+  workbenchBatchViewKey,
+} from "../../lib/resultBatchViewStateStore.ts";
 import type { RowTaskState } from "./types.ts";
 
 export interface WorkbenchHandoffSnapshot {
@@ -1225,6 +1229,22 @@ export function resolveAllAgentReverseSyncBatches(input: {
     null;
 
   return { batches: resolved, activeBatchId: preferredId };
+}
+
+/**
+ * Resolves surface-isolated `resultBatchViewStateStore` keys for copying view state
+ * across Agent <-> Map Workbench boundaries without sharing a raw `batchId` key.
+ */
+export function resolveReverseSyncViewStateKeys(
+  sessionId: string | null | undefined,
+  agentBatchId: string | null | undefined,
+  workbenchBatchId?: string | null | undefined,
+): { agentKey: string; workbenchKey: string } {
+  const effectiveWbBatchId = workbenchBatchId ?? agentBatchId;
+  return {
+    agentKey: agentBatchViewKey(sessionId, agentBatchId),
+    workbenchKey: workbenchBatchViewKey(effectiveWbBatchId),
+  };
 }
 
 function splitAntimeridianBbox(bbox: Bbox | null | undefined): Bbox[] {

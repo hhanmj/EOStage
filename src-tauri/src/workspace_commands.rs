@@ -194,33 +194,47 @@ fn is_unc_path(raw: &str) -> bool {
 }
 
 /// Strips a Windows extended-length verbatim disk prefix (`\\?\C:\foo` -> `C:\foo`)
-/// while rejecting `\\?\UNC\...` and Win32 device namespace paths (`\\.\...`).
+/// while rejecting `\\?\UNC\...`, standard UNC (`\\server\share`), Win32 device
+/// namespace (`\\.\...`), and NT Object Manager (`\??\...`) paths.
 pub fn strip_windows_verbatim_disk_prefix(raw: &str) -> Result<String, ShellError> {
     let trimmed = raw.trim();
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(r"\\?\unc\") {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 8
+        && (bytes[..8].eq_ignore_ascii_case(br"\\?\unc\")
+            || bytes[..8].eq_ignore_ascii_case(b"//?/unc/"))
+    {
         return Err(ws_err(
             "WORKSPACE_UNC_PATH_REJECTED",
             "UNC verbatim network paths are not allowed",
         ));
     }
-    if trimmed.starts_with(r"\\.\") {
+    if trimmed.starts_with(r"\\.\") || trimmed.starts_with("//./") || trimmed.starts_with(r"\??\") {
         return Err(ws_err(
             "WORKSPACE_INVALID_PATH",
             "Win32 device namespace paths are not allowed",
         ));
     }
-    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/')
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+    {
+        let rbytes = rest.as_bytes();
+        if rbytes.len() >= 3
+            && rbytes[0].is_ascii_alphabetic()
+            && rbytes[1] == b':'
+            && (rbytes[2] == b'\\' || rbytes[2] == b'/')
         {
             return Ok(rest.to_owned());
         }
         return Err(ws_err(
             "WORKSPACE_INVALID_PATH",
             "unsupported Windows verbatim path prefix",
+        ));
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(ws_err(
+            "WORKSPACE_UNC_PATH_REJECTED",
+            "UNC network paths are not allowed",
         ));
     }
     Ok(trimmed.to_owned())
@@ -694,7 +708,7 @@ pub fn normalize_and_validate_mount_uri_with_root(
                     "mount URI points to a credential store or EOStage data vault",
                 ));
             }
-            if require_existing_local {
+            if require_existing_local || fs::symlink_metadata(&clean_path).is_ok() {
                 let canon = validate_canonical_directory_path_with_root(
                     &path_str,
                     "mount path",
@@ -702,6 +716,35 @@ pub fn normalize_and_validate_mount_uri_with_root(
                 )?;
                 path_to_file_uri(&canon)
             } else {
+                // Offline/unplugged local mount path (e.g. disconnected external drive):
+                // check the deepest existing ancestor's canonical path against sensitive
+                // credential/vault directories so a symlinked ancestor cannot smuggle a
+                // vault path while allowing unplugged drives to open for cleanup.
+                let mut probe = clean_path.parent();
+                while let Some(anc) = probe {
+                    if let Ok(canon_anc) = fs::canonicalize(anc) {
+                        let canon_str =
+                            strip_windows_verbatim_disk_prefix(&canon_anc.to_string_lossy())?;
+                        let canon_path = PathBuf::from(&canon_str);
+                        if canon_path != Path::new("/")
+                            && (is_unix_system_dir(&canon_path)
+                                || is_windows_system_dir_str(&canon_str))
+                        {
+                            return Err(ws_err(
+                                "WORKSPACE_SYSTEM_DIR_REJECTED",
+                                "mount URI ancestor resolves to a protected system directory",
+                            ));
+                        }
+                        if is_sensitive_credential_or_vault_dir(&canon_path, data_root) {
+                            return Err(ws_err(
+                                "WORKSPACE_SENSITIVE_DIR_REJECTED",
+                                "mount URI ancestor resolves to a credential store or EOStage data vault",
+                            ));
+                        }
+                        break;
+                    }
+                    probe = anc.parent();
+                }
                 path_to_file_uri(&clean_path)
             }
         } else {
@@ -1475,8 +1518,11 @@ pub fn validate_and_sync_workspace_manifest_from_disk(
     {
         for m in &manifest.mounts {
             let _ = validate_mount_alias_input(&m.alias, m.access)?;
-            let require_local = m.uri.to_ascii_lowercase().starts_with("file://");
-            let _ = normalize_and_validate_mount_uri_with_root(&m.uri, require_local, data_root)?;
+            // Pass require_existing_local = false during disk manifest sync so an
+            // unplugged external Zone-R drive does not lock the user out of opening
+            // the workspace to remove or rebind the missing mount. Existing paths
+            // still undergo full symlink/canonical/sensitive-dir checks.
+            let _ = normalize_and_validate_mount_uri_with_root(&m.uri, false, data_root)?;
         }
     }
     store
@@ -2398,10 +2444,12 @@ pub async fn workspace_v2_select_active(
                     .as_deref()
                     .and_then(|pid| store.get_workspace_spatial_context(pid).ok().flatten())
                     .is_some_and(|ctx| spatial_context_has_aoi(Some(&ctx)));
+                let mut detail =
+                    build_detail_view(store, data_root.as_deref(), &workspace_id, true)?;
                 if let Some(root) = data_root.as_deref() {
                     write_active_workspace_id_atomic(root, &workspace_id)?;
                 }
-                let detail = build_detail_view(store, data_root.as_deref(), &workspace_id, true)?;
+                detail.active = true;
                 Ok::<_, ShellError>((detail, prev_ws_id, prev_had_aoi))
             })
             .map_err(agent_error)??;
@@ -3050,13 +3098,29 @@ mod tests {
         assert!(normalize_and_validate_mount_uri("file:///etc/passwd", false).is_err());
         assert!(normalize_and_validate_mount_uri(r"\\server\share\x", false).is_err());
 
-        // Windows verbatim disk prefix stripping and UNC/device rejection.
+        // Windows verbatim disk prefix stripping, CJK UTF-8 boundary safety, and UNC/device rejection.
         assert_eq!(
             strip_windows_verbatim_disk_prefix(r"\\?\C:\Users\demo").unwrap(),
             r"C:\Users\demo"
         );
+        assert_eq!(
+            strip_windows_verbatim_disk_prefix("/Users/张伟/ws").unwrap(),
+            "/Users/张伟/ws"
+        );
+        assert_eq!(
+            strip_windows_verbatim_disk_prefix("/home/张伟/ws").unwrap(),
+            "/home/张伟/ws"
+        );
+        assert_eq!(
+            strip_windows_verbatim_disk_prefix(r"D:\数据\ws1").unwrap(),
+            r"D:\数据\ws1"
+        );
         assert!(strip_windows_verbatim_disk_prefix(r"\\?\UNC\server\share").is_err());
+        assert!(strip_windows_verbatim_disk_prefix("//?/UNC/server/share").is_err());
+        assert!(strip_windows_verbatim_disk_prefix(r"\\server\share\ws").is_err());
+        assert!(strip_windows_verbatim_disk_prefix("//server/share/ws").is_err());
         assert!(strip_windows_verbatim_disk_prefix(r"\\.\PhysicalDrive0").is_err());
+        assert!(strip_windows_verbatim_disk_prefix(r"\??\C:\Windows").is_err());
         let win_uri = path_to_file_uri(Path::new(r"\\?\C:\Users\demo"));
         assert_eq!(win_uri, "file:///C:/Users/demo");
         assert!(DataURI::parse(&win_uri).is_ok());
@@ -3952,6 +4016,101 @@ access = "read_only_mount"
         .unwrap();
         assert!(clear_called);
         assert!(matches!(fallback_action, WorkspaceAoiSyncAction::Cleared));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn manifest_sync_allows_unplugged_external_drive_while_still_rejecting_symlinks_and_vaults() {
+        let tmp = temp_dir("unplugged-drive-sync");
+        let store_dir = tmp.join("store");
+        let ws_root = tmp.join("ws_unplugged");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::create_dir_all(&ws_root).unwrap();
+        let mut store = open_temp_store(&store_dir);
+
+        let detail = create_workspace_core(
+            &mut store,
+            Some(&store_dir),
+            WorkspaceCreatePayload {
+                name: "Unplugged Drive WS".to_owned(),
+                root_dir: ws_root.to_string_lossy().into_owned(),
+                scratch_root: None,
+                default_target_id: None,
+                initial_spatial: None,
+                initial_conda_env: None,
+                initial_mounts: vec![],
+            },
+        )
+        .unwrap();
+        let ws_id = detail.workspace.workspace_id.clone();
+
+        // Point a Zone-R mount in .eostage/workspace.toml at an unplugged (non-existent) drive path.
+        let unplugged_dir = tmp.join("unplugged_external_ssd").join("SAR_Archive");
+        let unplugged_uri = path_to_file_uri(&unplugged_dir);
+        let toml_with_unplugged = format!(
+            r#"schema_version = 1
+
+[workspace]
+id = "{ws_id}"
+name = "Unplugged Drive WS"
+default_target = "local"
+
+[paths]
+scripts_dir = "scripts"
+scratch_dir = "scratch"
+outputs_dir = "scratch/outputs"
+lineage_log = ".eostage/lineage.jsonl"
+
+[[mounts]]
+alias = "ext_sar"
+uri = "{unplugged_uri}"
+access = "read_only_mount"
+"#
+        );
+        fs::write(
+            ws_root.join(WORKSPACE_MANIFEST_REL_PATH),
+            &toml_with_unplugged,
+        )
+        .unwrap();
+
+        // Opening/selecting the workspace MUST succeed so the user can inspect and remove the offline mount.
+        let synced = validate_and_sync_workspace_manifest_from_disk(
+            &mut store,
+            Some(&store_dir),
+            &ws_id,
+            &now_iso(),
+        )
+        .expect("unplugged external drive mount must not lock user out of workspace");
+        assert!(synced);
+        let detail_after = build_detail_view(&mut store, Some(&store_dir), &ws_id, true)
+            .expect("build_detail_view must succeed when external mount is unplugged");
+        let ext_mount = detail_after
+            .mounts
+            .iter()
+            .find(|m| m.mount.alias == "ext_sar")
+            .expect("unplugged mount must remain visible for user cleanup");
+        assert!(
+            !ext_mount.exists_on_disk,
+            "unplugged mount must report exists_on_disk = false"
+        );
+
+        // An offline leaf beneath a sensitive vault directory MUST still fail closed.
+        let offline_vault_child = store_dir.join("missing_subdir");
+        let offline_vault_uri = path_to_file_uri(&offline_vault_child);
+        let evil_vault_toml = toml_with_unplugged.replace(&unplugged_uri, &offline_vault_uri);
+        fs::write(ws_root.join(WORKSPACE_MANIFEST_REL_PATH), &evil_vault_toml).unwrap();
+        assert_eq!(
+            validate_and_sync_workspace_manifest_from_disk(
+                &mut store,
+                Some(&store_dir),
+                &ws_id,
+                &now_iso(),
+            )
+            .unwrap_err()
+            .code,
+            "WORKSPACE_SENSITIVE_DIR_REJECTED"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

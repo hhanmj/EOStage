@@ -1163,6 +1163,22 @@ pub fn ensure_gee_python_env_cancellable(
     Ok(py)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_PRESERVED_ENV_KEYS: &[&str] = &["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"];
+
+fn apply_windows_preserved_env(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        for key in WINDOWS_PRESERVED_ENV_KEYS {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// Executes an already-validated canonical script with at most 1 silent retry strictly limited
 /// to whitelisted computational parameters (`tileScale`), re-verified through the static safety gate.
 /// Never retries cancelled or timed-out runs.
@@ -1497,6 +1513,7 @@ if __name__ == "__main__":
     let mut cmd = Command::new(py);
     insar_gis::apply_no_window(&mut cmd);
     cmd.env_clear();
+    apply_windows_preserved_env(&mut cmd);
     cmd.current_dir(&work_dir);
     cmd.arg(&runner_script_path);
     cmd.stdout(Stdio::piped());
@@ -2167,5 +2184,15 @@ Export.image.toDrive(image=avg_cls, description='out')
             timeout_err.starts_with("GEE_PIP_INSTALL_TIMEOUT"),
             "{timeout_err}"
         );
+    }
+
+    #[test]
+    fn windows_preserved_env_keys_include_winsock_and_shell_runtime_vars() {
+        for required in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
+            assert!(
+                WINDOWS_PRESERVED_ENV_KEYS.contains(&required),
+                "GEE isolated Windows runner must preserve {required} after env_clear()"
+            );
+        }
     }
 }

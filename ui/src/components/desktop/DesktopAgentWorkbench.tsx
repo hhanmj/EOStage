@@ -5,7 +5,11 @@ import {
   type OptimisticLastDownloadDirToken,
 } from "@/lib/lastDownloadDir";
 import { isContinentalPassSpan } from "@/lib/asfFullSceneTask";
-import { peekResultBatchViewState } from "@/lib/resultBatchViewStateStore";
+import {
+  agentBatchViewKey,
+  agentMergedBatchViewKey,
+  peekResultBatchViewState,
+} from "@/lib/resultBatchViewStateStore";
 import { taskCardSizeLine } from "@/shell/api/taskCardLogic";
 import { formatRunStarted } from "@/shell/api/agentRunBadges";
 import {
@@ -628,11 +632,15 @@ export interface DesktopAgentWorkbenchProps {
   onMapTerrainEnabledChange?: (enabled: boolean) => void;
   mapPlaceLabelMode?: PlaceLabelMode;
   onMapPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
+  mapWorldBoundaryEnabled?: boolean;
+  onMapWorldBoundaryEnabledChange?: (enabled: boolean) => void;
   resizeSuspended?: boolean;
   globeRuntimeLoader?: () => Promise<GlobeRuntime>;
   globeImageLoader?: (url: string) => Promise<HTMLImageElement>;
   tiandituToken?: string;
   onOpenTileDownloadWorkbench?: (suggestedTileSource: string) => void;
+  /** Defer the bottom-right credential readiness toast while Welcome Onboarding or Guided Tour overlays occupy the same corner. */
+  suppressReadinessCallout?: boolean;
   forcedSubscene?:
     | "plan-pending"
     | "confirm-pending"
@@ -683,7 +691,7 @@ function writePersistedPanelWidth(width: number | null): void {
 }
 
 
-function normalizeAgentBasemapKey(raw: string): MapLayerKey | null {
+export function normalizeAgentBasemapKey(raw: string): MapLayerKey | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (isEnabledMapProvider(trimmed as MapProviderKey)) {
@@ -736,10 +744,37 @@ function normalizeAgentBasemapKey(raw: string): MapLayerKey | null {
     gaodesatellite: "gaodeSatellite",
     gaode_map: "gaodeMap",
     gaodemap: "gaodeMap",
+    arcgis_hillshade: "arcgisHillshade",
+    arcgishillshade: "arcgisHillshade",
+    hillshade: "arcgisHillshade",
+    山体阴影: "arcgisHillshade",
+    arcgis_hillshade_dark: "arcgisHillshadeDark",
+    arcgishillshadedark: "arcgisHillshadeDark",
+    hillshade_dark: "arcgisHillshadeDark",
+    dark_hillshade: "arcgisHillshadeDark",
+    暗色山体阴影: "arcgisHillshadeDark",
+    arcgis_light_gray: "arcgisLightGray",
+    arcgislightgray: "arcgisLightGray",
+    light_gray: "arcgisLightGray",
+    浅灰: "arcgisLightGray",
+    arcgis_dark_gray: "arcgisDarkGray",
+    arcgisdarkgray: "arcgisDarkGray",
+    dark_gray: "arcgisDarkGray",
+    深灰: "arcgisDarkGray",
+    arcgis_ocean: "arcgisOcean",
+    arcgisocean: "arcgisOcean",
+    ocean: "arcgisOcean",
+    海洋: "arcgisOcean",
     eox_sentinel2: "eoxSentinel2",
     eoxsentinel2: "eoxSentinel2",
     eox_sentinel2_2024: "eoxSentinel2",
     eoxsentinel22024: "eoxSentinel2",
+    eox_black_marble: "eoxBlackMarble",
+    eoxblackmarble: "eoxBlackMarble",
+    black_marble: "eoxBlackMarble",
+    blackmarble: "eoxBlackMarble",
+    夜光: "eoxBlackMarble",
+    夜间灯光: "eoxBlackMarble",
     nasa_blue_marble: "nasaBlueMarble",
     nasabluemarble: "nasaBlueMarble",
     blue_marble: "nasaBlueMarble",
@@ -1694,6 +1729,7 @@ export function DesktopAgentWorkbench({
   downloadBusy = false,
   workingGeometry = null,
   geodataRasterOverlay = null,
+  suppressReadinessCallout = false,
   batchId = null,
   sessionBatches,
   activeBatchFilter,
@@ -1725,6 +1761,8 @@ export function DesktopAgentWorkbench({
   onMapTerrainEnabledChange,
   mapPlaceLabelMode,
   onMapPlaceLabelModeChange,
+  mapWorldBoundaryEnabled,
+  onMapWorldBoundaryEnabledChange,
   resizeSuspended = false,
   globeRuntimeLoader,
   globeImageLoader,
@@ -2553,17 +2591,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
         (b) => b.batchId === effectiveBatchCollection.activeFilter
       )
     ) {
-      return effectiveBatchCollection.activeFilter;
+      return agentBatchViewKey(activeSessionId, effectiveBatchCollection.activeFilter);
     }
     if (effectiveBatchCollection.batches.length === 1) {
-      return effectiveBatchCollection.batches[0].batchId;
+      return agentBatchViewKey(activeSessionId, effectiveBatchCollection.batches[0].batchId);
     }
     if (effectiveBatchCollection.batches.length >= 2) {
       // Dedicated merged-tab key so the "全部" tab never collides with or clobbers
       // the latest single batch's grouping/collapse/sort/scroll state.
-      return `agent-all:${activeSessionId || "draft"}`;
+      return agentMergedBatchViewKey(activeSessionId);
     }
-    return effectiveActiveBatchId;
+    return effectiveActiveBatchId
+      ? agentBatchViewKey(activeSessionId, effectiveActiveBatchId)
+      : null;
   }, [
     effectiveBatchCollection.activeFilter,
     effectiveBatchCollection.batches,
@@ -4116,20 +4156,33 @@ function saveStoredSessionDraft(key: string, value: string): void {
     runId: string | null;
   }>({ open: false, workspaceId: null, runId: null });
   const activeWorkspaceV2Id = activeWorkspaceV2?.workspace.workspace_id ?? null;
+  const activeWorkspaceV2IdRef = useRef<string | null>(activeWorkspaceV2Id);
+  activeWorkspaceV2IdRef.current = activeWorkspaceV2Id;
+  const acpHistoryReqSeqRef = useRef<number>(0);
 
   const refreshAcpHistory = useCallback(async () => {
     if (isFixtureMode || !isRealDesktop) return;
+    const reqSeq = ++acpHistoryReqSeqRef.current;
+    const reqWorkspaceId = activeWorkspaceV2Id;
     setAcpHistoryLoading(true);
     try {
       const list = await acpHistoryList({
-        ...(activeWorkspaceV2Id ? { workspaceId: activeWorkspaceV2Id } : {}),
+        ...(reqWorkspaceId ? { workspaceId: reqWorkspaceId } : {}),
         limit: 50,
       });
+      if (
+        acpHistoryReqSeqRef.current !== reqSeq ||
+        activeWorkspaceV2IdRef.current !== reqWorkspaceId
+      ) {
+        return;
+      }
       setAcpHistoryItems(Array.isArray(list) ? list : []);
     } catch {
       /* Keep existing list on transient refresh failure */
     } finally {
-      setAcpHistoryLoading(false);
+      if (acpHistoryReqSeqRef.current === reqSeq) {
+        setAcpHistoryLoading(false);
+      }
     }
   }, [activeWorkspaceV2Id, isFixtureMode, isRealDesktop]);
 
@@ -4143,8 +4196,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
   );
   const codeRunnerScriptsRef = useRef<ExecutableScriptArtifact[]>([]);
   codeRunnerScriptsRef.current = sessionScripts;
-  const activeWorkspaceV2IdRef = useRef<string | null>(activeWorkspaceV2Id);
-  activeWorkspaceV2IdRef.current = activeWorkspaceV2Id;
   const inlineCodeRunnerScriptRef = useRef<InlineCodeRunnerScriptOverride | null>(null);
   inlineCodeRunnerScriptRef.current = inlineCodeRunnerScript;
   const codeRunnerScriptRegistryRef = useRef<
@@ -4296,13 +4347,22 @@ function saveStoredSessionDraft(key: string, value: string): void {
         return;
       }
       if (!activeWorkspaceV2Id || eventWsId !== activeWorkspaceV2Id) return;
-      void codeRunnerListScripts(activeWorkspaceV2Id, toBackendSessionIdForAcp(activeSessionId))
+      const reqWsId = activeWorkspaceV2Id;
+      const reqSessionId = activeSessionId;
+      const reqWorkspaceRootDir = activeWorkspaceRootDir;
+      void codeRunnerListScripts(reqWsId, toBackendSessionIdForAcp(reqSessionId))
         .then((list) => {
           if (!Array.isArray(list)) return;
+          if (
+            activeWorkspaceV2IdRef.current !== reqWsId ||
+            activeSessionIdRef.current !== reqSessionId
+          ) {
+            return;
+          }
           setSessionScripts(list);
           const matched = list.find((s) => s.script_id === event.script_id);
           if (matched) {
-            handleCodeRunnerArtifactUpdated(matched, event, eventWsId, activeWorkspaceRootDir);
+            handleCodeRunnerArtifactUpdated(matched, event, eventWsId, reqWorkspaceRootDir);
           }
         })
         .catch(() => {});
@@ -6370,7 +6430,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
             const activePlanStep = it.steps.find((st) => st.status === "running");
             if (activePlanStep) {
               runningToolHint =
-                activePlanStep.label_zh || resolveAgentToolDisplayName(activePlanStep.tool_id);
+                locale === "zh-CN"
+                  ? activePlanStep.label_zh || resolveAgentToolDisplayName(activePlanStep.tool_id)
+                  : resolveAgentToolDisplayName(activePlanStep.tool_id);
             }
           }
         } else if (
@@ -6715,7 +6777,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 const activePlanStep = sit.steps.find((st) => st.status === "running");
                 if (activePlanStep) {
                   segRunningToolHint =
-                    activePlanStep.label_zh || resolveAgentToolDisplayName(activePlanStep.tool_id);
+                    locale === "zh-CN"
+                      ? activePlanStep.label_zh || resolveAgentToolDisplayName(activePlanStep.tool_id)
+                      : resolveAgentToolDisplayName(activePlanStep.tool_id);
                 }
               }
             }
@@ -7233,34 +7297,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     : undefined;
                 const isVector = layer.layerKind === "vector";
                 const handleFallbackOrError = (reason?: string) => {
-                  if (!isVector) {
-                    setActionError(
-                      reason?.trim() || t("errors.bridgeText.localGisRasterPreviewMissing")
-                    );
-                    return;
-                  }
-                  registerLayer(
-                    targetWorkspace,
-                    {
-                      id: layer.layerId,
-                      title: layer.title,
-                      sourceKind: "local_file",
-                      localSubkind: "local_vector",
-                      localPath: layer.sourcePath || null,
-                      renderKind: "vector_geojson",
-                      renderSpec: {
-                        renderKind: "vector_geojson",
-                        data: { type: "FeatureCollection", features: [] },
-                      },
-                      bbox: validBbox ?? null,
-                      visible: true,
-                      opacity: typeof layer.opacity === "number" ? layer.opacity : 1,
-                      provenance: {
-                        localPath: layer.sourcePath,
-                        toolName: "eostage_load_map_layer",
-                      },
-                    },
-                    { autoZoom: Boolean(layer.flyTo), placeOnTop: true }
+                  setActionError(
+                    reason?.trim() ||
+                      t(
+                        isVector
+                          ? "errors.bridgeText.localGisReadFailed"
+                          : "errors.bridgeText.localGisRasterPreviewMissing"
+                      )
                   );
                 };
                 if (
@@ -9553,6 +9596,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onTerrainEnabledChange={onMapTerrainEnabledChange}
                   placeLabelMode={mapPlaceLabelMode}
                   onPlaceLabelModeChange={onMapPlaceLabelModeChange}
+                  worldBoundaryEnabled={mapWorldBoundaryEnabled}
+                  onWorldBoundaryEnabledChange={onMapWorldBoundaryEnabledChange}
                   globeRuntimeLoader={globeRuntimeLoader}
                   globeImageLoader={globeImageLoader}
                   onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
@@ -10449,7 +10494,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
               </div>
 
               {/* Bottom-Right Readiness Callout Card: ONLY shown when core data accounts are missing */}
-              {showOnboardingCallout &&
+              {!suppressReadinessCallout &&
+                showOnboardingCallout &&
                 credentialStatusLoaded &&
                 channelReadiness.ready &&
                 missingDataAccounts.length > 0 && (
@@ -11289,7 +11335,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   }
                                   onDismiss={() => handleQuestionDismiss(pendingQuestionInfo)}
                                   onSelectOption={(val, opt) => {
-                                    const label = opt.label_zh || val;
+                                    const label = locale === "zh-CN" ? (opt.label_zh || val) : val;
                                     const passive = isPassiveDismissQuestionOption(val, opt.label_zh);
                                     if (passive) {
                                       void handleQuestionDismiss(pendingQuestionInfo);
@@ -11303,8 +11349,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                     }
                                   }}
                                   onSubmitMulti={(vals, opts) => {
-                                    const labels = opts.map((o) => o.label_zh || o.value);
-                                    const summary = labels.join("、") || vals.join("、");
+                                    const labels = opts.map((o) =>
+                                      locale === "zh-CN" ? (o.label_zh || o.value) : o.value
+                                    );
+                                    const sep = locale === "zh-CN" ? "、" : ", ";
+                                    const summary = labels.join(sep) || vals.join(sep);
                                     const qid = pendingQuestionInfo.item.questions?.[0]?.id ?? "q1";
                                     void handleQuestionSubmitAnswers(
                                       pendingQuestionInfo,
@@ -11333,7 +11382,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                   settled = {
                                     value: matchedOpt.value,
                                     values: [matchedOpt.value],
-                                    label: matchedOpt.label_zh || matchedOpt.value,
+                                    label:
+                                      locale === "zh-CN"
+                                        ? matchedOpt.label_zh || matchedOpt.value
+                                        : matchedOpt.value,
                                     passive: isPassiveDismissQuestionOption(
                                       matchedOpt.value,
                                       matchedOpt.label_zh
@@ -11827,7 +11879,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         onSteerQueued={handleSteerQueued}
                         onEditQueued={handleEditQueued}
                         onRemoveQueued={handleRemoveQueued}
-                        isRunning={Boolean(activeRunId)}
+                        isRunning={composerActivelyBusy}
+                        awaitingUserResponse={Boolean(activeRunId && activeRunParked)}
                         steerQueue={visibleSteerQueue}
                         onEnqueueSteer={handleEnqueueSteer}
                         onWithdrawSteer={handleWithdrawSteer}
