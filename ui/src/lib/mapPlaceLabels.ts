@@ -65,23 +65,13 @@ const LIGHT_TERRAIN_BASEMAPS = new Set([
   "tiandituTerrain",
 ]);
 
-const LIGHT_VECTOR_BASEMAPS = new Set([
-  "osm",
-  "cartoLight",
-  "arcgisStreet",
-  "arcgisLightGray",
-  "gaodeMap",
-  "googleMap",
-  "tiandituVector",
-]);
-
 /**
  * Recommends a high-contrast Tianditu annotation layer matching the luminance
- * of the active basemap so light hillshade/terrain maps never keep yellow-on-white
- * satellite labels (`cia_w`).
+ * of light hillshade/terrain basemaps so they never keep low-contrast yellow
+ * satellite labels (`cia_w`), while preserving the default `"image"` (`cia_w`)
+ * mode on satellite, dark, and general basemaps.
  */
 export function recommendedPlaceLabelModeForBasemap(basemapKey: string): ActivePlaceLabelMode {
   if (LIGHT_TERRAIN_BASEMAPS.has(basemapKey)) return "terrain";
-  if (LIGHT_VECTOR_BASEMAPS.has(basemapKey)) return "vector";
   return "image";
 }

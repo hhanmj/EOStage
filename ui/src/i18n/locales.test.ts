@@ -96,7 +96,8 @@ test("v0.2.0 UI polish: Home SAR card drops precise-orbit claim, InSAR labels dr
   }
 
   assert.equal(recommendedPlaceLabelModeForBasemap("arcgisHillshade"), "terrain");
+  assert.equal(recommendedPlaceLabelModeForBasemap("arcgisTopo"), "terrain");
   assert.equal(recommendedPlaceLabelModeForBasemap("arcgisHillshadeDark"), "image");
   assert.equal(recommendedPlaceLabelModeForBasemap("arcgisSatellite"), "image");
-  assert.equal(recommendedPlaceLabelModeForBasemap("osm"), "vector");
+  assert.equal(recommendedPlaceLabelModeForBasemap("cartoLight"), "image");
 });
