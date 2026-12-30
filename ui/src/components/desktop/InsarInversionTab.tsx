@@ -121,6 +121,7 @@ import {
   resolveInsarEffectiveRunState,
   type InsarRunStageFailure,
 } from "@/lib/insarPipelineStages";
+import { formatPipelineDuration } from "@/lib/insarPipelineFormatting";
 
 export type InsarInversionSubStep = "03" | "04" | "05";
 
@@ -1323,12 +1324,16 @@ export function InsarInversionTab({
       overrideManifestId !== undefined || overrideWorkspaceDir !== undefined;
     const explicitWs = overrideWorkspaceDir?.trim() || "";
     const explicitMid = overrideManifestId?.trim() || "";
+    const fallbackLinkedWs =
+      !invokedFromWorkbench && !activeStack
+        ? (activePipelineWs || workspaceDir).trim()
+        : "";
     if (invokedFromWorkbench) {
       if (!explicitWs && !explicitMid) {
         setPipelineError(t("panels.insarWorkbench.unboundStackHint"));
         return;
       }
-    } else if (!activeStack?.mintpy_ready) {
+    } else if (!activeStack?.mintpy_ready && !fallbackLinkedWs) {
       return;
     }
 
@@ -1350,7 +1355,8 @@ export function InsarInversionTab({
       resolvedStack = activeStack;
     }
 
-    const canProceedWithExistingWs = Boolean(explicitWs);
+    const effectiveExistingWs = explicitWs || fallbackLinkedWs;
+    const canProceedWithExistingWs = Boolean(effectiveExistingWs);
     if (!resolvedStack?.mintpy_ready && !canProceedWithExistingWs) {
       setPipelineError(t("panels.insarWorkbench.unboundStackHint"));
       return;
@@ -1378,7 +1384,7 @@ export function InsarInversionTab({
     runStartedAtRef.current = Date.now();
 
     let targetInputDir = "";
-    let targetWsDir = explicitWs;
+    let targetWsDir = effectiveExistingWs;
     let phase: "prepare" | "mintpy" | "post" = "prepare";
 
     const effCohBased =
@@ -2747,10 +2753,18 @@ export function InsarInversionTab({
     };
   }, [pixelData, drawerReferencePixel]);
 
+  const linkedWorkspacePath = (activePipelineWs || workspaceDir).trim();
+  const hasLinkedMintpyWorkspace = Boolean(linkedWorkspacePath);
+  const linkedWorkspaceName = useMemo(() => {
+    if (!linkedWorkspacePath) return "";
+    const parts = linkedWorkspacePath.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] || linkedWorkspacePath;
+  }, [linkedWorkspacePath]);
+
   const canRunMintpy =
     !runningPipeline &&
     !hasBlockingRedline &&
-    Boolean(activeStack && activeStack.mintpy_ready);
+    (activeStack ? Boolean(activeStack.mintpy_ready) : hasLinkedMintpyWorkspace);
 
   const totalStageDurationMs = useMemo(
     () => (pipelineStatus?.stages ?? []).reduce((sum, s) => sum + (s.duration_ms || 0), 0),
@@ -2833,6 +2847,7 @@ export function InsarInversionTab({
         return {
           key: meta.key,
           label: t(meta.labelKey),
+          roleLabel: t(meta.roleKey),
           stepState: stepState as
             | "pending"
             | "running"
@@ -2859,6 +2874,7 @@ export function InsarInversionTab({
         return {
           key: meta.key,
           label: t(meta.labelKey),
+          roleLabel: t(meta.roleKey),
           stepState: stepState as
             | "pending"
             | "running"
@@ -2912,6 +2928,7 @@ export function InsarInversionTab({
       return {
         key: meta.key,
         label,
+        roleLabel: t(meta.roleKey),
         stepState: stepState as
           | "pending"
           | "running"
@@ -3550,10 +3567,22 @@ export function InsarInversionTab({
             className="w-[336px] xl:w-[368px] shrink-0 border-r border-sp-line bg-sp-canvas flex flex-col min-h-0"
           >
             <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3">
-              <div className="text-xs text-sp-text-muted truncate">
+              <div
+                data-testid="insar-step04-batch-status"
+                className={cn(
+                  "text-xs truncate",
+                  activeStack || hasLinkedMintpyWorkspace
+                    ? "font-medium text-sp-text-secondary"
+                    : "text-sp-text-muted",
+                )}
+              >
                 {activeStack
                   ? t("panels.hyp3.inversionSelectedBatchHint", { name: activeStack.name })
-                  : t("panels.hyp3.inversionNoBatchSelectedHint")}
+                  : hasLinkedMintpyWorkspace
+                    ? t("panels.hyp3.inversionLinkedWorkspaceHint", {
+                        name: linkedWorkspaceName,
+                      })
+                    : t("panels.hyp3.inversionNoBatchSelectedHint")}
               </div>
 
               <InsarStudyAreaPresetSelector
@@ -3605,7 +3634,6 @@ export function InsarInversionTab({
                   >
                     {t("panels.hyp3.inversionCoherenceThreshLabel")}
                   </label>
-                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintCoherenceRange")}</span>
                 </div>
                 <input
                   id="insar-coherence-thresh-input"
@@ -3692,7 +3720,6 @@ export function InsarInversionTab({
                   >
                     {t("panels.hyp3.inversionRefLaloLabel")}
                   </label>
-                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintRefLaloFormat")}</span>
                 </div>
                 <input
                   id="insar-ref-lalo-input"
@@ -3700,7 +3727,7 @@ export function InsarInversionTab({
                   type="text"
                   value={referenceLalo}
                   onChange={(e) => setReferenceLalo(e.target.value)}
-                  placeholder="auto"
+                  placeholder="auto / 19.43, -99.13"
                   className="eo-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
                 />
               </div>
@@ -3711,7 +3738,6 @@ export function InsarInversionTab({
                     <label className="text-[12px] font-medium text-sp-text-secondary">
                       {t("panels.hyp3.inversionTropoMethodLabel")}
                     </label>
-                    <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintTropoModes")}</span>
                   </div>
                   {onRecommendTropoMode && (
                     <InsarAssistantTrigger
@@ -3806,7 +3832,6 @@ export function InsarInversionTab({
                   <label className="text-[12px] font-medium text-sp-text-secondary">
                     {t("panels.hyp3.inversionUnwrapMethodLabel")}
                   </label>
-                  <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintUnwrapStrategy")}</span>
                 </div>
                 <SpSelect
                   data-testid="insar-unwrap-method-select"
@@ -4065,7 +4090,9 @@ export function InsarInversionTab({
                             ? stepMeta.key === "correct_troposphere" && tropoMethod === "no"
                               ? t("panels.hyp3.pipelineStatusSkipped")
                               : stepMeta.durationMs
-                                ? `${stepMeta.durationMs}ms`
+                                ? stepMeta.durationMs >= 1000
+                                  ? formatPipelineDuration(stepMeta.durationMs)
+                                  : `${stepMeta.durationMs}ms`
                                 : t("panels.hyp3.pipelineStatusCompleted")
                             : stepState === "failed"
                               ? t("panels.hyp3.pipelineStatusFailed")
@@ -4134,8 +4161,8 @@ export function InsarInversionTab({
                           >
                             {stepMeta.label}
                           </div>
-                          <div className="font-mono text-xs text-sp-text-muted truncate">
-                            {stepMeta.key}
+                          <div className="text-xs text-sp-text-muted truncate" title={stepMeta.roleLabel}>
+                            {stepMeta.roleLabel}
                           </div>
                         </div>
                       </div>
@@ -4182,7 +4209,7 @@ export function InsarInversionTab({
         >
           {overviewData && activePipelineWs ? (
             <InsarMintpyResultPanel
-              topSlot={
+              bottomSlot={
                 <InsarTimeSeriesDrawer
                   pixelData={pixelData}
                   referencePixel={drawerReferencePixel}
@@ -4327,9 +4354,11 @@ export function InsarInversionTab({
         className="h-7 shrink-0 border-t border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 text-xs text-sp-text-secondary"
       >
         <div className="flex items-center gap-3 min-w-0 truncate">
-          <span className="truncate text-sp-text-secondary">
-            {activeStack ? activeStack.name : "—"}
-          </span>
+          {(activeStack?.name || linkedWorkspaceName) && (
+            <span className="truncate text-sp-text-secondary">
+              {activeStack ? activeStack.name : linkedWorkspaceName}
+            </span>
+          )}
           {(overviewData?.crs_epsg ?? activeStack?.crs_epsg) && (
             <span>EPSG:{overviewData?.crs_epsg ?? activeStack?.crs_epsg}</span>
           )}

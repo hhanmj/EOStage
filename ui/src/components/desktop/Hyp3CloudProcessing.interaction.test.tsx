@@ -2208,7 +2208,9 @@ test("InsarInversionTab renders live AG-UI-style pipeline events and distinguish
 
     await waitFor(() => {
       const card = view.getByTestId("insar-pipeline-status-card");
-      assert.ok(card.textContent?.includes("load_data"));
+      const loadStep = view.getByTestId("insar-pipeline-step-load_data");
+      assert.equal(loadStep.getAttribute("data-step-state"), "running");
+      assert.ok(!loadStep.textContent?.includes("load_data"));
       assert.ok(card.textContent?.includes("streaming live MintPy output line"));
     });
 
@@ -2592,7 +2594,7 @@ test("Step 4 sends all five tropo modes with default unwrap no and keeps the GAC
       ["opera", "OPERA"],
       ["gacos", "GACOS"],
       ["height_correlation", "高程相关经验法"],
-      ["no", "关闭 (no)"],
+      ["no", "关闭"],
     ] as const;
     for (const [index, [method, label]] of modes.entries()) {
       if (index > 0) view.rerender(renderTab());
@@ -2600,7 +2602,7 @@ test("Step 4 sends all five tropo modes with default unwrap no and keeps the GAC
       fireEvent.click(view.getByTestId("insar-tropo-method-select"));
       fireEvent.click(view.getByRole("option", { name: label }));
       if (method === "gacos") {
-        assert.ok(view.getByText(/WGS84/));
+        assert.ok(view.getByText(/自动重投影到 WGS84/));
         fireEvent.click(view.getByTestId("insar-open-gacos-request-btn"));
       }
       fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));

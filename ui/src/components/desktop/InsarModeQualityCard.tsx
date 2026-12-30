@@ -111,6 +111,34 @@ function formatPercent(value: number | null | undefined): string {
   return typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : "—";
 }
 
+function formatCorrectionModeToken(mode: string | null | undefined, t: Translate): string {
+  const normalized = (mode ?? "").trim().toLowerCase();
+  if (!normalized || normalized === "no" || normalized === "none" || normalized === "off") {
+    return t("panels.hyp3.inversionModeDisabledLabel");
+  }
+  if (normalized === "pyaps" || normalized === "era5") return "PyAPS";
+  if (normalized === "opera") return "OPERA";
+  if (normalized === "gacos") return "GACOS";
+  if (normalized === "height_correlation") return t("panels.hyp3.inversionTropoHeightCorrelation");
+  if (normalized === "linear") return t("panels.hyp3.inversionDerampLinear");
+  if (normalized === "quadratic") return t("panels.hyp3.inversionDerampQuadratic");
+  return mode ?? "";
+}
+
+function formatCorrectionModeComparison(
+  baseMode: string | null | undefined,
+  correctedMode: string | null | undefined,
+  t: Translate,
+): string {
+  const normBase = (baseMode ?? "").trim().toLowerCase();
+  const normCorr = (correctedMode ?? "").trim().toLowerCase();
+  const isDisabled = (m: string) => !m || m === "no" || m === "none" || m === "off";
+  if (isDisabled(normBase) && isDisabled(normCorr)) {
+    return t("panels.hyp3.inversionModeQualityUnchanged");
+  }
+  return `${formatCorrectionModeToken(baseMode, t)} → ${formatCorrectionModeToken(correctedMode, t)}`;
+}
+
 export interface InsarModeQualityCardProps {
   verdict: InsarModeQualityVerdict | null;
   onInterpretResults?: () => void;
@@ -177,8 +205,8 @@ export function InsarModeQualityCard({
               <BadgeIcon className="h-3.5 w-3.5" strokeWidth={2} />
               {badgeText}
             </span>
-            <span className="truncate font-mono text-xs text-sp-text-muted" title={verdict.mode}>
-              {verdict.base_mode} → {verdict.corrected_mode}
+            <span className="truncate text-xs text-sp-text-muted" title={verdict.mode}>
+              {formatCorrectionModeComparison(verdict.base_mode, verdict.corrected_mode, t)}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -303,8 +331,8 @@ export function InsarModeQualityCard({
             <BadgeIcon className="h-3.5 w-3.5" strokeWidth={2} />
             {badgeText}
           </span>
-          <span className="truncate font-mono text-xs text-sp-text-muted" title={verdict.mode}>
-            {verdict.base_mode} → {verdict.corrected_mode}
+          <span className="truncate text-xs text-sp-text-muted" title={verdict.mode}>
+            {formatCorrectionModeComparison(verdict.base_mode, verdict.corrected_mode, t)}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">

@@ -15,7 +15,9 @@ import {
   VIK_R_LEGEND_GRADIENT,
   buildMintpyTimeSeriesGeometry,
   computeAsymmetricZeroPct,
+  computeNiceTimeSeriesTicks,
   extractPairDatesFromFilename,
+  formatNiceTickLabel,
   formatPixelSeriesTsv,
   getColormapPolarityInfo,
   getVelocityColormapGradient,
@@ -340,5 +342,26 @@ test("asymmetric zero-anchored gradient anchors 0 at exact zeroPct with zero dea
   assert.equal(
     getVelocityColormapGradient("batlow", { mode: "asymmetric", vmin: -80, vmax: 20 }),
     getVelocityColormapGradient("batlow"),
+  );
+});
+
+test("computeNiceTimeSeriesTicks produces rounded ticks and always includes exact 0 across zero-spanning ranges", () => {
+  const res = computeNiceTimeSeriesTicks(-144.42, 12.7, 5);
+  assert.ok(res.ticks.includes(0), `Expected 0 tick in ${JSON.stringify(res.ticks)}`);
+  assert.ok(res.min <= -144.42 && res.max >= 12.7);
+  for (const tick of res.ticks) {
+    assert.equal(formatNiceTickLabel(tick), String(Math.round(tick)));
+  }
+
+  const geo = buildMintpyTimeSeriesGeometry({
+    dates: ["20241001", "20241101", "20241201"],
+    raw_mm: [4.2, -31.8, -68.9],
+    corrected_mm: [3.1, -30.4, -67.2],
+    fitted_mm: [0, -33.5, -67.0],
+  });
+  assert.ok(geo !== null);
+  assert.ok(
+    geo.yTicks.some((t) => t.label === "0"),
+    `Expected exact 0 tick label in ${JSON.stringify(geo.yTicks.map((t) => t.label))}`,
   );
 });

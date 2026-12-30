@@ -700,11 +700,18 @@ export function InsarMapHudAndInspector({
     </div>
   ) : null;
 
+  const headingLabel = t("panels.hyp3.mapLayerHeading");
+  const isGenericVelocityTitle =
+    layer.title.trim().length === 0 ||
+    layer.title.trim().toLowerCase() === "insar los velocity" ||
+    layer.title.trim() === headingLabel.trim();
+  const displayCollapsedTitle = isGenericVelocityTitle ? headingLabel : cleanTitle;
+
   return (
     <FloatingMapCard
       storageKey="eostage.floatingCard.insarOverlay.v1"
       defaultAnchor="top-right"
-      insets={insets ?? { top: 12, right: 12, bottom: 12, left: 12 }}
+      insets={insets ?? { top: 16, right: 16, bottom: 12, left: 12 }}
       safeInsets={safeInsets ?? { top: 8, right: 8, bottom: 36, left: 56 }}
       boundsContainerRef={boundsContainerRef}
       collapsed={cardCollapsed}
@@ -736,11 +743,13 @@ export function InsarMapHudAndInspector({
         ) : (
           <div className="flex items-center gap-1.5 min-w-0">
             <span className="text-xs font-semibold tracking-wide text-sp-accent shrink-0">
-              {t("panels.hyp3.mapLayerHeading")}
+              {headingLabel}
             </span>
-            <span className="font-semibold text-sp-text truncate" title={layer.title}>
-              {layer.title}
-            </span>
+            {!isGenericVelocityTitle && (
+              <span className="font-semibold text-sp-text truncate" title={layer.title}>
+                {layer.title}
+              </span>
+            )}
           </div>
         )
       }
@@ -800,9 +809,9 @@ export function InsarMapHudAndInspector({
         <div className="flex items-center gap-2 min-w-0">
           <span
             className="max-w-[132px] truncate text-xs font-semibold text-sp-text"
-            title={cleanTitle}
+            title={displayCollapsedTitle}
           >
-            {cleanTitle}
+            {displayCollapsedTitle}
           </span>
           <div
             data-testid="insar-map-mini-colorbar"
@@ -888,7 +897,7 @@ export function InsarMapHudAndInspector({
         {layer.alignmentError && (
           <div
             data-testid="insar-map-alignment-badge"
-            className="text-xs font-mono tabular-nums text-sp-text-secondary"
+            className="text-xs font-mono tabular-nums leading-relaxed text-sp-text-secondary"
           >
             {t("panels.hyp3.mapAlignmentBadge", {
               src: srcCrsLabel,

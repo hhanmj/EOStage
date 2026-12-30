@@ -24,6 +24,8 @@ export interface InsarMapPreviewProps {
   className?: string;
   /** Step 01 mode: Sentinel-1 scene footprints derived from staged scenes. */
   scenes?: readonly SceneRow[];
+  /** Optional project AOI WGS84 bbox `[west, south, east, north]` rendered as a dashed AOI frame and fallback fit target. */
+  aoiBbox?: readonly number[] | null;
   /** Step 05 mode: geocoded MintPy LOS velocity PNG overlay + lat/lon bounds `[south, west, north, east]`. */
   overlayDataUrl?: string | null;
   overlayBoundsLatLon?: readonly number[] | null;
@@ -228,6 +230,7 @@ function buildMarkerCollection(
 
 export interface InsarPreviewSyncData {
   footprintFeatures: readonly Record<string, unknown>[];
+  aoiBbox?: BoundsTuple | null;
   overlayDataUrl: string | null;
   overlayImage?: HTMLImageElement | null;
   validOverlayBbox: Bbox | null;
@@ -327,6 +330,49 @@ export function syncInsarPreviewMap(
         ],
         "line-width": 1.6,
         "line-opacity": 0.85,
+      },
+    });
+  }
+
+  // 1b. Optional project AOI outline
+  const aoiFeatures = data.aoiBbox
+    ? [
+        {
+          type: "Feature",
+          geometry: {
+            type: "Polygon",
+            coordinates: [
+              [
+                [data.aoiBbox[0], data.aoiBbox[1]],
+                [data.aoiBbox[2], data.aoiBbox[1]],
+                [data.aoiBbox[2], data.aoiBbox[3]],
+                [data.aoiBbox[0], data.aoiBbox[3]],
+                [data.aoiBbox[0], data.aoiBbox[1]],
+              ],
+            ],
+          },
+          properties: { kind: "insar_aoi" },
+        },
+      ]
+    : [];
+  const aoiSource = map.getSource("insar-preview-aoi") as GeoJSONSource | undefined;
+  const aoiData = { type: "FeatureCollection", features: aoiFeatures };
+  if (aoiSource) {
+    aoiSource.setData(aoiData as never);
+  } else if (aoiFeatures.length > 0) {
+    map.addSource("insar-preview-aoi", {
+      type: "geojson",
+      data: aoiData as never,
+    });
+    map.addLayer({
+      id: "insar-preview-aoi-line",
+      type: "line",
+      source: "insar-preview-aoi",
+      paint: {
+        "line-color": data.isDark ? "#f8fafc" : "#0f172a",
+        "line-width": 2,
+        "line-dasharray": [4, 2],
+        "line-opacity": 0.9,
       },
     });
   }
@@ -476,6 +522,7 @@ export function InsarMapPreview({
   active = true,
   className,
   scenes,
+  aoiBbox = null,
   overlayDataUrl = null,
   overlayBoundsLatLon = null,
   overlayOpacity = 0.85,
@@ -547,6 +594,14 @@ export function InsarMapPreview({
 
   const footprintFeatures = useMemo(() => extractSceneFootprintFeatures(scenes), [scenes]);
 
+  const validAoiBounds = useMemo<BoundsTuple | null>(() => {
+    if (!Array.isArray(aoiBbox) || aoiBbox.length < 4) return null;
+    const [w, s, e, n] = aoiBbox.map(Number);
+    if (![w, s, e, n].every(Number.isFinite)) return null;
+    if (!(w < e && s < n) || Math.abs(s) > 90 || Math.abs(n) > 90) return null;
+    return [w, s, e, n];
+  }, [aoiBbox]);
+
   const validOverlayBbox = useMemo<Bbox | null>(
     () => parseBoundsLatLonToBbox(overlayBoundsLatLon),
     [overlayBoundsLatLon],
@@ -562,12 +617,14 @@ export function InsarMapPreview({
       ];
     }
     if (footprintFeatures.length > 0) return computeFeaturesBounds(footprintFeatures);
+    if (validAoiBounds) return validAoiBounds;
     return null;
-  }, [footprintFeatures, validOverlayBbox]);
+  }, [footprintFeatures, validOverlayBbox, validAoiBounds]);
 
   // Always keep latest rendered props in a ref so async map.on("load") never reads stale closures.
   const latestDataRef = useRef<InsarPreviewSyncData>({
     footprintFeatures,
+    aoiBbox: validAoiBounds,
     overlayDataUrl,
     overlayImage: activeOverlayImage,
     validOverlayBbox,
@@ -582,6 +639,7 @@ export function InsarMapPreview({
   });
   latestDataRef.current = {
     footprintFeatures,
+    aoiBbox: validAoiBounds,
     overlayDataUrl,
     overlayImage: activeOverlayImage,
     validOverlayBbox,
@@ -600,6 +658,12 @@ export function InsarMapPreview({
     if (!map) return;
     try {
       map.resize();
+      if (styleLoadedRef.current && latestDataRef.current.targetBounds) {
+        const container = containerRef.current;
+        if (container && container.clientWidth > 0 && container.clientHeight > 0) {
+          syncInsarPreviewMap(map, latestDataRef.current, syncStateRef.current);
+        }
+      }
     } catch {
       // ignore resize race during teardown
     }
@@ -672,12 +736,37 @@ export function InsarMapPreview({
         mapRef.current = map;
         setMapInstance(map);
 
-        map.on("load", () => {
+        const syncOnReady = () => {
           if (cancelled) return;
           styleLoadedRef.current = true;
-          syncStateRef.current.lastBasemapDark = initData.isDark;
+          if (syncStateRef.current.lastBasemapDark === null) {
+            syncStateRef.current.lastBasemapDark = initData.isDark;
+          }
+          try {
+            map.resize();
+          } catch {
+            // ignore resize race
+          }
           syncInsarPreviewMap(map, latestDataRef.current, syncStateRef.current);
-        });
+        };
+
+        // Sync immediately on style.load (never block footprints/AOI/overlay behind slow external tiles)
+        map.on("style.load", syncOnReady);
+        map.on("load", syncOnReady);
+        if (typeof map.isStyleLoaded === "function" && map.isStyleLoaded()) {
+          syncOnReady();
+        }
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(() => {
+            if (!cancelled && mapRef.current === map) {
+              try {
+                map.resize();
+              } catch {
+                // ignore
+              }
+            }
+          });
+        }
 
         map.on("click", (ev) => {
           if (clickCbRef.current && ev?.lngLat) {
@@ -719,6 +808,7 @@ export function InsarMapPreview({
     syncInsarPreviewMap(map, latestDataRef.current, syncStateRef.current);
   }, [
     footprintFeatures,
+    validAoiBounds,
     overlayDataUrl,
     activeOverlayImage,
     validOverlayBbox,
@@ -738,7 +828,7 @@ export function InsarMapPreview({
         data-testid={testId}
         data-fallback="no-webgl"
         className={cn(
-          "flex flex-col items-center justify-center gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted/70 px-4 py-6 text-center text-xs text-sp-text-secondary",
+          "flex h-full min-h-[280px] flex-col items-center justify-center gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted/70 px-4 py-6 text-center text-xs text-sp-text-secondary",
           className,
         )}
       >
@@ -772,7 +862,7 @@ export function InsarMapPreview({
       data-testid={testId}
       data-engine="maplibre"
       className={cn(
-        "relative w-full overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface",
+        "relative h-full min-h-[280px] w-full overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface",
         className,
       )}
     >

@@ -3666,12 +3666,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
   useEffect(() => {
     void refreshDataAccountReadiness();
     if (typeof window === "undefined") return;
-    const onFocus = () => {
+    const onRefresh = () => {
       void refreshDataAccountReadiness();
     };
-    window.addEventListener("focus", onFocus);
+    window.addEventListener("focus", onRefresh);
+    window.addEventListener("eostage:credentials-changed", onRefresh);
+    window.addEventListener("eostage:account-auth-invalidated", onRefresh);
     return () => {
-      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("focus", onRefresh);
+      window.removeEventListener("eostage:credentials-changed", onRefresh);
+      window.removeEventListener("eostage:account-auth-invalidated", onRefresh);
     };
   }, [refreshDataAccountReadiness]);
 

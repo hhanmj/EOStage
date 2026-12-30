@@ -1706,7 +1706,7 @@ export function InsarProcessingPage({
         : remainingCredits === null || remainingCredits === undefined
           ? t("panels.hyp3.creditsUnlimited")
           : t("panels.hyp3.creditsRemaining", {
-              remaining: String(remainingCredits),
+              remaining: remainingCredits.toLocaleString("en-US"),
             });
   const effectiveMintpyReady = inversionRuntime
     ? inversionRuntime.mintpyReady
@@ -2201,6 +2201,7 @@ export function InsarProcessingPage({
           }}
           logsTail={inversionRuntime?.logsTail ?? []}
           logsByStep={inversionRuntime?.logsByStep ?? []}
+          stageRecords={inversionRuntime?.stageRecords ?? []}
           onDiagnoseError={(summary) =>
             triggerAssistantScenario("pipeline_error", summary)
           }
@@ -2386,16 +2387,6 @@ export function InsarProcessingPage({
                     options={deploymentOptions}
                     data-testid="hyp3-deployment-select"
                   />
-                </div>
-                <div
-                  data-testid="hyp3-credits-badge"
-                  className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-[12px] font-semibold tabular-nums text-sp-text"
-                >
-                  <Coins
-                    className="h-3.5 w-3.5 text-sp-text-secondary shrink-0"
-                    strokeWidth={1.75}
-                  />
-                  <span>{creditsSummary}</span>
                 </div>
                 <button
                   type="button"
@@ -3428,13 +3419,15 @@ export function InsarProcessingPage({
 
                       {jobType === "INSAR_GAMMA" && (
                         <div className="space-y-2.5">
-                          <div className="grid grid-cols-2 gap-2">
+                          <div className="space-y-2.5">
                             <div className="space-y-1">
-                              <div className="flex items-center justify-between gap-1">
-                                <span className="text-[12px] text-sp-text-secondary">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[12px] text-sp-text-secondary whitespace-nowrap">
                                   {t("panels.hyp3.looksLabel")}
                                 </span>
-                                <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintCreditsUnit")}</span>
+                                <span className="text-xs text-sp-text-muted whitespace-nowrap tabular-nums">
+                                  {t("panels.hyp3.hintLooksResolution")}
+                                </span>
                               </div>
                               <SpSelect
                                 value={insarLooks}
@@ -3453,14 +3446,16 @@ export function InsarProcessingPage({
                               />
                             </div>
                             <div className="space-y-1">
-                              <div className="flex items-center justify-between gap-1">
+                              <div className="flex items-center justify-between gap-2">
                                 <label
                                   htmlFor="hyp3-phase-filter-input"
-                                  className="text-[12px] text-sp-text-secondary"
+                                  className="text-[12px] text-sp-text-secondary whitespace-nowrap"
                                 >
                                   {t("panels.hyp3.phaseFilterLabel")}
                                 </label>
-                                <span className="text-xs text-sp-text-muted">{t("panels.hyp3.hintUnitRange")}</span>
+                                <span className="text-xs text-sp-text-muted whitespace-nowrap tabular-nums">
+                                  {t("panels.hyp3.hintUnitRange")}
+                                </span>
                               </div>
                               <input
                                 id="hyp3-phase-filter-input"

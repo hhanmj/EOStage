@@ -374,7 +374,7 @@ test("Phase 1 (a): entering #/insar auto-collapses DesktopActivityRail and keeps
     });
     await waitFor(() => {
       const subtitle = view.getByTestId("titlebar-context-subtitle");
-      assert.equal(subtitle.textContent, "InSAR 处理");
+      assert.equal(subtitle.textContent, "InSAR 处理 (Beta)");
     });
 
     // Manual toggle still expands the rail inside #/insar without persisting an auto-collapse override.
@@ -773,7 +773,7 @@ test("Phase 1 (f1): tropoMethod=no renders the troposphere stage as 已跳过", 
       assert.ok(view.getByTestId("insar-tropo-method-select") !== null);
     });
     fireEvent.click(view.getByTestId("insar-tropo-method-select"));
-    fireEvent.click(view.getByRole("option", { name: "关闭 (no)" }));
+    fireEvent.click(view.getByRole("option", { name: "关闭" }));
     fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
     await waitFor(() => {
       assert.ok(view.getByTestId("insar-step04-completion-summary") !== null);

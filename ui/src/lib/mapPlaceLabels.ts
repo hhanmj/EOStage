@@ -57,3 +57,31 @@ export function worldBoundaryTiles(tiandituToken?: string | null): string[] {
 export function placeNameLabelsEnabled(basemapKey: string): boolean {
   return basemapKey !== "googleHybrid";
 }
+
+const LIGHT_TERRAIN_BASEMAPS = new Set([
+  "arcgisHillshade",
+  "arcgisTopo",
+  "openTopoMap",
+  "tiandituTerrain",
+]);
+
+const LIGHT_VECTOR_BASEMAPS = new Set([
+  "osm",
+  "cartoLight",
+  "arcgisStreet",
+  "arcgisLightGray",
+  "gaodeMap",
+  "googleMap",
+  "tiandituVector",
+]);
+
+/**
+ * Recommends a high-contrast Tianditu annotation layer matching the luminance
+ * of the active basemap so light hillshade/terrain maps never keep yellow-on-white
+ * satellite labels (`cia_w`).
+ */
+export function recommendedPlaceLabelModeForBasemap(basemapKey: string): ActivePlaceLabelMode {
+  if (LIGHT_TERRAIN_BASEMAPS.has(basemapKey)) return "terrain";
+  if (LIGHT_VECTOR_BASEMAPS.has(basemapKey)) return "vector";
+  return "image";
+}

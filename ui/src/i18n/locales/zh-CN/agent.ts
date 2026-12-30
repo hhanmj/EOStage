@@ -833,7 +833,7 @@ export const agent = {
   },
   homeStarters: {
     sarTag: "Sentinel-1 SAR",
-    sarTitle: "InSAR 干涉影像与精轨配准",
+    sarTitle: "Sentinel-1 SAR 与 InSAR 影像检索",
     sarPrompt: "检索研究区近 3 个月的 Sentinel-1 IW SLC 升轨影像，并自动匹配对应的精密轨道与大气延迟数据",
     opticalTag: "Landsat / S2 光学",
     opticalTitle: "低云量多光谱地表反射率检索",

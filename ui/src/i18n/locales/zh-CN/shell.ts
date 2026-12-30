@@ -556,7 +556,7 @@ export const shell = {
     routes: {
       agent: "智能检索",
       workbench: "地图工作台",
-      insar: "InSAR 处理",
+      insar: "InSAR 处理 (Beta)",
       downloads: "下载中心",
       history: "全部对话",
       plugins: "插件与技能",

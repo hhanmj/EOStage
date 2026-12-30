@@ -302,6 +302,67 @@ export function extractPairDatesFromFilename(
   };
 }
 
+export interface NiceAxisTicksResult {
+  min: number;
+  max: number;
+  step: number;
+  ticks: number[];
+}
+
+/**
+ * Computes clean rounded 1-2-5 axis ticks covering [rawMin, rawMax],
+ * always including exact 0 when the interval spans zero.
+ */
+export function computeNiceTimeSeriesTicks(
+  rawMin: number,
+  rawMax: number,
+  targetTickCount = 5,
+): NiceAxisTicksResult {
+  let lo = Number.isFinite(rawMin) ? rawMin : -5;
+  let hi = Number.isFinite(rawMax) ? rawMax : 5;
+  if (lo > hi) [lo, hi] = [hi, lo];
+  if (Math.abs(hi - lo) < 1e-6) {
+    lo -= 5;
+    hi += 5;
+  }
+  const desiredIntervals = Math.max(2, targetTickCount - 1);
+  const roughStep = (hi - lo) / desiredIntervals;
+  const pow10 = Math.pow(10, Math.floor(Math.log10(roughStep)));
+  const fraction = roughStep / pow10;
+  let niceBase = 10;
+  if (fraction <= 1) niceBase = 1;
+  else if (fraction <= 2) niceBase = 2;
+  else if (fraction <= 2.5) niceBase = 2.5;
+  else if (fraction <= 5) niceBase = 5;
+  const step = niceBase * pow10;
+
+  const niceMin = Math.floor(lo / step) * step;
+  const niceMax = Math.ceil(hi / step) * step;
+  const ticks: number[] = [];
+  const count = Math.min(12, Math.max(2, Math.round((niceMax - niceMin) / step) + 1));
+  for (let i = 0; i < count; i += 1) {
+    const rawVal = niceMin + i * step;
+    const cleaned = Math.abs(rawVal) < step * 1e-6 ? 0 : Number(rawVal.toFixed(6));
+    ticks.push(cleaned);
+  }
+  if (niceMin <= 0 && niceMax >= 0 && !ticks.some((v) => Math.abs(v) < 1e-9)) {
+    ticks.push(0);
+    ticks.sort((a, b) => a - b);
+  }
+  return {
+    min: ticks[0] ?? niceMin,
+    max: ticks[ticks.length - 1] ?? niceMax,
+    step,
+    ticks,
+  };
+}
+
+export function formatNiceTickLabel(val: number): string {
+  if (Math.abs(val) < 1e-9) return "0";
+  if (Math.abs(val - Math.round(val)) < 1e-6) return String(Math.round(val));
+  return val.toFixed(1);
+}
+
 export function buildMintpyTimeSeriesGeometry(
   input: MintpyPixelTimeSeriesInput,
   width = 520,
@@ -337,16 +398,11 @@ export function buildMintpyTimeSeriesGeometry(
     return null;
   }
 
-  let vMin = Math.min(...allVals, 0);
-  let vMax = Math.max(...allVals, 0);
-  if (Math.abs(vMax - vMin) < 1e-3) {
-    vMin -= 5;
-    vMax += 5;
-  } else {
-    const pad = (vMax - vMin) * 0.12;
-    vMin -= pad;
-    vMax += pad;
-  }
+  const dataMin = Math.min(...allVals, 0);
+  const dataMax = Math.max(...allVals, 0);
+  const niceAxis = computeNiceTimeSeriesTicks(dataMin, dataMax, 5);
+  const vMin = niceAxis.min;
+  const vMax = niceAxis.max;
 
   const mapX = (idx: number) =>
     n === 1
@@ -384,17 +440,13 @@ export function buildMintpyTimeSeriesGeometry(
     });
   }
 
-  const tickCount = 5;
-  const yTicks: Array<{ valueMm: number; y: number; label: string }> = [];
-  for (let i = 0; i < tickCount; i += 1) {
-    const frac = i / (tickCount - 1);
-    const val = vMin + frac * (vMax - vMin);
-    yTicks.push({
+  const yTicks: Array<{ valueMm: number; y: number; label: string }> = niceAxis.ticks.map(
+    (val) => ({
       valueMm: val,
       y: mapY(val),
-      label: Math.abs(val) >= 100 ? val.toFixed(0) : val.toFixed(1),
-    });
-  }
+      label: formatNiceTickLabel(val),
+    }),
+  );
 
   const yZeroY = vMin <= 0 && vMax >= 0 ? mapY(0) : null;
   const toPolyline = (getter: (p: MintpySeriesPoint) => number) =>
