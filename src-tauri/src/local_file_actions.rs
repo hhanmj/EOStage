@@ -642,13 +642,19 @@ pub fn sanitize_linux_path_arg(path: &Path) -> Result<String, String> {
 }
 
 const APPIMAGE_SCRUB_REMOVE_KEYS: &[&str] = &[
+    "GDK_BACKEND",
+    "GTK_THEME",
     "GTK_PATH",
     "GTK_EXE_PREFIX",
     "GTK_DATA_PREFIX",
+    "GTK_IM_MODULE_FILE",
     "GDK_PIXBUF_MODULE_FILE",
     "GDK_PIXBUF_MODULEDIR",
+    "GI_TYPELIB_PATH",
     "GIO_EXTRA_MODULES",
     "GSETTINGS_SCHEMA_DIR",
+    "GST_PLUGIN_SYSTEM_PATH",
+    "GST_PLUGIN_SYSTEM_PATH_1_0",
     "QT_PLUGIN_PATH",
     "PYTHONHOME",
     "PYTHONPATH",

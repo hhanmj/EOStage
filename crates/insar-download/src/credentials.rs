@@ -1995,19 +1995,550 @@ mod platform_keyring {
     }
 }
 
+#[cfg(any(all(unix, not(target_os = "macos")), all(test, unix)))]
+mod linux_file_vault {
+    use std::collections::BTreeMap;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    use base64::Engine as _;
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+    use ring::rand::{SecureRandom, SystemRandom};
+    use serde::{Deserialize, Serialize};
+    use zeroize::Zeroizing;
+
+    use super::DesktopCredentialError;
+
+    type VaultMap = BTreeMap<String, BTreeMap<String, String>>;
+
+    const LINUX_VAULT_VERSION: u8 = 1;
+    const LINUX_VAULT_ALG: &str = "aes-256-gcm";
+    const LINUX_VAULT_AAD: &[u8] = b"eostage-linux-vault-v1";
+    const LINUX_VAULT_FILE_NAME: &str = "credentials-vault.v1.json";
+    const LINUX_VAULT_KEY_NAME: &str = "credentials-vault.key";
+    pub(super) const LINUX_VAULT_PATH_ENV: &str = "EOSTAGE_LINUX_CREDENTIAL_VAULT_PATH";
+    pub(super) const LINUX_FORCE_FILE_VAULT_ENV: &str = "EOSTAGE_LINUX_FORCE_FILE_VAULT";
+
+    #[derive(Serialize, Deserialize)]
+    struct LinuxVaultEnvelope {
+        version: u8,
+        alg: String,
+        nonce_b64: String,
+        ciphertext_b64: String,
+    }
+
+    pub(super) fn parse_bool_env_flag(raw: Option<&str>) -> bool {
+        raw.map(str::trim)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
+    pub(super) fn force_file_vault_enabled() -> bool {
+        parse_bool_env_flag(std::env::var(LINUX_FORCE_FILE_VAULT_ENV).ok().as_deref())
+    }
+
+    pub(super) fn resolve_linux_vault_path_from_env(
+        explicit_vault_path: Option<&Path>,
+        app_data_dir: Option<&Path>,
+        local_app_data: Option<&Path>,
+        xdg_data_home: Option<&Path>,
+        home_dir: Option<&Path>,
+    ) -> Result<PathBuf, DesktopCredentialError> {
+        if let Some(p) = explicit_vault_path.filter(|p| !p.as_os_str().is_empty()) {
+            return Ok(p.to_path_buf());
+        }
+        if let Some(base) = app_data_dir.filter(|p| !p.as_os_str().is_empty()) {
+            return Ok(base.join("v3").join(LINUX_VAULT_FILE_NAME));
+        }
+        if let Some(base) = local_app_data.filter(|p| !p.as_os_str().is_empty()) {
+            return Ok(base.join("EOStage").join("v3").join(LINUX_VAULT_FILE_NAME));
+        }
+        if let Some(xdg) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+            return Ok(xdg.join("EOStage").join("v3").join(LINUX_VAULT_FILE_NAME));
+        }
+        if let Some(home) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
+            return Ok(home
+                .join(".local")
+                .join("share")
+                .join("EOStage")
+                .join("v3")
+                .join(LINUX_VAULT_FILE_NAME));
+        }
+        Err(DesktopCredentialError::StoreUnavailable)
+    }
+
+    pub(super) fn default_linux_vault_path() -> Result<PathBuf, DesktopCredentialError> {
+        let explicit = std::env::var_os(LINUX_VAULT_PATH_ENV).map(PathBuf::from);
+        let app_data = std::env::var_os("EOSTAGE_APP_DATA_DIR").map(PathBuf::from);
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        resolve_linux_vault_path_from_env(
+            explicit.as_deref(),
+            app_data.as_deref(),
+            local_app_data.as_deref(),
+            xdg_data_home.as_deref(),
+            home_dir.as_deref(),
+        )
+    }
+
+    pub(super) fn key_path_for_vault(vault_path: &Path) -> PathBuf {
+        vault_path
+            .parent()
+            .map(|dir| dir.join(LINUX_VAULT_KEY_NAME))
+            .unwrap_or_else(|| PathBuf::from(LINUX_VAULT_KEY_NAME))
+    }
+
+    fn lock_path_for_vault(vault_path: &Path) -> PathBuf {
+        let mut os = vault_path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
+    fn ensure_private_parent(path: &Path) -> Result<&Path, DesktopCredentialError> {
+        let parent = path
+            .parent()
+            .ok_or(DesktopCredentialError::StoreUnavailable)?;
+        if !parent.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        }
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        Ok(parent)
+    }
+
+    struct VaultFileLock {
+        _file: File,
+    }
+
+    impl VaultFileLock {
+        fn acquire(vault_path: &Path) -> Result<Self, DesktopCredentialError> {
+            let lock_path = lock_path_for_vault(vault_path);
+            let _ = ensure_private_parent(&lock_path)?;
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .open(&lock_path)
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return Err(DesktopCredentialError::StoreUnavailable);
+            }
+            Ok(Self { _file: file })
+        }
+    }
+
+    fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), DesktopCredentialError> {
+        let parent = ensure_private_parent(path)?;
+        static LINUX_VAULT_TMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("vault");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _attempt in 0..8_u8 {
+            let seq = LINUX_VAULT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_path = parent.join(format!(
+                ".{file_name}.tmp-{}-{}-{}",
+                std::process::id(),
+                nanos,
+                seq
+            ));
+            let mut file = match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)
+            {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(DesktopCredentialError::StoreUnavailable),
+            };
+            let write_res = (|| -> Result<(), std::io::Error> {
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                drop(file);
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+                fs::rename(&tmp_path, path)?;
+                Ok(())
+            })();
+            if write_res.is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(DesktopCredentialError::StoreUnavailable);
+            }
+            return Ok(());
+        }
+        Err(DesktopCredentialError::StoreUnavailable)
+    }
+
+    fn load_or_create_master_key(
+        vault_path: &Path,
+        allow_create: bool,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, DesktopCredentialError> {
+        let key_path = key_path_for_vault(vault_path);
+        match fs::read_to_string(&key_path) {
+            Ok(raw) => {
+                let raw = Zeroizing::new(raw);
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(DesktopCredentialError::StoreUnavailable);
+                }
+                let decoded = Zeroizing::new(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(trimmed)
+                        .map_err(|_| DesktopCredentialError::StoreUnavailable)?,
+                );
+                if decoded.len() != 32 {
+                    return Err(DesktopCredentialError::StoreUnavailable);
+                }
+                let mut key = Zeroizing::new([0u8; 32]);
+                key.copy_from_slice(&decoded);
+                Ok(Some(key))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !allow_create {
+                    return Ok(None);
+                }
+                let mut generated = Zeroizing::new([0u8; 32]);
+                SystemRandom::new()
+                    .fill(&mut *generated)
+                    .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+                let encoded =
+                    Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(*generated));
+                atomic_write_0600(&key_path, encoded.as_bytes())?;
+                Ok(Some(generated))
+            }
+            Err(_) => Err(DesktopCredentialError::StoreUnavailable),
+        }
+    }
+
+    fn encrypt_vault(
+        map: &VaultMap,
+        key_bytes: &[u8; 32],
+    ) -> Result<Vec<u8>, DesktopCredentialError> {
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(map).map_err(|_| DesktopCredentialError::StoreUnavailable)?,
+        );
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        SystemRandom::new()
+            .fill(&mut nonce_bytes)
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        let key = LessSafeKey::new(unbound);
+        let mut in_out = plaintext.to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(LINUX_VAULT_AAD),
+            &mut in_out,
+        )
+        .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        let env = LinuxVaultEnvelope {
+            version: LINUX_VAULT_VERSION,
+            alg: LINUX_VAULT_ALG.to_owned(),
+            nonce_b64: base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&in_out),
+        };
+        serde_json::to_vec_pretty(&env).map_err(|_| DesktopCredentialError::StoreUnavailable)
+    }
+
+    fn decrypt_vault(raw: &[u8], key_bytes: &[u8; 32]) -> Result<VaultMap, DesktopCredentialError> {
+        let env: LinuxVaultEnvelope =
+            serde_json::from_slice(raw).map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        if env.version != LINUX_VAULT_VERSION || env.alg != LINUX_VAULT_ALG {
+            return Err(DesktopCredentialError::StoreUnavailable);
+        }
+        let nonce_raw = base64::engine::general_purpose::STANDARD
+            .decode(env.nonce_b64.trim())
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        if nonce_raw.len() != NONCE_LEN {
+            return Err(DesktopCredentialError::StoreUnavailable);
+        }
+        let mut nonce_arr = [0u8; NONCE_LEN];
+        nonce_arr.copy_from_slice(&nonce_raw);
+        let mut ciphertext = base64::engine::general_purpose::STANDARD
+            .decode(env.ciphertext_b64.trim())
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        let key = LessSafeKey::new(unbound);
+        let plaintext = key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_arr),
+                Aad::from(LINUX_VAULT_AAD),
+                &mut ciphertext,
+            )
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        serde_json::from_slice::<VaultMap>(plaintext)
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)
+    }
+
+    fn process_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    fn load_map_locked(vault_path: &Path) -> Result<VaultMap, DesktopCredentialError> {
+        let raw = match fs::read(vault_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(VaultMap::new()),
+            Err(_) => return Err(DesktopCredentialError::StoreUnavailable),
+        };
+        let key = load_or_create_master_key(vault_path, false)?
+            .ok_or(DesktopCredentialError::StoreUnavailable)?;
+        decrypt_vault(&raw, &key)
+    }
+
+    pub(super) fn vault_get_raw(
+        vault_path: &Path,
+        service: &str,
+        username: &str,
+    ) -> Result<Option<String>, DesktopCredentialError> {
+        let _proc_guard = process_lock()
+            .lock()
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        if !vault_path.exists() {
+            return Ok(None);
+        }
+        let _flock = VaultFileLock::acquire(vault_path)?;
+        let map = load_map_locked(vault_path)?;
+        Ok(map
+            .get(service)
+            .and_then(|accounts| accounts.get(username))
+            .cloned())
+    }
+
+    pub(super) fn vault_set(
+        vault_path: &Path,
+        service: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), DesktopCredentialError> {
+        let _proc_guard = process_lock()
+            .lock()
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        let _flock = VaultFileLock::acquire(vault_path)?;
+        let mut map = load_map_locked(vault_path)?;
+        let key = load_or_create_master_key(vault_path, true)?
+            .ok_or(DesktopCredentialError::StoreUnavailable)?;
+        map.entry(service.to_owned())
+            .or_default()
+            .insert(username.to_owned(), password.to_owned());
+        let encoded = encrypt_vault(&map, &key)?;
+        atomic_write_0600(vault_path, &encoded)
+    }
+
+    pub(super) fn vault_delete(
+        vault_path: &Path,
+        service: &str,
+        username: &str,
+    ) -> Result<bool, DesktopCredentialError> {
+        let _proc_guard = process_lock()
+            .lock()
+            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        if !vault_path.exists() {
+            return Ok(false);
+        }
+        let _flock = VaultFileLock::acquire(vault_path)?;
+        let mut map = load_map_locked(vault_path)?;
+        let removed = map
+            .get_mut(service)
+            .map(|accounts| accounts.remove(username).is_some())
+            .unwrap_or(false);
+        if !removed {
+            return Ok(false);
+        }
+        if map.get(service).is_some_and(BTreeMap::is_empty) {
+            map.remove(service);
+        }
+        let key = load_or_create_master_key(vault_path, false)?
+            .ok_or(DesktopCredentialError::StoreUnavailable)?;
+        let encoded = encrypt_vault(&map, &key)?;
+        atomic_write_0600(vault_path, &encoded)?;
+        Ok(true)
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) enum SecretServiceResult<T> {
+        Ok(T),
+        NoEntry,
+        Unavailable,
+        Fatal,
+    }
+
+    pub(super) trait LinuxSecretServiceBackend {
+        fn get_password(&self, service: &str, username: &str) -> SecretServiceResult<String>;
+        fn set_password(
+            &self,
+            service: &str,
+            username: &str,
+            password: &str,
+        ) -> SecretServiceResult<()>;
+        fn delete_credential(&self, service: &str, username: &str) -> SecretServiceResult<()>;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(super) struct RealSecretServiceBackend;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn classify_keyring_error<T>(err: keyring::Error) -> SecretServiceResult<T> {
+        match err {
+            keyring::Error::NoEntry => SecretServiceResult::NoEntry,
+            keyring::Error::NoDefaultStore
+            | keyring::Error::PlatformFailure(_)
+            | keyring::Error::NoStorageAccess(_) => SecretServiceResult::Unavailable,
+            _ => SecretServiceResult::Fatal,
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    impl LinuxSecretServiceBackend for RealSecretServiceBackend {
+        fn get_password(&self, service: &str, username: &str) -> SecretServiceResult<String> {
+            let entry = match keyring::Entry::new(service, username) {
+                Ok(entry) => entry,
+                Err(err) => return classify_keyring_error(err),
+            };
+            match entry.get_password() {
+                Ok(val) => SecretServiceResult::Ok(val),
+                Err(err) => classify_keyring_error(err),
+            }
+        }
+
+        fn set_password(
+            &self,
+            service: &str,
+            username: &str,
+            password: &str,
+        ) -> SecretServiceResult<()> {
+            let entry = match keyring::Entry::new(service, username) {
+                Ok(entry) => entry,
+                Err(err) => return classify_keyring_error(err),
+            };
+            match entry.set_password(password) {
+                Ok(()) => SecretServiceResult::Ok(()),
+                Err(err) => classify_keyring_error(err),
+            }
+        }
+
+        fn delete_credential(&self, service: &str, username: &str) -> SecretServiceResult<()> {
+            let entry = match keyring::Entry::new(service, username) {
+                Ok(entry) => entry,
+                Err(err) => return classify_keyring_error(err),
+            };
+            match entry.delete_credential() {
+                Ok(()) => SecretServiceResult::Ok(()),
+                Err(err) => classify_keyring_error(err),
+            }
+        }
+    }
+
+    pub(super) fn router_get_raw(
+        backend: &dyn LinuxSecretServiceBackend,
+        vault_path: &Path,
+        force_file_vault: bool,
+        service: &str,
+        username: &str,
+    ) -> Result<Option<String>, DesktopCredentialError> {
+        if force_file_vault {
+            return vault_get_raw(vault_path, service, username);
+        }
+        match backend.get_password(service, username) {
+            SecretServiceResult::Ok(value) => Ok(Some(value)),
+            SecretServiceResult::NoEntry | SecretServiceResult::Unavailable => {
+                vault_get_raw(vault_path, service, username)
+            }
+            SecretServiceResult::Fatal => Err(DesktopCredentialError::StoreUnavailable),
+        }
+    }
+
+    pub(super) fn router_get(
+        backend: &dyn LinuxSecretServiceBackend,
+        vault_path: &Path,
+        force_file_vault: bool,
+        service: &str,
+        username: &str,
+    ) -> Result<Option<String>, DesktopCredentialError> {
+        Ok(
+            router_get_raw(backend, vault_path, force_file_vault, service, username)?
+                .filter(|value| !value.trim().is_empty()),
+        )
+    }
+
+    pub(super) fn router_set(
+        backend: &dyn LinuxSecretServiceBackend,
+        vault_path: &Path,
+        force_file_vault: bool,
+        service: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), DesktopCredentialError> {
+        if force_file_vault {
+            return vault_set(vault_path, service, username, password);
+        }
+        match backend.set_password(service, username, password) {
+            SecretServiceResult::Ok(()) => {
+                let _ = vault_delete(vault_path, service, username);
+                Ok(())
+            }
+            SecretServiceResult::Unavailable => vault_set(vault_path, service, username, password),
+            SecretServiceResult::NoEntry | SecretServiceResult::Fatal => {
+                Err(DesktopCredentialError::StoreUnavailable)
+            }
+        }
+    }
+
+    pub(super) fn router_delete(
+        backend: &dyn LinuxSecretServiceBackend,
+        vault_path: &Path,
+        force_file_vault: bool,
+        service: &str,
+        username: &str,
+    ) -> Result<bool, DesktopCredentialError> {
+        if force_file_vault {
+            return vault_delete(vault_path, service, username);
+        }
+        let removed_ss = match backend.delete_credential(service, username) {
+            SecretServiceResult::Ok(()) => true,
+            SecretServiceResult::NoEntry | SecretServiceResult::Unavailable => false,
+            SecretServiceResult::Fatal => return Err(DesktopCredentialError::StoreUnavailable),
+        };
+        let removed_vault = vault_delete(vault_path, service, username)?;
+        Ok(removed_ss || removed_vault)
+    }
+}
+
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 mod platform_keyring {
-    use keyring::Entry;
     use std::collections::BTreeMap;
     use std::sync::{Mutex, OnceLock};
 
+    use super::linux_file_vault::{
+        default_linux_vault_path, force_file_vault_enabled, router_delete, router_get,
+        router_get_raw, router_set, RealSecretServiceBackend, LINUX_VAULT_PATH_ENV,
+    };
     use super::DesktopCredentialError;
 
     /// Returns `true` when executing inside a Cargo or nextest unit/integration
     /// test binary (`<target>/<profile>/deps/...` or `NEXTEST=1`), isolating
     /// headless Linux tests to a process-local in-memory store unless
-    /// `EOSTAGE_ALLOW_REAL_KEYCHAIN_IN_TESTS=1`.
+    /// `EOSTAGE_ALLOW_REAL_KEYCHAIN_IN_TESTS=1`, `EOSTAGE_LINUX_FORCE_FILE_VAULT=1`,
+    /// or `EOSTAGE_LINUX_CREDENTIAL_VAULT_PATH` is set.
     fn is_cargo_test_binary() -> bool {
+        if force_file_vault_enabled()
+            || std::env::var_os(LINUX_VAULT_PATH_ENV).is_some_and(|v| !v.is_empty())
+        {
+            return false;
+        }
         if cfg!(test) {
             return true;
         }
@@ -2055,14 +2586,14 @@ mod platform_keyring {
                 .get(&(service.to_owned(), username.to_owned()))
                 .cloned());
         }
-        match Entry::new(service, username)
-            .map_err(|_| DesktopCredentialError::StoreUnavailable)?
-            .get_password()
-        {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(DesktopCredentialError::StoreUnavailable),
-        }
+        let vault_path = default_linux_vault_path()?;
+        router_get_raw(
+            &RealSecretServiceBackend,
+            &vault_path,
+            force_file_vault_enabled(),
+            service,
+            username,
+        )
     }
 
     pub(super) fn get(
@@ -2081,12 +2612,14 @@ mod platform_keyring {
                 .filter(|value| !value.trim().is_empty())
                 .cloned());
         }
-        let entry =
-            Entry::new(service, username).map_err(|_| DesktopCredentialError::StoreUnavailable)?;
-        Ok(entry
-            .get_password()
-            .ok()
-            .filter(|value| !value.trim().is_empty()))
+        let vault_path = default_linux_vault_path()?;
+        router_get(
+            &RealSecretServiceBackend,
+            &vault_path,
+            force_file_vault_enabled(),
+            service,
+            username,
+        )
     }
 
     pub(super) fn set(
@@ -2107,10 +2640,15 @@ mod platform_keyring {
             );
             return Ok(());
         }
-        Entry::new(service, username)
-            .map_err(|_| DesktopCredentialError::StoreUnavailable)?
-            .set_password(password)
-            .map_err(|_| DesktopCredentialError::StoreUnavailable)
+        let vault_path = default_linux_vault_path()?;
+        router_set(
+            &RealSecretServiceBackend,
+            &vault_path,
+            force_file_vault_enabled(),
+            service,
+            username,
+            password,
+        )
     }
 
     pub(super) fn delete(service: &str, username: &str) -> Result<bool, DesktopCredentialError> {
@@ -2125,9 +2663,14 @@ mod platform_keyring {
                 .remove(&(service.to_owned(), username.to_owned()))
                 .is_some());
         }
-        let entry =
-            Entry::new(service, username).map_err(|_| DesktopCredentialError::StoreUnavailable)?;
-        Ok(entry.delete_credential().is_ok())
+        let vault_path = default_linux_vault_path()?;
+        router_delete(
+            &RealSecretServiceBackend,
+            &vault_path,
+            force_file_vault_enabled(),
+            service,
+            username,
+        )
     }
 
     // The platform keyring keys entries by service and account already.
@@ -5468,5 +6011,281 @@ mod credential_presence_tests {
             insar_core::CredentialSource::Unavailable
         );
         assert!(unavailable_cdse.missing_fields.is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod linux_file_vault_tests {
+    use super::linux_file_vault::{
+        default_linux_vault_path, force_file_vault_enabled, key_path_for_vault,
+        parse_bool_env_flag, resolve_linux_vault_path_from_env, router_delete, router_get,
+        router_get_raw, router_set, vault_delete, vault_get_raw, vault_set,
+        LinuxSecretServiceBackend, SecretServiceResult, LINUX_FORCE_FILE_VAULT_ENV,
+        LINUX_VAULT_PATH_ENV,
+    };
+    use super::DesktopCredentialError;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    struct MockSecretService {
+        mode: MockMode,
+        entries: Mutex<BTreeMap<(String, String), String>>,
+        calls: AtomicUsize,
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockMode {
+        Healthy,
+        Unavailable,
+        Fatal,
+    }
+
+    impl MockSecretService {
+        fn new(mode: MockMode) -> Self {
+            Self {
+                mode,
+                entries: Mutex::new(BTreeMap::new()),
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl LinuxSecretServiceBackend for MockSecretService {
+        fn get_password(&self, service: &str, username: &str) -> SecretServiceResult<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.mode {
+                MockMode::Healthy => match self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get(&(service.to_owned(), username.to_owned()))
+                {
+                    Some(v) => SecretServiceResult::Ok(v.clone()),
+                    None => SecretServiceResult::NoEntry,
+                },
+                MockMode::Unavailable => SecretServiceResult::Unavailable,
+                MockMode::Fatal => SecretServiceResult::Fatal,
+            }
+        }
+
+        fn set_password(
+            &self,
+            service: &str,
+            username: &str,
+            password: &str,
+        ) -> SecretServiceResult<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.mode {
+                MockMode::Healthy => {
+                    self.entries.lock().unwrap().insert(
+                        (service.to_owned(), username.to_owned()),
+                        password.to_owned(),
+                    );
+                    SecretServiceResult::Ok(())
+                }
+                MockMode::Unavailable => SecretServiceResult::Unavailable,
+                MockMode::Fatal => SecretServiceResult::Fatal,
+            }
+        }
+
+        fn delete_credential(&self, service: &str, username: &str) -> SecretServiceResult<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.mode {
+                MockMode::Healthy => {
+                    if self
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .remove(&(service.to_owned(), username.to_owned()))
+                        .is_some()
+                    {
+                        SecretServiceResult::Ok(())
+                    } else {
+                        SecretServiceResult::NoEntry
+                    }
+                }
+                MockMode::Unavailable => SecretServiceResult::Unavailable,
+                MockMode::Fatal => SecretServiceResult::Fatal,
+            }
+        }
+    }
+
+    #[test]
+    fn linux_encrypted_vault_roundtrip_and_0600_permissions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join("v3").join("credentials-vault.v1.json");
+        let sample_value = "test-earthdata-fixture-value";
+
+        assert_eq!(
+            vault_get_raw(&vault_path, "eostage:earthdata", "token").unwrap(),
+            None
+        );
+        vault_set(&vault_path, "eostage:earthdata", "token", sample_value).unwrap();
+        assert_eq!(
+            vault_get_raw(&vault_path, "eostage:earthdata", "token").unwrap(),
+            Some(sample_value.to_owned())
+        );
+
+        let raw_disk = std::fs::read_to_string(&vault_path).expect("vault file on disk");
+        assert!(
+            !raw_disk.contains(sample_value),
+            "vault file must store AES-256-GCM ciphertext, never plaintext"
+        );
+        assert!(raw_disk.contains("\"aes-256-gcm\""));
+
+        let key_path = key_path_for_vault(&vault_path);
+        let vault_mode = std::fs::metadata(&vault_path).unwrap().permissions().mode() & 0o777;
+        let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(vault_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(vault_mode, 0o600);
+        assert_eq!(key_mode, 0o600);
+        assert_eq!(dir_mode, 0o700);
+
+        assert!(vault_delete(&vault_path, "eostage:earthdata", "token").unwrap());
+        assert!(!vault_delete(&vault_path, "eostage:earthdata", "token").unwrap());
+        assert_eq!(
+            vault_get_raw(&vault_path, "eostage:earthdata", "token").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_router_falls_back_to_encrypted_vault_when_secret_service_unavailable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join("credentials-vault.v1.json");
+        let unavailable = MockSecretService::new(MockMode::Unavailable);
+
+        router_set(
+            &unavailable,
+            &vault_path,
+            false,
+            "eostage:cdse",
+            "password",
+            "headless-pass-123",
+        )
+        .unwrap();
+        assert_eq!(
+            router_get(&unavailable, &vault_path, false, "eostage:cdse", "password").unwrap(),
+            Some("headless-pass-123".to_owned())
+        );
+
+        // When Secret Service later becomes healthy, read-through still sees the vault entry,
+        // and updating via Secret Service cleans the stale vault entry.
+        let healthy = MockSecretService::new(MockMode::Healthy);
+        assert_eq!(
+            router_get(&healthy, &vault_path, false, "eostage:cdse", "password").unwrap(),
+            Some("headless-pass-123".to_owned())
+        );
+        router_set(
+            &healthy,
+            &vault_path,
+            false,
+            "eostage:cdse",
+            "password",
+            "ss-pass-456",
+        )
+        .unwrap();
+        assert_eq!(
+            router_get(&healthy, &vault_path, false, "eostage:cdse", "password").unwrap(),
+            Some("ss-pass-456".to_owned())
+        );
+        assert_eq!(
+            vault_get_raw(&vault_path, "eostage:cdse", "password").unwrap(),
+            None
+        );
+        assert!(router_delete(&healthy, &vault_path, false, "eostage:cdse", "password").unwrap());
+        assert_eq!(
+            router_get(&healthy, &vault_path, false, "eostage:cdse", "password").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_router_propagates_fatal_errors_without_swallowing_and_honors_force_flag() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join("credentials-vault.v1.json");
+        let fatal = MockSecretService::new(MockMode::Fatal);
+
+        assert!(matches!(
+            router_get(&fatal, &vault_path, false, "eostage:usgs-m2m", "token"),
+            Err(DesktopCredentialError::StoreUnavailable)
+        ));
+        assert!(matches!(
+            router_get_raw(&fatal, &vault_path, false, "eostage:usgs-m2m", "token"),
+            Err(DesktopCredentialError::StoreUnavailable)
+        ));
+        assert!(matches!(
+            router_set(&fatal, &vault_path, false, "eostage:usgs-m2m", "token", "v"),
+            Err(DesktopCredentialError::StoreUnavailable)
+        ));
+        assert!(matches!(
+            router_delete(&fatal, &vault_path, false, "eostage:usgs-m2m", "token"),
+            Err(DesktopCredentialError::StoreUnavailable)
+        ));
+
+        // force_file_vault bypasses Secret Service entirely (zero backend calls).
+        let before = fatal.calls.load(Ordering::SeqCst);
+        router_set(
+            &fatal,
+            &vault_path,
+            true,
+            "eostage:usgs-m2m",
+            "token",
+            "forced-token",
+        )
+        .unwrap();
+        assert_eq!(
+            router_get(&fatal, &vault_path, true, "eostage:usgs-m2m", "token").unwrap(),
+            Some("forced-token".to_owned())
+        );
+        assert!(router_delete(&fatal, &vault_path, true, "eostage:usgs-m2m", "token").unwrap());
+        assert_eq!(fatal.calls.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn linux_vault_path_resolution_and_env_helpers_follow_xdg_precedence() {
+        let explicit = Path::new("/tmp/custom-vault.json");
+        let fake_home = Path::new("/tmp/eostage-test-home");
+        assert_eq!(
+            resolve_linux_vault_path_from_env(
+                Some(explicit),
+                Some(Path::new("/app")),
+                Some(Path::new("/local")),
+                Some(Path::new("/xdg")),
+                Some(fake_home),
+            )
+            .unwrap(),
+            explicit
+        );
+        assert_eq!(
+            resolve_linux_vault_path_from_env(
+                None,
+                None,
+                None,
+                Some(Path::new("/xdg")),
+                Some(fake_home),
+            )
+            .unwrap(),
+            Path::new("/xdg/EOStage/v3/credentials-vault.v1.json")
+        );
+        assert_eq!(
+            resolve_linux_vault_path_from_env(None, None, None, None, Some(fake_home)).unwrap(),
+            fake_home.join(".local/share/EOStage/v3/credentials-vault.v1.json")
+        );
+        assert!(parse_bool_env_flag(Some("1")));
+        assert!(parse_bool_env_flag(Some("true")));
+        assert!(!parse_bool_env_flag(Some("0")));
+        assert!(!parse_bool_env_flag(None));
+        assert_eq!(LINUX_VAULT_PATH_ENV, "EOSTAGE_LINUX_CREDENTIAL_VAULT_PATH");
+        assert_eq!(LINUX_FORCE_FILE_VAULT_ENV, "EOSTAGE_LINUX_FORCE_FILE_VAULT");
+        let _ = force_file_vault_enabled();
+        let _ = default_linux_vault_path();
     }
 }

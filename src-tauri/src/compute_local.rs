@@ -907,9 +907,39 @@ fn apply_compute_sanitized_env(
     ];
     for key in SAFE_KEYS {
         if let Some(val) = std::env::var_os(key) {
+            #[cfg(target_os = "linux")]
+            if *key == "PATH" {
+                if let Some(appdir) = std::env::var("APPDIR")
+                    .ok()
+                    .map(|v| v.trim().trim_end_matches('/').to_string())
+                    .filter(|v| !v.is_empty())
+                {
+                    let cleaned: Vec<String> = val
+                        .to_string_lossy()
+                        .split(':')
+                        .filter(|seg| {
+                            if seg.is_empty() {
+                                return false;
+                            }
+                            let norm = seg.trim_end_matches('/');
+                            !(norm == appdir
+                                || norm
+                                    .strip_prefix(&appdir)
+                                    .is_some_and(|rest| rest.starts_with('/')))
+                        })
+                        .map(str::to_string)
+                        .collect();
+                    if !cleaned.is_empty() {
+                        cmd.env("PATH", cleaned.join(":"));
+                    }
+                    continue;
+                }
+            }
             cmd.env(key, val);
         }
     }
+    #[cfg(target_os = "linux")]
+    crate::local_file_actions::scrub_linux_appimage_env(cmd);
     if let Some(prefix) = &env_info.env_prefix {
         if env_info.kind == "conda" || env_info.kind == "pixi" {
             cmd.env("CONDA_PREFIX", prefix);
@@ -1101,6 +1131,198 @@ fn find_bwrap_bin() -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn probe_bwrap_usable(bwrap: &Path) -> bool {
+    let true_bin = if Path::new("/usr/bin/true").is_file() {
+        "/usr/bin/true"
+    } else if Path::new("/bin/true").is_file() {
+        "/bin/true"
+    } else {
+        return false;
+    };
+    let output = Command::new(bwrap)
+        .args([
+            "--die-with-parent",
+            "--unshare-pid",
+            "--new-session",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind-try",
+            "/bin",
+            "/bin",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--",
+            true_bin,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output();
+    match output {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let reason = String::from_utf8_lossy(&out.stderr);
+            eprintln!(
+                "compute_local: bwrap probe failed (falling back to python_audit_hook_hardened): {}",
+                reason.trim()
+            );
+            false
+        }
+        Err(err) => {
+            eprintln!(
+                "compute_local: bwrap probe spawn error (falling back to python_audit_hook_hardened): {err}"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn find_usable_bwrap_bin() -> Option<PathBuf> {
+    static USABLE_BWRAP: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    USABLE_BWRAP
+        .get_or_init(|| {
+            let candidate = find_bwrap_bin()?;
+            if probe_bwrap_usable(&candidate) {
+                Some(candidate)
+            } else {
+                None
+            }
+        })
+        .clone()
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn build_bwrap_args(
+    env_info: &DetectedPythonEnv,
+    bootstrap_script: &str,
+    script_path: &Path,
+    scratch_dir: &Path,
+    read_only_mounts: &[PathBuf],
+    forbidden_paths: &[PathBuf],
+    network_policy: NetworkPolicy,
+    python_args: &[String],
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+
+    let mut args: Vec<OsString> = Vec::new();
+    if network_policy == NetworkPolicy::Deny {
+        args.push(OsString::from("--unshare-net"));
+    }
+    for fixed in [
+        "--die-with-parent",
+        "--unshare-pid",
+        "--new-session",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind-try",
+        "/bin",
+        "/bin",
+        "--ro-bind",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+        "--ro-bind-try",
+        "/etc/localtime",
+        "/etc/localtime",
+        "--ro-bind-try",
+        "/etc/ssl",
+        "/etc/ssl",
+        "--ro-bind-try",
+        "/etc/ca-certificates",
+        "/etc/ca-certificates",
+    ] {
+        args.push(OsString::from(fixed));
+    }
+    if network_policy != NetworkPolicy::Deny {
+        for net_etc in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
+            args.push(OsString::from("--ro-bind-try"));
+            args.push(OsString::from(net_etc));
+            args.push(OsString::from(net_etc));
+        }
+    }
+    for dev_tmp in ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"] {
+        args.push(OsString::from(dev_tmp));
+    }
+
+    let env_prefix_canon = env_info.env_prefix.as_deref().map(canonicalize_path_lossy);
+    if let Some(ref p) = env_prefix_canon {
+        args.push(OsString::from("--ro-bind-try"));
+        args.push(p.as_os_str().to_os_string());
+        args.push(p.as_os_str().to_os_string());
+    }
+    // If python_bin is a symlink into an external base interpreter (e.g. uv / pyenv / venv),
+    // bind its resolved prefix directory read-only so Python can locate its stdlib.
+    let py_canon = canonicalize_path_lossy(&env_info.python_bin);
+    if let Some(py_prefix) = py_canon.parent().and_then(Path::parent) {
+        let already_covered = py_prefix.starts_with("/usr")
+            || py_prefix.starts_with("/bin")
+            || env_prefix_canon
+                .as_ref()
+                .is_some_and(|ep| py_prefix.starts_with(ep));
+        if !already_covered && py_prefix != Path::new("/") {
+            args.push(OsString::from("--ro-bind-try"));
+            args.push(py_prefix.as_os_str().to_os_string());
+            args.push(py_prefix.as_os_str().to_os_string());
+        }
+    }
+
+    let scratch_canon = canonicalize_path_lossy(scratch_dir);
+    args.push(OsString::from("--bind"));
+    args.push(scratch_canon.as_os_str().to_os_string());
+    args.push(scratch_canon.as_os_str().to_os_string());
+
+    let script_canon = canonicalize_path_lossy(script_path);
+    args.push(OsString::from("--ro-bind"));
+    args.push(script_canon.as_os_str().to_os_string());
+    args.push(script_canon.as_os_str().to_os_string());
+
+    for mount in read_only_mounts {
+        let m = canonicalize_path_lossy(mount);
+        args.push(OsString::from("--ro-bind"));
+        args.push(m.as_os_str().to_os_string());
+        args.push(m.as_os_str().to_os_string());
+    }
+
+    // Mask any existing forbidden paths after read-only mounts so kernel mount namespace
+    // enforces forbidden_paths alongside the Python audit hook.
+    for forbidden in forbidden_paths {
+        let f = canonicalize_path_lossy(forbidden);
+        if f == Path::new("/") || !f.exists() {
+            continue;
+        }
+        if f.is_dir() {
+            args.push(OsString::from("--tmpfs"));
+            args.push(f.as_os_str().to_os_string());
+        } else {
+            args.push(OsString::from("--ro-bind"));
+            args.push(OsString::from("/dev/null"));
+            args.push(f.as_os_str().to_os_string());
+        }
+    }
+
+    args.push(OsString::from("--"));
+    args.push(env_info.python_bin.as_os_str().to_os_string());
+    args.push(OsString::from("-I"));
+    args.push(OsString::from("-s"));
+    args.push(OsString::from("-c"));
+    args.push(OsString::from(bootstrap_script));
+    for a in python_args {
+        args.push(OsString::from(a));
+    }
+    args
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_sandboxed_python_command(
     env_info: &DetectedPythonEnv,
@@ -1141,51 +1363,19 @@ fn build_sandboxed_python_command(
 
     #[cfg(target_os = "linux")]
     {
-        let _ = forbidden_paths;
-        if let Some(bwrap) = find_bwrap_bin() {
+        if let Some(bwrap) = find_usable_bwrap_bin() {
             let mut cmd = Command::new(bwrap);
-            if network_policy == NetworkPolicy::Deny {
-                cmd.arg("--unshare-net");
-            }
-            cmd.args([
-                "--die-with-parent",
-                "--unshare-pid",
-                "--new-session",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--ro-bind",
-                "/lib",
-                "/lib",
-                "--ro-bind-try",
-                "/lib64",
-                "/lib64",
-                "--ro-bind-try",
-                "/etc/localtime",
-                "/etc/localtime",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-            ]);
-            if let Some(prefix) = &env_info.env_prefix {
-                let p = canonicalize_path_lossy(prefix);
-                cmd.arg("--ro-bind-try").arg(&p).arg(&p);
-            }
-            let scratch_canon = canonicalize_path_lossy(scratch_dir);
-            cmd.arg("--bind").arg(&scratch_canon).arg(&scratch_canon);
-            let script_canon = canonicalize_path_lossy(script_path);
-            cmd.arg("--ro-bind").arg(&script_canon).arg(&script_canon);
-            for mount in read_only_mounts {
-                let m = canonicalize_path_lossy(mount);
-                cmd.arg("--ro-bind").arg(&m).arg(&m);
-            }
-            cmd.arg("--")
-                .arg(&env_info.python_bin)
-                .args(["-I", "-s", "-c", bootstrap_script]);
-            for a in python_args {
-                cmd.arg(a);
-            }
+            let bwrap_args = build_bwrap_args(
+                env_info,
+                bootstrap_script,
+                script_path,
+                scratch_dir,
+                read_only_mounts,
+                forbidden_paths,
+                network_policy,
+                python_args,
+            );
+            cmd.args(bwrap_args);
             return Ok((cmd, "linux_bwrap_plus_audit_hook"));
         }
     }
@@ -3736,5 +3926,97 @@ conda_env = "insar-mintpy"
             strip_windows_verbatim_disk_prefix_path(PathBuf::from(r"\\.\PhysicalDrive0")),
             PathBuf::from(r"\\.\PhysicalDrive0")
         );
+    }
+
+    #[test]
+    fn build_bwrap_args_includes_tmpfs_bin_ssl_network_etc_and_masks_forbidden_paths() {
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-bwrap-args-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let scratch = tmp.join("scratch");
+        let ro_mount = tmp.join("data");
+        let forbidden_dir = ro_mount.join("secret_dir");
+        let forbidden_file = ro_mount.join("secret.key");
+        let script = tmp.join("run.py");
+        let env_prefix = tmp.join("venv");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&forbidden_dir).unwrap();
+        fs::create_dir_all(env_prefix.join("bin")).unwrap();
+        fs::write(&forbidden_file, b"secret").unwrap();
+        fs::write(&script, b"print('ok')").unwrap();
+        let py_bin = env_prefix.join("bin/python3");
+        fs::write(&py_bin, b"#!/bin/sh\n").unwrap();
+
+        let env_info = DetectedPythonEnv {
+            kind: "venv".to_string(),
+            name: "test-venv".to_string(),
+            python_bin: py_bin,
+            env_prefix: Some(env_prefix),
+            python_version: "3.11.0".to_string(),
+            key_packages: BTreeMap::new(),
+        };
+
+        let deny_args: Vec<String> = build_bwrap_args(
+            &env_info,
+            "pass",
+            &script,
+            &scratch,
+            std::slice::from_ref(&ro_mount),
+            &[forbidden_dir.clone(), forbidden_file.clone()],
+            NetworkPolicy::Deny,
+            &["--arg1".to_string()],
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+
+        assert!(deny_args.contains(&"--unshare-net".to_string()));
+        assert!(deny_args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]));
+        assert!(deny_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind-try", "/bin", "/bin"]));
+        assert!(deny_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind-try", "/etc/ssl", "/etc/ssl"]));
+        assert!(!deny_args.contains(&"/etc/resolv.conf".to_string()));
+
+        let f_dir_canon = canonicalize_path_lossy(&forbidden_dir)
+            .to_string_lossy()
+            .into_owned();
+        let f_file_canon = canonicalize_path_lossy(&forbidden_file)
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            deny_args
+                .windows(2)
+                .any(|w| w == ["--tmpfs", f_dir_canon.as_str()]),
+            "forbidden directory must be masked with --tmpfs: {deny_args:?}"
+        );
+        assert!(
+            deny_args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", f_file_canon.as_str()]),
+            "forbidden file must be masked with /dev/null: {deny_args:?}"
+        );
+
+        let net_args: Vec<String> = build_bwrap_args(
+            &env_info,
+            "pass",
+            &script,
+            &scratch,
+            &[ro_mount],
+            &[],
+            NetworkPolicy::AllowLocalhost,
+            &[],
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert!(!net_args.contains(&"--unshare-net".to_string()));
+        assert!(net_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"]));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

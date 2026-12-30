@@ -1048,9 +1048,39 @@ pub(crate) fn apply_sanitized_subprocess_env(cmd: &mut Command, executable: Opti
     ];
     for key in SAFE_KEYS {
         if let Some(val) = std::env::var_os(key) {
+            #[cfg(target_os = "linux")]
+            if *key == "PATH" {
+                if let Some(appdir) = std::env::var("APPDIR")
+                    .ok()
+                    .map(|v| v.trim().trim_end_matches('/').to_string())
+                    .filter(|v| !v.is_empty())
+                {
+                    let cleaned: Vec<String> = val
+                        .to_string_lossy()
+                        .split(':')
+                        .filter(|seg| {
+                            if seg.is_empty() {
+                                return false;
+                            }
+                            let norm = seg.trim_end_matches('/');
+                            !(norm == appdir
+                                || norm
+                                    .strip_prefix(&appdir)
+                                    .is_some_and(|rest| rest.starts_with('/')))
+                        })
+                        .map(str::to_string)
+                        .collect();
+                    if !cleaned.is_empty() {
+                        cmd.env("PATH", cleaned.join(":"));
+                    }
+                    continue;
+                }
+            }
             cmd.env(key, val);
         }
     }
+    #[cfg(target_os = "linux")]
+    crate::local_file_actions::scrub_linux_appimage_env(cmd);
     #[cfg(windows)]
     if let Some(exe) = executable {
         if let Some(parent) = exe.parent() {
@@ -2026,6 +2056,18 @@ pub(crate) fn discover_conda_environments(
         for abs in [
             "/opt/homebrew/Caskroom/miniforge/base",
             "/opt/homebrew/Caskroom/miniconda/base",
+            "/opt/anaconda3",
+        ] {
+            standard_roots.push(PathBuf::from(abs));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for abs in [
+            "/opt/conda",
+            "/opt/miniforge3",
+            "/opt/mambaforge",
+            "/opt/miniconda3",
             "/opt/anaconda3",
         ] {
             standard_roots.push(PathBuf::from(abs));

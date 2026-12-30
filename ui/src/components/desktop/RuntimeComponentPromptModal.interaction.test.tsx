@@ -292,3 +292,62 @@ test("RuntimeComponentPromptModal allows cancelling in-flight install via Cancel
   assert.equal(closedCount, 1);
   assert.deepEqual(cancelledIds, ["native-gis-runtime", "native-gis-runtime"]);
 });
+
+test("RuntimeComponentPromptModal disables install and shows platform notice on Linux when native-gis-runtime lacks linux-x86_64 package", async () => {
+  let installCalls = 0;
+  const linuxOnlyUnsupportedRegistry = {
+    ...sampleRegistry,
+    entries: [
+      {
+        id: "native-gis-runtime",
+        name: "Native GIS",
+        kind: "component" as const,
+        version: "1.0.0",
+        description: "GDAL/PROJ",
+        package: "https://example.invalid/macos.zip",
+        sha256: "a".repeat(64),
+        size: 14_025_059,
+        install_root: "runtime/gis",
+        platforms: ["macos-aarch64", "windows-x86_64"],
+        platform_packages: {
+          "macos-aarch64": {
+            package: "https://example.invalid/macos.zip",
+            sha256: "a".repeat(64),
+            size: 14_025_059,
+          },
+        },
+      },
+    ],
+  };
+
+  const view = render(
+    <I18nProvider>
+      <RuntimeComponentPromptModal
+        open={true}
+        missingComponents={["native-gis-runtime"]}
+        reason="local_dem_convert"
+        onOpenRuntimeSettings={() => {}}
+        onClose={() => {}}
+        fetchRegistryOverride={async () => linuxOnlyUnsupportedRegistry}
+        getRuntimeComponentsOverride={async () => ({
+          ...sampleRuntime,
+          host_platform: "linux-x86_64",
+        })}
+        installRuntimeComponentOverride={async () => {
+          installCalls += 1;
+          throw new Error("must not download macOS package on Linux");
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    const notice = view.queryByTestId("runtime-prompt-platform-unavailable");
+    assert.ok(notice !== null && (notice.textContent || "").includes("linux-x86_64"));
+  });
+
+  const installBtn = view.getByTestId("runtime-prompt-install-btn") as HTMLButtonElement;
+  assert.equal(installBtn.disabled, true);
+  fireEvent.click(installBtn);
+  assert.equal(installCalls, 0);
+});

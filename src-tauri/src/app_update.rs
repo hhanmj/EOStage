@@ -4468,6 +4468,35 @@ fn check_latest_release_multi_channel(
     )
 }
 
+/// Decides whether a Channel 2 (GitCode mirror) discovery result should be
+/// returned immediately instead of falling through to Channel 3 (GitHub API).
+///
+/// On platforms with an official in-app installer (`windows/x86_64`,
+/// `macos/aarch64`), an `update_available` result MUST carry a verified
+/// installer record (`has_verified_record == true`). On release-page-only
+/// platforms such as Linux `x86_64` (where `expected_official_asset_name` is
+/// `None` and `install_strategy == "open_release_page"`), a signed manifest
+/// verified cleanly with `rec == None`, so returning immediately prevents
+/// silently discarding the valid GitCode result when GitHub is unreachable.
+fn should_accept_channel2_update_result(
+    res: &AppUpdateCheckResult,
+    has_verified_record: bool,
+    host_os: &str,
+    host_arch: &str,
+) -> bool {
+    if res.status == "offline_error" {
+        return false;
+    }
+    if !res.has_update || has_verified_record {
+        return true;
+    }
+    res.install_strategy == "open_release_page"
+        && res
+            .latest_version
+            .as_deref()
+            .is_some_and(|tag| expected_official_asset_name(tag, host_os, host_arch).is_none())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_latest_release_multi_channel_with_keys(
     application: &AgentApplication,
@@ -4565,7 +4594,12 @@ fn check_latest_release_multi_channel_with_keys(
         {
             return (res, None);
         }
-        if res.status != "offline_error" && (!res.has_update || rec.is_some()) {
+        if should_accept_channel2_update_result(
+            &res,
+            rec.is_some(),
+            current_host_os_tag(),
+            std::env::consts::ARCH,
+        ) {
             return (res, rec);
         }
     }
@@ -15009,5 +15043,60 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             assert_eq!(switch_ev.mirror.as_deref(), Some("github"));
             assert_eq!(switch_ev.switch_reason.as_deref(), Some("timeout"));
         }
+    }
+
+    #[test]
+    fn channel2_accepts_release_page_update_on_linux_without_verified_installer_record() {
+        let make_res =
+            |status: &str, has_update: bool, install_strategy: &str| AppUpdateCheckResult {
+                current_version: "0.2.0".to_owned(),
+                latest_version: Some("v0.2.1".to_owned()),
+                has_update,
+                release_url: Some(
+                    "https://gitcode.com/hhanmj/EOStage/releases/tag/v0.2.1".to_owned(),
+                ),
+                github_release_url: None,
+                gitcode_release_url: Some(
+                    "https://gitcode.com/hhanmj/EOStage/releases/tag/v0.2.1".to_owned(),
+                ),
+                release_notes: None,
+                published_at: None,
+                installer_asset_name: None,
+                installer_download_url: None,
+                github_download_url: None,
+                gitcode_download_url: None,
+                installer_sha256: None,
+                installer_size_bytes: None,
+                install_strategy: install_strategy.to_owned(),
+                checked_at: "2026-12-30T00:00:00Z".to_owned(),
+                status: status.to_owned(),
+                message_zh: String::new(),
+            };
+
+        let linux_update = make_res("update_available", true, "open_release_page");
+        assert!(
+            should_accept_channel2_update_result(&linux_update, false, "linux", "x86_64"),
+            "Linux release-page-only host must accept Channel 2 signed update_available with rec=None"
+        );
+        // Platforms with official in-app installers still require rec=Some to return early.
+        assert!(
+            !should_accept_channel2_update_result(&linux_update, false, "windows", "x86_64"),
+            "Windows x86_64 without verified record must fall through to Channel 3"
+        );
+        assert!(
+            !should_accept_channel2_update_result(&linux_update, false, "macos", "aarch64"),
+            "macOS aarch64 without verified record must fall through to Channel 3"
+        );
+        assert!(should_accept_channel2_update_result(
+            &linux_update,
+            true,
+            "windows",
+            "x86_64"
+        ));
+
+        let offline = make_res("offline_error", false, "open_release_page");
+        assert!(!should_accept_channel2_update_result(
+            &offline, false, "linux", "x86_64"
+        ));
     }
 }

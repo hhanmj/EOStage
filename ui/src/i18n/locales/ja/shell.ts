@@ -522,6 +522,7 @@ export const shell: Messages["shell"] = {
     noNotifications: "新しい通知はありません",
     unread: "未読",
     windowControls: "ウィンドウ操作（Windows ネイティブ）",
+    desktopWindowControls: "ウィンドウ操作",
     macosWindowControls: "ウィンドウ操作",
     minimize: "最小化",
     maximizeRestore: "最大化 / 元に戻す",
@@ -1028,6 +1029,7 @@ export const shell: Messages["shell"] = {
     cancellingBtn: "キャンセル中…",
     cancelledNotice: "コンポーネントの導入をキャンセルしました。いつでも再試行するか、生 GeoTIFF のみダウンロードできます。",
     errorNoRegistryEntry: "コンポーネント {id} の導入パッケージが見つかりませんでした。「ランタイムとツール」からミラー変更またはローカル導入をお試しください。",
+    platformUnavailableNotice: "{name} の {platform} 向け公式プリビルドパッケージはまだ提供されていません。「ランタイムとツール」から詳細を確認するかローカルアーカイブを導入してください。",
     errorInstallFailed: "コンポーネントの導入に失敗しました。ネットワーク接続またはミラー設定を確認して再試行してください。",
     componentNames: {
       nativeGis: "Native GIS エンジン",
