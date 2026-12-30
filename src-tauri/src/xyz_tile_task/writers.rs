@@ -1097,6 +1097,20 @@ fn fetch_overlay_bytes_for_tile(
     let (Some(ov_layer), Some(ov_key)) = (overlay_layer_opt, spec.overlay_source.as_ref()) else {
         return Ok(None);
     };
+    if ov_layer == crate::xyz_tile_task::tile_cache::TILE_LAYER_RECTIFIED_OVERLAY {
+        if let Some((ov_bytes, _)) = cache.get_ok_tile(z, x, y, ov_layer)? {
+            let identity = crate::xyz_tile_task::overlay::OverlayTileMapping {
+                ov_z: z,
+                ov_x: x,
+                ov_y: y,
+                sub_x: 0,
+                sub_y: 0,
+                zoom_diff: 0,
+            };
+            return Ok(Some((ov_bytes, identity)));
+        }
+        return Ok(None);
+    }
     let mapping = crate::xyz_tile_task::overlay::map_base_tile_to_overlay(ov_key, z, x, y);
     if let Some((ov_bytes, _)) =
         cache.get_ok_tile(mapping.ov_z, mapping.ov_x, mapping.ov_y, ov_layer)?
@@ -2179,18 +2193,30 @@ fn export_gdal_ondisk_from_cache(
                 return Err(format!("{code}: {err}"));
             }
         };
+        if control.is_cancelled() {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Ok(FinalizeOutcome::Cancelled);
+        }
+        if control.is_paused() {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Ok(FinalizeOutcome::Paused);
+        }
+
         tracker.set_stage_progress(TileDownloadPhase::Packaging, 1, 1, None);
         tracker.set_stage_progress(TileDownloadPhase::Finalizing, 0, 1, None);
 
-        let promote_res = promote_staged_gdal_deliverables(
+        let (actual_path, bytes) = match publish_staged_gdal_deliverables_if_active(
+            control,
             spec.export_format,
             &stage_dir,
             &dest_path,
             Some(&stitch_meta),
             &spec.output_crs,
-        );
-        let _ = fs::remove_dir_all(&stage_dir);
-        let (actual_path, bytes) = promote_res?;
+        )? {
+            FinalizeOutcome::Completed(pair) => pair,
+            FinalizeOutcome::Paused => return Ok(FinalizeOutcome::Paused),
+            FinalizeOutcome::Cancelled => return Ok(FinalizeOutcome::Cancelled),
+        };
 
         total_bytes_written = total_bytes_written.saturating_add(bytes);
         final_primary_path = actual_path;
@@ -2202,6 +2228,37 @@ fn export_gdal_ondisk_from_cache(
         bytes_written: total_bytes_written,
         tile_count: total_tiles_written,
     }))
+}
+
+/// Recheck `control` immediately before publishing staged GDAL deliverables so
+/// a Pause or Cancel signal that arrived during the blocking GDAL stitch cleans
+/// up `stage_dir`, skips writing any deliverables into `output_dir`, and
+/// returns the matching `Paused` / `Cancelled` outcome.
+pub(crate) fn publish_staged_gdal_deliverables_if_active(
+    control: &XyzTileControl,
+    export_format: XyzExportFormat,
+    stage_dir: &Path,
+    dest_path: &Path,
+    stitch_meta: Option<&serde_json::Value>,
+    fallback_crs: &str,
+) -> Result<FinalizeOutcome<(PathBuf, u64)>, String> {
+    if control.is_cancelled() {
+        let _ = fs::remove_dir_all(stage_dir);
+        return Ok(FinalizeOutcome::Cancelled);
+    }
+    if control.is_paused() {
+        let _ = fs::remove_dir_all(stage_dir);
+        return Ok(FinalizeOutcome::Paused);
+    }
+    let res = promote_staged_gdal_deliverables(
+        export_format,
+        stage_dir,
+        dest_path,
+        stitch_meta,
+        fallback_crs,
+    );
+    let _ = fs::remove_dir_all(stage_dir);
+    res.map(FinalizeOutcome::Completed)
 }
 
 fn xml_escape_attr_or_text(raw: &str) -> String {

@@ -3492,23 +3492,9 @@ fn slice2_overlay_porter_duff_compositing_end_to_end() {
     });
 
     // Guard overlay template override cleanly for this test.
-    let _ov_guard = {
-        let mut g = crate::geodata_tools::TEST_OVERLAY_URL_TEMPLATE_OVERRIDE
-            .lock()
-            .unwrap();
-        *g = Some(format!(
-            "http://{addr}/overlay/{{overlay}}/{{z}}/{{x}}/{{y}}.png"
-        ));
-        struct ResetGuard;
-        impl Drop for ResetGuard {
-            fn drop(&mut self) {
-                if let Ok(mut g) = crate::geodata_tools::TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock() {
-                    *g = None;
-                }
-            }
-        }
-        ResetGuard
-    };
+    let _ov_guard = lock_overlay_template_override(format!(
+        "http://{addr}/overlay/{{overlay}}/{{z}}/{{x}}/{{y}}.png"
+    ));
 
     let dir = unique_temp_dir("slice2_overlay_composite");
     let app_dir = dir.join("app");
@@ -4323,23 +4309,9 @@ fn telemetry_bounds_for_rectified_gcj02_planning_and_overlay_repair_stage_progre
         }
     });
 
-    let _ov_guard = {
-        let mut g = crate::geodata_tools::TEST_OVERLAY_URL_TEMPLATE_OVERRIDE
-            .lock()
-            .unwrap();
-        *g = Some(format!(
-            "http://{addr}/overlay/{{overlay}}/{{z}}/{{x}}/{{y}}.png"
-        ));
-        struct ResetGuard;
-        impl Drop for ResetGuard {
-            fn drop(&mut self) {
-                if let Ok(mut g) = crate::geodata_tools::TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock() {
-                    *g = None;
-                }
-            }
-        }
-        ResetGuard
-    };
+    let _ov_guard = lock_overlay_template_override(format!(
+        "http://{addr}/overlay/{{overlay}}/{{z}}/{{x}}/{{y}}.png"
+    ));
 
     let spec = XyzTileTaskSpec {
         source_key: "custom_xyz".to_owned(),
@@ -4411,5 +4383,516 @@ fn telemetry_bounds_for_rectified_gcj02_planning_and_overlay_repair_stage_progre
 
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+struct OverlayTemplateOverrideGuard {
+    _serial_guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for OverlayTemplateOverrideGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = crate::geodata_tools::TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock() {
+            *g = None;
+        }
+    }
+}
+
+fn lock_overlay_template_override(template: String) -> OverlayTemplateOverrideGuard {
+    static SERIAL: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    let serial_guard = match SERIAL.get_or_init(|| Mutex::new(())).lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Ok(mut g) = crate::geodata_tools::TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock() {
+        *g = Some(template);
+    }
+    OverlayTemplateOverrideGuard {
+        _serial_guard: serial_guard,
+    }
+}
+
+#[test]
+fn agent_xyz_tile_spec_preserves_requested_output_crs() {
+    use crate::xyz_tile_task::spec::try_build_agent_xyz_tile_spec;
+
+    let dir = unique_temp_dir("agent_output_crs_preserved");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let make_req = |crs_opt: Option<&str>| -> crate::geodata_tools::OpenGeodataQueryRequest {
+        let mut obj = serde_json::json!({
+            "dataset": "xyz_satellite_tiles",
+            "keyword": "arcgis_satellite:15:mosaic:gtiff",
+            "bbox": [116.38, 39.90, 116.40, 39.92],
+            "output_path": out_dir.to_string_lossy(),
+            "tool_name": "download"
+        });
+        if let Some(crs) = crs_opt {
+            obj["output_crs"] = serde_json::Value::String(crs.to_owned());
+        }
+        serde_json::from_value(obj).expect("valid OpenGeodataQueryRequest")
+    };
+
+    let req_4326 = make_req(Some("EPSG:4326"));
+    let spec_4326 = try_build_agent_xyz_tile_spec(&req_4326)
+        .expect("gtiff agent download should route to async engine")
+        .expect("valid spec");
+    assert_eq!(spec_4326.output_crs.as_deref(), Some("EPSG:4326"));
+    let resolved_4326 = spec_4326
+        .validate_and_resolve()
+        .expect("resolve EPSG:4326 spec");
+    assert_eq!(resolved_4326.output_crs, "EPSG:4326");
+    assert!(resolved_4326.requires_native_gis);
+
+    let req_default = make_req(None);
+    let resolved_default = try_build_agent_xyz_tile_spec(&req_default)
+        .expect("default agent download")
+        .expect("valid default spec")
+        .validate_and_resolve()
+        .expect("resolve default EPSG:3857 spec");
+    assert_eq!(resolved_default.output_crs, "EPSG:3857");
+    assert!(!resolved_default.requires_native_gis);
+    assert_ne!(
+        resolved_4326.resume_fingerprint,
+        resolved_default.resume_fingerprint
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overlay_datum_alignment_shifts_gcj02_overlay_inside_china_and_is_identity_outside_china() {
+    use crate::xyz_tile_task::overlay::{
+        overlay_needs_datum_alignment, plan_datum_aligned_overlay_tiles,
+        warp_overlay_tiles_for_base_tile_rgba,
+    };
+    use crate::xyz_tile_task::telemetry::TileProgressTracker;
+    use crate::xyz_tile_task::worker::{run_tile_download_pipeline, WorkerRunOutcome};
+
+    assert!(overlay_needs_datum_alignment(false, false, "gaode_labels"));
+    assert!(overlay_needs_datum_alignment(true, false, "tianditu_cva"));
+    assert!(!overlay_needs_datum_alignment(false, false, "esri_labels"));
+    assert!(!overlay_needs_datum_alignment(true, true, "gaode_labels"));
+
+    // 1) Outside China (London, Z14): single overlay tile planned & bit-exact identity warp.
+    let (lon_x, lon_x2, lon_y, lon_y2) =
+        crate::xyz_tile_task::cursor::zoom_tile_range([-0.125, 51.505, -0.124, 51.506], 14);
+    assert_eq!(lon_x, lon_x2);
+    assert_eq!(lon_y, lon_y2);
+    let london_planned = plan_datum_aligned_overlay_tiles("gaode_labels", false, 14, lon_x, lon_y);
+    assert_eq!(london_planned, vec![(14, lon_x, lon_y)]);
+
+    let mut pattern_rgba = vec![0u8; 256 * 256 * 4];
+    for py in 0..256 {
+        for px in 0..256 {
+            let off = (py * 256 + px) * 4;
+            pattern_rgba[off] = (px & 0xFF) as u8;
+            pattern_rgba[off + 1] = (py & 0xFF) as u8;
+            pattern_rgba[off + 2] = 200;
+            pattern_rgba[off + 3] = 255;
+        }
+    }
+    let pattern_arc = Arc::new(pattern_rgba.clone());
+    let london_warped = warp_overlay_tiles_for_base_tile_rgba(
+        "gaode_labels",
+        false,
+        14,
+        lon_x,
+        lon_y,
+        |z, x, y| {
+            if (z, x, y) == (14, lon_x, lon_y) {
+                Some(Arc::clone(&pattern_arc))
+            } else {
+                None
+            }
+        },
+    )
+    .expect("warp london")
+    .expect("opaque output");
+    assert_eq!(
+        london_warped, pattern_rgba,
+        "outside China overlay datum alignment must be bit-exact identity"
+    );
+
+    // 2) Inside China (Beijing, Z14): WGS-84 base + GCJ-02 gaode_labels overlay.
+    // Pick a tiny bbox strictly inside one Z14 tile in Beijing.
+    let bj_bbox = [116.394, 39.915, 116.395, 39.916];
+    let (bj_x, bj_x2, bj_y, bj_y2) = crate::xyz_tile_task::cursor::zoom_tile_range(bj_bbox, 14);
+    assert_eq!(bj_x, bj_x2);
+    assert_eq!(bj_y, bj_y2);
+
+    let bj_planned = plan_datum_aligned_overlay_tiles("gaode_labels", false, 14, bj_x, bj_y);
+    assert!(
+        bj_planned.len() >= 2,
+        "Beijing Z14 tile must plan shifted neighboring GCJ-02 overlay tile(s): {bj_planned:?}"
+    );
+    assert!(
+        bj_planned
+            .iter()
+            .any(|&(_, ox, oy)| ox != bj_x || oy != bj_y),
+        "planned Beijing overlay tiles must include at least one shifted neighbor: {bj_planned:?}"
+    );
+
+    // End-to-end pipeline test: base tile is solid red (255, 0, 0, 255).
+    // Overlay tile (14, bj_x, bj_y) is solid GREEN (0, 255, 0, 255);
+    // neighboring overlay tiles are solid BLUE (0, 0, 255, 255).
+    // Because GCJ-02 shifts Beijing east into (bj_x + 1), the right side of the
+    // output PNG MUST sample BLUE from the shifted neighbor (unlike naive paste
+    // which would paint the entire tile GREEN!).
+    let base_red = Arc::new(make_solid_256_png(255, 0, 0, 255));
+    let ov_green = Arc::new(make_solid_256_png(0, 255, 0, 255));
+    let ov_blue = Arc::new(make_solid_256_png(0, 0, 255, 255));
+    let requested_ov_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind datum mock");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop);
+    let base_ref = Arc::clone(&base_red);
+    let green_ref = Arc::clone(&ov_green);
+    let blue_ref = Arc::clone(&ov_blue);
+    let ov_paths_ref = Arc::clone(&requested_ov_paths);
+    let exact_ov_suffix = format!("/14/{bj_x}/{bj_y}.png");
+    let exact_ov_suffix_srv = exact_ov_suffix.clone();
+
+    let srv = thread::spawn(move || {
+        while !stop_ref.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let payload = if path.starts_with("/overlay/") {
+                        ov_paths_ref.lock().unwrap().push(path.clone());
+                        if path.ends_with(&exact_ov_suffix_srv) {
+                            &green_ref
+                        } else {
+                            &blue_ref
+                        }
+                    } else {
+                        &base_ref
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(payload);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let _ov_guard = lock_overlay_template_override(format!(
+        "http://{addr}/overlay/{{overlay}}/{{z}}/{{x}}/{{y}}.png"
+    ));
+
+    let dir = unique_temp_dir("overlay_datum_align_e2e");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        custom_url_template: Some(format!("http://{addr}/base/{{z}}/{{x}}/{{y}}.png")),
+        bbox: bj_bbox,
+        zoom_levels: vec![14],
+        export_format: XyzExportFormat::Png,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("beijing_datum_aligned".to_owned()),
+        overlay_source: Some("gaode_labels".to_owned()),
+        coord_sys_override: Some("wgs84".to_owned()),
+        max_qps: Some(128.0),
+        concurrency: Some(2),
+        allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
+    };
+    let resolved = spec.validate_and_resolve().expect("resolve spec");
+    assert!(!resolved.is_gcj02);
+    assert!(!resolved.requires_native_gis);
+
+    let outcome = run_tile_download_pipeline(
+        &resolved,
+        &app_dir,
+        Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new()),
+        Arc::new(TileProgressTracker::new(
+            "t-datum".to_owned(),
+            "i-datum".to_owned(),
+            1,
+            4096,
+            None,
+            None,
+        )),
+        0,
+    );
+    let summary = match outcome {
+        WorkerRunOutcome::Completed(s) => s,
+        other => panic!("expected Completed for datum-aligned overlay export, got {other:?}"),
+    };
+
+    let fetched_ov = requested_ov_paths.lock().unwrap().clone();
+    assert!(
+        fetched_ov.iter().any(|p| !p.ends_with(&exact_ov_suffix)),
+        "WGS-84 Beijing base + GCJ-02 overlay must fetch shifted neighbor overlay tile(s): {fetched_ov:?}"
+    );
+
+    let png_bytes = fs::read(&summary.output_path).expect("read aligned png");
+    let (w, h, rgba) = insar_gis::decode_tile_image_to_rgba(&png_bytes).expect("decode png");
+    assert_eq!((w, h), (256, 256));
+    // Left-middle pixel (x=10, y=128) maps inside (bj_x, bj_y) -> GREEN;
+    // Right-middle pixel (x=245, y=128) shifts east into (bj_x + 1, bj_y) -> BLUE!
+    let left_off = (128 * 256 + 10) * 4;
+    let right_off = (128 * 256 + 245) * 4;
+    assert!(
+        rgba[left_off + 1] > 200 && rgba[left_off + 2] < 30,
+        "expected left side from primary GCJ-02 tile (green), got {:?}",
+        &rgba[left_off..left_off + 4]
+    );
+    assert!(
+        rgba[right_off + 2] > 200 && rgba[right_off + 1] < 30,
+        "expected right side shifted into eastern GCJ-02 neighbor tile (blue), got {:?}",
+        &rgba[right_off..right_off + 4]
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hard_failed_overlay_tile_triggers_incomplete_tiles_and_preserves_cache() {
+    use crate::xyz_tile_task::telemetry::TileProgressTracker;
+    use crate::xyz_tile_task::tile_cache::{TileCacheDb, TILE_LAYER_BASE, TILE_LAYER_OVERLAY};
+    use crate::xyz_tile_task::worker::{run_tile_download_pipeline, WorkerRunOutcome};
+
+    let base_png = Arc::new(make_solid_256_png(120, 140, 160, 255));
+    let overlay_status = Arc::new(std::sync::atomic::AtomicU16::new(503));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ov-fail mock");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop);
+    let base_ref = Arc::clone(&base_png);
+    let ov_status_ref = Arc::clone(&overlay_status);
+
+    let srv = thread::spawn(move || {
+        while !stop_ref.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    if path.starts_with("/overlay/") {
+                        let code = ov_status_ref.load(Ordering::Acquire);
+                        let resp = if code == 404 {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else {
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        };
+                        let _ = s.write_all(resp.as_bytes());
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            base_ref.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&base_ref);
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let _ov_guard = lock_overlay_template_override(format!(
+        "http://{addr}/overlay/{{overlay}}/{{z}}/{{x}}/{{y}}.png"
+    ));
+
+    let dir = unique_temp_dir("hard_failed_overlay_incomplete");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    // 1) Hard 503 overlay failure under allow_missing_tiles=false MUST fail with
+    // XYZ_INCOMPLETE_TILES and preserve tiles.sqlite.
+    let spec_503 = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        custom_url_template: Some(format!("http://{addr}/base/{{z}}/{{x}}/{{y}}.png")),
+        bbox: [0.0, 0.0, 1.0, 1.0],
+        zoom_levels: vec![0],
+        export_format: XyzExportFormat::Png,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("ov_hard_fail".to_owned()),
+        overlay_source: Some("esri_labels".to_owned()),
+        allow_missing_tiles: false,
+        max_qps: Some(128.0),
+        concurrency: Some(1),
+        allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
+    };
+    let resolved_503 = spec_503.validate_and_resolve().expect("resolve");
+    let outcome_503 = run_tile_download_pipeline(
+        &resolved_503,
+        &app_dir,
+        Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new()),
+        Arc::new(TileProgressTracker::new(
+            "t-ov-fail".to_owned(),
+            "i-ov-fail".to_owned(),
+            1,
+            4096,
+            None,
+            None,
+        )),
+        0,
+    );
+    match outcome_503 {
+        WorkerRunOutcome::Failed(reason) => {
+            assert!(
+                reason.contains("XYZ_INCOMPLETE_TILES") && reason.contains("overlay"),
+                "expected XYZ_INCOMPLETE_TILES mentioning overlay, got: {reason}"
+            );
+        }
+        other => panic!("expected Failed(XYZ_INCOMPLETE_TILES), got {other:?}"),
+    }
+    assert!(
+        !resolved_503.output_path.exists(),
+        "output file must not be published when requested overlay hard-fails"
+    );
+    assert!(
+        TileCacheDb::db_path_in(&resolved_503.tile_cache_dir).is_file(),
+        "tiles.sqlite must be preserved for repair when overlay hard-fails"
+    );
+    {
+        let mut cache = TileCacheDb::open_or_resume(
+            &resolved_503.tile_cache_dir,
+            &resolved_503.resume_fingerprint,
+            true,
+        )
+        .expect("reopen cache");
+        let (base_ok, base_fail, _) = cache.count_by_status(TILE_LAYER_BASE).expect("base counts");
+        let (ov_ok, ov_fail, _) = cache
+            .count_by_status(TILE_LAYER_OVERLAY)
+            .expect("ov counts");
+        assert_eq!((base_ok, base_fail), (1, 0));
+        assert_eq!((ov_ok, ov_fail), (0, 1));
+        cache.close_preserving_files();
+    }
+
+    // 2) Sparse 404 overlay miss (status=3) is NOT a hard failure and completes cleanly.
+    overlay_status.store(404, Ordering::Release);
+    let spec_404 = XyzTileTaskSpec {
+        output_name: Some("ov_sparse_404".to_owned()),
+        resume: false,
+        ..spec_503
+    };
+    let resolved_404 = spec_404.validate_and_resolve().expect("resolve 404");
+    let outcome_404 = run_tile_download_pipeline(
+        &resolved_404,
+        &app_dir,
+        Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new()),
+        Arc::new(TileProgressTracker::new(
+            "t-ov-404".to_owned(),
+            "i-ov-404".to_owned(),
+            1,
+            4096,
+            None,
+            None,
+        )),
+        0,
+    );
+    assert!(
+        matches!(outcome_404, WorkerRunOutcome::Completed(_)),
+        "sparse 404 overlay miss must complete cleanly, got {outcome_404:?}"
+    );
+    assert!(resolved_404.output_path.is_file());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gdal_publish_rechecks_control_for_pause_and_cancel_before_promotion() {
+    use crate::xyz_tile_task::registry::XyzTileControl;
+    use crate::xyz_tile_task::writers::{
+        publish_staged_gdal_deliverables_if_active, FinalizeOutcome,
+    };
+
+    let dir = unique_temp_dir("gdal_publish_control_guard");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    // 1) Pause signaled during GDAL stitch -> cleans stage_dir, skips publishing, returns Paused.
+    {
+        let stage = dir.join("stage_pause");
+        fs::create_dir_all(&stage).expect("mkdir stage pause");
+        fs::write(stage.join("target.tif"), b"STAGED_GEOTIFF").expect("write staged tif");
+        let dest = out_dir.join("target.tif");
+
+        let control = XyzTileControl::new();
+        control.request_pause();
+        let outcome = publish_staged_gdal_deliverables_if_active(
+            &control,
+            XyzExportFormat::Cog,
+            &stage,
+            &dest,
+            None,
+            "EPSG:3857",
+        )
+        .expect("pause outcome");
+        assert!(matches!(outcome, FinalizeOutcome::Paused));
+        assert!(!dest.exists(), "paused publish must not write target file");
+        assert!(!stage.exists(), "paused publish must remove stage_dir");
+    }
+
+    // 2) Cancel signaled during GDAL stitch -> cleans stage_dir, skips publishing, returns Cancelled.
+    {
+        let stage = dir.join("stage_cancel");
+        fs::create_dir_all(&stage).expect("mkdir stage cancel");
+        fs::write(stage.join("cancel_out.bin"), b"STAGED_ENVI_BIN").expect("write staged bin");
+        fs::write(stage.join("cancel_out.hdr"), b"ENVI\n").expect("write staged hdr");
+        let dest = out_dir.join("cancel_out.bin");
+
+        let control = XyzTileControl::new();
+        control.request_cancel();
+        let outcome = publish_staged_gdal_deliverables_if_active(
+            &control,
+            XyzExportFormat::Envi,
+            &stage,
+            &dest,
+            None,
+            "EPSG:3857",
+        )
+        .expect("cancel outcome");
+        assert!(matches!(outcome, FinalizeOutcome::Cancelled));
+        assert!(
+            !dest.exists() && !dest.with_extension("hdr").exists(),
+            "cancelled publish must not write target deliverables"
+        );
+        assert!(!stage.exists(), "cancelled publish must remove stage_dir");
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }

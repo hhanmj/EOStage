@@ -23,6 +23,7 @@ use crate::geodata_tools::{check_no_symlink_ancestors_io, preflight_safe_output_
 pub const TILE_LAYER_BASE: i64 = 0;
 pub const TILE_LAYER_OVERLAY: i64 = 1;
 pub const TILE_LAYER_RECTIFIED_BASE: i64 = 2;
+pub const TILE_LAYER_RECTIFIED_OVERLAY: i64 = 4;
 
 pub const TILE_STATUS_OK: i64 = 1;
 pub const TILE_STATUS_FAILED: i64 = 2;

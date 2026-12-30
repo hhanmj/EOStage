@@ -32,6 +32,8 @@ use crate::geodata_tools::{
 use crate::xyz_tile_task::cursor::{zoom_tile_range, XyzTileCursor};
 use crate::xyz_tile_task::overlay::{
     build_overlay_tile_url, map_base_tile_to_overlay, overlay_is_gcj02,
+    overlay_needs_datum_alignment, plan_datum_aligned_overlay_tiles,
+    warp_overlay_tiles_for_base_tile_rgba,
 };
 use crate::xyz_tile_task::pmtiles_v2::MAX_PMTILES_TILE_BYTES;
 use crate::xyz_tile_task::registry::XyzTileControl;
@@ -42,6 +44,7 @@ use crate::xyz_tile_task::spec::{
 use crate::xyz_tile_task::telemetry::{TileDownloadPhase, TileProgressTracker};
 use crate::xyz_tile_task::tile_cache::{
     TileCacheDb, TILE_LAYER_BASE, TILE_LAYER_OVERLAY, TILE_LAYER_RECTIFIED_BASE,
+    TILE_LAYER_RECTIFIED_OVERLAY,
 };
 use crate::xyz_tile_task::writers::{
     export_from_tile_cache, FinalizeOutcome, WriterFinalizeSummary, XyzTargetLockGuard,
@@ -967,8 +970,25 @@ fn run_sqlite_cached_pipeline(
         }
         if let Some(ref ov_key) = spec.overlay_source {
             let ov_is_gcj = overlay_is_gcj02(ov_key);
-            // If rectifying GCJ-02 and overlay is WGS-84, overlay coords come from WGS-84 grid below.
-            if !(spec.is_gcj02 && spec.rectify_gcj02 && !ov_is_gcj) {
+            if overlay_needs_datum_alignment(spec.is_gcj02, spec.rectify_gcj02, ov_key) {
+                let effective_base_is_gcj02 = spec.is_gcj02 && !spec.rectify_gcj02;
+                for ov_coord in
+                    plan_datum_aligned_overlay_tiles(ov_key, effective_base_is_gcj02, z, x, y)
+                {
+                    if overlay_coords_seen.insert(ov_coord)
+                        && !cached_overlay_ok.contains(&ov_coord)
+                        && !cached_overlay_sparse.contains(&ov_coord)
+                    {
+                        overlay_jobs.push(FetchJob {
+                            z: ov_coord.0,
+                            x: ov_coord.1,
+                            y: ov_coord.2,
+                            kind: TileFetchKind::Overlay,
+                        });
+                    }
+                }
+            } else if !(spec.is_gcj02 && spec.rectify_gcj02 && !ov_is_gcj) {
+                // If rectifying GCJ-02 and overlay is WGS-84, overlay coords come from WGS-84 grid below.
                 let m = map_base_tile_to_overlay(ov_key, z, x, y);
                 let ov_coord = (m.ov_z, m.ov_x, m.ov_y);
                 if overlay_coords_seen.insert(ov_coord)
@@ -1235,6 +1255,8 @@ fn run_sqlite_cached_pipeline(
                         if matches!(kind, TileFetchKind::Base) {
                             last_failure_reason = Some(reason);
                             tracker.record_failed();
+                        } else if last_failure_reason.is_none() {
+                            last_failure_reason = Some(reason);
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1372,7 +1394,9 @@ fn run_sqlite_cached_pipeline(
                         }
                         Err(TileFetchOutcome::HardError(code_opt, reason)) => {
                             let _ = cache.put_failed(job.z, job.x, job.y, layer, code_opt);
-                            if matches!(job.kind, TileFetchKind::Base) {
+                            if matches!(job.kind, TileFetchKind::Base)
+                                || last_failure_reason.is_none()
+                            {
                                 last_failure_reason = Some(reason);
                             }
                             next_queue.push(job);
@@ -1431,14 +1455,38 @@ fn run_sqlite_cached_pipeline(
             }
         };
 
-    if failed_base_count > 0 && !spec.allow_missing_tiles {
-        tracker.set_failed_tiles(failed_base_count);
+    let failed_overlay_count = if spec.overlay_source.is_some() {
+        match cache.count_by_status(TILE_LAYER_OVERLAY) {
+            Ok((_, failed_ov, _)) => failed_ov,
+            Err(err) => {
+                cache.close_preserving_files();
+                tracker.set_phase(TileDownloadPhase::Failed, Some(err.clone()));
+                return WorkerRunOutcome::Failed(err);
+            }
+        }
+    } else {
+        0
+    };
+
+    let total_hard_failed = failed_base_count.saturating_add(failed_overlay_count);
+    if total_hard_failed > 0 && !spec.allow_missing_tiles {
+        tracker.set_failed_tiles(total_hard_failed);
         cache.close_preserving_files();
         let detail =
             last_failure_reason.unwrap_or_else(|| "transport or upstream tile error".to_owned());
-        let reason = format!(
-            "XYZ_INCOMPLETE_TILES: {failed_base_count} tile(s) failed after repair (tiles.sqlite preserved for resume/repair): {detail}"
-        );
+        let reason = if failed_overlay_count > 0 && failed_base_count > 0 {
+            format!(
+                "XYZ_INCOMPLETE_TILES: {failed_base_count} base tile(s) and {failed_overlay_count} overlay tile(s) failed after repair (tiles.sqlite preserved for resume/repair): {detail}"
+            )
+        } else if failed_overlay_count > 0 {
+            format!(
+                "XYZ_INCOMPLETE_TILES: {failed_overlay_count} overlay tile(s) failed after repair (tiles.sqlite preserved for resume/repair): {detail}"
+            )
+        } else {
+            format!(
+                "XYZ_INCOMPLETE_TILES: {failed_base_count} tile(s) failed after repair (tiles.sqlite preserved for resume/repair): {detail}"
+            )
+        };
         tracker.set_phase(TileDownloadPhase::Failed, Some(reason.clone()));
         return WorkerRunOutcome::Failed(reason);
     }
@@ -1451,7 +1499,8 @@ fn run_sqlite_cached_pipeline(
         return WorkerRunOutcome::Failed(reason);
     }
 
-    // Optional pure-Rust GCJ-02 -> WGS84 rectification phase (`phase = rectifying`).
+    // Optional pure-Rust GCJ-02 -> WGS84 base rectification or datum-mismatched
+    // overlay alignment phase (`phase = rectifying`).
     let (active_base_layer, active_overlay_layer) = if spec.is_gcj02 && spec.rectify_gcj02 {
         match rectify_gcj02_cache_to_wgs84(spec, &mut cache, &control, &tracker) {
             Ok(FinalizeOutcome::Completed(())) => {
@@ -1482,11 +1531,38 @@ fn run_sqlite_cached_pipeline(
                 return WorkerRunOutcome::Failed(err);
             }
         }
+    } else if let Some(ref ov_key) = spec.overlay_source {
+        if overlay_needs_datum_alignment(spec.is_gcj02, spec.rectify_gcj02, ov_key) {
+            match rectify_overlay_cache_to_base_datum(spec, ov_key, &mut cache, &control, &tracker)
+            {
+                Ok(FinalizeOutcome::Completed(())) => {
+                    (TILE_LAYER_BASE, Some(TILE_LAYER_RECTIFIED_OVERLAY))
+                }
+                Ok(FinalizeOutcome::Paused) => {
+                    cache.close_preserving_files();
+                    tracker.set_phase(TileDownloadPhase::Paused, None);
+                    return WorkerRunOutcome::Paused("paused during overlay alignment".to_owned());
+                }
+                Ok(FinalizeOutcome::Cancelled) => {
+                    if control.is_deleted() {
+                        cache.close_and_delete();
+                    } else {
+                        cache.close_preserving_files();
+                    }
+                    tracker.set_phase(TileDownloadPhase::Cancelled, None);
+                    return WorkerRunOutcome::Cancelled;
+                }
+                Err(err) => {
+                    cache.close_preserving_files();
+                    tracker.set_phase(TileDownloadPhase::Failed, Some(err.clone()));
+                    return WorkerRunOutcome::Failed(err);
+                }
+            }
+        } else {
+            (TILE_LAYER_BASE, Some(TILE_LAYER_OVERLAY))
+        }
     } else {
-        (
-            TILE_LAYER_BASE,
-            spec.overlay_source.as_ref().map(|_| TILE_LAYER_OVERLAY),
-        )
+        (TILE_LAYER_BASE, None)
     };
 
     // Export from `tiles.sqlite` into final output format.
@@ -1625,6 +1701,97 @@ fn rectify_gcj02_cache_to_wgs84(
                 tx,
                 ty,
                 TILE_LAYER_RECTIFIED_BASE,
+                png_bytes,
+                Some("png"),
+                Some(200),
+            )?;
+        }
+
+        done = done.saturating_add(1);
+        tracker.set_stage_progress(TileDownloadPhase::Rectifying, done, total_target, None);
+    }
+
+    cache.flush_batch()?;
+    Ok(FinalizeOutcome::Completed(()))
+}
+
+/// Resample datum-mismatched overlay tiles from `TILE_LAYER_OVERLAY` onto the
+/// base tile grid and store aligned 256x256 PNGs in `TILE_LAYER_RECTIFIED_OVERLAY`.
+fn rectify_overlay_cache_to_base_datum(
+    spec: &ResolvedXyzTileSpec,
+    overlay_key: &str,
+    cache: &mut TileCacheDb,
+    control: &XyzTileControl,
+    tracker: &TileProgressTracker,
+) -> Result<FinalizeOutcome<()>, String> {
+    const MAX_DECODED_OVERLAY_LRU: usize = 16;
+
+    let base_cursor = XyzTileCursor::new_with_polygons(
+        spec.bbox,
+        spec.aoi_polygons.clone(),
+        spec.zoom_levels.clone(),
+    );
+    let total_target = base_cursor.count_total_tiles();
+    tracker.set_stage_progress(TileDownloadPhase::Rectifying, 0, total_target, None);
+
+    let effective_base_is_gcj02 = spec.is_gcj02 && !spec.rectify_gcj02;
+    let mut lru_map: HashMap<(u32, u32, u32), Arc<Vec<u8>>> =
+        HashMap::with_capacity(MAX_DECODED_OVERLAY_LRU);
+    let mut lru_order: VecDeque<(u32, u32, u32)> = VecDeque::with_capacity(MAX_DECODED_OVERLAY_LRU);
+
+    let mut done = 0u64;
+    for (z, tx, ty) in base_cursor {
+        if control.is_cancelled() {
+            return Ok(FinalizeOutcome::Cancelled);
+        }
+        if control.is_paused() {
+            return Ok(FinalizeOutcome::Paused);
+        }
+
+        let aligned_rgba = warp_overlay_tiles_for_base_tile_rgba(
+            overlay_key,
+            effective_base_is_gcj02,
+            z,
+            tx,
+            ty,
+            |ov_z, ox, oy| {
+                let key = (ov_z, ox, oy);
+                if let Some(hit) = lru_map.get(&key) {
+                    return Some(Arc::clone(hit));
+                }
+                let (ov_bytes, _) = cache.get_ok_tile(ov_z, ox, oy, TILE_LAYER_OVERLAY).ok()??;
+                let (w, h, rgba) = insar_gis::decode_tile_image_to_rgba(&ov_bytes).ok()?;
+                let dim_u32 = insar_gis::BIGTIFF_TILE_SIZE as u32;
+                let canonical = if w == dim_u32 && h == dim_u32 {
+                    rgba
+                } else {
+                    insar_gis::resize_rgba_bilinear(&rgba, w, h, dim_u32, dim_u32).ok()?
+                };
+                let arc = Arc::new(canonical);
+                if lru_order.len() >= MAX_DECODED_OVERLAY_LRU {
+                    if let Some(oldest) = lru_order.pop_front() {
+                        lru_map.remove(&oldest);
+                    }
+                }
+                lru_order.push_back(key);
+                lru_map.insert(key, Arc::clone(&arc));
+                Some(arc)
+            },
+        )?;
+
+        if let Some(rgba) = aligned_rgba {
+            let png_bytes = insar_gis::encode_rgba_png_bytes(
+                insar_gis::BIGTIFF_TILE_SIZE as u32,
+                insar_gis::BIGTIFF_TILE_SIZE as u32,
+                &rgba,
+                true,
+            )
+            .map_err(|e| format!("XYZ_OVERLAY_ALIGN_PNG_ENCODE_FAILED: {e}"))?;
+            cache.put_ok(
+                z,
+                tx,
+                ty,
+                TILE_LAYER_RECTIFIED_OVERLAY,
                 png_bytes,
                 Some("png"),
                 Some(200),

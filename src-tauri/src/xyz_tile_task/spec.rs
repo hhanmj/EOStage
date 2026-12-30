@@ -1765,6 +1765,12 @@ pub fn try_build_agent_xyz_tile_spec(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
         .map(ToOwned::to_owned);
+    let output_crs = req
+        .output_crs
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     Some(Ok(XyzTileTaskSpec {
         source_key,
@@ -1782,6 +1788,7 @@ pub fn try_build_agent_xyz_tile_spec(
         resume,
         custom_headers: None,
         display_name: Some(display_name),
+        output_crs,
         overlay_source,
         ..XyzTileTaskSpec::default()
     }))
