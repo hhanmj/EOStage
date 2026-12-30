@@ -456,7 +456,12 @@ import {
   setPreferredActiveResourceId,
 } from "@/lib/bridge";
 import { getDesktopShellBridge, type LocalPmTilesInfo } from "@/lib/desktopShellBridge";
-import { humanXyzSourceLabel, planXyzTileAsyncSubmission } from "@/lib/xyzTileSubmitPlanner";
+import {
+  humanXyzSourceLabel,
+  isGcj02PlannerSource,
+  planXyzTileAsyncSubmission,
+  requiresNativeGisRuntime,
+} from "@/lib/xyzTileSubmitPlanner";
 import {
   seedXyzTileProgress,
   subscribeXyzTilePhaseTransition,
@@ -7329,22 +7334,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       ]
                     : []
               : [];
+          const xyzLocaleText = WORKBENCH_LOCALE_TEXT[locale].xyz;
           if (
             isWayback &&
             (waybackPeriods.length === 0 ||
               waybackPeriods.some((p) => !isValidWaybackVersionId(p.releaseNum)))
           ) {
-            setSearchError("请先在 Wayback 面板选择一个或多个有效的历史版本期次。");
+            setSearchError(xyzLocaleText.waybackPeriodRequiredErr);
             finishCurrentSearchBusy();
             return false;
           }
           const isCustom = frozenXyz ? frozenXyz.isCustom : toolOpts.xyzTileSource === "custom";
           const customUrl = frozenXyz ? frozenXyz.customUrl : toolOpts.xyzTileCustomUrl.trim();
           const parsedHeadersResult = isCustom
-            ? parseCustomTileHeadersText(toolOpts.xyzTileCustomHeadersText)
+            ? parseCustomTileHeadersText(toolOpts.xyzTileCustomHeadersText, locale)
             : { headers: {}, error: null };
           if (isCustom && parsedHeadersResult.error) {
-            setSearchError(`自定义 HTTP 请求头无效：${parsedHeadersResult.error}`);
+            setSearchError(
+              xyzLocaleText.invalidCustomHeadersErr.replace("{error}", parsedHeadersResult.error),
+            );
             finishCurrentSearchBusy();
             return false;
           }
@@ -7386,6 +7394,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             coordSys: toolOpts.xyzTileCoordSys,
             overlaySource: toolOpts.xyzTileOverlaySource,
             customUrl,
+            gridSplitMaxPx: toolOpts.xyzTileGridSplitMaxPx ?? null,
           });
           const supportsCustomOutputCrs =
             toolOpts.xyzTileStitchMosaic &&
@@ -7398,20 +7407,28 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               ? toolOpts.xyzTileOverlaySource
               : undefined;
           if (!precheck || zoomList.length === 0 || zoomList.some((z) => z < 1 || z > sourceMaxZoom)) {
-            setSearchError(`当前图源 ${toolOpts.xyzTileSource} 仅支持 Z1–Z${sourceMaxZoom} 缩放级别，请调整已选层级后重试。`);
+            setSearchError(
+              xyzLocaleText.zoomRangeExceededErr
+                .replace("{source}", toolOpts.xyzTileSource)
+                .replace("{maxZoom}", String(sourceMaxZoom)),
+            );
             finishCurrentSearchBusy();
             return false;
           }
           if (precheck.exceedsJpegDimensionLimit) {
             setSearchError(
-              `JPEG 单边最大支持 65,535 px（当前网格 ${precheck.maxGridWidthPx.toLocaleString()} × ${precheck.maxGridHeightPx.toLocaleString()} px），请缩小区域或改用 GeoTIFF / COG / PNG。`,
+              xyzLocaleText.jpegLimitErr
+                .replace("{w}", precheck.maxGridWidthPx.toLocaleString())
+                .replace("{h}", precheck.maxGridHeightPx.toLocaleString()),
             );
             finishCurrentSearchBusy();
             return false;
           }
           if (precheck.exceedsHardLimit) {
             setSearchError(
-              `预计共需 ${precheck.totalTiles.toLocaleString()} 张瓦片，已超出当前模式上限 ${precheck.maxTilesLimit.toLocaleString()} 张。请缩小研究区、调低层级、勾选按 AOI 多边形裁剪，或切换至 PMTiles / MBTiles 单文件模式（上限 2,000,000 张）。`,
+              xyzLocaleText.limitExceededErr
+                .replace("{total}", precheck.totalTiles.toLocaleString())
+                .replace("{cap}", precheck.maxTilesLimit.toLocaleString()),
             );
             finishCurrentSearchBusy();
             return false;
@@ -7511,6 +7528,158 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
 
           const targetOut = explicitOverrideOutputDir;
+          const directSingleSnapshot: FrozenXyzSnapshot = {
+            resourceId: "auxiliary.xyz-tiles.v1",
+            aoi: { ...xyzAoi },
+            aoiGeometry: xyzGeometry ? structuredClone(xyzGeometry) : null,
+            endDate: xyzEndDate,
+            zoomList: [...zoomList],
+            isWayback,
+            waybackPeriods: waybackPeriods.map((p) => ({ ...p })),
+            isCustom,
+            customUrl,
+            srcPart,
+            modeFlag,
+            pyrFlag,
+            toolOptions: { ...toolOpts },
+          };
+          const directPlannerSnaps =
+            execOpts?.frozenXyzSnapshots && execOpts.frozenXyzSnapshots.length > 0
+              ? execOpts.frozenXyzSnapshots
+              : [directSingleSnapshot];
+          const directAsyncPlan = planXyzTileAsyncSubmission(directPlannerSnaps, targetOut);
+          let directSubmitXyzTaskFn:
+            | ((
+                spec: import("@/lib/xyzTileProgressStore").XyzTileTaskSpec,
+              ) => Promise<import("@/lib/xyzTileProgressStore").SubmitXyzTileTaskResponse>)
+            | undefined;
+          try {
+            directSubmitXyzTaskFn = getDesktopShellBridge().application.xyzTilesSubmitTask;
+          } catch {
+            directSubmitXyzTaskFn = undefined;
+          }
+          if (directAsyncPlan.mode === "async" && typeof directSubmitXyzTaskFn === "function") {
+            const submitFn = directSubmitXyzTaskFn;
+            const cleanTargetOut = targetOut.trim();
+            const runDirectAsyncXyzSubmit = async (
+              specsToSubmit: readonly import("@/lib/xyzTileProgressStore").XyzTileTaskSpec[],
+              dirToken: ReturnType<typeof beginOptimisticLastDownloadDir> | null,
+              hadPriorSuccess: boolean = false,
+            ) => {
+              let remainingSpecs = [...specsToSubmit];
+              let anyCreated = hadPriorSuccess;
+              let createdInAttempt = 0;
+              setDownloadBusy(true);
+              try {
+                while (remainingSpecs.length > 0) {
+                  const spec = remainingSpecs[0]!;
+                  const resp = await submitFn(spec);
+                  remainingSpecs = remainingSpecs.slice(1);
+                  createdInAttempt += 1;
+                  anyCreated = true;
+                  seedXyzTileProgress(resp.progress);
+                }
+                rememberLastDownloadDir(cleanTargetOut);
+                void taskOverviewSource.refreshNow().catch(() => {});
+              } catch (cause) {
+                if (anyCreated) {
+                  rememberLastDownloadDir(cleanTargetOut);
+                  void taskOverviewSource.refreshNow().catch(() => {});
+                } else if (dirToken) {
+                  rollbackLastDownloadDirIfEpoch(dirToken.epoch, dirToken.previousDir);
+                }
+                const message =
+                  cause instanceof Error && cause.message.trim()
+                    ? cause.message
+                    : formatBridgeErrorValue(cause);
+                const accountAction = resolveAccountActionFromError(cause, effectiveResourceId);
+                const errPrepId = `prep-xyz-err-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+                const pendingTail = [...remainingSpecs];
+                const failedPrep: DesktopPendingDownloadPreparation = {
+                  id: errPrepId,
+                  title: humanPreparationTitle(effectiveResourceId),
+                  count: pendingTail.length > 0 ? pendingTail.length : specsToSubmit.length,
+                  outputRoot: cleanTargetOut,
+                  status: "failed",
+                  createdAtMs: Date.now(),
+                  baselineTaskIds: snapshotBaselineTaskIds(),
+                  resourceId: effectiveResourceId,
+                  error: message,
+                  actionAccountId: accountAction.actionAccountId,
+                  actionLabel: accountAction.actionLabel,
+                  onRetry: () => {
+                    setPendingDownloadPreparations((prev) =>
+                      prev.filter((item) => item.id !== errPrepId),
+                    );
+                    const retryToken =
+                      !anyCreated && cleanTargetOut
+                        ? beginOptimisticLastDownloadDir(cleanTargetOut)
+                        : null;
+                    void runDirectAsyncXyzSubmit(
+                      pendingTail.length > 0 ? pendingTail : specsToSubmit,
+                      retryToken,
+                      anyCreated || createdInAttempt > 0,
+                    );
+                  },
+                };
+                setPendingDownloadPreparations((prev) => [failedPrep, ...prev]);
+                setTaskOutcomeNotice({ tone: "danger", text: message });
+              } finally {
+                setDownloadBusy(false);
+              }
+            };
+            let needsNativeGis = false;
+            let needsGcj02Rectify = false;
+            for (const spec of directAsyncPlan.specs) {
+              const rectifyGcj02 = Boolean(spec.rectify_gcj02);
+              const isGcj02Spec =
+                rectifyGcj02 ||
+                isGcj02PlannerSource(spec.source_key, spec.custom_url_template || "");
+              if (
+                requiresNativeGisRuntime({
+                  format: spec.export_format,
+                  outputCrs: spec.output_crs,
+                  isGcj02Source: isGcj02Spec,
+                  rectifyGcj02,
+                })
+              ) {
+                needsNativeGis = true;
+                if (isGcj02Spec && rectifyGcj02) {
+                  needsGcj02Rectify = true;
+                }
+              }
+            }
+            if (needsNativeGis) {
+              const ready = await ensureRuntimeComponentsReady(
+                ["native-gis-runtime"],
+                needsGcj02Rectify ? "xyz_gcj02_rectify" : "xyz_tile_stitch",
+                {
+                  onInstalledContinue: () => {
+                    setDownloadDrawerOpen(true);
+                    const resumeDirToken = cleanTargetOut
+                      ? beginOptimisticLastDownloadDir(cleanTargetOut)
+                      : null;
+                    return runDirectAsyncXyzSubmit(directAsyncPlan.specs, resumeDirToken, false);
+                  },
+                },
+              );
+              if (!ready) {
+                finishCurrentSearchBusy();
+                return false;
+              }
+            }
+            const directDirToken = cleanTargetOut
+              ? beginOptimisticLastDownloadDir(cleanTargetOut)
+              : null;
+            if (cleanTargetOut) {
+              updateWorkbenchToolOptions({ xyzTileOutputDir: cleanTargetOut });
+            }
+            setDownloadDrawerOpen(true);
+            finishCurrentSearchBusy();
+            void runDirectAsyncXyzSubmit(directAsyncPlan.specs, directDirToken, false);
+            return true;
+          }
+
           const periodList: (WaybackPeriodSelection | null)[] = isWayback
             ? waybackPeriods
             : [null];
@@ -18788,6 +18957,52 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       setDownloadBusy(false);
                     }
                   };
+                  let needsNativeGis = false;
+                  let needsGcj02Rectify = false;
+                  for (const spec of asyncPlan.specs) {
+                    const rectifyGcj02 = Boolean(spec.rectify_gcj02);
+                    const isGcj02Spec =
+                      rectifyGcj02 ||
+                      isGcj02PlannerSource(spec.source_key, spec.custom_url_template || "");
+                    if (
+                      requiresNativeGisRuntime({
+                        format: spec.export_format,
+                        outputCrs: spec.output_crs,
+                        isGcj02Source: isGcj02Spec,
+                        rectifyGcj02,
+                      })
+                    ) {
+                      needsNativeGis = true;
+                      if (isGcj02Spec && rectifyGcj02) {
+                        needsGcj02Rectify = true;
+                      }
+                    }
+                  }
+                  if (needsNativeGis) {
+                    const ready = await ensureRuntimeComponentsReady(
+                      ["native-gis-runtime"],
+                      needsGcj02Rectify ? "xyz_gcj02_rectify" : "xyz_tile_stitch",
+                      {
+                        onInstalledContinue: () => {
+                          setDownloadConfirmationDraft(null);
+                          setDownloadDrawerOpen(true);
+                          const resumeDirToken = cleanOut
+                            ? beginOptimisticLastDownloadDir(cleanOut)
+                            : null;
+                          return runAsyncXyzSubmit(asyncPlan.specs, resumeDirToken, false);
+                        },
+                      },
+                    );
+                    if (!ready) {
+                      if (dedicatedOptimisticDirToken) {
+                        rollbackLastDownloadDirIfEpoch(
+                          dedicatedOptimisticDirToken.epoch,
+                          dedicatedOptimisticDirToken.previousDir,
+                        );
+                      }
+                      return;
+                    }
+                  }
                   setDownloadConfirmationDraft(null);
                   setDownloadDrawerOpen(true);
                   void runAsyncXyzSubmit(asyncPlan.specs, dedicatedOptimisticDirToken, false);

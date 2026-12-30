@@ -94,7 +94,7 @@ const mockSources: SourceDescriptor[] = [
   },
 ];
 
-test("[HIGH-01] ManualConditionsPanel exposes mbtiles, zip, and WEBP options for XYZ satellite tiles", () => {
+test("[HIGH-01] ManualConditionsPanel exposes mbtiles, zip, and 3-codec gtiff/cog compression options (DEFLATE/LZW/JPEG) for XYZ satellite tiles", () => {
   updateWorkbenchToolOptions({
     xyzTileStitchMosaic: true,
     xyzTileExportFormat: "gtiff",
@@ -145,13 +145,22 @@ test("[HIGH-01] ManualConditionsPanel exposes mbtiles, zip, and WEBP options for
     fireEvent.click(view.getByRole("combobox", { name: "导出栅格格式" }));
     fireEvent.click(view.getByRole("option", { name: "ZIP 标准瓦片包 (.zip)" }));
     assert.equal(getWorkbenchToolOptions().xyzTileExportFormat, "zip");
+    // Non-TIFF archive formats hide TIFF compression/pyramids controls
+    assert.equal(view.queryByTestId("xyz-compression-field"), null);
+    const formatField = view.getByTestId("xyz-export-format-field");
+    assert.equal(formatField.getAttribute("title"), "导出栅格格式：ZIP 标准瓦片包 (.zip)");
+
+    // Switch back to GeoTIFF to verify the 3 supported TIFF codecs (DEFLATE / LZW / JPEG 75)
+    fireEvent.click(view.getByRole("combobox", { name: "导出栅格格式" }));
+    fireEvent.click(view.getByRole("option", { name: "GeoTIFF 标准大图 (.tif)" }));
+    assert.equal(getWorkbenchToolOptions().xyzTileExportFormat, "gtiff");
 
     const compTrigger = view.getByRole("combobox", { name: "压缩算法" });
     fireEvent.click(compTrigger);
-    const webpOption = view.getByRole("option", { name: "WEBP 高倍率有损/无损压缩" });
-    assert.ok(webpOption);
-    fireEvent.click(webpOption);
-    assert.equal(getWorkbenchToolOptions().xyzTileCompression, "WEBP");
+    const jpegOption = view.getByRole("option", { name: "JPEG 75 (有损高倍率 · 最小体积)" });
+    assert.ok(jpegOption);
+    fireEvent.click(jpegOption);
+    assert.equal(getWorkbenchToolOptions().xyzTileCompression, "JPEG");
 
     // Verify multi-zoom presets, live estimator card native title & layout, and hidden irrelevant Time group
     assert.equal(view.container.querySelector('[data-condition-group="time"]'), null);
@@ -168,10 +177,8 @@ test("[HIGH-01] ManualConditionsPanel exposes mbtiles, zip, and WEBP options for
     assert.ok(estimatorCard.textContent?.includes("预计下载流量"));
     assert.ok(estimatorCard.textContent?.includes("预计输出文件大小"));
 
-    const formatField = view.getByTestId("xyz-export-format-field");
-    assert.equal(formatField.getAttribute("title"), "导出栅格格式：ZIP 标准瓦片包 (.zip)");
     const compField = view.getByTestId("xyz-compression-field");
-    assert.equal(compField.getAttribute("title"), "压缩算法：WEBP 高倍率有损/无损压缩");
+    assert.equal(compField.getAttribute("title"), "压缩算法：JPEG 75 (有损高倍率 · 最小体积)");
 
     fireEvent.click(view.getByTestId("xyz-zoom-preset-z10-14"));
     assert.deepEqual(getWorkbenchToolOptions().xyzTileZooms, [10, 11, 12, 13, 14]);
@@ -212,10 +219,10 @@ test("[XYZ-LIMITS] ManualConditionsPanel disables unsupported zoom buttons per s
         draftState = next as Record<string, unknown>;
         view.rerender(makeView());
       }}
-      workingAoi={{ west: 117.0, south: 31.6, east: 117.5, north: 32.0 }}
+      workingAoi={{ west: 116.4, south: 31.1, east: 117.6, north: 32.1 }}
       workingGeometry={{
         type: "Polygon",
-        coordinates: [[[117.0, 31.6], [117.5, 31.6], [117.5, 32.0], [117.0, 32.0], [117.0, 31.6]]],
+        coordinates: [[[116.4, 31.1], [117.6, 31.1], [117.6, 32.1], [116.4, 32.1], [116.4, 31.1]]],
       }}
       aoiLabel="合肥市域"
       onReplaceAoi={async () => {}}
@@ -265,13 +272,24 @@ test("[XYZ-LIMITS] ManualConditionsPanel disables unsupported zoom buttons per s
     assert.equal((view.getByTestId("xyz-zoom-btn-19") as HTMLButtonElement).disabled, true);
     assert.equal((view.getByTestId("xyz-zoom-preset-z15-19") as HTMLButtonElement).disabled, true);
 
-    // 0.5° x 0.4° at Z18 (~125k tiles): exceeds 50k stitched gtiff limit and disables search button
+    // 1.2° x 1.0° at Z18 (~750k tiles): exceeds 500,000 single-BigTIFF limit, suggests Grid Auto-Split, and disables search button
     const limitAlert = view.getByTestId("xyz-tile-hard-limit-notice");
-    assert.ok(limitAlert.textContent?.includes("50,000"));
+    assert.ok(limitAlert.textContent?.includes("500,000"));
+    assert.ok(view.queryByTestId("xyz-grid-split-suggest-notice") !== null);
     const startBtn = view.getByTestId("btn-start-search") as HTMLButtonElement;
     assert.equal(startBtn.disabled, true);
 
-    // Switching to MBTiles hides raster compression/pyramids, raises limit to 200,000, and re-enables search
+    // Enabling Grid Auto-Split lifts BigTIFF ceiling to 2,000,000 and re-enables search
+    fireEvent.click(view.getByRole("combobox", { name: "大区域分幅网格尺寸" }));
+    fireEvent.click(view.getByRole("option", { name: "按 32,768 px 分幅 + VRT 索引（推荐大区域）" }));
+    assert.equal(view.queryByTestId("xyz-tile-hard-limit-notice"), null);
+    assert.equal((view.getByTestId("btn-start-search") as HTMLButtonElement).disabled, false);
+
+    // Reset Grid Auto-Split, then switch to MBTiles (2,000,000 ceiling): hides raster compression/pyramids and keeps search enabled
+    fireEvent.click(view.getByRole("combobox", { name: "大区域分幅网格尺寸" }));
+    fireEvent.click(view.getByRole("option", { name: "关闭（单幅 BigTIFF，上限 500,000 张）" }));
+    assert.ok(view.queryByTestId("xyz-tile-hard-limit-notice") !== null);
+
     fireEvent.click(view.getByRole("combobox", { name: "导出栅格格式" }));
     fireEvent.click(view.getByRole("option", { name: "MBTiles 离线瓦片库 (.mbtiles)" }));
     assert.equal(view.queryByTestId("xyz-compression-field"), null);
@@ -283,6 +301,7 @@ test("[XYZ-LIMITS] ManualConditionsPanel disables unsupported zoom buttons per s
       xyzTileStitchMosaic: true,
       xyzTileExportFormat: "gtiff",
       xyzTileCompression: "DEFLATE",
+      xyzTileGridSplitMaxPx: null,
       xyzTileZoom: 15,
       xyzTileZooms: [15],
     });

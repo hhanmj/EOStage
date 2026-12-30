@@ -2120,6 +2120,16 @@ export type DesktopApplicationBridge = {
   xyzTilesSubmitTask?(
     spec: import("./xyzTileProgressStore.ts").XyzTileTaskSpec,
   ): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
+  xyzTilesRepairMissing?(request: {
+    task_id: string;
+    allow_missing_fallback?: boolean | null;
+  }): Promise<import("./xyzTileProgressStore.ts").SubmitXyzTileTaskResponse>;
+  waybackInspectPointDates?(request: {
+    lon: number;
+    lat: number;
+    zoom: number;
+    release_ids: number[];
+  }): Promise<import("./waybackLogic.ts").WaybackReleaseCaptureInfo[]>;
   nisarSubsetSubmitBackground?(request: any): Promise<any>;
   nisarSubsetSubmitBackgroundBatch?(request: any): Promise<any>;
   nisarWriteMultiframeManifest?(request: any): Promise<any>;

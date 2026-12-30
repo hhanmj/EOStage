@@ -184,6 +184,11 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ovitalImportPlaceholder: string;
       ovitalImportApply: string;
       ovitalImportSuccess: string;
+      ovitalDetectedBadge: string;
+      ovitalConvertApplyBtn: string;
+      gibsDateLabel: string;
+      gibsDatePlaceholder: string;
+      gibsDateHint: string;
       customHeadersLabel: string;
       customHeadersPlaceholder: string;
       customHeadersHint: string;
@@ -213,13 +218,22 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       bigTiffNote: string;
       cogStagingSuffix: string;
       limitExceededErr: string;
+      gridSplitSuggestNotice: string;
       jpegLimitErr: string;
+      waybackPeriodRequiredErr: string;
+      invalidCustomHeadersErr: string;
+      zoomRangeExceededErr: string;
       zoomSupportNote: string;
       exportFormatTitle: string;
       exportFormatLabel: string;
       exportFormatAria: string;
       stitchToggleTitle: string;
       stitchToggleDesc: string;
+      gridSplitLabel: string;
+      gridSplitAria: string;
+      gridSplitOff: string;
+      gridSplit16k: string;
+      gridSplit32k: string;
       polygonClipSavings: string;
       clipToAoiTitle: string;
       clipToAoiDesc: string;
@@ -735,7 +749,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       emptyPreviewDesc: "请在左侧输入 8 位 YYYYMMDD 日期、扫描本地 SLC 目录/ASF 脚本，或从已有的 Sentinel-1 / Burst 检索结果一键导入。",
     },
     xyz: {
-      sourcePickerHint: "图源选择（内置 15 种 · 含 Wayback 历史存档）",
+      sourcePickerHint: "图源选择（内置多源 · 含 Wayback 与 NASA 每日真彩）",
       sourcePickerAria: "图源选择",
       customLabel: "自定义图源 · XYZ / TMS 瓦片服务模板",
       customUrlLabel: "自定义 XYZ / TMS 瓦片 URL 模板",
@@ -743,9 +757,14 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       placeholderHelp: "支持占位符：",
       ovitalImportToggle: "导入奥维 / JSON 模板",
       ovitalImportClose: "收起模板导入",
-      ovitalImportPlaceholder: "粘贴奥维自定义图源 JSON 或含 {$x}/{$y}/{$z} 的模板链接，自动转换占位符、坐标系与请求头",
+      ovitalImportPlaceholder: "粘贴奥维自定义图源 JSON 或含 {$x}/{$y}/{$z}/{$q}/{$inv_y} 的模板链接，自动转换占位符、坐标系与请求头",
       ovitalImportApply: "解析并填入",
       ovitalImportSuccess: "已自动识别并填入模板链接与配置",
+      ovitalDetectedBadge: "检测到奥维模板占位符，可一键转换为标准模板",
+      ovitalConvertApplyBtn: "一键转换",
+      gibsDateLabel: "影像日期（可选 · YYYY-MM-DD，留空为最新）",
+      gibsDatePlaceholder: "留空默认最新（如 2026-10-15）",
+      gibsDateHint: "NASA GIBS 免密钥全球每日真彩色（最高 Z9），留空自动获取最新合成。",
       customHeadersLabel: "自定义 HTTP 请求头（可选 · 每行一条 Key: Value）",
       customHeadersPlaceholder: "Referer: https://example.com/\nAuthorization: Bearer your_token",
       customHeadersHint: "仅发送至自定义图源，绝不转发至第三方注记图层，密钥值不写入本地清单。",
@@ -772,16 +791,25 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       estFileSizeLabel: "预计输出文件大小",
       estMemoryLabel: "预计峰值内存",
       streamingMemValue: "约 {mem} · 流式写入",
-      bigTiffNote: "引擎按条带流式写入并启用 BigTIFF；单幅栅格拼接与 VRT 上限 50,000 张；取消拼接的散片或 ZIP 归档上限 200,000 张；PMTiles / MBTiles 单文件流式直写上限 2,000,000 张（支持断点续传）{cog}",
+      bigTiffNote: "默认 EPSG:3857 GeoTIFF 采用纯 Rust 流式 BigTIFF 引擎（无需安装 Native GIS），支持 AOI 多边形/内洞裁剪、Deflate/LZW/JPEG 75 与多级金字塔，单幅上限 500,000 张；PNG/JPG 单图上限 65,536 张；COG/ENVI/重投影采用磁盘流式上限 500,000 张；PMTiles/MBTiles 单文件上限 2,000,000 张{cog}",
       cogStagingSuffix: "（COG 暂存优先使用 SSD 临时工作目录，避免占满系统盘）",
-      limitExceededErr: "超出当前导出模式上限：单期共需 {total} 张瓦片，最大允许 {cap} 张，已禁止创建任务。请缩小研究区、降低缩放层级、勾选按 AOI 多边形裁剪，或切换至 PMTiles / MBTiles 单文件模式（上限 2,000,000 张）。",
+      limitExceededErr: "超出当前导出模式上限：单期共需 {total} 张瓦片，最大允许 {cap} 张，已禁止创建任务。请缩小研究区、降低层级、勾选多边形裁剪，或在 GeoTIFF 中开启「大区域分幅网格 + VRT 索引」，或切换至 PMTiles / MBTiles（上限 2,000,000 张）。",
+      gridSplitSuggestNotice: "提示：当前单幅 GeoTIFF 超过 500,000 张瓦片上限，建议在下方开启「大区域分幅网格 + VRT 索引」或切换至 PMTiles / MBTiles（上限 2,000,000 张）。",
       jpegLimitErr: "超出 JPEG 格式单边 65,535 px 极限（当前为 {w} × {h} px），已禁止创建任务。请缩小研究区或改选 GeoTIFF / COG / MBTiles。",
+      waybackPeriodRequiredErr: "请先在 Wayback 面板选择一个或多个有效的历史版本期次。",
+      invalidCustomHeadersErr: "自定义 HTTP 请求头无效：{error}",
+      zoomRangeExceededErr: "当前图源 {source} 仅支持 Z1–Z{maxZoom} 缩放级别，请调整已选层级后重试。",
       zoomSupportNote: "当前图源支持 Z1–Z{maxZoom}；高于上限的层级已自动禁用。若高倍率局部区域无原生切片，支持范围内的父级高清瓦片会自动回退裁剪补全。",
       exportFormatTitle: "导出栅格格式：{label}",
       exportFormatLabel: "导出栅格 / 归档格式",
       exportFormatAria: "导出栅格格式",
       stitchToggleTitle: "自动无缝拼接为单张带坐标栅格大图",
-      stitchToggleDesc: "勾选则调用内置 GDAL 引擎生成带 EPSG:3857 坐标配准的整幅大图（单次上限 50,000 张）；取消勾选则仅下载原始瓦片或纯 ZIP 归档（上限 200,000 张）。",
+      stitchToggleDesc: "默认 EPSG:3857 GeoTIFF 由纯 Rust 流式 BigTIFF 引擎直接生成（无需 Native GIS，单幅上限 500,000 张）；仅 COG / ENVI / 非 3857 重投影 / GCJ-02 纠偏需 Native GIS；取消勾选则导出原始散片（上限 200,000 张）。",
+      gridSplitLabel: "大区域分幅网格 (Grid Auto-Split + VRT 索引)",
+      gridSplitAria: "大区域分幅网格尺寸",
+      gridSplitOff: "关闭（单幅 BigTIFF，上限 500,000 张）",
+      gridSplit16k: "按 16,384 px 分幅 + VRT 索引（支持超大规模）",
+      gridSplit32k: "按 32,768 px 分幅 + VRT 索引（推荐大区域）",
       polygonClipSavings: "已按多边形裁剪省去 {saved} 张（-{pct}%）",
       clipToAoiTitle: "按 AOI 精确多边形轮廓裁剪",
       clipToAoiDesc: "拼接大图时裁去边界外多余像素并设 Alpha 透明通道（JPEG 除外）；打包格式时自动跳过边界外多余瓦片并实时重算上限。",
@@ -1296,7 +1324,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       emptyPreviewDesc: "Add 8-digit YYYYMMDD dates on the left, extract from a local SLC folder or ASF script, or quick-import from Sentinel-1 / Burst search results.",
     },
     xyz: {
-      sourcePickerHint: "Tile Source (15 Built-in incl. Wayback + Custom)",
+      sourcePickerHint: "Tile Source (Built-in incl. Wayback & NASA Daily True Color + Custom)",
       sourcePickerAria: "Tile Source",
       customLabel: "Custom · XYZ / TMS Tile URL Template",
       customUrlLabel: "Custom XYZ / TMS Tile URL Template",
@@ -1304,9 +1332,14 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       placeholderHelp: "Supported placeholders:",
       ovitalImportToggle: "Import Ovital / JSON Template",
       ovitalImportClose: "Close Import",
-      ovitalImportPlaceholder: "Paste Ovital JSON or {$x}/{$y}/{$z} template URL to auto-normalize placeholders, CRS, and headers",
+      ovitalImportPlaceholder: "Paste Ovital JSON or {$x}/{$y}/{$z}/{$q}/{$inv_y} template URL to auto-normalize placeholders, CRS, and headers",
       ovitalImportApply: "Parse & Apply",
       ovitalImportSuccess: "Template parsed and applied",
+      ovitalDetectedBadge: "Detected Ovi template tokens — ready to convert",
+      ovitalConvertApplyBtn: "Convert & Apply",
+      gibsDateLabel: "Imagery Date (Optional · YYYY-MM-DD, blank = latest)",
+      gibsDatePlaceholder: "Latest by default (e.g. 2026-10-15)",
+      gibsDateHint: "Keyless NASA GIBS daily true color (max Z9); leave blank for latest mosaic.",
       customHeadersLabel: "Custom HTTP Headers (Optional · Key: Value per line)",
       customHeadersPlaceholder: "Referer: https://example.com/\nAuthorization: Bearer your_token",
       customHeadersHint: "Sent only to your custom tile source; never forwarded to overlays or stored as values in manifests.",
@@ -1333,16 +1366,25 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       estFileSizeLabel: "Est. Output Size",
       estMemoryLabel: "Est. Peak Memory",
       streamingMemValue: "~{mem} · Streaming",
-      bigTiffNote: "Streams via BigTIFF bands; mosaic/VRT cap is 50,000 tiles; loose tiles/ZIP cap is 200,000; streaming PMTiles/MBTiles cap is 2,000,000 tiles with resume{cog}",
+      bigTiffNote: "Pure-Rust streaming BigTIFF (EPSG:3857) requires NO Native GIS install, supports AOI polygon/hole clip, Deflate/LZW/JPEG 75 & pyramids up to 500,000 tiles; PNG/JPG cap 65,536; on-disk COG/ENVI/warp cap 500,000; PMTiles/MBTiles cap 2,000,000 tiles{cog}",
       cogStagingSuffix: " (COG staging prefers fast SSD workspace)",
-      limitExceededErr: "Requires {total} tiles, exceeding limit of {cap}. Narrow AOI, lower zoom, enable polygon clipping, or switch to PMTiles/MBTiles (cap 2,000,000).",
+      limitExceededErr: "Requires {total} tiles, exceeding limit of {cap}. Narrow AOI, lower zoom, enable polygon clipping, enable Grid Auto-Split + VRT index for GeoTIFF, or switch to PMTiles/MBTiles (cap 2,000,000).",
+      gridSplitSuggestNotice: "Tip: Single BigTIFF exceeds 500,000 tiles. Enable Grid Auto-Split + VRT index below or switch to PMTiles / MBTiles (cap 2,000,000).",
       jpegLimitErr: "Exceeds JPEG 65,535 px limit ({w} × {h} px). Narrow AOI or choose GeoTIFF/COG/MBTiles.",
+      waybackPeriodRequiredErr: "Select one or more valid Esri Wayback historical releases first.",
+      invalidCustomHeadersErr: "Invalid custom HTTP headers: {error}",
+      zoomRangeExceededErr: "Source {source} supports only Z1–Z{maxZoom}. Adjust selected zoom levels and retry.",
       zoomSupportNote: "Supports Z1–Z{maxZoom}; zooms above cap fall back or remain disabled.",
       exportFormatTitle: "Output Format: {label}",
       exportFormatLabel: "Output Raster / Archive Format",
       exportFormatAria: "Output Format",
       stitchToggleTitle: "Auto-stitch into georeferenced raster mosaic",
-      stitchToggleDesc: "Builds EPSG:3857 georeferenced mosaic via GDAL (cap 50,000 tiles); uncheck for raw tiles or ZIP (cap 200,000).",
+      stitchToggleDesc: "Default EPSG:3857 GeoTIFF uses pure-Rust streaming BigTIFF (no Native GIS needed, cap 500,000 tiles). Only COG / ENVI / non-3857 CRS / GCJ-02 warp require Native GIS. Uncheck for raw tiles (cap 200,000).",
+      gridSplitLabel: "Grid Auto-Split (+ VRT Mosaic Index)",
+      gridSplitAria: "Grid auto-split max dimension",
+      gridSplitOff: "Off (Single BigTIFF, up to 500,000 tiles)",
+      gridSplit16k: "Split at 16,384 px + VRT index",
+      gridSplit32k: "Split at 32,768 px + VRT index (Recommended)",
       polygonClipSavings: "Polygon clip saved {saved} tiles (-{pct}%)",
       clipToAoiTitle: "Clip strictly to AOI polygon",
       clipToAoiDesc: "Crops out-of-bounds pixels with Alpha transparency (except JPEG); archive formats skip exterior tiles and recalculate limits.",
@@ -1857,7 +1899,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       emptyPreviewDesc: "左側で 8 桁の YYYYMMDD 日付を入力するか、ローカル SLC フォルダ/ASF スクリプトから抽出、または Sentinel-1 / Burst 検索結果から取り込んでください。",
     },
     xyz: {
-      sourcePickerHint: "タイルソース（内蔵 15 種 · Wayback 含む）",
+      sourcePickerHint: "タイルソース（Wayback・NASA 日次トゥルーカラー含む内蔵＋カスタム）",
       sourcePickerAria: "タイルソース選択",
       customLabel: "カスタムソース · XYZ / TMS テンプレート",
       customUrlLabel: "カスタム XYZ / TMS タイル URL テンプレート",
@@ -1865,9 +1907,14 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       placeholderHelp: "利用可能な変数：",
       ovitalImportToggle: "Ovital / JSON テンプレート読込",
       ovitalImportClose: "閉じる",
-      ovitalImportPlaceholder: "Ovital JSON または {$x}/{$y}/{$z} 形式の URL を貼り付けると自動で変数・座標系・ヘッダを変換します",
+      ovitalImportPlaceholder: "Ovital JSON または {$x}/{$y}/{$z}/{$q}/{$inv_y} 形式の URL を貼り付けると自動で変数・座標系・ヘッダを変換します",
       ovitalImportApply: "解析して適用",
       ovitalImportSuccess: "テンプレートを解析して適用しました",
+      ovitalDetectedBadge: "Ovi テンプレート変数を検出しました — ワンクリック変換",
+      ovitalConvertApplyBtn: "変換して適用",
+      gibsDateLabel: "画像日付（任意 · YYYY-MM-DD、空欄で最新）",
+      gibsDatePlaceholder: "空欄で最新（例: 2026-10-15）",
+      gibsDateHint: "API キー不要の NASA GIBS 毎日トゥルーカラー（最大 Z9）。空欄で最新を取得します。",
       customHeadersLabel: "カスタム HTTP ヘッダ (任意 · 1行につき Key: Value)",
       customHeadersPlaceholder: "Referer: https://example.com/\nAuthorization: Bearer your_token",
       customHeadersHint: "カスタムソースにのみ送信され、注記オーバーレイやローカル記録には秘密値を保存しません。",
@@ -1894,16 +1941,25 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       estFileSizeLabel: "推定出力サイズ",
       estMemoryLabel: "推定ピークメモリ",
       streamingMemValue: "約 {mem} · ストリーム書込",
-      bigTiffNote: "BigTIFF ストリーム出力対応。単一結合・VRT 上限 50,000 枚、個別/ZIP 上限 200,000 枚、PMTiles/MBTiles 単一ファイル直書上限 2,000,000 枚（レジューム対応）{cog}",
+      bigTiffNote: "標準 EPSG:3857 GeoTIFF は純 Rust ストリーム BigTIFF で Native GIS 導入不要（AOI 多角形/中抜き切抜・Deflate/LZW/JPEG 75・ピラミッド対応、上限 500,000 枚）。PNG/JPG 単一上限 65,536 枚、COG/ENVI/再投影上限 500,000 枚、PMTiles/MBTiles 上限 2,000,000 枚{cog}",
       cogStagingSuffix: "（COG 変換の一時領域には高速 SSD を優先使用）",
-      limitExceededErr: "現在の出力モードの上限を超えています（必要 {total} 枚 / 上限 {cap} 枚）。範囲やズームを下げるか、ポリゴン切抜または PMTiles/MBTiles（上限 2,000,000 枚）に切り替えてください。",
+      limitExceededErr: "現在の出力モードの上限を超えています（必要 {total} 枚 / 上限 {cap} 枚）。範囲やズームを下げるか、GeoTIFF の「グリッド自動分割 + VRT」を有効にするか、PMTiles/MBTiles（上限 2,000,000 枚）に切り替えてください。",
+      gridSplitSuggestNotice: "ヒント：単一 BigTIFF の上限 500,000 枚を超えています。下の「グリッド自動分割 + VRT」または PMTiles / MBTiles（上限 2,000,000 枚）をご利用ください。",
       jpegLimitErr: "JPEG の 1 辺 65,535 px 上限を超えています（{w} × {h} px）。GeoTIFF / COG / MBTiles をお選びください。",
+      waybackPeriodRequiredErr: "Wayback パネルで有効な履歴リリースを 1 つ以上選択してください。",
+      invalidCustomHeadersErr: "カスタム HTTP ヘッダが無効です：{error}",
+      zoomRangeExceededErr: "現在のソース {source} は Z1–Z{maxZoom} のみ対応しています。ズームレベルを調整して再試行してください。",
       zoomSupportNote: "最大 Z{maxZoom} まで対応。高倍率タイルが欠損する領域は上位レベルから自動補間されます。",
       exportFormatTitle: "出力形式：{label}",
       exportFormatLabel: "出力ラスタ / アーカイブ形式",
       exportFormatAria: "出力形式",
       stitchToggleTitle: "位置座標付き単一ラスタ画像へ自動結合",
-      stitchToggleDesc: "内蔵 GDAL で EPSG:3857 幾何補正済み画像を生成（上限 50,000 枚）。オフ時は元タイルまたは ZIP 保存（上限 200,000 枚）。",
+      stitchToggleDesc: "標準 EPSG:3857 GeoTIFF は純 Rust BigTIFF エンジンで直接結合（Native GIS 不要・上限 500,000 枚）。COG / ENVI / 非 3857 再投影 / GCJ-02 補正のみ Native GIS を使用。オフ時は元タイル保存（上限 200,000 枚）。",
+      gridSplitLabel: "グリッド自動分割 (+ VRT インデックス)",
+      gridSplitAria: "グリッド自動分割サイズ",
+      gridSplitOff: "オフ（単一 BigTIFF・上限 500,000 枚）",
+      gridSplit16k: "16,384 px 分割 + VRT インデックス",
+      gridSplit32k: "32,768 px 分割 + VRT インデックス（推奨）",
       polygonClipSavings: "ポリゴン切抜で {saved} 枚削減（-{pct}%）",
       clipToAoiTitle: "AOI ポリゴン輪郭で精密切抜",
       clipToAoiDesc: "結合画像では範囲外ピクセルを Alpha 透過切抜（JPEG 除く）、アーカイブ時は範囲外タイルを除外し上限を再計算します。",
@@ -2287,23 +2343,23 @@ export const XYZ_EXPORT_FORMAT_LOCALE: Record<Locale, Record<string, string>> = 
 
 export const XYZ_COMPRESSION_LOCALE: Record<Locale, Record<string, string>> = {
   "zh-CN": {
-    DEFLATE: "DEFLATE (无损高压缩·推荐)",
+    DEFLATE: "Deflate (无损高压缩·推荐)",
     LZW: "LZW (通用 GIS 无损压缩)",
-    JPEG: "JPEG (有损高倍率压缩)",
+    JPEG: "JPEG 75 (有损高倍率 · 最小体积)",
     WEBP: "WEBP 高倍率有损/无损压缩",
     NONE: "NONE (不压缩)",
   },
   en: {
-    DEFLATE: "DEFLATE (Lossless · Recommended)",
+    DEFLATE: "Deflate (Lossless · Recommended)",
     LZW: "LZW (Standard GIS Lossless)",
-    JPEG: "JPEG (High-ratio Lossy)",
+    JPEG: "JPEG 75 (Lossy · Smallest)",
     WEBP: "WEBP (Lossy/Lossless)",
     NONE: "NONE (Uncompressed)",
   },
   ja: {
-    DEFLATE: "DEFLATE（可逆高圧縮・推奨）",
+    DEFLATE: "Deflate（可逆高圧縮・推奨）",
     LZW: "LZW（汎用 GIS 可逆圧縮）",
-    JPEG: "JPEG（非可逆高倍率圧縮）",
+    JPEG: "JPEG 75（非可逆・最小サイズ）",
     WEBP: "WEBP（高効率可逆・非可逆）",
     NONE: "NONE（無圧縮）",
   },
@@ -2335,6 +2391,8 @@ export const XYZ_PRESET_BASEMAPS_LOCALE: Record<Locale, Record<string, string>> 
     eox_sentinel2_2024: "EOX Sentinel-2 2024 · 全球无云年度合成 (Z14)",
     eox_black_marble: "EOX 夜间灯光 · 全球夜光遥感底图 (Z8)",
     nasa_blue_marble: "NASA 蓝弹珠 · 全球地形卫星合成 (Z8)",
+    nasa_modis_terra_true_color: "NASA MODIS Terra · 全球每日真彩色 (250m · Z9)",
+    nasa_viirs_snpp_true_color: "NASA VIIRS Suomi NPP · 全球每日真彩色 (375m · Z9)",
     osm: "OpenStreetMap · 标准开源街道图",
     carto_light: "Carto Light · 极简浅色科研制图底图",
     carto_dark: "Carto Dark · 极简深色科研制图底图",
@@ -2364,6 +2422,8 @@ export const XYZ_PRESET_BASEMAPS_LOCALE: Record<Locale, Record<string, string>> 
     eox_sentinel2_2024: "EOX Sentinel-2 2024 · Global Cloudless Mosaic (Z14)",
     eox_black_marble: "EOX Black Marble · Global Nighttime Lights (Z8)",
     nasa_blue_marble: "NASA Blue Marble · Global Shaded Relief (Z8)",
+    nasa_modis_terra_true_color: "NASA MODIS Terra True Color · Daily Global (250m · Z9)",
+    nasa_viirs_snpp_true_color: "NASA VIIRS Suomi NPP True Color · Daily Global (375m · Z9)",
     osm: "OpenStreetMap · Open Street Map",
     carto_light: "Carto Light · Minimal Light Basemap",
     carto_dark: "Carto Dark · Minimal Dark Basemap",
@@ -2393,6 +2453,8 @@ export const XYZ_PRESET_BASEMAPS_LOCALE: Record<Locale, Record<string, string>> 
     eox_sentinel2_2024: "EOX Sentinel-2 2024 · 全球雲なし年間合成 (Z14)",
     eox_black_marble: "EOX ブラックマーブル · 全球夜間光背景図 (Z8)",
     nasa_blue_marble: "NASA ブルーマーブル · 全球衛星地形合成 (Z8)",
+    nasa_modis_terra_true_color: "NASA MODIS Terra トゥルーカラー · 毎日全球 (250m · Z9)",
+    nasa_viirs_snpp_true_color: "NASA VIIRS Suomi NPP トゥルーカラー · 毎日全球 (375m · Z9)",
     osm: "OpenStreetMap · 標準オープン地図",
     carto_light: "Carto Light · シンプルライト背景図",
     carto_dark: "Carto Dark · シンプルダーク背景図",

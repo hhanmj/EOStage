@@ -1,10 +1,15 @@
 /**
  * Pure planner translating DesktopWorkbench `FrozenXyzSnapshot` confirmation state
- * into Slice 1 native async `XyzTileTaskSpec[]` requests (or `legacy` fallback for
- * Slice 3 mosaic / ZIP formats).
+ * into unified native async `XyzTileTaskSpec[]` requests across all 10 XYZ export
+ * formats (`gtiff`, `cog`, `png`, `jpg`, `envi`, `vrt`, `zip`, `raw_folder`,
+ * `pmtiles`, `mbtiles`), overlay compositing, and GCJ-02 rectification.
  */
 
-import type { XyzExportFormat, XyzTileTaskSpec } from "./xyzTileProgressStore.ts";
+import type {
+  TiffCompression,
+  XyzExportFormat,
+  XyzTileTaskSpec,
+} from "./xyzTileProgressStore.ts";
 import { parseCustomTileHeadersText } from "./ovitalTileTemplate.ts";
 
 export interface XyzPlannerBbox {
@@ -31,6 +36,13 @@ export interface XyzPlannerToolOptions {
   xyzTileCustomHeadersText?: string;
   xyzTileOverlaySource?: string;
   xyzTileCoordSys?: string;
+  xyzTileCompression?: string;
+  xyzTileBuildPyramids?: boolean;
+  xyzTileOutputCrs?: string;
+  xyzTileRectifyGcj02?: boolean;
+  xyzTileGridSplitMaxPx?: number | null;
+  xyzTileAllowMissingTiles?: boolean;
+  xyzTileGibsDate?: string;
 }
 
 export interface XyzPlannerSnapshot {
@@ -78,6 +90,8 @@ const BUILTIN_XYZ_SOURCE_LABELS: Readonly<Record<string, string>> = {
   eoxblackmarble: "EOX Black Marble",
   nasa_blue_marble: "NASA Blue Marble",
   blue_marble: "NASA Blue Marble",
+  nasa_modis_terra_true_color: "NASA MODIS Terra True Color",
+  nasa_viirs_snpp_true_color: "NASA VIIRS Suomi NPP True Color",
   opentopomap: "OpenTopoMap",
   carto_light: "CARTO Positron",
   carto_dark: "CARTO Dark Matter",
@@ -112,6 +126,8 @@ const KNOWN_HUMAN_XYZ_PROVIDER_PREFIXES = [
   "EOX Sentinel-2 Cloudless",
   "EOX Black Marble",
   "NASA Blue Marble",
+  "NASA MODIS Terra True Color",
+  "NASA VIIRS Suomi NPP True Color",
   "OpenTopoMap",
   "CARTO Positron",
   "CARTO Dark Matter",
@@ -155,25 +171,33 @@ export function humanXyzSourceLabel(sourceKey: string | null | undefined): strin
   return BUILTIN_XYZ_SOURCE_LABELS[lower] ?? raw;
 }
 
-function isGcj02PlannerSource(
+export function isGcj02PlannerSource(
   sourceKey: string,
-  customUrl: string,
+  customUrl: string = "",
   coordSys?: string,
 ): boolean {
   const crs = (coordSys || "").trim().toLowerCase();
   if (crs === "gcj02") return true;
+  if (crs === "wgs84") return false;
   const lower = sourceKey.trim().toLowerCase();
   if (
     lower === "gaode_satellite" ||
     lower === "gaodesatellite" ||
+    lower === "gaode_sat" ||
+    lower === "gaode" ||
+    lower === "autonavi_satellite" ||
+    lower === "amap_satellite" ||
+    lower === "amap" ||
     lower === "gaode_map" ||
-    lower === "gaodemap"
+    lower === "gaodemap" ||
+    lower === "gaode_vector" ||
+    lower === "gaode_vec" ||
+    lower === "autonavi_vector" ||
+    lower === "amap_vector"
   ) {
     return true;
   }
   const urlLower = customUrl.trim().toLowerCase();
-  // Keep URLs matching backend GCJ-02 auto-detection on legacy even when coordSys === "wgs84"
-  // so explicit `custom|wgs84` overrides are never silently re-interpreted as GCJ-02.
   if (
     urlLower.includes("autonavi.com") ||
     urlLower.includes("amap.com") ||
@@ -185,38 +209,65 @@ function isGcj02PlannerSource(
   return false;
 }
 
+export function normalizeXyzTiffCompression(raw?: string | null): TiffCompression {
+  const token = (raw || "").trim().toLowerCase();
+  if (token === "lzw") return "lzw";
+  if (token === "jpeg" || token === "jpeg_75" || token === "jpg") return "jpeg_75";
+  return "deflate";
+}
+
+export function isNasaGibsDatedSource(sourceKey: string | null | undefined): boolean {
+  const key = (sourceKey || "").trim().toLowerCase();
+  return key === "nasa_modis_terra_true_color" || key === "nasa_viirs_snpp_true_color";
+}
+
 /**
- * Resolve whether a snapshot's export settings map cleanly to the Slice 1 native
- * streaming async engine (`pmtiles`, `mbtiles`, `raw_folder`), or must fall back
- * to the legacy path (`gtiff` / `cog` / `vrt` / `zip` / overlay / GCJ-02 pixel warp).
+ * Determine whether a planned XYZ export genuinely requires the optional
+ * Native GIS (GDAL) runtime.
+ *
+ * Pure-Rust formats (`gtiff` in `EPSG:3857`, `png`, `jpg`, `vrt`, `zip`,
+ * `raw_folder`, `pmtiles`, `mbtiles` without GCJ-02 rectification) run 100%
+ * natively with ZERO Native GIS dependency.
+ */
+export function requiresNativeGisRuntime(params: {
+  format: XyzExportFormat | string;
+  outputCrs?: string | null;
+  isGcj02Source: boolean;
+  rectifyGcj02: boolean;
+}): boolean {
+  const fmt = String(params.format || "").trim().toLowerCase();
+  if (fmt === "cog" || fmt === "envi") return true;
+  const crs = String(params.outputCrs || "").trim().toUpperCase();
+  if (crs && crs !== "EPSG:3857") return true;
+  if (params.isGcj02Source && params.rectifyGcj02) return true;
+  return false;
+}
+
+/**
+ * Resolve ALL 10 XYZ export formats (`gtiff`, `cog`, `png`, `jpg`, `envi`,
+ * `vrt`, `zip`, `raw_folder`, `pmtiles`, `mbtiles`), overlay compositing, and
+ * GCJ-02 rectification onto the unified async `xyz_tile_task` engine.
  */
 export function resolveNativeAsyncXyzExportFormat(
   toolOptions: XyzPlannerToolOptions,
-  customUrl: string = "",
+  _customUrl: string = "",
 ): XyzExportFormat | null {
-  const fmt = (toolOptions.xyzTileExportFormat || "").trim().toLowerCase();
-  // Road/label overlay compositing requires pixel blending (Slice 3 mosaic path).
-  const hasOverlay =
-    typeof toolOptions.xyzTileOverlaySource === "string" &&
-    toolOptions.xyzTileOverlaySource.trim().length > 0 &&
-    toolOptions.xyzTileOverlaySource.trim().toLowerCase() !== "none";
-  if (hasOverlay) {
-    return null;
-  }
-  // GCJ-02 sources require pixel-level WGS84 rectification (Slice 3).
-  if (isGcj02PlannerSource(toolOptions.xyzTileSource, customUrl, toolOptions.xyzTileCoordSys)) {
-    return null;
-  }
+  const fmt = (toolOptions.xyzTileExportFormat || "gtiff").trim().toLowerCase();
   if (fmt === "pmtiles") return "pmtiles";
   if (fmt === "mbtiles") return "mbtiles";
-  if (fmt === "zip" || fmt === "vrt" || fmt === "envi") return null;
-  // Unstitched GeoTIFF/COG promises .pgw/.jgw/.prj world files & .vrt sidecars (Slice 3).
+  if (fmt === "zip") return "zip";
+  if (fmt === "raw_folder" || fmt === "raw" || fmt === "folder") return "raw_folder";
+  if (fmt === "vrt") return "vrt";
+
   if (!toolOptions.xyzTileStitchMosaic) {
-    if (fmt === "gtiff" || fmt === "geotiff" || fmt === "tif" || fmt === "tiff" || fmt === "cog") {
-      return null;
-    }
     return "raw_folder";
   }
+
+  if (fmt === "gtiff" || fmt === "geotiff" || fmt === "tif" || fmt === "tiff") return "gtiff";
+  if (fmt === "cog") return "cog";
+  if (fmt === "png") return "png";
+  if (fmt === "jpg" || fmt === "jpeg") return "jpg";
+  if (fmt === "envi") return "envi";
   return null;
 }
 
@@ -305,10 +356,65 @@ export function planXyzTileAsyncSubmission(
         ? snap.toolOptions.xyzTileMaxQps
         : undefined;
     const resume = snap.toolOptions.xyzTileResume !== false;
+    const isRasterMosaicFormat =
+      nativeFormat === "gtiff" ||
+      nativeFormat === "cog" ||
+      nativeFormat === "png" ||
+      nativeFormat === "jpg" ||
+      nativeFormat === "envi";
+    const compression: TiffCompression | undefined =
+      nativeFormat === "gtiff" || nativeFormat === "cog"
+        ? normalizeXyzTiffCompression(snap.toolOptions.xyzTileCompression)
+        : undefined;
+    const buildPyramids =
+      nativeFormat === "gtiff" || nativeFormat === "cog"
+        ? snap.toolOptions.xyzTileBuildPyramids !== false
+        : false;
+    const outputCrs = isRasterMosaicFormat
+      ? (snap.toolOptions.xyzTileOutputCrs?.trim() || "EPSG:3857")
+      : undefined;
+    const rawOverlay = (snap.toolOptions.xyzTileOverlaySource || "").trim();
+    const overlaySource =
+      rawOverlay.length > 0 && rawOverlay.toLowerCase() !== "none" ? rawOverlay : null;
+    const rawCoordSys = (snap.toolOptions.xyzTileCoordSys || "").trim().toLowerCase();
+    const coordSysOverride: "wgs84" | "gcj02" | undefined =
+      rawCoordSys === "wgs84" || rawCoordSys === "gcj02" ? rawCoordSys : undefined;
+    const isGcj02 = isGcj02PlannerSource(
+      snap.isCustom ? "custom" : snap.toolOptions.xyzTileSource,
+      snap.isCustom ? snap.customUrl : "",
+      snap.toolOptions.xyzTileCoordSys,
+    );
+    const rectifyGcj02 = isGcj02 ? snap.toolOptions.xyzTileRectifyGcj02 !== false : false;
+    const gridSplitMaxPx =
+      nativeFormat === "gtiff" &&
+      typeof snap.toolOptions.xyzTileGridSplitMaxPx === "number" &&
+      Number.isFinite(snap.toolOptions.xyzTileGridSplitMaxPx) &&
+      snap.toolOptions.xyzTileGridSplitMaxPx >= 1024
+        ? Math.round(snap.toolOptions.xyzTileGridSplitMaxPx)
+        : null;
+    const allowMissingTiles = Boolean(snap.toolOptions.xyzTileAllowMissingTiles);
+    const rawGibsDate = (snap.toolOptions.xyzTileGibsDate || "").trim();
+    const normalizedGibsDate =
+      !snap.isWayback && !snap.isCustom && isNasaGibsDatedSource(snap.toolOptions.xyzTileSource)
+        ? /^\d{4}-\d{2}-\d{2}$/.test(rawGibsDate)
+          ? rawGibsDate
+          : "default"
+        : null;
 
     const bboxKey = bbox.map((v) => v.toFixed(6)).join(",");
     const aoiKey = aoiGeojson ? JSON.stringify(aoiGeojson) : "";
     const zoomKey = zoomLevels.join(",");
+    const optionKey = [
+      nativeFormat,
+      compression ?? "",
+      buildPyramids ? "pyr" : "nopyr",
+      outputCrs ?? "",
+      overlaySource ?? "",
+      rectifyGcj02 ? "rectify" : "norectify",
+      coordSysOverride ?? "",
+      gridSplitMaxPx ? `split${gridSplitMaxPx}` : "",
+      normalizedGibsDate ?? "",
+    ].join("|");
 
     if (snap.isWayback) {
       if (snap.waybackPeriods.length === 0) {
@@ -317,7 +423,7 @@ export function planXyzTileAsyncSubmission(
       for (const period of snap.waybackPeriods) {
         const releaseStr = String(period.releaseNum).trim();
         const dateTag = (period.dateLabel || period.releaseDate || "").trim() || `r${releaseStr}`;
-        const fp = shortContentFingerprint([`wayback_${releaseStr}`, bboxKey, aoiKey, zoomKey]);
+        const fp = shortContentFingerprint([`wayback_${releaseStr}`, bboxKey, aoiKey, zoomKey, optionKey]);
         const stem = sanitizeOutputStem(`wayback_${dateTag}_${releaseStr}_${zoomTag}_${fp}`);
         const displayName = `Esri Wayback ${dateTag} · ${zoomTag}`;
         specs.push({
@@ -332,13 +438,21 @@ export function planXyzTileAsyncSubmission(
           max_qps: maxQps ?? null,
           resume,
           display_name: displayName,
+          ...(compression ? { compression } : {}),
+          build_pyramids: buildPyramids,
+          ...(outputCrs ? { output_crs: outputCrs } : {}),
+          overlay_source: overlaySource,
+          rectify_gcj02: false,
+          grid_split_max_px: gridSplitMaxPx,
+          allow_missing_tiles: allowMissingTiles,
+          date: period.releaseDate || period.dateLabel || null,
         });
       }
     } else {
       const sourceKey = snap.isCustom ? "custom_xyz" : snap.toolOptions.xyzTileSource;
       const sourceLabel = humanXyzSourceLabel(sourceKey);
       const customUrlTrimmed = snap.isCustom ? snap.customUrl.trim() : "";
-      const fp = shortContentFingerprint([sourceKey, customUrlTrimmed, bboxKey, aoiKey, zoomKey]);
+      const fp = shortContentFingerprint([sourceKey, customUrlTrimmed, bboxKey, aoiKey, zoomKey, optionKey]);
       const stem = sanitizeOutputStem(`${sourceKey}_${zoomTag}_${fp}`);
       specs.push({
         source_key: sourceKey,
@@ -352,7 +466,18 @@ export function planXyzTileAsyncSubmission(
         max_qps: maxQps ?? null,
         resume,
         custom_headers: customHeaders ?? null,
-        display_name: `${sourceLabel} · ${zoomTag}`,
+        display_name: normalizedGibsDate && normalizedGibsDate !== "default"
+          ? `${sourceLabel} (${normalizedGibsDate}) · ${zoomTag}`
+          : `${sourceLabel} · ${zoomTag}`,
+        ...(compression ? { compression } : {}),
+        build_pyramids: buildPyramids,
+        ...(outputCrs ? { output_crs: outputCrs } : {}),
+        overlay_source: overlaySource,
+        rectify_gcj02: rectifyGcj02,
+        ...(coordSysOverride ? { coord_sys_override: coordSysOverride } : {}),
+        grid_split_max_px: gridSplitMaxPx,
+        allow_missing_tiles: allowMissingTiles,
+        date: normalizedGibsDate,
       });
     }
   }

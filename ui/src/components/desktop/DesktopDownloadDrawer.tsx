@@ -27,6 +27,7 @@ import {
   Search,
   Scissors,
   Combine,
+  Wrench,
 } from "lucide-react";
 import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -61,6 +62,7 @@ import {
   loadPaginatedTaskEvents,
   loadApplicationTaskPage,
   openApplicationTaskOutput,
+  repairMissingXyzTiles,
   revealLocalFile,
   updateApplicationDownloadTask,
   type TaskEventProjection,
@@ -160,6 +162,7 @@ import {
   formatTileEtaSeconds,
   formatTileSpeed,
   resolveTileProgressViewModel,
+  seedXyzTileProgress,
   useXyzTileProgress,
 } from "@/lib/xyzTileProgressStore";
 import {
@@ -908,11 +911,27 @@ export function DesktopDownloadDrawer({
     await onHistoricalMutationAppliedRef.current?.();
   }, []);
 
+  const repairingTaskIdsRef = useRef<Set<string>>(new Set());
+  const handleRepairMissingTiles = useCallback(async (taskId: string) => {
+    if (repairingTaskIdsRef.current.has(taskId)) return;
+    repairingTaskIdsRef.current.add(taskId);
+    try {
+      const resp = await repairMissingXyzTiles(taskId);
+      if (resp?.progress) {
+        seedXyzTileProgress(resp.progress);
+      }
+      await reloadTasksRef.current();
+    } finally {
+      repairingTaskIdsRef.current.delete(taskId);
+    }
+  }, []);
+
   const rowDispatchRef = useRef({
     toggleTaskPriority,
     handlePause,
     handleResume,
     handleRetry,
+    handleRepairMissingTiles,
     openFallback,
     handleCancel,
     handleDeleteHistoryTask,
@@ -922,6 +941,7 @@ export function DesktopDownloadDrawer({
     handlePause,
     handleResume,
     handleRetry,
+    handleRepairMissingTiles,
     openFallback,
     handleCancel,
     handleDeleteHistoryTask,
@@ -932,6 +952,7 @@ export function DesktopDownloadDrawer({
     onPause: () => Promise<void>;
     onResume: () => Promise<void>;
     onRetry: () => Promise<void>;
+    onRepairMissingTiles: () => Promise<void>;
     onRetryFallback: () => void;
     onViewDetails: () => void;
     onCancel: () => Promise<void>;
@@ -946,6 +967,7 @@ export function DesktopDownloadDrawer({
         onPause: () => rowDispatchRef.current.handlePause(taskId),
         onResume: () => rowDispatchRef.current.handleResume(taskId),
         onRetry: () => rowDispatchRef.current.handleRetry(taskId),
+        onRepairMissingTiles: () => rowDispatchRef.current.handleRepairMissingTiles(taskId),
         onRetryFallback: () => {
           const target = latestTasks.current.find((t) => t.task_id === taskId);
           if (target) rowDispatchRef.current.openFallback(target);
@@ -1234,6 +1256,7 @@ export function DesktopDownloadDrawer({
               showTimestamps={isPage}
               onOpenFolder={onOpenFolder}
               onResume={() => handleResume(selectedTaskDetail.task_id)}
+              onRepairMissingTiles={() => handleRepairMissingTiles(selectedTaskDetail.task_id)}
               onConfigureAccount={onConfigureAccount}
               onInstallRuntimeComponents={onInstallRuntimeComponents}
               newTaskPolicy={newTaskPolicy}
@@ -1454,6 +1477,7 @@ export function DesktopDownloadDrawer({
                           onPause={rowHandlers.onPause}
                           onResume={rowHandlers.onResume}
                           onRetry={rowHandlers.onRetry}
+                          onRepairMissingTiles={rowHandlers.onRepairMissingTiles}
                           onRetryFallback={rowHandlers.onRetryFallback}
                           onViewDetails={rowHandlers.onViewDetails}
                           onOpenFolder={onOpenFolder}
@@ -1539,6 +1563,7 @@ export function DesktopDownloadDrawer({
                             onPause={rowHandlers.onPause}
                             onResume={rowHandlers.onResume}
                             onRetry={rowHandlers.onRetry}
+                            onRepairMissingTiles={rowHandlers.onRepairMissingTiles}
                             onRetryFallback={rowHandlers.onRetryFallback}
                             onViewDetails={rowHandlers.onViewDetails}
                             onOpenFolder={onOpenFolder}
@@ -1794,6 +1819,7 @@ export interface TaskCardProps {
   onPause?: () => void | Promise<void>;
   onResume?: () => void | Promise<void>;
   onRetry?: () => void | Promise<void>;
+  onRepairMissingTiles?: () => void | Promise<void>;
   onRetryFallback?: () => void | Promise<void>;
   onViewDetails?: () => void;
   onOpenFolder?: (task: TaskOutputRef) => void | Promise<void>;
@@ -1820,6 +1846,7 @@ export function TaskCard({
   onPause,
   onResume,
   onRetry,
+  onRepairMissingTiles,
   onRetryFallback,
   onViewDetails,
   onOpenFolder,
@@ -1829,6 +1856,8 @@ export function TaskCard({
 }: TaskCardProps) {
   const { t, locale } = useI18n();
   const [actionError, setActionError] = useState<string | null>(null);
+  const repairBusyRef = useRef(false);
+  const [repairBusy, setRepairBusy] = useState(false);
   const eta = useTaskEta(task);
   const liveTileProgress = useXyzTileProgress(task.task_id);
   const tileProgressVm = useMemo(
@@ -1838,7 +1867,27 @@ export function TaskCard({
 
   useEffect(() => {
     setActionError(null);
+    repairBusyRef.current = false;
+    setRepairBusy(false);
   }, [task.task_id]);
+
+  const handleRepairClick = async () => {
+    if (repairBusyRef.current) return;
+    repairBusyRef.current = true;
+    setRepairBusy(true);
+    try {
+      await runAction(
+        onRepairMissingTiles ??
+          (async () => {
+            const resp = await repairMissingXyzTiles(task.task_id);
+            if (resp?.progress) seedXyzTileProgress(resp.progress);
+          }),
+      );
+    } finally {
+      repairBusyRef.current = false;
+      setRepairBusy(false);
+    }
+  };
 
   const runAction = async (fn?: () => void | Promise<void>) => {
     if (!fn) return;
@@ -2031,73 +2080,126 @@ export function TaskCard({
       <div className="eo-settings-card-beard flex-wrap gap-2">
         <div className="flex items-center gap-3 text-xs text-sp-text-muted font-mono tabular-nums flex-wrap">
           {tileProgressVm ? (
-            <>
-              {(tileProgressVm.effectivePhase === "planning" ||
-                tileProgressVm.effectivePhase === "packaging") && (
-                <>
-                  <span>
-                    {t(
-                      tileProgressVm.effectivePhase === "packaging"
-                        ? "downloads.row.tilePhasePackaging"
-                        : "downloads.row.tilePhasePlanning",
-                    )}
-                  </span>
-                  <span>·</span>
-                </>
-              )}
-              <span data-testid="task-card-tile-progress">
-                {tileProgressVm.percent !== null && tileProgressVm.effectivePhase !== "completed"
-                  ? t("downloads.row.tileCountProgress", {
-                      done: tileProgressVm.doneTiles.toLocaleString(),
-                      total: tileProgressVm.totalTiles.toLocaleString(),
-                      percent: tileProgressVm.percent.toFixed(1),
+            (() => {
+              const phaseKeyMap: Record<typeof tileProgressVm.effectivePhase, MessageKey> = {
+                planning: "downloads.row.tilePhasePlanning",
+                downloading: "downloads.row.tilePhaseDownloading",
+                repairing_missing: "downloads.row.tilePhaseRepairingMissing",
+                rectifying: "downloads.row.tilePhaseRectifying",
+                stitching: "downloads.row.tilePhaseStitching",
+                building_overviews: "downloads.row.tilePhaseBuildingOverviews",
+                packaging: "downloads.row.tilePhasePackaging",
+                finalizing: "downloads.row.tilePhaseFinalizing",
+                completed: "downloads.row.tilePhaseCompleted",
+                paused: "downloads.row.tilePhasePaused",
+                cancelled: "downloads.row.tilePhaseCancelled",
+                failed: "downloads.row.tilePhaseFailed",
+              };
+              const showPhaseBadge =
+                tileProgressVm.effectivePhase === "planning" ||
+                tileProgressVm.effectivePhase === "repairing_missing" ||
+                tileProgressVm.effectivePhase === "rectifying" ||
+                tileProgressVm.effectivePhase === "stitching" ||
+                tileProgressVm.effectivePhase === "building_overviews" ||
+                tileProgressVm.effectivePhase === "packaging" ||
+                tileProgressVm.effectivePhase === "finalizing";
+              const phaseLabel = t(phaseKeyMap[tileProgressVm.effectivePhase]);
+              const phaseText =
+                tileProgressVm.stageTotal !== null &&
+                tileProgressVm.stageTotal > 0 &&
+                tileProgressVm.stageDone !== null
+                  ? t("downloads.row.tileStageProgress", {
+                      phase: phaseLabel,
+                      done: tileProgressVm.stageDone.toLocaleString(),
+                      total: tileProgressVm.stageTotal.toLocaleString(),
                     })
-                  : t("downloads.row.tileCountPlain", {
-                      done: tileProgressVm.doneTiles.toLocaleString(),
-                      total: tileProgressVm.totalTiles.toLocaleString(),
-                    })}
-              </span>
-              {tileProgressVm.failedTiles > 0 && (
+                  : phaseLabel;
+              const isActiveTileTransfer =
+                task.status === "running" &&
+                (tileProgressVm.effectivePhase === "downloading" ||
+                  tileProgressVm.effectivePhase === "repairing_missing");
+              return (
                 <>
-                  <span>·</span>
-                  <span>
-                    {t("downloads.row.tileFailedBadge", {
-                      count: tileProgressVm.failedTiles.toLocaleString(),
-                    })}
+                  {showPhaseBadge && (
+                    <>
+                      <span data-testid="task-card-tile-phase">{phaseText}</span>
+                      <span>·</span>
+                    </>
+                  )}
+                  <span data-testid="task-card-tile-progress">
+                    {tileProgressVm.percent !== null && tileProgressVm.effectivePhase !== "completed"
+                      ? t("downloads.row.tileCountProgress", {
+                          done: tileProgressVm.doneTiles.toLocaleString(),
+                          total: tileProgressVm.totalTiles.toLocaleString(),
+                          percent: tileProgressVm.percent.toFixed(1),
+                        })
+                      : t("downloads.row.tileCountPlain", {
+                          done: tileProgressVm.doneTiles.toLocaleString(),
+                          total: tileProgressVm.totalTiles.toLocaleString(),
+                        })}
                   </span>
-                </>
-              )}
-              {tileProgressVm.bytesDownloaded > 0 && (
-                <>
+                  {tileProgressVm.cachedTiles > 0 && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        {t("downloads.row.tileCachedBadge", {
+                          count: tileProgressVm.cachedTiles.toLocaleString(),
+                        })}
+                      </span>
+                    </>
+                  )}
+                  {tileProgressVm.repairedTiles > 0 && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        {t("downloads.row.tileRepairedBadge", {
+                          count: tileProgressVm.repairedTiles.toLocaleString(),
+                        })}
+                      </span>
+                    </>
+                  )}
+                  {tileProgressVm.failedTiles > 0 && (
+                    <>
+                      <span>·</span>
+                      <span>
+                        {t("downloads.row.tileFailedBadge", {
+                          count: tileProgressVm.failedTiles.toLocaleString(),
+                        })}
+                      </span>
+                    </>
+                  )}
+                  {tileProgressVm.bytesDownloaded > 0 && (
+                    <>
+                      <span>·</span>
+                      <span>{formatBytes(tileProgressVm.bytesDownloaded)}</span>
+                    </>
+                  )}
                   <span>·</span>
-                  <span>{formatBytes(tileProgressVm.bytesDownloaded)}</span>
+                  <span className="inline-block min-w-[9ch] tabular-nums">
+                    {isActiveTileTransfer
+                      ? formatTileSpeed(tileProgressVm.speedBps)
+                      : task.status === "paused"
+                        ? "0 B/s"
+                        : task.status === "completed"
+                          ? t("downloads.status.completed")
+                          : task.status === "cancelled"
+                            ? t("downloads.status.cancelled")
+                            : task.status === "failed"
+                              ? t("downloads.task.interruptedFailure")
+                              : t("downloads.task.waiting")}
+                  </span>
+                  {isActiveTileTransfer &&
+                    formatTileEtaSeconds(tileProgressVm.etaSeconds, locale) && (
+                      <>
+                        <span>·</span>
+                        <span data-testid="task-card-eta" className="inline-block min-w-[7ch] tabular-nums">
+                          {formatTileEtaSeconds(tileProgressVm.etaSeconds, locale)}
+                        </span>
+                      </>
+                    )}
                 </>
-              )}
-              <span>·</span>
-              <span className="inline-block min-w-[9ch] tabular-nums">
-                {task.status === "running" && tileProgressVm.effectivePhase === "downloading"
-                  ? formatTileSpeed(tileProgressVm.speedBps)
-                  : task.status === "paused"
-                    ? "0 B/s"
-                    : task.status === "completed"
-                      ? t("downloads.status.completed")
-                      : task.status === "cancelled"
-                        ? t("downloads.status.cancelled")
-                        : task.status === "failed"
-                          ? t("downloads.task.interruptedFailure")
-                          : t("downloads.task.waiting")}
-              </span>
-              {task.status === "running" &&
-                tileProgressVm.effectivePhase === "downloading" &&
-                formatTileEtaSeconds(tileProgressVm.etaSeconds, locale) && (
-                  <>
-                    <span>·</span>
-                    <span data-testid="task-card-eta" className="inline-block min-w-[7ch] tabular-nums">
-                      {formatTileEtaSeconds(tileProgressVm.etaSeconds, locale)}
-                    </span>
-                  </>
-                )}
-            </>
+              );
+            })()
           ) : (
             <>
               <span>{taskCardSizeLine(task, formatBytes)}</span>
@@ -2163,6 +2265,23 @@ export function TaskCard({
               {t("downloads.task.resume")}
             </button>
           )}
+
+          {(task.status === "paused" || task.status === "failed") &&
+            tileProgressVm &&
+            tileProgressVm.failedTiles > 0 && (
+              <button
+                type="button"
+                data-testid="task-repair-missing-tiles-btn"
+                disabled={repairBusy}
+                onClick={() => void handleRepairClick()}
+                className="flex h-7 items-center gap-1 rounded-sp-sm px-3 text-[13px] font-semibold text-sp-accent border border-sp-accent/40 hover:bg-sp-accent/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-fast ease-sp cursor-pointer"
+                aria-label={t("downloads.row.repairMissingTilesAria")}
+                title={t("downloads.row.repairMissingTilesAria")}
+              >
+                <Wrench className="h-3.5 w-3.5" />
+                <span>{t("downloads.row.repairMissingTilesBtn")}</span>
+              </button>
+            )}
 
           {actions.includes("retry") && (
             <button
@@ -2308,6 +2427,7 @@ export function TaskDetailView({
   onBack,
   onOpenFolder,
   onResume,
+  onRepairMissingTiles,
   onConfigureAccount,
   onInstallRuntimeComponents,
   onHistoricalMutationApplied,
@@ -2320,6 +2440,7 @@ export function TaskDetailView({
   onBack?: () => void;
   onOpenFolder?: (task: TaskOutputRef) => void | Promise<void>;
   onResume?: () => void | Promise<void>;
+  onRepairMissingTiles?: () => void | Promise<void>;
   onConfigureAccount?: (accountId?: AccountId) => void;
   onInstallRuntimeComponents?: (
     missing: RequiredRuntimeComponentId[],
@@ -2331,6 +2452,17 @@ export function TaskDetailView({
 }) {
   const { t } = useI18n();
   const [actionError, setActionError] = useState<string | null>(null);
+  const detailRepairBusyRef = useRef(false);
+  const [detailRepairBusy, setDetailRepairBusy] = useState(false);
+  const liveDetailTileProgress = useXyzTileProgress(task.task_id);
+  const detailTileProgressVm = useMemo(
+    () => resolveTileProgressViewModel(liveDetailTileProgress, task.status),
+    [liveDetailTileProgress, task.status],
+  );
+  useEffect(() => {
+    detailRepairBusyRef.current = false;
+    setDetailRepairBusy(false);
+  }, [task.task_id]);
   const outputDir = taskOutputDir(task);
   const [techOpen, setTechOpen] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
@@ -2610,6 +2742,26 @@ export function TaskDetailView({
       await onResume();
     } catch (err: unknown) {
       setActionError(resolveTaskActionErrorText(err, t("downloads.task.actionFailed")));
+    }
+  };
+
+  const handleDetailRepairMissingClick = async () => {
+    if (detailRepairBusyRef.current) return;
+    detailRepairBusyRef.current = true;
+    setDetailRepairBusy(true);
+    setActionError(null);
+    try {
+      if (onRepairMissingTiles) {
+        await onRepairMissingTiles();
+      } else {
+        const resp = await repairMissingXyzTiles(task.task_id);
+        if (resp?.progress) seedXyzTileProgress(resp.progress);
+      }
+    } catch (err: unknown) {
+      setActionError(resolveTaskActionErrorText(err, t("downloads.task.actionFailed")));
+    } finally {
+      detailRepairBusyRef.current = false;
+      setDetailRepairBusy(false);
     }
   };
 
@@ -3672,19 +3824,43 @@ export function TaskDetailView({
           );
         })()}
 
-        {task.status === "paused" && !isGacos && onResume && (
-          <div className="pt-2 border-t border-sp-divider flex justify-end">
-            <button
-              type="button"
-              onClick={handleResumeClick}
-              className="flex h-sp-control items-center gap-2 rounded-sp-sm px-3 text-[13px] font-semibold text-sp-accent-strong border border-sp-line hover:bg-sp-hover transition-colors duration-fast ease-sp cursor-pointer"
-              aria-label={t("downloads.task.resumeTask")}
-            >
-              <Play className="h-3.5 w-3.5" />
-              <span>{t("downloads.task.resume")}</span>
-            </button>
-          </div>
-        )}
+        {(() => {
+          const showDetailResume = task.status === "paused" && !isGacos && Boolean(onResume);
+          const showDetailRepair =
+            (task.status === "paused" || task.status === "failed") &&
+            !isGacos &&
+            Boolean(detailTileProgressVm && detailTileProgressVm.failedTiles > 0);
+          if (!showDetailResume && !showDetailRepair) return null;
+          return (
+            <div className="pt-2 border-t border-sp-divider flex items-center justify-end gap-2 flex-wrap">
+              {showDetailRepair && (
+                <button
+                  type="button"
+                  data-testid="task-repair-missing-tiles-btn"
+                  disabled={detailRepairBusy}
+                  onClick={() => void handleDetailRepairMissingClick()}
+                  className="flex h-sp-control items-center gap-2 rounded-sp-sm px-3 text-[13px] font-semibold text-sp-accent border border-sp-accent/40 hover:bg-sp-accent/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-fast ease-sp cursor-pointer"
+                  aria-label={t("downloads.row.repairMissingTilesAria")}
+                  title={t("downloads.row.repairMissingTilesAria")}
+                >
+                  <Wrench className="h-3.5 w-3.5" />
+                  <span>{t("downloads.row.repairMissingTilesBtn")}</span>
+                </button>
+              )}
+              {showDetailResume && (
+                <button
+                  type="button"
+                  onClick={handleResumeClick}
+                  className="flex h-sp-control items-center gap-2 rounded-sp-sm px-3 text-[13px] font-semibold text-sp-accent-strong border border-sp-line hover:bg-sp-hover transition-colors duration-fast ease-sp cursor-pointer"
+                  aria-label={t("downloads.task.resumeTask")}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  <span>{t("downloads.task.resume")}</span>
+                </button>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* 按任务类型定制主体内容 */}
