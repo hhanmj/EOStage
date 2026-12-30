@@ -450,6 +450,7 @@ export const downloads = {
     resumeSceneTooltip: "继续此分景下载",
     resumeSceneLabel: "继续此分景",
     partialPausedScenes_other: "{count} 景已暂停",
+    partialPausedFiles_other: "{count} 个文件已暂停",
     retrySceneAria: "重试 {scene}",
     retrySceneTooltip: "重试此景下载",
     cancelSceneAria: "取消 {scene}",

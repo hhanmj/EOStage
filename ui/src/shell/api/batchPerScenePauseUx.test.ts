@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { computePartialPausedSceneCount } from "../../components/desktop/downloadFilterLogic.ts";
+import { computePartialPausedBadge } from "../../components/desktop/downloadFilterLogic.ts";
 import { mapStoreTaskSummaryToApplicationTask } from "./production.ts";
 import { computeTaskOverviewSignature } from "./taskOverviewSource.ts";
-import type { StoreTaskSummary } from "./types.ts";
+import type { StoreTaskSummary, TaskSceneItem } from "./types.ts";
 
 function makeSummary(overrides: Partial<StoreTaskSummary> = {}): StoreTaskSummary {
   return {
@@ -37,6 +37,35 @@ function makeSummary(overrides: Partial<StoreTaskSummary> = {}): StoreTaskSummar
   };
 }
 
+function makeBurstPair(
+  burstId: string,
+  tiffStatus: TaskSceneItem["status"],
+  xmlStatus: TaskSceneItem["status"],
+): TaskSceneItem[] {
+  return [
+    {
+      item_id: `${burstId}.tiff`,
+      scene_id: burstId,
+      status: tiffStatus,
+      done_bytes: 0,
+      total_bytes: 100,
+      is_burst_asset: true,
+      asset_basenames: ["3.tiff"],
+      destination: `/downloads/${burstId}/3.tiff`,
+    },
+    {
+      item_id: `${burstId}.xml`,
+      scene_id: burstId,
+      status: xmlStatus,
+      done_bytes: 0,
+      total_bytes: 10,
+      is_burst_asset: true,
+      asset_basenames: ["3.xml"],
+      destination: `/downloads/${burstId}/3.xml`,
+    },
+  ];
+}
+
 test("mapStoreTaskSummaryToApplicationTask projects paused, skipped, and cancelled item counts", () => {
   const mapped = mapStoreTaskSummaryToApplicationTask(
     makeSummary({ paused_count: 2, skipped_count: 1, cancelled_count: 1, selected_count: 6 }),
@@ -52,70 +81,64 @@ test("computeTaskOverviewSignature changes when paused_items_count changes at sa
   assert.notEqual(computeTaskOverviewSignature([a]), computeTaskOverviewSignature([b]));
 });
 
-test("computePartialPausedSceneCount shows partial count only while task stays running or queued with unpaused remaining items", () => {
-  // Running batch with 1 paused + 1 running -> 1
-  assert.equal(
-    computePartialPausedSceneCount({
+test("computePartialPausedBadge handles standard scene-unit and terminal tasks", () => {
+  assert.deepEqual(
+    computePartialPausedBadge({
       status: "running",
       items_count: 2,
       completed_items_count: 0,
       failed_items_count: 0,
       paused_items_count: 1,
     }),
-    1,
+    { count: 1, unit: "scenes" },
   );
 
-  // Queued batch with 2 paused + 1 completed + 1 queued -> 2
-  assert.equal(
-    computePartialPausedSceneCount({
+  assert.deepEqual(
+    computePartialPausedBadge({
       status: "queued",
       items_count: 4,
       completed_items_count: 1,
       failed_items_count: 0,
       paused_items_count: 2,
     }),
-    2,
+    { count: 2, unit: "scenes" },
   );
 
-  // Zero paused -> 0
   assert.equal(
-    computePartialPausedSceneCount({
+    computePartialPausedBadge({
       status: "running",
       items_count: 2,
       completed_items_count: 0,
       failed_items_count: 0,
       paused_items_count: 0,
     }),
-    0,
+    null,
   );
 
-  // Single-scene task -> 0
   assert.equal(
-    computePartialPausedSceneCount({
+    computePartialPausedBadge({
       status: "running",
       items_count: 1,
       completed_items_count: 0,
       failed_items_count: 0,
       paused_items_count: 1,
     }),
-    0,
+    null,
   );
 
-  // Whole task paused (all remaining items paused) -> 0
   assert.equal(
-    computePartialPausedSceneCount({
+    computePartialPausedBadge({
       status: "paused",
       items_count: 2,
       completed_items_count: 0,
       failed_items_count: 0,
       paused_items_count: 2,
     }),
-    0,
+    null,
   );
 
-  // Stale running snapshot where all remaining non-terminal items are paused -> 0
   assert.equal(
-    computePartialPausedSceneCount({
+    computePartialPausedBadge({
       status: "running",
       items_count: 4,
       completed_items_count: 1,
@@ -123,12 +146,11 @@ test("computePartialPausedSceneCount shows partial count only while task stays r
       skipped_items_count: 1,
       paused_items_count: 1,
     }),
-    0,
+    null,
   );
 
-  // Loaded full page overrides stale summary count
-  assert.equal(
-    computePartialPausedSceneCount(
+  assert.deepEqual(
+    computePartialPausedBadge(
       {
         status: "running",
         items_count: 2,
@@ -136,49 +158,31 @@ test("computePartialPausedSceneCount shows partial count only while task stays r
         failed_items_count: 0,
         paused_items_count: 0,
       },
-      [
-        { status: "paused" },
-        { status: "running" },
-      ],
+      [{ status: "paused" }, { status: "running" }],
       { isPageTruncated: false },
     ),
-    1,
+    { count: 1, unit: "scenes" },
   );
 
-  // TaskPageItemProjection statuses ("active" and "skipped") work identically
-  assert.equal(
-    computePartialPausedSceneCount(
-      {
-        status: "running",
-        items_count: 3,
-      },
-      [
-        { status: "paused" },
-        { status: "active" },
-        { status: "skipped" },
-      ],
+  assert.deepEqual(
+    computePartialPausedBadge(
+      { status: "running", items_count: 3 },
+      [{ status: "paused" }, { status: "active" }, { status: "skipped" }],
       { isPageTruncated: false },
     ),
-    1,
+    { count: 1, unit: "scenes" },
   );
   assert.equal(
-    computePartialPausedSceneCount(
-      {
-        status: "running",
-        items_count: 2,
-      },
-      [
-        { status: "paused" },
-        { status: "skipped" },
-      ],
+    computePartialPausedBadge(
+      { status: "running", items_count: 2 },
+      [{ status: "paused" }, { status: "skipped" }],
       { isPageTruncated: false },
     ),
-    0,
+    null,
   );
 
-  // Truncated page falls back to task-level counts rather than partial page rows
-  assert.equal(
-    computePartialPausedSceneCount(
+  assert.deepEqual(
+    computePartialPausedBadge(
       {
         status: "running",
         items_count: 120,
@@ -189,20 +193,202 @@ test("computePartialPausedSceneCount shows partial count only while task stays r
       [{ status: "paused" }],
       { isPageTruncated: true },
     ),
-    3,
+    { count: 3, unit: "scenes" },
   );
 
-  // Terminal states never show badge
   for (const terminal of ["completed", "failed", "cancelled", "interrupted"] as const) {
     assert.equal(
-      computePartialPausedSceneCount({
+      computePartialPausedBadge({
         status: terminal,
         items_count: 3,
         completed_items_count: 1,
         failed_items_count: 0,
         paused_items_count: 1,
       }),
-      0,
+      null,
     );
   }
+});
+
+test("computePartialPausedBadge handles Sentinel-1 SLC-BURST tasks without false badges or 2x inflation", () => {
+  const burst1 = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_B001-BURST";
+  const burst2 = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_B002-BURST";
+  const burst3 = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_B003-BURST";
+
+  // (a) 1-Burst (2 raw items) in split-companion state -> ALWAYS null
+  const singleBurstItems = makeBurstPair(burst1, "queued", "paused");
+  assert.equal(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 2,
+        paused_items_count: 1,
+        card_summary: { is_burst_task: true, burst_logical_count: 1, burst_completed_count: 0 } as never,
+      },
+      singleBurstItems,
+      { isPageTruncated: false, isBurstTask: true },
+    ),
+    null,
+  );
+  // Even without card_summary, full loaded grouped items length === 1 -> null
+  assert.equal(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 2,
+        paused_items_count: 1,
+      },
+      singleBurstItems,
+      { isPageTruncated: false, isBurstTask: true },
+    ),
+    null,
+  );
+  // Unloaded 1-Burst with card_summary.burst_logical_count === 1 -> null
+  assert.equal(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 2,
+        paused_items_count: 1,
+        card_summary: { is_burst_task: true, burst_logical_count: 1, burst_completed_count: 0 } as never,
+      },
+      null,
+      { isBurstTask: true },
+    ),
+    null,
+  );
+
+  // (b) 2-Burst (4 raw items) with 1 Burst paused (2 raw paused) -> { count: 1, unit: "scenes" }
+  const twoBurstItems = [
+    ...makeBurstPair(burst1, "running", "running"),
+    ...makeBurstPair(burst2, "paused", "paused"),
+  ];
+  // Collapsed (unloaded) with burst_logical_count = 2
+  assert.deepEqual(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 4,
+        paused_items_count: 2,
+        completed_items_count: 0,
+        card_summary: { is_burst_task: true, burst_logical_count: 2, burst_completed_count: 0 } as never,
+      },
+      null,
+      { isBurstTask: true },
+    ),
+    { count: 1, unit: "scenes" },
+  );
+  // Expanded (loaded) with full raw items
+  assert.deepEqual(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 4,
+        paused_items_count: 2,
+        completed_items_count: 0,
+        card_summary: { is_burst_task: true, burst_logical_count: 2, burst_completed_count: 0 } as never,
+      },
+      twoBurstItems,
+      { isPageTruncated: false, isBurstTask: true },
+    ),
+    { count: 1, unit: "scenes" },
+  );
+
+  // (c) 3-Burst (6 raw items) with 2 Bursts paused (4 raw paused) -> { count: 2, unit: "scenes" }
+  const threeBurstItems = [
+    ...makeBurstPair(burst1, "running", "running"),
+    ...makeBurstPair(burst2, "paused", "paused"),
+    ...makeBurstPair(burst3, "paused", "paused"),
+  ];
+  assert.deepEqual(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 6,
+        paused_items_count: 4,
+        completed_items_count: 0,
+        card_summary: { is_burst_task: true, burst_logical_count: 3, burst_completed_count: 0 } as never,
+      },
+      null,
+      { isBurstTask: true },
+    ),
+    { count: 2, unit: "scenes" },
+  );
+  assert.deepEqual(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 6,
+        paused_items_count: 4,
+        completed_items_count: 0,
+        card_summary: { is_burst_task: true, burst_logical_count: 3, burst_completed_count: 0 } as never,
+      },
+      threeBurstItems,
+      { isPageTruncated: false, isBurstTask: true },
+    ),
+    { count: 2, unit: "scenes" },
+  );
+
+  // Truncated multi-page Burst without paired summary falls back to "files" (never 2x "scenes")
+  assert.deepEqual(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 120,
+        paused_items_count: 4,
+        completed_items_count: 10,
+      },
+      makeBurstPair(burst1, "paused", "paused"),
+      { isPageTruncated: true, isBurstTask: true },
+    ),
+    { count: 4, unit: "files" },
+  );
+
+  // Unloaded paired Burst with odd/split raw paused count falls back to "files"
+  assert.deepEqual(
+    computePartialPausedBadge(
+      {
+        status: "running",
+        dataset: "SLC-BURST",
+        items_count: 4,
+        paused_items_count: 1,
+        completed_items_count: 0,
+        card_summary: { is_burst_task: true, burst_logical_count: 2, burst_completed_count: 0 } as never,
+      },
+      null,
+      { isBurstTask: true },
+    ),
+    { count: 1, unit: "files" },
+  );
+});
+
+test("computePartialPausedBadge returns file unit for items_unit === 'files' tasks", () => {
+  assert.deepEqual(
+    computePartialPausedBadge({
+      status: "running",
+      items_count: 4,
+      items_unit: "files",
+      completed_items_count: 0,
+      paused_items_count: 1,
+    }),
+    { count: 1, unit: "files" },
+  );
+  assert.deepEqual(
+    computePartialPausedBadge({
+      status: "running",
+      items_count: 8,
+      items_unit: "files",
+      completed_items_count: 0,
+      paused_items_count: 5,
+    }),
+    { count: 5, unit: "files" },
+  );
 });

@@ -7,12 +7,19 @@ import React from "react";
 import { waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
-import type { ApplicationTask } from "../../shell/api/types";
+import type { ApplicationTask, TaskSceneItem } from "../../shell/api/types";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "../../lib/desktopShellBridge";
+import { createBrowserFixtureDesktopShellBridge } from "../../lib/desktopShellBridgeFixture.ts";
 import { TaskCard, TaskDetailView } from "./DesktopDownloadDrawer";
-import { DownloadTaskRow } from "./DownloadTaskRow";
+import { DownloadTaskRow, resetDownloadTaskRowSceneCache } from "./DownloadTaskRow";
 
 test.afterEach(() => {
   cleanup();
+  clearTestDesktopShellBridge();
+  resetDownloadTaskRowSceneCache();
   window.localStorage.removeItem(LOCALE_STORAGE_KEY);
   setCurrentLocale("zh-CN");
 });
@@ -203,4 +210,258 @@ test("modified DownloadTaskRow and DesktopDownloadDrawer obey the >= 12px typogr
     const content = fs.readFileSync(path.resolve(import.meta.dirname, file), "utf-8");
     assert.equal(/text-\[(?:9|9\.5|10|11)px\]/.test(content), false, `${file} must not contain sub-12px font classes`);
   }
+});
+
+function makeBurstPage(
+  taskId: string,
+  revision: number,
+  bursts: Array<{ id: string; tiff: "queued" | "active" | "paused" | "completed"; xml: "queued" | "active" | "paused" | "completed" }>,
+) {
+  return {
+    task_id: taskId,
+    revision,
+    page_index: 0,
+    page_size: 100,
+    total_count: bursts.length * 2,
+    source_total_bytes: bursts.length * 110,
+    network_bytes_received: 0,
+    items: bursts.flatMap((b, idx) => [
+      {
+        ordinal: idx * 2,
+        checked: true,
+        status: b.tiff,
+        bytes_completed: 0,
+        total_bytes: 100,
+        source_total_bytes: 100,
+        bytes_per_second: 0,
+        attempt: 1,
+        destination: `/downloads/${b.id}/3.tiff`,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+        item: {
+          item_id: `${b.id}.tiff`,
+          provider_id: "asf.catalog",
+          display_name: "3.tiff",
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: {
+            dataset: "SLC-BURST",
+            product_family: "BURST",
+            product_id: b.id,
+            asset_basename: "3.tiff",
+            burst_asset_policy: "all",
+          },
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+      },
+      {
+        ordinal: idx * 2 + 1,
+        checked: true,
+        status: b.xml,
+        bytes_completed: 0,
+        total_bytes: 10,
+        source_total_bytes: 10,
+        bytes_per_second: 0,
+        attempt: 1,
+        destination: `/downloads/${b.id}/3.xml`,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+        item: {
+          item_id: `${b.id}.xml`,
+          provider_id: "asf.catalog",
+          display_name: "3.xml",
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: {
+            dataset: "SLC-BURST",
+            product_family: "BURST",
+            product_id: b.id,
+            asset_basename: "3.xml",
+            burst_asset_policy: "all",
+          },
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+      },
+    ]),
+  };
+}
+
+function makeBurstTaskSummary(
+  taskId: string,
+  logicalTotal: number,
+  rawPaused: number,
+  overrides: Partial<ApplicationTask> = {},
+): ApplicationTask {
+  return {
+    task_id: taskId,
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 Burst",
+    provider: "ASF",
+    dataset: "SLC-BURST",
+    status: "running",
+    done_bytes: 0,
+    total_bytes: logicalTotal * 110,
+    items_count: logicalTotal * 2,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    paused_items_count: rawPaused,
+    output_dir: "fixture-output",
+    card_summary: {
+      is_burst_task: true,
+      burst_logical_count: logicalTotal,
+      burst_completed_count: 0,
+    } as ApplicationTask["card_summary"],
+    ...overrides,
+  };
+}
+
+function registerTaskPageBridge(page: ReturnType<typeof makeBurstPage>) {
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async () => ({ ok: true, page }),
+    } as never,
+  });
+}
+
+test("Burst partial-paused badge is consistent across collapsed row, expanded row, TaskCard, and TaskDetailView", async () => {
+  const b1 = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_B001-BURST";
+  const b2 = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_B002-BURST";
+  const b3 = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_B003-BURST";
+
+  // (a) 1-Burst (2 raw items) split-companion state -> NO badge anywhere
+  const oneBurstTask = makeBurstTaskSummary("burst-1-split", 1, 1);
+  registerTaskPageBridge(makeBurstPage("burst-1-split", 1, [{ id: b1, tiff: "queued", xml: "paused" }]));
+
+  const row1 = render(<I18nProvider><DownloadTaskRow task={oneBurstTask} /></I18nProvider>);
+  assert.equal(row1.queryByTestId("partial-paused-badge") === null, true);
+  fireEvent.click(row1.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(row1.getByTestId("burst-pair-badge") !== null);
+  });
+  assert.equal(row1.queryByTestId("partial-paused-badge") === null, true);
+  cleanup();
+
+  const card1 = render(<I18nProvider><TaskCard task={oneBurstTask} /></I18nProvider>);
+  assert.equal(card1.queryByTestId("partial-paused-badge") === null, true);
+  cleanup();
+
+  const detail1 = render(<I18nProvider><TaskDetailView task={oneBurstTask} /></I18nProvider>);
+  await waitFor(() => {
+    assert.equal(detail1.queryByTestId("partial-paused-badge") === null, true);
+  });
+  cleanup();
+
+  // (b) 2-Burst (4 raw items) with 1 Burst paused (2 raw paused) -> "1 景已暂停" everywhere (zero 2x jump)
+  resetDownloadTaskRowSceneCache();
+  const twoBurstTask = makeBurstTaskSummary("burst-2-one-paused", 2, 2);
+  registerTaskPageBridge(
+    makeBurstPage("burst-2-one-paused", 1, [
+      { id: b1, tiff: "active", xml: "active" },
+      { id: b2, tiff: "paused", xml: "paused" },
+    ]),
+  );
+
+  const row2 = render(<I18nProvider><DownloadTaskRow task={twoBurstTask} /></I18nProvider>);
+  assert.equal(row2.getByTestId("partial-paused-badge").textContent?.trim(), "1 景已暂停");
+  fireEvent.click(row2.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.equal(row2.getAllByTestId("burst-pair-badge").length, 2);
+  });
+  assert.equal(row2.getByTestId("partial-paused-badge").textContent?.trim(), "1 景已暂停");
+  assert.equal(row2.getByTestId("partial-paused-badge").getAttribute("data-unit"), "scenes");
+  cleanup();
+
+  const card2 = render(<I18nProvider><TaskCard task={twoBurstTask} /></I18nProvider>);
+  assert.equal(card2.getByTestId("partial-paused-badge").textContent?.trim(), "1 景已暂停");
+  cleanup();
+
+  const detail2 = render(<I18nProvider><TaskDetailView task={twoBurstTask} /></I18nProvider>);
+  await waitFor(() => {
+    assert.equal(detail2.getByTestId("partial-paused-badge").textContent?.trim(), "1 景已暂停");
+  });
+  cleanup();
+
+  // (c) 3-Burst (6 raw items) with 2 Bursts paused (4 raw paused) -> "2 景已暂停" everywhere
+  resetDownloadTaskRowSceneCache();
+  const threeBurstTask = makeBurstTaskSummary("burst-3-two-paused", 3, 4);
+  registerTaskPageBridge(
+    makeBurstPage("burst-3-two-paused", 1, [
+      { id: b1, tiff: "active", xml: "active" },
+      { id: b2, tiff: "paused", xml: "paused" },
+      { id: b3, tiff: "paused", xml: "paused" },
+    ]),
+  );
+
+  const row3 = render(<I18nProvider><DownloadTaskRow task={threeBurstTask} /></I18nProvider>);
+  assert.equal(row3.getByTestId("partial-paused-badge").textContent?.trim(), "2 景已暂停");
+  fireEvent.click(row3.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.equal(row3.getAllByTestId("burst-pair-badge").length, 3);
+  });
+  assert.equal(row3.getByTestId("partial-paused-badge").textContent?.trim(), "2 景已暂停");
+  cleanup();
+
+  const detail3 = render(<I18nProvider><TaskDetailView task={threeBurstTask} /></I18nProvider>);
+  await waitFor(() => {
+    assert.equal(detail3.getByTestId("partial-paused-badge").textContent?.trim(), "2 景已暂停");
+  });
+  cleanup();
+});
+
+test("file-unit tasks render localized partialPausedFiles across zh-CN, en, and ja in all card views", () => {
+  const fileTask = (pausedCount: number, totalFiles = 4): ApplicationTask => ({
+    task_id: `file-unit-${pausedCount}-${totalFiles}`,
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-2 Bands",
+    provider: "MPC",
+    dataset: "SENTINEL-2",
+    status: "running",
+    done_bytes: 0,
+    total_bytes: totalFiles * 100,
+    items_count: totalFiles,
+    items_unit: "files",
+    completed_items_count: 0,
+    failed_items_count: 0,
+    paused_items_count: pausedCount,
+    output_dir: "fixture-output",
+  });
+
+  // zh-CN
+  const zhRow = render(<I18nProvider><DownloadTaskRow task={fileTask(5, 8)} /></I18nProvider>);
+  assert.equal(zhRow.getByTestId("partial-paused-badge").textContent?.trim(), "5 个文件已暂停");
+  assert.equal(zhRow.getByTestId("partial-paused-badge").getAttribute("data-unit"), "files");
+  cleanup();
+
+  // en singular + plural
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  setCurrentLocale("en");
+  const enCard = render(<I18nProvider><TaskCard task={fileTask(1, 4)} /></I18nProvider>);
+  assert.equal(enCard.getByTestId("partial-paused-badge").textContent?.trim(), "1 file paused");
+  enCard.rerender(<I18nProvider><TaskCard task={fileTask(3, 8)} /></I18nProvider>);
+  assert.equal(enCard.getByTestId("partial-paused-badge").textContent?.trim(), "3 files paused");
+  cleanup();
+
+  // ja
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "ja");
+  setCurrentLocale("ja");
+  const jaDetail = render(<I18nProvider><TaskDetailView task={fileTask(2, 4)} /></I18nProvider>);
+  assert.equal(jaDetail.getByTestId("partial-paused-badge").textContent?.trim(), "2ファイル一時停止");
+  assert.equal(jaDetail.getByTestId("partial-paused-badge").getAttribute("data-unit"), "files");
+  cleanup();
 });

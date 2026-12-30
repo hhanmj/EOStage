@@ -93,7 +93,7 @@ import {
   resolveTaskDetailProviderLabel,
 } from "./taskDetailLogic.ts";
 import { formatBytes, truncateMiddle } from "@/shell/api/rowProjection";
-import { formatReadableSceneId } from "@/shell/api/sceneProgress";
+import { formatReadableSceneId, taskPageToSceneItems } from "@/shell/api/sceneProgress";
 import { failureReasonLine, taskCardSizeLine, pauseReasonLine } from "@/shell/api/taskCardLogic";
 import { explainActionError } from "@/shell/api/errorExplanations";
 import { resolveAccountActionFromError } from "@/shell/api/opticalCreateError";
@@ -139,7 +139,8 @@ import { orbitItemAction } from "@/shell/api/orbitItemAction";
 import type { OrbitRowAction } from "@/shell/api/orbitChildRows";
 import { DownloadFilterBar, taskDataTypeKey } from "./DownloadFilterBar.tsx";
 import {
-  computePartialPausedSceneCount,
+  computePartialPausedBadge,
+  isSentinel1BurstTask,
   nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
@@ -1918,7 +1919,9 @@ export function TaskCard({
 
   const outputDir = taskOutputDir(task);
   const actions = getAvailableTaskActions(task.status, outputDir !== null);
-  const partialPausedCount = computePartialPausedSceneCount(task);
+  const partialPausedBadge = isGacosWebformTask(task)
+    ? null
+    : computePartialPausedBadge(task);
 
   return (
     <div className="eo-settings-card transition-colors duration-fast ease-sp">
@@ -1973,13 +1976,21 @@ export function TaskCard({
               category={task.category}
               converting={isDemTaskConvertingPhase(task)}
             />
-            {partialPausedCount > 0 && (
+            {partialPausedBadge && (
               <span
                 data-testid="partial-paused-badge"
+                data-unit={partialPausedBadge.unit}
                 className="inline-flex h-6 items-center gap-1 rounded-full border border-sp-warning-text/25 bg-sp-warning-bg/70 px-2 text-xs font-semibold text-sp-warning-text whitespace-nowrap shrink-0 tabular-nums"
               >
                 <Pause aria-hidden="true" className="h-3 w-3 shrink-0" />
-                <span>{t("downloads.row.partialPausedScenes", { count: partialPausedCount })}</span>
+                <span>
+                  {t(
+                    partialPausedBadge.unit === "files"
+                      ? "downloads.row.partialPausedFiles"
+                      : "downloads.row.partialPausedScenes",
+                    { count: partialPausedBadge.count },
+                  )}
+                </span>
               </span>
             )}
           </div>
@@ -2802,13 +2813,16 @@ export function TaskDetailView({
   const pageItems = effectiveTaskPage?.items ?? [];
   const totalItemCount = effectiveTaskPage?.total_count ?? task.items_count ?? task.scene_items?.length ?? task.scene_ids?.length ?? pageItems.length;
   const isPageTruncated = Boolean(effectiveTaskPage && effectiveTaskPage.total_count > pageItems.length);
-  const partialPausedCount = useMemo(
-    () =>
-      isGacos
-        ? 0
-        : computePartialPausedSceneCount(task, pageItems, { isPageTruncated }),
-    [isGacos, task, pageItems, isPageTruncated],
-  );
+  const partialPausedBadge = useMemo(() => {
+    if (isGacos) return null;
+    const mappedSceneItems = effectiveTaskPage ? taskPageToSceneItems(effectiveTaskPage) : null;
+    const isDetailBurst = isSentinel1BurstTask(task, mappedSceneItems ?? task.scene_items ?? undefined);
+    const loadedItems = isDetailBurst && mappedSceneItems ? mappedSceneItems : pageItems;
+    return computePartialPausedBadge(task, loadedItems, {
+      isPageTruncated,
+      isBurstTask: isDetailBurst,
+    });
+  }, [isGacos, effectiveTaskPage, task, pageItems, isPageTruncated]);
   const activeDetailErrorMessage =
     (isCurrentPageError && pageRefreshError?.message) ||
     (isCurrentGacosError && gacosRefreshError?.message) ||
@@ -3385,13 +3399,21 @@ export function TaskDetailView({
               category={task.category}
               converting={isDemTaskConvertingPhase(task)}
             />
-            {partialPausedCount > 0 && (
+            {partialPausedBadge && (
               <span
                 data-testid="partial-paused-badge"
+                data-unit={partialPausedBadge.unit}
                 className="inline-flex h-6 items-center gap-1 rounded-full border border-sp-warning-text/25 bg-sp-warning-bg/70 px-2 text-xs font-semibold text-sp-warning-text whitespace-nowrap shrink-0 tabular-nums"
               >
                 <Pause aria-hidden="true" className="h-3 w-3 shrink-0" />
-                <span>{t("downloads.row.partialPausedScenes", { count: partialPausedCount })}</span>
+                <span>
+                  {t(
+                    partialPausedBadge.unit === "files"
+                      ? "downloads.row.partialPausedFiles"
+                      : "downloads.row.partialPausedScenes",
+                    { count: partialPausedBadge.count },
+                  )}
+                </span>
               </span>
             )}
           </div>

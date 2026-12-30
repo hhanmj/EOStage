@@ -99,7 +99,7 @@ import {
 import {
   burstExtensionSummary,
   computeBurstDisplayCounts,
-  computePartialPausedSceneCount,
+  computePartialPausedBadge,
   eligibleMemberIdsForAction,
   groupBurstCompanionItems,
   isNisarRadarTask,
@@ -1751,25 +1751,20 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
     !hasActiveSpeed &&
     ((hasTotalBytes && task.done_bytes >= effectiveTotalBytes!) || allRunningItemsFinalizing);
 
-  const partialPausedCount = useMemo(() => {
-    const loadedItems = currentScenePage?.items ?? task.scene_items ?? null;
-    const isTruncated = Boolean(currentScenePage && currentScenePage.hiddenCount > 0);
-    if (
-      isBurstTask &&
-      !isTruncated &&
-      sceneItems &&
-      sceneItems.length > 1 &&
-      rawSceneItems &&
-      rawSceneItems.length >= (task.items_count ?? 0)
-    ) {
-      return computePartialPausedSceneCount(
-        { ...task, items_count: sceneItems.length },
-        sceneItems,
-        { isPageTruncated: false },
-      );
-    }
-    return computePartialPausedSceneCount(task, loadedItems, { isPageTruncated: isTruncated });
-  }, [task, currentScenePage, isBurstTask, sceneItems, rawSceneItems]);
+  const partialPausedBadge = useMemo(
+    () =>
+      isGacosWebform
+        ? null
+        : computePartialPausedBadge(
+            task,
+            currentScenePage?.items ?? task.scene_items ?? null,
+            {
+              isPageTruncated: Boolean(currentScenePage && currentScenePage.hiddenCount > 0),
+              isBurstTask,
+            },
+          ),
+    [isGacosWebform, task, currentScenePage, isBurstTask],
+  );
 
   const progressFillClass =
     task.status === "completed"
@@ -2457,13 +2452,21 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
             />
           )}
 
-          {partialPausedCount > 0 && (
+          {partialPausedBadge && (
             <span
               data-testid="partial-paused-badge"
+              data-unit={partialPausedBadge.unit}
               className="inline-flex h-6 items-center gap-1 rounded-full border border-sp-warning-text/25 bg-sp-warning-bg/70 px-2 text-xs font-semibold text-sp-warning-text whitespace-nowrap shrink-0 tabular-nums"
             >
               <Pause aria-hidden="true" className="h-3 w-3 shrink-0" />
-              <span>{t("downloads.row.partialPausedScenes", { count: partialPausedCount })}</span>
+              <span>
+                {t(
+                  partialPausedBadge.unit === "files"
+                    ? "downloads.row.partialPausedFiles"
+                    : "downloads.row.partialPausedScenes",
+                  { count: partialPausedBadge.count },
+                )}
+              </span>
             </span>
           )}
 

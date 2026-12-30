@@ -457,6 +457,8 @@ export const downloads: Messages["downloads"] = {
     resumeSceneLabel: "Resume scene",
     partialPausedScenes_one: "{count} scene paused",
     partialPausedScenes_other: "{count} scenes paused",
+    partialPausedFiles_one: "{count} file paused",
+    partialPausedFiles_other: "{count} files paused",
     retrySceneAria: "Retry {scene}",
     retrySceneTooltip: "Retry this scene",
     cancelSceneAria: "Cancel {scene}",

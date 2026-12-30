@@ -452,6 +452,7 @@ export const downloads: Messages["downloads"] = {
     resumeSceneTooltip: "このシーンのみ再開",
     resumeSceneLabel: "個別再開",
     partialPausedScenes_other: "{count}件一時停止",
+    partialPausedFiles_other: "{count}ファイル一時停止",
     retrySceneAria: "{scene} を再試行",
     retrySceneTooltip: "このシーンを再試行",
     cancelSceneAria: "{scene} をキャンセル",

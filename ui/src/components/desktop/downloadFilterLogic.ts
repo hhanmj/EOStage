@@ -1185,95 +1185,194 @@ export function eligibleMemberIdsForAction(
 
 export type PartialPausedItemStatus = TaskLifecycleStatus | "active" | "skipped";
 
-export interface PartialPausedCountInput {
+export interface PartialPausedBadge {
+  count: number;
+  unit: "scenes" | "files";
+}
+
+export interface PartialPausedCountInput extends Omit<NisarTaskClassificationInput, "scene_items"> {
   status: TaskLifecycleStatus;
   items_count?: number;
+  items_unit?: "scenes" | "files";
   completed_items_count?: number;
   failed_items_count?: number;
   paused_items_count?: number;
   skipped_items_count?: number;
   cancelled_items_count?: number;
   scene_ids?: readonly string[] | null;
-  scene_items?: ReadonlyArray<{ status: PartialPausedItemStatus }> | null;
+  scene_items?: ReadonlyArray<TaskSceneItem | { status: PartialPausedItemStatus }> | null;
+}
+
+function isGroupableSceneItem(
+  item: TaskSceneItem | { status: PartialPausedItemStatus },
+): item is TaskSceneItem {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    ("scene_id" in item || "burst_group_key" in item || "is_burst_asset" in item)
+  );
 }
 
 /**
- * Returns the count of paused items for a multi-scene batch task ONLY when the
- * task itself is still running or queued and at least one non-terminal item
- * remains unpaused. Returns 0 when the task is already paused (all remaining
- * items paused), single-scene, terminal, or has no paused items.
+ * Single source of truth for the partial-paused pill badge across
+ * DownloadTaskRow, TaskCard, and TaskDetailView.
+ *
+ * - Returns null when the task is not running/queued, has <= 1 logical item,
+ *   has 0 paused items, or has all remaining non-terminal items paused.
+ * - For Sentinel-1 SLC-BURST tasks (2 raw .tiff/.xml items per logical Burst):
+ *   * Single-scene Burst (`card_summary.burst_logical_count === 1` or grouped length <= 1)
+ *     always returns null even in a split-companion state.
+ *   * When full un-truncated items are loaded, groups via `groupBurstCompanionItems`
+ *     first and counts strictly against grouped logical Burst items.
+ *   * When unloaded/truncated, never feeds 2x raw asset counts into `"scenes"`:
+ *     uses paired logical Burst derivation when `items_count === 2 * burst_logical_count`
+ *     and paused count is even, otherwise falls back to bounded `"files"` unit.
+ * - For `items_unit === "files"` tasks (e.g. optical band subsets), returns `unit: "files"`.
  */
-export function computePartialPausedSceneCount(
+export function computePartialPausedBadge(
   task: PartialPausedCountInput,
-  loadedItems?: ReadonlyArray<{ status: PartialPausedItemStatus }> | null,
-  options?: { isPageTruncated?: boolean },
-): number {
+  loadedRawItems?: ReadonlyArray<TaskSceneItem | { status: PartialPausedItemStatus }> | null,
+  options?: { isPageTruncated?: boolean; isBurstTask?: boolean },
+): PartialPausedBadge | null {
   if (task.status !== "running" && task.status !== "queued") {
-    return 0;
-  }
-
-  const totalItems =
-    typeof task.items_count === "number" && Number.isFinite(task.items_count) && task.items_count > 0
-      ? Math.floor(task.items_count)
-      : loadedItems && loadedItems.length > 0
-        ? loadedItems.length
-        : task.scene_items && task.scene_items.length > 0
-          ? task.scene_items.length
-          : task.scene_ids && task.scene_ids.length > 0
-            ? task.scene_ids.length
-            : 0;
-
-  if (totalItems <= 1) {
-    return 0;
+    return null;
   }
 
   const isTruncated = options?.isPageTruncated === true;
   const candidateItems =
-    loadedItems && loadedItems.length > 0
-      ? loadedItems
+    loadedRawItems && loadedRawItems.length > 0
+      ? loadedRawItems
       : task.scene_items && task.scene_items.length > 0
         ? task.scene_items
         : null;
 
-  let pausedCount = 0;
-  let remainingCount = 0;
+  const isBurst =
+    options?.isBurstTask ??
+    isSentinel1BurstTask(
+      task as NisarTaskClassificationInput,
+      candidateItems as readonly NisarHierarchyItemInput[] | null,
+    );
 
-  if (candidateItems && !isTruncated && candidateItems.length >= totalItems) {
-    for (const item of candidateItems) {
+  const rawTotalItems =
+    typeof task.items_count === "number" && Number.isFinite(task.items_count) && task.items_count > 0
+      ? Math.floor(task.items_count)
+      : candidateItems && candidateItems.length > 0
+        ? candidateItems.length
+        : task.scene_ids && task.scene_ids.length > 0
+          ? task.scene_ids.length
+          : 0;
+
+  const countFromStatusList = (
+    items: ReadonlyArray<{ status: PartialPausedItemStatus }>,
+  ): { paused: number; remaining: number } => {
+    let paused = 0;
+    let remaining = 0;
+    for (const item of items) {
       if (item.status === "paused") {
-        pausedCount += 1;
-        remainingCount += 1;
+        paused += 1;
+        remaining += 1;
       } else if (item.status === "running" || item.status === "active" || item.status === "queued") {
-        remainingCount += 1;
+        remaining += 1;
       }
     }
-  } else if (
-    typeof task.paused_items_count === "number" &&
-    Number.isFinite(task.paused_items_count)
-  ) {
-    pausedCount = Math.max(0, Math.floor(task.paused_items_count));
+    return { paused, remaining };
+  };
+
+  const countRawSummary = (): { paused: number; remaining: number } => {
+    const paused =
+      typeof task.paused_items_count === "number" && Number.isFinite(task.paused_items_count)
+        ? Math.max(0, Math.floor(task.paused_items_count))
+        : candidateItems
+          ? candidateItems.filter((item) => item.status === "paused").length
+          : 0;
     const completed = Math.max(0, Math.floor(task.completed_items_count ?? 0));
     const failed = Math.max(0, Math.floor(task.failed_items_count ?? 0));
     const skipped = Math.max(0, Math.floor(task.skipped_items_count ?? 0));
     const cancelled = Math.max(0, Math.floor(task.cancelled_items_count ?? 0));
-    remainingCount = Math.max(0, totalItems - completed - failed - skipped - cancelled);
-  } else if (candidateItems) {
-    const completed = Math.max(0, Math.floor(task.completed_items_count ?? 0));
-    const failed = Math.max(0, Math.floor(task.failed_items_count ?? 0));
-    const skipped = Math.max(0, Math.floor(task.skipped_items_count ?? 0));
-    const cancelled = Math.max(0, Math.floor(task.cancelled_items_count ?? 0));
-    remainingCount = Math.max(0, totalItems - completed - failed - skipped - cancelled);
-    for (const item of candidateItems) {
-      if (item.status === "paused") {
-        pausedCount += 1;
-      }
+    const remaining = Math.max(0, rawTotalItems - completed - failed - skipped - cancelled);
+    return { paused, remaining };
+  };
+
+  const boundedBadge = (
+    paused: number,
+    remaining: number,
+    unit: "scenes" | "files",
+  ): PartialPausedBadge | null => {
+    if (paused <= 0 || remaining <= 0 || paused >= remaining) {
+      return null;
     }
+    return { count: paused, unit };
+  };
+
+  if (isBurst) {
+    const logicalTotal = task.card_summary?.burst_logical_count;
+    if (typeof logicalTotal === "number" && Number.isFinite(logicalTotal) && logicalTotal <= 1) {
+      return null;
+    }
+
+    if (
+      candidateItems &&
+      !isTruncated &&
+      rawTotalItems > 0 &&
+      candidateItems.length >= rawTotalItems
+    ) {
+      const groupable = candidateItems.every(isGroupableSceneItem);
+      const logicalItems = groupable
+        ? groupBurstCompanionItems(candidateItems)
+        : candidateItems;
+      if (logicalItems.length <= 1) {
+        return null;
+      }
+      const { paused, remaining } = countFromStatusList(logicalItems);
+      return boundedBadge(paused, remaining, task.items_unit === "files" ? "files" : "scenes");
+    }
+
+    // Unloaded or truncated Burst task: never feed 2x raw asset counts into "scenes".
+    if (rawTotalItems <= 1) {
+      return null;
+    }
+    const { paused: rawPaused, remaining: rawRemaining } = countRawSummary();
+    if (rawPaused <= 0 || rawRemaining <= 0 || rawPaused >= rawRemaining) {
+      return null;
+    }
+    if (
+      task.items_unit !== "files" &&
+      typeof logicalTotal === "number" &&
+      Number.isFinite(logicalTotal) &&
+      logicalTotal > 1 &&
+      rawTotalItems === logicalTotal * 2 &&
+      rawPaused % 2 === 0
+    ) {
+      const logicalCompleted =
+        typeof task.card_summary?.burst_completed_count === "number" &&
+        Number.isFinite(task.card_summary.burst_completed_count) &&
+        task.card_summary.burst_completed_count >= 0
+          ? Math.floor(task.card_summary.burst_completed_count)
+          : Math.floor(Math.max(0, Math.floor(task.completed_items_count ?? 0)) / 2);
+      const rawTerminalOther =
+        Math.max(0, Math.floor(task.failed_items_count ?? 0)) +
+        Math.max(0, Math.floor(task.skipped_items_count ?? 0)) +
+        Math.max(0, Math.floor(task.cancelled_items_count ?? 0));
+      const logicalRemaining = Math.max(
+        0,
+        Math.floor(logicalTotal) - logicalCompleted - Math.floor(rawTerminalOther / 2),
+      );
+      return boundedBadge(Math.floor(rawPaused / 2), logicalRemaining, "scenes");
+    }
+    return boundedBadge(rawPaused, rawRemaining, "files");
   }
 
-  if (pausedCount <= 0 || remainingCount <= 0 || pausedCount >= remainingCount) {
-    return 0;
+  if (rawTotalItems <= 1) {
+    return null;
   }
-  return pausedCount;
+
+  const unit: "scenes" | "files" = task.items_unit === "files" ? "files" : "scenes";
+  if (candidateItems && !isTruncated && candidateItems.length >= rawTotalItems) {
+    const { paused, remaining } = countFromStatusList(candidateItems);
+    return boundedBadge(paused, remaining, unit);
+  }
+  const { paused, remaining } = countRawSummary();
+  return boundedBadge(paused, remaining, unit);
 }
 
 /**
