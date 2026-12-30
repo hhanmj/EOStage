@@ -1204,7 +1204,7 @@ impl MeasurementTiffSpec {
             width,
             height,
             image_description: "Sentinel-1 IW SLC L1".to_string(),
-            software: "EOStage insar-s1-safe 0.1.0".to_string(),
+            software: concat!("EOStage insar-s1-safe ", env!("CARGO_PKG_VERSION")).to_string(),
             date_time: "2000:01:01 00:00:00".to_string(),
             model_tiepoints: None,
             geo_key_directory: default_wgs84_geo_key_directory(),

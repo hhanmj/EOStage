@@ -5819,7 +5819,7 @@ mod tests {
     }
 
     #[test]
-    fn carbon_r1_security_non_overwrite_clamping_and_preview_snapshots() {
+    fn r1_security_non_overwrite_clamping_and_preview_snapshots() {
         let (_tmp, app_data, proj_root) = make_temp_pair();
         let state = InsarProjectRuntimeState::new();
         let ifg = IfgManifestRuntimeState::new();
@@ -5967,7 +5967,7 @@ mod tests {
     }
 
     #[test]
-    fn carbon_r1_unwrap_normalization_missing_outputs_and_failed_stage_block() {
+    fn r1_unwrap_normalization_missing_outputs_and_failed_stage_block() {
         let p_plus = InsarPipelineConfigParams {
             unwrap_error_method: Some("bridging+phase_closure".to_owned()),
             ..Default::default()
@@ -6094,7 +6094,7 @@ mod tests {
     }
 
     #[test]
-    fn carbon_r2_rejects_forged_snapshot_dir_non_png_and_root_workspace() {
+    fn r2_rejects_forged_snapshot_dir_non_png_and_root_workspace() {
         let (_tmp, app_data, proj_root) = make_temp_pair();
         let state = InsarProjectRuntimeState::new();
         let ifg = IfgManifestRuntimeState::new();
@@ -7224,7 +7224,7 @@ mod tests {
     }
 
     #[test]
-    fn carbon_r1_legacy_unwrap_method_compat_and_fail_closed_override() {
+    fn r1_legacy_unwrap_method_compat_and_fail_closed_override() {
         let (_tmp, app_data, proj_root) = make_temp_pair();
         let state = InsarProjectRuntimeState::new();
         let ifg = IfgManifestRuntimeState::new();
@@ -9714,7 +9714,7 @@ mod tests {
         assert!(validate_nested_subswath_path_str("rel", "rel/m.tiff").is_err());
         assert!(validate_nested_subswath_path_str("drive_rel", "C:foo.tiff").is_err());
 
-        // [Carbon M-2 / Codex R2-5] Agent multi-subswath run on project with
+        // Agent multi-subswath run on project with
         // local_burst_inputs == None must inspect fresh (0.00036 deg, write_rslc=false),
         // and explicit 0.0005 deg + esd_enabled=false must also inspect fresh.
         let p2_root = base.join("proj_none_inputs");
@@ -10194,7 +10194,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        // Carbon Minor-1: missing stable_rms MUST fail closed (stays Warn, NOT Pass)!
+        // Missing stable_rms MUST fail closed (stays Warn, NOT Pass)!
         fs::write(
             mintpy_dir
                 .join(EOSTAGE_META_DIR)
