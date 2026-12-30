@@ -2813,10 +2813,13 @@ fn execute_s3_download_with_options(
     }
 
     // Separate S3 client: NO Authorization headers, NO cookies, NO automatic redirects.
-    // Omit total wall-clock `.timeout(...)` so multi-GB HyP3 ZIPs can stream past 5 minutes;
-    // per-chunk idle stalls are enforced by the streaming watchdog channel below.
+    // Explicitly set `.timeout(idle_timeout)` on `reqwest::blocking::Client::builder()`
+    // (which applies to `send()` and each individual `Response::read()` call in reqwest 0.12,
+    // NOT total file wall-clock duration) so multi-GB HyP3 ZIPs stream cleanly past 5 minutes
+    // without being undercut by reqwest's default 30s timeout or stalling fast unit tests.
     let client = blocking_builder_with_proxy(
         reqwest::blocking::Client::builder()
+            .timeout(idle_timeout)
             .connect_timeout(S3_CONNECT_TIMEOUT.min(idle_timeout.max(Duration::from_secs(1))))
             .redirect(redirect::Policy::none())
             .user_agent(S3_USER_AGENT),
@@ -2883,7 +2886,9 @@ fn execute_s3_download_with_options(
         )?;
 
         let status = resp.status();
-        if status == StatusCode::FORBIDDEN && !refreshed_after_403 {
+        if matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED)
+            && !refreshed_after_403
+        {
             if let Some(refresher) = refresh_url {
                 refreshed_after_403 = true;
                 match refresher() {
@@ -2896,15 +2901,19 @@ fn execute_s3_download_with_options(
                     }
                     Err(refresh_err) => {
                         return Err(S3DownloadWorkerErr::Failed(format!(
-                            "云端签名链接返回 403 且刷新失败: {refresh_err}"
+                            "云端签名链接返回 {} 且刷新失败: {refresh_err}",
+                            status.as_u16()
                         )));
                     }
                 }
             }
         }
-        if matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+        ) {
             return Err(S3DownloadWorkerErr::Failed(
-                "云端文件已过期或不可访问（403/404）".to_owned(),
+                "云端文件已过期或不可访问（401/403/404）".to_owned(),
             ));
         }
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
@@ -8251,5 +8260,66 @@ Baseline: -61.24\n";
         assert_eq!(written3, 16);
         assert_eq!(fs::read(&dest3).unwrap(), b"NEW_VERSION_FULL");
         let _ = range_server.join();
+
+        // 4. HTTP 401 Unauthorized also triggers presigned URL refresh and succeeds.
+        let unauth_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unauth_addr = unauth_listener.local_addr().unwrap();
+        let unauth_payload = b"REFRESHED_AFTER_401".to_vec();
+        let unauth_body = unauth_payload.clone();
+        let unauth_server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = unauth_listener.accept() {
+                    let mut req = [0u8; 1024];
+                    let n = s.read(&mut req).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req[..n]);
+                    if req_str.starts_with("GET /stale_401.bin") {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            unauth_body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.write_all(&unauth_body);
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+        let dest4 = dir.0.join("refreshed_401.bin");
+        let key4 = DownloadKey {
+            destination_path: dest4.clone(),
+        };
+        let id4 = DownloadIdentity {
+            deployment: Hyp3Deployment::Basic,
+            job_id: "job-401".to_owned(),
+            filename: "refreshed_401.bin".to_owned(),
+            size: Some(unauth_payload.len() as u64),
+            object_url: format!("http://{unauth_addr}/stale_401.bin"),
+            s3_bucket: None,
+            s3_key: None,
+        };
+        let fresh_401_url =
+            reqwest::Url::parse(&format!("http://{unauth_addr}/fresh_401.bin")).unwrap();
+        let refresher_401 = || Ok((fresh_401_url.clone(), None));
+        let written4 = execute_s3_download_with_options(
+            &downloads_ref,
+            &key4,
+            &cancel_flag,
+            &dest4,
+            &id4,
+            reqwest::Url::parse(&format!("http://{unauth_addr}/stale_401.bin")).unwrap(),
+            None,
+            Some(unauth_payload.len() as u64),
+            ProxyPolicy::Direct,
+            Duration::from_secs(5),
+            Some(&refresher_401),
+        )
+        .expect("HTTP 401 must refresh URL and succeed");
+        assert_eq!(written4, unauth_payload.len() as u64);
+        assert_eq!(fs::read(&dest4).unwrap(), unauth_payload);
+        let _ = unauth_server.join();
     }
 }

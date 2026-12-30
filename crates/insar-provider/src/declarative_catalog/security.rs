@@ -145,11 +145,56 @@ pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Whether local DNS resolution & pinning should be enforced for `config`.
-/// When an explicit `ProxyPolicy::Manual` HTTP proxy is configured, the proxy
-/// resolves the remote hostname itself (local DNS may be unavailable or split).
-pub fn should_resolve_local_dns(config: &SecurityConfig) -> bool {
-    config.resolve_dns && !matches!(config.proxy_policy, ProxyPolicy::Manual(_))
+/// Whether local DNS lookup failures / empty answers may be delegated to an
+/// active explicit HTTP proxy (proxy-only network with no local DNS).
+/// Note: when local DNS *does* resolve under `ProxyPolicy::Manual`, every
+/// returned IP is still strictly screened against non-public/non-TUN targets so
+/// `*.nip.io`, `localtest.me`, loopback, RFC1918, and metadata domains fail closed.
+pub fn allow_unresolved_local_dns_for_proxy(config: &SecurityConfig) -> bool {
+    matches!(config.proxy_policy, ProxyPolicy::Manual(_))
+}
+
+/// Validates a domain's local DNS resolution result against SSRF rules.
+/// - Any resolved IP that is neither `is_public_ip` nor `is_tun_fake_ip` ALWAYS
+///   fails closed with `SecurityViolation`, even under `ProxyPolicy::Manual`.
+/// - Only when local DNS returns `Err(_)` or empty under `allow_unresolved_for_proxy`
+///   is remote proxy resolution permitted (`Ok(Vec::new())`).
+pub fn validate_resolved_domain_addrs(
+    domain_lc: &str,
+    lookup: Result<Vec<SocketAddr>, String>,
+    allow_unresolved_for_proxy: bool,
+) -> Result<Vec<SocketAddr>, DeclarativeCatalogError> {
+    match lookup {
+        Ok(addrs) if !addrs.is_empty() => {
+            for addr in &addrs {
+                if !(is_public_ip(addr.ip()) || is_tun_fake_ip(addr.ip())) {
+                    return Err(DeclarativeCatalogError::SecurityViolation(format!(
+                        "host '{domain_lc}' resolved to non-public IP '{}'",
+                        addr.ip()
+                    )));
+                }
+            }
+            Ok(addrs)
+        }
+        Ok(_) => {
+            if allow_unresolved_for_proxy {
+                Ok(Vec::new())
+            } else {
+                Err(DeclarativeCatalogError::SecurityViolation(format!(
+                    "DNS resolution returned no addresses for '{domain_lc}'"
+                )))
+            }
+        }
+        Err(err) => {
+            if allow_unresolved_for_proxy {
+                Ok(Vec::new())
+            } else {
+                Err(DeclarativeCatalogError::SecurityViolation(format!(
+                    "DNS resolution failed for '{domain_lc}': {err}"
+                )))
+            }
+        }
+    }
 }
 
 /// Computes the effective host allowlist for a manifest endpoint.
@@ -228,6 +273,21 @@ pub fn validate_url_with_addrs(
     allow_loopback_http: bool,
     allowed_hosts: &[String],
     check_dns: bool,
+) -> Result<ValidatedUrl, DeclarativeCatalogError> {
+    validate_url_with_policy_and_addrs(raw, allow_loopback_http, allowed_hosts, check_dns, false)
+}
+
+/// Same as `validate_url_with_addrs`, with an explicit `allow_unresolved_for_proxy`
+/// flag for `ProxyPolicy::Manual`: local DNS is still screened when reachable (so
+/// `*.nip.io`, `localtest.me`, loopback, RFC1918, and metadata domains fail closed),
+/// while pure-proxy networks where local DNS fails or returns empty may delegate
+/// hostname resolution to the proxy.
+pub fn validate_url_with_policy_and_addrs(
+    raw: &str,
+    allow_loopback_http: bool,
+    allowed_hosts: &[String],
+    check_dns: bool,
+    allow_unresolved_for_proxy: bool,
 ) -> Result<ValidatedUrl, DeclarativeCatalogError> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).map_err(|err| {
@@ -321,27 +381,12 @@ pub fn validate_url_with_addrs(
             check_host_allowlist(&parsed, allowed_hosts)?;
             if check_dns {
                 let port = parsed.port_or_known_default().unwrap_or(443);
-                let addrs = (domain_lc.as_str(), port)
+                let lookup = (domain_lc.as_str(), port)
                     .to_socket_addrs()
-                    .map_err(|err| {
-                        DeclarativeCatalogError::SecurityViolation(format!(
-                            "DNS resolution failed for '{domain_lc}': {err}"
-                        ))
-                    })?;
-                for addr in addrs {
-                    if !(is_public_ip(addr.ip()) || is_tun_fake_ip(addr.ip())) {
-                        return Err(DeclarativeCatalogError::SecurityViolation(format!(
-                            "host '{domain_lc}' resolved to non-public IP '{}'",
-                            addr.ip()
-                        )));
-                    }
-                    resolved_addrs.push(addr);
-                }
-                if resolved_addrs.is_empty() {
-                    return Err(DeclarativeCatalogError::SecurityViolation(format!(
-                        "DNS resolution returned no addresses for '{domain_lc}'"
-                    )));
-                }
+                    .map(|it| it.collect::<Vec<_>>())
+                    .map_err(|err| err.to_string());
+                resolved_addrs =
+                    validate_resolved_domain_addrs(&domain_lc, lookup, allow_unresolved_for_proxy)?;
             }
         }
         Host::Ipv4(ip) => {
@@ -392,6 +437,24 @@ pub fn redirect_target_allowed_with_addrs(
     allowed_hosts: &[String],
     check_dns: bool,
 ) -> Result<ValidatedUrl, DeclarativeCatalogError> {
+    redirect_target_allowed_with_policy_and_addrs(
+        initial,
+        target,
+        allow_loopback_http,
+        allowed_hosts,
+        check_dns,
+        false,
+    )
+}
+
+pub fn redirect_target_allowed_with_policy_and_addrs(
+    initial: Option<&Url>,
+    target: &Url,
+    allow_loopback_http: bool,
+    allowed_hosts: &[String],
+    check_dns: bool,
+    allow_unresolved_for_proxy: bool,
+) -> Result<ValidatedUrl, DeclarativeCatalogError> {
     if allow_loopback_http && is_loopback_host(target.host()) {
         let initial_is_loopback = initial.is_some_and(|u| is_loopback_host(u.host()));
         if !initial_is_loopback {
@@ -409,17 +472,18 @@ pub fn redirect_target_allowed_with_addrs(
     } else {
         allowed_hosts.to_vec()
     };
-    validate_url_with_addrs(
+    validate_url_with_policy_and_addrs(
         target.as_str(),
         allow_loopback_http,
         &effective_hosts,
         check_dns,
+        allow_unresolved_for_proxy,
     )
 }
 
 /// Builds a single-hop hardened `reqwest::blocking::Client` with automatic redirects
 /// disabled (`Policy::none()`) and DNS pinned via `resolve_to_addrs` when validated
-/// addresses were resolved.
+/// non-TUN public addresses were resolved under non-Manual routing.
 pub fn build_pinned_hop_client(
     config: &SecurityConfig,
     validated: &ValidatedUrl,
@@ -432,7 +496,11 @@ pub fn build_pinned_hop_client(
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(USER_AGENT);
 
-    if !matches!(config.proxy_policy, ProxyPolicy::Manual(_)) {
+    let has_tun_fake_ip = validated
+        .resolved_addrs
+        .iter()
+        .any(|addr| is_tun_fake_ip(addr.ip()));
+    if !matches!(config.proxy_policy, ProxyPolicy::Manual(_)) && !has_tun_fake_ip {
         if let Some(Host::Domain(domain)) = validated.url.host() {
             if !validated.resolved_addrs.is_empty() {
                 let domain_lc = domain.trim_end_matches('.').to_ascii_lowercase();
@@ -647,11 +715,51 @@ mod tun_and_proxy_tests {
         // Literal IP 198.18.0.1 URL MUST remain blocked
         assert!(validate_url("https://198.18.0.1/stac", false, &[], false).is_err());
 
-        // Manual proxy skips local DNS resolution; System/Direct keeps it
+        // Manual proxy permits unresolved local DNS (proxy-only network), while STILL
+        // screening resolved non-public IPs (blocking *.nip.io / localtest.me / metadata)!
         let mut cfg = SecurityConfig::default();
-        assert!(should_resolve_local_dns(&cfg));
+        assert!(!allow_unresolved_local_dns_for_proxy(&cfg));
         cfg.proxy_policy =
             ProxyPolicy::Manual(insar_core::ManualProxy::new("127.0.0.1", 7890).unwrap());
-        assert!(!should_resolve_local_dns(&cfg));
+        assert!(allow_unresolved_local_dns_for_proxy(&cfg));
+
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 443));
+        let metadata = SocketAddr::from(([169, 254, 169, 254], 443));
+        let rfc1918 = SocketAddr::from(([192, 168, 1, 1], 443));
+        let tun_ip = SocketAddr::from(([198, 18, 0, 42], 443));
+
+        // Even with allow_unresolved_for_proxy=true (Manual proxy), resolved private/loopback/metadata IPs MUST fail closed
+        assert!(
+            validate_resolved_domain_addrs("127.0.0.1.nip.io", Ok(vec![loopback]), true).is_err()
+        );
+        assert!(
+            validate_resolved_domain_addrs("169.254.169.254.nip.io", Ok(vec![metadata]), true)
+                .is_err()
+        );
+        assert!(
+            validate_resolved_domain_addrs("corp.example.com", Ok(vec![rfc1918]), true).is_err()
+        );
+
+        // TUN Fake-IP for validated domain is allowed
+        assert_eq!(
+            validate_resolved_domain_addrs("stac.example.org", Ok(vec![tun_ip]), true).unwrap(),
+            vec![tun_ip]
+        );
+
+        // Local DNS failure / empty allowed ONLY when allow_unresolved_for_proxy=true
+        assert!(
+            validate_resolved_domain_addrs("stac.example.org", Err("NXDOMAIN".into()), true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            validate_resolved_domain_addrs("stac.example.org", Ok(vec![]), true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            validate_resolved_domain_addrs("stac.example.org", Err("NXDOMAIN".into()), false)
+                .is_err()
+        );
     }
 }

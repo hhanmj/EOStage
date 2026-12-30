@@ -15,6 +15,7 @@ use insar_application_service::ExternalDownloadControlSignal;
 #[derive(Debug)]
 pub struct XyzTileControl {
     paused: AtomicBool,
+    resumed_since_pause: AtomicBool,
     cancelled: AtomicBool,
     deleted: AtomicBool,
     exiting: AtomicBool,
@@ -39,6 +40,7 @@ impl XyzTileControl {
     pub fn new() -> Self {
         Self {
             paused: AtomicBool::new(false),
+            resumed_since_pause: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             deleted: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
@@ -51,6 +53,11 @@ impl XyzTileControl {
     #[inline]
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn was_resumed_since_pause(&self) -> bool {
+        self.resumed_since_pause.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -86,12 +93,14 @@ impl XyzTileControl {
     }
 
     pub fn request_pause(&self) {
+        self.resumed_since_pause.store(false, Ordering::Release);
         self.paused.store(true, Ordering::Release);
         let _guard = self.wake_lock.lock();
         self.wake_cv.notify_all();
     }
 
     pub fn request_resume(&self) {
+        self.resumed_since_pause.store(true, Ordering::Release);
         self.paused.store(false, Ordering::Release);
         let _guard = self.wake_lock.lock();
         self.wake_cv.notify_all();
@@ -275,7 +284,23 @@ impl XyzTileTaskRegistry {
     /// concurrent `request_resume_or_schedule_rearm` during post-pipeline
     /// teardown schedules a fresh coordinator re-arm instead of returning
     /// `Resumed` against an already-exiting worker.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn mark_exiting(&self, task_id: &str, generation: u64) {
+        let _ = self.mark_exiting_for_outcome(task_id, generation, false);
+    }
+
+    /// Atomically mark a registered task as exiting under `entries.lock()`.
+    /// When `exited_paused` is true (worker exited via `WorkerRunOutcome::Paused`),
+    /// if a concurrent `Resume` already cleared `paused` (`!is_paused() && was_resumed_since_pause()`)
+    /// before `mark_exiting` was observed, schedule a fresh coordinator re-arm so
+    /// the resumed task is never overwritten back to `Paused`. Returns `true` if
+    /// re-arm is pending.
+    pub fn mark_exiting_for_outcome(
+        &self,
+        task_id: &str,
+        generation: u64,
+        exited_paused: bool,
+    ) -> bool {
         let guard = match self.entries.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -283,8 +308,17 @@ impl XyzTileTaskRegistry {
         if let Some(entry) = guard.get(task_id) {
             if entry.generation == generation {
                 entry.control.mark_exiting();
+                if exited_paused
+                    && !entry.control.is_cancelled()
+                    && !entry.control.is_paused()
+                    && entry.control.was_resumed_since_pause()
+                {
+                    entry.control.schedule_rearm();
+                }
+                return entry.control.is_rearm_pending();
             }
         }
+        false
     }
 
     /// Atomically decide whether a Resume/Retry request should wake an active

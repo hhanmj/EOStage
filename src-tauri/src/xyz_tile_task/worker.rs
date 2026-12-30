@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 use insar_core::ProxyPolicy;
 use insar_download::disk_guard::{default_free_space_probe, FreeSpaceProbe};
-use insar_provider::network_proxy::blocking_builder_with_proxy;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 
 use crate::direct_download_bridge::proxy_policy_for_app_dir;
@@ -71,18 +70,131 @@ enum WorkerEvent {
 type PinnedClientEntry = (Vec<SocketAddr>, Arc<reqwest::blocking::Client>);
 type PinnedClientMap = HashMap<(String, u16, String), PinnedClientEntry>;
 
-fn proxy_policy_cache_key(policy: ProxyPolicy) -> String {
-    match policy {
-        ProxyPolicy::Direct => "direct".to_owned(),
-        ProxyPolicy::System => "system".to_owned(),
-        ProxyPolicy::Manual(manual) => format!("manual:{}", manual.url()),
-    }
+/// Transport route resolved for a single XYZ tile HTTP hop.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum XyzHopTransport {
+    /// Direct connection (explicit `.no_proxy()`) with optional pinned public IPs
+    /// (`pinned_addrs` is empty when connecting via domain-resolved TUN Fake-IP).
+    Direct { pinned_addrs: Vec<SocketAddr> },
+    /// Builtin official HTTPS basemap routed directly through an active HTTP proxy
+    /// (`.no_proxy().proxy(...)`) so proxy-only networks (PIT-006) and TUN Fake-IP work.
+    BuiltinHttpsProxy { proxy_url: String },
+    /// Custom source or unknown cross-origin redirect routed through an active HTTP
+    /// proxy MUST pass strict public DNS screening and pin via `IpPinnedConnectProxyGuard`.
+    CustomPinnedProxy {
+        proxy_url: String,
+        public_addrs: Vec<SocketAddr>,
+    },
 }
 
-/// Bounded per-`(host, port, proxy_policy)` cache of DNS-pinned `reqwest::blocking::Client`
-/// instances so the TCP connection is strictly bound to the SSRF-validated
-/// `SocketAddr`s (preventing TOCTOU DNS-rebinding attacks) while honoring
-/// `network-settings.json` (`Direct` / `System` / `Manual` proxy policies).
+fn is_same_official_domain(initial_host: &str, next_host: &str) -> bool {
+    let init = initial_host.trim_end_matches('.').to_ascii_lowercase();
+    let next = next_host.trim_end_matches('.').to_ascii_lowercase();
+    if init.is_empty() || next.is_empty() {
+        return false;
+    }
+    if init == next {
+        return true;
+    }
+    let init_labels: Vec<&str> = init.split('.').collect();
+    let next_labels: Vec<&str> = next.split('.').collect();
+    if init_labels.len() < 2 || next_labels.len() < 2 {
+        return false;
+    }
+    let init_base = (
+        init_labels[init_labels.len() - 2],
+        init_labels[init_labels.len() - 1],
+    );
+    let next_base = (
+        next_labels[next_labels.len() - 2],
+        next_labels[next_labels.len() - 1],
+    );
+    // Avoid treating multi-level public suffixes (e.g. `.co.uk`, `.com.cn`, `.gov.cn`)
+    // as a single shared registrable domain.
+    if matches!(
+        init_base.0,
+        "co" | "com" | "org" | "net" | "gov" | "edu" | "ac"
+    ) && init_base.1.len() == 2
+    {
+        return init_labels.len() >= 3
+            && next_labels.len() >= 3
+            && init_labels[init_labels.len() - 3..] == next_labels[next_labels.len() - 3..];
+    }
+    init_base == next_base
+}
+
+type SystemProxyLookupFn = dyn Fn(&str, &str, u16) -> Result<Option<String>, String>;
+type DnsLookupFn = dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>;
+
+/// Resolve the SSRF-enforced transport plan for a single XYZ tile hop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_xyz_hop_transport_with(
+    current_url: &reqwest::Url,
+    source_key: &str,
+    unknown_cross_origin_redirect: bool,
+    proxy_policy: ProxyPolicy,
+    allow_loopback: bool,
+    system_proxy_lookup: &SystemProxyLookupFn,
+    dns_lookup: &DnsLookupFn,
+) -> Result<XyzHopTransport, String> {
+    let host = current_url
+        .host_str()
+        .ok_or_else(|| "XYZ_SSRF_MISSING_HOST".to_owned())?;
+    let port = current_url.port_or_known_default().unwrap_or(443);
+
+    let active_proxy: Option<String> = if allow_loopback {
+        None
+    } else {
+        match proxy_policy {
+            ProxyPolicy::Direct => None,
+            ProxyPolicy::Manual(manual) => Some(manual.url().to_owned()),
+            ProxyPolicy::System => system_proxy_lookup(current_url.scheme(), host, port)
+                .ok()
+                .flatten(),
+        }
+    };
+
+    if let Some(proxy_url) = active_proxy {
+        let is_builtin_official_https = source_key != "custom"
+            && !unknown_cross_origin_redirect
+            && current_url.scheme() == "https";
+        if is_builtin_official_https {
+            return Ok(XyzHopTransport::BuiltinHttpsProxy { proxy_url });
+        }
+
+        // Custom source or unknown cross-origin redirect under active proxy:
+        // fail closed on local DNS screening and require strictly public (non-TUN)
+        // HTTPS targets that can be pinned through `IpPinnedConnectProxyGuard`.
+        if current_url.scheme() != "https" {
+            return Err(format!(
+                "XYZ_SSRF_PROXY_HTTPS_REQUIRED: custom or cross-origin proxied tile URL must use https ({})",
+                redact_tile_url_secrets(current_url.as_str())
+            ));
+        }
+        let addrs =
+            verify_dns_ssrf_strict_public_with_resolver(current_url, allow_loopback, |h, p| {
+                dns_lookup(h, p)
+            })?;
+        return Ok(XyzHopTransport::CustomPinnedProxy {
+            proxy_url,
+            public_addrs: addrs,
+        });
+    }
+
+    // Direct route (`ProxyPolicy::Direct` or `ProxyPolicy::System` with no active proxy):
+    // validate local DNS fail-closed, allow domain-resolved TUN Fake-IP without pinning it,
+    // pin strictly public IPs, and always build with `.no_proxy()`.
+    let addrs =
+        verify_dns_ssrf_with_resolver(current_url, allow_loopback, |h, p| dns_lookup(h, p))?;
+    let has_tun_fake_ip = addrs.iter().any(|a| is_tun_fake_ip(a.ip()));
+    let pinned_addrs = if has_tun_fake_ip { Vec::new() } else { addrs };
+    Ok(XyzHopTransport::Direct { pinned_addrs })
+}
+
+/// Bounded per-`(host, port, route_key)` cache of DNS-pinned `reqwest::blocking::Client`
+/// instances so direct TCP connections are strictly bound to SSRF-validated
+/// `SocketAddr`s (preventing TOCTOU DNS-rebinding attacks) with explicit `.no_proxy()`,
+/// while builtin official HTTPS basemaps reuse proxy-routed clients cleanly.
 struct PinnedClientCache {
     app_data_dir: PathBuf,
     entries: Mutex<PinnedClientMap>,
@@ -104,19 +216,13 @@ impl PinnedClientCache {
         }
     }
 
-    fn get_or_build(
+    fn get_or_build_direct(
         &self,
         host: &str,
         port: u16,
         addrs: &[SocketAddr],
-        proxy_policy: ProxyPolicy,
-        allow_loopback: bool,
     ) -> Result<Arc<reqwest::blocking::Client>, String> {
-        let key = (
-            host.to_ascii_lowercase(),
-            port,
-            proxy_policy_cache_key(proxy_policy),
-        );
+        let key = (host.to_ascii_lowercase(), port, "direct".to_owned());
         {
             let guard = match self.entries.lock() {
                 Ok(g) => g,
@@ -133,15 +239,11 @@ impl PinnedClientCache {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-            .user_agent(EOSTAGE_TILE_USER_AGENT);
+            .user_agent(EOSTAGE_TILE_USER_AGENT)
+            .no_proxy();
         if !addrs.is_empty() {
             builder = builder.resolve_to_addrs(host, addrs);
         }
-        builder = if allow_loopback {
-            builder.no_proxy()
-        } else {
-            blocking_builder_with_proxy(builder, proxy_policy)
-        };
         let built = Arc::new(
             builder
                 .build()
@@ -156,6 +258,52 @@ impl PinnedClientCache {
             guard.clear();
         }
         guard.insert(key, (addrs.to_vec(), Arc::clone(&built)));
+        Ok(built)
+    }
+
+    fn get_or_build_proxy(
+        &self,
+        host: &str,
+        port: u16,
+        proxy_url: &str,
+    ) -> Result<Arc<reqwest::blocking::Client>, String> {
+        let key = (
+            host.to_ascii_lowercase(),
+            port,
+            format!("proxy:{proxy_url}"),
+        );
+        {
+            let guard = match self.entries.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some((_, client)) = guard.get(&key) {
+                return Ok(Arc::clone(client));
+            }
+        }
+
+        let proxy =
+            reqwest::Proxy::all(proxy_url).map_err(|e| format!("XYZ_HTTP_PROXY_INVALID: {e}"))?;
+        let built = Arc::new(
+            reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+                .user_agent(EOSTAGE_TILE_USER_AGENT)
+                .no_proxy()
+                .proxy(proxy)
+                .build()
+                .map_err(|e| format!("XYZ_HTTP_CLIENT_INIT_FAILED: {e}"))?,
+        );
+
+        let mut guard = match self.entries.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.len() >= MAX_PINNED_CLIENT_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, (Vec::new(), Arc::clone(&built)));
         Ok(built)
     }
 }
@@ -217,6 +365,7 @@ pub fn run_tile_download_pipeline(
     if let Err(err) =
         check_disk_headroom(free_probe.as_ref(), &spec.output_dir, min_free_disk_bytes)
     {
+        control.mark_exiting();
         tracker.set_phase(TileDownloadPhase::Paused, Some(err.clone()));
         return WorkerRunOutcome::Paused(err);
     }
@@ -229,6 +378,7 @@ pub fn run_tile_download_pipeline(
     ) {
         Ok(w) => w,
         Err(err) => {
+            control.mark_exiting();
             tracker.set_phase(TileDownloadPhase::Failed, Some(err.clone()));
             return WorkerRunOutcome::Failed(err);
         }
@@ -237,6 +387,7 @@ pub fn run_tile_download_pipeline(
     let header_map = match build_header_map(&spec.validated_headers) {
         Ok(h) => Arc::new(h),
         Err(err) => {
+            control.mark_exiting();
             writer.abort_and_cleanup();
             tracker.set_phase(TileDownloadPhase::Failed, Some(err.clone()));
             return WorkerRunOutcome::Failed(err);
@@ -251,6 +402,7 @@ pub fn run_tile_download_pipeline(
             let reason =
                 "XYZ_MISSING_TIANDITU_TOKEN: Tianditu tile sources require at least one configured Tianditu API token"
                     .to_owned();
+            control.mark_exiting();
             writer.abort_and_cleanup();
             tracker.set_phase(TileDownloadPhase::Failed, Some(reason.clone()));
             return WorkerRunOutcome::Failed(reason);
@@ -442,6 +594,11 @@ pub fn run_tile_download_pipeline(
     for handle in worker_handles {
         let _ = handle.join();
     }
+
+    // Mark exiting BEFORE any post-loop `writer.pause_and_flush()`, `writer.finalize()`,
+    // or terminal return so a concurrent `Resume` arriving during disk flush/packaging
+    // schedules a fresh coordinator re-arm instead of being overwritten back to `Paused`.
+    control.mark_exiting();
 
     if control.is_cancelled() {
         writer.abort_and_cleanup();
@@ -673,7 +830,14 @@ fn fetch_tile_with_retries(
         };
         let url = build_async_xyz_tile_url(source_key, custom_tpl, z, x, y, token_str);
 
-        match fetch_tile_ssrf_guarded(client_cache, &url, headers, allow_loopback, max_tile_bytes) {
+        match fetch_tile_ssrf_guarded(
+            client_cache,
+            source_key,
+            &url,
+            headers,
+            allow_loopback,
+            max_tile_bytes,
+        ) {
             Ok(bytes) => {
                 if is_valid_tile_image_bytes(&bytes) {
                     let ext = inspect_xyz_tile_header(&bytes).detected_ext;
@@ -742,6 +906,7 @@ enum FetchError {
 
 fn fetch_tile_ssrf_guarded(
     client_cache: &PinnedClientCache,
+    source_key: &str,
     raw_url: &str,
     headers: &HeaderMap,
     allow_loopback: bool,
@@ -761,23 +926,69 @@ fn fetch_tile_ssrf_guarded(
         .unwrap_or_default();
     let initial_port = current_url.port_or_known_default();
     let mut cross_origin_redirected = false;
+    let mut unknown_cross_origin_redirect = false;
 
     for _hop in 0..=MAX_REDIRECT_HOPS {
         validate_url_ssrf(&current_url, allow_loopback).map_err(FetchError::Permanent)?;
         let proxy_policy =
             client_cache.effective_proxy_policy(current_url.as_str(), allow_loopback);
-        let pinned_addrs = if matches!(proxy_policy, ProxyPolicy::Manual(_)) {
-            Vec::new()
-        } else {
-            verify_dns_ssrf(&current_url, allow_loopback).map_err(FetchError::Permanent)?
-        };
         let host = current_url
             .host_str()
             .ok_or_else(|| FetchError::Permanent("XYZ_SSRF_MISSING_HOST".to_owned()))?;
         let port = current_url.port_or_known_default().unwrap_or(443);
-        let client = client_cache
-            .get_or_build(host, port, &pinned_addrs, proxy_policy, allow_loopback)
-            .map_err(FetchError::Permanent)?;
+
+        let transport = resolve_xyz_hop_transport_with(
+            &current_url,
+            source_key,
+            unknown_cross_origin_redirect,
+            proxy_policy,
+            allow_loopback,
+            &crate::app_update::resolve_effective_system_proxy_url,
+            &|h, p| (h, p).to_socket_addrs().map(|it| it.collect()),
+        )
+        .map_err(FetchError::Permanent)?;
+
+        let mut _pinned_proxy_guard: Option<insar_download::IpPinnedConnectProxyGuard> = None;
+        let client: Arc<reqwest::blocking::Client> = match transport {
+            XyzHopTransport::Direct { pinned_addrs } => client_cache
+                .get_or_build_direct(host, port, &pinned_addrs)
+                .map_err(FetchError::Permanent)?,
+            XyzHopTransport::BuiltinHttpsProxy { proxy_url } => client_cache
+                .get_or_build_proxy(host, port, &proxy_url)
+                .map_err(FetchError::Permanent)?,
+            XyzHopTransport::CustomPinnedProxy {
+                proxy_url,
+                public_addrs,
+            } => {
+                let (guard, local_bridge_url) = insar_download::IpPinnedConnectProxyGuard::spawn(
+                    &proxy_url,
+                    host,
+                    port,
+                    &public_addrs,
+                    HTTP_TIMEOUT_SECS,
+                )
+                .map_err(|e| {
+                    FetchError::Permanent(format!(
+                        "XYZ_SSRF_PROXY_PIN_FAILED: cannot pin custom/redirect tile proxy connection: {e}"
+                    ))
+                })?;
+                let proxy = reqwest::Proxy::all(&local_bridge_url)
+                    .map_err(|e| FetchError::Permanent(format!("XYZ_HTTP_PROXY_INVALID: {e}")))?;
+                let built = reqwest::blocking::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(20))
+                    .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+                    .user_agent(EOSTAGE_TILE_USER_AGENT)
+                    .no_proxy()
+                    .proxy(proxy)
+                    .build()
+                    .map_err(|e| {
+                        FetchError::Permanent(format!("XYZ_HTTP_CLIENT_INIT_FAILED: {e}"))
+                    })?;
+                _pinned_proxy_guard = Some(guard);
+                Arc::new(built)
+            }
+        };
 
         let req_headers = if cross_origin_redirected {
             let mut safe = HeaderMap::new();
@@ -825,6 +1036,9 @@ fn fetch_tile_ssrf_guarded(
                 || next_url.port_or_known_default() != initial_port
             {
                 cross_origin_redirected = true;
+                if !is_same_official_domain(&initial_host, &next_host) {
+                    unknown_cross_origin_redirect = true;
+                }
             }
             current_url = next_url;
             continue;
@@ -873,6 +1087,7 @@ fn fetch_tile_ssrf_guarded(
 
 /// Fail-closed DNS SSRF validator returning the exact validated `SocketAddr`s
 /// to pin on the HTTP client.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn verify_dns_ssrf(
     url: &reqwest::Url,
     allow_loopback: bool,
@@ -880,6 +1095,49 @@ pub(crate) fn verify_dns_ssrf(
     verify_dns_ssrf_with_resolver(url, allow_loopback, |host, port| {
         (host, port).to_socket_addrs().map(|it| it.collect())
     })
+}
+
+/// Strict fail-closed DNS validator for proxied `"custom"` sources and unknown
+/// cross-origin redirects: rejects ALL blocked IPs including TUN Fake-IP (`198.18.0.0/15`)
+/// so only genuine public IPs can be passed to `IpPinnedConnectProxyGuard`.
+pub(crate) fn verify_dns_ssrf_strict_public_with_resolver<F>(
+    url: &reqwest::Url,
+    allow_loopback: bool,
+    resolve: F,
+) -> Result<Vec<SocketAddr>, String>
+where
+    F: FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+{
+    let host = url
+        .host_str()
+        .ok_or_else(|| "XYZ_SSRF_MISSING_HOST".to_owned())?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        if is_blocked_ip(ip, allow_loopback) {
+            return Err(format!(
+                "XYZ_SSRF_DNS_BLOCKED: host '{host}' is a blocked IP '{ip}'"
+            ));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let addrs = resolve(host, port)
+        .map_err(|e| format!("XYZ_SSRF_DNS_RESOLUTION_FAILED: cannot resolve '{host}': {e}"))?;
+    if addrs.is_empty() {
+        return Err(format!(
+            "XYZ_SSRF_DNS_RESOLUTION_FAILED: host '{host}' resolved to zero addresses"
+        ));
+    }
+    for addr in &addrs {
+        if is_blocked_ip(addr.ip(), allow_loopback) {
+            return Err(format!(
+                "XYZ_SSRF_DNS_BLOCKED: host '{host}' resolved to non-public IP '{}'",
+                addr.ip()
+            ));
+        }
+    }
+    Ok(addrs)
 }
 
 /// Core fail-closed DNS SSRF validator with injectable resolver so unit tests

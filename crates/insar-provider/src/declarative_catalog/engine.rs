@@ -490,12 +490,14 @@ impl DeclarativeCatalogEngine {
             cursor,
         )?;
 
-        let resolve_dns = security::should_resolve_local_dns(&self.security);
-        let mut current_validated = security::validate_url_with_addrs(
+        let allow_unresolved_for_proxy =
+            security::allow_unresolved_local_dns_for_proxy(&self.security);
+        let mut current_validated = security::validate_url_with_policy_and_addrs(
             initial_url.as_str(),
             self.security.allow_loopback_http,
             &effective_hosts,
-            resolve_dns,
+            self.security.resolve_dns,
+            allow_unresolved_for_proxy,
         )
         .map_err(|err| scrub_catalog_error(err, &scrubber))?;
         let mut current_method = initial_method;
@@ -588,12 +590,13 @@ impl DeclarativeCatalogEngine {
                         scrubber.scrub(&format!("invalid redirect Location URL: {err}")),
                     )
                 })?;
-                let next_validated = security::redirect_target_allowed_with_addrs(
+                let next_validated = security::redirect_target_allowed_with_policy_and_addrs(
                     Some(&initial_url),
                     &next_url,
                     self.security.allow_loopback_http,
                     &effective_hosts,
-                    resolve_dns,
+                    self.security.resolve_dns,
+                    allow_unresolved_for_proxy,
                 )
                 .map_err(|err| scrub_catalog_error(err, &scrubber))?;
 

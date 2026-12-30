@@ -547,6 +547,51 @@ impl Default for DownloadLimits {
     }
 }
 
+const OPEN_SCIENCE_TRUSTED_PROXY_HOSTS: &[&str] = &[
+    "zenodo.org",
+    "figshare.com",
+    "osf.io",
+    "pangaea.de",
+    "datadryad.org",
+    "dataverse.harvard.edu",
+    "ess-dive.lbl.gov",
+];
+
+const OPEN_SCIENCE_TRUSTED_STORAGE_SUFFIXES: &[&str] =
+    &["amazonaws.com", "cloudfront.net", "digitaloceanspaces.com"];
+
+fn host_matches_domain_or_subdomain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len() + 1
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+fn host_is_strict_subdomain(host: &str, suffix: &str) -> bool {
+    host.len() > suffix.len() + 1
+        && host.ends_with(suffix)
+        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+}
+
+fn is_trusted_open_science_proxy_host(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    OPEN_SCIENCE_TRUSTED_PROXY_HOSTS
+        .iter()
+        .any(|domain| host_matches_domain_or_subdomain(&host, domain))
+        || OPEN_SCIENCE_TRUSTED_STORAGE_SUFFIXES
+            .iter()
+            .any(|suffix| host_is_strict_subdomain(&host, suffix))
+}
+
 fn build_hop_client(
     url: &reqwest::Url,
     proxy_policy: ProxyPolicy,
@@ -559,10 +604,39 @@ fn build_hop_client(
     ),
     ShellError,
 > {
-    // Omit total wall-clock `.timeout(...)` so 512 MiB science archives do not
-    // get killed mid-stream on slower connections; per-chunk idle stalls are
-    // enforced by the streaming watchdog channel below.
+    build_hop_client_with_resolvers(
+        url,
+        proxy_policy,
+        idle_timeout,
+        allow_loopback,
+        &crate::app_update::resolve_effective_system_proxy_url,
+        &|host, port| (host, port).to_socket_addrs().map(|it| it.collect()),
+    )
+}
+
+type SystemProxyLookupFn = dyn Fn(&str, &str, u16) -> Result<Option<String>, String>;
+type DnsLookupFn = dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>;
+
+fn build_hop_client_with_resolvers(
+    url: &reqwest::Url,
+    proxy_policy: ProxyPolicy,
+    idle_timeout: Duration,
+    allow_loopback: bool,
+    system_proxy_lookup: &SystemProxyLookupFn,
+    dns_lookup: &DnsLookupFn,
+) -> Result<
+    (
+        reqwest::blocking::Client,
+        Option<insar_download::IpPinnedConnectProxyGuard>,
+    ),
+    ShellError,
+> {
+    // Explicitly set `.timeout(idle_timeout)` on `reqwest::blocking::Client::builder()`
+    // (which in reqwest 0.12 applies to `send()` and each individual `Response::read()` call,
+    // overriding the default 30s timeout that would otherwise undercut our 45s `idle_timeout`
+    // or stall fast unit-test reader threads).
     let builder = reqwest::blocking::Client::builder()
+        .timeout(idle_timeout)
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT.min(idle_timeout.max(Duration::from_secs(1))))
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())
@@ -576,7 +650,7 @@ fn build_hop_client(
                 "URL missing host",
             )
         })?;
-        // Strip brackets for IPv6 literals so `to_socket_addrs` and `resolve_to_addrs`
+        // Strip brackets for IPv6 literals so DNS lookup and `resolve_to_addrs`
         // handle both domain names and IPv6 literals cleanly.
         let host = raw_host
             .strip_prefix('[')
@@ -584,65 +658,114 @@ fn build_hop_client(
             .unwrap_or(raw_host);
         let port = url.port_or_known_default().unwrap_or(443);
 
-        // Always resolve and validate IPs fail-closed across Direct, System,
-        // and Manual proxy policies (permitting 198.18.0.0/15 TUN Fake-IP for
-        // validated non-literal HTTPS domain names, never literal IP URLs).
-        let resolved: Vec<SocketAddr> = (host, port)
-            .to_socket_addrs()
-            .map_err(|err| {
-                open_science_err(
-                    "OPEN_SCIENCE_UPSTREAM_ERROR",
-                    "open_science.upstream_error",
-                    format!("DNS resolution failed for '{host}': {err}"),
-                )
-            })?
-            .collect();
-        validate_resolved_addrs_for_hop(url, host, &resolved)?;
+        // Resolve active proxy uniformly across Direct, Manual, and OS System proxy
+        // (including Windows Registry / macOS SCDynamicStore, never silently falling back
+        // to an unpinned reqwest system proxy).
+        let active_proxy: Option<String> = match proxy_policy {
+            ProxyPolicy::Direct => None,
+            ProxyPolicy::Manual(manual) => Some(manual.url().to_owned()),
+            ProxyPolicy::System => {
+                system_proxy_lookup(url.scheme(), host, port).map_err(|err| {
+                    open_science_err(
+                        "OPEN_SCIENCE_BLOCKED_URL",
+                        "open_science.blocked_url",
+                        format!("invalid system proxy configuration: {err}"),
+                    )
+                })?
+            }
+        };
 
-        if let Some(upstream_proxy) =
-            insar_download::resolve_effective_http_proxy_for_url(proxy_policy, url)
-        {
-            let (guard, local_proxy_url) = insar_download::IpPinnedConnectProxyGuard::spawn(
-                &upstream_proxy,
-                host,
-                port,
-                &resolved,
-                idle_timeout.as_secs().max(5),
-            )
-            .map_err(|err| {
+        if let Some(upstream_proxy) = active_proxy {
+            // 1. Always screen local DNS first when resolvable so any domain resolving
+            //    to non-public, non-TUN targets (loopback, RFC1918, metadata, *.nip.io)
+            //    fails closed immediately even under an active proxy.
+            let local_dns = dns_lookup(host, port)
+                .ok()
+                .filter(|addrs| !addrs.is_empty());
+            if let Some(ref addrs) = local_dns {
+                validate_resolved_addrs_for_hop(url, host, addrs)?;
+            }
+
+            // 2. When local DNS resolved to pure public (non-TUN) IPs, prefer an
+            //    IP-pinned CONNECT tunnel so arbitrary public science hosts work safely.
+            let pure_public_addrs = local_dns
+                .as_ref()
+                .filter(|addrs| !addrs.iter().any(|a| is_tun_fake_ip(a.ip())));
+            if let Some(addrs) = pure_public_addrs {
+                if let Ok((guard, local_proxy_url)) =
+                    insar_download::IpPinnedConnectProxyGuard::spawn(
+                        &upstream_proxy,
+                        host,
+                        port,
+                        addrs,
+                        idle_timeout.as_secs().max(5),
+                    )
+                {
+                    let proxy = reqwest::Proxy::all(&local_proxy_url).map_err(|err| {
+                        open_science_err(
+                            "OPEN_SCIENCE_UPSTREAM_ERROR",
+                            "open_science.upstream_error",
+                            format!("failed to configure pinned proxy client: {err}"),
+                        )
+                    })?;
+                    let client = builder.no_proxy().proxy(proxy).build().map_err(|err| {
+                        open_science_err(
+                            "OPEN_SCIENCE_UPSTREAM_ERROR",
+                            "open_science.upstream_error",
+                            format!("failed to build download HTTP client: {err}"),
+                        )
+                    })?;
+                    return Ok((client, Some(guard)));
+                }
+            }
+
+            // 3. Fallback when TUN Fake-IP is active, local DNS is unavailable (proxy-only
+            //    network), or upstream proxy is a LAN/https ManualProxy that
+            //    IpPinnedConnectProxyGuard cannot attach to: allow hostname CONNECT ONLY
+            //    for trusted HTTPS open-science repositories and official object storage.
+            if !is_trusted_open_science_proxy_host(url) {
+                return Err(open_science_err(
+                    "OPEN_SCIENCE_BLOCKED_URL",
+                    "open_science.blocked_url",
+                    format!("unpinned proxy routing rejected for non-allowlisted host '{host}'"),
+                ));
+            }
+            let proxy = reqwest::Proxy::all(&upstream_proxy).map_err(|err| {
                 open_science_err(
                     "OPEN_SCIENCE_BLOCKED_URL",
                     "open_science.blocked_url",
-                    format!("failed to pin upstream proxy connection: {err}"),
+                    format!("invalid proxy URL: {err}"),
                 )
             })?;
-            let proxy = reqwest::Proxy::all(&local_proxy_url).map_err(|err| {
-                open_science_err(
-                    "OPEN_SCIENCE_UPSTREAM_ERROR",
-                    "open_science.upstream_error",
-                    format!("failed to configure pinned proxy client: {err}"),
-                )
-            })?;
-            let client = builder.proxy(proxy).build().map_err(|err| {
+            let client = builder.no_proxy().proxy(proxy).build().map_err(|err| {
                 open_science_err(
                     "OPEN_SCIENCE_UPSTREAM_ERROR",
                     "open_science.upstream_error",
                     format!("failed to build download HTTP client: {err}"),
                 )
             })?;
-            return Ok((client, Some(guard)));
+            return Ok((client, None));
         }
 
-        // Only call `.no_proxy()` when `ProxyPolicy::Direct` is selected.
-        // Under `ProxyPolicy::System`, omitting `.no_proxy()` preserves OS
-        // system proxy discovery (Windows Registry / macOS SCDynamicStore).
-        let pinned_builder = builder.resolve_to_addrs(host, &resolved);
-        let client = match proxy_policy {
-            ProxyPolicy::Direct => pinned_builder.no_proxy(),
-            ProxyPolicy::System | ProxyPolicy::Manual(_) => pinned_builder,
-        }
-        .build()
-        .map_err(|err| {
+        // Direct route (`ProxyPolicy::Direct`, or `ProxyPolicy::System` with no active proxy):
+        // resolve & validate local DNS fail-closed, pin public IPs (never pin TUN Fake-IP),
+        // and explicitly disable reqwest implicit proxy lookup via `.no_proxy()`.
+        let resolved: Vec<SocketAddr> = dns_lookup(host, port).map_err(|err| {
+            open_science_err(
+                "OPEN_SCIENCE_UPSTREAM_ERROR",
+                "open_science.upstream_error",
+                format!("DNS resolution failed for '{host}': {err}"),
+            )
+        })?;
+        validate_resolved_addrs_for_hop(url, host, &resolved)?;
+
+        let has_tun_fake_ip = resolved.iter().any(|a| is_tun_fake_ip(a.ip()));
+        let direct_builder = if has_tun_fake_ip {
+            builder.no_proxy()
+        } else {
+            builder.resolve_to_addrs(host, &resolved).no_proxy()
+        };
+        let client = direct_builder.build().map_err(|err| {
             open_science_err(
                 "OPEN_SCIENCE_UPSTREAM_ERROR",
                 "open_science.upstream_error",
@@ -1757,7 +1880,9 @@ mod tests {
         ));
 
         // Unresolvable host MUST fail closed even under ProxyPolicy::System
-        // (no silent IP-pinning bypass on DNS failure).
+        // (OPEN_SCIENCE_UPSTREAM_ERROR when no OS system proxy is active;
+        // OPEN_SCIENCE_BLOCKED_URL when an OS system proxy is active and the
+        // unknown host is rejected by the proxy allowlist).
         let scheme = "https";
         let unresolvable =
             reqwest::Url::parse(&format!("{scheme}://nonexistent.invalid/data.tif")).unwrap();
@@ -1768,7 +1893,22 @@ mod tests {
             false,
         )
         .expect_err("System proxy must fail closed when DNS fails");
-        assert_eq!(err_sys.code, "OPEN_SCIENCE_UPSTREAM_ERROR");
+        assert!(
+            matches!(
+                err_sys.code.as_str(),
+                "OPEN_SCIENCE_UPSTREAM_ERROR" | "OPEN_SCIENCE_BLOCKED_URL"
+            ),
+            "unexpected error code for unresolvable host under System proxy: {}",
+            err_sys.code
+        );
+        let err_direct = build_hop_client(
+            &unresolvable,
+            ProxyPolicy::Direct,
+            Duration::from_secs(5),
+            false,
+        )
+        .expect_err("Direct policy must fail closed when DNS fails");
+        assert_eq!(err_direct.code, "OPEN_SCIENCE_UPSTREAM_ERROR");
 
         // Manual proxy with private non-loopback proxy host fails closed via
         // IpPinnedConnectProxyGuard.
@@ -2068,5 +2208,96 @@ mod tests {
         server.join().unwrap();
         assert_eq!(res.bytes_written, 24);
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn open_science_proxy_routing_enforces_local_dns_screen_and_trusted_allowlist() {
+        let zenodo = reqwest::Url::parse("https://zenodo.org/records/1/files/a.tif").unwrap();
+        let s3 = reqwest::Url::parse("https://my-bucket.s3.us-west-2.amazonaws.com/a.tif").unwrap();
+        let unknown = reqwest::Url::parse("https://evil.example.com/a.tif").unwrap();
+        let nip_io = reqwest::Url::parse("https://127.0.0.1.nip.io/a.tif").unwrap();
+        let lan_proxy =
+            ProxyPolicy::Manual(insar_core::ManualProxy::new("192.168.1.2", 7890).unwrap());
+
+        let no_sys_proxy =
+            |_: &str, _: &str, _: u16| -> Result<Option<String>, String> { Ok(None) };
+        let os_sys_proxy = |_: &str, _: &str, _: u16| -> Result<Option<String>, String> {
+            Ok(Some("http://192.168.1.2:7890".to_owned()))
+        };
+        let dns_unavailable = |_: &str, _: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Err(std::io::Error::other("proxy-only network"))
+        };
+        let dns_tun = |_: &str, port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Ok(vec![SocketAddr::from(([198, 18, 0, 99], port))])
+        };
+        let dns_loopback = |_: &str, port: u16| -> std::io::Result<Vec<SocketAddr>> {
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+        };
+
+        // 1. OS System proxy + unreachable local DNS (PIT-006) succeeds for trusted open-science & storage hosts
+        assert!(build_hop_client_with_resolvers(
+            &zenodo,
+            ProxyPolicy::System,
+            Duration::from_secs(5),
+            false,
+            &os_sys_proxy,
+            &dns_unavailable,
+        )
+        .is_ok());
+        assert!(build_hop_client_with_resolvers(
+            &s3,
+            ProxyPolicy::System,
+            Duration::from_secs(5),
+            false,
+            &os_sys_proxy,
+            &dns_tun,
+        )
+        .is_ok());
+
+        // 2. LAN ManualProxy + TUN Fake-IP succeeds for trusted zenodo.org
+        assert!(build_hop_client_with_resolvers(
+            &zenodo,
+            lan_proxy,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_tun,
+        )
+        .is_ok());
+
+        // 3. Unknown host under unpinnable LAN ManualProxy MUST fail closed
+        let err_unknown = build_hop_client_with_resolvers(
+            &unknown,
+            lan_proxy,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_unavailable,
+        )
+        .expect_err("unknown host under unpinned proxy must be blocked");
+        assert_eq!(err_unknown.code, "OPEN_SCIENCE_BLOCKED_URL");
+
+        // 4. Local DNS returning loopback/private IP MUST fail closed even under active proxy
+        let err_nip = build_hop_client_with_resolvers(
+            &nip_io,
+            lan_proxy,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_loopback,
+        )
+        .expect_err("domain resolving to 127.0.0.1 must be blocked even under proxy");
+        assert_eq!(err_nip.code, "OPEN_SCIENCE_BLOCKED_URL");
+
+        // 5. Direct route (System with no active proxy) + TUN Fake-IP succeeds without pinning Fake-IP
+        assert!(build_hop_client_with_resolvers(
+            &zenodo,
+            ProxyPolicy::System,
+            Duration::from_secs(5),
+            false,
+            &no_sys_proxy,
+            &dns_tun,
+        )
+        .is_ok());
     }
 }

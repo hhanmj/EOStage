@@ -277,10 +277,13 @@ fn spawn_coordinator_for_task(
                 tracker,
                 min_free_disk_bytes,
             );
-            // Mark exiting immediately under the registry lock before touching
-            // SQLite so any Resume arriving during teardown schedules a re-arm
-            // instead of no-oping against this exiting coordinator.
-            registry.mark_exiting(&tid_for_thread, generation);
+            // Mark exiting atomically under the registry lock before touching
+            // SQLite, and if a concurrent Resume arrived during `pause_and_flush`
+            // before `mark_exiting` was observed, schedule re-arm so we never
+            // overwrite the resumed task back to `Paused`.
+            let exited_paused = matches!(outcome, WorkerRunOutcome::Paused(_));
+            let rearm_already_pending =
+                registry.mark_exiting_for_outcome(&tid_for_thread, generation, exited_paused);
             let elapsed_millis = started.elapsed().as_millis() as u64;
             match outcome {
                 WorkerRunOutcome::Completed(summary) => {
@@ -293,7 +296,7 @@ fn spawn_coordinator_for_task(
                     );
                 }
                 WorkerRunOutcome::Paused(_reason) => {
-                    if !control.is_rearm_pending() {
+                    if !rearm_already_pending && !control.is_rearm_pending() {
                         if let Ok(Some((status, revision))) =
                             service.task_lifecycle_status_and_revision(&tid_for_thread)
                         {

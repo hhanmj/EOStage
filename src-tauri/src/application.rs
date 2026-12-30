@@ -8384,11 +8384,20 @@ pub fn is_valid_sha256_hex(value: &str) -> bool {
     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Panic-free ASCII prefix check for `file://` URIs so multi-byte UTF-8 paths
+/// (such as Windows `C:\用户\...` or `中文目录/plugin.zip`) never slice mid-char.
+fn has_file_uri_scheme_prefix(raw: &str) -> bool {
+    raw.trim()
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+}
+
 /// Decode a local filesystem path or `file://` URI using `DataURI::parse` so
 /// Unix leading `/` and percent-encoded spaces/CJK characters decode accurately.
 pub(crate) fn decode_local_file_uri_or_path(raw: &str) -> Result<std::path::PathBuf, String> {
     let trimmed = raw.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if has_file_uri_scheme_prefix(trimmed) {
         match insar_agent::data_uri::DataURI::parse(trimmed) {
             Ok(insar_agent::data_uri::DataURI::File { path }) => Ok(path),
             Ok(_) => Err("INVALID_FILE_URI: 仅支持本地 file:// 路径".to_owned()),
@@ -8399,21 +8408,20 @@ pub(crate) fn decode_local_file_uri_or_path(raw: &str) -> Result<std::path::Path
     }
 }
 
-pub fn resolve_registry_url(base: &str, rel: &str) -> String {
+pub fn resolve_registry_url(base: &str, rel: &str) -> Result<String, String> {
     let rel_trimmed = rel.trim();
     if rel_trimmed.starts_with("https://") || rel_trimmed.starts_with("http://") {
-        return rel_trimmed.to_string();
+        return Ok(rel_trimmed.to_string());
     }
     let rel_clean = rel_trimmed.strip_prefix("./").unwrap_or(rel_trimmed);
     let base_trimmed = base.trim();
     if base_trimmed.starts_with("https://") || base_trimmed.starts_with("http://") {
         if let Some(slash_idx) = base_trimmed.rfind('/') {
-            return format!("{}{}", &base_trimmed[..=slash_idx], rel_clean);
+            return Ok(format!("{}{}", &base_trimmed[..=slash_idx], rel_clean));
         }
-        return format!("{base_trimmed}/{rel_clean}");
+        return Ok(format!("{base_trimmed}/{rel_clean}"));
     }
-    let base_path_buf = decode_local_file_uri_or_path(base_trimmed)
-        .unwrap_or_else(|_| std::path::PathBuf::from(base_trimmed));
+    let base_path_buf = decode_local_file_uri_or_path(base_trimmed)?;
     let base_path = base_path_buf.as_path();
     let parent = if base_path.is_dir() {
         base_path
@@ -8422,7 +8430,7 @@ pub fn resolve_registry_url(base: &str, rel: &str) -> String {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
     };
-    parent.join(rel_clean).to_string_lossy().to_string()
+    Ok(parent.join(rel_clean).to_string_lossy().to_string())
 }
 
 fn is_likely_html_payload(bytes: &[u8]) -> bool {
@@ -9147,7 +9155,7 @@ fn parse_external_or_dsh_entry(
             String::new()
         }
     } else {
-        resolve_registry_url(source_url, &package_raw)
+        resolve_registry_url(source_url, &package_raw).unwrap_or_default()
     };
 
     let sha256_raw = obj
@@ -10440,7 +10448,9 @@ fn project_official_release_url(source_url: &str, resolved_pkg_url: &str) -> Str
 }
 
 fn resolve_and_project_registry_package_url(source_url: &str, raw_pkg: &str) -> String {
-    let resolved = resolve_registry_url(source_url, raw_pkg);
+    let Ok(resolved) = resolve_registry_url(source_url, raw_pkg) else {
+        return String::new();
+    };
     project_official_release_url(source_url, &resolved)
 }
 
@@ -10641,7 +10651,7 @@ pub fn fetch_extension_registry(
         }
         let local_str = local_hub.to_string_lossy().to_string();
         let registry_raw = read_text_from_source(&local_str, MAX_REGISTRY_BYTES)?;
-        let blocklist_url = resolve_registry_url(&local_str, "blocklist.json");
+        let blocklist_url = resolve_registry_url(&local_str, "blocklist.json")?;
         let blocklist_raw = read_text_from_source(&blocklist_url, MAX_REGISTRY_BYTES).ok();
         return parse_and_filter_extension_registry(
             &local_str,
@@ -10660,7 +10670,7 @@ pub fn fetch_extension_registry(
     for cand in &candidates {
         match read_text_from_source(cand, MAX_REGISTRY_BYTES) {
             Ok(raw) => {
-                let bl_url = resolve_registry_url(cand, "blocklist.json");
+                let bl_url = resolve_registry_url(cand, "blocklist.json")?;
                 let bl = read_text_from_source(&bl_url, MAX_REGISTRY_BYTES).ok();
                 fetched_triple = Some((cand.clone(), raw, bl));
                 break;
@@ -10687,7 +10697,7 @@ pub fn fetch_extension_registry(
     {
         let gh_cand = "https://raw.githubusercontent.com/hhanmj/eostage-hub/main/registry.json";
         if let Ok(raw) = read_text_from_source(gh_cand, MAX_REGISTRY_BYTES) {
-            let bl_url = resolve_registry_url(gh_cand, "blocklist.json");
+            let bl_url = resolve_registry_url(gh_cand, "blocklist.json")?;
             let bl = read_text_from_source(&bl_url, MAX_REGISTRY_BYTES).ok();
             fetched_triple = Some((gh_cand.to_string(), raw, bl));
         }
@@ -10704,7 +10714,7 @@ pub fn fetch_extension_registry(
                     let local_str = local_hub.to_string_lossy().to_string();
                     match read_text_from_source(&local_str, MAX_REGISTRY_BYTES) {
                         Ok(raw) => {
-                            let bl_url = resolve_registry_url(&local_str, "blocklist.json");
+                            let bl_url = resolve_registry_url(&local_str, "blocklist.json")?;
                             let bl = read_text_from_source(&bl_url, MAX_REGISTRY_BYTES).ok();
                             (local_str, raw, bl)
                         }
@@ -16949,21 +16959,24 @@ mod extension_hub_and_component_install_tests {
             resolve_registry_url(
                 "https://raw.gitcode.com/hhanmj/eostage-hub/raw/main/registry.json",
                 "components/vertical-grid-egm96-1.0.0.zip"
-            ),
+            )
+            .unwrap(),
             "https://raw.gitcode.com/hhanmj/eostage-hub/raw/main/components/vertical-grid-egm96-1.0.0.zip"
         );
         assert_eq!(
             resolve_registry_url(
                 "https://hub.eostage.org/registry.json",
                 "./skills/insar-alos2-stripmap.json"
-            ),
+            )
+            .unwrap(),
             "https://hub.eostage.org/skills/insar-alos2-stripmap.json"
         );
         assert_eq!(
             resolve_registry_url(
                 "https://raw.githubusercontent.com/hhanmj/eostage-hub/main/registry.json",
                 "https://mirror.example.com/direct.zip"
-            ),
+            )
+            .unwrap(),
             "https://mirror.example.com/direct.zip"
         );
         assert_eq!(
@@ -22506,10 +22519,33 @@ mod extension_hub_and_component_install_tests {
             std::path::PathBuf::from("/Users/alice/my plugins/中文插件/plugin.zip")
         );
 
+        // Windows drive file:// URI with CJK and spaces
+        let win_decoded = super::decode_local_file_uri_or_path(
+            "file:///C:/%E7%94%A8%E6%88%B7/%E6%B5%8B%E8%AF%95%20%E7%A9%BA%E6%A0%BC/plugin.zip",
+        )
+        .expect("Windows drive file:// URI with CJK and spaces must decode cleanly");
+        assert_eq!(
+            win_decoded,
+            std::path::PathBuf::from("C:/用户/测试 空格/plugin.zip")
+        );
+
+        // Raw Windows CJK path and relative CJK path MUST NOT panic on byte index 7
+        let raw_win = super::decode_local_file_uri_or_path(r"C:\用户\测试 空格\plugin.zip")
+            .expect("Windows CJK local path must not panic");
+        assert_eq!(
+            raw_win,
+            std::path::PathBuf::from(r"C:\用户\测试 空格\plugin.zip")
+        );
+
+        let raw_rel_cjk = super::decode_local_file_uri_or_path("中文目录/plugin.zip")
+            .expect("relative CJK local path must not panic");
+        assert_eq!(raw_rel_cjk, std::path::PathBuf::from("中文目录/plugin.zip"));
+
         let resolved = super::resolve_registry_url(
             "file:///Users/alice/my%20registry/%E7%9B%AE%E5%BD%95/registry.json",
             "./packages/demo.zip",
-        );
+        )
+        .expect("valid file:// registry base must resolve cleanly");
         assert_eq!(
             resolved,
             std::path::Path::new("/Users/alice/my registry/目录")
@@ -22521,7 +22557,12 @@ mod extension_hub_and_component_install_tests {
         let plain = super::decode_local_file_uri_or_path("/tmp/demo/plugin.zip").unwrap();
         assert_eq!(plain, std::path::PathBuf::from("/tmp/demo/plugin.zip"));
 
-        // Invalid traversal in file:// URI is rejected
+        // Invalid traversal in file:// URI is rejected fail-closed in both helpers
         assert!(super::decode_local_file_uri_or_path("file:///Users/alice/../etc/passwd").is_err());
+        assert!(
+            super::resolve_registry_url("file:///Users/alice/../etc/registry.json", "./pkg.zip")
+                .is_err(),
+            "resolve_registry_url must fail closed on invalid file:// URI"
+        );
     }
 }
