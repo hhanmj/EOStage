@@ -5626,6 +5626,52 @@ def _stamp_h5_tropo(path: Path, mode: str) -> None:
         f.attrs["EOSTAGE_TROPO"] = mode
 
 
+def _scrub_host_paths(text: str) -> str:
+    """Remove host filesystem paths from worker diagnostics returned over IPC/MCP."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"(?i)\b[A-Z]:\\[^\s'\"<>|]+", "<path>", text)
+    cleaned = re.sub(r"(?:/(?:Users|home|private|var|tmp|opt|mnt|Volumes|root|etc)/[^\s'\"<>|,:)]+)", "<path>", cleaned)
+    return cleaned
+
+
+def _assert_no_hdf5_external_storage(h5_file: Any, dataset_name: str, *, _depth: int = 0) -> None:
+    """Reject HDF5 ExternalLink, escaping SoftLink, and external raw file storage."""
+    if _depth > 8:
+        raise WorkerError(
+            "HDF5_EXTERNAL_STORAGE_BLOCKED",
+            "HDF5 link indirection depth exceeded safety limit.",
+        )
+    if hasattr(h5_file, "get"):
+        try:
+            link = h5_file.get(dataset_name, getlink=True)
+        except Exception:
+            link = None
+        if link is not None:
+            link_type = type(link).__name__
+            if link_type == "ExternalLink":
+                raise WorkerError(
+                    "HDF5_EXTERNAL_STORAGE_BLOCKED",
+                    f"HDF5 dataset '{dataset_name}' uses a forbidden ExternalLink.",
+                )
+            if link_type == "SoftLink":
+                target = str(getattr(link, "path", "") or "").strip()
+                if not target or "\x00" in target or ".." in target.split("/"):
+                    raise WorkerError(
+                        "HDF5_EXTERNAL_STORAGE_BLOCKED",
+                        f"HDF5 dataset '{dataset_name}' uses an invalid SoftLink target.",
+                    )
+                _assert_no_hdf5_external_storage(h5_file, target.lstrip("/"), _depth=_depth + 1)
+    if dataset_name in h5_file:
+        dset = h5_file[dataset_name]
+        ext = getattr(dset, "external", None)
+        if ext:
+            raise WorkerError(
+                "HDF5_EXTERNAL_STORAGE_BLOCKED",
+                f"HDF5 dataset '{dataset_name}' uses forbidden external raw storage.",
+            )
+
+
 def _safe_confined_file(root: Path, candidate: Path) -> bool:
     """Return True iff `candidate` is a non-symlink regular file strictly inside `root`."""
     try:
@@ -8471,10 +8517,13 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
     has_compare_ref = has_ref_rc or has_compare_ref_lalo
 
     with h5py.File(ts_path, "r") as ft:
+        _assert_no_hdf5_external_storage(ft, "timeseries")
+        _assert_no_hdf5_external_storage(ft, "date")
         attrs = read_h5_attrs(ft)
         dates = [attr_to_str(d) for d in ft["date"][:]]
         ds_ts = ft["timeseries"]
         n_dates, n_rows, n_cols = ds_ts.shape
+        primary_grid = _extract_grid_entry(ts_path.name, attrs, (n_dates, n_rows, n_cols))
 
         if "row" in cfg and cfg["row"] is not None and "col" in cfg and cfg["col"] is not None:
             row = int(cfg["row"])
@@ -8498,10 +8547,19 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
                 "shape": [n_rows, n_cols],
             }
 
+        has_mask = False
         is_masked = False
-        if msk_path is not None and msk_path.is_file():
+        if msk_path is not None and _safe_confined_file(mintpy_dir, msk_path):
+            has_mask = True
             with h5py.File(msk_path, "r") as fm:
                 msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
+                _assert_no_hdf5_external_storage(fm, msk_key)
+                m_grid = _extract_grid_entry(msk_path.name, read_h5_attrs(fm), fm[msk_key].shape)
+                if not _companion_matches_primary(primary_grid, m_grid):
+                    raise WorkerError(
+                        "GRID_OR_CRS_MISMATCH",
+                        f"Companion mask '{msk_path.name}' grid/CRS does not match primary timeseries grid.",
+                    )
                 is_masked = not bool(fm[msk_key][row, col])
 
         corr_series_m = np.array(ds_ts[:, row, col], dtype=np.float64)
@@ -8521,6 +8579,7 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
         compare_ref_y: int | None = None
         compare_ref_x: int | None = None
         existing_rd = str(attrs.get("REF_DATE") or "").strip()
+        ref_date_found = (existing_rd in dates) if existing_rd else bool(dates)
         ref_date_idx = dates.index(existing_rd) if existing_rd in dates else 0
 
         if has_ref_rc:
@@ -8544,6 +8603,7 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
             if msk_path is not None and _safe_confined_file(mintpy_dir, msk_path):
                 with h5py.File(msk_path, "r") as fm:
                     msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
+                    _assert_no_hdf5_external_storage(fm, msk_key)
                     ref_masked = not bool(fm[msk_key][compare_ref_y, compare_ref_x])
             ref_corr_series_m = np.array(ds_ts[:, compare_ref_y, compare_ref_x], dtype=np.float64)
             if ref_masked or not np.all(np.isfinite(ref_corr_series_m)):
@@ -8555,27 +8615,35 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
 
     if _safe_confined_file(mintpy_dir, base_path):
         with h5py.File(base_path, "r") as fb:
+            _assert_no_hdf5_external_storage(fb, "timeseries")
             fb_ds = fb["timeseries"]
-            fb_dates = [attr_to_str(d) for d in fb["date"][:]] if "date" in fb else []
+            fb_dates: list[str] = []
+            if "date" in fb:
+                _assert_no_hdf5_external_storage(fb, "date")
+                fb_dates = [attr_to_str(d) for d in fb["date"][:]]
+            fb_grid = _extract_grid_entry(base_path.name, read_h5_attrs(fb), fb_ds.shape)
             aligned_base = (
                 fb_ds.shape == (n_dates, n_rows, n_cols)
+                and _companion_matches_primary(primary_grid, fb_grid)
                 and (not fb_dates or fb_dates == dates)
             )
-            if aligned_base:
-                cand_raw_m = np.array(fb_ds[:, row, col], dtype=np.float64)
-                if compare_ref_y is not None and compare_ref_x is not None:
-                    ref_raw_m = np.array(
-                        fb_ds[:, compare_ref_y, compare_ref_x], dtype=np.float64
-                    )
-                    if np.all(np.isfinite(cand_raw_m)) and np.all(np.isfinite(ref_raw_m)):
-                        diff_raw_m = cand_raw_m - ref_raw_m
-                        raw_series_m = diff_raw_m - diff_raw_m[ref_date_idx]
-                    else:
-                        raw_series_m = corr_series_m.copy()
-                elif np.all(np.isfinite(cand_raw_m)):
-                    raw_series_m = cand_raw_m
+            if not aligned_base:
+                raise WorkerError(
+                    "GRID_OR_CRS_MISMATCH",
+                    "Companion 'timeseries_base.h5' grid/CRS/dates do not match active timeseries.",
+                )
+            cand_raw_m = np.array(fb_ds[:, row, col], dtype=np.float64)
+            if compare_ref_y is not None and compare_ref_x is not None:
+                ref_raw_m = np.array(
+                    fb_ds[:, compare_ref_y, compare_ref_x], dtype=np.float64
+                )
+                if np.all(np.isfinite(cand_raw_m)) and np.all(np.isfinite(ref_raw_m)):
+                    diff_raw_m = cand_raw_m - ref_raw_m
+                    raw_series_m = diff_raw_m - diff_raw_m[ref_date_idx]
                 else:
                     raw_series_m = corr_series_m.copy()
+            elif np.all(np.isfinite(cand_raw_m)):
+                raw_series_m = cand_raw_m
             else:
                 raw_series_m = corr_series_m.copy()
     else:
@@ -8604,25 +8672,48 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
                 vstd_mm_yr = normalize_zero(round(vstd_m * 1000.0, 4))
     else:
         with h5py.File(vel_path, "r") as fv:
+            _assert_no_hdf5_external_storage(fv, "velocity")
+            v_grid = _extract_grid_entry(vel_path.name, read_h5_attrs(fv), fv["velocity"].shape)
+            if not _companion_matches_primary(primary_grid, v_grid):
+                raise WorkerError(
+                    "GRID_OR_CRS_MISMATCH",
+                    f"Companion velocity '{vel_path.name}' grid/CRS does not match primary timeseries grid.",
+                )
             v = float(fv["velocity"][row, col])
             if math.isfinite(v):
                 vel_mm_yr = normalize_zero(round(v * 1000.0, 4))
             if "velocityStd" in fv:
+                _assert_no_hdf5_external_storage(fv, "velocityStd")
                 vs = float(fv["velocityStd"][row, col])
                 if math.isfinite(vs):
                     vstd_mm_yr = normalize_zero(round(vs * 1000.0, 4))
 
     tcoh_val: float | None = None
-    if tcoh_path.is_file():
+    if _safe_confined_file(mintpy_dir, tcoh_path):
         with h5py.File(tcoh_path, "r") as fc:
-            tc = float(fc["temporalCoherence"][row, col])
-            if math.isfinite(tc):
-                tcoh_val = round(tc, 4)
+            if "temporalCoherence" in fc:
+                _assert_no_hdf5_external_storage(fc, "temporalCoherence")
+                tc_grid = _extract_grid_entry(tcoh_path.name, read_h5_attrs(fc), fc["temporalCoherence"].shape)
+                if not _companion_matches_primary(primary_grid, tc_grid):
+                    raise WorkerError(
+                        "GRID_OR_CRS_MISMATCH",
+                        f"Companion '{tcoh_path.name}' grid/CRS does not match primary timeseries grid.",
+                    )
+                tc = float(fc["temporalCoherence"][row, col])
+                if math.isfinite(tc):
+                    tcoh_val = round(tc, 4)
 
     dem_height_m: float | None = None
-    if geom_path is not None and geom_path.is_file():
+    if geom_path is not None and _safe_confined_file(mintpy_dir, geom_path):
         with h5py.File(geom_path, "r") as fg:
             if "height" in fg:
+                _assert_no_hdf5_external_storage(fg, "height")
+                h_grid = _extract_grid_entry(geom_path.name, read_h5_attrs(fg), fg["height"].shape)
+                if not _companion_matches_primary(primary_grid, h_grid):
+                    raise WorkerError(
+                        "GRID_OR_CRS_MISMATCH",
+                        f"Companion '{geom_path.name}' grid/CRS does not match primary timeseries grid.",
+                    )
                 hv = float(fg["height"][row, col])
                 if math.isfinite(hv):
                     dem_height_m = round(hv, 2)
@@ -8661,37 +8752,53 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
     ref_ts_val_m: float | None = None
     ref_tcoh_val: float | None = None
     ref_dem_val: float | None = None
+    ref_ts_nonfinite = False
+    ref_tcoh_nonfinite = False
+    ref_dem_nonfinite = False
     if px_ref_y is not None and px_ref_x is not None and 0 <= px_ref_y < n_rows and 0 <= px_ref_x < n_cols:
         if compare_ref_y is not None and compare_ref_x is not None:
             ref_ts_val_m = 0.0
-        else:
+        elif ref_date_found:
             try:
                 with h5py.File(ts_path, "r") as ft_ref:
-                    rd_str = str(attrs.get("REF_DATE") or "").strip()
-                    rd_idx = dates.index(rd_str) if rd_str in dates else 0
-                    rv = float(ft_ref["timeseries"][rd_idx, px_ref_y, px_ref_x])
+                    _assert_no_hdf5_external_storage(ft_ref, "timeseries")
+                    rv = float(ft_ref["timeseries"][ref_date_idx, px_ref_y, px_ref_x])
                     if math.isfinite(rv):
                         ref_ts_val_m = normalize_zero(rv)
+                    else:
+                        ref_ts_nonfinite = True
+            except WorkerError:
+                raise
             except Exception:
-                ref_ts_val_m = None
+                ref_ts_nonfinite = True
         if _safe_confined_file(mintpy_dir, tcoh_path):
             try:
                 with h5py.File(tcoh_path, "r") as fc_ref:
                     if "temporalCoherence" in fc_ref:
+                        _assert_no_hdf5_external_storage(fc_ref, "temporalCoherence")
                         tv = float(fc_ref["temporalCoherence"][px_ref_y, px_ref_x])
                         if math.isfinite(tv):
                             ref_tcoh_val = round(tv, 4)
+                        else:
+                            ref_tcoh_nonfinite = True
+            except WorkerError:
+                raise
             except Exception:
-                ref_tcoh_val = None
+                ref_tcoh_nonfinite = True
         if geom_path is not None and _safe_confined_file(mintpy_dir, geom_path):
             try:
                 with h5py.File(geom_path, "r") as fg_ref:
                     if "height" in fg_ref:
+                        _assert_no_hdf5_external_storage(fg_ref, "height")
                         hv = float(fg_ref["height"][px_ref_y, px_ref_x])
                         if math.isfinite(hv):
                             ref_dem_val = round(hv, 2)
+                        else:
+                            ref_dem_nonfinite = True
+            except WorkerError:
+                raise
             except Exception:
-                ref_dem_val = None
+                ref_dem_nonfinite = True
     return {
         "ok": True,
         "status": "ok",
@@ -8704,10 +8811,15 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
         "los_sign_explicit": sensor_meta["los_sign_explicit"],
         "wavelength_m": sensor_meta["wavelength_m"],
         "orbit_direction": sensor_meta["orbit_direction"],
+        "has_mask": has_mask,
+        "ref_date_found": ref_date_found,
         "ref_ts_value_m": ref_ts_val_m,
+        "ref_ts_nonfinite": ref_ts_nonfinite,
         "ref_temporal_coherence": ref_tcoh_val,
+        "ref_tcoh_nonfinite": ref_tcoh_nonfinite,
         "ref_dem_height_m": ref_dem_val,
-        "reference_date": attrs.get("REF_DATE") or dates[0],
+        "ref_dem_nonfinite": ref_dem_nonfinite,
+        "reference_date": existing_rd or (dates[0] if dates else None),
         "reference_y": px_ref_y,
         "reference_x": px_ref_x,
         "reference_lat": px_ref_lat,
@@ -8981,8 +9093,12 @@ def _chunked_streaming_stats(
     reservoir = np.empty(0, dtype=np.float64)
     rng = np.random.default_rng(0)
 
-    for r0 in range(0, n_rows, chunk_rows):
-        r1 = min(n_rows, r0 + chunk_rows)
+    # Dynamic row-chunk sizing strictly bounded under 16 MiB per chunk (safe on 20k+ cols).
+    chunk_budget_bytes = 16 * 1024 * 1024
+    eff_chunk_rows = max(1, min(chunk_rows, chunk_budget_bytes // max(1, n_cols * 8)))
+
+    for r0 in range(0, n_rows, eff_chunk_rows):
+        r1 = min(n_rows, r0 + eff_chunk_rows)
         chunk = np.array(dataset[r0:r1, :], dtype=np.float64) * scale
         valid = np.isfinite(chunk)
         if mask_dataset is not None:
@@ -9043,6 +9159,8 @@ def _chunked_streaming_stats(
         "vmax": vmax,
         "std": std,
         "percentiles": pct_vals,
+        "percentile_method": "exact" if valid_count <= max_reservoir else "reservoir_sample",
+        "reservoir_sample_size": int(reservoir.size),
     }
 
 
@@ -9086,6 +9204,7 @@ def mode_query_profile(cfg: dict[str, Any]) -> dict[str, Any]:
     tcoh_path = resolve_temporal_coherence_file(mintpy_dir)
 
     with h5py.File(vel_path, "r") as fv:
+        _assert_no_hdf5_external_storage(fv, "velocity")
         attrs = read_h5_attrs(fv)
         vel_ds = fv["velocity"]
         n_rows, n_cols = int(vel_ds.shape[0]), int(vel_ds.shape[1])
@@ -9119,6 +9238,7 @@ def mode_query_profile(cfg: dict[str, Any]) -> dict[str, Any]:
         )
     if has_ts and ts_path is not None:
         with h5py.File(ts_path, "r") as ft:
+            _assert_no_hdf5_external_storage(ft, "date")
             dates = [attr_to_str(d) for d in ft["date"][:]]
             if epoch_date_req is not None:
                 if epoch_date_req not in dates:
@@ -9175,109 +9295,157 @@ def mode_query_profile(cfg: dict[str, Any]) -> dict[str, Any]:
     max_half_px = 64
     half_c = min(max_half_px, max(0, int(math.ceil((swath_width_m * 0.5) / max(dx_m, 1e-6))))) if swath_width_m > 0 else 0
     half_r = min(max_half_px, max(0, int(math.ceil((swath_width_m * 0.5) / max(dy_m, 1e-6))))) if swath_width_m > 0 else 0
-    effective_swath_width_m = min(
-        swath_width_m,
-        2.0 * max(half_c * dx_m, half_r * dy_m),
-    ) if swath_width_m > 0 else 0.0
 
-    # Local metric tangent vector along the transect (East=+col, North=-row).
+    # Local metric tangent & unit normal vectors along the transect (East=+col, North=-row).
     r_start, c_start = in_bounds_rc[0]
     r_end, c_end = in_bounds_rc[-1]
     tx = float(c_end - c_start) * dx_m
     ty = float(r_start - r_end) * dy_m
-    if math.hypot(tx, ty) < 1e-9:
+    t_norm = math.hypot(tx, ty)
+    if t_norm < 1e-9:
         tx, ty = 1.0, 0.0
+        nx, ny = 0.0, 1.0
+    else:
+        nx, ny = -ty / t_norm, tx / t_norm
+
+    # True effective swath width achievable along the local normal within the clamped pixel window.
+    if swath_width_m > 0.0:
+        lim_x = (half_c * dx_m) / abs(nx) if abs(nx) > 1e-9 else float("inf")
+        lim_y = (half_r * dy_m) / abs(ny) if abs(ny) > 1e-9 else float("inf")
+        effective_swath_width_m = min(swath_width_m, 2.0 * min(lim_x, lim_y))
+    else:
+        effective_swath_width_m = 0.0
 
     r_min = max(0, min(r for r, _ in in_bounds_rc) - half_r)
     r_max = min(n_rows - 1, max(r for r, _ in in_bounds_rc) + half_r)
     c_min = max(0, min(c for _, c in in_bounds_rc) - half_c)
     c_max = min(n_cols - 1, max(c for _, c in in_bounds_rc) + half_c)
+    profile_bbox_bytes = (r_max - r_min + 1) * (c_max - c_min + 1) * 8
+    use_single_window = profile_bbox_bytes <= 32 * 1024 * 1024
 
-    # Windowed HDF5 hyperslab reads ONLY inside [r_min:r_max+1, c_min:c_max+1].
-    with h5py.File(vel_path, "r") as fv:
-        vel_win = np.array(fv["velocity"][r_min : r_max + 1, c_min : c_max + 1], dtype=np.float64)
-        vstd_win = (
-            np.array(fv["velocityStd"][r_min : r_max + 1, c_min : c_max + 1], dtype=np.float64)
-            if "velocityStd" in fv
-            else None
-        )
-
-    mask_win = None
-    if msk_path is not None and _safe_confined_file(mintpy_dir, msk_path):
-        with h5py.File(msk_path, "r") as fm:
-            msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
-            msk_ds = fm[msk_key]
-            m_grid = _extract_grid_entry(msk_path.name, read_h5_attrs(fm), msk_ds.shape)
-            if _companion_matches_primary(primary_grid, m_grid):
-                mask_win = np.array(msk_ds[r_min : r_max + 1, c_min : c_max + 1], dtype=bool)
-            else:
+    def _validate_companion_ds(path: Path, key: str, is_3d: bool = False) -> None:
+        with h5py.File(path, "r") as fc:
+            _assert_no_hdf5_external_storage(fc, key)
+            ds = fc[key]
+            grid = _extract_grid_entry(path.name, read_h5_attrs(fc), ds.shape)
+            if not _companion_matches_primary(primary_grid, grid):
                 raise WorkerError(
                     "GRID_OR_CRS_MISMATCH",
-                    f"Companion mask '{msk_path.name}' grid/CRS does not match primary velocity grid.",
+                    f"Companion layer '{path.name}' grid/CRS does not match primary velocity grid.",
                 )
 
-    tcoh_win = None
-    if _safe_confined_file(mintpy_dir, tcoh_path):
+    with h5py.File(vel_path, "r") as fv:
+        _assert_no_hdf5_external_storage(fv, "velocity")
+        has_vstd = "velocityStd" in fv
+        if has_vstd:
+            _assert_no_hdf5_external_storage(fv, "velocityStd")
+    if msk_path is not None and _safe_confined_file(mintpy_dir, msk_path):
+        with h5py.File(msk_path, "r") as fm:
+            msk_key_name: str | None = "mask" if "mask" in fm else list(fm.keys())[0]
+        _validate_companion_ds(msk_path, msk_key_name)
+    else:
+        msk_key_name = None
+    has_tcoh = _safe_confined_file(mintpy_dir, tcoh_path)
+    if has_tcoh:
         with h5py.File(tcoh_path, "r") as fc:
-            if "temporalCoherence" in fc:
-                tc_ds = fc["temporalCoherence"]
-                tc_grid = _extract_grid_entry(tcoh_path.name, read_h5_attrs(fc), tc_ds.shape)
-                if _companion_matches_primary(primary_grid, tc_grid):
-                    tcoh_win = np.array(tc_ds[r_min : r_max + 1, c_min : c_max + 1], dtype=np.float64)
-
-    dem_win = None
-    if geom_path is not None and _safe_confined_file(mintpy_dir, geom_path):
+            has_tcoh = "temporalCoherence" in fc
+        if has_tcoh:
+            _validate_companion_ds(tcoh_path, "temporalCoherence")
+    has_dem = geom_path is not None and _safe_confined_file(mintpy_dir, geom_path)
+    if has_dem and geom_path is not None:
         with h5py.File(geom_path, "r") as fg:
-            if "height" in fg:
-                h_ds = fg["height"]
-                h_grid = _extract_grid_entry(geom_path.name, read_h5_attrs(fg), h_ds.shape)
-                if _companion_matches_primary(primary_grid, h_grid):
-                    dem_win = np.array(h_ds[r_min : r_max + 1, c_min : c_max + 1], dtype=np.float64)
-
-    cum_win = None
+            has_dem = "height" in fg
+        if has_dem:
+            _validate_companion_ds(geom_path, "height")
     if has_ts and ts_path is not None and epoch_idx is not None:
-        with h5py.File(ts_path, "r") as ft:
-            ts_ds = ft["timeseries"]
-            ts_grid = _extract_grid_entry(ts_path.name, read_h5_attrs(ft), ts_ds.shape)
-            if _companion_matches_primary(primary_grid, ts_grid):
-                cum_win = np.array(ts_ds[epoch_idx, r_min : r_max + 1, c_min : c_max + 1], dtype=np.float64)
+        _validate_companion_ds(ts_path, "timeseries", is_3d=True)
 
-    # Compute true max adjacent 1-px segment gradient along consecutive in-bounds samples.
     max_seg_grad_mm_per_px: float | None = None
-    if cum_win is not None:
-        prev_in_bounds: tuple[int, int] | None = None
-        for _, _, _, r, c in mapped:
-            if not (0 <= r < n_rows and 0 <= c < n_cols):
-                prev_in_bounds = None
-                continue
-            if prev_in_bounds is not None:
-                seg_pts = _bresenham_line(prev_in_bounds[0], prev_in_bounds[1], r, c)
-                prev_val: tuple[float, int, int] | None = None
-                for sr, sc in seg_pts:
-                    lr, lc = sr - r_min, sc - c_min
-                    if not (0 <= lr < cum_win.shape[0] and 0 <= lc < cum_win.shape[1]):
-                        prev_val = None
-                        continue
-                    is_ok = True if mask_win is None else bool(mask_win[lr, lc])
-                    val_m = float(cum_win[lr, lc])
-                    if is_ok and math.isfinite(val_m):
-                        if prev_val is not None:
-                            d_px = math.hypot(sr - prev_val[1], sc - prev_val[2])
-                            if d_px > 0.0:
-                                g_mm = abs(val_m - prev_val[0]) * 1000.0 / d_px
-                                max_seg_grad_mm_per_px = (
-                                    g_mm
-                                    if max_seg_grad_mm_per_px is None
-                                    else max(max_seg_grad_mm_per_px, g_mm)
-                                )
-                        prev_val = (val_m, sr, sc)
-                    else:
-                        prev_val = None
-            prev_in_bounds = (r, c)
-
     samples: list[dict[str, Any]] = []
-    for i, lat, lon, row, col in mapped:
-        if not (0 <= row < n_rows and 0 <= col < n_cols):
+
+    if use_single_window:
+        # Fast bounded single-hyperslab read inside [r_min:r_max+1, c_min:c_max+1].
+        with h5py.File(vel_path, "r") as fv:
+            vel_win = np.array(fv["velocity"][r_min : r_max + 1, c_min : c_max + 1], dtype=np.float64)
+            vstd_win = (
+                np.array(fv["velocityStd"][r_min : r_max + 1, c_min : c_max + 1], dtype=np.float64)
+                if has_vstd
+                else None
+            )
+        mask_win = None
+        if msk_path is not None and msk_key_name is not None:
+            with h5py.File(msk_path, "r") as fm:
+                mask_win = np.array(fm[msk_key_name][r_min : r_max + 1, c_min : c_max + 1], dtype=bool)
+        tcoh_win = None
+        if has_tcoh:
+            with h5py.File(tcoh_path, "r") as fc:
+                tcoh_win = np.array(fc["temporalCoherence"][r_min : r_max + 1, c_min : c_max + 1], dtype=np.float64)
+        dem_win = None
+        if has_dem and geom_path is not None:
+            with h5py.File(geom_path, "r") as fg:
+                dem_win = np.array(fg["height"][r_min : r_max + 1, c_min : c_max + 1], dtype=np.float64)
+        cum_win = None
+        if has_ts and ts_path is not None and epoch_idx is not None:
+            with h5py.File(ts_path, "r") as ft:
+                cum_win = np.array(ft["timeseries"][epoch_idx, r_min : r_max + 1, c_min : c_max + 1], dtype=np.float64)
+
+        if cum_win is not None:
+            prev_in_bounds: tuple[int, int] | None = None
+            for _, _, _, r, c in mapped:
+                if not (0 <= r < n_rows and 0 <= c < n_cols):
+                    prev_in_bounds = None
+                    continue
+                if prev_in_bounds is not None:
+                    seg_pts = _bresenham_line(prev_in_bounds[0], prev_in_bounds[1], r, c)
+                    prev_val: tuple[float, int, int] | None = None
+                    for sr, sc in seg_pts:
+                        lr, lc = sr - r_min, sc - c_min
+                        if not (0 <= lr < cum_win.shape[0] and 0 <= lc < cum_win.shape[1]):
+                            prev_val = None
+                            continue
+                        is_ok = True if mask_win is None else bool(mask_win[lr, lc])
+                        val_m = float(cum_win[lr, lc])
+                        if is_ok and math.isfinite(val_m):
+                            if prev_val is not None:
+                                d_px = math.hypot(sr - prev_val[1], sc - prev_val[2])
+                                if d_px > 0.0:
+                                    g_mm = abs(val_m - prev_val[0]) * 1000.0 / d_px
+                                    max_seg_grad_mm_per_px = (
+                                        g_mm
+                                        if max_seg_grad_mm_per_px is None
+                                        else max(max_seg_grad_mm_per_px, g_mm)
+                                    )
+                            prev_val = (val_m, sr, sc)
+                        else:
+                            prev_val = None
+                prev_in_bounds = (r, c)
+
+        for i, lat, lon, row, col in mapped:
+            if not (0 <= row < n_rows and 0 <= col < n_cols):
+                samples.append(
+                    {
+                        "index": i,
+                        "lat": round(lat, 6),
+                        "lon": round(lon, 6),
+                        "row": row,
+                        "col": col,
+                        "valid": False,
+                        "velocity_m_yr": None,
+                        "velocity_std_m_yr": None,
+                        "cumulative_disp_m": None,
+                        "temporal_coherence": None,
+                        "dem_height_m": None,
+                    }
+                )
+                continue
+
+            lr, lc = row - r_min, col - c_min
+            v_val = _sample_swath_mean(vel_win, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, mask_win)
+            vs_val = _sample_swath_mean(vstd_win, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, mask_win) if vstd_win is not None else None
+            cum_val = _sample_swath_mean(cum_win, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, mask_win) if cum_win is not None else None
+            tc_val = _sample_swath_mean(tcoh_win, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, mask_win) if tcoh_win is not None else None
+            dem_val = _sample_swath_mean(dem_win, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, mask_win) if dem_win is not None else None
+            is_valid = v_val is not None or cum_val is not None
             samples.append(
                 {
                     "index": i,
@@ -9285,38 +9453,119 @@ def mode_query_profile(cfg: dict[str, Any]) -> dict[str, Any]:
                     "lon": round(lon, 6),
                     "row": row,
                     "col": col,
-                    "valid": False,
-                    "velocity_m_yr": None,
-                    "velocity_std_m_yr": None,
-                    "cumulative_disp_m": None,
-                    "temporal_coherence": None,
-                    "dem_height_m": None,
+                    "valid": is_valid,
+                    "velocity_m_yr": v_val,
+                    "velocity_std_m_yr": vs_val,
+                    "cumulative_disp_m": cum_val,
+                    "temporal_coherence": tc_val,
+                    "dem_height_m": dem_val,
                 }
             )
-            continue
+    else:
+        # Large diagonal transect fallback: strictly bounded per-sample local window reads.
+        from contextlib import ExitStack
 
-        lr, lc = row - r_min, col - c_min
-        v_val = _sample_swath_mean(vel_win, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, mask_win)
-        vs_val = _sample_swath_mean(vstd_win, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, mask_win) if vstd_win is not None else None
-        cum_val = _sample_swath_mean(cum_win, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, mask_win) if cum_win is not None else None
-        tc_val = _sample_swath_mean(tcoh_win, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, mask_win) if tcoh_win is not None else None
-        dem_val = _sample_swath_mean(dem_win, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, mask_win) if dem_win is not None else None
-        is_valid = v_val is not None or cum_val is not None
-        samples.append(
-            {
-                "index": i,
-                "lat": round(lat, 6),
-                "lon": round(lon, 6),
-                "row": row,
-                "col": col,
-                "valid": is_valid,
-                "velocity_m_yr": v_val,
-                "velocity_std_m_yr": vs_val,
-                "cumulative_disp_m": cum_val,
-                "temporal_coherence": tc_val,
-                "dem_height_m": dem_val,
-            }
-        )
+        with ExitStack() as stack:
+            fv = stack.enter_context(h5py.File(vel_path, "r"))
+            vel_ds_h = fv["velocity"]
+            vstd_ds_h = fv["velocityStd"] if has_vstd else None
+            mask_ds_h = (
+                stack.enter_context(h5py.File(msk_path, "r"))[msk_key_name]
+                if msk_path is not None and msk_key_name is not None
+                else None
+            )
+            tcoh_ds_h = (
+                stack.enter_context(h5py.File(tcoh_path, "r"))["temporalCoherence"]
+                if has_tcoh
+                else None
+            )
+            dem_ds_h = (
+                stack.enter_context(h5py.File(geom_path, "r"))["height"]
+                if has_dem and geom_path is not None
+                else None
+            )
+            ts_ds_h = (
+                stack.enter_context(h5py.File(ts_path, "r"))["timeseries"]
+                if has_ts and ts_path is not None and epoch_idx is not None
+                else None
+            )
+
+            prev_in_bounds = None
+            for i, lat, lon, row, col in mapped:
+                if not (0 <= row < n_rows and 0 <= col < n_cols):
+                    prev_in_bounds = None
+                    samples.append(
+                        {
+                            "index": i,
+                            "lat": round(lat, 6),
+                            "lon": round(lon, 6),
+                            "row": row,
+                            "col": col,
+                            "valid": False,
+                            "velocity_m_yr": None,
+                            "velocity_std_m_yr": None,
+                            "cumulative_disp_m": None,
+                            "temporal_coherence": None,
+                            "dem_height_m": None,
+                        }
+                    )
+                    continue
+
+                sr0, sr1 = max(0, row - half_r), min(n_rows, row + half_r + 1)
+                sc0, sc1 = max(0, col - half_c), min(n_cols, col + half_c + 1)
+                lr, lc = row - sr0, col - sc0
+                ml = np.array(mask_ds_h[sr0:sr1, sc0:sc1], dtype=bool) if mask_ds_h is not None else None
+                vl = np.array(vel_ds_h[sr0:sr1, sc0:sc1], dtype=np.float64)
+                vsl = np.array(vstd_ds_h[sr0:sr1, sc0:sc1], dtype=np.float64) if vstd_ds_h is not None else None
+                cl = np.array(ts_ds_h[epoch_idx, sr0:sr1, sc0:sc1], dtype=np.float64) if ts_ds_h is not None else None
+                tcl = np.array(tcoh_ds_h[sr0:sr1, sc0:sc1], dtype=np.float64) if tcoh_ds_h is not None else None
+                dl = np.array(dem_ds_h[sr0:sr1, sc0:sc1], dtype=np.float64) if dem_ds_h is not None else None
+
+                v_val = _sample_swath_mean(vl, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, ml)
+                vs_val = _sample_swath_mean(vsl, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, ml) if vsl is not None else None
+                cum_val = _sample_swath_mean(cl, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, ml) if cl is not None else None
+                tc_val = _sample_swath_mean(tcl, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, ml) if tcl is not None else None
+                dem_val = _sample_swath_mean(dl, lr, lc, half_r, half_c, dx_m, dy_m, (tx, ty), effective_swath_width_m, ml) if dl is not None else None
+
+                if ts_ds_h is not None and prev_in_bounds is not None:
+                    seg_pts = _bresenham_line(prev_in_bounds[0], prev_in_bounds[1], row, col)
+                    prev_val = None
+                    for sr, sc in seg_pts:
+                        if not (0 <= sr < n_rows and 0 <= sc < n_cols):
+                            prev_val = None
+                            continue
+                        is_ok = True if mask_ds_h is None else bool(mask_ds_h[sr, sc])
+                        val_m = float(ts_ds_h[epoch_idx, sr, sc])
+                        if is_ok and math.isfinite(val_m):
+                            if prev_val is not None:
+                                d_px = math.hypot(sr - prev_val[1], sc - prev_val[2])
+                                if d_px > 0.0:
+                                    g_mm = abs(val_m - prev_val[0]) * 1000.0 / d_px
+                                    max_seg_grad_mm_per_px = (
+                                        g_mm
+                                        if max_seg_grad_mm_per_px is None
+                                        else max(max_seg_grad_mm_per_px, g_mm)
+                                    )
+                            prev_val = (val_m, sr, sc)
+                        else:
+                            prev_val = None
+                prev_in_bounds = (row, col)
+                is_valid = v_val is not None or cum_val is not None
+                samples.append(
+                    {
+                        "index": i,
+                        "lat": round(lat, 6),
+                        "lon": round(lon, 6),
+                        "row": row,
+                        "col": col,
+                        "valid": is_valid,
+                        "velocity_m_yr": v_val,
+                        "velocity_std_m_yr": vs_val,
+                        "cumulative_disp_m": cum_val,
+                        "temporal_coherence": tc_val,
+                        "dem_height_m": dem_val,
+                    }
+                )
 
     return {
         "ok": True,
@@ -9378,6 +9627,7 @@ def mode_ts_summary(cfg: dict[str, Any]) -> dict[str, Any]:
 
     companion_grids: list[dict[str, Any]] = []
     with h5py.File(vel_path, "r") as fv:
+        _assert_no_hdf5_external_storage(fv, "velocity")
         attrs = read_h5_attrs(fv)
         vel_ds = fv["velocity"]
         n_rows, n_cols = int(vel_ds.shape[0]), int(vel_ds.shape[1])
@@ -9391,11 +9641,13 @@ def mode_ts_summary(cfg: dict[str, Any]) -> dict[str, Any]:
     ref_dem_m: float | None = None
     ref_ts_val_m: float | None = None
     ref_valid = False
+    ref_date_found = True
 
     mask_matches_primary = False
     if msk_path is not None and _safe_confined_file(mintpy_dir, msk_path):
         with h5py.File(msk_path, "r") as fm:
             msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
+            _assert_no_hdf5_external_storage(fm, msk_key)
             msk_ds = fm[msk_key]
             m_grid = _extract_grid_entry(msk_path.name, read_h5_attrs(fm), msk_ds.shape)
             companion_grids.append(m_grid)
@@ -9403,10 +9655,12 @@ def mode_ts_summary(cfg: dict[str, Any]) -> dict[str, Any]:
 
     # Chunked streaming velocity stats (exact min/max/std + bounded reservoir percentiles).
     with h5py.File(vel_path, "r") as fv:
+        _assert_no_hdf5_external_storage(fv, "velocity")
         vel_ds = fv["velocity"]
         if msk_path is not None and _safe_confined_file(mintpy_dir, msk_path) and mask_matches_primary:
             with h5py.File(msk_path, "r") as fm:
                 msk_key = "mask" if "mask" in fm else list(fm.keys())[0]
+                _assert_no_hdf5_external_storage(fm, msk_key)
                 vstats = _chunked_streaming_stats(
                     vel_ds, fm[msk_key], scale=1000.0, percentiles=(2.0, 50.0, 98.0)
                 )
@@ -9437,6 +9691,8 @@ def mode_ts_summary(cfg: dict[str, Any]) -> dict[str, Any]:
             "p98": normalize_zero(round(float(p98), 3)) if p98 is not None else None,
             "max": normalize_zero(round(float(vstats["vmax"]), 3)),
             "std": normalize_zero(round(float(vstats["std"]), 3)) if vstats["std"] is not None else None,
+            "percentile_method": vstats["percentile_method"],
+            "reservoir_sample_size": vstats["reservoir_sample_size"],
         }
     else:
         velocity_stats = {
@@ -9449,12 +9705,21 @@ def mode_ts_summary(cfg: dict[str, Any]) -> dict[str, Any]:
             "p98": None,
             "max": None,
             "std": None,
+            "percentile_method": "exact",
+            "reservoir_sample_size": 0,
         }
 
-    tcoh_stats: dict[str, float | None] = {"p10": None, "p50": None, "p90": None}
+    tcoh_stats: dict[str, Any] = {
+        "p10": None,
+        "p50": None,
+        "p90": None,
+        "percentile_method": "exact",
+        "reservoir_sample_size": 0,
+    }
     if _safe_confined_file(mintpy_dir, tcoh_path):
         with h5py.File(tcoh_path, "r") as fc:
             if "temporalCoherence" in fc:
+                _assert_no_hdf5_external_storage(fc, "temporalCoherence")
                 tc_ds = fc["temporalCoherence"]
                 tc_grid = _extract_grid_entry(tcoh_path.name, read_h5_attrs(fc), tc_ds.shape)
                 companion_grids.append(tc_grid)
@@ -9468,6 +9733,8 @@ def mode_ts_summary(cfg: dict[str, Any]) -> dict[str, Any]:
                             "p10": normalize_zero(round(float(p10), 4)) if p10 is not None else None,
                             "p50": normalize_zero(round(float(p50), 4)) if p50 is not None else None,
                             "p90": normalize_zero(round(float(p90), 4)) if p90 is not None else None,
+                            "percentile_method": tc_res["percentile_method"],
+                            "reservoir_sample_size": tc_res["reservoir_sample_size"],
                         }
                     if ref_y is not None and ref_x is not None and 0 <= ref_y < tc_ds.shape[0] and 0 <= ref_x < tc_ds.shape[1]:
                         tv = float(tc_ds[ref_y, ref_x])
@@ -9477,6 +9744,7 @@ def mode_ts_summary(cfg: dict[str, Any]) -> dict[str, Any]:
     if geom_path is not None and _safe_confined_file(mintpy_dir, geom_path):
         with h5py.File(geom_path, "r") as fg:
             if "height" in fg:
+                _assert_no_hdf5_external_storage(fg, "height")
                 h_ds = fg["height"]
                 h_grid = _extract_grid_entry(geom_path.name, read_h5_attrs(fg), h_ds.shape)
                 companion_grids.append(h_grid)
@@ -9499,12 +9767,15 @@ def mode_ts_summary(cfg: dict[str, Any]) -> dict[str, Any]:
 
     if ts_path is not None and _safe_confined_file(mintpy_dir, ts_path):
         with h5py.File(ts_path, "r") as ft:
+            _assert_no_hdf5_external_storage(ft, "timeseries")
+            _assert_no_hdf5_external_storage(ft, "date")
             ts_attrs = read_h5_attrs(ft)
             ts_ds = ft["timeseries"]
             ts_grid = _extract_grid_entry(ts_path.name, ts_attrs, ts_ds.shape)
             companion_grids.append(ts_grid)
             dates = [attr_to_str(d) for d in ft["date"][:]]
             if "bperp" in ft:
+                _assert_no_hdf5_external_storage(ft, "bperp")
                 import numpy as np
 
                 bp = np.array(ft["bperp"][:], dtype=np.float64)
@@ -9514,8 +9785,12 @@ def mode_ts_summary(cfg: dict[str, Any]) -> dict[str, Any]:
                     bperp_max_m = normalize_zero(round(float(np.max(bp_fin)), 2))
             if ref_date_str is None and dates:
                 ref_date_str = dates[0]
+                ref_date_found = True
+            elif ref_date_str is not None:
+                ref_date_found = ref_date_str in dates
             if (
-                _companion_matches_primary(primary_grid, ts_grid)
+                ref_date_found
+                and _companion_matches_primary(primary_grid, ts_grid)
                 and ref_y is not None
                 and ref_x is not None
                 and 0 <= ref_y < ts_ds.shape[1]
@@ -9537,6 +9812,7 @@ def mode_ts_summary(cfg: dict[str, Any]) -> dict[str, Any]:
     if _safe_confined_file(mintpy_dir, base_path) and (ts_path is None or base_path.resolve() != ts_path.resolve()):
         with h5py.File(base_path, "r") as fb:
             if "timeseries" in fb:
+                _assert_no_hdf5_external_storage(fb, "timeseries")
                 companion_grids.append(
                     _extract_grid_entry(base_path.name, read_h5_attrs(fb), fb["timeseries"].shape)
                 )
@@ -9581,6 +9857,7 @@ def mode_ts_summary(cfg: dict[str, Any]) -> dict[str, Any]:
             "temporal_coherence": ref_tcoh,
             "dem_height_m": ref_dem_m,
             "ref_ts_value_m": ref_ts_val_m,
+            "ref_date_found": ref_date_found,
             "valid": ref_valid,
         },
         "velocity_stats_mm_yr": velocity_stats,
@@ -11165,8 +11442,8 @@ def main() -> int:
             {
                 "ok": False,
                 "error_code": "INSAR_WORKER_EXCEPTION",
-                "message": str(exc),
-                "traceback": traceback.format_exc(limit=8),
+                "message": _scrub_host_paths(str(exc)),
+                "traceback": _scrub_host_paths(traceback.format_exc(limit=8)),
             }
         )
         return 1

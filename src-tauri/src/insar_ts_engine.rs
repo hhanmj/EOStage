@@ -326,6 +326,8 @@ pub struct ReferencePixelSummary {
     pub temporal_coherence: Option<f64>,
     pub dem_height_m: Option<f64>,
     pub ref_ts_value_m: Option<f64>,
+    #[serde(default, skip_serializing)]
+    pub ref_date_found: bool,
     pub valid: bool,
 }
 
@@ -340,6 +342,10 @@ pub struct VelocityStatsMmYr {
     pub p98: Option<f64>,
     pub max: Option<f64>,
     pub std: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percentile_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservoir_sample_size: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +353,10 @@ pub struct CoherenceStats {
     pub p10: Option<f64>,
     pub p50: Option<f64>,
     pub p90: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percentile_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservoir_sample_size: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -464,6 +474,11 @@ pub struct RawPointPayload {
     pub ref_ts_value_m: Option<f64>,
     pub ref_temporal_coherence: Option<f64>,
     pub ref_dem_height_m: Option<f64>,
+    pub ref_date_found: bool,
+    pub ref_ts_nonfinite: bool,
+    pub ref_tcoh_nonfinite: bool,
+    pub ref_dem_nonfinite: bool,
+    pub has_mask: bool,
     pub compare_reference_applied: bool,
     pub velocity_m_yr: Option<f64>,
     pub velocity_std_m_yr: Option<f64>,
@@ -730,25 +745,71 @@ impl PythonWorkerTimeSeriesBackend {
                     .get("error_code")
                     .and_then(Value::as_str)
                     .unwrap_or("INSAR_WORKER_ERROR");
-                let msg = redact_sensitive_text(
+                let msg = scrub_host_paths(&redact_sensitive_text(
                     val.get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("MintPy read-only worker failed"),
-                );
+                ));
                 Err(TsEngineError::new(code, msg))
             }
             None => {
-                let snippet = redact_sensitive_text(
+                let snippet = scrub_host_paths(&redact_sensitive_text(
                     stderr_str
                         .lines()
                         .rev()
                         .find(|l| !l.trim().is_empty())
                         .unwrap_or("worker returned no structured EOSTAGE_JSON response"),
-                );
+                ));
                 Err(TsEngineError::new("TS_WORKER_PROTOCOL_ERROR", snippet))
             }
         }
     }
+}
+
+/// Scrubs host filesystem path tokens (`/Users/<user>/...`, `/home/<user>/...`, `C:\Users\<user>\...`)
+/// from diagnostic messages returned over IPC/MCP boundaries.
+pub fn scrub_host_paths(raw: &str) -> String {
+    let mut tokens = Vec::new();
+    for tok in raw.split_whitespace() {
+        let stripped = tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '\'' | '"' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>'
+            )
+        });
+        let candidate = stripped
+            .strip_prefix("file://")
+            .or_else(|| stripped.split_once('=').map(|(_, rhs)| rhs))
+            .unwrap_or(stripped)
+            .trim_matches(|c: char| matches!(c, '\'' | '"'));
+        let is_unix_path = [
+            "/Users/",
+            "/home/",
+            "/private/",
+            "/var/",
+            "/tmp/",
+            "/opt/",
+            "/mnt/",
+            "/Volumes/",
+            "/root/",
+            "/etc/",
+        ]
+        .iter()
+        .any(|prefix| stripped.starts_with(prefix) || candidate.starts_with(prefix));
+        let is_win_prefix = |s: &str| {
+            let bytes = s.as_bytes();
+            bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+        };
+        if is_unix_path || is_win_prefix(stripped) || is_win_prefix(candidate) {
+            tokens.push("<path>");
+        } else {
+            tokens.push(tok);
+        }
+    }
+    tokens.join(" ")
 }
 
 impl TimeSeriesBackend for PythonWorkerTimeSeriesBackend {
@@ -886,6 +947,23 @@ fn parse_raw_point_from_worker_json(val: &Value) -> Result<RawPointPayload, TsEn
         ref_ts_value_m: opt_f64(val, "ref_ts_value_m"),
         ref_temporal_coherence: opt_f64(val, "ref_temporal_coherence"),
         ref_dem_height_m: opt_f64(val, "ref_dem_height_m"),
+        ref_date_found: val
+            .get("ref_date_found")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        ref_ts_nonfinite: val
+            .get("ref_ts_nonfinite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        ref_tcoh_nonfinite: val
+            .get("ref_tcoh_nonfinite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        ref_dem_nonfinite: val
+            .get("ref_dem_nonfinite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        has_mask: val.get("has_mask").and_then(Value::as_bool).unwrap_or(true),
         compare_reference_applied: val
             .get("compare_reference_applied")
             .and_then(Value::as_bool)
@@ -1098,6 +1176,10 @@ fn parse_raw_summary_from_worker_json(val: &Value) -> Result<RawWorkspaceSummary
             temporal_coherence: opt_f64(r, "temporal_coherence"),
             dem_height_m: opt_f64(r, "dem_height_m"),
             ref_ts_value_m: opt_f64(r, "ref_ts_value_m"),
+            ref_date_found: r
+                .get("ref_date_found")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             valid: r.get("valid").and_then(Value::as_bool).unwrap_or(false),
         },
         velocity_stats_mm_yr: VelocityStatsMmYr {
@@ -1118,11 +1200,21 @@ fn parse_raw_summary_from_worker_json(val: &Value) -> Result<RawWorkspaceSummary
             p98: opt_f64(vs, "p98").map(normalize_zero),
             max: opt_f64(vs, "max").map(normalize_zero),
             std: opt_f64(vs, "std").map(normalize_zero),
+            percentile_method: opt_str(vs, "percentile_method"),
+            reservoir_sample_size: vs
+                .get("reservoir_sample_size")
+                .and_then(Value::as_u64)
+                .map(|u| u as usize),
         },
         temporal_coherence_stats: CoherenceStats {
             p10: opt_f64(cs, "p10").map(normalize_zero),
             p50: opt_f64(cs, "p50").map(normalize_zero),
             p90: opt_f64(cs, "p90").map(normalize_zero),
+            percentile_method: opt_str(cs, "percentile_method"),
+            reservoir_sample_size: cs
+                .get("reservoir_sample_size")
+                .and_then(Value::as_u64)
+                .map(|u| u as usize),
         },
     })
 }
@@ -1779,14 +1871,35 @@ pub fn evaluate_crs_grid_invariant(
     primary: &GridMetadata,
     companions: &[CompanionGridEntry],
 ) -> InvariantCheckResult {
+    if companions.is_empty() {
+        return InvariantCheckResult {
+            code: INV_CRS_003.to_owned(),
+            name: "Grid & CRS Consistency".to_owned(),
+            status: AuditStatus::Info,
+            message: "Unevaluated: no companion MintPy HDF5 layers were supplied for cross-grid verification.".to_owned(),
+            measured_value: Some(json!(format!("{}x{}", primary.n_rows, primary.n_cols))),
+            threshold: Some(json!("matching dimensions, transform, and CRS across companion layers")),
+            remediation: None,
+        };
+    }
     let primary_crs = crs_signature(primary.crs_epsg, primary.crs_utm_zone.as_deref());
+    let primary_transform_complete = primary.x_first.is_some()
+        && primary.y_first.is_some()
+        && primary.x_step.is_some()
+        && primary.y_step.is_some();
     let mut mismatches = Vec::new();
     let mut missing_crs = primary_crs.is_none();
+    let mut missing_transform = !primary_transform_complete;
     for c in companions {
         let dims_ok = c.n_rows == primary.n_rows && c.n_cols == primary.n_cols;
         let comp_crs = crs_signature(c.crs_epsg, c.crs_utm_zone.as_deref());
         if comp_crs.is_none() {
             missing_crs = true;
+        }
+        let comp_transform_complete =
+            c.x_first.is_some() && c.y_first.is_some() && c.x_step.is_some() && c.y_step.is_some();
+        if !comp_transform_complete {
+            missing_transform = true;
         }
         let crs_ok = match (&primary_crs, &comp_crs) {
             (Some(a), Some(b)) => a == b,
@@ -1831,19 +1944,19 @@ pub fn evaluate_crs_grid_invariant(
                     .to_owned(),
             ),
         }
-    } else if missing_crs {
+    } else if missing_crs || missing_transform {
         InvariantCheckResult {
             code: INV_CRS_003.to_owned(),
             name: "Grid & CRS Consistency".to_owned(),
             status: AuditStatus::Info,
             message: format!(
-                "Grid dimensions match across {} companion product(s), but CRS metadata (EPSG/UTM_ZONE) is missing on one or more layers.",
+                "Grid dimensions match across {} companion product(s), but CRS or affine transform metadata is incomplete on one or more layers.",
                 companions.len()
             ),
             measured_value: Some(json!(format!("{}x{}", primary.n_rows, primary.n_cols))),
-            threshold: Some(json!("explicit EPSG or UTM_ZONE")),
+            threshold: Some(json!("explicit EPSG/UTM_ZONE and X_FIRST/Y_FIRST/X_STEP/Y_STEP")),
             remediation: Some(
-                "Populate EPSG or UTM_ZONE attributes in all MintPy HDF5 products to verify CRS parity."
+                "Populate EPSG or UTM_ZONE and geotransform attributes in all MintPy HDF5 products to verify CRS parity."
                     .to_owned(),
             ),
         }
@@ -1940,6 +2053,19 @@ pub fn evaluate_reference_pixel_invariant(
         }
     }
     if files_present.timeseries_h5 {
+        if !ref_px.ref_date_found {
+            return InvariantCheckResult {
+                code: INV_REF_004.to_owned(),
+                name: "Reference Pixel Integrity".to_owned(),
+                status: AuditStatus::Fail,
+                message: "REF_DATE attribute is missing from the timeseries epoch list.".to_owned(),
+                measured_value: Some(json!(false)),
+                threshold: Some(json!("REF_DATE present in timeseries dates")),
+                remediation: Some(
+                    "Update REF_DATE to a valid epoch present in timeseries.h5.".to_owned(),
+                ),
+            };
+        }
         match ref_px.ref_ts_value_m {
             Some(ts_val) if ts_val.is_finite() && ts_val.abs() < REF_DATE_ZERO_EPS_M => {}
             Some(ts_val) => {
@@ -2015,6 +2141,9 @@ pub fn evaluate_reference_pixel_invariant(
     }
     if !files_present.temporal_coherence_h5 {
         missing_companions.push("temporalCoherence");
+    }
+    if !files_present.mask_h5 {
+        missing_companions.push("mask");
     }
     if !missing_companions.is_empty() {
         return InvariantCheckResult {
@@ -2143,17 +2272,41 @@ pub fn evaluate_epoch_invariant_with_presence(
                 remediation: Some("Choose an unmasked pixel or inspect maskTempCoh.h5.".to_owned()),
             };
         }
+        return InvariantCheckResult {
+            code: INV_EPOCH_005.to_owned(),
+            name: "Epoch Monotonicity & Finite Values".to_owned(),
+            status: AuditStatus::Pass,
+            message: format!("{} epochs are valid YYYYMMDD and strictly increasing; finite values preserved (0.0 != NaN).", dates.len()),
+            measured_value: Some(json!(dates.len())),
+            threshold: Some(json!("strictly increasing valid YYYYMMDD")),
+            remediation: None,
+        };
     }
 
     InvariantCheckResult {
         code: INV_EPOCH_005.to_owned(),
         name: "Epoch Monotonicity & Finite Values".to_owned(),
-        status: AuditStatus::Pass,
-        message: format!("{} epochs are valid YYYYMMDD and strictly increasing; finite values preserved (0.0 != NaN).", dates.len()),
+        status: AuditStatus::Info,
+        message: format!(
+            "{} epochs are valid YYYYMMDD and strictly increasing; per-pixel finiteness is evaluated on point queries.",
+            dates.len()
+        ),
         measured_value: Some(json!(dates.len())),
         threshold: Some(json!("strictly increasing valid YYYYMMDD")),
         remediation: None,
     }
+}
+
+fn canonical_orbit_dir(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
+        Some("ASCENDING") => Some("ASCENDING"),
+        Some("DESCENDING") => Some("DESCENDING"),
+        _ => None,
+    }
+}
+
+fn valid_positive_wavelength(wl: Option<f64>) -> Option<f64> {
+    wl.filter(|v| v.is_finite() && *v > 0.0)
 }
 
 /// `INV-ORBIT-006`: Orbit pass (`ASCENDING` vs `DESCENDING`) and wavelength consistency
@@ -2162,9 +2315,13 @@ pub fn evaluate_orbit_consistency_invariant(
     primary: &SensorMetadata,
     secondary: Option<&SensorMetadata>,
 ) -> InvariantCheckResult {
+    let p_orbit = canonical_orbit_dir(primary.orbit_direction.as_deref());
+    let p_wl = valid_positive_wavelength(primary.wavelength_m);
     let Some(other) = secondary else {
-        let orbit_label = primary.orbit_direction.as_deref().unwrap_or("unknown");
-        let status = if primary.orbit_direction.is_some() && primary.wavelength_m.is_some() {
+        let orbit_label = p_orbit
+            .or(primary.orbit_direction.as_deref())
+            .unwrap_or("unknown");
+        let status = if p_orbit.is_some() && p_wl.is_some() {
             AuditStatus::Pass
         } else {
             AuditStatus::Info
@@ -2175,36 +2332,30 @@ pub fn evaluate_orbit_consistency_invariant(
             status,
             message: format!(
                 "Single-track workspace audit (orbit={orbit_label}, wavelength={:?} m).",
-                primary.wavelength_m
+                p_wl
             ),
             measured_value: Some(json!(orbit_label)),
-            threshold: Some(json!("matching orbit pass and radar band when comparing")),
+            threshold: Some(json!(
+                "canonical ASCENDING/DESCENDING and positive finite wavelength"
+            )),
             remediation: if status == AuditStatus::Info {
-                Some("Populate ORBIT_DIRECTION and WAVELENGTH attributes for dual-track comparisons.".to_owned())
+                Some("Populate canonical ORBIT_DIRECTION and positive WAVELENGTH attributes for dual-track comparisons.".to_owned())
             } else {
                 None
             },
         };
     };
 
-    let p_orbit = primary
-        .orbit_direction
-        .as_deref()
-        .map(|s| s.to_ascii_uppercase());
-    let s_orbit = other
-        .orbit_direction
-        .as_deref()
-        .map(|s| s.to_ascii_uppercase());
-    let orbit_mismatch = match (&p_orbit, &s_orbit) {
+    let s_orbit = canonical_orbit_dir(other.orbit_direction.as_deref());
+    let s_wl = valid_positive_wavelength(other.wavelength_m);
+    let orbit_mismatch = match (p_orbit, s_orbit) {
         (Some(a), Some(b)) => a != b,
         _ => true,
     };
 
-    // Fail closed if wavelength is missing on either side during dual-track comparison!
-    let wavelength_mismatch = match (primary.wavelength_m, other.wavelength_m) {
-        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => {
-            (a - b).abs() > WAVELENGTH_MATCH_TOL_M
-        }
+    // Fail closed if wavelength is missing, non-finite, or non-positive on either side!
+    let wavelength_mismatch = match (p_wl, s_wl) {
+        (Some(a), Some(b)) => (a - b).abs() > WAVELENGTH_MATCH_TOL_M,
         _ => true,
     };
 
@@ -2215,9 +2366,9 @@ pub fn evaluate_orbit_consistency_invariant(
             status: AuditStatus::Fail,
             message: format!(
                 "ORBIT_GEOMETRY_MISMATCH: primary (orbit={}, wavelength={:?} m) vs comparison (orbit={}, wavelength={:?} m).",
-                p_orbit.as_deref().unwrap_or("unknown"),
+                p_orbit.unwrap_or("unknown_or_invalid"),
                 primary.wavelength_m,
-                s_orbit.as_deref().unwrap_or("unknown"),
+                s_orbit.unwrap_or("unknown_or_invalid"),
                 other.wavelength_m,
             ),
             measured_value: Some(json!({
@@ -2226,9 +2377,9 @@ pub fn evaluate_orbit_consistency_invariant(
                 "primary_wavelength_m": primary.wavelength_m,
                 "comparison_wavelength_m": other.wavelength_m
             })),
-            threshold: Some(json!("same orbit direction and wavelength band for raw LOS comparison")),
+            threshold: Some(json!("same canonical orbit direction and positive wavelength band for raw LOS comparison")),
             remediation: Some(
-                "Never directly difference or average ascending and descending LOS rasters; verify ORBIT_DIRECTION and WAVELENGTH on both tracks and run 2D East-West / Vertical decomposition using incidenceAngle and azimuthAngle on a common grid."
+                "Never directly difference or average ascending and descending LOS rasters; verify canonical ORBIT_DIRECTION and positive WAVELENGTH on both tracks and run 2D East-West / Vertical decomposition using incidenceAngle and azimuthAngle on a common grid."
                     .to_owned(),
             ),
         };
@@ -2238,9 +2389,9 @@ pub fn evaluate_orbit_consistency_invariant(
         code: INV_ORBIT_006.to_owned(),
         name: "Orbit Pass & Wavelength Consistency".to_owned(),
         status: AuditStatus::Pass,
-        message: "Primary and comparison workspaces share matching orbit pass direction and radar wavelength.".to_owned(),
+        message: "Primary and comparison workspaces share matching canonical orbit pass direction and radar wavelength.".to_owned(),
         measured_value: Some(json!(p_orbit)),
-        threshold: Some(json!("matching orbit direction and wavelength")),
+        threshold: Some(json!("matching canonical orbit direction and positive wavelength")),
         remediation: None,
     }
 }
@@ -2259,7 +2410,16 @@ pub fn evaluate_bounds_invariant(status: QueryStatus, detail: &str) -> Invariant
                 "Query coordinates strictly within the raster grid footprint.".to_owned(),
             ),
         },
-        _ => InvariantCheckResult {
+        QueryStatus::MaskedNodata => InvariantCheckResult {
+            code: INV_BOUNDS_007.to_owned(),
+            name: "No-Clamp Bounds & Path Containment".to_owned(),
+            status: AuditStatus::Info,
+            message: format!("Path confinement verified; sample is masked/nodata: {detail}"),
+            measured_value: Some(json!("masked_nodata")),
+            threshold: Some(json!("workspace-relative non-symlink path, no clamping")),
+            remediation: None,
+        },
+        QueryStatus::Ok => InvariantCheckResult {
             code: INV_BOUNDS_007.to_owned(),
             name: "No-Clamp Bounds & Path Containment".to_owned(),
             status: AuditStatus::Pass,
@@ -2656,6 +2816,62 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
         if let Some(f) = check_to_flag(&ep_chk) {
             flags.push(f);
         }
+        if !raw.ref_date_found {
+            flags.push(InvariantFlag {
+                code: INV_REF_004.to_owned(),
+                severity: InvariantSeverity::Fail,
+                message: "REF_DATE attribute is missing from timeseries epochs.".to_owned(),
+                measured_value: Some(json!(false)),
+                threshold: Some(json!("REF_DATE present in timeseries dates")),
+                remediation: Some(
+                    "Update REF_DATE to a valid epoch present in timeseries.h5.".to_owned(),
+                ),
+            });
+        }
+        if raw.ref_ts_nonfinite {
+            flags.push(InvariantFlag {
+                code: INV_REF_004.to_owned(),
+                severity: InvariantSeverity::Fail,
+                message: "Reference pixel REF_DATE displacement is non-finite (NaN/Inf)."
+                    .to_owned(),
+                measured_value: Some(Value::Null),
+                threshold: Some(json!(REF_DATE_ZERO_EPS_M)),
+                remediation: Some(
+                    "Relocate reference pixel to a finite coherent scatterer.".to_owned(),
+                ),
+            });
+        }
+        if raw.ref_tcoh_nonfinite {
+            flags.push(InvariantFlag {
+                code: INV_REF_004.to_owned(),
+                severity: InvariantSeverity::Fail,
+                message: "Reference pixel temporal coherence is non-finite (NaN/Inf).".to_owned(),
+                measured_value: Some(Value::Null),
+                threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
+                remediation: Some("Relocate reference pixel to a coherent scatterer.".to_owned()),
+            });
+        }
+        if raw.ref_dem_nonfinite {
+            flags.push(InvariantFlag {
+                code: INV_REF_004.to_owned(),
+                severity: InvariantSeverity::Fail,
+                message: "Reference pixel DEM height is non-finite (NaN/Inf).".to_owned(),
+                measured_value: Some(Value::Null),
+                threshold: Some(json!("finite DEM")),
+                remediation: Some("Relocate reference pixel to valid DEM coverage.".to_owned()),
+            });
+        }
+        if !raw.has_mask {
+            flags.push(InvariantFlag {
+                code: INV_REF_004.to_owned(),
+                severity: InvariantSeverity::Info,
+                message: "Mask file is absent; reference and target masking could not be verified."
+                    .to_owned(),
+                measured_value: Some(json!(false)),
+                threshold: Some(json!("maskTempCoh.h5 present")),
+                remediation: None,
+            });
+        }
         if let Some(ref_val) = raw.ref_ts_value_m {
             if !ref_val.is_finite() || ref_val.abs() >= REF_DATE_ZERO_EPS_M {
                 flags.push(InvariantFlag {
@@ -3019,6 +3235,17 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
             None => None,
         };
 
+        let ref_in_bounds = match (primary.reference_pixel.row, primary.reference_pixel.col) {
+            (Some(ry), Some(rx)) => {
+                ry >= 0 && ry < primary.grid.n_rows && rx >= 0 && rx < primary.grid.n_cols
+            }
+            _ => false,
+        };
+        let bounds_status = if ref_in_bounds {
+            QueryStatus::Ok
+        } else {
+            QueryStatus::OutOfBounds
+        };
         let checks = vec![
             evaluate_sign_invariant(
                 Some(&primary.sensor.los_sign),
@@ -3045,7 +3272,7 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
                 secondary.as_ref().map(|s| &s.sensor),
             ),
             evaluate_bounds_invariant(
-                QueryStatus::Ok,
+                bounds_status,
                 &format!("mintpy_rel_dir='{}'", req.mintpy_rel_dir),
             ),
         ];
@@ -3265,6 +3492,7 @@ mod tests {
                 temporal_coherence: Some(0.92),
                 dem_height_m: Some(2240.0),
                 ref_ts_value_m: Some(0.0),
+                ref_date_found: true,
                 valid: true,
             },
             velocity_stats_mm_yr: VelocityStatsMmYr {
@@ -3277,11 +3505,15 @@ mod tests {
                 p98: Some(10.0),
                 max: Some(25.0),
                 std: Some(32.5),
+                percentile_method: Some("exact".to_owned()),
+                reservoir_sample_size: Some(8000),
             },
             temporal_coherence_stats: CoherenceStats {
                 p10: Some(0.45),
                 p50: Some(0.78),
                 p90: Some(0.95),
+                percentile_method: Some("exact".to_owned()),
+                reservoir_sample_size: Some(8000),
             },
         }
     }
@@ -3435,6 +3667,11 @@ mod tests {
             ref_ts_value_m: Some(-0.0),
             ref_temporal_coherence: Some(0.95),
             ref_dem_height_m: Some(2200.0),
+            ref_date_found: true,
+            ref_ts_nonfinite: false,
+            ref_tcoh_nonfinite: false,
+            ref_dem_nonfinite: false,
+            has_mask: true,
             compare_reference_applied: false,
             velocity_m_yr: Some(-0.0),
             velocity_std_m_yr: Some(0.0),
@@ -3491,6 +3728,11 @@ mod tests {
             ref_ts_value_m: Some(0.0),
             ref_temporal_coherence: Some(0.95),
             ref_dem_height_m: Some(2200.0),
+            ref_date_found: true,
+            ref_ts_nonfinite: false,
+            ref_tcoh_nonfinite: false,
+            ref_dem_nonfinite: false,
+            has_mask: true,
             compare_reference_applied: false,
             velocity_m_yr: None,
             velocity_std_m_yr: None,
@@ -3589,6 +3831,11 @@ mod tests {
             ref_ts_value_m: Some(0.0),
             ref_temporal_coherence: Some(0.9),
             ref_dem_height_m: Some(2200.0),
+            ref_date_found: true,
+            ref_ts_nonfinite: false,
+            ref_tcoh_nonfinite: false,
+            ref_dem_nonfinite: false,
+            has_mask: true,
             compare_reference_applied: false,
             velocity_m_yr: Some(-0.01),
             velocity_std_m_yr: Some(0.001),
@@ -3932,5 +4179,150 @@ mod tests {
         assert_eq!(ep.status, AuditStatus::Fail);
         assert!(parse_yyyymmdd_to_days_and_years("20230229").is_none());
         assert!(parse_yyyymmdd_to_days_and_years("20240229").is_some());
+    }
+
+    #[test]
+    fn r2b_invariants_reject_missing_evidence_and_flag_ref_nonfinite_points() {
+        let s = base_summary("ASCENDING", DEFAULT_C_BAND_WAVELENGTH_M);
+
+        // INV-CRS-003: empty companions or incomplete transform -> Info (never false Pass).
+        assert_eq!(
+            evaluate_crs_grid_invariant(&s.grid, &[]).status,
+            AuditStatus::Info
+        );
+        let mut incomplete_grid = s.grid.clone();
+        incomplete_grid.x_step = None;
+        let mut incomplete_companions = s.companion_grids.clone();
+        for c in &mut incomplete_companions {
+            c.x_step = None;
+        }
+        assert_eq!(
+            evaluate_crs_grid_invariant(&incomplete_grid, &incomplete_companions).status,
+            AuditStatus::Info
+        );
+        // One-sided missing transform must still fail as mismatch.
+        assert_eq!(
+            evaluate_crs_grid_invariant(&incomplete_grid, &s.companion_grids).status,
+            AuditStatus::Fail
+        );
+
+        // INV-EPOCH-005: summary without pixel series -> Info (not claiming per-pixel finiteness).
+        assert_eq!(
+            evaluate_epoch_invariant(&["20230101".to_owned(), "20230201".to_owned()], None).status,
+            AuditStatus::Info
+        );
+
+        // INV-ORBIT-006: non-canonical orbit or non-positive wavelength -> Info (single) / Fail (dual).
+        let mut bad_orbit = s.sensor.clone();
+        bad_orbit.orbit_direction = Some("UNKNOWN".to_owned());
+        assert_eq!(
+            evaluate_orbit_consistency_invariant(&bad_orbit, None).status,
+            AuditStatus::Info
+        );
+        assert_eq!(
+            evaluate_orbit_consistency_invariant(&bad_orbit, Some(&bad_orbit)).status,
+            AuditStatus::Fail
+        );
+        let mut zero_wl = s.sensor.clone();
+        zero_wl.wavelength_m = Some(0.0);
+        assert_eq!(
+            evaluate_orbit_consistency_invariant(&zero_wl, None).status,
+            AuditStatus::Info
+        );
+        assert_eq!(
+            evaluate_orbit_consistency_invariant(&zero_wl, Some(&s.sensor)).status,
+            AuditStatus::Fail
+        );
+
+        // INV-REF-004: missing REF_DATE in summary -> Fail.
+        let mut bad_ref = s.reference_pixel.clone();
+        bad_ref.ref_date_found = false;
+        assert_eq!(
+            evaluate_reference_pixel_invariant(
+                &bad_ref,
+                s.grid.n_rows,
+                s.grid.n_cols,
+                &s.files_present
+            )
+            .status,
+            AuditStatus::Fail
+        );
+
+        // query_point surfaces INV-REF-004 Fail flags for missing REF_DATE & NaN ref layers, Info for missing mask.
+        let (ws, _) = make_temp_ws();
+        let mut backend = FakeBackend::new();
+        backend.point_result = Some(RawPointPayload {
+            status: QueryStatus::Ok,
+            row: Some(1),
+            col: Some(2),
+            lat: Some(19.5),
+            lon: Some(-99.4),
+            los_sign: Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned()),
+            los_sign_explicit: true,
+            wavelength_m: Some(DEFAULT_C_BAND_WAVELENGTH_M),
+            orbit_direction: Some("ASCENDING".to_owned()),
+            reference_date: Some("20220101".to_owned()),
+            reference_y: Some(0),
+            reference_x: Some(0),
+            reference_lat: None,
+            reference_lon: None,
+            ref_ts_value_m: None,
+            ref_temporal_coherence: None,
+            ref_dem_height_m: None,
+            ref_date_found: false,
+            ref_ts_nonfinite: true,
+            ref_tcoh_nonfinite: true,
+            ref_dem_nonfinite: true,
+            has_mask: false,
+            compare_reference_applied: false,
+            velocity_m_yr: Some(-0.01),
+            velocity_std_m_yr: Some(0.001),
+            temporal_coherence: Some(0.9),
+            dem_height_m: Some(2200.0),
+            dates: vec!["20230101".to_owned(), "20230401".to_owned()],
+            raw_m: vec![0.0, -0.005],
+            corrected_m: vec![0.0, -0.005],
+            n_rows: Some(100),
+            n_cols: Some(120),
+        });
+        let resp = TimeSeriesQueryEngine::new(backend)
+            .query_point(
+                ws.path(),
+                &QueryPointRequest {
+                    mintpy_rel_dir: "mintpy".to_owned(),
+                    lat: None,
+                    lon: None,
+                    row: Some(1),
+                    col: Some(2),
+                    fit_model: Some(FitModel::Linear),
+                    step_date: None,
+                    compare_ref_lat: None,
+                    compare_ref_lon: None,
+                },
+            )
+            .unwrap();
+        let ref_fails = resp
+            .invariant_flags
+            .iter()
+            .filter(|f| f.code == INV_REF_004 && f.severity == InvariantSeverity::Fail)
+            .count();
+        assert_eq!(ref_fails, 4);
+        assert!(resp
+            .invariant_flags
+            .iter()
+            .any(|f| f.code == INV_REF_004 && f.severity == InvariantSeverity::Info));
+        assert!(!resp
+            .invariant_flags
+            .iter()
+            .any(|f| f.code == INV_BOUNDS_007));
+
+        // scrub_host_paths strips Unix, Windows, file://, and key= path tokens.
+        let scrubbed = scrub_host_paths(
+            "failed reading /Users/alice/ws/mintpy/velocity.h5 and path=/home/bob/x.h5 and C:\\Users\\bob\\y.h5",
+        );
+        assert!(!scrubbed.contains("/Users/"));
+        assert!(!scrubbed.contains("/home/"));
+        assert!(!scrubbed.contains("C:\\Users\\"));
+        assert_eq!(scrubbed.matches("<path>").count(), 3);
     }
 }

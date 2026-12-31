@@ -396,7 +396,9 @@
         "p50": { "type": ["number", "null"] },
         "p98": { "type": ["number", "null"] },
         "max": { "type": ["number", "null"] },
-        "std": { "type": ["number", "null"] }
+        "std": { "type": ["number", "null"] },
+        "percentile_method": { "type": "string", "enum": ["exact", "reservoir_sample"] },
+        "reservoir_sample_size": { "type": "integer", "minimum": 0 }
       }
     },
     "CoherenceStats": {
@@ -405,7 +407,9 @@
       "properties": {
         "p10": { "type": ["number", "null"] },
         "p50": { "type": ["number", "null"] },
-        "p90": { "type": ["number", "null"] }
+        "p90": { "type": ["number", "null"] },
+        "percentile_method": { "type": "string", "enum": ["exact", "reservoir_sample"] },
+        "reservoir_sample_size": { "type": "integer", "minimum": 0 }
       }
     },
     "WorkspaceSummaryOutput": {

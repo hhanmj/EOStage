@@ -22,11 +22,12 @@ SPEC.loader.exec_module(WORKER)
 
 
 class _FakeDataset:
-    def __init__(self, data, record_slices: list | None = None, name: str = ""):
+    def __init__(self, data, record_slices: list | None = None, name: str = "", external=None):
         self._data = data
         self.shape = np.shape(data)
         self._record_slices = record_slices
         self._name = name
+        self.external = external
 
     def __getitem__(self, key):
         if self._record_slices is not None:
@@ -34,9 +35,32 @@ class _FakeDataset:
         return self._data[key]
 
 
+class ExternalLink:
+    def __init__(self, filename: str, path: str):
+        self.filename = filename
+        self.path = path
+
+
+class SoftLink:
+    def __init__(self, path: str):
+        self.path = path
+
+
 class _FakeH5File:
-    def __init__(self, datasets: dict, attrs: dict | None = None, record_slices: list | None = None):
-        self._datasets = {k: _FakeDataset(v, record_slices=record_slices, name=k) for k, v in datasets.items()}
+    def __init__(
+        self,
+        datasets: dict,
+        attrs: dict | None = None,
+        record_slices: list | None = None,
+        links: dict | None = None,
+        external_datasets: dict | None = None,
+    ):
+        ext_map = external_datasets or {}
+        self._datasets = {
+            k: _FakeDataset(v, record_slices=record_slices, name=k, external=ext_map.get(k))
+            for k, v in datasets.items()
+        }
+        self._links = dict(links or {})
         self.attrs = dict(attrs or {})
 
     def __enter__(self):
@@ -50,6 +74,11 @@ class _FakeH5File:
 
     def __getitem__(self, key):
         return self._datasets[key]
+
+    def get(self, key, getlink=False):
+        if getlink:
+            return self._links.get(key)
+        return self._datasets.get(key)
 
     def keys(self):
         return list(self._datasets.keys())
@@ -381,6 +410,267 @@ class InsarTsWorkerModesTests(unittest.TestCase):
                 res = WORKER.mode_ts_summary({"mintpy_dir": str(mintpy_dir)})
             self.assertIsNone(res["reference_pixel"]["dem_height_m"])
             self.assertTrue(res["files_present"]["geometry_h5"])
+
+    def test_hdf5_external_link_softlink_escape_and_external_storage_blocked(self) -> None:
+        ext_file = _FakeH5File(
+            {"velocity": np.zeros((2, 2), dtype=np.float32)},
+            links={"velocity": ExternalLink("secret.h5", "velocity")},
+        )
+        with self.assertRaises(WORKER.WorkerError) as ctx1:
+            WORKER._assert_no_hdf5_external_storage(ext_file, "velocity")
+        self.assertEqual(ctx1.exception.code, "HDF5_EXTERNAL_STORAGE_BLOCKED")
+
+        soft_file = _FakeH5File(
+            {"velocity": np.zeros((2, 2), dtype=np.float32)},
+            links={"velocity": SoftLink("../outside")},
+        )
+        with self.assertRaises(WORKER.WorkerError) as ctx2:
+            WORKER._assert_no_hdf5_external_storage(soft_file, "velocity")
+        self.assertEqual(ctx2.exception.code, "HDF5_EXTERNAL_STORAGE_BLOCKED")
+
+        raw_ext_file = _FakeH5File(
+            {"velocity": np.zeros((2, 2), dtype=np.float32)},
+            external_datasets={"velocity": [("ext.bin", 0, 16)]},
+        )
+        with self.assertRaises(WORKER.WorkerError) as ctx3:
+            WORKER._assert_no_hdf5_external_storage(raw_ext_file, "velocity")
+        self.assertEqual(ctx3.exception.code, "HDF5_EXTERNAL_STORAGE_BLOCKED")
+
+    def test_mode_query_pixel_rejects_misaligned_companions_and_reports_ref_flags(self) -> None:
+        # Same-shape misaligned timeseries_base.h5 must fail closed with GRID_OR_CRS_MISMATCH.
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir, files_map = self._create_synthetic_mintpy(Path(tmp), include_base=True)
+            base_key = str((mintpy_dir / "timeseries_base.h5").resolve())
+            bad_attrs = dict(files_map[base_key].attrs)
+            bad_attrs["X_FIRST"] = "-99.4"
+            files_map[base_key] = _FakeH5File(
+                {"timeseries": files_map[base_key]["timeseries"][:], "date": files_map[base_key]["date"][:]},
+                bad_attrs,
+            )
+            fake_h5py, fake_pyproj = _build_fake_modules(files_map)
+            with mock.patch.dict(sys.modules, {"h5py": fake_h5py, "pyproj": fake_pyproj}):
+                with self.assertRaises(WORKER.WorkerError) as ctx:
+                    WORKER.mode_query_pixel({"mintpy_dir": str(mintpy_dir), "row": 2, "col": 1})
+            self.assertEqual(ctx.exception.code, "GRID_OR_CRS_MISMATCH")
+
+        # Missing REF_DATE and NaN ref DEM/tcoh/ts emit explicit booleans without silent fallback.
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir, files_map = self._create_synthetic_mintpy(Path(tmp), include_base=False)
+            ts_key = str((mintpy_dir / "timeseries.h5").resolve())
+            tcoh_key = str((mintpy_dir / "temporalCoherence.h5").resolve())
+            geom_key = str((mintpy_dir / "inputs" / "geometryGeo.h5").resolve())
+
+            ts_arr = files_map[ts_key]["timeseries"][:].copy()
+            ts_arr[0, 1, 1] = np.nan
+            ts_attrs = dict(files_map[ts_key].attrs)
+            ts_attrs["REF_DATE"] = "20200101"
+            files_map[ts_key] = _FakeH5File(
+                {"timeseries": ts_arr, "date": files_map[ts_key]["date"][:]},
+                ts_attrs,
+            )
+            tc_arr = files_map[tcoh_key]["temporalCoherence"][:].copy()
+            tc_arr[1, 1] = np.nan
+            files_map[tcoh_key] = _FakeH5File({"temporalCoherence": tc_arr}, files_map[tcoh_key].attrs)
+            h_arr = files_map[geom_key]["height"][:].copy()
+            h_arr[1, 1] = np.nan
+            files_map[geom_key] = _FakeH5File({"height": h_arr}, files_map[geom_key].attrs)
+
+            fake_h5py, fake_pyproj = _build_fake_modules(files_map)
+            with mock.patch.dict(sys.modules, {"h5py": fake_h5py, "pyproj": fake_pyproj}):
+                res = WORKER.mode_query_pixel({"mintpy_dir": str(mintpy_dir), "row": 2, "col": 1})
+            self.assertFalse(res["ref_date_found"])
+            self.assertTrue(res["ref_tcoh_nonfinite"])
+            self.assertTrue(res["ref_dem_nonfinite"])
+            self.assertTrue(res["has_mask"])
+
+            # When REF_DATE IS present and ref ts value is NaN, ref_ts_nonfinite is True.
+            ts_attrs["REF_DATE"] = "20230101"
+            files_map[ts_key] = _FakeH5File(
+                {"timeseries": ts_arr, "date": files_map[ts_key]["date"][:]},
+                ts_attrs,
+            )
+            with mock.patch.dict(sys.modules, {"h5py": fake_h5py, "pyproj": fake_pyproj}):
+                res2 = WORKER.mode_query_pixel({"mintpy_dir": str(mintpy_dir), "row": 2, "col": 1})
+            self.assertTrue(res2["ref_date_found"])
+            self.assertTrue(res2["ref_ts_nonfinite"])
+
+    def test_profile_rejects_misaligned_ts_and_reports_true_effective_swath_width(self) -> None:
+        # Misaligned timeseries.h5 raises GRID_OR_CRS_MISMATCH explicitly.
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir, files_map = self._create_synthetic_mintpy(Path(tmp), include_base=False)
+            ts_key = str((mintpy_dir / "timeseries.h5").resolve())
+            bad_attrs = dict(files_map[ts_key].attrs)
+            bad_attrs["X_STEP"] = "0.02"
+            files_map[ts_key] = _FakeH5File(
+                {"timeseries": files_map[ts_key]["timeseries"][:], "date": files_map[ts_key]["date"][:]},
+                bad_attrs,
+            )
+            fake_h5py, fake_pyproj = _build_fake_modules(files_map)
+            with mock.patch.dict(sys.modules, {"h5py": fake_h5py, "pyproj": fake_pyproj}):
+                with self.assertRaises(WORKER.WorkerError) as ctx:
+                    WORKER.mode_query_profile(
+                        {
+                            "mintpy_dir": str(mintpy_dir),
+                            "start_lat": 19.575,
+                            "start_lon": -99.495,
+                            "end_lat": 19.575,
+                            "end_lon": -99.445,
+                            "n_samples": 3,
+                        }
+                    )
+            self.assertEqual(ctx.exception.code, "GRID_OR_CRS_MISMATCH")
+
+        # Asymmetric UTM pixels (100 m x 10 m) requesting 5000 m swath on E-W transect -> 1280 m.
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir = Path(tmp) / "mintpy"
+            mintpy_dir.mkdir(parents=True, exist_ok=True)
+            vel_path = mintpy_dir / "velocity.h5"
+            vel_path.write_bytes(b"fake-h5")
+            utm_attrs = {
+                "UTM_ZONE": "14N",
+                "X_FIRST": "500000.0",
+                "Y_FIRST": "2160000.0",
+                "X_STEP": "100.0",
+                "Y_STEP": "-10.0",
+                "REF_Y": "1",
+                "REF_X": "1",
+                "WAVELENGTH": "0.05546576",
+                "ORBIT_DIRECTION": "DESCENDING",
+                "LOS_SIGN": "positive_toward_satellite",
+            }
+            vel = np.full((140, 20), -0.01, dtype=np.float32)
+            files_map = {str(vel_path.resolve()): _FakeH5File({"velocity": vel}, utm_attrs)}
+            fake_h5py, fake_pyproj = _build_fake_modules(files_map)
+            with (
+                mock.patch.dict(sys.modules, {"h5py": fake_h5py, "pyproj": fake_pyproj}),
+                mock.patch.object(
+                    WORKER,
+                    "lalo_to_row_col",
+                    side_effect=lambda lat, lon, _attrs: (70, 2 if lon < -99.0 else 12, 0.0, 0.0),
+                ),
+            ):
+                res = WORKER.mode_query_profile(
+                    {
+                        "mintpy_dir": str(mintpy_dir),
+                        "start_lat": 19.5,
+                        "start_lon": -99.1,
+                        "end_lat": 19.5,
+                        "end_lon": -98.9,
+                        "n_samples": 3,
+                        "swath_width_m": 5000.0,
+                    }
+                )
+            self.assertTrue(res["ok"])
+            self.assertLess(res["effective_swath_width_m"], 5000.0)
+            self.assertAlmostEqual(res["effective_swath_width_m"], 1280.0, places=3)
+
+    def test_summary_percentile_method_wide_chunking_diagonal_fallback_and_path_scrub(self) -> None:
+        # 1. Exact percentiles metadata on small raster.
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir, files_map = self._create_synthetic_mintpy(Path(tmp), include_base=False)
+            fake_h5py, fake_pyproj = _build_fake_modules(files_map)
+            with mock.patch.dict(sys.modules, {"h5py": fake_h5py, "pyproj": fake_pyproj}):
+                res = WORKER.mode_ts_summary({"mintpy_dir": str(mintpy_dir)})
+        self.assertEqual(res["velocity_stats_mm_yr"]["percentile_method"], "exact")
+        self.assertGreater(res["velocity_stats_mm_yr"]["reservoir_sample_size"], 0)
+        self.assertEqual(res["temporal_coherence_stats"]["percentile_method"], "exact")
+        self.assertTrue(res["reference_pixel"]["ref_date_found"])
+
+        # 2. Dynamic chunk_rows under 16 MiB budget on wide synthetic dataset (25000 cols).
+        seen_heights: list[int] = []
+
+        class _WideDs:
+            shape = (4, 25000)
+
+            def __getitem__(self, key):
+                r_sl, _ = key
+                seen_heights.append(r_sl.stop - r_sl.start)
+                return np.zeros((r_sl.stop - r_sl.start, 25000), dtype=np.float32)
+
+        stats_wide = WORKER._chunked_streaming_stats(_WideDs(), None, scale=1.0, chunk_rows=256)
+        self.assertTrue(seen_heights)
+        self.assertLessEqual(max(seen_heights) * 25000 * 8, 16 * 1024 * 1024)
+        self.assertEqual(stats_wide["percentile_method"], "reservoir_sample")
+        self.assertEqual(stats_wide["reservoir_sample_size"], 65536)
+
+        # 3. Large diagonal transect exceeding 32 MiB bbox falls back to local window reads.
+        class _HugeVelDs:
+            shape = (3000, 3000)  # 3000 * 3000 * 8 = 72 MiB > 32 MiB
+
+            def __init__(self):
+                self.slices: list = []
+
+            def __getitem__(self, key):
+                r_sl, c_sl = key
+                self.slices.append((r_sl.stop - r_sl.start, c_sl.stop - c_sl.start))
+                return np.full((r_sl.stop - r_sl.start, c_sl.stop - c_sl.start), -0.01, dtype=np.float32)
+
+        huge_ds = _HugeVelDs()
+
+        class _HugeVelFile:
+            def __init__(self):
+                self.attrs = {
+                    "EPSG": "4326",
+                    "X_FIRST": "-99.5",
+                    "Y_FIRST": "19.6",
+                    "X_STEP": "0.001",
+                    "Y_STEP": "-0.001",
+                    "WAVELENGTH": "0.05546576",
+                    "ORBIT_DIRECTION": "DESCENDING",
+                    "LOS_SIGN": "positive_toward_satellite",
+                }
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __contains__(self, key):
+                return key == "velocity"
+
+            def __getitem__(self, key):
+                return huge_ds
+
+            def get(self, key, getlink=False):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir = Path(tmp) / "mintpy"
+            mintpy_dir.mkdir(parents=True, exist_ok=True)
+            vel_path = mintpy_dir / "velocity.h5"
+            vel_path.write_bytes(b"fake-h5")
+            fake_h5py, fake_pyproj = _build_fake_modules({str(vel_path.resolve()): _HugeVelFile()})
+            with (
+                mock.patch.dict(sys.modules, {"h5py": fake_h5py, "pyproj": fake_pyproj}),
+                mock.patch.object(
+                    WORKER,
+                    "lalo_to_row_col",
+                    side_effect=lambda lat, lon, _attrs: (0, 0, 0.0, 0.0) if lon < -99.0 else (2999, 2999, 0.0, 0.0),
+                ),
+            ):
+                res_diag = WORKER.mode_query_profile(
+                    {
+                        "mintpy_dir": str(mintpy_dir),
+                        "start_lat": 19.6,
+                        "start_lon": -99.5,
+                        "end_lat": 16.6,
+                        "end_lon": -96.5,
+                        "n_samples": 2,
+                        "swath_width_m": 0.0,
+                    }
+                )
+        self.assertTrue(res_diag["ok"])
+        self.assertTrue(huge_ds.slices)
+        self.assertTrue(all(h == 1 and w == 1 for h, w in huge_ds.slices))
+
+        # 4. Path scrubbing removes Unix and Windows host paths.
+        scrubbed = WORKER._scrub_host_paths(
+            "bad /Users/alice/work/file.h5 and /home/bob/data.h5 and C:\\Users\\bob\\a.h5"
+        )
+        self.assertNotIn("/Users/", scrubbed)
+        self.assertNotIn("/home/", scrubbed)
+        self.assertNotIn("C:\\Users\\", scrubbed)
 
 
 if __name__ == "__main__":

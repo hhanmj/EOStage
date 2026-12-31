@@ -4746,6 +4746,11 @@ mod tests {
                     ref_ts_value_m: Some(0.0),
                     ref_temporal_coherence: Some(0.92),
                     ref_dem_height_m: Some(2240.0),
+                    ref_date_found: true,
+                    ref_ts_nonfinite: false,
+                    ref_tcoh_nonfinite: false,
+                    ref_dem_nonfinite: false,
+                    has_mask: true,
                     compare_reference_applied: false,
                     velocity_m_yr: Some(-0.025),
                     velocity_std_m_yr: Some(0.002),
@@ -4873,6 +4878,7 @@ mod tests {
                         temporal_coherence: Some(0.92),
                         dem_height_m: Some(2240.0),
                         ref_ts_value_m: Some(0.0),
+                        ref_date_found: true,
                         valid: true,
                     },
                     velocity_stats_mm_yr: VelocityStatsMmYr {
@@ -4885,11 +4891,15 @@ mod tests {
                         p98: Some(5.0),
                         max: Some(18.0),
                         std: Some(22.0),
+                        percentile_method: Some("exact".to_owned()),
+                        reservoir_sample_size: Some(9000),
                     },
                     temporal_coherence_stats: CoherenceStats {
                         p10: Some(0.5),
                         p50: Some(0.8),
                         p90: Some(0.95),
+                        percentile_method: Some("exact".to_owned()),
+                        reservoir_sample_size: Some(9000),
                     },
                 })
             }
@@ -5101,9 +5111,9 @@ mod tests {
             audit["result"]["structuredContent"]["overall_status"],
             json!("pass")
         );
-        // INV-ALIAS-002 is honestly `info` when no spatial gradient is supplied.
-        assert_eq!(audit["result"]["structuredContent"]["pass_count"], json!(6));
-        assert_eq!(audit["result"]["structuredContent"]["info_count"], json!(1));
+        // INV-ALIAS-002 (no gradient) and INV-EPOCH-005 (no pixel series read) are honestly `info`.
+        assert_eq!(audit["result"]["structuredContent"]["pass_count"], json!(5));
+        assert_eq!(audit["result"]["structuredContent"]["info_count"], json!(2));
 
         assert_eq!(backend.confirm_calls.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&ws_path);
