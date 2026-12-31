@@ -1452,7 +1452,7 @@ test("InsarMintpyResultPanel displays honest weather provider, dimensional strat
   assert.equal(crosscheckClicks, 1);
   assert.match(view.getByTestId("insar-gacos-crosscheck-card").textContent ?? "", /RMSE: 4\.3 mm/);
   assert.match(view.getByTestId("insar-gacos-crosscheck-card").textContent ?? "", /r: 0\.962/);
-  assert.equal(view.getByTestId("insar-gacos-crosscheck-provider").textContent?.trim(), "arco_era5");
+  assert.match(view.getByTestId("insar-gacos-crosscheck-card").textContent ?? "", /GACOS vs\. arco_era5/);
   assert.equal(view.getByTestId("insar-gacos-crosscheck-coverage").textContent?.trim(), "2/2");
   assert.match(view.getByTestId("insar-gacos-crosscheck-coord").textContent ?? "", /39\.500, 116\.500/);
 });

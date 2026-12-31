@@ -106,7 +106,7 @@ export function parseStrictUtcTimestamp(raw: string): string | null {
 
   const compactMatch = trimmed.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/i);
   const isoMatch = trimmed.match(
-    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))?$/i,
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))?$/i,
   );
   if (compactMatch) {
     year = Number(compactMatch[1]);
@@ -123,7 +123,8 @@ export function parseStrictUtcTimestamp(raw: string): string | null {
     minute = Number(isoMatch[5]);
     second = Number(isoMatch[6]);
     if (isoMatch[7]) {
-      fracMs = Number(isoMatch[7].slice(0, 3).padEnd(3, "0"));
+      // Strictly reject >3 fractional digits via regex above; pad 1-2 digits to exact ms.
+      fracMs = Number(isoMatch[7].padEnd(3, "0"));
     }
     const tz = isoMatch[8];
     if (tz && tz.toUpperCase() !== "Z") {
@@ -318,33 +319,59 @@ export function utmBoundsToWgs84Bbox(
 }
 
 /**
- * Extracts real SAR acquisition UTC timestamps strictly from granule filename
- * basenames (strips directory prefixes so `/20250714T000000/NISAR_20250714T130500.h5`
- * extracts `13:05:00Z`), refusing silent selection when a calendar date has
- * conflicting timestamps.
+ * Extracts ALL sensing-start UTC timestamps from S1 / HyP3 / NISAR granule
+ * basenames (e.g., `NISAR_..._20261206T225743_20261206T225818_20261218T225743_20261218T225818_...h5`
+ * -> yields BOTH `20261206` and `20261218` sensing-start UTC timestamps).
+ * Strips directory prefixes first, prefers `date1`/`date2` when provided, and
+ * keeps only the earliest sensing-start timestamp per distinct acquisition date
+ * inside a multi-epoch pair filename while refusing cross-item same-day conflicts.
  */
 export function extractGranuleUtcTimestamps(
-  items: readonly { display_name?: string | null; product_file_path?: string | null; original_zip_path?: string | null }[] | null | undefined,
+  items:
+    | readonly {
+        display_name?: string | null;
+        product_file_path?: string | null;
+        original_zip_path?: string | null;
+        date1?: string | null;
+        date2?: string | null;
+      }[]
+    | null
+    | undefined,
 ): Record<string, string> {
   const byDate = new Map<string, Set<string>>();
   if (!items) return {};
   const tokenRe = /(?:^|[^0-9A-Za-z])(\d{8}T\d{6}Z?)(?=$|[^0-9A-Za-z])/gi;
   for (const item of items) {
+    const allowedDates = new Set<string>();
+    const d1 = item.date1 ? extractCalendarYyyyMmDd(item.date1) : null;
+    const d2 = item.date2 ? extractCalendarYyyyMmDd(item.date2) : null;
+    if (d1) allowedDates.add(d1);
+    if (d2) allowedDates.add(d2);
+
     const candidates = [item.display_name, item.product_file_path, item.original_zip_path];
+    // Per item, keep earliest timestamp (sensing start) for each calendar date
+    // so (start, end) pairs like 20261206T225743_20261206T225818 select 22:57:43Z.
+    const itemByDate = new Map<string, string>();
     for (const raw of candidates) {
       if (!raw) continue;
-      // Strip parent directory segments before matching acquisition timestamp.
       const basename = raw.split(/[\\/]/).pop() ?? raw;
       let match: RegExpExecArray | null;
       tokenRe.lastIndex = 0;
-      if ((match = tokenRe.exec(basename)) !== null) {
+      while ((match = tokenRe.exec(basename)) !== null) {
         const iso = parseStrictUtcTimestamp(match[1]);
         if (!iso) continue;
         const dateKey = iso.slice(0, 10).replace(/-/g, "");
-        const set = byDate.get(dateKey) ?? new Set<string>();
-        set.add(iso);
-        byDate.set(dateKey, set);
+        if (allowedDates.size > 0 && !allowedDates.has(dateKey)) continue;
+        const prev = itemByDate.get(dateKey);
+        if (!prev || iso < prev) {
+          itemByDate.set(dateKey, iso);
+        }
       }
+    }
+    for (const [dateKey, iso] of itemByDate.entries()) {
+      const set = byDate.get(dateKey) ?? new Set<string>();
+      set.add(iso);
+      byDate.set(dateKey, set);
     }
   }
   const out: Record<string, string> = {};
@@ -365,6 +392,7 @@ export interface ParsedStagedEra5File {
   zwdMm: number | null;
   zhdMm: number | null;
   losDelayEstMm: number | null;
+  sha256?: string | null;
 }
 
 function asFiniteNumber(val: unknown): number | null {
@@ -583,6 +611,7 @@ export function buildGacosCrosscheckPayload(params: {
       workspace_dir: ws,
       gacos_samples: gacosSamples,
       era5_staged_rel_paths: Array.from(era5PathSet),
+      total_stack_epochs: params.rawDates.length,
     },
   };
 }
@@ -793,6 +822,7 @@ export interface WeatherCrosscheckRequest {
   gacos_samples: WeatherGacosSampleSpec[];
   era5_ztd_mm?: number[] | null;
   era5_staged_rel_paths?: string[] | null;
+  total_stack_epochs?: number | null;
 }
 
 export interface GacosEra5CrossCheck {
@@ -1180,7 +1210,17 @@ export async function weatherListStagedEra5(
       warnings: [],
     };
   }
-  return invokeWeather<WeatherListStagedEra5Response>("weather_list_staged_era5", { request });
+  const raw = await invokeWeather<WeatherListStagedEra5Response>("weather_list_staged_era5", {
+    request,
+  });
+  return {
+    ok: Boolean(raw?.ok),
+    workspace_id: typeof raw?.workspace_id === "string" ? raw.workspace_id : "",
+    entries: Array.isArray(raw?.entries) ? raw.entries : [],
+    gacos_rel_dir: typeof raw?.gacos_rel_dir === "string" ? raw.gacos_rel_dir : null,
+    gacos_dir_outside_workspace: Boolean(raw?.gacos_dir_outside_workspace),
+    warnings: Array.isArray(raw?.warnings) ? raw.warnings : [],
+  };
 }
 
 /** Stages a verified ERA5 payload and attribution sidecar inside `<workspace>/weather/ERA5/`. */

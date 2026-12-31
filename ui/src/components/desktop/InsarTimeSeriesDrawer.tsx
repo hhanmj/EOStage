@@ -536,20 +536,36 @@ export function InsarTimeSeriesDrawer({
     };
 
     const zwdByExact = new Map<string, { val: number; source: string }>();
+    const zwdExactCollisions = new Set<string>();
     const zwdByDate = new Map<string, Array<{ val: number; source: string; exact: string | null }>>();
     const losByExact = new Map<string, { val: number; source: string }>();
+    const losExactCollisions = new Set<string>();
     const losByDate = new Map<string, Array<{ val: number; source: string; exact: string | null }>>();
     for (const s of atmosphericSeries) {
       const key = extractCalendarYyyyMmDd(s.epoch_utc) ?? normalizeDateKey(s.epoch_utc);
       const exact = parseStrictUtcTimestamp(s.epoch_utc);
       if (isFiniteNumber(s.zwd_mm)) {
-        if (exact) zwdByExact.set(exact, { val: s.zwd_mm, source: s.source });
+        if (exact) {
+          if (zwdByExact.has(exact)) {
+            zwdExactCollisions.add(exact);
+            zwdByExact.delete(exact);
+          } else if (!zwdExactCollisions.has(exact)) {
+            zwdByExact.set(exact, { val: s.zwd_mm, source: s.source });
+          }
+        }
         const list = zwdByDate.get(key) ?? [];
         list.push({ val: s.zwd_mm, source: s.source, exact });
         zwdByDate.set(key, list);
       }
       if (isFiniteNumber(s.los_delay_est_mm)) {
-        if (exact) losByExact.set(exact, { val: s.los_delay_est_mm, source: s.source });
+        if (exact) {
+          if (losByExact.has(exact)) {
+            losExactCollisions.add(exact);
+            losByExact.delete(exact);
+          } else if (!losExactCollisions.has(exact)) {
+            losByExact.set(exact, { val: s.los_delay_est_mm, source: s.source });
+          }
+        }
         const list = losByDate.get(key) ?? [];
         list.push({ val: s.los_delay_est_mm, source: s.source, exact });
         losByDate.set(key, list);
@@ -557,14 +573,16 @@ export function InsarTimeSeriesDrawer({
     }
     const useZwd = zwdByDate.size > 0;
     const exactMap = useZwd ? zwdByExact : losByExact;
+    const exactCollisions = useZwd ? zwdExactCollisions : losExactCollisions;
     const dateMap = useZwd ? zwdByDate : losByDate;
     if (dateMap.size === 0) return null;
 
-    // Map plotted X positions by normalized date key, then walk the FULL original
-    // epoch timeline (`pixelData.dates`) so gaps where displacement AND weather
-    // are both missing strictly break the SVG path instead of bridging straight.
+    // Map plotted X positions by normalized key (exact UTC when available, else calendar day).
+    const pointByExact = new Map<string, (typeof geometry.points)[number]>();
     const pointByDate = new Map<string, (typeof geometry.points)[number]>();
     for (const pt of geometry.points) {
+      const ptExact = parseStrictUtcTimestamp(pt.date);
+      if (ptExact) pointByExact.set(ptExact, pt);
       pointByDate.set(normalizeDateKey(pt.date), pt);
     }
     const fullTimeline: Array<{ raw: string; key: string; exact: string | null }> = [];
@@ -574,27 +592,31 @@ export function InsarTimeSeriesDrawer({
         ? pixelData.dates
         : geometry.points.map((p) => p.date);
     for (const d of sourceDates) {
-      const k = normalizeDateKey(d);
-      if (!seenTimeline.has(k)) {
-        seenTimeline.add(k);
-        fullTimeline.push({ raw: d, key: k, exact: parseStrictUtcTimestamp(d) });
+      const exact = parseStrictUtcTimestamp(d);
+      const dedupeKey = exact ?? normalizeDateKey(d);
+      if (!seenTimeline.has(dedupeKey)) {
+        seenTimeline.add(dedupeKey);
+        fullTimeline.push({ raw: d, key: normalizeDateKey(d), exact });
       }
     }
 
     const usedSources: string[] = [];
     let ambiguousDayCount = 0;
     const alignedEntries = fullTimeline.map(({ key, exact }) => {
-      const pt = pointByDate.get(key);
+      const pt = (exact ? pointByExact.get(exact) : undefined) ?? pointByDate.get(key);
       if (!pt) return null;
       let resolved: { val: number; source: string } | null = null;
       if (exact) {
+        if (exactCollisions.has(exact)) {
+          ambiguousDayCount += 1;
+          return null;
+        }
         resolved = exactMap.has(exact) ? exactMap.get(exact)! : null;
       } else {
         const sameDay = dateMap.get(key) ?? [];
         if (sameDay.length === 1) {
           resolved = { val: sameDay[0].val, source: sameDay[0].source };
         } else if (sameDay.length > 1) {
-          // Refuse silent collision overwrite when multiple timestamps exist on one day without an exact match.
           ambiguousDayCount += 1;
           return null;
         }
@@ -608,7 +630,22 @@ export function InsarTimeSeriesDrawer({
     const finiteVals = alignedEntries
       .filter((e): e is { pt: (typeof geometry.points)[number]; valueMm: number } => e !== null)
       .map((e) => e.valueMm);
-    if (finiteVals.length === 0) return null;
+    if (finiteVals.length === 0) {
+      if (ambiguousDayCount > 0) {
+        return {
+          path: "",
+          points: [] as Array<{ x: number; y: number; valueMm: number; date: string }>,
+          minMm: 0,
+          maxMm: 0,
+          metric: useZwd ? "zwd" : "los",
+          sourceLabel: formatSource(
+            atmosphericSeries.map((s) => s.source),
+          ),
+          ambiguousDayCount,
+        };
+      }
+      return null;
+    }
 
     const rawMin = Math.min(...finiteVals);
     const rawMax = Math.max(...finiteVals);
@@ -968,7 +1005,7 @@ export function InsarTimeSeriesDrawer({
                 <Table2 className="h-3.5 w-3.5" strokeWidth={1.75} />
               </button>
 
-              {era5Overlay && (
+              {era5Overlay && era5Overlay.points.length > 0 && (
                 <button
                   type="button"
                   data-testid="insar-ts-era5-overlay-toggle"
@@ -1261,7 +1298,17 @@ export function InsarTimeSeriesDrawer({
                               <span>{activeFitLegendLabel}</span>
                             </span>
                           )}
-                          {showEra5Overlay && era5Overlay && (
+                          {era5Overlay && era5Overlay.ambiguousDayCount > 0 && era5Overlay.points.length === 0 && (
+                            <span
+                              data-testid="insar-ts-era5-ambiguous-note"
+                              className="text-xs text-sp-warning-text"
+                            >
+                              {t("panels.hyp3.tsEra5AmbiguousSkipped", {
+                                count: era5Overlay.ambiguousDayCount,
+                              })}
+                            </span>
+                          )}
+                          {showEra5Overlay && era5Overlay && era5Overlay.points.length > 0 && (
                             <span
                               data-testid="insar-ts-era5-legend"
                               className="inline-flex items-center gap-1.5 text-sp-warning-text"

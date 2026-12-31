@@ -2183,16 +2183,10 @@ export function InsarMintpyResultPanel({
             className="flex flex-wrap items-center gap-2 rounded-sp-sm border border-sp-line bg-sp-card px-3 py-2 font-mono text-xs tabular-nums text-sp-text-secondary"
           >
             <span className="font-sans font-semibold text-sp-text">
-              {t("panels.hyp3.weatherGacosCrosscheckTitle")}
+              {gacosCrosscheckResult.provider
+                ? `GACOS vs. ${gacosCrosscheckResult.provider}`
+                : t("panels.hyp3.weatherGacosCrosscheckTitle")}
             </span>
-            {gacosCrosscheckResult.provider && (
-              <span
-                data-testid="insar-gacos-crosscheck-provider"
-                className="rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-sp-text"
-              >
-                {gacosCrosscheckResult.provider}
-              </span>
-            )}
             <span>RMSE: {gacosCrosscheckResult.stats.rmse_mm.toFixed(1)} mm</span>
             <span>
               r:{" "}

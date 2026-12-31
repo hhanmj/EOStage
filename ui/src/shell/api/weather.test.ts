@@ -294,6 +294,8 @@ describe("weather API & PR #332 IPC contracts", () => {
 
     assert.equal(parseStrictUtcTimestamp("2025-07-14T13:21:42Z"), "2025-07-14T13:21:42Z");
     assert.equal(parseStrictUtcTimestamp("2025-07-14T13:21:42.900Z"), "2025-07-14T13:21:42.900Z");
+    assert.equal(parseStrictUtcTimestamp("2025-07-14T13:21:42.000900Z"), null);
+    assert.equal(parseStrictUtcTimestamp("2025-07-14T13:21:42.900123Z"), null);
     assert.equal(parseStrictUtcTimestamp("2025-07-14T15:21:42+02:00"), "2025-07-14T13:21:42Z");
     assert.equal(parseStrictUtcTimestamp("20250714T132142Z"), "2025-07-14T13:21:42Z");
     assert.equal(parseStrictUtcTimestamp("2025-02-31T12:00:00Z"), null);
@@ -333,12 +335,21 @@ describe("weather API & PR #332 IPC contracts", () => {
       { display_name: "S1A_IW_SLC__1SDV_20250714T132142_20250714T132209_059999.zip" },
       // Parent dir contains decoy 00:00:00 -> MUST extract basename 13:05:00Z!
       { product_file_path: "/data/20250726T000000/NISAR_L2_PR_GUNW_20250726T130500_20250726T130530.h5" },
-      // Same-day conflict -> excluded
+      // Exact multi-epoch NISAR GUNW basename from ifg_manifest.rs -> BOTH primary & secondary!
+      {
+        display_name:
+          "NISAR_L2_PR_GUNW_037_163_D_073_038_2005_SH_A_20261206T225743_20261206T225818_20261218T225743_20261218T225818_P05036_N_F_J_001.h5",
+        date1: "20261206",
+        date2: "20261218",
+      },
+      // Same-day cross-item conflict -> excluded
       { display_name: "S1A_20250801T060000.zip" },
       { display_name: "S1B_20250801T180000.zip" },
     ]);
     assert.equal(granuleMap["20250714"], "2025-07-14T13:21:42Z");
     assert.equal(granuleMap["20250726"], "2025-07-26T13:05:00Z");
+    assert.equal(granuleMap["20261206"], "2026-12-06T22:57:43Z");
+    assert.equal(granuleMap["20261218"], "2026-12-18T22:57:43Z");
     assert.equal(granuleMap["20250801"], undefined);
 
     assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.gacosDir = ../GACOS\n", "mintpy"), {
@@ -391,6 +402,7 @@ describe("weather API & PR #332 IPC contracts", () => {
     if (built.ok) {
       assert.equal(built.matchedCount, 1);
       assert.equal(built.totalCount, 1);
+      assert.equal(built.request.total_stack_epochs, 1);
       assert.deepEqual(built.request.era5_staged_rel_paths, [
         "weather/ERA5/ERA5_20250714_13.json",
         "weather/ERA5/ERA5_20250714_14.json",
