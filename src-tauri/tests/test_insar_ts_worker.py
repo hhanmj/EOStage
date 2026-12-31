@@ -837,6 +837,55 @@ class InsarTsWorkerModesTests(unittest.TestCase):
         self.assertTrue(vel_slices)
         self.assertTrue(all(h == 1 and w == 1 for h, w in vel_slices))
 
+    def test_softlink_through_intermediate_external_link_group_and_cycles_blocked(self) -> None:
+        # SoftLink "timeseries" -> "/outside/timeseries" where intermediate "/outside" is an ExternalLink.
+        sneaky_file = _FakeH5File(
+            {"timeseries": np.zeros((2, 2, 2), dtype=np.float32)},
+            links={
+                "timeseries": SoftLink("/outside/timeseries"),
+                "outside": ExternalLink("secret.h5", "grp"),
+            },
+        )
+        with self.assertRaises(WORKER.WorkerError) as ctx_ext:
+            WORKER._assert_no_hdf5_external_storage(sneaky_file, "timeseries")
+        self.assertEqual(ctx_ext.exception.code, "HDF5_EXTERNAL_STORAGE_BLOCKED")
+
+        # Relative SoftLink cycle "a" -> "b" -> "a" must terminate and fail closed.
+        cyclic_file = _FakeH5File(
+            {},
+            links={
+                "a": SoftLink("b"),
+                "b": SoftLink("a"),
+            },
+        )
+        with self.assertRaises(WORKER.WorkerError) as ctx_cyc:
+            WORKER._assert_no_hdf5_external_storage(cyclic_file, "a")
+        self.assertEqual(ctx_cyc.exception.code, "HDF5_EXTERNAL_STORAGE_BLOCKED")
+
+    def test_companion_matches_primary_normalizes_equivalent_crs_metadata(self) -> None:
+        base_grid = {
+            "name": "velocity.h5",
+            "n_rows": 10,
+            "n_cols": 12,
+            "crs_epsg": 32614,
+            "crs_utm_zone": "14N",
+            "x_first": 500000.0,
+            "y_first": 2160000.0,
+            "x_step": 40.0,
+            "y_step": -40.0,
+        }
+        same_epsg_no_utm = {**base_grid, "name": "mask.h5", "crs_utm_zone": None}
+        utm_only_equiv = {**base_grid, "name": "tcoh.h5", "crs_epsg": None, "crs_utm_zone": "14N"}
+        diff_epsg = {**base_grid, "name": "bad.h5", "crs_epsg": 32615, "crs_utm_zone": None}
+        south_hemi = {**base_grid, "name": "south.h5", "crs_epsg": None, "crs_utm_zone": "14S"}
+
+        self.assertTrue(WORKER._companion_matches_primary(base_grid, same_epsg_no_utm))
+        self.assertTrue(WORKER._companion_matches_primary(base_grid, utm_only_equiv))
+        self.assertFalse(WORKER._companion_matches_primary(base_grid, diff_epsg))
+        self.assertFalse(WORKER._companion_matches_primary(base_grid, south_hemi))
+        self.assertEqual(WORKER._normalize_crs_signature(None, "14S"), ("EPSG", 32714))
+        self.assertEqual(WORKER._normalize_crs_signature(None, "14X"), ("UTM", "14X"))
+
 
 if __name__ == "__main__":
     unittest.main()

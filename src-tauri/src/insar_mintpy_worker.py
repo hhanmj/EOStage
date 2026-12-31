@@ -5635,35 +5635,85 @@ def _scrub_host_paths(text: str) -> str:
     return cleaned
 
 
-def _assert_no_hdf5_external_storage(h5_file: Any, dataset_name: str, *, _depth: int = 0) -> None:
-    """Reject HDF5 ExternalLink, escaping SoftLink, and external raw file storage."""
+def _assert_no_hdf5_external_storage(
+    h5_file: Any,
+    dataset_name: str,
+    *,
+    _depth: int = 0,
+    _visited: set[str] | None = None,
+) -> None:
+    """Reject HDF5 ExternalLink (including intermediate groups), escaping/cyclic SoftLink, external raw storage, and VDS."""
     if _depth > 8:
         raise WorkerError(
             "HDF5_EXTERNAL_STORAGE_BLOCKED",
             "HDF5 link indirection depth exceeded safety limit.",
         )
+    raw = str(dataset_name or "").strip()
+    if not raw or "\x00" in raw:
+        raise WorkerError(
+            "HDF5_EXTERNAL_STORAGE_BLOCKED",
+            "HDF5 dataset path is empty or contains a NUL byte.",
+        )
+    parts = [p for p in raw.strip("/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise WorkerError(
+            "HDF5_EXTERNAL_STORAGE_BLOCKED",
+            f"HDF5 dataset '{dataset_name}' uses an invalid path component.",
+        )
+    canonical = "/".join(parts)
+    visited = set() if _visited is None else set(_visited)
+    if canonical in visited:
+        raise WorkerError(
+            "HDF5_EXTERNAL_STORAGE_BLOCKED",
+            f"HDF5 dataset '{dataset_name}' contains a cyclic SoftLink.",
+        )
+    visited.add(canonical)
+
     if hasattr(h5_file, "get"):
-        try:
-            link = h5_file.get(dataset_name, getlink=True)
-        except Exception:
-            link = None
-        if link is not None:
+        prefix = ""
+        for idx, part in enumerate(parts):
+            prefix = f"{prefix}/{part}" if prefix else part
+            try:
+                link = h5_file.get(prefix, getlink=True)
+            except Exception:
+                link = None
+            if link is None:
+                continue
             link_type = type(link).__name__
             if link_type == "ExternalLink":
                 raise WorkerError(
                     "HDF5_EXTERNAL_STORAGE_BLOCKED",
-                    f"HDF5 dataset '{dataset_name}' uses a forbidden ExternalLink.",
+                    f"HDF5 path '{prefix}' (referenced by '{dataset_name}') uses a forbidden ExternalLink.",
                 )
             if link_type == "SoftLink":
                 target = str(getattr(link, "path", "") or "").strip()
-                if not target or "\x00" in target or ".." in target.split("/"):
+                if not target or "\x00" in target:
                     raise WorkerError(
                         "HDF5_EXTERNAL_STORAGE_BLOCKED",
-                        f"HDF5 dataset '{dataset_name}' uses an invalid SoftLink target.",
+                        f"HDF5 path '{prefix}' uses an invalid SoftLink target.",
                     )
-                _assert_no_hdf5_external_storage(h5_file, target.lstrip("/"), _depth=_depth + 1)
-    if dataset_name in h5_file:
-        dset = h5_file[dataset_name]
+                if target.startswith("/"):
+                    resolved_target = target.lstrip("/")
+                else:
+                    parent = "/".join(parts[:idx])
+                    resolved_target = f"{parent}/{target}" if parent else target
+                target_parts = [p for p in resolved_target.split("/") if p]
+                if not target_parts or any(p in (".", "..") for p in target_parts):
+                    raise WorkerError(
+                        "HDF5_EXTERNAL_STORAGE_BLOCKED",
+                        f"HDF5 path '{prefix}' uses an invalid SoftLink target.",
+                    )
+                remainder = parts[idx + 1 :]
+                full_target = "/".join(target_parts + remainder)
+                _assert_no_hdf5_external_storage(
+                    h5_file,
+                    full_target,
+                    _depth=_depth + 1,
+                    _visited=visited,
+                )
+
+    if canonical in h5_file:
+        dset = h5_file[canonical]
         ext = getattr(dset, "external", None)
         if ext:
             raise WorkerError(
@@ -9057,14 +9107,29 @@ def _sample_swath_mean(
     return normalize_zero(float(np.mean(finite)))
 
 
+def _normalize_crs_signature(
+    epsg: int | None, utm_zone: str | None
+) -> tuple[str, Any] | None:
+    """Normalize EPSG / UTM_ZONE to a canonical CRS signature (EPSG takes precedence)."""
+    if epsg is not None:
+        return ("EPSG", int(epsg))
+    if utm_zone:
+        zone = str(utm_zone).strip().upper()
+        match = re.fullmatch(r"(\d{1,2})\s*([NS])", zone)
+        if match:
+            zone_num = int(match.group(1))
+            if 1 <= zone_num <= 60:
+                return ("EPSG", (32700 if match.group(2) == "S" else 32600) + zone_num)
+        return ("UTM", zone)
+    return None
+
+
 def _companion_matches_primary(primary: dict[str, Any], comp: dict[str, Any]) -> bool:
     if primary["n_rows"] != comp["n_rows"] or primary["n_cols"] != comp["n_cols"]:
         return False
-    p_epsg = primary.get("crs_epsg")
-    c_epsg = comp.get("crs_epsg")
-    p_utm = primary.get("crs_utm_zone")
-    c_utm = comp.get("crs_utm_zone")
-    if p_epsg != c_epsg or p_utm != c_utm:
+    p_crs = _normalize_crs_signature(primary.get("crs_epsg"), primary.get("crs_utm_zone"))
+    c_crs = _normalize_crs_signature(comp.get("crs_epsg"), comp.get("crs_utm_zone"))
+    if p_crs != c_crs:
         return False
     for key in ("x_first", "y_first", "x_step", "y_step"):
         pv = primary.get(key)
