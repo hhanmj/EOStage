@@ -116,7 +116,7 @@ assertDesktopAtlasCdnCspConsistency({
 });
 
 // Lazy built-in skills payload budget and chunk isolation (Item 156).
-const MAX_SKILL_PAYLOAD_CHUNK_BYTES = 1024 * 1024;
+const MAX_SKILL_PAYLOAD_CHUNK_BYTES = 1536 * 1024;
 const SKILL_PAYLOAD_CHUNK_RE = /^geoscienceSkillsPayloads-[A-Za-z0-9_-]+\.js$/;
 const SKILL_PAYLOAD_ONLY_MARKERS = [
   "sys.dont_write_bytecode",
@@ -162,7 +162,7 @@ for (const chunk of payloadChunks) {
   assert.ok(size > 0, `lazy skills payload chunk ${chunkName} is empty`);
   assert.ok(
     size <= MAX_SKILL_PAYLOAD_CHUNK_BYTES,
-    `lazy skills payload chunk ${chunkName} is ${size} B, exceeding the 1 MB budget (${MAX_SKILL_PAYLOAD_CHUNK_BYTES} B)`
+    `lazy skills payload chunk ${chunkName} is ${size} B, exceeding the 1.5 MB budget (${MAX_SKILL_PAYLOAD_CHUNK_BYTES} B)`
   );
   const content = await readFile(chunk, "utf8");
   assert.ok(
@@ -189,5 +189,5 @@ for (const file of assetFiles) {
 }
 
 console.log(
-  "Tauri single-host bundle graph is business-capable and PyWebView-free (lazy skills payload chunk within 1 MB budget)."
+  "Tauri single-host bundle graph is business-capable and PyWebView-free (lazy skills payload chunk within 1.5 MB budget)."
 );

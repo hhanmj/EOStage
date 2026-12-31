@@ -48,6 +48,7 @@ smoke_package/
 *.exe
 /runtime/*
 !/runtime/plugins/
+!/runtime/geo_python/
 /_hub_dist/
 /src-tauri/gen/schemas/macOS-schema.json
 

@@ -207,6 +207,94 @@ NEW_SKILL_METADATA: list[dict] = [
             "把按城市制作月度植被指数图的需求拆解为工作台状态流转、异常兜底与验收条件",
         ],
     },
+    {
+        "id": "vector-zonal-analysis",
+        "zip_name": "",
+        "nameZh": "矢量空间连接与分区统计",
+        "nameEn": "Vector & Zonal Geospatial Analysis",
+        "discipline": "gis-spatial",
+        "disciplineLabel": "GIS 与空间分析",
+        "badge": "内置",
+        "author": "EOStage",
+        "license": "GPL-3.0-or-later",
+        "version": "1.0.0",
+        "slashCommand": "/vector-zonal-analysis",
+        "shortDescriptionZh": "离线 CRS 安全的矢量缓冲区/面积守卫 (PHY-CRS-001)、拓扑空间连接及严格区分 0.0 与 NoData 的栅格分区统计脚本。",
+        "overviewZh": "面向矢量与栅格联合统计的离线执行包（vector_zonal.py）：拒绝在经纬度地理坐标系上直接做米制缓冲区或面积计算，自动推荐 UTM/极射/等面积投影，支持无效几何修复与连接基数诊断，在分区统计中严格保留物理 0.0 并排除 NoData/NaN，分类栅格自动切换为众数与占比统计 (PHY-CRS-005)。",
+        "sharedComponents": ["eostage-core"],
+        "sharedComponentNote": "内附离线脚本 vector_zonal.py，在 geo_compute 沙箱运行并输出血缘侧车",
+        "workbenchTool": None,
+        "exampleTasks": [
+            "对研究区各流域多边形统计 InSAR 沉降速率栅格的均值、中位数与分位数，严格保留 0.0",
+            "对断层线执行 500 米缓冲区分析，若输入为 EPSG:4326 则自动重投影至合适 UTM 带",
+        ],
+    },
+    {
+        "id": "eo-raster-change",
+        "zip_name": "",
+        "nameZh": "光学光谱指数与变化检测",
+        "nameEn": "Optical Raster Indices & Change Detection",
+        "discipline": "earth-env",
+        "disciplineLabel": "地球与环境科学",
+        "badge": "内置",
+        "author": "EOStage",
+        "license": "GPL-3.0-or-later",
+        "version": "1.0.0",
+        "slashCommand": "/eo-raster-change",
+        "shortDescriptionZh": "离线分块计算 NDVI/NDWI/NBR 与双时相变化检测，内置 S2/Landsat 辐射定标防重复校正守卫 (PHY-OPT-001) 与网格对齐校验。",
+        "overviewZh": "面向本地光学栅格的离线分块处理脚本（eo_raster_change.py）：支持 Sentinel-2 L2A PB>=04.00 与 Landsat C2 L2 反射率定标并拦截重复偏移校正，严格验证多时相 CRS/形状/仿射变换一致 (PHY-CRS-004)，以全场景两遍流式 Welford 统计与 Otsu/均值±kσ 敏感度输出 change_stats.json 及血缘侧车。",
+        "sharedComponents": ["eostage-core"],
+        "sharedComponentNote": "内附离线脚本 eo_raster_change.py，在 geo_compute 沙箱运行并支持 --mask/--t1-mask/--t2-mask",
+        "workbenchTool": None,
+        "exampleTasks": [
+            "使用两期 Sentinel-2 L2A PB>=04.00 波段计算对齐的 NDVI 变化量与 Otsu 阈值敏感度",
+            "对 Landsat C2 L2 近红外与短波红外波段分块计算 NBR 指数并输出 -9999 NoData",
+        ],
+    },
+    {
+        "id": "publication-cartography",
+        "zip_name": "",
+        "nameZh": "期刊级科学制图与绘图",
+        "nameEn": "Publication Cartography & Scientific Plotting",
+        "discipline": "gis-spatial",
+        "disciplineLabel": "GIS 与空间分析",
+        "badge": "内置",
+        "author": "EOStage",
+        "license": "GPL-3.0-or-later",
+        "version": "1.0.0",
+        "slashCommand": "/publication-cartography",
+        "shortDescriptionZh": "符合 Nature/GRL/RSE 栏宽规范的离线科学制图引擎，强制感知均匀色带、灰底 NoData 图例、投影比例尺与 SVG/PNG 双格式导出。",
+        "overviewZh": "面向高水平地球科学论文插图的离线渲染包（pub_carto.py + nature_grl.mplstyle）：内置 Nature/GRL/RSE 物理栏宽预设与标准边距导出，拦截 jet/rainbow/gist_ncar 及其反向色带并支持 Crameri 色带，仅允许在投影坐标系上绘制米制比例尺，支持带 95% 置信带的时序误差棒绘图及原子写入。",
+        "sharedComponents": ["eostage-core"],
+        "sharedComponentNote": "内附离线脚本 pub_carto.py 与 nature_grl.mplstyle，通过 Agg 后端无头输出 PNG/SVG",
+        "workbenchTool": None,
+        "exampleTasks": [
+            "按 Nature 双栏 183 mm 宽度绘制带 RdBu_r 零中心色带、比例尺和灰色 NoData 图例的形变速率图",
+            "基于 GNSS CSV 时序绘制含 95% 置信阴影带与误差棒的 GRL 单栏插图",
+        ],
+    },
+    {
+        "id": "geodetic-qa-units",
+        "zip_name": "",
+        "nameZh": "大地基准、物理单位与质量检验",
+        "nameEn": "Geodetic Reference Frames, Units & QA",
+        "discipline": "insar-sar",
+        "disciplineLabel": "遥感与雷达测量",
+        "badge": "内置",
+        "author": "EOStage",
+        "license": "GPL-3.0-or-later",
+        "version": "1.0.0",
+        "slashCommand": "/geodetic-qa-units",
+        "shortDescriptionZh": "离线大地测量与物理 QA 校验器：核查 WGS84/EGM2008/EGM96/NAVD88 基准、InSAR 升降轨二维分解条件数、cos(lat) 面积加权及单位换算。",
+        "overviewZh": "面向大地测量与 InSAR 工作流的离线质检脚本（geodetic_qa.py）：区分椭球高与正高及不同大地水准面实现 (PHY-VDATUM-001/002)，支持右视与左视 (NISAR) 雷达视线向转垂向及双轨东西/垂向二维分解条件数检查 (PHY-SAR-001)，提供 cos(lat) 球面面积加权偏差检测 (PHY-CRS-002) 及 rad/m/mm/dB 单位规范化。",
+        "sharedComponents": ["eostage-core"],
+        "sharedComponentNote": "内附纯标准库脚本 geodetic_qa.py，在 geo_compute 沙箱输出 geodetic_qa_report.json",
+        "workbenchTool": None,
+        "exampleTasks": [
+            "检查 EGM2008 DEM 与 WGS84 椭球高 GNSS 数据的高程基准兼容性并生成 QA 报告",
+            "核验 Sentinel-1 或 NISAR 升降轨二维分解条件数并将解缠相位弧度换算为毫米",
+        ],
+    },
 ]
 
 URL_QUERY_OR_FRAG_RE = re.compile(r"https?://[^\s)\]>\"']+[?#][^\s)\]>\"']*")
@@ -226,6 +314,10 @@ BUNDLE_ALL_TEXT_IDS = {
     "geodata-license-provenance",
     "landsat-observation-availability",
     "geodetector-opgd",
+    "vector-zonal-analysis",
+    "eo-raster-change",
+    "publication-cartography",
+    "geodetic-qa-units",
     "zarr-dask-datacube",
     "uncertainty-and-units",
 }
@@ -265,6 +357,12 @@ PARTIAL_METADATA_OVERRIDES: dict[str, dict] = {
     },
     "s1-precise-orbit": {
         "version": "1.1.0",
+    },
+    "geodetector-opgd": {
+        "version": "2.0.0",
+        "shortDescriptionZh": "洁净室最优参数地理探测器 (OPGD v2.0)：五种最优离散化（含几何间隔）、单样本层守卫、因子 q/非中心 F、交互、Welch/FDR 风险、显式生态探测与三联出版图。",
+        "overviewZh": "面向沉降、滑坡或地表变化驱动归因的洁净室 OPGD 统计分析规程与脚本：自动搜索等距/分位数/自然断点/几何间隔/标准差五种离散方案并剔除单样本层，输出因子探测器 q 与非中心 F 检验 p 值、五类交互作用、带可选 BH FDR 的 Welch 风险检验、显式口径生态探测、三联 PNG/SVG 论文图及带 SHA-256 的 JSON 血缘侧车。",
+        "sharedComponentNote": "内附纯标准库脚本 opgd_analysis.py 与绘图脚本 opgd_plot.py，在 geo_compute 沙箱离线运行",
     },
 }
 
@@ -637,7 +735,7 @@ def build_synced_outputs(
             bundled = {}
             for fmeta in entry["files"]:
                 rel = fmeta["path"]
-                if rel == "SKILL.md":
+                if rel == "SKILL.md" or _is_unit_test_script(rel):
                     continue
                 if rel.endswith((".md", ".txt", ".yaml", ".py", ".mplstyle")):
                     content = (skill_dir / rel).read_text(encoding="utf-8")
@@ -651,7 +749,7 @@ def build_synced_outputs(
                 if fmeta.get("kind") == "license" and rel not in preserved_paths:
                     preserved_paths.append(rel)
             for rel in preserved_paths:
-                if rel == "SKILL.md":
+                if rel == "SKILL.md" or _is_unit_test_script(rel):
                     continue
                 disk_file = skill_dir / rel
                 if disk_file.is_file():
@@ -675,6 +773,14 @@ def build_synced_outputs(
         json_payload=json.dumps(ts_payloads, ensure_ascii=False, indent=2),
     )
     return manifest_text, catalog_ts, payloads_ts
+
+
+def _is_unit_test_script(rel_path: str) -> bool:
+    parts = Path(rel_path).parts
+    if not parts or parts[0] != "scripts":
+        return False
+    name = Path(rel_path).name
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
 
 
 def _sha256_text(text: str) -> str:
@@ -821,7 +927,7 @@ def check_sync(
                 )
         for fmeta in disk_files:
             rel = fmeta["path"]
-            if rel == "SKILL.md" or rel in bundled:
+            if rel == "SKILL.md" or rel in bundled or _is_unit_test_script(rel):
                 continue
             bundled_expected = sid in BUNDLE_ALL_TEXT_IDS and rel.endswith((".md", ".txt", ".yaml", ".py", ".mplstyle"))
             if fmeta.get("kind") == "license" or bundled_expected:

@@ -291,6 +291,37 @@ class ManifestSkillCountSyncTests(unittest.TestCase):
             errors = sync.check_sync(skills_dir, manifest_path, catalog_path, payloads_path)
             self.assertTrue(any("skillCount" in e for e in errors), errors)
 
+    def test_unit_test_scripts_excluded_from_browser_payload_inlining(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skills_dir, manifest_path, catalog_path, payloads_path = self._seed_minimal_catalog(
+                Path(tmp), stale_skill_count=1
+            )
+            scripts_dir = skills_dir / "vector-zonal-analysis" / "scripts"
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+            (scripts_dir / "run_tool.py").write_text("print('ok')\n", encoding="utf-8")
+            (scripts_dir / "test_run_tool.py").write_text("assert True\n", encoding="utf-8")
+
+            manifest_text, catalog_text, payloads_text = sync.build_synced_outputs(
+                skills_dir, manifest_path, catalog_path, payloads_path
+            )
+            manifest_path.write_text(manifest_text, encoding="utf-8")
+            catalog_path.write_text(catalog_text, encoding="utf-8")
+            payloads_path.write_text(payloads_text, encoding="utf-8")
+
+            parsed_manifest = json.loads(manifest_text)
+            opgd_entry = next(s for s in parsed_manifest["skills"] if s["id"] == "vector-zonal-analysis")
+            manifest_paths = {f["path"] for f in opgd_entry["files"]}
+            self.assertIn("scripts/run_tool.py", manifest_paths)
+            self.assertIn("scripts/test_run_tool.py", manifest_paths)
+
+            payload_map = sync.load_payload_map(payloads_path)
+            bundled = payload_map["vector-zonal-analysis"]["bundledFileContents"]
+            self.assertIn("scripts/run_tool.py", bundled)
+            self.assertNotIn("scripts/test_run_tool.py", bundled)
+            self.assertEqual(
+                sync.check_sync(skills_dir, manifest_path, catalog_path, payloads_path), []
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
