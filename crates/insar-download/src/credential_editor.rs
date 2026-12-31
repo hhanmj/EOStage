@@ -29,6 +29,9 @@ fn validate_edit(value: &str) -> Result<(), DesktopCredentialError> {
 pub fn read_desktop_credential_for_edit(
     field: DesktopCredentialField,
 ) -> Result<Option<Zeroizing<String>>, DesktopCredentialError> {
+    if matches!(field, DesktopCredentialField::ClmsEgmsServiceKey) {
+        return Err(DesktopCredentialError::InvalidInput);
+    }
     // Only Settings entry calls this: status/focus refresh never returns values.
     // Do not import environment or .netrc values into editable application data.
     let _guard = if matches!(
@@ -110,6 +113,9 @@ pub fn update_desktop_credential_field(
     value: String,
 ) -> Result<(), DesktopCredentialError> {
     let value = Zeroizing::new(value);
+    if matches!(field, DesktopCredentialField::ClmsEgmsServiceKey) {
+        return Err(DesktopCredentialError::InvalidInput);
+    }
     validate_edit(&value)?;
     let bhoonidhi = matches!(
         field,

@@ -7202,7 +7202,7 @@ pub(crate) const MAX_WIRE_TOOLS: usize = 80;
 ///
 /// Guarantees:
 /// - Tools with no required toolset group (core tools) are always preserved.
-/// - Toolset-gated tools (`gee`, `hyp3`, `nisar`, `local_gis`, `remote_compute`, `mcp`) are disclosed
+/// - Toolset-gated tools (`gee`, `hyp3`, `nisar`, `local_gis`, `remote_compute`, `egms`, `mcp`) are disclosed
 ///   only when their group is active.
 /// - Duplicate tool names are dropped deterministically.
 /// - Every `type: "object"` schema node is normalized to include `"required": []`
@@ -7261,6 +7261,8 @@ fn tool_required_toolset(tool_id: &str) -> Option<&'static str> {
         Some("local_gis")
     } else if tool_id.starts_with("remote_compute_") {
         Some("remote_compute")
+    } else if tool_id.starts_with("egms_") {
+        Some("egms")
     } else if tool_id.starts_with("mcp__") {
         Some("mcp")
     } else {
@@ -7381,6 +7383,19 @@ fn detect_toolsets_from_text(text: &str) -> BTreeSet<String> {
     .any(|kw| lower.contains(kw))
     {
         active.insert("remote_compute".to_owned());
+    }
+    if [
+        "egms",
+        "clms",
+        "copernicus land",
+        "european ground motion",
+        "欧洲地表形变",
+        "欧洲沉降",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        active.insert("egms".to_owned());
     }
     if ["mcp", "连接器", "外部工具"]
         .iter()
@@ -9693,7 +9708,13 @@ where
                     if let Some(s) = item.as_str().map(str::trim) {
                         if matches!(
                             s,
-                            "gee" | "nisar" | "local_gis" | "mcp" | "hyp3" | "remote_compute"
+                            "gee"
+                                | "nisar"
+                                | "local_gis"
+                                | "mcp"
+                                | "hyp3"
+                                | "remote_compute"
+                                | "egms"
                         ) && !requested.iter().any(|existing| existing == s)
                         {
                             requested.push(s.to_owned());
@@ -9709,7 +9730,7 @@ where
             {
                 if matches!(
                     single,
-                    "gee" | "nisar" | "local_gis" | "mcp" | "hyp3" | "remote_compute"
+                    "gee" | "nisar" | "local_gis" | "mcp" | "hyp3" | "remote_compute" | "egms"
                 ) {
                     requested.push(single.to_owned());
                 }
@@ -9719,7 +9740,7 @@ where
                 let mut denial =
                     ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
                 denial.detail = Some(
-                    "toolsets must include one of: gee, nisar, local_gis, mcp, hyp3, remote_compute"
+                    "toolsets must include one of: gee, nisar, local_gis, mcp, hyp3, remote_compute, egms"
                         .into(),
                 );
                 let result = denial.result(&call.arguments);
@@ -11462,6 +11483,7 @@ fn collect_toolsets_from_messages_into(messages: &[Message], found: &mut BTreeSe
                                                 | "mcp"
                                                 | "hyp3"
                                                 | "remote_compute"
+                                                | "egms"
                                         ) {
                                             found.insert(s.to_owned());
                                         }
@@ -11481,6 +11503,7 @@ fn collect_toolsets_from_messages_into(messages: &[Message], found: &mut BTreeSe
                                         | "mcp"
                                         | "hyp3"
                                         | "remote_compute"
+                                        | "egms"
                                 ) {
                                     found.insert(single.to_owned());
                                 }
@@ -22957,6 +22980,9 @@ mod tests {
         assert!(
             detect_toolsets_from_text("pullback remote_compute results").contains("remote_compute")
         );
+        assert_eq!(tool_required_toolset("egms_discover"), Some("egms"));
+        assert_eq!(tool_required_toolset("egms_materialize"), Some("egms"));
+        assert!(detect_toolsets_from_text("query EGMS European ground motion").contains("egms"));
 
         // Build a full realistic toolset: all generated runtime tools + core host tools + 16 MCP tools.
         let mut all_tools: Vec<ToolDescription> = crate::catalog::RUNTIME_TOOL_IDS
