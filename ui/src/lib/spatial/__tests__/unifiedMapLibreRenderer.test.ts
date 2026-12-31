@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { createUnifiedMapLayerStore } from "../../mapLayers/unifiedMapLayerStore.ts";
 import {
@@ -21,6 +23,8 @@ import {
   computeUnifiedBaseLayerId,
   computeUnifiedSourceId,
   ensureUnifiedAoiOnTop,
+  INSAR_PREVIEW_PALETTE,
+  MAX_MERCATOR_LAT,
   UnifiedMapLibreRenderer,
   type UnifiedMapLibreTarget,
   type UnifiedRasterStyleMeta,
@@ -694,5 +698,275 @@ describe("UnifiedMapLibreRenderer", () => {
     assert.equal(renderer.getOwnedSourceIds().length, 0);
     assert.equal(renderer.getOwnedLayerIds().length, 0);
     assert.equal(map.getLayer(computeUnifiedBaseLayerId("agent-vec")), undefined);
+  });
+
+  it("isolates per-layer mount failures, skips vector PMTiles without sourceLayer, and cleans up partial sources", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "healthy-raster",
+      origin: "local_file",
+      renderKind: "xyz_tile",
+      title: "Healthy",
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://tiles.example.com/ok/{z}/{x}/{y}.png",
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "pmtiles-missing-srclayer",
+      origin: "open_science",
+      renderKind: "pmtiles_vector",
+      title: "Bad PMTiles",
+      payload: {
+        renderKind: "pmtiles_vector",
+        pmtilesUrl: "pmtiles://https://tiles.example.com/no-layer.pmtiles",
+        sourceLayer: "   ",
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "exploding-layer",
+      origin: "geo_compute",
+      renderKind: "xyz_tile",
+      title: "Explodes On AddLayer",
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://tiles.example.com/boom/{z}/{x}/{y}.png",
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "aoi-safe",
+      origin: "aoi_boundary",
+      renderKind: "aoi_outline",
+      title: "AOI",
+      payload: {
+        renderKind: "aoi_outline",
+        bbox: [10, 20, 12, 22],
+      },
+    });
+
+    const explodingBaseId = computeUnifiedBaseLayerId("exploding-layer");
+    const explodingSrcId = computeUnifiedSourceId("exploding-layer");
+    const map = new MockMapLibre();
+    const origAddLayer = map.addLayer.bind(map);
+    map.addLayer = (layer: Record<string, unknown>, beforeId?: string) => {
+      if (layer.id === explodingBaseId) {
+        throw new Error("Simulated addLayer failure");
+      }
+      origAddLayer(layer, beforeId);
+    };
+
+    const renderer = new UnifiedMapLibreRenderer();
+    assert.doesNotThrow(() => renderer.reconcile(map, store.getWorkspaceSnapshot("manual")));
+
+    // Missing sourceLayer PMTiles never orphans a vector source.
+    assert.equal(map.getSource(computeUnifiedSourceId("pmtiles-missing-srclayer")), undefined);
+    // Midway-throwing layer removes its partially mounted source cleanly.
+    assert.equal(map.getSource(explodingSrcId), undefined);
+    assert.equal(map.getLayer(explodingBaseId), undefined);
+    // Healthy raster and AOI still mount and respect 9-anchor ordering.
+    assert.ok(map.getLayer(computeUnifiedBaseLayerId("healthy-raster")));
+    assert.ok(map.getLayer(`${computeUnifiedBaseLayerId("aoi-safe")}-aoi-outline`));
+    assert.equal(map.paintProp(`${computeUnifiedBaseLayerId("aoi-safe")}-aoi-fill`, "fill-opacity"), 0);
+  });
+
+  it("clamps Mercator ImageSource latitudes and rejects degenerate bounds safely", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "polar-cog",
+      origin: "insar_product",
+      renderKind: "cog_image",
+      title: "Polar COG",
+      payload: {
+        renderKind: "cog_image",
+        imageUrl: "https://tiles.example.com/polar.png",
+        bounds: [-10, -90, 10, 90],
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "degenerate-cog",
+      origin: "insar_product",
+      renderKind: "cog_image",
+      title: "Degenerate COG",
+      payload: {
+        renderKind: "cog_image",
+        imageUrl: "https://tiles.example.com/bad.png",
+        bounds: [10, 20, 10, 25],
+      },
+    });
+
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer();
+    assert.doesNotThrow(() => renderer.reconcile(map, store.getWorkspaceSnapshot("manual")));
+
+    const polarSrc = map.getSource(computeUnifiedSourceId("polar-cog")) as {
+      coordinates?: [[number, number], [number, number], [number, number], [number, number]];
+    };
+    assert.deepEqual(polarSrc.coordinates, [
+      [-10, MAX_MERCATOR_LAT],
+      [10, MAX_MERCATOR_LAT],
+      [10, -MAX_MERCATOR_LAT],
+      [-10, -MAX_MERCATOR_LAT],
+    ]);
+    assert.equal(map.getSource(computeUnifiedSourceId("degenerate-cog")), undefined);
+  });
+
+  it("hides native raster layers while swipeSink scissor is active, restores on clear, and provides resolved specs", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "sw-left",
+      origin: "local_file",
+      renderKind: "xyz_tile",
+      title: "Left Tile",
+      style: { opacity: 0.9 },
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://tiles.example.com/left/{z}/{x}/{y}.png",
+        bounds: [10, 20, 12, 22],
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "sw-right",
+      origin: "gee_cloud",
+      renderKind: "cog_image",
+      title: "Right COG",
+      style: { opacity: 0.8 },
+      payload: {
+        renderKind: "cog_image",
+        imageUrl: "https://tiles.example.com/right.png",
+        bounds: [10, 20, 12, 22],
+      },
+    });
+    store.setSwipeState("manual", {
+      active: true,
+      leftLayerId: "sw-left",
+      rightLayerId: "sw-right",
+      splitRatio: 0.35,
+    });
+
+    const sinkEvents: Array<UnifiedSwipeRouting | null> = [];
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer({
+      swipeSink: {
+        sync: (routing) => sinkEvents.push(routing),
+        clear: () => sinkEvents.push(null),
+      },
+    });
+
+    const layoutVis = (id: string) =>
+      ((map.layerSpec(computeUnifiedBaseLayerId(id))?.layout as Record<string, unknown> | undefined)?.visibility);
+
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    const activeEvent = sinkEvents.at(-1);
+    assert.ok(activeEvent);
+    assert.equal(activeEvent.leftSpec?.url, "https://tiles.example.com/left/{z}/{x}/{y}.png");
+    assert.equal(activeEvent.rightSpec?.url, "https://tiles.example.com/right.png");
+    assert.equal(activeEvent.leftSpec?.opacity, 0.9);
+    assert.equal(activeEvent.rightSpec?.opacity, 0.8);
+    assert.equal(layoutVis("sw-left"), "none");
+    assert.equal(layoutVis("sw-right"), "none");
+
+    // Deactivating swipe restores native visibility to "visible".
+    store.setSwipeState("manual", { active: false });
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    assert.equal(sinkEvents.at(-1), null);
+    assert.equal(layoutVis("sw-left"), "visible");
+    assert.equal(layoutVis("sw-right"), "visible");
+
+    // Re-activating without a swipeSink keeps native layers visible.
+    renderer.setSwipeSink(null);
+    store.setSwipeState("manual", { active: true });
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    assert.equal(layoutVis("sw-left"), "visible");
+    assert.equal(layoutVis("sw-right"), "visible");
+  });
+
+  it("applies 3D setTerrain idempotently, toggles hideAoiLayers, and exports INSAR_PREVIEW_PALETTE", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "dem-idem",
+      origin: "xyz_basemap",
+      renderKind: "terrain_dem",
+      title: "DEM",
+      payload: {
+        renderKind: "terrain_dem",
+        demUrlTemplate: "https://tiles.example.com/dem/{z}/{x}/{y}.png",
+        exaggeration: 1.4,
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "aoi-edit",
+      origin: "aoi_boundary",
+      renderKind: "aoi_outline",
+      title: "AOI",
+      payload: {
+        renderKind: "aoi_outline",
+        bbox: [10, 20, 12, 22],
+      },
+    });
+
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer();
+    const aoiOutlineId = `${computeUnifiedBaseLayerId("aoi-edit")}-aoi-outline`;
+    const vis = (id: string) =>
+      ((map.layerSpec(id)?.layout as Record<string, unknown> | undefined)?.visibility);
+
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"), { projection: "globe" });
+    assert.equal(map.terrainCalls.length, 1);
+    assert.equal(vis(aoiOutlineId), "visible");
+
+    // Second reconcile with identical terrain params must NOT re-call setTerrain.
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"), {
+      projection: "globe",
+      hideAoiLayers: true,
+    });
+    assert.equal(map.terrainCalls.length, 1);
+    assert.equal(vis(aoiOutlineId), "none");
+
+    // Changing exaggeration re-applies terrain; hideAoiLayers: false restores AOI visibility.
+    store.updateLayerMeta("manual", "dem-idem", {
+      payload: {
+        renderKind: "terrain_dem",
+        demUrlTemplate: "https://tiles.example.com/dem/{z}/{x}/{y}.png",
+        exaggeration: 2.0,
+      },
+    });
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"), {
+      projection: "globe",
+      hideAoiLayers: false,
+    });
+    assert.equal(map.terrainCalls.length, 2);
+    assert.equal(map.terrainCalls.at(-1)?.exaggeration, 2.0);
+    assert.equal(vis(aoiOutlineId), "visible");
+
+    // Switching to mercator clears terrain.
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"), { projection: "mercator" });
+    assert.equal(map.terrainCalls.at(-1), null);
+
+    // INSAR_PREVIEW_PALETTE is frozen and populated.
+    assert.equal(Object.isFrozen(INSAR_PREVIEW_PALETTE), true);
+    assert.ok(INSAR_PREVIEW_PALETTE.ascending.startsWith("#"));
+    assert.ok(INSAR_PREVIEW_PALETTE.descending.startsWith("#"));
+    assert.ok(INSAR_PREVIEW_PALETTE.defaultOrbit.startsWith("#"));
+    assert.ok(INSAR_PREVIEW_PALETTE.pinnedStroke.startsWith("#"));
+  });
+
+  it("keeps WorkbenchGlobeMap vector-inspector, swipeSink, legacy cleanup, and projection contract safe", () => {
+    const globePath = path.resolve(
+      path.dirname(new URL(import.meta.url).pathname),
+      "../../../components/WorkbenchGlobeMap.tsx",
+    );
+    const src = fs.readFileSync(globePath, "utf8");
+    assert.match(src, /id\.endsWith\("-aoi-fill"\)\s*\|\|\s*id\.endsWith\("-aoi-casing"\)\s*\|\|\s*id\.endsWith\("-aoi-outline"\)/);
+    assert.match(src, /layer\.groupId === "vectors_top"/);
+    assert.match(src, /collectUnifiedFootprintLayerIds/);
+    assert.match(src, /collectUnifiedAoiLayerIds/);
+    assert.match(src, /setSwipeSink\(/);
+    assert.match(src, /cleanupLegacyGlobePipeline/);
+    assert.match(src, /deckSink\?:\s*DeckOverlaySink\s*\|\s*null/);
+    assert.match(src, /onRasterStyleChange\?:/);
+    // Projection toggle effect must not pass forceFullSync: true.
+    const projEffectMatch = src.match(/useEffect\(\(\) => \{\s*aoiControllerRef\.current\?\.setProjection\(projection\);[\s\S]*?\}, \[projection, emitStatus\]\);/);
+    assert.ok(projEffectMatch, "Expected projection effect");
+    assert.equal(projEffectMatch[0].includes("forceFullSync: true"), false);
   });
 });

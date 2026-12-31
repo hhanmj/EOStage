@@ -75,7 +75,9 @@ import {
   ensureUnifiedAoiOnTop,
   isUnifiedMapLayerId,
   UnifiedMapLibreRenderer,
+  type UnifiedRasterStyleMeta,
 } from "@/lib/spatial/unifiedMapLibreRenderer";
+import type { DeckOverlaySink } from "@/lib/spatial/deckOverlayBridge";
 import {
   findMatchingVectorLayerSource,
   normalizeVectorFeatureProps,
@@ -1182,6 +1184,8 @@ export function WorkbenchGlobeMap({
   layers,
   registryLayers,
   unifiedWorkspace = null,
+  deckSink = null,
+  onRasterStyleChange = null,
   selectedSceneId = null,
   hoveredSceneId = null,
   hoverStore = null,
@@ -1232,6 +1236,8 @@ export function WorkbenchGlobeMap({
   layers: GlobeLayers;
   registryLayers?: readonly MapLayerRecord[];
   unifiedWorkspace?: UnifiedWorkspaceSnapshot | null;
+  deckSink?: DeckOverlaySink | null;
+  onRasterStyleChange?: ((meta: UnifiedRasterStyleMeta) => void) | null;
   selectedSceneId?: string | null;
   hoveredSceneId?: string | null;
   hoverStore?: SceneHoverStore | null;
@@ -1392,12 +1398,20 @@ export function WorkbenchGlobeMap({
   const machineRef = useRef<AoiDrawStateMachine>(new AoiDrawStateMachine());
   const aoiControllerRef = useRef<AttachedAoiController | null>(null);
   const swipeControllerRef = useRef<MapLibreSwipeController | null>(null);
-  const reconcilerRef = useRef<MapLayerReconciler>(new MapLayerReconciler({ loadImage }));
+  const reconcilerRef = useRef<MapLayerReconciler>(new MapLayerReconciler({ loadImage, deckSink }));
   reconcilerRef.current.setImageLoader(loadImage);
+  reconcilerRef.current.setDeckSink(deckSink);
   const unifiedRendererRef = useRef<UnifiedMapLibreRenderer>(
-    new UnifiedMapLibreRenderer({ loadImage, initialProjection: projection }),
+    new UnifiedMapLibreRenderer({
+      loadImage,
+      deckSink,
+      onRasterStyleChange,
+      initialProjection: projection,
+    }),
   );
   unifiedRendererRef.current.setImageLoader(loadImage);
+  unifiedRendererRef.current.setDeckSink(deckSink);
+  unifiedRendererRef.current.setOnRasterStyleChange(onRasterStyleChange);
 
   const activeImageIdsRef = useRef<Map<string, string>>(new Map());
   const activeImageCoordsRef = useRef<Map<string, string>>(new Map());
@@ -1733,6 +1747,90 @@ export function WorkbenchGlobeMap({
     [loadImage],
   );
 
+  const cleanupLegacyGlobePipeline = useCallback((map: MapLibreMap) => {
+    const legacyLayerIds = [
+      "globe-aoi-fill",
+      "globe-aoi-fill-casing",
+      "globe-aoi-fill-outline",
+      "globe-hovered-halo",
+      "globe-scene-fill",
+      "globe-scene-fill-outline",
+      "globe-scene-fill-outline-dashed",
+      "globe-selected-fill",
+      "globe-selected-halo",
+      "globe-selected-fill-outline",
+      "globe-selected-fill-outline-dashed",
+      "globe-local-pmtiles",
+    ];
+    for (const id of legacyLayerIds) {
+      if (map.getLayer(id)) {
+        try {
+          map.removeLayer(id);
+        } catch {
+          // Ignore teardown errors during transitions.
+        }
+      }
+    }
+    const legacySourceIds = [
+      "globe-aoi",
+      GLOBE_SCENES_SOURCE_ID,
+      "globe-selected",
+      "globe-local-pmtiles",
+    ];
+    for (const id of legacySourceIds) {
+      if (map.getSource(id)) {
+        try {
+          map.removeSource(id);
+        } catch {
+          // Ignore teardown errors during transitions.
+        }
+      }
+    }
+    for (const id of Array.from(activeImageIdsRef.current.keys())) {
+      imageLoadTokenRef.current.delete(id);
+      inflightImageLoadsRef.current.delete(id);
+      if (map.getLayer(id)) map.removeLayer(id);
+      if (map.getSource(id)) map.removeSource(id);
+    }
+    activeImageIdsRef.current.clear();
+    activeImageCoordsRef.current.clear();
+    inflightImageLoadsRef.current.clear();
+    imageLoadTokenRef.current.clear();
+    for (const id of Array.from(activeGeeRasterIdsRef.current.keys())) {
+      if (map.getLayer(id)) map.removeLayer(id);
+      if (map.getSource(id)) map.removeSource(id);
+    }
+    activeGeeRasterIdsRef.current.clear();
+    for (const id of Array.from(activeExtVectorIdsRef.current)) {
+      for (const lid of [`${id}-label`, `${id}-point`, `${id}-outline`, id]) {
+        if (map.getLayer(lid)) map.removeLayer(lid);
+      }
+      if (map.getSource(id)) map.removeSource(id);
+    }
+    activeExtVectorIdsRef.current.clear();
+    for (const id of Array.from(activeGeeVectorIdsRef.current)) {
+      for (const lid of [`${id}-label`, `${id}-point`, `${id}-outline`, id]) {
+        if (map.getLayer(lid)) map.removeLayer(lid);
+      }
+      if (map.getSource(id)) map.removeSource(id);
+    }
+    activeGeeVectorIdsRef.current.clear();
+    for (const id of Array.from(activeExtraVectorIdsRef.current)) {
+      for (const lid of [`${id}-line`, `${id}-casing`, `${id}-fill`]) {
+        if (map.getLayer(lid)) map.removeLayer(lid);
+      }
+      if (map.getSource(id)) map.removeSource(id);
+    }
+    activeExtraVectorIdsRef.current.clear();
+    activePmTilesSigRef.current = "";
+    if (
+      reconcilerRef.current.getOwnedSourceIds().length > 0 ||
+      reconcilerRef.current.getDeckBridge().getDescriptors().length > 0
+    ) {
+      reconcilerRef.current.dispose(map as never);
+    }
+  }, []);
+
   const syncAllLayers = useCallback(
     (map: MapLibreMap) => {
       if (!styleReadyRef.current) return;
@@ -1747,13 +1845,12 @@ export function WorkbenchGlobeMap({
 
       const activeUnifiedWorkspace = unifiedWorkspaceRef.current;
       if (activeUnifiedWorkspace) {
-        // Consolidated single-pipeline path: render strictly through
-        // `UnifiedMapLibreRenderer` without dual legacy dedupe.
-        if (reconcilerRef.current.getOwnedSourceIds().length > 0) {
-          reconcilerRef.current.dispose(map as never);
-        }
+        // Consolidated single-pipeline path: clean up any legacy layers and
+        // render strictly through `UnifiedMapLibreRenderer`.
+        cleanupLegacyGlobePipeline(map);
         unifiedRendererRef.current.reconcile(map as never, activeUnifiedWorkspace, {
           projection: projectionRef.current,
+          hideAoiLayers: isAoiEditing,
         });
         if (drawActiveRef.current) {
           aoiControllerRef.current?.syncVisuals();
@@ -1768,7 +1865,10 @@ export function WorkbenchGlobeMap({
         return;
       }
 
-      if (unifiedRendererRef.current.getOwnedSourceIds().length > 0) {
+      if (
+        unifiedRendererRef.current.getOwnedSourceIds().length > 0 ||
+        unifiedRendererRef.current.getDeckBridge().getDescriptors().length > 0
+      ) {
         unifiedRendererRef.current.dispose(map as never);
       }
 
@@ -1895,7 +1995,7 @@ export function WorkbenchGlobeMap({
       ensureAoiOnTop(map);
       markUiSmoke("aoi_overlay_rendered", cur.aoi.features.length > 0);
     },
-    [syncRasterImages],
+    [syncRasterImages, cleanupLegacyGlobePipeline],
   );
 
   const handleMapReady = useCallback(
@@ -1922,6 +2022,24 @@ export function WorkbenchGlobeMap({
 
       swipeControllerRef.current?.dispose();
       swipeControllerRef.current = new MapLibreSwipeController(map, { loadImage });
+      unifiedRendererRef.current.setSwipeSink({
+        sync: (routing) => {
+          if (!routing.leftSpec || !routing.rightSpec) return;
+          swipeControllerRef.current?.sync({
+            enabled: true,
+            leftLayer: routing.leftSpec,
+            rightLayer: routing.rightSpec,
+            positionPct:
+              typeof swipePositionRef.current === "number"
+                ? swipePositionRef.current
+                : routing.splitRatio * 100,
+            beforeLayerId: routing.beforeAnchorId,
+          });
+        },
+        clear: () => {
+          swipeControllerRef.current?.dispose();
+        },
+      });
 
       aoiControllerRef.current?.detach();
       aoiControllerRef.current = attachAoiDrawController(map, machineRef.current, {
@@ -2012,6 +2130,49 @@ export function WorkbenchGlobeMap({
         lastEmittedSig = sig;
         emitStatus(map);
       };
+      const collectUnifiedFootprintLayerIds = (): string[] => {
+        const ws = unifiedWorkspaceRef.current;
+        if (!ws) return [];
+        const ids: string[] = [];
+        for (const layer of Object.values(ws.layersById)) {
+          if (layer.origin !== "search_footprint" || !layer.style.visible) continue;
+          const base = computeUnifiedBaseLayerId(layer.id);
+          for (const candidate of [`${base}-fill`, `${base}-line`]) {
+            if (map.getLayer(candidate)) ids.push(candidate);
+          }
+        }
+        return ids;
+      };
+
+      const collectUnifiedAoiLayerIds = (): string[] => {
+        const ws = unifiedWorkspaceRef.current;
+        if (!ws) return [];
+        const ids: string[] = [];
+        for (const layer of Object.values(ws.layersById)) {
+          if (layer.origin !== "aoi_boundary" || !layer.style.visible) continue;
+          const base = computeUnifiedBaseLayerId(layer.id);
+          for (const candidate of [`${base}-aoi-fill`, `${base}-aoi-casing`, `${base}-aoi-outline`]) {
+            if (map.getLayer(candidate)) ids.push(candidate);
+          }
+        }
+        return ids;
+      };
+
+      const findUnifiedSceneFeature = (sceneId: string): Feature | undefined => {
+        const ws = unifiedWorkspaceRef.current;
+        if (!ws) return undefined;
+        for (const layer of Object.values(ws.layersById)) {
+          if (layer.origin !== "search_footprint" || layer.payload.renderKind !== "geojson_vector") continue;
+          const raw = layer.payload.data as { type?: string; features?: Feature[] } | null | undefined;
+          if (!raw || !Array.isArray(raw.features)) continue;
+          const found = raw.features.find(
+            (f) => (f?.properties as Record<string, unknown> | undefined)?.sceneId === sceneId,
+          );
+          if (found) return found;
+        }
+        return undefined;
+      };
+
       const onMouseMove = (event: { point: { x: number; y: number } }) => {
         const coord = safeMapPointerLonLat({
           map: map as never,
@@ -2023,8 +2184,11 @@ export function WorkbenchGlobeMap({
 
         if (!drawActiveRef.current && coord && styleReadyRef.current) {
           let hitSceneId: string | null = null;
-          if (map.getLayer("globe-scene-fill")) {
-            const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
+          const footprintLayers = unifiedWorkspaceRef.current
+            ? collectUnifiedFootprintLayerIds()
+            : (map.getLayer("globe-scene-fill") ? ["globe-scene-fill"] : []);
+          if (footprintLayers.length > 0) {
+            const hits = map.queryRenderedFeatures(event.point as never, { layers: footprintLayers });
             const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
             hitSceneId = typeof sceneId === "string" ? sceneId : null;
           }
@@ -2033,8 +2197,11 @@ export function WorkbenchGlobeMap({
             onAoiHoverRef.current?.(null);
           } else {
             const aoiLayers = ["globe-aoi-fill", "globe-aoi-fill-casing", "globe-aoi-fill-outline"].filter((id) => Boolean(map.getLayer(id)));
-            const aoiHits = aoiLayers.length > 0
-              ? map.queryRenderedFeatures(event.point as never, { layers: aoiLayers })
+            const effectiveAoiLayers = unifiedWorkspaceRef.current
+              ? collectUnifiedAoiLayerIds()
+              : aoiLayers;
+            const aoiHits = effectiveAoiLayers.length > 0
+              ? map.queryRenderedFeatures(event.point as never, { layers: effectiveAoiLayers })
               : [];
             onAoiHoverRef.current?.(aoiHits.length > 0 ? { x: event.point.x, y: event.point.y } : null);
           }
@@ -2054,12 +2221,38 @@ export function WorkbenchGlobeMap({
       const collectVectorInspectorLayerIds = (): string[] => {
         const ids: string[] = [];
         const candidateIds = new Set<string>();
+        const ws = unifiedWorkspaceRef.current;
+        const allowedUnifiedBases = new Set<string>();
+        if (ws) {
+          for (const layer of Object.values(ws.layersById)) {
+            if (layer.groupId === "vectors_top" && layer.origin !== "aoi_boundary" && layer.origin !== "search_footprint") {
+              allowedUnifiedBases.add(computeUnifiedBaseLayerId(layer.id));
+            }
+          }
+        }
         const styleLayers = (map as unknown as { getStyle?: () => { layers?: Array<{ id?: string }> } }).getStyle?.()?.layers ?? [];
         for (const lyr of styleLayers) {
           const id = lyr?.id;
           if (!id) continue;
-          if (
-            (id.startsWith("eostage-reg-lyr-") || isUnifiedMapLayerId(id)) &&
+          if (isUnifiedMapLayerId(id)) {
+            // Never let hollow AOI or search footprint layers hijack vector inspection.
+            if (id.endsWith("-aoi-fill") || id.endsWith("-aoi-casing") || id.endsWith("-aoi-outline")) {
+              continue;
+            }
+            const isVectorSuffix =
+              id.endsWith("-fill") ||
+              id.endsWith("-line") ||
+              id.endsWith("-outline") ||
+              id.endsWith("-point") ||
+              id.endsWith("-circle");
+            if (!isVectorSuffix) continue;
+            if (ws) {
+              const base = id.replace(/-(?:fill|line|outline|point|circle)$/, "");
+              if (!allowedUnifiedBases.has(base)) continue;
+            }
+            candidateIds.add(id);
+          } else if (
+            id.startsWith("eostage-reg-lyr-") &&
             (id.endsWith("-fill") ||
               id.endsWith("-line") ||
               id.endsWith("-outline") ||
@@ -2229,8 +2422,11 @@ export function WorkbenchGlobeMap({
           }
           onVectorFeatureClickRef.current(null);
         }
-        if (map.getLayer("globe-scene-fill")) {
-          const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
+        const sceneSelectLayers = unifiedWorkspaceRef.current
+          ? collectUnifiedFootprintLayerIds()
+          : (map.getLayer("globe-scene-fill") ? ["globe-scene-fill"] : []);
+        if (sceneSelectLayers.length > 0) {
+          const hits = map.queryRenderedFeatures(event.point as never, { layers: sceneSelectLayers });
           const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
           if (typeof sceneId === "string" && sceneId) {
             onSceneSelectRef.current?.(sceneId);
@@ -2251,7 +2447,9 @@ export function WorkbenchGlobeMap({
           point: event.point,
         });
         if (!coord || !styleReadyRef.current) return;
-        const hitLayers = ["globe-selected-fill", "globe-scene-fill"].filter((id) => Boolean(map.getLayer(id)));
+        const hitLayers = unifiedWorkspaceRef.current
+          ? collectUnifiedFootprintLayerIds()
+          : ["globe-selected-fill", "globe-scene-fill"].filter((id) => Boolean(map.getLayer(id)));
         if (hitLayers.length === 0) return;
         const hits = map.queryRenderedFeatures(event.point as never, { layers: hitLayers });
         const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
@@ -2259,12 +2457,20 @@ export function WorkbenchGlobeMap({
 
         event.preventDefault?.();
         event.originalEvent?.preventDefault?.();
-        const feature = layersRef.current.scenes.features.find(
-          (f) => (f.properties as Record<string, unknown> | undefined)?.sceneId === sceneId,
-        );
+        const feature =
+          layersRef.current.scenes.features.find(
+            (f) => (f.properties as Record<string, unknown> | undefined)?.sceneId === sceneId,
+          ) ?? findUnifiedSceneFeature(sceneId);
         const isContinentalPass =
           (feature?.properties as Record<string, unknown> | undefined)?.isContinentalPass === true;
-        const hasActiveAoi = layersRef.current.aoi.features.length > 0;
+        const hasActiveAoi =
+          layersRef.current.aoi.features.length > 0 ||
+          Boolean(
+            unifiedWorkspaceRef.current &&
+            Object.values(unifiedWorkspaceRef.current.layersById).some(
+              (layer) => layer.origin === "aoi_boundary" && layer.style.visible,
+            ),
+          );
         if (isContinentalPass && hasActiveAoi) {
           onSceneDoubleClickRef.current?.(sceneId);
           return;
@@ -2508,9 +2714,12 @@ export function WorkbenchGlobeMap({
       reconcilerRef.current.onBeforeStyleReload();
       unifiedRendererRef.current.onBeforeStyleReload();
       if (unifiedWorkspaceRef.current) {
+        const hasEditableAoiPolygon = Boolean(machineRef.current.snapshot().activePolygon);
+        const isAoiEditing = drawActiveRef.current && drawModeRef.current === "edit" && hasEditableAoiPolygon;
         unifiedRendererRef.current.reconcile(map as never, unifiedWorkspaceRef.current, {
           forceFullSync: true,
           projection: projectionRef.current,
+          hideAoiLayers: isAoiEditing,
         });
         ensureAoiOnTop(map);
       } else {
@@ -2533,6 +2742,7 @@ export function WorkbenchGlobeMap({
     inflightImageLoadsRef.current.clear();
     imageLoadTokenRef.current.clear();
     reconcilerRef.current.dispose(mapRef.current as never);
+    unifiedRendererRef.current.setSwipeSink(null);
     unifiedRendererRef.current.dispose(mapRef.current as never);
     cleanupListenersRef.current?.();
     cleanupListenersRef.current = null;
@@ -2590,23 +2800,53 @@ export function WorkbenchGlobeMap({
   }, [hoveredSceneId, hoverStore, styleVersion, applyHoveredInteractionState]);
 
   // Fast-path swipe split slider update without rebuilding GeoJSON sources.
-  const effectiveSwipePosition = typeof swipePosition === "number" ? swipePosition : (layers.swipe?.positionPct ?? 50);
+  const swipeActive = Boolean(unifiedWorkspace?.swipe.active || layers.swipe?.enabled);
+  const effectiveSwipePosition = typeof swipePosition === "number"
+    ? swipePosition
+    : (unifiedWorkspace?.swipe.active
+        ? unifiedWorkspace.swipe.splitRatio * 100
+        : (layers.swipe?.positionPct ?? 50));
   useEffect(() => {
-    if (!swipeControllerRef.current || !layers.swipe?.enabled) return;
+    if (!swipeControllerRef.current || !swipeActive) return;
     swipeControllerRef.current.setSplitPosition(effectiveSwipePosition);
-  }, [layers.swipe?.enabled, effectiveSwipePosition]);
+  }, [swipeActive, effectiveSwipePosition]);
 
   // Sync AOI draw / edit mode onto PR1's `aoiDrawController` and re-sync
-  // external `layers.aoi` edits whenever not actively dragging.
+  // external `layers.aoi` (or unified workspace `aoi_boundary`) edits whenever not dragging.
   useEffect(() => {
     const controller = aoiControllerRef.current;
     if (!controller) return;
     let editSynced = false;
     if (drawActive && drawMode === "edit") {
       if (!machineRef.current.isDragging()) {
-        const aoiFeature = layers.aoi.features[0];
-        if (aoiFeature?.geometry) {
-          editSynced = machineRef.current.syncFromExternalGeometry(aoiFeature.geometry as never);
+        let aoiGeometry: unknown = layers.aoi.features[0]?.geometry;
+        if (!aoiGeometry && unifiedWorkspaceRef.current) {
+          const aoiLayer = Object.values(unifiedWorkspaceRef.current.layersById).find(
+            (layer) => layer.origin === "aoi_boundary" && layer.style.visible,
+          );
+          if (aoiLayer?.payload.renderKind === "aoi_outline") {
+            if (aoiLayer.payload.geojson) {
+              const raw = aoiLayer.payload.geojson as { type?: string; features?: Array<{ geometry?: unknown }>; geometry?: unknown };
+              if (raw.type === "FeatureCollection" && Array.isArray(raw.features)) {
+                aoiGeometry = raw.features[0]?.geometry;
+              } else if (raw.type === "Feature" && raw.geometry) {
+                aoiGeometry = raw.geometry;
+              } else if (raw.type) {
+                aoiGeometry = raw;
+              }
+            }
+            const fallbackBbox = aoiLayer.payload.bbox ?? aoiLayer.bbox;
+            if (!aoiGeometry && fallbackBbox && fallbackBbox.length === 4) {
+              const [w, s, e, n] = fallbackBbox;
+              aoiGeometry = {
+                type: "Polygon",
+                coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]],
+              };
+            }
+          }
+        }
+        if (aoiGeometry) {
+          editSynced = machineRef.current.syncFromExternalGeometry(aoiGeometry as never);
           if (!editSynced) {
             machineRef.current.clear();
           }
@@ -2631,7 +2871,7 @@ export function WorkbenchGlobeMap({
       syncAllLayers(mapRef.current);
       ensureAoiOnTop(mapRef.current);
     }
-  }, [drawMode, drawActive, layers.aoi, styleVersion, syncAllLayers]);
+  }, [drawMode, drawActive, layers.aoi, unifiedWorkspace, styleVersion, syncAllLayers]);
 
   useEffect(() => {
     const map = mapRef.current as (MapLibreMap & { getCanvas?: () => HTMLCanvasElement | null }) | null;
@@ -2655,9 +2895,11 @@ export function WorkbenchGlobeMap({
     aoiControllerRef.current?.setProjection(projection);
     if (mapRef.current && styleReadyRef.current) {
       if (unifiedWorkspaceRef.current) {
+        const hasEditableAoiPolygon = Boolean(machineRef.current.snapshot().activePolygon);
+        const isAoiEditing = drawActiveRef.current && drawModeRef.current === "edit" && hasEditableAoiPolygon;
         unifiedRendererRef.current.reconcile(mapRef.current as never, unifiedWorkspaceRef.current, {
-          forceFullSync: true,
           projection,
+          hideAoiLayers: isAoiEditing,
         });
         ensureAoiOnTop(mapRef.current);
       } else {

@@ -7,6 +7,7 @@ import type { Bbox, SceneRow } from "@/lib/bridge";
 import { loadMapLibreRuntime } from "@/lib/spatial/maplibreRuntime";
 import { buildGlobeLayers, imageCoordinates } from "@/lib/spatial/globeLayers";
 import { AOI_BOUNDARY_SSOT } from "@/lib/spatial/aoiStyle";
+import { INSAR_PREVIEW_PALETTE } from "@/lib/spatial/unifiedMapLibreRenderer";
 import {
   ANCHOR_AOI_TOP,
   ANCHOR_BASEMAP,
@@ -335,10 +336,10 @@ export function syncInsarPreviewMap(
             "match",
             ["get", "orbit"],
             "ASCENDING",
-            "#2563eb",
+            INSAR_PREVIEW_PALETTE.ascending,
             "DESCENDING",
-            "#d97706",
-            "#0ea5e9",
+            INSAR_PREVIEW_PALETTE.descending,
+            INSAR_PREVIEW_PALETTE.defaultOrbit,
           ],
           "fill-opacity": 0.14,
         },
@@ -355,10 +356,10 @@ export function syncInsarPreviewMap(
             "match",
             ["get", "orbit"],
             "ASCENDING",
-            "#2563eb",
+            INSAR_PREVIEW_PALETTE.ascending,
             "DESCENDING",
-            "#d97706",
-            "#0ea5e9",
+            INSAR_PREVIEW_PALETTE.descending,
+            INSAR_PREVIEW_PALETTE.defaultOrbit,
           ],
           "line-width": 1.6,
           "line-opacity": 0.85,
@@ -477,7 +478,7 @@ export function syncInsarPreviewMap(
         paint: {
           "circle-color": ["get", "color"],
           "circle-radius": 5,
-          "circle-stroke-color": "#ffffff",
+          "circle-stroke-color": INSAR_PREVIEW_PALETTE.pinnedStroke,
           "circle-stroke-width": 1.8,
         },
       },
@@ -533,9 +534,9 @@ export function syncInsarPreviewMap(
           image: data.overlayImage,
           coordinates: coords,
         } as never);
-        const beforeId = map.getLayer("insar-preview-markers-ref")
-          ? "insar-preview-markers-ref"
-          : anchorBefore(ANCHOR_RASTER_TOP);
+        const beforeId =
+          anchorBefore(ANCHOR_RASTER_TOP) ??
+          (map.getLayer("insar-preview-markers-ref") ? "insar-preview-markers-ref" : undefined);
         map.addLayer(
           {
             id: "insar-preview-overlay-layer",
