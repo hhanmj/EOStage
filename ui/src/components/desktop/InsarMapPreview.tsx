@@ -6,6 +6,21 @@ import { cn } from "@/lib/utils";
 import type { Bbox, SceneRow } from "@/lib/bridge";
 import { loadMapLibreRuntime } from "@/lib/spatial/maplibreRuntime";
 import { buildGlobeLayers, imageCoordinates } from "@/lib/spatial/globeLayers";
+import { AOI_BOUNDARY_SSOT } from "@/lib/spatial/aoiStyle";
+import { INSAR_PREVIEW_PALETTE } from "@/lib/spatial/unifiedMapLibreRenderer";
+import {
+  ANCHOR_AOI_TOP,
+  ANCHOR_BASEMAP,
+  ANCHOR_CATALOG_FOOTPRINTS,
+  ANCHOR_DECK_TOP,
+  ANCHOR_PLACE_LABELS,
+  ANCHOR_RASTER_BOTTOM,
+  ANCHOR_RASTER_TOP,
+  ANCHOR_SWIPE_CLIP,
+  ANCHOR_VECTOR_TOP,
+  createAnchorLayerSpec,
+  ensureMapLayerAnchors,
+} from "@/lib/spatial/mapLayerAnchors";
 import { parseBoundsLatLonToBbox } from "@/lib/insarMapOverlay";
 import { MINTPY_PLOT_COLORS } from "@/lib/insarMintpyPlot";
 import { useDeferredMapResize } from "@/hooks/useDeferredMapResize";
@@ -269,12 +284,22 @@ export function syncInsarPreviewMap(
     | "setPaintProperty"
     | "fitBounds"
   > & {
+    moveLayer?: MapLibreMap["moveLayer"];
+    getStyle?: MapLibreMap["getStyle"];
     triggerRepaint?: () => void;
     getContainer?: () => { clientWidth: number; clientHeight: number } | null;
   },
   data: InsarPreviewSyncData,
   state: InsarPreviewSyncState,
 ): void {
+  // Ensure the canonical 9-anchor skeleton exists on live MapLibre instances
+  // (skipped safely on minimal test doubles that omit `getStyle`).
+  if (typeof map.getStyle === "function") {
+    ensureMapLayerAnchors(map as never);
+  }
+  const anchorBefore = (id: string): string | undefined =>
+    map.getLayer(id) ? id : undefined;
+
   // 0. Sync keyless Esri light/dark basemap & reference label tiles when theme toggles
   if (state.lastBasemapDark !== null && state.lastBasemapDark !== data.isDark) {
     const basemapSource = map.getSource("basemap") as RasterTileSource | undefined;
@@ -290,7 +315,8 @@ export function syncInsarPreviewMap(
   }
   state.lastBasemapDark = data.isDark;
 
-  // 1. Footprints GeoJSON source + layers
+  // 1. Footprints GeoJSON source + layers (anchored beneath catalog footprints slot)
+  const footprintBeforeId = anchorBefore(ANCHOR_CATALOG_FOOTPRINTS);
   const fpSource = map.getSource("insar-preview-footprints") as GeoJSONSource | undefined;
   const fpData = { type: "FeatureCollection", features: data.footprintFeatures };
   if (fpSource) {
@@ -300,44 +326,51 @@ export function syncInsarPreviewMap(
       type: "geojson",
       data: fpData as never,
     });
-    map.addLayer({
-      id: "insar-preview-footprints-fill",
-      type: "fill",
-      source: "insar-preview-footprints",
-      paint: {
-        "fill-color": [
-          "match",
-          ["get", "orbit"],
-          "ASCENDING",
-          "#2563eb",
-          "DESCENDING",
-          "#d97706",
-          "#0ea5e9",
-        ],
-        "fill-opacity": 0.14,
+    map.addLayer(
+      {
+        id: "insar-preview-footprints-fill",
+        type: "fill",
+        source: "insar-preview-footprints",
+        paint: {
+          "fill-color": [
+            "match",
+            ["get", "orbit"],
+            "ASCENDING",
+            INSAR_PREVIEW_PALETTE.ascending,
+            "DESCENDING",
+            INSAR_PREVIEW_PALETTE.descending,
+            INSAR_PREVIEW_PALETTE.defaultOrbit,
+          ],
+          "fill-opacity": 0.14,
+        },
       },
-    });
-    map.addLayer({
-      id: "insar-preview-footprints-line",
-      type: "line",
-      source: "insar-preview-footprints",
-      paint: {
-        "line-color": [
-          "match",
-          ["get", "orbit"],
-          "ASCENDING",
-          "#2563eb",
-          "DESCENDING",
-          "#d97706",
-          "#0ea5e9",
-        ],
-        "line-width": 1.6,
-        "line-opacity": 0.85,
+      footprintBeforeId,
+    );
+    map.addLayer(
+      {
+        id: "insar-preview-footprints-line",
+        type: "line",
+        source: "insar-preview-footprints",
+        paint: {
+          "line-color": [
+            "match",
+            ["get", "orbit"],
+            "ASCENDING",
+            INSAR_PREVIEW_PALETTE.ascending,
+            "DESCENDING",
+            INSAR_PREVIEW_PALETTE.descending,
+            INSAR_PREVIEW_PALETTE.defaultOrbit,
+          ],
+          "line-width": 1.6,
+          "line-opacity": 0.85,
+        },
       },
-    });
+      footprintBeforeId,
+    );
   }
 
-  // 1b. Optional project AOI outline
+  // 1b. Optional project AOI hollow dual-casing outline (anchored beneath AOI top slot)
+  const aoiBeforeId = anchorBefore(ANCHOR_AOI_TOP);
   const aoiFeatures = data.aoiBbox
     ? [
         {
@@ -367,20 +400,45 @@ export function syncInsarPreviewMap(
       type: "geojson",
       data: aoiData as never,
     });
-    map.addLayer({
-      id: "insar-preview-aoi-line",
-      type: "line",
-      source: "insar-preview-aoi",
-      paint: {
-        "line-color": data.isDark ? "#f8fafc" : "#0f172a",
-        "line-width": 2,
-        "line-dasharray": [4, 2],
-        "line-opacity": 0.9,
+    map.addLayer(
+      {
+        id: "insar-preview-aoi-casing",
+        type: "line",
+        source: "insar-preview-aoi",
+        layout: {
+          "line-join": AOI_BOUNDARY_SSOT.lineJoin,
+          "line-cap": AOI_BOUNDARY_SSOT.lineCap,
+        },
+        paint: {
+          "line-color": AOI_BOUNDARY_SSOT.casingColor,
+          "line-width": AOI_BOUNDARY_SSOT.casingWidth,
+          "line-opacity": AOI_BOUNDARY_SSOT.casingOpacity,
+        },
       },
-    });
+      aoiBeforeId,
+    );
+    map.addLayer(
+      {
+        id: "insar-preview-aoi-line",
+        type: "line",
+        source: "insar-preview-aoi",
+        layout: {
+          "line-join": AOI_BOUNDARY_SSOT.lineJoin,
+          "line-cap": AOI_BOUNDARY_SSOT.lineCap,
+        },
+        paint: {
+          "line-color": AOI_BOUNDARY_SSOT.outlineColor,
+          "line-width": AOI_BOUNDARY_SSOT.outlineWidth,
+          "line-dasharray": [4, 2],
+          "line-opacity": AOI_BOUNDARY_SSOT.outlineOpacity,
+        },
+      },
+      aoiBeforeId,
+    );
   }
 
-  // 2. Ensure marker source/layers exist BEFORE inserting overlay so markers stay on top
+  // 2. Ensure marker source/layers exist under vector-top anchor BEFORE inserting overlay
+  const markerBeforeId = anchorBefore(ANCHOR_VECTOR_TOP);
   const markerData = buildMarkerCollection(
     data.referenceLat,
     data.referenceLon,
@@ -396,45 +454,54 @@ export function syncInsarPreviewMap(
       type: "geojson",
       data: markerData as never,
     });
-    map.addLayer({
-      id: "insar-preview-markers-ref",
-      type: "circle",
-      source: "insar-preview-markers",
-      filter: ["==", ["get", "kind"], "insar_reference"],
-      paint: {
-        "circle-color": MINTPY_PLOT_COLORS.referenceStar,
-        "circle-radius": 6,
-        "circle-stroke-color": MINTPY_PLOT_COLORS.referenceStarStroke,
-        "circle-stroke-width": 2,
+    map.addLayer(
+      {
+        id: "insar-preview-markers-ref",
+        type: "circle",
+        source: "insar-preview-markers",
+        filter: ["==", ["get", "kind"], "insar_reference"],
+        paint: {
+          "circle-color": MINTPY_PLOT_COLORS.referenceStar,
+          "circle-radius": 6,
+          "circle-stroke-color": MINTPY_PLOT_COLORS.referenceStarStroke,
+          "circle-stroke-width": 2,
+        },
       },
-    });
-    map.addLayer({
-      id: "insar-preview-markers-pinned",
-      type: "circle",
-      source: "insar-preview-markers",
-      filter: ["==", ["get", "kind"], "insar_pinned"],
-      paint: {
-        "circle-color": ["get", "color"],
-        "circle-radius": 5,
-        "circle-stroke-color": "#ffffff",
-        "circle-stroke-width": 1.8,
+      markerBeforeId,
+    );
+    map.addLayer(
+      {
+        id: "insar-preview-markers-pinned",
+        type: "circle",
+        source: "insar-preview-markers",
+        filter: ["==", ["get", "kind"], "insar_pinned"],
+        paint: {
+          "circle-color": ["get", "color"],
+          "circle-radius": 5,
+          "circle-stroke-color": INSAR_PREVIEW_PALETTE.pinnedStroke,
+          "circle-stroke-width": 1.8,
+        },
       },
-    });
-    map.addLayer({
-      id: "insar-preview-markers-pixel",
-      type: "circle",
-      source: "insar-preview-markers",
-      filter: ["==", ["get", "kind"], "insar_pixel"],
-      paint: {
-        "circle-color": MINTPY_PLOT_COLORS.crosshair,
-        "circle-radius": 5,
-        "circle-stroke-color": MINTPY_PLOT_COLORS.crosshairRing,
-        "circle-stroke-width": 2,
+      markerBeforeId,
+    );
+    map.addLayer(
+      {
+        id: "insar-preview-markers-pixel",
+        type: "circle",
+        source: "insar-preview-markers",
+        filter: ["==", ["get", "kind"], "insar_pixel"],
+        paint: {
+          "circle-color": MINTPY_PLOT_COLORS.crosshair,
+          "circle-radius": 5,
+          "circle-stroke-color": MINTPY_PLOT_COLORS.crosshairRing,
+          "circle-stroke-width": 2,
+        },
       },
-    });
+      markerBeforeId,
+    );
   }
 
-  // 3. Dynamically add / update / remove raster overlay BELOW marker layers.
+  // 3. Dynamically add / update / remove raster overlay BELOW marker layers (and raster-top anchor).
   // Always upload a pre-decoded HTMLImageElement (never a raw `data:` URL) so
   // WKWebView CSP `connect-src` cannot block MapLibre's internal image fetch.
   const existingOverlay = map.getSource("insar-preview-overlay") as ImageSource | undefined;
@@ -467,9 +534,9 @@ export function syncInsarPreviewMap(
           image: data.overlayImage,
           coordinates: coords,
         } as never);
-        const beforeId = map.getLayer("insar-preview-markers-ref")
-          ? "insar-preview-markers-ref"
-          : undefined;
+        const beforeId =
+          anchorBefore(ANCHOR_RASTER_TOP) ??
+          (map.getLayer("insar-preview-markers-ref") ? "insar-preview-markers-ref" : undefined);
         map.addLayer(
           {
             id: "insar-preview-overlay-layer",
@@ -493,6 +560,25 @@ export function syncInsarPreviewMap(
     }
     state.lastOverlayImage = null;
     state.lastOverlayCoordsKey = null;
+  }
+
+  // 3b. Enforce deterministic 9-anchor ordering when live MapLibre supports `moveLayer`.
+  const moveLayerFn = map.moveLayer;
+  if (typeof moveLayerFn === "function") {
+    const moveBefore = (layerIds: readonly string[], anchorId: string) => {
+      const target = anchorBefore(anchorId);
+      if (!target) return;
+      for (const id of layerIds) {
+        if (map.getLayer(id)) moveLayerFn.call(map, id, target);
+      }
+    };
+    moveBefore(["insar-preview-overlay-layer"], ANCHOR_RASTER_TOP);
+    moveBefore(["insar-preview-footprints-fill", "insar-preview-footprints-line"], ANCHOR_CATALOG_FOOTPRINTS);
+    moveBefore(
+      ["insar-preview-markers-ref", "insar-preview-markers-pinned", "insar-preview-markers-pixel"],
+      ANCHOR_VECTOR_TOP,
+    );
+    moveBefore(["insar-preview-aoi-casing", "insar-preview-aoi-line"], ANCHOR_AOI_TOP);
   }
 
   // 4. Re-fit camera whenever target bounds change (defer when container is hidden at 0x0)
@@ -723,6 +809,10 @@ export function InsarMapPreview({
                 minzoom: 0,
                 maxzoom: 19,
               },
+              createAnchorLayerSpec(ANCHOR_BASEMAP),
+              createAnchorLayerSpec(ANCHOR_RASTER_BOTTOM),
+              createAnchorLayerSpec(ANCHOR_RASTER_TOP),
+              createAnchorLayerSpec(ANCHOR_SWIPE_CLIP),
               {
                 id: "basemap-labels",
                 type: "raster",
@@ -730,6 +820,11 @@ export function InsarMapPreview({
                 minzoom: 0,
                 maxzoom: 19,
               },
+              createAnchorLayerSpec(ANCHOR_PLACE_LABELS),
+              createAnchorLayerSpec(ANCHOR_CATALOG_FOOTPRINTS),
+              createAnchorLayerSpec(ANCHOR_VECTOR_TOP),
+              createAnchorLayerSpec(ANCHOR_DECK_TOP),
+              createAnchorLayerSpec(ANCHOR_AOI_TOP),
             ],
           },
           center: initData.targetBounds

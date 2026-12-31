@@ -1,12 +1,14 @@
 /**
- * Deck.gl Overlay Bridge for MapLayerReconciler.
+ * Deck.gl Overlay Bridge for MapLayerReconciler & UnifiedMapLibreRenderer.
  *
- * Isolates `renderKind: "deck_layer"` records (e.g., InSAR PS/DS point clouds
- * or WebGL vector overlays) from MapLibre's native source/layer diff while
- * anchoring them at `eostage-anchor-deck-top`.
+ * Isolates `renderKind: "deck_layer"` (legacy registry) and
+ * `renderKind: "deck_overlay"` (unified store) records (e.g., InSAR PS/DS
+ * point clouds or WebGL vector overlays) from MapLibre's native source/layer
+ * diff while anchoring them at `eostage-anchor-deck-top`.
  */
 
 import type { MapLayerRecord } from "../mapLayers/types.ts";
+import type { UnifiedMapLayer } from "../mapLayers/unifiedTypes.ts";
 import { ANCHOR_DECK_TOP, type MapLayerAnchorId } from "./mapLayerAnchors.ts";
 
 export interface DeckOverlayDescriptor {
@@ -24,6 +26,32 @@ export interface DeckOverlaySink {
   clear?(): void;
 }
 
+function buildDescriptor(params: {
+  id: string;
+  deckLayerId: string;
+  deckLayerType: string;
+  visible: boolean;
+  opacity: number;
+  deckProps: Record<string, unknown>;
+}): DeckOverlayDescriptor {
+  const opacity = Math.max(0, Math.min(1, params.opacity));
+  return {
+    id: params.id,
+    deckLayerId: params.deckLayerId,
+    deckLayerType: params.deckLayerType,
+    visible: params.visible,
+    opacity,
+    beforeId: ANCHOR_DECK_TOP,
+    props: {
+      ...params.deckProps,
+      id: params.deckLayerId,
+      visible: params.visible,
+      opacity,
+      beforeId: ANCHOR_DECK_TOP,
+    },
+  };
+}
+
 export class DeckOverlayBridge {
   private sink: DeckOverlaySink | null;
   private lastDescriptors: DeckOverlayDescriptor[] = [];
@@ -39,25 +67,46 @@ export class DeckOverlayBridge {
     }
   }
 
-  reconcile(deckRecordsBottomUp: MapLayerRecord[]): DeckOverlayDescriptor[] {
+  reconcile(deckRecordsBottomUp: readonly MapLayerRecord[]): DeckOverlayDescriptor[] {
     const descriptors: DeckOverlayDescriptor[] = [];
     for (const record of deckRecordsBottomUp) {
       if (record.renderSpec.renderKind !== "deck_layer") continue;
-      descriptors.push({
-        id: record.id,
-        deckLayerId: record.renderSpec.deckLayerId,
-        deckLayerType: record.renderSpec.deckLayerType,
-        visible: record.visible,
-        opacity: record.opacity,
-        beforeId: ANCHOR_DECK_TOP,
-        props: {
-          ...record.renderSpec.deckProps,
-          id: record.renderSpec.deckLayerId,
+      descriptors.push(
+        buildDescriptor({
+          id: record.id,
+          deckLayerId: record.renderSpec.deckLayerId,
+          deckLayerType: record.renderSpec.deckLayerType,
           visible: record.visible,
           opacity: record.opacity,
-          beforeId: ANCHOR_DECK_TOP,
-        },
-      });
+          deckProps: record.renderSpec.deckProps,
+        }),
+      );
+    }
+    this.lastDescriptors = descriptors;
+    this.sink?.setLayers(descriptors);
+    return descriptors;
+  }
+
+  /**
+   * Reconciles `UnifiedMapLayer` entries whose `renderKind === "deck_overlay"`,
+   * preserving bottom-to-top order under `eostage-anchor-deck-top`.
+   */
+  reconcileUnified(deckLayersBottomUp: readonly UnifiedMapLayer[]): DeckOverlayDescriptor[] {
+    const descriptors: DeckOverlayDescriptor[] = [];
+    for (const layer of deckLayersBottomUp) {
+      if (layer.renderKind !== "deck_overlay" || layer.payload.renderKind !== "deck_overlay") {
+        continue;
+      }
+      descriptors.push(
+        buildDescriptor({
+          id: layer.id,
+          deckLayerId: layer.payload.deckLayerId,
+          deckLayerType: layer.payload.deckLayerType,
+          visible: layer.style.visible,
+          opacity: layer.style.opacity,
+          deckProps: layer.payload.deckProps,
+        }),
+      );
     }
     this.lastDescriptors = descriptors;
     this.sink?.setLayers(descriptors);

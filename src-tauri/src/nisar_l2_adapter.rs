@@ -985,6 +985,7 @@ pub fn read_adaptation_manifest(adapted_dir: &Path) -> Option<NisarAdaptationMan
 
 /// Parameters for generating a portable relative-path MintPy `smallbaselineApp.cfg`
 /// targeting an adapted NISAR L2 GUNW or local NISAR L2 GSLC directory.
+#[derive(Default)]
 pub struct NisarMintpyCfgOptions<'a> {
     pub rel_root: &'a str,
     pub manifest: Option<&'a NisarAdaptationManifest>,
@@ -993,7 +994,11 @@ pub struct NisarMintpyCfgOptions<'a> {
     pub coh_based: bool,
     pub min_coh: f64,
     pub keep_mst: bool,
+    pub network_temp_base_max: Option<f64>,
+    pub network_perp_base_max: Option<f64>,
+    pub network_conn_num_max: Option<u32>,
     pub ref_lalo: &'a str,
+    pub reference_min_coherence: Option<f64>,
     pub unwrap_method: &'a str,
     pub unwrap_conn_comp_min_area: Option<f64>,
     pub unwrap_error_bridge_pts_radius: Option<u32>,
@@ -1001,12 +1006,20 @@ pub struct NisarMintpyCfgOptions<'a> {
     pub weight_func: &'a str,
     pub mask_dataset: &'a str,
     pub mask_thresh: f64,
+    pub min_temp_coh: Option<f64>,
+    pub shadow_mask: Option<bool>,
     pub tropo_method: &'a str,
     pub is_gslc: bool,
     pub solid_earth_tides: bool,
+    pub ionospheric_delay_method: Option<&'a str>,
     pub deramp: &'a str,
     pub topographic_residual: bool,
+    pub topographic_residual_poly_order: Option<u32>,
     pub topographic_residual_step_func_date: Option<&'a str>,
+    pub residual_rms_cutoff: Option<f64>,
+    pub time_func_polynomial: Option<u32>,
+    pub time_func_periodic: Option<&'a str>,
+    pub time_func_log: Option<&'a str>,
 }
 
 /// Generates a portable relative-path MintPy `smallbaselineApp.cfg` for an adapted NISAR L2 GUNW stack.
@@ -1089,9 +1102,30 @@ pub fn generate_nisar_mintpy_cfg(opts: &NisarMintpyCfgOptions<'_>) -> String {
             "mintpy.network.keepMinSpanTree = {}",
             if keep_mst { "yes" } else { "no" }
         ),
-        format!("mintpy.reference.lalo         = {ref_lalo}"),
-        format!("mintpy.unwrapError.method     = {unwrap_method}"),
     ];
+    if let Some(temp_max) = opts
+        .network_temp_base_max
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        lines.push(format!("mintpy.network.tempBaseMax    = {temp_max:.1}"));
+    }
+    if let Some(perp_max) = opts
+        .network_perp_base_max
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        lines.push(format!("mintpy.network.perpBaseMax    = {perp_max:.1}"));
+    }
+    if let Some(conn_max) = opts.network_conn_num_max.filter(|v| *v > 0) {
+        lines.push(format!("mintpy.network.connNumMax     = {conn_max}"));
+    }
+    lines.push(format!("mintpy.reference.lalo         = {ref_lalo}"));
+    if let Some(ref_coh) = opts
+        .reference_min_coherence
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    {
+        lines.push(format!("mintpy.reference.minCoherence = {ref_coh:.3}"));
+    }
+    lines.push(format!("mintpy.unwrapError.method     = {unwrap_method}"));
     if unwrap_method.starts_with("bridging") {
         lines.push(format!(
             "mintpy.unwrapError.connCompMinArea = {:.0}",
@@ -1148,14 +1182,51 @@ pub fn generate_nisar_mintpy_cfg(opts: &NisarMintpyCfgOptions<'_>) -> String {
         "mintpy.networkInversion.minNormVelocity = yes".to_owned(),
         format!("mintpy.networkInversion.maskDataset = {mask_dataset}"),
         format!("mintpy.networkInversion.maskThreshold = {:.3}", mask_thresh),
-        format!("mintpy.solidEarthTides        = {solid_earth_tides}"),
     ]);
+    if let Some(min_temp_coh) = opts
+        .min_temp_coh
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    {
+        lines.push(format!(
+            "mintpy.networkInversion.minTempCoh = {min_temp_coh:.3}"
+        ));
+    }
+    if let Some(shadow_mask) = opts.shadow_mask {
+        lines.push(format!(
+            "mintpy.networkInversion.shadowMask = {}",
+            if shadow_mask { "yes" } else { "no" }
+        ));
+    }
+    lines.push(format!(
+        "mintpy.solidEarthTides        = {solid_earth_tides}"
+    ));
+    if let Some(iono) = opts
+        .ionospheric_delay_method
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if iono.eq_ignore_ascii_case("split_spectrum") {
+            lines.push(
+                "# Note: split_spectrum ionospheric correction requires ISCE2 ionStack.h5; NISAR GUNW stacks pre-apply native ionospherePhaseScreen during adaptation."
+                    .to_owned(),
+            );
+        }
+        lines.push("mintpy.ionosphericDelay.method = no".to_owned());
+    }
     lines.extend(tropo_lines);
     lines.extend([
         format!("mintpy.deramp                 = {deramp}"),
         format!("mintpy.topographicResidual    = {topo_residual}"),
     ]);
     if opts.topographic_residual {
+        if let Some(poly_order) = opts
+            .topographic_residual_poly_order
+            .filter(|v| (1..=4).contains(v))
+        {
+            lines.push(format!(
+                "mintpy.topographicResidual.polyOrder = {poly_order}"
+            ));
+        }
         if let Some(step_dates) = opts
             .topographic_residual_step_func_date
             .map(str::trim)
@@ -1165,6 +1236,29 @@ pub fn generate_nisar_mintpy_cfg(opts: &NisarMintpyCfgOptions<'_>) -> String {
                 "mintpy.topographicResidual.stepFuncDate = {step_dates}"
             ));
         }
+    }
+    if let Some(cutoff) = opts
+        .residual_rms_cutoff
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        lines.push(format!("mintpy.residualRMS.cutoff     = {cutoff:.2}"));
+    }
+    if let Some(tf_poly) = opts.time_func_polynomial.filter(|v| (1..=4).contains(v)) {
+        lines.push(format!("mintpy.timeFunc.polynomial    = {tf_poly}"));
+    }
+    if let Some(periodic) = opts
+        .time_func_periodic
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("no"))
+    {
+        lines.push(format!("mintpy.timeFunc.periodic      = {periodic}"));
+    }
+    if let Some(log_spec) = opts
+        .time_func_log
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("no"))
+    {
+        lines.push(format!("mintpy.timeFunc.log           = {log_spec}"));
     }
     lines.join("\n") + "\n"
 }
@@ -1597,6 +1691,7 @@ mod tests {
             deramp: "no",
             topographic_residual: false,
             topographic_residual_step_func_date: None,
+            ..Default::default()
         });
         assert!(cfg.contains("mintpy.load.processor         = nisar"));
         assert!(cfg.contains("# EOStage-Source: nisar_l2_gunw"));
@@ -1625,9 +1720,57 @@ mod tests {
             deramp: "no",
             topographic_residual: false,
             topographic_residual_step_func_date: None,
+            ..Default::default()
         });
         assert!(gslc_cfg.contains("# EOStage-Source: nisar_l2_gslc"));
         assert!(!gslc_cfg.contains("# EOStage-Source: nisar_l2_gunw"));
+
+        let extended_cfg = generate_nisar_mintpy_cfg(&NisarMintpyCfgOptions {
+            rel_root: "../nisar_gunw_adapted",
+            manifest: Some(&manifest),
+            has_conncomp_any: true,
+            has_lv_phi: true,
+            coh_based: true,
+            min_coh: 0.4,
+            keep_mst: true,
+            network_temp_base_max: Some(144.0),
+            network_perp_base_max: Some(600.0),
+            network_conn_num_max: Some(5),
+            ref_lalo: "auto",
+            reference_min_coherence: Some(0.85),
+            unwrap_method: "bridging+phase_closure",
+            weight_func: "var",
+            mask_dataset: "coherence",
+            mask_thresh: 0.4,
+            min_temp_coh: Some(0.65),
+            shadow_mask: Some(true),
+            tropo_method: "pyaps",
+            is_gslc: false,
+            solid_earth_tides: true,
+            ionospheric_delay_method: Some("split_spectrum"),
+            deramp: "no",
+            topographic_residual: true,
+            topographic_residual_poly_order: Some(2),
+            topographic_residual_step_func_date: Some("20260115"),
+            residual_rms_cutoff: Some(3.0),
+            time_func_polynomial: Some(1),
+            time_func_periodic: Some("1.0,0.5"),
+            time_func_log: Some("20260115,30;20260120,60"),
+            ..Default::default()
+        });
+        assert!(extended_cfg.contains("mintpy.network.tempBaseMax    = 144.0"));
+        assert!(extended_cfg.contains("mintpy.network.perpBaseMax    = 600.0"));
+        assert!(extended_cfg.contains("mintpy.network.connNumMax     = 5"));
+        assert!(extended_cfg.contains("mintpy.reference.minCoherence = 0.850"));
+        assert!(extended_cfg.contains("mintpy.networkInversion.minTempCoh = 0.650"));
+        assert!(extended_cfg.contains("mintpy.networkInversion.shadowMask = yes"));
+        assert!(extended_cfg.contains("mintpy.ionosphericDelay.method = no"));
+        assert!(!extended_cfg.contains("mintpy.ionosphericDelay.method = split_spectrum"));
+        assert!(extended_cfg.contains("mintpy.topographicResidual.polyOrder = 2"));
+        assert!(extended_cfg.contains("mintpy.residualRMS.cutoff     = 3.00"));
+        assert!(extended_cfg.contains("mintpy.timeFunc.polynomial    = 1"));
+        assert!(extended_cfg.contains("mintpy.timeFunc.periodic      = 1.0,0.5"));
+        assert!(extended_cfg.contains("mintpy.timeFunc.log           = 20260115,30;20260120,60"));
     }
 
     #[test]

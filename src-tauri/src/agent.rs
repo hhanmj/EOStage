@@ -13193,7 +13193,7 @@ data: [DONE]
         assert!(prompt.contains("Disaster Response Playbooks"));
 
         let manifest_skills = builtin_skill_entries();
-        assert_eq!(manifest_skills.len(), 35);
+        assert_eq!(manifest_skills.len(), 39);
         for skill in &manifest_skills {
             assert!(
                 prompt.contains(&format!("`{}`", skill.id)),
@@ -14739,7 +14739,7 @@ data: [DONE]
     #[test]
     fn six_textbook_skills_pass_outbound_nested_value_without_collapsing() {
         let entries = builtin_skill_entries();
-        assert_eq!(entries.len(), 35, "expected all 35 public builtin skills");
+        assert_eq!(entries.len(), 39, "expected all 39 public builtin skills");
         for entry in &entries {
             let skill_id = entry.id.as_str();
             let res = execute_skill_read(None, &json!({ "skill_id": skill_id }));
