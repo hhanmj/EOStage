@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -134,16 +134,34 @@ export function InsarInvariantBadges({
 }: InsarInvariantBadgesProps) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const lastAuditRef = useRef<InsarTsAuditInvariantsResponse | null>(null);
+  const hadFailFlagRef = useRef(false);
 
-  // Auto-expand details whenever an on-demand physical audit completes.
+  // Auto-expand once whenever a new audit result arrives so users can still collapse Hide Details afterwards.
   useEffect(() => {
-    if (auditResult !== null || workspaceSummary !== null) {
+    if (auditResult !== null && auditResult !== lastAuditRef.current) {
+      lastAuditRef.current = auditResult;
+      setExpanded(true);
+    } else if (auditResult === null) {
+      lastAuditRef.current = null;
+    }
+  }, [auditResult]);
+
+  useEffect(() => {
+    const hasFail = flags.some((f) => f.severity === "fail");
+    if (hasFail && !hadFailFlagRef.current) {
       setExpanded(true);
     }
-  }, [auditResult, workspaceSummary]);
+    hadFailFlagRef.current = hasFail;
+  }, [flags]);
 
   const hasActionable = flags.some((f) => f.severity === "fail" || f.severity === "warn");
-  const showDetails = expanded || (auditResult !== null && auditResult.fail_count > 0);
+  const showDetails = expanded;
+  const auditClean =
+    auditResult !== null &&
+    auditResult.fail_count === 0 &&
+    auditResult.warn_count === 0 &&
+    flags.length === 0;
 
   const severityLabel = (sev: InsarTsInvariantSeverity | InsarTsAuditStatus) => {
     if (sev === "fail") return t("panels.hyp3.tsInvariantSeverityFail");
@@ -181,13 +199,31 @@ export function InsarInvariantBadges({
           </span>
 
           {flags.length === 0 ? (
-            <span
-              data-testid="insar-invariant-all-clean"
-              className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-success-text/30 bg-sp-success-bg px-2 py-0.5 text-xs font-medium text-sp-success-text"
-            >
-              <CheckCircle2 className="h-3 w-3 shrink-0" />
-              {t("panels.hyp3.tsInvariantAllClean")}
-            </span>
+            auditError ? (
+              <span
+                data-testid="insar-invariant-unavailable"
+                className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-danger-strong/40 bg-sp-danger-bg px-2 py-0.5 text-xs font-medium text-sp-danger-text"
+              >
+                <XCircle className="h-3 w-3 shrink-0" />
+                {t("panels.hyp3.tsInvariantUnavailable")}
+              </span>
+            ) : auditClean ? (
+              <span
+                data-testid="insar-invariant-all-clean"
+                className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-success-text/30 bg-sp-success-bg px-2 py-0.5 text-xs font-medium text-sp-success-text"
+              >
+                <CheckCircle2 className="h-3 w-3 shrink-0" />
+                {t("panels.hyp3.tsInvariantAllClean")}
+              </span>
+            ) : (
+              <span
+                data-testid="insar-invariant-unchecked"
+                className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text-muted"
+              >
+                <Info className="h-3 w-3 shrink-0" />
+                {t("panels.hyp3.tsInvariantUnchecked")}
+              </span>
+            )
           ) : (
             flags.map((flag, idx) => {
               const labelMeta = INVARIANT_LABEL_KEYS[flag.code];

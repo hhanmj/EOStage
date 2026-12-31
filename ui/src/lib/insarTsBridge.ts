@@ -269,15 +269,21 @@ export function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-/** Normalizes YYYYMMDD or YYYY-MM-DD strings into strict 8-digit YYYYMMDD, or null if invalid. */
+/** Normalizes strict YYYYMMDD or YYYY-MM-DD strings into 8-digit YYYYMMDD (years 1900..=2100). */
 export function normalizeYyyyMmDd(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
-  const digits = raw.replace(/[^0-9]/g, "");
-  if (digits.length !== 8) return null;
+  const trimmed = raw.trim();
+  let digits: string | null = null;
+  if (/^\d{8}$/.test(trimmed)) {
+    digits = trimmed;
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    digits = trimmed.replace(/-/g, "");
+  }
+  if (!digits) return null;
   const y = Number.parseInt(digits.slice(0, 4), 10);
   const m = Number.parseInt(digits.slice(4, 6), 10);
   const d = Number.parseInt(digits.slice(6, 8), 10);
-  if (y < 1900 || y > 2199 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  if (y < 1900 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
   const dt = new Date(Date.UTC(y, m - 1, d));
   if (
     dt.getUTCFullYear() !== y ||
@@ -289,14 +295,26 @@ export function normalizeYyyyMmDd(raw: string | null | undefined): string | null
   return digits;
 }
 
+/** Extracts the first valid YYYYMMDD Gregorian date from a comma/space-delimited Step 04 field. */
+export function extractFirstValidStepDate(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  for (const token of raw.split(/[\s,;]+/)) {
+    const normalized = normalizeYyyyMmDd(token);
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
 /**
  * Computes a clean workspace-relative MintPy directory path without allowing
- * parent traversal (`..`) or absolute escapes. Defaults to `"mintpy"`.
+ * parent traversal (`..`) or external absolute escapes.
+ * Returns `null` when `mintpyDir` lies outside `workspaceDir` (never silently
+ * substituting `"mintpy"`).
  */
 export function resolveMintpyRelDir(
   workspaceDir: string,
   mintpyDir?: string | null,
-): string {
+): string | null {
   const cleanWs = workspaceDir.replace(/\\/g, "/").replace(/\/+$/, "");
   const rawMintpy = (mintpyDir ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
   if (!rawMintpy) return "mintpy";
@@ -307,16 +325,79 @@ export function resolveMintpyRelDir(
   }
   if (cleanWs && rawMintpy.startsWith(`${cleanWs}/`)) {
     rel = rawMintpy.slice(cleanWs.length + 1);
-  }
-  // Reject absolute paths that do not live inside workspaceDir
-  if (rel.startsWith("/") || /^[A-Za-z]:\//.test(rel)) {
-    return "mintpy";
+  } else if (rawMintpy.startsWith("/") || /^[A-Za-z]:\//.test(rawMintpy)) {
+    // External absolute path outside workspaceDir: fail closed!
+    return null;
   }
   const parts = rel.split("/").filter((seg) => seg.length > 0 && seg !== ".");
-  if (parts.length === 0 || parts.some((seg) => seg === "..")) {
-    return "mintpy";
+  if (parts.length === 0) return "mintpy";
+  if (parts.some((seg) => seg === "..")) {
+    return null;
   }
   return parts.join("/");
+}
+
+/**
+ * Resolves the `(workspace_dir, mintpy_rel_dir)` pair for co-sourced IPC calls.
+ * When `pipelineWs` resides inside a registered V2 workspace `root_dir`, anchors
+ * `workspace_dir` to that root and computes the nested `mintpy_rel_dir`.
+ * Returns `null` if the target MintPy directory escapes the resolved workspace root.
+ */
+export function resolveAuthorizedTsTarget(
+  pipelineWs: string,
+  mintpyDir?: string | null,
+  registeredWorkspaceRoots?: readonly string[],
+): { workspace_dir: string; mintpy_rel_dir: string } | null {
+  const cleanPipeline = pipelineWs.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!cleanPipeline) return null;
+
+  const effectiveMintpy = (mintpyDir ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "") || `${cleanPipeline}/mintpy`;
+
+  if (registeredWorkspaceRoots && registeredWorkspaceRoots.length > 0) {
+    let bestRoot: string | null = null;
+    for (const rawRoot of registeredWorkspaceRoots) {
+      const cleanRoot = rawRoot.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+      if (!cleanRoot) continue;
+      if (cleanPipeline === cleanRoot || cleanPipeline.startsWith(`${cleanRoot}/`)) {
+        if (!bestRoot || cleanRoot.length > bestRoot.length) {
+          bestRoot = cleanRoot;
+        }
+      }
+    }
+    if (bestRoot) {
+      const rel = resolveMintpyRelDir(bestRoot, effectiveMintpy);
+      if (!rel) return null;
+      return { workspace_dir: bestRoot, mintpy_rel_dir: rel };
+    }
+  }
+
+  const rel = resolveMintpyRelDir(cleanPipeline, mintpyDir);
+  if (!rel) return null;
+  return { workspace_dir: pipelineWs.trim(), mintpy_rel_dir: rel };
+}
+
+/** Extracts readable diagnostic text from strings, Errors, or structured Tauri ShellErrors. */
+export function extractShellErrorText(err: unknown, fallback = "Operation failed"): string {
+  if (typeof err === "string" && err.trim()) return err.trim();
+  if (err instanceof Error && err.message.trim()) return err.message.trim();
+  if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    const context = typeof rec.context === "string" && rec.context.trim() ? rec.context.trim() : null;
+    const message = typeof rec.message === "string" && rec.message.trim() ? rec.message.trim() : null;
+    const error = typeof rec.error === "string" && rec.error.trim() ? rec.error.trim() : null;
+    const code = typeof rec.code === "string" && rec.code.trim() ? rec.code.trim() : null;
+    if (context) return context;
+    if (message) return code && !message.includes(code) ? `${code}: ${message}` : message;
+    if (error) return code && !error.includes(code) ? `${code}: ${error}` : error;
+    if (code) return code;
+  }
+  return fallback;
+}
+
+/** Returns true when an error indicates INV-BOUNDS-007 workspace authorization rejection. */
+export function isBoundsAuthError(err: unknown): boolean {
+  const text = extractShellErrorText(err, "");
+  return text.includes("INV-BOUNDS-007");
 }
 
 function normalizeStatus(raw: unknown): InsarTsQueryStatus {
@@ -340,7 +421,8 @@ function normalizeAliasingRisk(raw: unknown): InsarTsAliasingRisk {
 /**
  * Builds the exact IPC payload expected by Rust `insar_ts_query_point`
  * (`InsarTsQueryPointIpcRequest` with `#[serde(flatten)]` + `deny_unknown_fields`).
- * Omits undefined optional keys and strictly preserves finite `0` / `0.0`.
+ * Enforces mutual exclusivity between complete `(lat, lon)` and complete `(row, col)`
+ * pairs, omits undefined optional keys, and strictly preserves finite `0` / `0.0`.
  */
 export function buildQueryPointPayload(
   request: InsarTsQueryPointRequest,
@@ -352,15 +434,17 @@ export function buildQueryPointPayload(
   if (typeof request.conda_env_path === "string" && request.conda_env_path.trim().length > 0) {
     payload.conda_env_path = request.conda_env_path.trim();
   }
-  if (isFiniteNumber(request.lat)) payload.lat = request.lat;
-  if (isFiniteNumber(request.lon)) payload.lon = request.lon;
-  if (isFiniteNumber(request.row)) payload.row = Math.trunc(request.row);
-  if (isFiniteNumber(request.col)) payload.col = Math.trunc(request.col);
+  const hasLatLon = isFiniteNumber(request.lat) && isFiniteNumber(request.lon);
+  const hasRowCol = isFiniteNumber(request.row) && isFiniteNumber(request.col);
+  if (hasLatLon) {
+    payload.lat = request.lat;
+    payload.lon = request.lon;
+  } else if (hasRowCol) {
+    payload.row = Math.trunc(request.row as number);
+    payload.col = Math.trunc(request.col as number);
+  }
   if (request.fit_model) payload.fit_model = request.fit_model;
-  if (request.fit_model === "linear_step") {
-    const normalizedStep = normalizeYyyyMmDd(request.step_date);
-    if (normalizedStep) payload.step_date = normalizedStep;
-  } else if (request.step_date !== undefined) {
+  if (request.step_date !== undefined) {
     const normalizedStep = normalizeYyyyMmDd(request.step_date);
     if (normalizedStep) payload.step_date = normalizedStep;
   }
@@ -556,10 +640,26 @@ export function buildProfilePathSegments(
   return segments.join(" ");
 }
 
+/** Escapes a string CSV cell with RFC-4180 quoting and spreadsheet formula-prefix neutralization. */
+export function escapeCsvStringCell(raw: string): string {
+  const needsFormulaGuard = /^[=+\-@\t\r]/.test(raw);
+  const safe = needsFormulaGuard ? `'${raw}` : raw;
+  if (/[",\r\n]/.test(safe) || needsFormulaGuard) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+/** Sanitizes the optional epoch date for safe CSV download filenames. */
+export function sanitizeProfileCsvFilename(epochDate?: string | null): string {
+  const clean = normalizeYyyyMmDd(epochDate);
+  return `eostage_profile_${clean ?? "latest"}.csv`;
+}
+
 /**
  * Formats spatial profile samples as RFC-4180-safe CSV.
- * Preserves finite `0` / `0.000` verbatim and outputs empty cells for masked
- * or non-finite values.
+ * Preserves finite `0` / `0.000` verbatim, emits empty cells for masked or
+ * non-finite values, and neutralizes spreadsheet formula prefixes on text cells.
  */
 export function formatProfileSamplesCsv(profile: InsarTsQueryProfileResponse): string {
   const header = [
@@ -599,11 +699,68 @@ export function formatProfileSamplesCsv(profile: InsarTsQueryProfileResponse): s
       fmt(s.temporal_coherence, 4, s.valid),
       fmt(s.dem_height_m, 2, s.valid),
       fmt(s.adjacent_gradient_mm_per_px, 3, s.valid),
-      s.aliasing_risk,
+      escapeCsvStringCell(String(s.aliasing_risk ?? "none")),
     ].join(","),
   );
 
   return [header, ...rows].join("\n");
+}
+
+/**
+ * Formats a point displacement time-series response as an RFC-4180-safe CSV
+ * with exact fit-model and physical provenance headers (never mislabeling
+ * `linear_step` as `linear` or fabricating missing `fitted_mm` values).
+ */
+export function formatPointSeriesCsv(params: {
+  row?: number | null;
+  col?: number | null;
+  lat?: number | null;
+  lon?: number | null;
+  fitModel: string;
+  stepDate?: string | null;
+  losSign?: string | null;
+  wavelengthM?: number | null;
+  orbitDirection?: string | null;
+  compareReferenceApplied?: boolean;
+  dates: readonly string[];
+  rawMm?: readonly number[];
+  correctedMm: readonly number[];
+  fittedMm?: readonly number[];
+  residualMm?: readonly number[];
+}): string {
+  const metaParts = [
+    `fit_model=${params.fitModel}`,
+    params.stepDate ? `step_date=${normalizeYyyyMmDd(params.stepDate) ?? params.stepDate}` : null,
+    params.losSign ? `los_sign=${params.losSign}` : null,
+    isFiniteNumber(params.wavelengthM) ? `wavelength_m=${params.wavelengthM}` : null,
+    params.orbitDirection ? `orbit_direction=${params.orbitDirection}` : null,
+    `compare_reference_applied=${params.compareReferenceApplied === true ? "true" : "false"}`,
+    isFiniteNumber(params.row) ? `row=${params.row}` : null,
+    isFiniteNumber(params.col) ? `col=${params.col}` : null,
+    isFiniteNumber(params.lat) ? `lat=${params.lat.toFixed(6)}` : null,
+    isFiniteNumber(params.lon) ? `lon=${params.lon.toFixed(6)}` : null,
+  ].filter((x): x is string => x !== null);
+  const metaLine = `# EOStage InSAR Point Time Series (${metaParts.join(", ")})`;
+  const header = "date,raw_mm,corrected_mm,fitted_mm,residual_mm";
+  const fmtOpt = (v: number | undefined): string => (isFiniteNumber(v) ? v.toFixed(3) : "");
+  const rows = params.dates.map((d, i) => {
+    const hasFit = params.fittedMm && params.fittedMm.length === params.dates.length;
+    const fitVal = hasFit ? params.fittedMm?.[i] : undefined;
+    const resVal =
+      params.residualMm && params.residualMm.length === params.dates.length
+        ? params.residualMm[i]
+        : hasFit && isFiniteNumber(params.correctedMm[i]) && isFiniteNumber(fitVal)
+          ? params.correctedMm[i] - fitVal
+          : undefined;
+    return [
+      escapeCsvStringCell(d),
+      fmtOpt(params.rawMm?.[i]),
+      fmtOpt(params.correctedMm[i]),
+      fmtOpt(fitVal),
+      fmtOpt(resVal),
+    ].join(",");
+  });
+  return [metaLine, header, ...rows].join("\n");
 }
 
 async function checkTauriDesktopHost(): Promise<boolean> {

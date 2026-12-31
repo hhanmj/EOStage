@@ -866,3 +866,217 @@ test("InsarTimeSeriesDrawer Profile Transect tab queries backend, breaks NaN SVG
   assert.ok(view.getByTestId("insar-audit-check-INV-SIGN-001"));
   assert.ok(view.getByTestId("insar-audit-check-INV-REF-004"));
 });
+
+test("InsarTimeSeriesDrawer enforces unknown los_sign warning, empty fitted_mm honesty, and collapsible fail audit", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+
+  // Unknown los_sign + explicit empty fitted_mm from backend -> never fabricate trend or default sign.
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <InsarTimeSeriesDrawer
+        pixelData={{
+          status: "ok",
+          row: 1,
+          col: 2,
+          lat: 39.9,
+          lon: 116.4,
+          los_sign: "ambiguous_custom",
+          dates: ["20240101", "20240701", "20250101"],
+          corrected_mm: [0, -10, -20],
+          fitted_mm: [],
+          fit_rms_mm: null,
+          velocity_mm_yr: null,
+          fitted_velocity_mm_yr: null,
+          invariant_flags: [],
+        }}
+        referencePixel={null}
+        onSetReferencePixel={() => {}}
+        onResetReferencePixel={() => {}}
+        workspaceDir="/tmp/ws"
+      />
+    </I18nProvider>,
+  );
+
+  assert.equal(view.getByTestId("insar-ts-los-sign").getAttribute("data-los-sign-known"), "false");
+  assert.match(view.getByTestId("insar-ts-los-sign").textContent ?? "", /ambiguous_custom/);
+  assert.ok(view.queryByTestId("insar-ts-drawer-trend") === null);
+  assert.match(view.getByTestId("insar-ts-drawer-rms").textContent ?? "", /^--$/);
+  // Before audit runs, status badge must be Unchecked (not All checks clean).
+  assert.ok(view.getByTestId("insar-invariant-unchecked"));
+  assert.ok(view.queryByTestId("insar-invariant-all-clean") === null);
+
+  // Failed audit shows Unavailable badge and readable ShellError text (no [object Object]).
+  setInsarTsTestAdapterForTests({
+    auditInvariants: async () => {
+      throw { code: "INSAR_TS_ERROR", context: "INV-BOUNDS-007: unauthorized workspace" };
+    },
+    workspaceSummary: async () => {
+      throw { code: "INSAR_TS_ERROR", context: "INV-BOUNDS-007: unauthorized workspace" };
+    },
+  });
+  fireEvent.click(view.getByTestId("insar-ts-run-audit-btn"));
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-invariant-unavailable"));
+    assert.match(
+      view.getByTestId("insar-ts-audit-error").textContent ?? "",
+      /INV-BOUNDS-007: unauthorized workspace/,
+    );
+  });
+
+  // Audit with fail_count > 0 auto-expands once, and clicking Hide details collapses cleanly.
+  setInsarTsTestAdapterForTests({
+    auditInvariants: async () => ({
+      overall_status: "fail",
+      pass_count: 6,
+      info_count: 0,
+      warn_count: 0,
+      fail_count: 1,
+      checks: [
+        {
+          code: "INV-SIGN-001",
+          name: "LOS Sign",
+          status: "fail",
+          message: "Ambiguous sign convention.",
+        },
+      ],
+      invariant_flags: [],
+    }),
+    workspaceSummary: async () => ({
+      files_present: {
+        velocity_h5: true,
+        timeseries_h5: true,
+        timeseries_base_h5: false,
+        temporal_coherence_h5: true,
+        mask_h5: true,
+        geometry_h5: true,
+      },
+      grid: { n_rows: 10, n_cols: 10 },
+      sensor: { los_sign: "ambiguous_custom" },
+      temporal: { epoch_count: 3 },
+      reference_pixel: { valid: true },
+      velocity_stats_mm_yr: { valid_pixels: 80, total_pixels: 100, valid_ratio: 0.8 },
+      temporal_coherence_stats: { p50: 0.9 },
+      invariant_flags: [],
+    }),
+  });
+  fireEvent.click(view.getByTestId("insar-ts-run-audit-btn"));
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-invariant-details-panel"));
+  });
+  fireEvent.click(view.getByTestId("insar-invariant-toggle-details-btn"));
+  assert.ok(view.queryByTestId("insar-invariant-details-panel") === null);
+});
+
+test("InsarProfileTransectPanel invalidates stale profile on edit, clears loading on cancel, and shows effective swath", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  let resolvePending!: (v: unknown) => void;
+  let callIndex = 0;
+
+  setInsarTsTestAdapterForTests({
+    queryProfile: async (req) => {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return {
+          status: "ok",
+          unit: "mm",
+          los_sign: "positive_toward_satellite",
+          swath_width_m: req.swath_width_m ?? 0,
+          effective_swath_width_m: 200,
+          total_distance_km: 2.0,
+          nyquist_gradient_mm_per_px: 13.866,
+          aliasing_warning_count: 0,
+          samples: [
+            {
+              index: 0,
+              distance_km: 0,
+              lat: 39.9,
+              lon: 116.4,
+              row: 1,
+              col: 1,
+              valid: true,
+              velocity_mm_yr: -5,
+              velocity_std_mm_yr: 0.5,
+              cumulative_disp_mm: -5,
+              temporal_coherence: 0.9,
+              dem_height_m: 50,
+              adjacent_gradient_mm_per_px: 0,
+              aliasing_risk: "none",
+            },
+            {
+              index: 1,
+              distance_km: 2.0,
+              lat: 39.92,
+              lon: 116.42,
+              row: 2,
+              col: 2,
+              valid: true,
+              velocity_mm_yr: -8,
+              velocity_std_mm_yr: 0.5,
+              cumulative_disp_mm: -8,
+              temporal_coherence: 0.9,
+              dem_height_m: 60,
+              adjacent_gradient_mm_per_px: 3,
+              aliasing_risk: "none",
+            },
+          ],
+          invariant_flags: [],
+        };
+      }
+      return await new Promise((resolve) => {
+        resolvePending = resolve;
+      });
+    },
+  });
+
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <InsarTimeSeriesDrawer
+        pixelData={null}
+        referencePixel={null}
+        onSetReferencePixel={() => {}}
+        onResetReferencePixel={() => {}}
+        workspaceDir="/tmp/ws"
+      />
+    </I18nProvider>,
+  );
+
+  fireEvent.click(view.getByTestId("insar-ts-tab-profile"));
+  fireEvent.change(view.getByTestId("insar-profile-start-lat"), { target: { value: "39.90" } });
+  fireEvent.change(view.getByTestId("insar-profile-start-lon"), { target: { value: "116.40" } });
+  fireEvent.change(view.getByTestId("insar-profile-end-lat"), { target: { value: "39.92" } });
+  fireEvent.change(view.getByTestId("insar-profile-end-lon"), { target: { value: "116.42" } });
+  fireEvent.change(view.getByTestId("insar-profile-swath-input"), { target: { value: "1000" } });
+  fireEvent.click(view.getByTestId("insar-profile-run-btn"));
+
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-profile-svg"));
+    assert.match(view.getByTestId("insar-profile-effective-swath").textContent ?? "", /200 m/);
+  });
+
+  // Editing an input invalidates stale profile immediately and disables Export CSV.
+  fireEvent.change(view.getByTestId("insar-profile-swath-input"), { target: { value: "500" } });
+  assert.ok(view.queryByTestId("insar-profile-svg") === null);
+  assert.equal((view.getByTestId("insar-profile-export-csv-btn") as HTMLButtonElement).disabled, true);
+
+  // Trigger a pending request, then click Clear -> loading resets immediately so Run is re-enabled.
+  fireEvent.click(view.getByTestId("insar-profile-run-btn"));
+  await waitFor(() => {
+    assert.equal((view.getByTestId("insar-profile-run-btn") as HTMLButtonElement).disabled, true);
+  });
+  fireEvent.click(view.getByTestId("insar-profile-clear-btn"));
+  assert.equal((view.getByTestId("insar-profile-run-btn") as HTMLButtonElement).disabled, false);
+  // Resolving stale request after Clear must not resurrect profile.
+  resolvePending?.({
+    status: "ok",
+    unit: "mm",
+    los_sign: "positive_toward_satellite",
+    swath_width_m: 500,
+    total_distance_km: 9,
+    nyquist_gradient_mm_per_px: 13.866,
+    aliasing_warning_count: 0,
+    samples: [],
+    invariant_flags: [],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(view.queryByTestId("insar-profile-svg") === null);
+});

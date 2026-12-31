@@ -23,6 +23,7 @@ import {
   type PinnedPixelSeriesInput,
 } from "@/lib/insarMintpyPlot";
 import {
+  extractShellErrorText,
   insarTsAuditInvariants,
   insarTsWorkspaceSummary,
   isFiniteNumber,
@@ -244,6 +245,8 @@ export function InsarTimeSeriesDrawer({
   const [auditLoading, setAuditLoading] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
+  const auditGenRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const pinnedPoints = controlledPinnedPoints ?? internalPinnedPoints;
   const setPinnedPoints = onChangePinnedPoints ?? setInternalPinnedPoints;
@@ -292,8 +295,18 @@ export function InsarTimeSeriesDrawer({
     return () => observer.disconnect();
   }, [activeTab, isValidPixel]);
 
-  // Reset audit output if workspace switches.
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      auditGenRef.current += 1;
+    };
+  }, []);
+
+  // Reset audit output and discard in-flight audit requests whenever workspace switches.
+  useEffect(() => {
+    auditGenRef.current += 1;
+    setAuditLoading(false);
     setAuditResult(null);
     setWorkspaceSummary(null);
     setAuditError(null);
@@ -320,45 +333,65 @@ export function InsarTimeSeriesDrawer({
     return map;
   }, [pixelData?.dates, pixelData?.raw_mm]);
 
+  const normalizedStepDate = stepDateValue.trim() ? normalizeYyyyMmDd(stepDateValue) : null;
+  const awaitingValidStepDate = fitModel === "linear_step" && !normalizedStepDate;
+  const modelMatchesResponse =
+    !pixelData?.fit_model || pixelData.fit_model === fitModel;
+
   const fittedSeries = useMemo(() => {
     if (!series) return [];
-    if (
-      !series.reReferenced &&
-      pixelData?.fitted_mm &&
-      pixelData.fitted_mm.length === series.valuesMm.length
-    ) {
+    if (series.reReferenced) return series.trendMm;
+    if (awaitingValidStepDate || !modelMatchesResponse) return [];
+    if (Array.isArray(pixelData?.fitted_mm)) {
+      // Honor explicit empty or mismatched backend fitted_mm instead of fabricating a local OLS trend.
+      if (pixelData.fitted_mm.length !== series.valuesMm.length) return [];
       return pixelData.fitted_mm;
     }
     return series.trendMm;
-  }, [pixelData?.fitted_mm, series]);
+  }, [awaitingValidStepDate, modelMatchesResponse, pixelData?.fitted_mm, series]);
+
+  const hasFittedCurve =
+    fittedSeries.length > 0 &&
+    fittedSeries.length === (series?.valuesMm.length ?? 0) &&
+    fittedSeries.every((v) => isFiniteNumber(v));
 
   const effectiveVelocity = useMemo(() => {
     if (!series) return null;
     if (series.reReferenced) return series.velocityMmYr;
+    if (awaitingValidStepDate || !modelMatchesResponse) return null;
     if (isFiniteNumber(pixelData?.fitted_velocity_mm_yr)) {
       return pixelData.fitted_velocity_mm_yr;
     }
     if (isFiniteNumber(pixelData?.velocity_mm_yr)) {
       return pixelData.velocity_mm_yr;
     }
-    return series.velocityMmYr;
-  }, [pixelData?.fitted_velocity_mm_yr, pixelData?.velocity_mm_yr, series]);
+    return hasFittedCurve ? series.velocityMmYr : null;
+  }, [
+    awaitingValidStepDate,
+    hasFittedCurve,
+    modelMatchesResponse,
+    pixelData?.fitted_velocity_mm_yr,
+    pixelData?.velocity_mm_yr,
+    series,
+  ]);
 
   const effectiveFitRms = useMemo(() => {
     if (!series) return null;
+    if (awaitingValidStepDate || !modelMatchesResponse) return null;
     if (!series.reReferenced && isFiniteNumber(pixelData?.fit_rms_mm)) {
       return pixelData.fit_rms_mm;
     }
+    if (!hasFittedCurve) return null;
     const n = series.valuesMm.length;
     if (n < 2) return null;
     let sumSq = 0;
     for (let i = 0; i < n; i += 1) {
-      const diff = series.valuesMm[i] - (fittedSeries[i] ?? series.valuesMm[i]);
+      const diff = series.valuesMm[i] - fittedSeries[i];
       sumSq += diff * diff;
     }
     const rms = Math.sqrt(sumSq / n);
     return Number.isFinite(rms) ? rms : null;
-  }, [fittedSeries, pixelData?.fit_rms_mm, series]);
+  }, [awaitingValidStepDate, fittedSeries, hasFittedCurve, modelMatchesResponse, pixelData?.fit_rms_mm, series]);
 
   const geometry = useMemo(() => {
     if (!series || series.valuesMm.length === 0) return null;
@@ -391,20 +424,20 @@ export function InsarTimeSeriesDrawer({
       label: formatNiceTickLabel(val, niceAxis.step),
     }));
     const points = series.valuesMm.map((v, i) => {
-      const fitV = isFiniteNumber(fittedSeries[i]) ? fittedSeries[i] : v;
+      const fitV = hasFittedCurve && isFiniteNumber(fittedSeries[i]) ? fittedSeries[i] : null;
       const rawV = series.reReferenced
         ? v
         : (rawByDate.get(normalizeDateKey(series.dates[i])) ?? v);
       return {
         x: mapX(i),
         y: mapY(v),
-        trendY: mapY(fitV),
+        trendY: fitV !== null ? mapY(fitV) : null,
         date: series.dates[i],
         axisLabel: formatAxisDate(series.dates[i]),
         rawMm: rawV,
         valueMm: v,
         fittedMm: fitV,
-        residualMm: v - fitV,
+        residualMm: fitV !== null ? v - fitV : null,
       };
     });
     const xByDateKey = new Map<string, number>();
@@ -431,7 +464,12 @@ export function InsarTimeSeriesDrawer({
       .filter((p) => p.pointsStr.length > 0);
 
     const polyPath = points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
-    const trendPath = points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.trendY.toFixed(1)}`).join(" ");
+    const trendPath = hasFittedCurve
+      ? points
+          .filter((p) => p.trendY !== null)
+          .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${(p.trendY as number).toFixed(1)}`)
+          .join(" ")
+      : "";
     const xLabelIndexes = new Set(
       selectTimeSeriesXAxisLabelIndexes(points, { minGapPx: 76, maxLabels: 6 }),
     );
@@ -533,8 +571,8 @@ export function InsarTimeSeriesDrawer({
       dates: geometry.points.map((p) => p.date),
       rawMm: geometry.points.map((p) => p.rawMm),
       correctedMm: geometry.points.map((p) => p.valueMm),
-      fittedMm: geometry.points.map((p) => p.fittedMm),
-      residualMm: geometry.points.map((p) => p.residualMm),
+      fittedMm: hasFittedCurve ? geometry.points.map((p) => p.fittedMm ?? Number.NaN) : [],
+      residualMm: hasFittedCurve ? geometry.points.map((p) => p.residualMm ?? Number.NaN) : [],
       lat: pixelData.lat,
       lon: pixelData.lon,
     });
@@ -548,6 +586,7 @@ export function InsarTimeSeriesDrawer({
 
   const handleRunAudit = async () => {
     if (!workspaceDir || !workspaceDir.trim()) return;
+    const gen = ++auditGenRef.current;
     setAuditLoading(true);
     setAuditError(null);
     try {
@@ -560,23 +599,43 @@ export function InsarTimeSeriesDrawer({
         insarTsAuditInvariants(req),
         insarTsWorkspaceSummary(req),
       ]);
+      if (!mountedRef.current || auditGenRef.current !== gen) return;
       setAuditResult(auditResp);
       setWorkspaceSummary(summaryResp);
     } catch (err) {
-      setAuditError(err instanceof Error ? err.message : String(err));
+      if (!mountedRef.current || auditGenRef.current !== gen) return;
+      setAuditResult(null);
+      setWorkspaceSummary(null);
+      setAuditError(extractShellErrorText(err));
     } finally {
-      setAuditLoading(false);
+      if (mountedRef.current && auditGenRef.current === gen) {
+        setAuditLoading(false);
+      }
     }
   };
 
-  const normalizedStepDate = stepDateValue.trim() ? normalizeYyyyMmDd(stepDateValue) : null;
   const stepDateInvalid =
     fitModel === "linear_step" && stepDateValue.trim().length > 0 && !normalizedStepDate;
 
+  const rawLosSign = typeof pixelData?.los_sign === "string" ? pixelData.los_sign.trim() : "";
+  const isKnownLosSign =
+    rawLosSign === "positive_toward_satellite" || rawLosSign === "positive_away_from_satellite";
   const losSignLabel =
-    pixelData?.los_sign === "positive_away_from_satellite"
-      ? t("panels.hyp3.tsLosSignAway")
-      : t("panels.hyp3.tsLosSignToward");
+    rawLosSign === "positive_toward_satellite"
+      ? t("panels.hyp3.tsLosSignToward")
+      : rawLosSign === "positive_away_from_satellite"
+        ? t("panels.hyp3.tsLosSignAway")
+        : rawLosSign.length > 0
+          ? t("panels.hyp3.tsLosSignUnknown", { value: rawLosSign })
+          : t("panels.hyp3.tsLosSignMissing");
+
+  const activeFitLegendLabel = series?.reReferenced
+    ? t("panels.hyp3.tsFitLegendLinear")
+    : fitModel === "linear_seasonal"
+      ? t("panels.hyp3.tsFitLegendSeasonal")
+      : fitModel === "linear_step"
+        ? t("panels.hyp3.tsFitLegendStep")
+        : t("panels.hyp3.tsFitLegendLinear");
 
   return (
     <section
@@ -641,7 +700,13 @@ export function InsarTimeSeriesDrawer({
               )}
               <span
                 data-testid="insar-ts-los-sign"
-                className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text-secondary"
+                data-los-sign-known={isKnownLosSign ? "true" : "false"}
+                className={cn(
+                  "rounded-sp-sm border px-2 py-0.5 text-xs font-medium",
+                  isKnownLosSign
+                    ? "border-sp-line bg-sp-surface text-sp-text-secondary"
+                    : "border-sp-danger-strong/40 bg-sp-danger-bg text-sp-danger-text",
+                )}
               >
                 {losSignLabel}
               </span>
@@ -773,11 +838,15 @@ export function InsarTimeSeriesDrawer({
               className="eo-settings-input h-7 w-32 px-2 font-mono text-xs tabular-nums"
             />
           </label>
-          {stepDateInvalid && (
+          {stepDateInvalid ? (
             <span data-testid="insar-fit-step-date-error" className="text-sp-danger-text">
               {t("panels.hyp3.tsStepDateInvalid")}
             </span>
-          )}
+          ) : awaitingValidStepDate ? (
+            <span data-testid="insar-fit-step-date-prompt" className="text-sp-text-muted">
+              {t("panels.hyp3.tsStepDatePrompt")}
+            </span>
+          ) : null}
         </div>
       )}
 
@@ -836,7 +905,10 @@ export function InsarTimeSeriesDrawer({
                     </span>
                   </div>
 
-                  {isFiniteNumber(pixelData.seasonal_amplitude_mm) && (
+                  {!series.reReferenced &&
+                    !awaitingValidStepDate &&
+                    modelMatchesResponse &&
+                    isFiniteNumber(pixelData.seasonal_amplitude_mm) && (
                     <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
                       <span className="text-xs text-sp-text-muted">
                         {t("panels.hyp3.tsSeasonalAmpLabel")}
@@ -850,7 +922,10 @@ export function InsarTimeSeriesDrawer({
                     </div>
                   )}
 
-                  {isFiniteNumber(pixelData.step_offset_mm) && (
+                  {!series.reReferenced &&
+                    !awaitingValidStepDate &&
+                    modelMatchesResponse &&
+                    isFiniteNumber(pixelData.step_offset_mm) && (
                     <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
                       <span className="text-xs text-sp-text-muted">
                         {t("panels.hyp3.tsStepOffsetLabel")}
@@ -989,20 +1064,22 @@ export function InsarTimeSeriesDrawer({
                             </svg>
                             <span>{t("panels.hyp3.tsDrawerLegendObserved")}</span>
                           </span>
-                          <span className="inline-flex items-center gap-1.5">
-                            <svg className="h-3 w-5 shrink-0" viewBox="0 0 20 12" aria-hidden="true">
-                              <line
-                                x1={1}
-                                y1={6}
-                                x2={19}
-                                y2={6}
-                                stroke={MINTPY_PLOT_COLORS.fittedStroke}
-                                strokeDasharray="4,3"
-                                strokeWidth={1.75}
-                              />
-                            </svg>
-                            <span>{t("panels.hyp3.tsDrawerLegendTrend")}</span>
-                          </span>
+                          {hasFittedCurve && (
+                            <span className="inline-flex items-center gap-1.5">
+                              <svg className="h-3 w-5 shrink-0" viewBox="0 0 20 12" aria-hidden="true">
+                                <line
+                                  x1={1}
+                                  y1={6}
+                                  x2={19}
+                                  y2={6}
+                                  stroke={MINTPY_PLOT_COLORS.fittedStroke}
+                                  strokeDasharray="4,3"
+                                  strokeWidth={1.75}
+                                />
+                              </svg>
+                              <span>{activeFitLegendLabel}</span>
+                            </span>
+                          )}
                         </div>
                         {pinnedPoints.length > 0 && (
                           <div className="flex flex-wrap items-center gap-1">
@@ -1083,14 +1160,16 @@ export function InsarTimeSeriesDrawer({
                           />
                         ))}
 
-                        <path
-                          data-testid="insar-ts-drawer-trend"
-                          d={geometry.trendPath}
-                          fill="none"
-                          stroke={MINTPY_PLOT_COLORS.fittedStroke}
-                          strokeDasharray="4,3"
-                          strokeWidth={1.75}
-                        />
+                        {geometry.trendPath && (
+                          <path
+                            data-testid="insar-ts-drawer-trend"
+                            d={geometry.trendPath}
+                            fill="none"
+                            stroke={MINTPY_PLOT_COLORS.fittedStroke}
+                            strokeDasharray="4,3"
+                            strokeWidth={1.75}
+                          />
+                        )}
                         <path
                           data-testid="insar-ts-drawer-line"
                           d={geometry.polyPath}
@@ -1186,10 +1265,10 @@ export function InsarTimeSeriesDrawer({
                                   {pt.valueMm.toFixed(2)}
                                 </td>
                                 <td className="px-3 py-1 text-right text-sp-text-muted">
-                                  {pt.fittedMm.toFixed(2)}
+                                  {pt.fittedMm !== null ? pt.fittedMm.toFixed(2) : "--"}
                                 </td>
                                 <td className="px-3 py-1 text-right text-sp-text-secondary">
-                                  {pt.residualMm.toFixed(2)}
+                                  {pt.residualMm !== null ? pt.residualMm.toFixed(2) : "--"}
                                 </td>
                               </tr>
                             ))}

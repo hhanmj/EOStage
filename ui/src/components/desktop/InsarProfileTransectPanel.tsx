@@ -20,10 +20,12 @@ import {
   INSAR_TS_MAX_PROFILE_SWATH_M,
   INSAR_TS_MIN_PROFILE_SAMPLES,
   buildProfilePathSegments,
+  extractShellErrorText,
   formatProfileSamplesCsv,
   insarTsQueryProfile,
   isFiniteNumber,
   normalizeYyyyMmDd,
+  sanitizeProfileCsvFilename,
   type InsarTsInvariantFlag,
   type InsarTsProfileSample,
   type InsarTsQueryProfileResponse,
@@ -106,18 +108,90 @@ export function InsarProfileTransectPanel({
   const [showDem, setShowDem] = useState(true);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [profile, setProfile] = useState<InsarTsQueryProfileResponse | null>(null);
+  const [storedProfile, setStoredProfile] = useState<{
+    data: InsarTsQueryProfileResponse;
+    key: string;
+  } | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [chartWidth, setChartWidth] = useState<number>(DEFAULT_CHART_W);
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const requestGenRef = useRef(0);
+  const lastCommittedStartRef = useRef<{ lat: number; lon: number } | null>(startPoint);
+  const lastCommittedEndRef = useRef<{ lat: number; lon: number } | null>(endPoint);
+  const mountedRef = useRef(true);
 
-  // Sync external map-picked endpoints into input fields without overwriting manual edits when unchanged.
+  const currentRequestKey = useMemo(
+    () =>
+      [
+        workspaceDir ?? "",
+        mintpyRelDir || "mintpy",
+        startLatText.trim(),
+        startLonText.trim(),
+        endLatText.trim(),
+        endLonText.trim(),
+        String(nSamples),
+        String(swathWidthM),
+        epochDateText.trim(),
+      ].join("|"),
+    [
+      endLatText,
+      endLonText,
+      epochDateText,
+      mintpyRelDir,
+      nSamples,
+      startLatText,
+      startLonText,
+      swathWidthM,
+      workspaceDir,
+    ],
+  );
+
+  // Strict fingerprint binding: editing any parameter immediately invalidates stale profile & CSV export.
+  const profile =
+    storedProfile && storedProfile.key === currentRequestKey ? storedProfile.data : null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestGenRef.current += 1;
+    };
+  }, []);
+
+  // Reset in-flight state, loading flag, and stale profile whenever workspace changes.
+  useEffect(() => {
+    requestGenRef.current += 1;
+    setLoading(false);
+    setErrorMsg(null);
+    setStoredProfile(null);
+    setHoverIdx(null);
+    onInvariantFlagsChange?.([]);
+    onProfileResult?.(null);
+  }, [mintpyRelDir, onInvariantFlagsChange, onProfileResult, workspaceDir]);
+
+  // Clear parent invariant flags whenever inputs diverge from the stored profile key.
+  useEffect(() => {
+    if (storedProfile && storedProfile.key !== currentRequestKey) {
+      onInvariantFlagsChange?.([]);
+      onProfileResult?.(null);
+    }
+  }, [currentRequestKey, onInvariantFlagsChange, onProfileResult, storedProfile]);
+
+  // Sync external map-picked endpoints only when they actually change from what was committed.
   useEffect(() => {
     if (startPoint && isFiniteNumber(startPoint.lat) && isFiniteNumber(startPoint.lon)) {
-      setStartLatText(startPoint.lat.toFixed(5));
-      setStartLonText(startPoint.lon.toFixed(5));
-    } else if (startPoint === null && onChangeStartPoint) {
+      const prev = lastCommittedStartRef.current;
+      if (
+        !prev ||
+        Math.abs(prev.lat - startPoint.lat) > 1e-9 ||
+        Math.abs(prev.lon - startPoint.lon) > 1e-9
+      ) {
+        lastCommittedStartRef.current = startPoint;
+        setStartLatText(startPoint.lat.toFixed(5));
+        setStartLonText(startPoint.lon.toFixed(5));
+      }
+    } else if (startPoint === null && lastCommittedStartRef.current !== null && onChangeStartPoint) {
+      lastCommittedStartRef.current = null;
       setStartLatText("");
       setStartLonText("");
     }
@@ -125,9 +199,18 @@ export function InsarProfileTransectPanel({
 
   useEffect(() => {
     if (endPoint && isFiniteNumber(endPoint.lat) && isFiniteNumber(endPoint.lon)) {
-      setEndLatText(endPoint.lat.toFixed(5));
-      setEndLonText(endPoint.lon.toFixed(5));
-    } else if (endPoint === null && onChangeEndPoint) {
+      const prev = lastCommittedEndRef.current;
+      if (
+        !prev ||
+        Math.abs(prev.lat - endPoint.lat) > 1e-9 ||
+        Math.abs(prev.lon - endPoint.lon) > 1e-9
+      ) {
+        lastCommittedEndRef.current = endPoint;
+        setEndLatText(endPoint.lat.toFixed(5));
+        setEndLonText(endPoint.lon.toFixed(5));
+      }
+    } else if (endPoint === null && lastCommittedEndRef.current !== null && onChangeEndPoint) {
+      lastCommittedEndRef.current = null;
       setEndLatText("");
       setEndLonText("");
     }
@@ -156,7 +239,9 @@ export function InsarProfileTransectPanel({
     const lat = parseFiniteCoord(latStr, -90, 90);
     const lon = parseFiniteCoord(lonStr, -180, 180);
     if (lat !== null && lon !== null) {
-      onChangeStartPoint?.({ lat, lon });
+      const next = { lat, lon };
+      lastCommittedStartRef.current = next;
+      onChangeStartPoint?.(next);
     }
   };
 
@@ -164,7 +249,9 @@ export function InsarProfileTransectPanel({
     const lat = parseFiniteCoord(latStr, -90, 90);
     const lon = parseFiniteCoord(lonStr, -180, 180);
     if (lat !== null && lon !== null) {
-      onChangeEndPoint?.({ lat, lon });
+      const next = { lat, lon };
+      lastCommittedEndRef.current = next;
+      onChangeEndPoint?.(next);
     }
   };
 
@@ -183,13 +270,16 @@ export function InsarProfileTransectPanel({
 
   const handleClear = () => {
     requestGenRef.current += 1;
+    lastCommittedStartRef.current = null;
+    lastCommittedEndRef.current = null;
+    setLoading(false);
     setStartLatText("");
     setStartLonText("");
     setEndLatText("");
     setEndLonText("");
     setEpochDateText("");
     setErrorMsg(null);
-    setProfile(null);
+    setStoredProfile(null);
     setHoverIdx(null);
     onChangeStartPoint?.(null);
     onChangeEndPoint?.(null);
@@ -201,6 +291,9 @@ export function InsarProfileTransectPanel({
   const handleRunProfile = async () => {
     setErrorMsg(null);
     if (!workspaceDir || !workspaceDir.trim()) {
+      setStoredProfile(null);
+      onInvariantFlagsChange?.([]);
+      onProfileResult?.(null);
       setErrorMsg(t("panels.hyp3.tsProfileRequiresWorkspace"));
       return;
     }
@@ -215,20 +308,29 @@ export function InsarProfileTransectPanel({
       eLon === null ||
       (Math.abs(sLat - eLat) < 1e-12 && Math.abs(sLon - eLon) < 1e-12)
     ) {
+      setStoredProfile(null);
+      onInvariantFlagsChange?.([]);
+      onProfileResult?.(null);
       setErrorMsg(t("panels.hyp3.tsProfileInvalidCoords"));
       return;
     }
     const trimmedEpoch = epochDateText.trim();
     const normalizedEpoch = trimmedEpoch ? normalizeYyyyMmDd(trimmedEpoch) : null;
     if (trimmedEpoch && !normalizedEpoch) {
+      setStoredProfile(null);
+      onInvariantFlagsChange?.([]);
+      onProfileResult?.(null);
       setErrorMsg(t("panels.hyp3.tsStepDateInvalid"));
       return;
     }
 
+    lastCommittedStartRef.current = { lat: sLat, lon: sLon };
+    lastCommittedEndRef.current = { lat: eLat, lon: eLon };
     onChangeStartPoint?.({ lat: sLat, lon: sLon });
     onChangeEndPoint?.({ lat: eLat, lon: eLon });
     onRequestPickEndpoint?.(null);
 
+    const requestKey = currentRequestKey;
     const reqId = (requestGenRef.current += 1);
     setLoading(true);
     try {
@@ -244,17 +346,21 @@ export function InsarProfileTransectPanel({
         swath_width_m: swathWidthM,
         ...(normalizedEpoch ? { epoch_date: normalizedEpoch } : {}),
       });
-      if (requestGenRef.current !== reqId) return;
-      setProfile(resp);
+      if (!mountedRef.current || requestGenRef.current !== reqId) return;
+      setStoredProfile({ data: resp, key: requestKey });
       setHoverIdx(null);
       onInvariantFlagsChange?.(resp.invariant_flags);
       onProfileResult?.(resp);
     } catch (err) {
-      if (requestGenRef.current !== reqId) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      if (!mountedRef.current || requestGenRef.current !== reqId) return;
+      setStoredProfile(null);
+      setHoverIdx(null);
+      onInvariantFlagsChange?.([]);
+      onProfileResult?.(null);
+      const msg = extractShellErrorText(err);
       setErrorMsg(t("panels.hyp3.tsProfileErrorPrefix", { message: msg }));
     } finally {
-      if (requestGenRef.current === reqId) {
+      if (mountedRef.current && requestGenRef.current === reqId) {
         setLoading(false);
       }
     }
@@ -263,7 +369,7 @@ export function InsarProfileTransectPanel({
   const handleExportCsv = () => {
     if (!profile || profile.samples.length === 0) return;
     const csv = formatProfileSamplesCsv(profile);
-    const filename = `eostage_profile_${profile.epoch_date ?? "latest"}.csv`;
+    const filename = sanitizeProfileCsvFilename(profile.epoch_date);
     if (onExportCsvOverride) {
       onExportCsvOverride(csv, filename);
       emitTopToast({ tone: "success", text: t("panels.hyp3.tsProfileExportCsvDone") });
@@ -416,9 +522,9 @@ export function InsarProfileTransectPanel({
                     onRequestPickEndpoint(pickingEndpoint === "start" ? null : "start")
                   }
                   className={cn(
-                    "inline-flex items-center gap-0.5 text-xs font-medium cursor-pointer",
+                    "inline-flex items-center gap-0.5 rounded-sp-sm px-1.5 py-0.5 text-xs font-medium cursor-pointer",
                     pickingEndpoint === "start"
-                      ? "text-sp-accent underline"
+                      ? "border border-sp-accent bg-sp-surface text-sp-text underline"
                       : "text-sp-text-muted hover:text-sp-text",
                   )}
                 >
@@ -439,10 +545,8 @@ export function InsarProfileTransectPanel({
                 aria-label={`${t("panels.hyp3.tsProfileStartLabel")} ${t("panels.hyp3.tsProfileLatPlaceholder")}`}
                 placeholder={t("panels.hyp3.tsProfileLatPlaceholder")}
                 value={startLatText}
-                onChange={(e) => {
-                  setStartLatText(e.target.value);
-                  commitStart(e.target.value, startLonText);
-                }}
+                onChange={(e) => setStartLatText(e.target.value)}
+                onBlur={() => commitStart(startLatText, startLonText)}
                 className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
               />
               <input
@@ -452,10 +556,8 @@ export function InsarProfileTransectPanel({
                 aria-label={`${t("panels.hyp3.tsProfileStartLabel")} ${t("panels.hyp3.tsProfileLonPlaceholder")}`}
                 placeholder={t("panels.hyp3.tsProfileLonPlaceholder")}
                 value={startLonText}
-                onChange={(e) => {
-                  setStartLonText(e.target.value);
-                  commitStart(startLatText, e.target.value);
-                }}
+                onChange={(e) => setStartLonText(e.target.value)}
+                onBlur={() => commitStart(startLatText, startLonText)}
                 className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
               />
             </div>
@@ -475,9 +577,9 @@ export function InsarProfileTransectPanel({
                     onRequestPickEndpoint(pickingEndpoint === "end" ? null : "end")
                   }
                   className={cn(
-                    "inline-flex items-center gap-0.5 text-xs font-medium cursor-pointer",
+                    "inline-flex items-center gap-0.5 rounded-sp-sm px-1.5 py-0.5 text-xs font-medium cursor-pointer",
                     pickingEndpoint === "end"
-                      ? "text-sp-accent underline"
+                      ? "border border-sp-accent bg-sp-surface text-sp-text underline"
                       : "text-sp-text-muted hover:text-sp-text",
                   )}
                 >
@@ -498,10 +600,8 @@ export function InsarProfileTransectPanel({
                 aria-label={`${t("panels.hyp3.tsProfileEndLabel")} ${t("panels.hyp3.tsProfileLatPlaceholder")}`}
                 placeholder={t("panels.hyp3.tsProfileLatPlaceholder")}
                 value={endLatText}
-                onChange={(e) => {
-                  setEndLatText(e.target.value);
-                  commitEnd(e.target.value, endLonText);
-                }}
+                onChange={(e) => setEndLatText(e.target.value)}
+                onBlur={() => commitEnd(endLatText, endLonText)}
                 className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
               />
               <input
@@ -511,10 +611,8 @@ export function InsarProfileTransectPanel({
                 aria-label={`${t("panels.hyp3.tsProfileEndLabel")} ${t("panels.hyp3.tsProfileLonPlaceholder")}`}
                 placeholder={t("panels.hyp3.tsProfileLonPlaceholder")}
                 value={endLonText}
-                onChange={(e) => {
-                  setEndLonText(e.target.value);
-                  commitEnd(endLatText, e.target.value);
-                }}
+                onChange={(e) => setEndLonText(e.target.value)}
+                onBlur={() => commitEnd(endLatText, endLonText)}
                 className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
               />
             </div>
@@ -538,8 +636,20 @@ export function InsarProfileTransectPanel({
               />
             </label>
             <label className="space-y-1">
-              <span className="block text-xs font-medium text-sp-text-secondary">
-                {t("panels.hyp3.tsProfileSwathLabel")}
+              <span className="flex items-center justify-between gap-1 text-xs font-medium text-sp-text-secondary">
+                <span>{t("panels.hyp3.tsProfileSwathLabel")}</span>
+                {profile &&
+                  isFiniteNumber(profile.effective_swath_width_m) &&
+                  Math.abs(profile.effective_swath_width_m - profile.swath_width_m) > 0.5 && (
+                    <span
+                      data-testid="insar-profile-effective-swath"
+                      className="font-mono text-xs text-sp-warning-text tabular-nums"
+                    >
+                      {t("panels.hyp3.tsProfileEffectiveSwath", {
+                        value: profile.effective_swath_width_m.toFixed(0),
+                      })}
+                    </span>
+                  )}
               </span>
               <input
                 type="number"
@@ -636,7 +746,7 @@ export function InsarProfileTransectPanel({
       {pickingEndpoint && (
         <div
           data-testid="insar-profile-picking-hint"
-          className="rounded-sp-sm border border-sp-accent/40 bg-sp-selected/40 px-2.5 py-1.5 text-xs text-sp-text"
+          className="rounded-sp-sm border border-sp-accent bg-sp-surface px-2.5 py-1.5 text-xs font-medium text-sp-text"
         >
           {t("panels.hyp3.tsProfilePickHint", {
             target:

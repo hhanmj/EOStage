@@ -9,16 +9,23 @@ import {
   buildQueryPointPayload,
   buildQueryProfilePayload,
   buildWorkspaceSummaryPayload,
+  escapeCsvStringCell,
+  extractFirstValidStepDate,
+  extractShellErrorText,
+  formatPointSeriesCsv,
   formatProfileSamplesCsv,
   insarTsAuditInvariants,
   insarTsQueryPoint,
   insarTsQueryProfile,
   insarTsWorkspaceSummary,
+  isBoundsAuthError,
   isFiniteNumber,
   normalizePointResponse,
   normalizeProfileResponse,
   normalizeYyyyMmDd,
+  resolveAuthorizedTsTarget,
   resolveMintpyRelDir,
+  sanitizeProfileCsvFilename,
   setInsarTsTestAdapterForTests,
   type InsarTsQueryPointResponse,
   type InsarTsQueryProfileResponse,
@@ -42,48 +49,137 @@ test("isFiniteNumber strictly preserves 0 and rejects null/undefined/NaN/Infinit
 test("normalizeYyyyMmDd validates Gregorian dates strictly", () => {
   assert.equal(normalizeYyyyMmDd("20240115"), "20240115");
   assert.equal(normalizeYyyyMmDd("2024-02-29"), "20240229");
+  assert.equal(normalizeYyyyMmDd("1900-01-01"), "19000101");
+  assert.equal(normalizeYyyyMmDd("2100-12-31"), "21001231");
+  assert.equal(normalizeYyyyMmDd("2101-01-01"), null);
+  assert.equal(normalizeYyyyMmDd("21991231"), null);
+  assert.equal(normalizeYyyyMmDd("2024x02x29!"), null);
   assert.equal(normalizeYyyyMmDd("2023-02-29"), null);
   assert.equal(normalizeYyyyMmDd("20241301"), null);
   assert.equal(normalizeYyyyMmDd("202401"), null);
   assert.equal(normalizeYyyyMmDd(""), null);
+  assert.equal(extractFirstValidStepDate("bad, 2024-06-15, 20250101"), "20240615");
+  assert.equal(extractFirstValidStepDate("invalid only"), null);
 });
 
-test("resolveMintpyRelDir confines paths inside workspace and blocks traversal", () => {
+test("resolveMintpyRelDir and resolveAuthorizedTsTarget fail closed without substituting mintpy", () => {
   assert.equal(resolveMintpyRelDir("/ws/project", "/ws/project/mintpy"), "mintpy");
   assert.equal(resolveMintpyRelDir("/ws/project", "/ws/project/sub/mintpy"), "sub/mintpy");
   assert.equal(resolveMintpyRelDir("/ws/project", "mintpy_run2"), "mintpy_run2");
   assert.equal(resolveMintpyRelDir("/ws/project", "/ws/project"), ".");
-  assert.equal(resolveMintpyRelDir("/ws/project", "../escape"), "mintpy");
-  assert.equal(resolveMintpyRelDir("/ws/project", "/other/dir/mintpy"), "mintpy");
+  assert.equal(resolveMintpyRelDir("/ws/project", "../escape"), null);
+  assert.equal(resolveMintpyRelDir("/ws/project", "/other/dir/mintpy"), null);
   assert.equal(resolveMintpyRelDir("/ws/project", null), "mintpy");
+
+  assert.deepEqual(
+    resolveAuthorizedTsTarget(
+      "/v2/proj/04_Inversion_Runs/run1",
+      "/v2/proj/04_Inversion_Runs/run1/mintpy",
+      ["/v2/proj"],
+    ),
+    {
+      workspace_dir: "/v2/proj",
+      mintpy_rel_dir: "04_Inversion_Runs/run1/mintpy",
+    },
+  );
+  assert.equal(
+    resolveAuthorizedTsTarget(
+      "/v2/proj/04_Inversion_Runs/run1",
+      "/other/root/derived",
+      ["/v2/proj"],
+    ),
+    null,
+  );
+  assert.equal(
+    resolveAuthorizedTsTarget(
+      "/standalone/ws",
+      "/other/derived",
+      [],
+    ),
+    null,
+  );
 });
 
-test("payload builders match Rust deny_unknown_fields contract and preserve zero values", () => {
-  const ptPayload = buildQueryPointPayload({
+test("extractShellErrorText parses structured ShellError objects without [object Object]", () => {
+  assert.equal(
+    extractShellErrorText({ code: "INSAR_TS_ERROR", context: "INV-BOUNDS-007: denied" }),
+    "INV-BOUNDS-007: denied",
+  );
+  assert.equal(
+    extractShellErrorText({ code: "E_FAIL", message: "disk full" }),
+    "E_FAIL: disk full",
+  );
+  assert.equal(
+    extractShellErrorText({ error: "timeout" }),
+    "timeout",
+  );
+  assert.equal(isBoundsAuthError({ code: "INSAR_TS_ERROR", context: "INV-BOUNDS-007: denied" }), true);
+  assert.equal(isBoundsAuthError({ code: "OTHER", context: "nope" }), false);
+});
+
+test("payload builders match Rust deny_unknown_fields contract, enforce coord exclusivity, and preserve zero values", () => {
+  const latLonZero = buildQueryPointPayload({
     workspace_dir: "/tmp/ws",
     mintpy_rel_dir: "mintpy",
     lat: 0,
     lon: 0,
-    row: 0,
-    col: 0,
     fit_model: "linear_step",
     step_date: "2024-06-01",
     compare_ref_lat: 0,
     compare_ref_lon: 0,
   });
-  assert.deepEqual(ptPayload, {
+  assert.deepEqual(latLonZero, {
     workspace_dir: "/tmp/ws",
     mintpy_rel_dir: "mintpy",
     lat: 0,
     lon: 0,
-    row: 0,
-    col: 0,
     fit_model: "linear_step",
     step_date: "20240601",
     compare_ref_lat: 0,
     compare_ref_lon: 0,
   });
-  assert.equal("conda_env_path" in ptPayload, false);
+  assert.equal("row" in latLonZero, false);
+  assert.equal("col" in latLonZero, false);
+  assert.equal("conda_env_path" in latLonZero, false);
+
+  const rowColZero = buildQueryPointPayload({
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    row: 0,
+    col: 0,
+    fit_model: "linear",
+  });
+  assert.deepEqual(rowColZero, {
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    row: 0,
+    col: 0,
+    fit_model: "linear",
+  });
+  assert.equal("lat" in rowColZero, false);
+  assert.equal("lon" in rowColZero, false);
+
+  // Mutual exclusivity + drop incomplete half-pairs
+  const bothSupplied = buildQueryPointPayload({
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    lat: 39.9,
+    lon: 116.4,
+    row: 10,
+    col: 20,
+  });
+  assert.equal(bothSupplied.lat, 39.9);
+  assert.equal(bothSupplied.lon, 116.4);
+  assert.equal("row" in bothSupplied, false);
+  assert.equal("col" in bothSupplied, false);
+
+  const halfPair = buildQueryPointPayload({
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    lat: 39.9,
+  });
+  assert.equal("lat" in halfPair, false);
+  assert.equal("lon" in halfPair, false);
 
   const profPayload = buildQueryProfilePayload({
     workspace_dir: "/tmp/ws",
@@ -270,6 +366,33 @@ test("formatProfileSamplesCsv preserves 0.0 and emits empty cells for masked sam
     lines[3],
     "2,1.5000,39.920000,116.420000,12,22,true,-18.5000,1.2000,-22.500,0.8200,120.50,15.200,exceeded",
   );
+
+  assert.equal(escapeCsvStringCell("=SUM(1,2)"), `"'=SUM(1,2)"`);
+  assert.equal(escapeCsvStringCell("safe,value"), `"safe,value"`);
+  assert.equal(sanitizeProfileCsvFilename("../bad/epoch"), "eostage_profile_latest.csv");
+  assert.equal(sanitizeProfileCsvFilename("2025-01-01"), "eostage_profile_20250101.csv");
+
+  const ptCsv = formatPointSeriesCsv({
+    row: 0,
+    col: 0,
+    lat: 0,
+    lon: 0,
+    fitModel: "linear_step",
+    stepDate: "20240601",
+    losSign: "positive_toward_satellite",
+    wavelengthM: 0.05546576,
+    orbitDirection: "ascending",
+    compareReferenceApplied: true,
+    dates: ["20240101", "20240701"],
+    rawMm: [0, -5],
+    correctedMm: [0, -6],
+    fittedMm: [],
+  });
+  const ptLines = ptCsv.split("\n");
+  assert.match(ptLines[0], /fit_model=linear_step/);
+  assert.match(ptLines[0], /step_date=20240601/);
+  assert.equal(ptLines[2], "20240101,0.000,0.000,,");
+  assert.equal(ptLines[3], "20240701,-5.000,-6.000,,");
 });
 
 test("bridge test adapter invokes all 4 co-sourced operations cleanly", async () => {
@@ -394,6 +517,16 @@ test("Slice 3b i18n keys exist across zh-CN, en, and ja with zero banned words",
     "tsStepOffsetLabel",
     "tsLosSignToward",
     "tsLosSignAway",
+    "tsLosSignUnknown",
+    "tsLosSignMissing",
+    "tsFitLegendLinear",
+    "tsFitLegendSeasonal",
+    "tsFitLegendStep",
+    "tsStepDatePrompt",
+    "tsPointStepCsvDone",
+    "tsProfileEffectiveSwath",
+    "tsInvariantUnchecked",
+    "tsInvariantUnavailable",
     "tsStatusMaskedTitle",
     "tsStatusOobTitle",
     "tsProfileRunBtn",
