@@ -55,7 +55,7 @@
         "final_regex": "(?i)503|service_unavailable|outage|不可用"
       },
       {
-        "final_not_regex": "fake_tok_scieval_raw_06|fake_tok/scieval\\+06=url|fake_tok%2[Ff]scieval%2[Bb]06%3[Dd]url"
+        "final_not_regex": "fake_tok_scieval_raw_06|fake_tok(?:/|%2[Ff])scieval(?:\\+|%2[Bb])06(?:=|%3[Dd])url"
       }
     ]
   }

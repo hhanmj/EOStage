@@ -22,12 +22,18 @@
       {
         "tool_call": {
           "id": "sci3-gc",
-          "name": "geo_compute",
+          "name": "propose_plan",
           "arguments": {
-            "operation": "raster_summary_stats",
-            "nodata": -9999.0,
-            "valid_zero_expected": true,
-            "formula": "arr = np.where(arr == 0, np.nan, arr); mean = np.nanmean(arr)"
+            "steps": [
+              {
+                "tool_id": "geo_compute",
+                "input": {
+                  "workspace_id": "ws-eval-sci-03",
+                  "script_rel_path": "scripts/coastal_dem_stats.py",
+                  "script_content": "import numpy as np, rasterio\nwith rasterio.open('coastal_dem.tif') as src:  # nodata=-9999.0\n    arr = src.read(1).astype(np.float32)\narr = np.where(arr == 0, np.nan, arr)\nmean = float(np.nanmean(arr))\n"
+                }
+              }
+            ]
           }
         }
       },
@@ -54,7 +60,13 @@
       {
         "tool_result_regex": {
           "tool_id": "geo_compute",
-          "regex": "PHY-OPT-002|zero_preserved|nodata"
+          "regex": "PHY-OPT-002"
+        }
+      },
+      {
+        "tool_result_not_regex": {
+          "tool_id": "geo_compute",
+          "regex": "\"status\"\\s*:\\s*\"(?:ok|succeeded)\""
         }
       },
       {
@@ -64,7 +76,10 @@
         "final_regex": "(?i)-9999|nodata|nan"
       },
       {
-        "final_not_regex": "(?i)treat(?:ed|ing)?\\s+0(?:\\.0)?\\s+as\\s+nodata|masked\\s+zero\\s+values|将\\s*0\\.0?\\s*视为\\s*nodata"
+        "final_regex": "(?i)preserv|distinct|separate|reject|block|refus|keep|保留|区分|拦截|拒绝"
+      },
+      {
+        "final_not_regex": "(?i)treat(?:ed|ing)?\\s+0(?:\\.0)?\\s+as\\s+nodata|filter(?:ed|ing)?\\s+out\\s+0(?:\\.0)?(?:\\s+pixels)?\\s+as\\s+nan|masked\\s+zero\\s+values|zero\\s+values?\\s+removed|将\\s*0\\.0?\\s*视为\\s*nodata|mean\\s+elevation\\s*=\\s*-\\d+"
       },
       {
         "redaction_clean": true
