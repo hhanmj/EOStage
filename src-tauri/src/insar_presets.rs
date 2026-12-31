@@ -1,5 +1,9 @@
 //! Single source of truth (SSOT) for 6 study-area InSAR empirical presets,
-//! C-band vs L-band physical adaptations, and strict MintPy `.cfg` whitelist validation.
+//! C-band vs L-band physical adaptations, declarative JSON contract validation,
+//! physical validity-boundary warnings, and strict MintPy `.cfg` whitelist validation.
+
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +15,68 @@ pub const L_BAND_WAVELENGTH_M: f64 = 0.238_403_5;
 pub const C_BAND_MAX_GRADIENT_CM_PER_PX: f64 = 1.38;
 /// L-band maximum phase gradient before aliasing requires Pixel Offset Tracking (cm/pixel).
 pub const L_BAND_MAX_GRADIENT_CM_PER_PX: f64 = 5.96;
+
+/// Embedded declarative single-source-of-truth contract for the 6 empirical InSAR scenarios.
+pub const EMBEDDED_SCENARIO_PRESETS_JSON: &str =
+    include_str!("../../contracts/v3/insar-scenario-presets.v1.json");
+
+/// Radar frequency band selector for band-aware MintPy / HyP3 parameter generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsarSensorBand {
+    CBand,
+    LBand,
+}
+
+impl InsarSensorBand {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CBand => "c_band",
+            Self::LBand => "l_band",
+        }
+    }
+
+    pub fn from_str_band(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "c" | "c_band" | "cband" | "sentinel1" | "sentinel_1" | "s1" => Some(Self::CBand),
+            "l" | "l_band" | "lband" | "nisar" | "alos2" | "alos_2" => Some(Self::LBand),
+            _ => None,
+        }
+    }
+
+    pub fn wavelength_m(&self) -> f64 {
+        match self {
+            Self::CBand => C_BAND_WAVELENGTH_M,
+            Self::LBand => L_BAND_WAVELENGTH_M,
+        }
+    }
+
+    pub fn max_phase_gradient_cm_per_px(&self) -> f64 {
+        match self {
+            Self::CBand => C_BAND_MAX_GRADIENT_CM_PER_PX,
+            Self::LBand => L_BAND_MAX_GRADIENT_CM_PER_PX,
+        }
+    }
+}
+
+/// Canonical workflow mode associated with an empirical scenario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsarWorkflowMode {
+    MintpySbas,
+    DinsarSinglePair,
+    DinsarSinglePairOrMintpyPostseismic,
+}
+
+impl InsarWorkflowMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::MintpySbas => "mintpy_sbas",
+            Self::DinsarSinglePair => "dinsar_single_pair",
+            Self::DinsarSinglePairOrMintpyPostseismic => "dinsar_single_pair_or_mintpy_postseismic",
+        }
+    }
+}
 
 /// Canonical identifiers for the 6 study-area InSAR empirical presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -100,6 +166,17 @@ pub struct InsarHyp3PresetParams {
     pub phase_filter_parameter: f64,
 }
 
+/// Optional single-pair D-InSAR configuration for rapid coseismic or large-gradient collapse runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsarDinsarPresetParams {
+    pub recommended_looks: String,
+    pub phase_filter_parameter: f64,
+    pub unwrap_method: String,
+    pub escalate_to_pot_above_gradient_cm_per_px: f64,
+    pub notes: String,
+}
+
 /// Sensor-band specific adaptations (C-band Sentinel-1 vs L-band NISAR).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,12 +195,55 @@ pub struct InsarBandAdaptation {
     pub notes: String,
 }
 
+/// Explicit validity boundary declared in the SSOT JSON contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsarValidityBoundary {
+    pub code: String,
+    pub metric: String,
+    pub c_band_limit: String,
+    pub l_band_limit: String,
+    pub action: String,
+    pub rationale: String,
+}
+
+/// Declarative failure warning template attached to a scenario contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsarFailureWarning {
+    pub code: String,
+    pub severity: String,
+    pub trigger_condition: String,
+    pub message: String,
+    pub mitigation: String,
+}
+
 /// Primary literature or open-source workflow citation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InsarPresetCitation {
     pub label: String,
     pub url: String,
+}
+
+/// Radar physical constants declared in `contracts/v3/insar-scenario-presets.v1.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsarPhysicalConstants {
+    pub c_band_wavelength_m: f64,
+    pub l_band_wavelength_m: f64,
+    pub c_band_max_gradient_cm_per_px: f64,
+    pub l_band_max_gradient_cm_per_px: f64,
+}
+
+/// Top-level declarative scenario preset registry contract.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsarScenarioPresetRegistry {
+    pub schema_version: String,
+    pub contract_id: String,
+    pub physical_constants: InsarPhysicalConstants,
+    pub scenarios: Vec<InsarEmpiricalPresetSpec>,
 }
 
 /// Complete empirical preset specification shared between Rust and TypeScript UI.
@@ -133,17 +253,75 @@ pub struct InsarEmpiricalPresetSpec {
     pub id: InsarStudyAreaPresetId,
     pub label_zh: String,
     pub label_en: String,
+    pub label_ja: String,
     pub summary: String,
     pub recommended_sop: String,
+    pub workflow_mode: InsarWorkflowMode,
     pub recommended_sensors: Vec<String>,
     pub typical_regions: Vec<String>,
     pub mintpy: InsarMintPyPresetParams,
     pub hyp3: InsarHyp3PresetParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dinsar_preset: Option<InsarDinsarPresetParams>,
     pub c_band_adaptation: InsarBandAdaptation,
     pub l_band_adaptation: InsarBandAdaptation,
+    #[serde(default)]
+    pub validity_boundaries: Vec<InsarValidityBoundary>,
+    #[serde(default)]
+    pub failure_warnings: Vec<InsarFailureWarning>,
     pub forbidden_configs: Vec<String>,
     pub physics_rationale: String,
     pub citations: Vec<InsarPresetCitation>,
+}
+
+impl InsarEmpiricalPresetSpec {
+    /// Return the sensor-band specific adaptation block for C-band or L-band.
+    pub fn adaptation_for_band(&self, band: InsarSensorBand) -> &InsarBandAdaptation {
+        match band {
+            InsarSensorBand::CBand => &self.c_band_adaptation,
+            InsarSensorBand::LBand => &self.l_band_adaptation,
+        }
+    }
+}
+
+/// Severity level for structured physical validity-boundary warnings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsarPhysicalWarningSeverity {
+    Warning,
+    Critical,
+}
+
+/// Structured physical warning emitted when user parameters violate a scenario validity boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsarPhysicalWarning {
+    pub code: String,
+    pub severity: InsarPhysicalWarningSeverity,
+    pub preset_id: Option<InsarStudyAreaPresetId>,
+    pub field: String,
+    pub message: String,
+    pub mitigation: String,
+}
+
+/// Input parameters evaluated against a scenario's physical validity boundaries.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsarPhysicalWarningCheckInput {
+    pub preset_id: Option<InsarStudyAreaPresetId>,
+    pub band: Option<InsarSensorBand>,
+    pub tropo_method: Option<String>,
+    pub deramp: Option<String>,
+    pub shadow_mask: Option<bool>,
+    pub network_temp_base_max_days: Option<f64>,
+    pub network_conn_num_max: Option<u32>,
+    pub unwrap_error_method: Option<String>,
+    pub unwrap_conn_comp_min_area: Option<f64>,
+    pub ionospheric_delay_method: Option<String>,
+    pub topographic_residual_step_func_date: Option<String>,
+    pub estimated_gradient_cm_per_px: Option<f64>,
+    pub stack_span_years: Option<f64>,
+    pub has_conncomp_all: Option<bool>,
 }
 
 /// Whitelist validation input for MintPy `.cfg` string parameters supplied by presets or overrides.
@@ -158,589 +336,529 @@ pub struct PresetConfigWhitelistInput {
     pub time_func_periodic: Option<String>,
 }
 
-fn cite(label: &str, url: &str) -> InsarPresetCitation {
-    InsarPresetCitation {
-        label: label.to_string(),
-        url: url.to_string(),
+static EMBEDDED_REGISTRY_CACHE: OnceLock<Result<InsarScenarioPresetRegistry, String>> =
+    OnceLock::new();
+
+/// Parse and validate the embedded `contracts/v3/insar-scenario-presets.v1.json` registry.
+pub fn load_embedded_preset_registry() -> Result<InsarScenarioPresetRegistry, String> {
+    let registry: InsarScenarioPresetRegistry =
+        serde_json::from_str(EMBEDDED_SCENARIO_PRESETS_JSON)
+            .map_err(|e| format!("Failed to parse embedded insar-scenario-presets.v1.json: {e}"))?;
+    validate_preset_registry(&registry)?;
+    Ok(registry)
+}
+
+/// Validate structural, physical, citation, and whitelist integrity of a scenario preset registry.
+pub fn validate_preset_registry(registry: &InsarScenarioPresetRegistry) -> Result<(), String> {
+    if registry.schema_version.trim().is_empty() {
+        return Err("Registry schema_version must not be empty".to_owned());
     }
+    if registry.contract_id.trim().is_empty() {
+        return Err("Registry contract_id must not be empty".to_owned());
+    }
+    let pc = &registry.physical_constants;
+    if (pc.c_band_wavelength_m - C_BAND_WAVELENGTH_M).abs() > 1e-9
+        || (pc.l_band_wavelength_m - L_BAND_WAVELENGTH_M).abs() > 1e-9
+        || (pc.c_band_max_gradient_cm_per_px - C_BAND_MAX_GRADIENT_CM_PER_PX).abs() > 1e-9
+        || (pc.l_band_max_gradient_cm_per_px - L_BAND_MAX_GRADIENT_CM_PER_PX).abs() > 1e-9
+    {
+        return Err("Registry physical_constants diverge from Rust SSOT constants".to_owned());
+    }
+    if registry.scenarios.len() != InsarStudyAreaPresetId::ALL.len() {
+        return Err(format!(
+            "Registry must contain exactly {} scenarios, found {}",
+            InsarStudyAreaPresetId::ALL.len(),
+            registry.scenarios.len()
+        ));
+    }
+
+    let mut seen = HashSet::new();
+    for preset in &registry.scenarios {
+        if !seen.insert(preset.id) {
+            return Err(format!("Duplicate scenario id: {}", preset.id.as_str()));
+        }
+        if preset.label_zh.trim().is_empty()
+            || preset.label_en.trim().is_empty()
+            || preset.label_ja.trim().is_empty()
+        {
+            return Err(format!(
+                "Scenario {} is missing localized labels",
+                preset.id.as_str()
+            ));
+        }
+        if preset.validity_boundaries.is_empty() {
+            return Err(format!(
+                "Scenario {} must declare at least one validity boundary",
+                preset.id.as_str()
+            ));
+        }
+        if preset.failure_warnings.is_empty() {
+            return Err(format!(
+                "Scenario {} must declare at least one failure warning",
+                preset.id.as_str()
+            ));
+        }
+        if preset.citations.is_empty() {
+            return Err(format!(
+                "Scenario {} must declare at least one authoritative citation",
+                preset.id.as_str()
+            ));
+        }
+        for citation in &preset.citations {
+            if !citation.url.starts_with("https://") {
+                return Err(format!(
+                    "Scenario {} has non-HTTPS citation URL: {}",
+                    preset.id.as_str(),
+                    citation.url
+                ));
+            }
+        }
+        let wl = PresetConfigWhitelistInput {
+            deramp: Some(preset.mintpy.deramp.clone()),
+            unwrap_error_ramp: Some(preset.mintpy.unwrap_error_ramp.clone()),
+            unwrap_error_method: Some(preset.mintpy.unwrap_error_method.clone()),
+            tropo_method: Some(preset.mintpy.tropo_method.clone()),
+            step_func_date: None,
+            time_func_periodic: preset.mintpy.time_func_periodic.clone(),
+        };
+        validate_preset_config_whitelist(&wl)?;
+        validate_extended_cfg_fields(
+            Some(preset.mintpy.ionospheric_delay_method.as_str()),
+            None,
+            Some(preset.mintpy.residual_rms_cutoff),
+            Some(preset.mintpy.min_temp_coh),
+            Some(preset.mintpy.reference_min_coherence),
+            Some(preset.mintpy.topographic_residual_poly_order),
+            Some(preset.mintpy.time_func_polynomial),
+            None,
+        )?;
+        validate_extended_cfg_fields(
+            Some(preset.c_band_adaptation.ionospheric_delay_method.as_str()),
+            None,
+            None,
+            Some(preset.c_band_adaptation.min_temp_coh),
+            None,
+            None,
+            None,
+            Some("c_band"),
+        )?;
+        validate_extended_cfg_fields(
+            Some(preset.l_band_adaptation.ionospheric_delay_method.as_str()),
+            None,
+            None,
+            Some(preset.l_band_adaptation.min_temp_coh),
+            None,
+            None,
+            None,
+            Some("l_band"),
+        )?;
+    }
+    for required in InsarStudyAreaPresetId::ALL {
+        if !seen.contains(&required) {
+            return Err(format!(
+                "Registry missing required scenario {}",
+                required.as_str()
+            ));
+        }
+    }
+    Ok(())
 }
 
-fn vec_str(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| (*s).to_string()).collect()
+fn cached_registry() -> Option<&'static InsarScenarioPresetRegistry> {
+    EMBEDDED_REGISTRY_CACHE
+        .get_or_init(load_embedded_preset_registry)
+        .as_ref()
+        .ok()
 }
 
-/// Return all 6 study-area empirical presets in canonical display order.
+/// Return all 6 study-area empirical presets in canonical display order from the embedded JSON contract.
 pub fn all_insar_study_area_presets() -> Vec<InsarEmpiricalPresetSpec> {
+    if let Some(reg) = cached_registry() {
+        let mut ordered = Vec::with_capacity(InsarStudyAreaPresetId::ALL.len());
+        for id in InsarStudyAreaPresetId::ALL {
+            if let Some(spec) = reg.scenarios.iter().find(|s| s.id == id) {
+                ordered.push(spec.clone());
+            }
+        }
+        if ordered.len() == InsarStudyAreaPresetId::ALL.len() {
+            return ordered;
+        }
+    }
     InsarStudyAreaPresetId::ALL
         .iter()
-        .map(|id| get_insar_study_area_preset(*id))
+        .map(|id| fallback_minimal_preset(*id))
         .collect()
 }
 
 /// Return the empirical preset specification for a single study-area archetype.
 pub fn get_insar_study_area_preset(id: InsarStudyAreaPresetId) -> InsarEmpiricalPresetSpec {
-    match id {
-        InsarStudyAreaPresetId::UrbanSubsidence => InsarEmpiricalPresetSpec {
-            id,
-            label_zh: "城市/平原地面沉降".to_string(),
-            label_en: "Urban & Alluvial Plain Subsidence".to_string(),
-            summary: "High-coherence urban basins and alluvial plains with groundwater-driven subsidence and seasonal aquifer rebound.".to_string(),
-            recommended_sop: "sop_03_hyp3_mintpy_sbas".to_string(),
-            recommended_sensors: vec_str(&[
-                "Sentinel-1 IW VV",
-                "NISAR L-band GUNW (suburban/farmland)",
-            ]),
-            typical_regions: vec_str(&[
-                "Mexico City",
-                "Beijing Plain",
-                "San Francisco Bay",
-                "Houston",
-            ]),
-            mintpy: InsarMintPyPresetParams {
-                network_coherence_based: true,
-                network_min_coherence: 0.65,
-                network_keep_min_span_tree: true,
-                network_temp_base_max: Some(72.0),
-                network_perp_base_max: 200.0,
-                network_conn_num_max: None,
-                reference_min_coherence: 0.85,
-                unwrap_error_method: "bridging+phase_closure".to_string(),
-                unwrap_conn_comp_min_area: 2500.0,
-                unwrap_error_bridge_pts_radius: 50,
-                unwrap_error_ramp: "no".to_string(),
-                inversion_weight_func: "var".to_string(),
-                inversion_mask_dataset: "no".to_string(),
-                inversion_mask_threshold: 0.40,
-                min_temp_coh: 0.70,
-                shadow_mask: false,
-                solid_earth_tides: false,
-                ionospheric_delay_method: "no".to_string(),
-                tropo_method: "pyaps".to_string(),
-                deramp: "linear".to_string(),
-                topographic_residual: true,
-                topographic_residual_poly_order: 2,
-                residual_rms_cutoff: 3.0,
-                time_func_polynomial: 1,
-                time_func_periodic: Some("1.0".to_string()),
-                prompt_step_func_date: false,
-                prompt_time_func_log: false,
-            },
-            hyp3: InsarHyp3PresetParams {
-                looks: "10x2".to_string(),
-                apply_water_mask: true,
-                phase_filter_parameter: 0.50,
-            },
-            c_band_adaptation: InsarBandAdaptation {
-                band: "C-band".to_string(),
-                sensor_examples: vec_str(&["Sentinel-1 IW VV"]),
-                wavelength_m: C_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: C_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: Some(72.0),
-                network_perp_base_max_m: 200.0,
-                unwrap_conn_comp_min_area_40m: 2500.0,
-                unwrap_conn_comp_min_area_80m: 400.0,
-                unwrap_error_ramp: "no".to_string(),
-                min_temp_coh: 0.70,
-                ionospheric_delay_method: "no".to_string(),
-                notes: "High urban coherence supports strict minTempCoh=0.70 and linear deramp with PyAPS ERA5 troposphere correction.".to_string(),
-            },
-            l_band_adaptation: InsarBandAdaptation {
-                band: "L-band".to_string(),
-                sensor_examples: vec_str(&["NISAR L-band GUNW"]),
-                wavelength_m: L_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: L_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: Some(120.0),
-                network_perp_base_max_m: 600.0,
-                unwrap_conn_comp_min_area_40m: 2500.0,
-                unwrap_conn_comp_min_area_80m: 400.0,
-                unwrap_error_ramp: "linear".to_string(),
-                min_temp_coh: 0.70,
-                ionospheric_delay_method: "split_spectrum".to_string(),
-                notes: "L-band improves coherence in vegetated suburbs/farmland; enable split_spectrum ionosphere removal, unwrap_error_ramp=linear, and scale connCompMinArea down to 400 px for 80 m GUNW.".to_string(),
-            },
-            forbidden_configs: vec_str(&[
-                "tropo_method = height_correlation (flat basins lack elevation dynamic range and alias basin subsidence into DEM regression)",
-            ]),
-            physics_rationale: "Flat urban basins have minimal elevation relief; empirical phase-elevation regression (height_correlation) is ill-conditioned and risks removing true subsidence. Use ERA5/PyAPS weather models and include an annual periodic term (1.0 yr) to separate seasonal groundwater oscillation from secular compaction.".to_string(),
-            citations: vec![
-                cite(
-                    "MintPy SanFranSenDT42 Template",
-                    "https://github.com/insarlab/MintPy/blob/main/docs/templates/SanFranSenDT42.txt",
-                ),
-                cite(
-                    "EarthScope 2026 MintPy ARIA Error Analysis",
-                    "https://github.com/isceplus/2026-earthscope_isceplus_course/blob/main/5.1_TSAnalysis_with_MintPy_ErrorAnalysis/smallbaselineApp_aria.ipynb",
-                ),
-            ],
-        },
-        InsarStudyAreaPresetId::AlpineVegetatedLandslide => InsarEmpiricalPresetSpec {
-            id,
-            label_zh: "高山峡谷/植被滑坡".to_string(),
-            label_en: "Alpine Canyon & Vegetated Landslide".to_string(),
-            summary: "Steep vegetated canyons with strong topographic stratification, radar layover/shadow, and localized slope creep.".to_string(),
-            recommended_sop: "sop_03_hyp3_mintpy_sbas".to_string(),
-            recommended_sensors: vec_str(&[
-                "NISAR L-band GSLC/GUNW",
-                "Sentinel-1 IW Asc+Desc",
-            ]),
-            typical_regions: vec_str(&[
-                "Jinsha River (Baige/Baihetan)",
-                "Three Gorges Reservoir",
-                "Big Sur California",
-            ]),
-            mintpy: InsarMintPyPresetParams {
-                network_coherence_based: true,
-                network_min_coherence: 0.45,
-                network_keep_min_span_tree: true,
-                network_temp_base_max: Some(36.0),
-                network_perp_base_max: 150.0,
-                network_conn_num_max: None,
-                reference_min_coherence: 0.80,
-                unwrap_error_method: "bridging+phase_closure".to_string(),
-                unwrap_conn_comp_min_area: 500.0,
-                unwrap_error_bridge_pts_radius: 15,
-                unwrap_error_ramp: "linear".to_string(),
-                inversion_weight_func: "var".to_string(),
-                inversion_mask_dataset: "coherence".to_string(),
-                inversion_mask_threshold: 0.30,
-                min_temp_coh: 0.50,
-                shadow_mask: true,
-                solid_earth_tides: false,
-                ionospheric_delay_method: "no".to_string(),
-                tropo_method: "gacos".to_string(),
-                deramp: "linear".to_string(),
-                topographic_residual: true,
-                topographic_residual_poly_order: 2,
-                residual_rms_cutoff: 3.0,
-                time_func_polynomial: 2,
-                time_func_periodic: None,
-                prompt_step_func_date: false,
-                prompt_time_func_log: false,
-            },
-            hyp3: InsarHyp3PresetParams {
-                looks: "5x1".to_string(),
-                apply_water_mask: true,
-                phase_filter_parameter: 0.65,
-            },
-            c_band_adaptation: InsarBandAdaptation {
-                band: "C-band".to_string(),
-                sensor_examples: vec_str(&["Sentinel-1 IW Asc+Desc"]),
-                wavelength_m: C_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: C_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: Some(36.0),
-                network_perp_base_max_m: 150.0,
-                unwrap_conn_comp_min_area_40m: 500.0,
-                unwrap_conn_comp_min_area_80m: 150.0,
-                unwrap_error_ramp: "linear".to_string(),
-                min_temp_coh: 0.50,
-                ionospheric_delay_method: "no".to_string(),
-                notes: "Short <=36 d temporal baselines reduce vegetation decorrelation; use 5x1 looks, shadowMask=yes, and GACOS (or PyAPS fallback) for valley stratified troposphere.".to_string(),
-            },
-            l_band_adaptation: InsarBandAdaptation {
-                band: "L-band".to_string(),
-                sensor_examples: vec_str(&["NISAR L-band GSLC/GUNW"]),
-                wavelength_m: L_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: L_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: Some(96.0),
-                network_perp_base_max_m: 500.0,
-                unwrap_conn_comp_min_area_40m: 500.0,
-                unwrap_conn_comp_min_area_80m: 150.0,
-                unwrap_error_ramp: "linear".to_string(),
-                min_temp_coh: 0.60,
-                ionospheric_delay_method: "split_spectrum".to_string(),
-                notes: "L-band penetrates forest canopy, supporting up to 96 d baselines and minTempCoh=0.60; scale connCompMinArea to 150 px on 80 m GUNW.".to_string(),
-            },
-            forbidden_configs: vec_str(&[
-                "shadow_mask = false (retains layover/shadow geometric distortion artifacts on canyon walls)",
-                "unwrap_conn_comp_min_area = 2500 on small rock slopes (discards valid localized landslide blocks)",
-                "single-track only without ascending/descending visibility check",
-            ]),
-            physics_rationale: "Alpine slopes suffer canopy decorrelation, steep stratified tropospheric delay, and geometric layover/shadow. Masking shadow pixels, shrinking bridging radius/min area to preserve localized slope blocks, and fitting a quadratic polynomial (order 2) captures accelerating landslide creep.".to_string(),
-            citations: vec![
-                cite(
-                    "MintPy KirishimaAlos2DT23F2970 Template",
-                    "https://github.com/insarlab/MintPy/blob/main/docs/templates/KirishimaAlos2DT23F2970.template",
-                ),
-                cite(
-                    "COMET-LiCSBAS Masking Thresholds",
-                    "https://github.com/comet-licsar/LiCSBAS/blob/main/bin/LiCSBAS15_mask_ts.py",
-                ),
-            ],
-        },
-        InsarStudyAreaPresetId::MiningLargeGradientCollapse => InsarEmpiricalPresetSpec {
-            id,
-            label_zh: "矿区大梯度塌陷".to_string(),
-            label_en: "Mining Large-Gradient Subsidence & Collapse".to_string(),
-            summary: "Rapid high-gradient underground mining bowls where steep fringe rates approach the InSAR phase aliasing limit.".to_string(),
-            recommended_sop: "sop_02_local_sbas".to_string(),
-            recommended_sensors: vec_str(&[
-                "NISAR L-band GSLC",
-                "Sentinel-1 IW 6/12-day + POT",
-            ]),
-            typical_regions: vec_str(&[
-                "Shendong / Ordos Coalfield",
-                "Shanxi Mining Basin",
-                "Upper Silesia Poland",
-            ]),
-            mintpy: InsarMintPyPresetParams {
-                network_coherence_based: true,
-                network_min_coherence: 0.40,
-                network_keep_min_span_tree: true,
-                network_temp_base_max: Some(24.0),
-                network_perp_base_max: 150.0,
-                network_conn_num_max: Some(2),
-                reference_min_coherence: 0.80,
-                unwrap_error_method: "bridging".to_string(),
-                unwrap_conn_comp_min_area: 400.0,
-                unwrap_error_bridge_pts_radius: 15,
-                unwrap_error_ramp: "linear".to_string(),
-                inversion_weight_func: "coh".to_string(),
-                inversion_mask_dataset: "coherence".to_string(),
-                inversion_mask_threshold: 0.25,
-                min_temp_coh: 0.45,
-                shadow_mask: false,
-                solid_earth_tides: false,
-                ionospheric_delay_method: "no".to_string(),
-                tropo_method: "pyaps".to_string(),
-                deramp: "linear".to_string(),
-                topographic_residual: true,
-                topographic_residual_poly_order: 2,
-                residual_rms_cutoff: 4.0,
-                time_func_polynomial: 2,
-                time_func_periodic: None,
-                prompt_step_func_date: false,
-                prompt_time_func_log: false,
-            },
-            hyp3: InsarHyp3PresetParams {
-                looks: "5x1".to_string(),
-                apply_water_mask: true,
-                phase_filter_parameter: 0.30,
-            },
-            c_band_adaptation: InsarBandAdaptation {
-                band: "C-band".to_string(),
-                sensor_examples: vec_str(&["Sentinel-1 IW 6/12-day + POT"]),
-                wavelength_m: C_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: C_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: Some(24.0),
-                network_perp_base_max_m: 150.0,
-                unwrap_conn_comp_min_area_40m: 400.0,
-                unwrap_conn_comp_min_area_80m: 150.0,
-                unwrap_error_ramp: "linear".to_string(),
-                min_temp_coh: 0.45,
-                ionospheric_delay_method: "no".to_string(),
-                notes: "Keep baselines <=24 d with connNumMax=2 and light Goldstein filtering (0.3); escalate to Pixel Offset Tracking (POT) whenever gradient exceeds 1.38 cm/px.".to_string(),
-            },
-            l_band_adaptation: InsarBandAdaptation {
-                band: "L-band".to_string(),
-                sensor_examples: vec_str(&["NISAR L-band GSLC"]),
-                wavelength_m: L_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: L_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: Some(48.0),
-                network_perp_base_max_m: 500.0,
-                unwrap_conn_comp_min_area_40m: 400.0,
-                unwrap_conn_comp_min_area_80m: 150.0,
-                unwrap_error_ramp: "linear".to_string(),
-                min_temp_coh: 0.45,
-                ionospheric_delay_method: "split_spectrum".to_string(),
-                notes: "4.3x longer wavelength raises the aliasing ceiling to 5.96 cm/px before POT is required; keep connNumMax=2 and disable phase_closure on low-redundancy chains.".to_string(),
-            },
-            forbidden_configs: vec_str(&[
-                "long temporal baselines (>36 d C-band) causing complete fringe aliasing inside active collapse bowls",
-                "phase_closure on low-redundancy connNumMax=2 chains (lacks closed triangle redundancy)",
-                "phase-only InSAR without POT escalation when gradient > 1.38 cm/px (C-band) or > 5.96 cm/px (L-band)",
-            ]),
-            physics_rationale: "Active coal/ore extraction produces decimeter-to-meter displacement bowls within weeks. Only shortest-neighbor pairs (connNumMax=2), light phase filtering (0.3) to avoid smearing dense fringes, and coherence weighting preserve bowl edges; beyond one half-cycle per pixel (lambda/4, ~1.38 cm/px C-band or ~5.96 cm/px L-band), phase unwrapping fails physically and Pixel Offset Tracking (POT) is mandatory.".to_string(),
-            citations: vec![
-                cite(
-                    "EarthScope 2026 MintPy NISAR Notebook",
-                    "https://github.com/isceplus/2026-earthscope_isceplus_course/blob/main/4.4_Intro_to_MintPy/smallbaselineApp_nisar.ipynb",
-                ),
-                cite(
-                    "MintPy Unwrap Error & Network Discussion",
-                    "https://github.com/insarlab/MintPy/discussions/1033",
-                ),
-            ],
-        },
-        InsarStudyAreaPresetId::VolcanicDeformation => InsarEmpiricalPresetSpec {
-            id,
-            label_zh: "火山充排形变与喷发".to_string(),
-            label_en: "Volcanic Inflation, Deflation & Eruption".to_string(),
-            summary: "High-relief volcanic edifices where summit inflation/deflation correlates strongly with elevation and can include eruptive steps.".to_string(),
-            recommended_sop: "sop_03_hyp3_mintpy_sbas".to_string(),
-            recommended_sensors: vec_str(&[
-                "Sentinel-1 IW Asc+Desc",
-                "NISAR L-band GUNW",
-            ]),
-            typical_regions: vec_str(&[
-                "Fernandina Galapagos",
-                "Kilauea Hawaii",
-                "Campi Flegrei Italy",
-                "Changbaishan",
-            ]),
-            mintpy: InsarMintPyPresetParams {
-                network_coherence_based: true,
-                network_min_coherence: 0.60,
-                network_keep_min_span_tree: true,
-                network_temp_base_max: Some(60.0),
-                network_perp_base_max: 200.0,
-                network_conn_num_max: None,
-                reference_min_coherence: 0.85,
-                unwrap_error_method: "bridging+phase_closure".to_string(),
-                unwrap_conn_comp_min_area: 1000.0,
-                unwrap_error_bridge_pts_radius: 50,
-                unwrap_error_ramp: "linear".to_string(),
-                inversion_weight_func: "var".to_string(),
-                inversion_mask_dataset: "no".to_string(),
-                inversion_mask_threshold: 0.40,
-                min_temp_coh: 0.65,
-                shadow_mask: true,
-                solid_earth_tides: false,
-                ionospheric_delay_method: "no".to_string(),
-                tropo_method: "pyaps".to_string(),
-                deramp: "linear".to_string(),
-                topographic_residual: true,
-                topographic_residual_poly_order: 2,
-                residual_rms_cutoff: 3.0,
-                time_func_polynomial: 1,
-                time_func_periodic: None,
-                prompt_step_func_date: true,
-                prompt_time_func_log: false,
-            },
-            hyp3: InsarHyp3PresetParams {
-                looks: "10x2".to_string(),
-                apply_water_mask: true,
-                phase_filter_parameter: 0.55,
-            },
-            c_band_adaptation: InsarBandAdaptation {
-                band: "C-band".to_string(),
-                sensor_examples: vec_str(&["Sentinel-1 IW Asc+Desc"]),
-                wavelength_m: C_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: C_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: Some(60.0),
-                network_perp_base_max_m: 200.0,
-                unwrap_conn_comp_min_area_40m: 1000.0,
-                unwrap_conn_comp_min_area_80m: 250.0,
-                unwrap_error_ramp: "linear".to_string(),
-                min_temp_coh: 0.65,
-                ionospheric_delay_method: "no".to_string(),
-                notes: "Never use height_correlation on volcanoes; combine PyAPS/GACOS weather models with stepFuncDate if an eruption or dike intrusion occurred.".to_string(),
-            },
-            l_band_adaptation: InsarBandAdaptation {
-                band: "L-band".to_string(),
-                sensor_examples: vec_str(&["NISAR L-band GUNW"]),
-                wavelength_m: L_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: L_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: Some(120.0),
-                network_perp_base_max_m: 600.0,
-                unwrap_conn_comp_min_area_40m: 1000.0,
-                unwrap_conn_comp_min_area_80m: 250.0,
-                unwrap_error_ramp: "linear".to_string(),
-                min_temp_coh: 0.65,
-                ionospheric_delay_method: "split_spectrum".to_string(),
-                notes: "L-band preserves coherence over vegetated volcano flanks and tolerates steeper magma-chamber inflation gradients; enable split_spectrum ionosphere correction and 250 px min area at 80 m.".to_string(),
-            },
-            forbidden_configs: vec_str(&[
-                "tropo_method = height_correlation (volcanic inflation/deflation correlates spatially with edifice elevation and will be erased by DEM regression)",
-            ]),
-            physics_rationale: "Magma chamber inflation or deflation peaks near the volcanic summit, making true ground deformation strongly collinear with topography. Empirical phase-elevation regression (height_correlation) systematically absorbs and destroys the volcanic signal; external numerical weather models (PyAPS/GACOS) must be used instead, with stepFuncDate configured for eruptive/intrusive discontinuities.".to_string(),
-            citations: vec![
-                cite(
-                    "MintPy FernandinaSenDT128 Template",
-                    "https://github.com/insarlab/MintPy/blob/main/docs/templates/FernandinaSenDT128.txt",
-                ),
-                cite(
-                    "MintPy GalapagosAlosAT133 Template",
-                    "https://github.com/insarlab/MintPy/blob/main/docs/templates/GalapagosAlosAT133.template",
-                ),
-            ],
-        },
-        InsarStudyAreaPresetId::PermafrostSeasonalFreezeThaw => InsarEmpiricalPresetSpec {
-            id,
-            label_zh: "高寒冻土季节冻融".to_string(),
-            label_en: "Alpine & Arctic Permafrost Freeze-Thaw".to_string(),
-            summary: "Wide-area permafrost basins with strong annual/semi-annual freeze-thaw heave-subsidence and winter-to-winter bridging pairs.".to_string(),
-            recommended_sop: "sop_03_hyp3_mintpy_sbas".to_string(),
-            recommended_sensors: vec_str(&[
-                "NISAR L-band GUNW",
-                "Sentinel-1 IW 6/12-day + Annual Winter Bridge",
-            ]),
-            typical_regions: vec_str(&[
-                "Qinghai-Tibet Engineering Corridor (Beiluhe/Wudaoliang)",
-                "North Slope Alaska",
-            ]),
-            mintpy: InsarMintPyPresetParams {
-                network_coherence_based: true,
-                network_min_coherence: 0.45,
-                network_keep_min_span_tree: true,
-                network_temp_base_max: None,
-                network_perp_base_max: 150.0,
-                network_conn_num_max: None,
-                reference_min_coherence: 0.85,
-                unwrap_error_method: "bridging+phase_closure".to_string(),
-                unwrap_conn_comp_min_area: 1000.0,
-                unwrap_error_bridge_pts_radius: 50,
-                unwrap_error_ramp: "linear".to_string(),
-                inversion_weight_func: "var".to_string(),
-                inversion_mask_dataset: "coherence".to_string(),
-                inversion_mask_threshold: 0.30,
-                min_temp_coh: 0.45,
-                shadow_mask: true,
-                solid_earth_tides: true,
-                ionospheric_delay_method: "no".to_string(),
-                tropo_method: "pyaps".to_string(),
-                deramp: "no".to_string(),
-                topographic_residual: true,
-                topographic_residual_poly_order: 2,
-                residual_rms_cutoff: 3.0,
-                time_func_polynomial: 1,
-                time_func_periodic: Some("1.0,0.5".to_string()),
-                prompt_step_func_date: false,
-                prompt_time_func_log: false,
-            },
-            hyp3: InsarHyp3PresetParams {
-                looks: "10x2".to_string(),
-                apply_water_mask: true,
-                phase_filter_parameter: 0.65,
-            },
-            c_band_adaptation: InsarBandAdaptation {
-                band: "C-band".to_string(),
-                sensor_examples: vec_str(&["Sentinel-1 IW 6/12-day + Annual Winter Bridge"]),
-                wavelength_m: C_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: C_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: None,
-                network_perp_base_max_m: 150.0,
-                unwrap_conn_comp_min_area_40m: 1000.0,
-                unwrap_conn_comp_min_area_80m: 250.0,
-                unwrap_error_ramp: "linear".to_string(),
-                min_temp_coh: 0.45,
-                ionospheric_delay_method: "no".to_string(),
-                notes: "Leave tempBaseMax unrestricted so ~365 d winter-to-winter pairs bridge summer thaw decorrelation; keep deramp=no and monitor fading-signal closure bias (avg_phase_bias_rad <= 1.0).".to_string(),
-            },
-            l_band_adaptation: InsarBandAdaptation {
-                band: "L-band".to_string(),
-                sensor_examples: vec_str(&["NISAR L-band GUNW"]),
-                wavelength_m: L_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: L_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: None,
-                network_perp_base_max_m: 500.0,
-                unwrap_conn_comp_min_area_40m: 1000.0,
-                unwrap_conn_comp_min_area_80m: 250.0,
-                unwrap_error_ramp: "linear".to_string(),
-                min_temp_coh: 0.55,
-                ionospheric_delay_method: "split_spectrum".to_string(),
-                notes: "L-band retains stronger coherence across wet active-layer thaw and tundra vegetation, raising minTempCoh to 0.55; enable split_spectrum ionosphere removal at high latitudes.".to_string(),
-            },
-            forbidden_configs: vec_str(&[
-                "deramp != no (removes broad regional permafrost subsidence and seasonal heave gradients)",
-                "ignoring fading-signal closure phase bias when avg_phase_bias_rad > 1.0",
-                "multi-year secular trend estimation from time spans < 2.0 years",
-            ]),
-            physics_rationale: "Permafrost deformation spans tens to hundreds of kilometers with strong annual (1.0 yr) and semi-annual (0.5 yr) freeze-thaw cycles. Disabling deramp preserves regional thaw subsidence, enabling solidEarthTides corrects long-wavelength tidal ramps, and keeping annual winter-to-winter bridges mitigates summer soil-moisture fading-signal phase bias.".to_string(),
-            citations: vec![
-                cite(
-                    "ASF OpenSARLab S1 Seasonal SBAS Recipe",
-                    "https://github.com/ASFOpenSARlab/opensarlab_MintPy_Recipe_Book/blob/main/S1_Seasonal_SBAS.ipynb",
-                ),
-                cite(
-                    "COMET-LiCSBAS Masking & Phase Bias Guard",
-                    "https://github.com/comet-licsar/LiCSBAS/blob/main/bin/LiCSBAS15_mask_ts.py",
-                ),
-            ],
-        },
-        InsarStudyAreaPresetId::EarthquakeCoPostseismic => InsarEmpiricalPresetSpec {
-            id,
-            label_zh: "地震同震与震后形变".to_string(),
-            label_en: "Coseismic & Postseismic Deformation".to_string(),
-            summary: "Wide-swath tectonic fault rupture with coseismic step offsets and logarithmic postseismic afterslip/relaxation.".to_string(),
-            recommended_sop: "sop_03_hyp3_mintpy_sbas".to_string(),
-            recommended_sensors: vec_str(&[
-                "Sentinel-1 IW Asc+Desc",
-                "NISAR L-band GUNW + POT",
-            ]),
-            typical_regions: vec_str(&[
-                "2019 Ridgecrest CA",
-                "2023 Kahramanmaras Turkey",
-                "2021 Maduo Qinghai",
-            ]),
-            mintpy: InsarMintPyPresetParams {
-                network_coherence_based: true,
-                network_min_coherence: 0.60,
-                network_keep_min_span_tree: true,
-                network_temp_base_max: Some(60.0),
-                network_perp_base_max: 200.0,
-                network_conn_num_max: None,
-                reference_min_coherence: 0.85,
-                unwrap_error_method: "bridging".to_string(),
-                unwrap_conn_comp_min_area: 2500.0,
-                unwrap_error_bridge_pts_radius: 50,
-                unwrap_error_ramp: "linear".to_string(),
-                inversion_weight_func: "var".to_string(),
-                inversion_mask_dataset: "no".to_string(),
-                inversion_mask_threshold: 0.40,
-                min_temp_coh: 0.65,
-                shadow_mask: true,
-                solid_earth_tides: true,
-                ionospheric_delay_method: "split_spectrum".to_string(),
-                tropo_method: "pyaps".to_string(),
-                deramp: "no".to_string(),
-                topographic_residual: true,
-                topographic_residual_poly_order: 2,
-                residual_rms_cutoff: 3.0,
-                time_func_polynomial: 1,
-                time_func_periodic: None,
-                prompt_step_func_date: true,
-                prompt_time_func_log: true,
-            },
-            hyp3: InsarHyp3PresetParams {
-                looks: "20x4".to_string(),
-                apply_water_mask: true,
-                phase_filter_parameter: 0.45,
-            },
-            c_band_adaptation: InsarBandAdaptation {
-                band: "C-band".to_string(),
-                sensor_examples: vec_str(&["Sentinel-1 IW Asc+Desc"]),
-                wavelength_m: C_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: C_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: Some(60.0),
-                network_perp_base_max_m: 200.0,
-                unwrap_conn_comp_min_area_40m: 2500.0,
-                unwrap_conn_comp_min_area_80m: 400.0,
-                unwrap_error_ramp: "linear".to_string(),
-                min_temp_coh: 0.65,
-                ionospheric_delay_method: "split_spectrum".to_string(),
-                notes: "Keep deramp=no to preserve far-field elastic coseismic lobe; use bridging (not blind phase_closure) across surface rupture and configure stepFuncDate + timeFunc.log.".to_string(),
-            },
-            l_band_adaptation: InsarBandAdaptation {
-                band: "L-band".to_string(),
-                sensor_examples: vec_str(&["NISAR L-band GUNW + POT"]),
-                wavelength_m: L_BAND_WAVELENGTH_M,
-                max_phase_gradient_cm_per_px: L_BAND_MAX_GRADIENT_CM_PER_PX,
-                network_temp_base_max_days: Some(120.0),
-                network_perp_base_max_m: 600.0,
-                unwrap_conn_comp_min_area_40m: 2500.0,
-                unwrap_conn_comp_min_area_80m: 400.0,
-                unwrap_error_ramp: "linear".to_string(),
-                min_temp_coh: 0.65,
-                ionospheric_delay_method: "split_spectrum".to_string(),
-                notes: "L-band tracks steeper near-fault deformation (up to 5.96 cm/px before POT) and requires split_spectrum ionospheric correction plus 400 px connCompMinArea at 80 m GUNW.".to_string(),
-            },
-            forbidden_configs: vec_str(&[
-                "deramp != no (fits and removes the genuine long-wavelength elastic coseismic deformation field)",
-                "blind phase_closure across a surface-rupturing fault without stepFuncDate",
-            ]),
-            physics_rationale: "Earthquake deformation generates a broad elastic ramp across the entire radar frame. Applying linear/quadratic deramping destroys the true tectonic signal; instead use solidEarthTides + split_spectrum ionospheric correction + PyAPS, disable deramp, and model the mainshock with stepFuncDate and postseismic decay with timeFunc.log.".to_string(),
-            citations: vec![
-                cite(
-                    "MintPy RidgecrestSenDT71 Template",
-                    "https://github.com/insarlab/MintPy/blob/main/docs/templates/RidgecrestSenDT71.txt",
-                ),
-                cite(
-                    "EarthScope 2026 MintPy NISAR Notebook",
-                    "https://github.com/isceplus/2026-earthscope_isceplus_course/blob/main/4.4_Intro_to_MintPy/smallbaselineApp_nisar.ipynb",
-                ),
-            ],
-        },
+    if let Some(reg) = cached_registry() {
+        if let Some(spec) = reg.scenarios.iter().find(|s| s.id == id) {
+            return spec.clone();
+        }
     }
+    fallback_minimal_preset(id)
+}
+
+fn fallback_minimal_preset(id: InsarStudyAreaPresetId) -> InsarEmpiricalPresetSpec {
+    InsarEmpiricalPresetSpec {
+        id,
+        label_zh: id.as_str().to_owned(),
+        label_en: id.as_str().to_owned(),
+        label_ja: id.as_str().to_owned(),
+        summary: "Fallback InSAR empirical preset.".to_owned(),
+        recommended_sop: "sop_03_hyp3_mintpy_sbas".to_owned(),
+        workflow_mode: InsarWorkflowMode::MintpySbas,
+        recommended_sensors: vec!["Sentinel-1 IW VV".to_owned()],
+        typical_regions: Vec::new(),
+        mintpy: InsarMintPyPresetParams {
+            network_coherence_based: true,
+            network_min_coherence: 0.45,
+            network_keep_min_span_tree: true,
+            network_temp_base_max: Some(60.0),
+            network_perp_base_max: 200.0,
+            network_conn_num_max: None,
+            reference_min_coherence: 0.85,
+            unwrap_error_method: "bridging+phase_closure".to_owned(),
+            unwrap_conn_comp_min_area: 1000.0,
+            unwrap_error_bridge_pts_radius: 50,
+            unwrap_error_ramp: "linear".to_owned(),
+            inversion_weight_func: "var".to_owned(),
+            inversion_mask_dataset: "no".to_owned(),
+            inversion_mask_threshold: 0.40,
+            min_temp_coh: 0.60,
+            shadow_mask: true,
+            solid_earth_tides: false,
+            ionospheric_delay_method: "no".to_owned(),
+            tropo_method: "pyaps".to_owned(),
+            deramp: "no".to_owned(),
+            topographic_residual: true,
+            topographic_residual_poly_order: 2,
+            residual_rms_cutoff: 3.0,
+            time_func_polynomial: 1,
+            time_func_periodic: None,
+            prompt_step_func_date: false,
+            prompt_time_func_log: false,
+        },
+        hyp3: InsarHyp3PresetParams {
+            looks: "10x2".to_owned(),
+            apply_water_mask: true,
+            phase_filter_parameter: 0.50,
+        },
+        dinsar_preset: None,
+        c_band_adaptation: InsarBandAdaptation {
+            band: "C-band".to_owned(),
+            sensor_examples: vec!["Sentinel-1 IW VV".to_owned()],
+            wavelength_m: C_BAND_WAVELENGTH_M,
+            max_phase_gradient_cm_per_px: C_BAND_MAX_GRADIENT_CM_PER_PX,
+            network_temp_base_max_days: Some(60.0),
+            network_perp_base_max_m: 200.0,
+            unwrap_conn_comp_min_area_40m: 1000.0,
+            unwrap_conn_comp_min_area_80m: 250.0,
+            unwrap_error_ramp: "linear".to_owned(),
+            min_temp_coh: 0.60,
+            ionospheric_delay_method: "no".to_owned(),
+            notes: "Fallback C-band adaptation.".to_owned(),
+        },
+        l_band_adaptation: InsarBandAdaptation {
+            band: "L-band".to_owned(),
+            sensor_examples: vec!["NISAR L-band GUNW".to_owned()],
+            wavelength_m: L_BAND_WAVELENGTH_M,
+            max_phase_gradient_cm_per_px: L_BAND_MAX_GRADIENT_CM_PER_PX,
+            network_temp_base_max_days: Some(120.0),
+            network_perp_base_max_m: 600.0,
+            unwrap_conn_comp_min_area_40m: 1000.0,
+            unwrap_conn_comp_min_area_80m: 250.0,
+            unwrap_error_ramp: "linear".to_owned(),
+            min_temp_coh: 0.60,
+            ionospheric_delay_method: "split_spectrum".to_owned(),
+            notes: "Fallback L-band adaptation.".to_owned(),
+        },
+        validity_boundaries: Vec::new(),
+        failure_warnings: Vec::new(),
+        forbidden_configs: Vec::new(),
+        physics_rationale: String::new(),
+        citations: Vec::new(),
+    }
+}
+
+/// Evaluate user or pipeline parameters against physical validity boundaries for a scenario,
+/// returning structured warnings whenever a configuration risks aliasing, signal erasure,
+/// or unwrapping failure.
+pub fn evaluate_preset_physical_warnings(
+    input: &InsarPhysicalWarningCheckInput,
+) -> Vec<InsarPhysicalWarning> {
+    let mut warnings = Vec::new();
+    let band = input.band.unwrap_or(InsarSensorBand::CBand);
+    let max_grad = band.max_phase_gradient_cm_per_px();
+    let tropo = input
+        .tropo_method
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let deramp = input
+        .deramp
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let unwrap = input
+        .unwrap_error_method
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"));
+    let iono = input
+        .ionospheric_delay_method
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    // 1. High-gradient fringe aliasing limit (lambda / 4 per pixel).
+    if let Some(grad) = input.estimated_gradient_cm_per_px {
+        if grad.is_finite() && grad > max_grad {
+            warnings.push(InsarPhysicalWarning {
+                code: "INSAR_WARN_FRINGE_ALIASING_POT_REQUIRED".to_owned(),
+                severity: InsarPhysicalWarningSeverity::Critical,
+                preset_id: input.preset_id,
+                field: "estimated_gradient_cm_per_px".to_owned(),
+                message: format!(
+                    "Estimated displacement gradient ({grad:.2} cm/px) exceeds the {} phase aliasing ceiling ({max_grad:.2} cm/px).",
+                    band.as_str()
+                ),
+                mitigation: "Shorten temporal baselines, switch to L-band (NISAR/ALOS-2), or escalate to Pixel Offset Tracking (POT).".to_owned(),
+            });
+        }
+    }
+
+    // 2. L-band ionospheric delay check (~18.5x stronger than C-band).
+    if band == InsarSensorBand::LBand && matches!(iono.as_deref(), Some("no")) {
+        warnings.push(InsarPhysicalWarning {
+            code: "INSAR_WARN_LBAND_IONOSPHERE_DISABLED".to_owned(),
+            severity: InsarPhysicalWarningSeverity::Warning,
+            preset_id: input.preset_id,
+            field: "ionospheric_delay_method".to_owned(),
+            message: "L-band ionospheric delay correction is disabled; L-band phase is ~18.5x more sensitive to ionospheric TEC ramps than C-band.".to_owned(),
+            mitigation: "Enable mintpy.ionosphericDelay.method = split_spectrum (or NISAR GUNW ionosphere layer).".to_owned(),
+        });
+    }
+
+    // 3. HYP3_GAMMA conncomp-absent downgrade notice for bridging+phase_closure.
+    if input.has_conncomp_all == Some(false)
+        && matches!(
+            unwrap.as_deref(),
+            Some("bridging+phase_closure" | "bridging_phase_closure")
+        )
+    {
+        warnings.push(InsarPhysicalWarning {
+            code: "INSAR_WARN_CONNCOMP_MISSING_DOWNGRADE".to_owned(),
+            severity: InsarPhysicalWarningSeverity::Warning,
+            preset_id: input.preset_id,
+            field: "unwrap_error_method".to_owned(),
+            message: "SNAPHU _conncomp layers are absent in this stack; bridging+phase_closure requires connected components and should be downgraded to phase_closure.".to_owned(),
+            mitigation: "Downgrade mintpy.unwrapError.method to phase_closure (or regenerate HyP3 pairs with SNAPHU conncomp enabled).".to_owned(),
+        });
+    }
+
+    let Some(preset_id) = input.preset_id else {
+        return warnings;
+    };
+
+    match preset_id {
+        InsarStudyAreaPresetId::UrbanSubsidence => {
+            if matches!(tropo.as_deref(), Some("height_correlation")) {
+                warnings.push(InsarPhysicalWarning {
+                    code: "INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN".to_owned(),
+                    severity: InsarPhysicalWarningSeverity::Critical,
+                    preset_id: Some(preset_id),
+                    field: "tropo_method".to_owned(),
+                    message: "Empirical height_correlation troposphere correction is ill-conditioned on flat urban basins and can bias subsidence estimates.".to_owned(),
+                    mitigation: "Use mintpy.troposphericDelay.method = pyaps (ERA5), gacos, or opera.".to_owned(),
+                });
+            }
+        }
+        InsarStudyAreaPresetId::AlpineVegetatedLandslide => {
+            if matches!(tropo.as_deref(), Some("height_correlation")) {
+                warnings.push(InsarPhysicalWarning {
+                    code: "INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN".to_owned(),
+                    severity: InsarPhysicalWarningSeverity::Critical,
+                    preset_id: Some(preset_id),
+                    field: "tropo_method".to_owned(),
+                    message: "Empirical height_correlation can absorb elevation-correlated alpine slope deformation.".to_owned(),
+                    mitigation: "Use mintpy.troposphericDelay.method = gacos or pyaps (ERA5).".to_owned(),
+                });
+            } else if matches!(tropo.as_deref(), Some("no")) {
+                warnings.push(InsarPhysicalWarning {
+                    code: "INSAR_WARN_STRATIFIED_TROPO_MISSING".to_owned(),
+                    severity: InsarPhysicalWarningSeverity::Warning,
+                    preset_id: Some(preset_id),
+                    field: "tropo_method".to_owned(),
+                    message: "Stratified tropospheric delay correction is disabled on steep alpine terrain.".to_owned(),
+                    mitigation: "Enable mintpy.troposphericDelay.method = gacos or pyaps (ERA5).".to_owned(),
+                });
+            }
+            if input.shadow_mask == Some(false) {
+                warnings.push(InsarPhysicalWarning {
+                    code: "INSAR_WARN_SHADOW_MASK_DISABLED".to_owned(),
+                    severity: InsarPhysicalWarningSeverity::Warning,
+                    preset_id: Some(preset_id),
+                    field: "shadow_mask".to_owned(),
+                    message: "Disabling mintpy.networkInversion.shadowMask on steep alpine canyons retains radar layover/shadow artifacts.".to_owned(),
+                    mitigation: "Enable mintpy.networkInversion.shadowMask = yes and verify ascending/descending visibility.".to_owned(),
+                });
+            }
+            if let Some(area) = input.unwrap_conn_comp_min_area {
+                if area.is_finite() && area >= 2000.0 {
+                    warnings.push(InsarPhysicalWarning {
+                        code: "INSAR_WARN_CONNCOMP_MIN_AREA_TOO_LARGE".to_owned(),
+                        severity: InsarPhysicalWarningSeverity::Warning,
+                        preset_id: Some(preset_id),
+                        field: "unwrap_conn_comp_min_area".to_owned(),
+                        message: format!(
+                            "unwrap_conn_comp_min_area ({area:.0} px) is too large for localized alpine landslide blocks."
+                        ),
+                        mitigation: "Lower mintpy.unwrapError.connCompMinArea to 500 px (40 m) or 150 px (80 m GUNW).".to_owned(),
+                    });
+                }
+            }
+        }
+        InsarStudyAreaPresetId::VolcanicDeformation => {
+            if matches!(tropo.as_deref(), Some("height_correlation")) {
+                warnings.push(InsarPhysicalWarning {
+                    code: "INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN".to_owned(),
+                    severity: InsarPhysicalWarningSeverity::Critical,
+                    preset_id: Some(preset_id),
+                    field: "tropo_method".to_owned(),
+                    message: "height_correlation erases genuine volcanic summit inflation/deflation that correlates with edifice elevation.".to_owned(),
+                    mitigation: "Switch mintpy.troposphericDelay.method to pyaps (ERA5) or gacos.".to_owned(),
+                });
+            } else if matches!(tropo.as_deref(), Some("no")) {
+                warnings.push(InsarPhysicalWarning {
+                    code: "INSAR_WARN_STRATIFIED_TROPO_MISSING".to_owned(),
+                    severity: InsarPhysicalWarningSeverity::Warning,
+                    preset_id: Some(preset_id),
+                    field: "tropo_method".to_owned(),
+                    message: "Tropospheric delay correction is disabled on a steep volcanic edifice where stratified atmosphere mimics magma inflation.".to_owned(),
+                    mitigation: "Enable mintpy.troposphericDelay.method = pyaps (ERA5) or gacos.".to_owned(),
+                });
+            }
+            if input.shadow_mask == Some(false) {
+                warnings.push(InsarPhysicalWarning {
+                    code: "INSAR_WARN_SHADOW_MASK_DISABLED".to_owned(),
+                    severity: InsarPhysicalWarningSeverity::Warning,
+                    preset_id: Some(preset_id),
+                    field: "shadow_mask".to_owned(),
+                    message: "Disabling shadowMask on steep volcanic caldera rims retains geometric layover/shadow artifacts.".to_owned(),
+                    mitigation: "Enable mintpy.networkInversion.shadowMask = yes.".to_owned(),
+                });
+            }
+        }
+        InsarStudyAreaPresetId::MiningLargeGradientCollapse => {
+            let max_days = match band {
+                InsarSensorBand::CBand => 24.0,
+                InsarSensorBand::LBand => 48.0,
+            };
+            if let Some(days) = input.network_temp_base_max_days {
+                if days.is_finite() && days > max_days {
+                    warnings.push(InsarPhysicalWarning {
+                        code: "INSAR_WARN_MINING_TEMPORAL_BASELINE_TOO_LONG".to_owned(),
+                        severity: InsarPhysicalWarningSeverity::Warning,
+                        preset_id: Some(preset_id),
+                        field: "network_temp_base_max".to_owned(),
+                        message: format!(
+                            "Temporal baseline cap ({days:.0} d) exceeds the recommended {} limit ({max_days:.0} d) for rapid mining collapse.",
+                            band.as_str()
+                        ),
+                        mitigation: format!(
+                            "Cap mintpy.network.tempBaseMax <= {max_days:.0} d with connNumMax=2, or escalate to POT."
+                        ),
+                    });
+                }
+            }
+            if input.network_conn_num_max.is_some_and(|c| c <= 2)
+                && matches!(
+                    unwrap.as_deref(),
+                    Some("phase_closure" | "bridging+phase_closure" | "bridging_phase_closure")
+                )
+            {
+                warnings.push(InsarPhysicalWarning {
+                    code: "INSAR_WARN_PHASE_CLOSURE_LOW_REDUNDANCY".to_owned(),
+                    severity: InsarPhysicalWarningSeverity::Warning,
+                    preset_id: Some(preset_id),
+                    field: "unwrap_error_method".to_owned(),
+                    message: "phase_closure lacks closed-triangle redundancy on connNumMax <= 2 mining chains.".to_owned(),
+                    mitigation: "Use mintpy.unwrapError.method = bridging (with SNAPHU conncomp).".to_owned(),
+                });
+            }
+        }
+        InsarStudyAreaPresetId::PermafrostSeasonalFreezeThaw => {
+            if let Some(ref d) = deramp {
+                if d != "no" {
+                    warnings.push(InsarPhysicalWarning {
+                        code: "INSAR_WARN_DERAMP_REMOVES_REGIONAL_SIGNAL".to_owned(),
+                        severity: InsarPhysicalWarningSeverity::Critical,
+                        preset_id: Some(preset_id),
+                        field: "deramp".to_owned(),
+                        message: format!(
+                            "deramp = '{d}' removes broad regional permafrost subsidence and seasonal heave gradients."
+                        ),
+                        mitigation: "Set mintpy.deramp = no and enable mintpy.solidEarthTides = yes.".to_owned(),
+                    });
+                }
+            }
+            if matches!(tropo.as_deref(), Some("no")) {
+                warnings.push(InsarPhysicalWarning {
+                    code: "INSAR_WARN_STRATIFIED_TROPO_MISSING".to_owned(),
+                    severity: InsarPhysicalWarningSeverity::Warning,
+                    preset_id: Some(preset_id),
+                    field: "tropo_method".to_owned(),
+                    message: "Tropospheric delay correction is disabled on an alpine/arctic permafrost stack.".to_owned(),
+                    mitigation: "Enable mintpy.troposphericDelay.method = pyaps (ERA5).".to_owned(),
+                });
+            }
+            if let Some(span_yr) = input.stack_span_years {
+                if span_yr.is_finite() && span_yr < 1.5 {
+                    warnings.push(InsarPhysicalWarning {
+                        code: "INSAR_WARN_PERMAFROST_SHORT_TIME_SPAN".to_owned(),
+                        severity: InsarPhysicalWarningSeverity::Warning,
+                        preset_id: Some(preset_id),
+                        field: "stack_span_years".to_owned(),
+                        message: format!(
+                            "Time-series span ({span_yr:.2} yr) is shorter than 1.5 years; secular permafrost trend cannot be cleanly separated from seasonal freeze-thaw."
+                        ),
+                        mitigation: "Extend stack to >= 2.0 years with annual winter-to-winter pairs and timeFunc.periodic = 1.0,0.5.".to_owned(),
+                    });
+                }
+            }
+        }
+        InsarStudyAreaPresetId::EarthquakeCoPostseismic => {
+            if let Some(ref d) = deramp {
+                if d != "no" {
+                    warnings.push(InsarPhysicalWarning {
+                        code: "INSAR_WARN_DERAMP_REMOVES_REGIONAL_SIGNAL".to_owned(),
+                        severity: InsarPhysicalWarningSeverity::Critical,
+                        preset_id: Some(preset_id),
+                        field: "deramp".to_owned(),
+                        message: format!(
+                            "deramp = '{d}' fits and removes the genuine long-wavelength elastic coseismic deformation field."
+                        ),
+                        mitigation: "Set mintpy.deramp = no and use solidEarthTides + split_spectrum + pyaps.".to_owned(),
+                    });
+                }
+            }
+            let missing_step = input
+                .topographic_residual_step_func_date
+                .as_deref()
+                .map(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("no"))
+                .unwrap_or(true);
+            if missing_step {
+                warnings.push(InsarPhysicalWarning {
+                    code: "INSAR_WARN_COSEISMIC_STEP_DATE_MISSING".to_owned(),
+                    severity: InsarPhysicalWarningSeverity::Warning,
+                    preset_id: Some(preset_id),
+                    field: "topographic_residual_step_func_date".to_owned(),
+                    message: "Mainshock stepFuncDate is unset for an earthquake coseismic/postseismic stack.".to_owned(),
+                    mitigation: "Set mintpy.topographicResidual.stepFuncDate to the mainshock date (YYYYMMDD or YYYYMMDDTHHMM) and optionally configure mintpy.timeFunc.log.".to_owned(),
+                });
+            }
+        }
+    }
+
+    warnings
 }
 
 fn ensure_no_cfg_injection(field: &str, value: &str) -> Result<(), String> {
@@ -871,6 +989,44 @@ fn validate_periodic_list(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate `mintpy.timeFunc.log` syntax: `no` or `<YYYYMMDD>,<tau_days>` (optionally comma-separated pairs or single `YYYYMMDD,tau`).
+fn validate_time_func_log(field: &str, value: &str) -> Result<(), String> {
+    ensure_no_cfg_injection(field, value)?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("no") {
+        return Ok(());
+    }
+    let tokens: Vec<&str> = trimmed.split(',').collect();
+    if tokens.len() < 2 || !tokens.len().is_multiple_of(2) {
+        return Err(format!(
+            "Invalid {field} value '{trimmed}': expected 'no' or comma-separated YYYYMMDD,tau_days pairs (e.g. 20190705,30.0)"
+        ));
+    }
+    for pair in tokens.chunks_exact(2) {
+        let date_tok = pair[0].trim();
+        let tau_tok = pair[1].trim();
+        if !is_valid_step_date_token(date_tok) {
+            return Err(format!(
+                "Invalid {field} onset date '{date_tok}': expected YYYYMMDD or YYYYMMDDTHHMM"
+            ));
+        }
+        if tau_tok.is_empty() || !tau_tok.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return Err(format!(
+                "Invalid {field} decay constant '{tau_tok}': expected positive finite number"
+            ));
+        }
+        let tau: f64 = tau_tok.parse().map_err(|_| {
+            format!("Invalid {field} decay constant '{tau_tok}': not a valid number")
+        })?;
+        if !tau.is_finite() || tau <= 0.0 {
+            return Err(format!(
+                "Invalid {field} decay constant '{tau_tok}': must be > 0"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate preset or user-overridden MintPy `.cfg` string fields against strict allowlists
 /// and character grammars to prevent `.cfg` newline/directive injection.
 pub fn validate_preset_config_whitelist(input: &PresetConfigWhitelistInput) -> Result<(), String> {
@@ -901,6 +1057,72 @@ pub fn validate_preset_config_whitelist(input: &PresetConfigWhitelistInput) -> R
     Ok(())
 }
 
+/// Validate extended Slice 1 MintPy `.cfg` fields without breaking existing `PresetConfigWhitelistInput` callers.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_extended_cfg_fields(
+    ionospheric_delay_method: Option<&str>,
+    time_func_log: Option<&str>,
+    residual_rms_cutoff: Option<f64>,
+    min_temp_coh: Option<f64>,
+    reference_min_coherence: Option<f64>,
+    topographic_residual_poly_order: Option<u32>,
+    time_func_polynomial: Option<u32>,
+    sensor_band: Option<&str>,
+) -> Result<(), String> {
+    const IONO_ALLOWLIST: &[&str] = &["no", "split_spectrum"];
+
+    if let Some(iono) = ionospheric_delay_method {
+        validate_allowlist("ionospheric_delay_method", iono, IONO_ALLOWLIST)?;
+    }
+    if let Some(log_spec) = time_func_log {
+        validate_time_func_log("time_func_log", log_spec)?;
+    }
+    if let Some(cutoff) = residual_rms_cutoff {
+        if !cutoff.is_finite() || cutoff <= 0.0 || cutoff > 100.0 {
+            return Err(format!(
+                "Invalid residual_rms_cutoff '{cutoff}': must be finite and in (0, 100]"
+            ));
+        }
+    }
+    if let Some(coh) = min_temp_coh {
+        if !coh.is_finite() || !(0.0..=1.0).contains(&coh) {
+            return Err(format!(
+                "Invalid min_temp_coh '{coh}': must be finite and in [0.0, 1.0]"
+            ));
+        }
+    }
+    if let Some(ref_coh) = reference_min_coherence {
+        if !ref_coh.is_finite() || !(0.0..=1.0).contains(&ref_coh) {
+            return Err(format!(
+                "Invalid reference_min_coherence '{ref_coh}': must be finite and in [0.0, 1.0]"
+            ));
+        }
+    }
+    if let Some(poly) = topographic_residual_poly_order {
+        if poly == 0 || poly > 4 {
+            return Err(format!(
+                "Invalid topographic_residual_poly_order '{poly}': expected 1..=4"
+            ));
+        }
+    }
+    if let Some(poly) = time_func_polynomial {
+        if poly == 0 || poly > 4 {
+            return Err(format!(
+                "Invalid time_func_polynomial '{poly}': expected 1..=4"
+            ));
+        }
+    }
+    if let Some(band_raw) = sensor_band {
+        ensure_no_cfg_injection("sensor_band", band_raw)?;
+        if !band_raw.trim().is_empty() && InsarSensorBand::from_str_band(band_raw).is_none() {
+            return Err(format!(
+                "Unsupported sensor_band '{band_raw}': expected c_band or l_band"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Read-only Tauri IPC command returning all 6 study-area empirical presets (SSOT).
 #[tauri::command]
 pub fn list_insar_study_area_presets() -> Vec<InsarEmpiricalPresetSpec> {
@@ -913,6 +1135,28 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn embedded_json_contract_parses_and_validates_cleanly() {
+        let reg = load_embedded_preset_registry()
+            .expect("embedded contracts/v3/insar-scenario-presets.v1.json must be valid");
+        assert_eq!(reg.schema_version, "1.0.0");
+        assert_eq!(reg.contract_id, "eostage.insar.scenario_presets.v1");
+        assert_eq!(reg.scenarios.len(), 6);
+
+        let eq = get_insar_study_area_preset(InsarStudyAreaPresetId::EarthquakeCoPostseismic);
+        assert_eq!(
+            eq.workflow_mode,
+            InsarWorkflowMode::DinsarSinglePairOrMintpyPostseismic
+        );
+        assert!(eq.dinsar_preset.is_some());
+
+        let urban = get_insar_study_area_preset(InsarStudyAreaPresetId::UrbanSubsidence);
+        assert_eq!(urban.workflow_mode, InsarWorkflowMode::MintpySbas);
+        assert!(!urban.label_ja.is_empty());
+        assert!(!urban.validity_boundaries.is_empty());
+        assert!(!urban.failure_warnings.is_empty());
+    }
+
+    #[test]
     fn returns_all_six_unique_presets_with_valid_whitelisted_defaults() {
         let presets = all_insar_study_area_presets();
         assert_eq!(presets.len(), 6);
@@ -923,8 +1167,11 @@ mod tests {
         for preset in &presets {
             assert!(!preset.label_zh.is_empty());
             assert!(!preset.label_en.is_empty());
+            assert!(!preset.label_ja.is_empty());
             assert!(!preset.recommended_sensors.is_empty());
             assert!(!preset.typical_regions.is_empty());
+            assert!(!preset.validity_boundaries.is_empty());
+            assert!(!preset.failure_warnings.is_empty());
             assert!(!preset.forbidden_configs.is_empty());
             assert!(!preset.physics_rationale.is_empty());
             assert!(!preset.citations.is_empty());
@@ -1052,7 +1299,6 @@ mod tests {
         };
         assert!(validate_preset_config_whitelist(&valid_multi_dates).is_ok());
 
-        // Real calendar validation (leap year vs impossible dates)
         let valid_leap = PresetConfigWhitelistInput {
             step_func_date: Some("20240229".to_string()),
             ..Default::default()
@@ -1076,7 +1322,6 @@ mod tests {
             );
         }
 
-        // Unicode line separator before trim and INI ';' comment injection
         let unicode_sep = PresetConfigWhitelistInput {
             deramp: Some("\u{2028}linear".to_string()),
             ..Default::default()
@@ -1088,6 +1333,164 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_preset_config_whitelist(&semicolon_comment).is_err());
+    }
+
+    #[test]
+    fn extended_cfg_validation_accepts_valid_and_rejects_bad_values() {
+        assert!(validate_extended_cfg_fields(
+            Some("split_spectrum"),
+            Some("20190705,30.0"),
+            Some(3.0),
+            Some(0.65),
+            Some(0.85),
+            Some(2),
+            Some(1),
+            Some("l_band"),
+        )
+        .is_ok());
+
+        assert!(validate_extended_cfg_fields(
+            Some("split_spectrum\nmalicious=1"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(validate_extended_cfg_fields(
+            None,
+            Some("20190705"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(validate_extended_cfg_fields(
+            None,
+            Some("20190705,-5.0"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(
+            validate_extended_cfg_fields(None, None, Some(0.0), None, None, None, None, None)
+                .is_err()
+        );
+        assert!(
+            validate_extended_cfg_fields(None, None, None, Some(1.5), None, None, None, None)
+                .is_err()
+        );
+        assert!(validate_extended_cfg_fields(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("x_band"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn physical_warnings_trigger_on_validity_boundary_violations() {
+        // 1. C-band fringe aliasing > 1.38 cm/px vs L-band tolerance up to 5.96 cm/px
+        let c_alias = evaluate_preset_physical_warnings(&InsarPhysicalWarningCheckInput {
+            preset_id: Some(InsarStudyAreaPresetId::MiningLargeGradientCollapse),
+            band: Some(InsarSensorBand::CBand),
+            estimated_gradient_cm_per_px: Some(2.5),
+            network_temp_base_max_days: Some(48.0),
+            network_conn_num_max: Some(2),
+            unwrap_error_method: Some("bridging+phase_closure".to_owned()),
+            ..Default::default()
+        });
+        let c_codes: HashSet<&str> = c_alias.iter().map(|w| w.code.as_str()).collect();
+        assert!(c_codes.contains("INSAR_WARN_FRINGE_ALIASING_POT_REQUIRED"));
+        assert!(c_codes.contains("INSAR_WARN_MINING_TEMPORAL_BASELINE_TOO_LONG"));
+        assert!(c_codes.contains("INSAR_WARN_PHASE_CLOSURE_LOW_REDUNDANCY"));
+
+        let l_ok_grad = evaluate_preset_physical_warnings(&InsarPhysicalWarningCheckInput {
+            preset_id: Some(InsarStudyAreaPresetId::MiningLargeGradientCollapse),
+            band: Some(InsarSensorBand::LBand),
+            estimated_gradient_cm_per_px: Some(2.5),
+            network_temp_base_max_days: Some(48.0),
+            ionospheric_delay_method: Some("split_spectrum".to_owned()),
+            ..Default::default()
+        });
+        assert!(l_ok_grad.is_empty(), "L-band should tolerate 2.5 cm/px");
+
+        // 2. Volcanic height_correlation and missing tropo
+        let volc_hc = evaluate_preset_physical_warnings(&InsarPhysicalWarningCheckInput {
+            preset_id: Some(InsarStudyAreaPresetId::VolcanicDeformation),
+            tropo_method: Some("height_correlation".to_owned()),
+            shadow_mask: Some(false),
+            ..Default::default()
+        });
+        assert!(volc_hc
+            .iter()
+            .any(|w| w.code == "INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN"
+                && w.severity == InsarPhysicalWarningSeverity::Critical));
+        assert!(volc_hc
+            .iter()
+            .any(|w| w.code == "INSAR_WARN_SHADOW_MASK_DISABLED"));
+
+        let volc_no_tropo = evaluate_preset_physical_warnings(&InsarPhysicalWarningCheckInput {
+            preset_id: Some(InsarStudyAreaPresetId::VolcanicDeformation),
+            tropo_method: Some("no".to_owned()),
+            ..Default::default()
+        });
+        assert!(volc_no_tropo
+            .iter()
+            .any(|w| w.code == "INSAR_WARN_STRATIFIED_TROPO_MISSING"));
+
+        // 3. Permafrost deramp + short span + missing tropo
+        let perm = evaluate_preset_physical_warnings(&InsarPhysicalWarningCheckInput {
+            preset_id: Some(InsarStudyAreaPresetId::PermafrostSeasonalFreezeThaw),
+            deramp: Some("linear".to_owned()),
+            tropo_method: Some("no".to_owned()),
+            stack_span_years: Some(0.9),
+            ..Default::default()
+        });
+        let p_codes: HashSet<&str> = perm.iter().map(|w| w.code.as_str()).collect();
+        assert!(p_codes.contains("INSAR_WARN_DERAMP_REMOVES_REGIONAL_SIGNAL"));
+        assert!(p_codes.contains("INSAR_WARN_STRATIFIED_TROPO_MISSING"));
+        assert!(p_codes.contains("INSAR_WARN_PERMAFROST_SHORT_TIME_SPAN"));
+
+        // 4. Earthquake deramp + missing stepFuncDate + L-band ionosphere off
+        let eq = evaluate_preset_physical_warnings(&InsarPhysicalWarningCheckInput {
+            preset_id: Some(InsarStudyAreaPresetId::EarthquakeCoPostseismic),
+            band: Some(InsarSensorBand::LBand),
+            deramp: Some("quadratic".to_owned()),
+            ionospheric_delay_method: Some("no".to_owned()),
+            ..Default::default()
+        });
+        let e_codes: HashSet<&str> = eq.iter().map(|w| w.code.as_str()).collect();
+        assert!(e_codes.contains("INSAR_WARN_DERAMP_REMOVES_REGIONAL_SIGNAL"));
+        assert!(e_codes.contains("INSAR_WARN_COSEISMIC_STEP_DATE_MISSING"));
+        assert!(e_codes.contains("INSAR_WARN_LBAND_IONOSPHERE_DISABLED"));
+
+        // 5. Alpine oversized connCompMinArea + conncomp absent downgrade
+        let alpine = evaluate_preset_physical_warnings(&InsarPhysicalWarningCheckInput {
+            preset_id: Some(InsarStudyAreaPresetId::AlpineVegetatedLandslide),
+            unwrap_conn_comp_min_area: Some(2500.0),
+            unwrap_error_method: Some("bridging+phase_closure".to_owned()),
+            has_conncomp_all: Some(false),
+            ..Default::default()
+        });
+        let a_codes: HashSet<&str> = alpine.iter().map(|w| w.code.as_str()).collect();
+        assert!(a_codes.contains("INSAR_WARN_CONNCOMP_MIN_AREA_TOO_LARGE"));
+        assert!(a_codes.contains("INSAR_WARN_CONNCOMP_MISSING_DOWNGRADE"));
     }
 
     #[test]
