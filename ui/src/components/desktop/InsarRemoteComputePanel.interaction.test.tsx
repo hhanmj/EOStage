@@ -9,6 +9,7 @@ import {
   InsarRemoteComputePanel,
   REMOTE_JOB_SPECS_STORAGE_KEY,
 } from "@/components/desktop/InsarRemoteComputePanel";
+import { setWsl2PlatformOverrideForTests } from "@/shell/api/wsl2Runtime";
 import {
   deriveFreshRemoteRunDir,
   registerRemotePullbackLayer,
@@ -873,4 +874,197 @@ test("P1-12: InsarRemoteComputePanel invalidates preflight digest on ANY buildSp
     );
     assert.equal(nextZoneW.value.includes("proj-alpha"), false);
   });
+});
+
+test("InsarRemoteComputePanel switches cleanly to Local WSL2 target view on non-Windows", async () => {
+  setWsl2PlatformOverrideForTests(false);
+  setRemoteComputeTestAdapterForTests({
+    listProfiles: async () => [SAMPLE_PROFILE],
+    listJobs: async () => ({ jobs: [], reconcile_warnings: [] }),
+  });
+
+  try {
+    const view = render(
+      <InsarRemoteComputePanel
+        projectId="proj-wsl2"
+        projectRoot="/tmp/proj-wsl2"
+        projectAoiBbox={[-118.5, 34.0, -117.5, 35.0]}
+      />,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("remote-panel-target-switcher"));
+    });
+
+    fireEvent.click(view.getByTestId("remote-panel-target-wsl2"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("wsl2-setup-wizard"));
+      assert.ok(view.getByTestId("wsl2-non-windows-notice"));
+    });
+
+    fireEvent.click(view.getByTestId("remote-panel-target-ssh"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("remote-panel-preflight-btn"));
+    });
+  } finally {
+    setWsl2PlatformOverrideForTests(null);
+  }
+});
+
+test("P1-2: Local WSL2 target keeps job form, preflight, submit, and supervisor mounted below wizard without Slurm partition", async () => {
+  const {
+    DEFAULT_WSL2_DISTRO_NAME,
+    DEFAULT_WSL2_PROFILE_ID,
+    setWsl2RuntimeTestAdapterForTests,
+  } = await import("@/shell/api/wsl2Runtime");
+
+  const wsl2Profile: RemoteSshProfileRecord = {
+    profile_id: DEFAULT_WSL2_PROFILE_ID,
+    display_name: "Local WSL2 (EOStage-ISCE3)",
+    target_kind: "local_wsl2",
+    host: "localhost",
+    port: 22,
+    user: "eostage",
+    auth: { mode: "ssh_agent" },
+    host_key_policy: "strict_yes",
+    default_zone_r_root: "/mnt/c/EOStage/data",
+    default_zone_w_root: "/var/eostage",
+    default_partition: "",
+    default_account: null,
+    connect_timeout_secs: 15,
+    wsl2_target: {
+      id: `local_wsl2:${DEFAULT_WSL2_DISTRO_NAME}`,
+      distro_name: DEFAULT_WSL2_DISTRO_NAME,
+      install_dir_win: "C:\\EOStage\\wsl2-isce3",
+      work_root_posix: "/var/eostage",
+      conda_env_dir: "/opt/eostage-env",
+      gpu_enabled: true,
+      network_policy: "deny",
+    },
+  };
+
+  const preflightSpecs: InsarStackJobSpec[] = [];
+  const submittedSpecs: InsarStackJobSpec[] = [];
+
+  setWsl2PlatformOverrideForTests(true);
+  setWsl2RuntimeTestAdapterForTests({
+    preflight: async () => ({
+      available: true,
+      host_supported: true,
+      target_distro: DEFAULT_WSL2_DISTRO_NAME,
+      distro_state: "stopped",
+      distro_version: 2,
+      sandbox_enforcement: "bwrap_ro_zone_r",
+      bwrap_ro_verified: true,
+      wsl_conf_hardened: true,
+      ext4_free_gb: 80,
+      gpu_available: true,
+      gpu_model: "NVIDIA RTX 4080",
+      detected_packages: { isce3: "0.24.0" },
+      host_report: {
+        available: true,
+        host_supported: true,
+        target_distro: DEFAULT_WSL2_DISTRO_NAME,
+        distro_state: "stopped",
+        distro_version: 2,
+        host_status: {
+          default_distribution: DEFAULT_WSL2_DISTRO_NAME,
+          default_version: 2,
+          wsl_version: "2.3.26.0",
+          kernel_version: "5.15.167.4-microsoft-standard-WSL2",
+          kernel_semver: [5, 15, 167],
+          virtualization_disabled: false,
+        },
+        installed_distros: [
+          {
+            name: DEFAULT_WSL2_DISTRO_NAME,
+            state: "stopped",
+            version: 2,
+            is_default: true,
+          },
+        ],
+        supports_gpu: true,
+        supports_dockerless_linux: true,
+        blockers: [],
+        warnings: [],
+      },
+      blockers: [],
+      warnings: [],
+    }),
+  });
+  setRemoteComputeTestAdapterForTests({
+    listProfiles: async () => [SAMPLE_PROFILE, wsl2Profile],
+    upsertProfile: async (p) => p,
+    listJobs: async () => ({ jobs: [], reconcile_warnings: [] }),
+    preflight: async (spec) => {
+      preflightSpecs.push(spec);
+      return {
+        ...SAMPLE_PREFLIGHT,
+        preflight: { ...SAMPLE_PREFLIGHT.preflight, engine: spec.engine },
+        plan: { ...SAMPLE_PREFLIGHT.plan, engine: spec.engine },
+      };
+    },
+    submit: async ({ spec }) => {
+      submittedSpecs.push(spec);
+      return {
+        engine: spec.engine,
+        project_id: spec.project_id,
+        run_id: spec.run_id,
+        plan_digest_sha256: "wsl2plan123",
+        client_submission_token: "tok-wsl2-1",
+        slurm_job_id: "wsl2-pid-99",
+        slurm_job_name: "eostage-wsl2-1",
+        dependent_job_ids: [],
+        zone_w_run_dir: spec.zone_w_run_dir,
+        reused_existing_job: false,
+      };
+    },
+  });
+
+  try {
+    const view = render(
+      <InsarRemoteComputePanel
+        projectId="proj-wsl2-exec"
+        projectRoot="/tmp/proj-wsl2-exec"
+        projectAoiBbox={[-118.5, 34.0, -117.5, 35.0]}
+      />,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("remote-panel-target-switcher"));
+    });
+
+    fireEvent.click(view.getByTestId("remote-panel-target-wsl2"));
+
+    // Wizard AND job form must both be mounted; Slurm partition field must be hidden
+    await waitFor(() => {
+      assert.ok(view.getByTestId("wsl2-setup-wizard"));
+      assert.ok(view.getByTestId("wsl2-ready-badge"));
+      assert.ok(view.getByTestId("remote-panel-preflight-btn"));
+    });
+    assert.equal(view.queryByTestId("remote-panel-partition"), null);
+
+    // Profile label displays WSL2 distro name instead of user@host
+    const profileSelectText = view.getByTestId("remote-panel-profile-select").textContent ?? "";
+    assert.match(profileSelectText, /WSL2 · EOStage-ISCE3/);
+    assert.equal(profileSelectText.includes("@:22"), false);
+
+    // Preflight & submit succeed with engine locked to isce3_compass_nisar and strict-identifier partition sentinel
+    fireEvent.click(view.getByTestId("remote-panel-preflight-btn"));
+    await waitFor(() => view.getByTestId("remote-submit-confirm-card"));
+    assert.equal(preflightSpecs.length, 1);
+    assert.equal(preflightSpecs[0].engine, "isce3_compass_nisar");
+    assert.equal(preflightSpecs[0].slurm_partition, "wsl2-local");
+    assert.match(preflightSpecs[0].slurm_partition, /^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/);
+    assert.equal(preflightSpecs[0].target_profile_id, DEFAULT_WSL2_PROFILE_ID);
+
+    fireEvent.click(view.getByTestId("remote-submit-confirm-btn"));
+    await waitFor(() => view.getByTestId("remote-job-supervisor-card"));
+    assert.equal(submittedSpecs.length, 1);
+    assert.equal(submittedSpecs[0].engine, "isce3_compass_nisar");
+    assert.equal(submittedSpecs[0].target_profile_id, DEFAULT_WSL2_PROFILE_ID);
+  } finally {
+    setWsl2PlatformOverrideForTests(null);
+    setWsl2RuntimeTestAdapterForTests(null);
+  }
 });

@@ -8,6 +8,25 @@ export type RemoteAuthMode =
 
 export type HostKeyPolicy = "strict_yes" | "accept_new";
 
+export type ComputeTargetKind =
+  | "local_host"
+  | "local_wsl2"
+  | "remote_ssh"
+  | "slurm_hpc"
+  | "cloud_gee";
+
+export type Wsl2NetworkPolicy = "deny";
+
+export interface LocalWsl2Target {
+  id?: string;
+  distro_name?: string;
+  install_dir_win: string;
+  work_root_posix?: string;
+  conda_env_dir?: string;
+  gpu_enabled?: boolean;
+  network_policy?: Wsl2NetworkPolicy;
+}
+
 export interface RemoteSshProfileRecord {
   profile_id: string;
   display_name: string;
@@ -23,6 +42,8 @@ export interface RemoteSshProfileRecord {
   default_partition?: string | null;
   default_account?: string | null;
   connect_timeout_secs: number;
+  target_kind?: ComputeTargetKind;
+  wsl2_target?: LocalWsl2Target | null;
 }
 
 export type RemoteInsarEngineKind =
