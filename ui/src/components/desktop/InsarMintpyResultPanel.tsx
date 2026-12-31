@@ -60,6 +60,7 @@ import {
 import type { QgisExportResponse, QgisInteropInvoker } from "@/lib/qgisInteropClient";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import type { Hyp3MintpyTropoMethod } from "@/shell/api/hyp3";
+import type { InsarTsInvariantFlag } from "@/lib/insarTsBridge";
 
 export interface MintpyOverviewData {
   preview_png_path?: string;
@@ -125,10 +126,14 @@ export interface MintpyOverviewData {
 
 export interface MintpyPixelData {
   status: "ok" | "out_of_bounds" | "masked_nodata" | string;
-  row?: number;
-  col?: number;
-  lat?: number;
-  lon?: number;
+  row?: number | null;
+  col?: number | null;
+  lat?: number | null;
+  lon?: number | null;
+  unit?: string;
+  los_sign?: string;
+  wavelength_m?: number | null;
+  orbit_direction?: string | null;
   reference_date?: string | null;
   reference_y?: number | null;
   reference_x?: number | null;
@@ -138,15 +143,18 @@ export interface MintpyPixelData {
   velocity_mm_yr?: number | null;
   velocity_std_mm_yr?: number | null;
   fitted_velocity_mm_yr?: number | null;
+  seasonal_amplitude_mm?: number | null;
+  step_offset_mm?: number | null;
   temporal_coherence?: number | null;
   dem_height_m?: number | null;
-  fit_model?: "linear" | "linear_seasonal" | string;
+  fit_model?: "linear" | "linear_seasonal" | "linear_step" | string;
   fit_rms_mm?: number | null;
   dates?: string[];
   raw_mm?: number[];
   corrected_mm?: number[];
   fitted_mm?: number[];
   residual_mm?: number[];
+  invariant_flags?: InsarTsInvariantFlag[];
 }
 
 export interface MintpyCorrectionsSummary {
@@ -233,6 +241,9 @@ export interface InsarMintpyResultPanelProps {
   requestedVelocityVabsOverride?: number | null;
   requestedVelocityVminOverride?: number | null;
   requestedVelocityVmaxOverride?: number | null;
+  /** Optional transect endpoints rendered on the Step 05 velocity map. */
+  transectStart?: { lat: number; lon: number } | null;
+  transectEnd?: { lat: number; lon: number } | null;
   /** Optional QGIS bundle export provenance & dependency hooks. */
   condaEnvPath?: string | null;
   stackId?: string | null;
@@ -304,6 +315,8 @@ export function InsarMintpyResultPanel({
   requestedVelocityVminOverride,
   requestedVelocityVmaxOverride,
   onChangeVelocityDisplay,
+  transectStart = null,
+  transectEnd = null,
   condaEnvPath = null,
   stackId = null,
   stackName = null,
@@ -1005,6 +1018,8 @@ export function InsarMintpyResultPanel({
                 lat: pin.lat,
                 lon: pin.lon,
               }))}
+              transectStart={transectStart}
+              transectEnd={transectEnd}
               onClickLatLon={(lat, lon) => {
                 if (onPickLatLon) onPickLatLon(lat, lon);
               }}

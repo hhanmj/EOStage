@@ -110,6 +110,14 @@ import {
   type InsarTimeSeriesReferencePixel,
 } from "./InsarTimeSeriesDrawer";
 import {
+  hasInsarTsTestAdapter,
+  insarTsQueryPoint,
+  isInsarTsDesktopRuntimeAvailable,
+  normalizeYyyyMmDd,
+  resolveMintpyRelDir,
+  type InsarTsFitModel,
+} from "@/lib/insarTsBridge";
+import {
   INSAR_STUDY_AREA_PRESETS_FALLBACK,
   evaluateInsarPresetRedlines,
   getEffectivePresetMintPyForBand,
@@ -608,7 +616,13 @@ export function InsarInversionTab({
 
   const [corrRefLalo, setCorrRefLalo] = useState<string>("auto");
   const [corrRefDate, setCorrRefDate] = useState<string>("auto");
-  const [fitModel, setFitModel] = useState<"linear" | "linear_seasonal">("linear");
+  const [fitModel, setFitModel] = useState<InsarTsFitModel>("linear");
+  const [drawerStepDate, setDrawerStepDate] = useState<string>("");
+  const [transectStart, setTransectStart] = useState<{ lat: number; lon: number } | null>(null);
+  const [transectEnd, setTransectEnd] = useState<{ lat: number; lon: number } | null>(null);
+  const [pickingTransectEndpoint, setPickingTransectEndpoint] = useState<"start" | "end" | null>(
+    null,
+  );
   const [lastPickedCoords, setLastPickedCoords] = useState<{ row: number; col: number } | null>(null);
   const pixelQueryTrackerRef = useRef(createInsarMapGenerationTracker());
 
@@ -1268,29 +1282,71 @@ export function InsarInversionTab({
     }
   };
 
+  const activeMintpyRelDir = useMemo(
+    () => resolveMintpyRelDir(activePipelineWs || workspaceDir, pipelineStatus?.mintpy_dir),
+    [activePipelineWs, pipelineStatus?.mintpy_dir, workspaceDir],
+  );
+
+  const queryPreferredPoint = useCallback(
+    async (
+      wsPath: string,
+      target: { row?: number; col?: number; lat?: number; lon?: number },
+      model: InsarTsFitModel,
+      stepDateOverride?: string,
+    ): Promise<MintpyPixelData> => {
+      const useCoSourced =
+        hasInsarTsTestAdapter() ||
+        model === "linear_step" ||
+        (await isInsarTsDesktopRuntimeAvailable());
+      if (useCoSourced) {
+        const normalizedStep =
+          model === "linear_step"
+            ? normalizeYyyyMmDd(stepDateOverride ?? drawerStepDate)
+            : null;
+        return insarTsQueryPoint({
+          workspace_dir: wsPath,
+          conda_env_path: effectiveCondaPrefix,
+          mintpy_rel_dir: resolveMintpyRelDir(wsPath, pipelineStatus?.mintpy_dir),
+          ...target,
+          fit_model: model,
+          ...(normalizedStep ? { step_date: normalizedStep } : {}),
+        }) as Promise<MintpyPixelData>;
+      }
+      return (await insarMintpyQueryPixel({
+        workspace_dir: wsPath,
+        conda_env_path: effectiveCondaPrefix,
+        ...target,
+        fit_model: model === "linear_seasonal" ? "linear_seasonal" : "linear",
+      })) as unknown as MintpyPixelData;
+    },
+    [drawerStepDate, effectiveCondaPrefix, pipelineStatus?.mintpy_dir],
+  );
+
   const loadPixelSeries = useCallback(
     async (
       wsPath: string,
       row: number,
       col: number,
-      modelOverride?: "linear" | "linear_seasonal"
+      modelOverride?: InsarTsFitModel,
+      stepDateOverride?: string,
     ) => {
       const token = pixelQueryTrackerRef.current.beginPixelQuery();
       setQueryingPixel(true);
       try {
-        const px = (await insarMintpyQueryPixel({
-          workspace_dir: wsPath,
-          conda_env_path: effectiveCondaPrefix,
-          row,
-          col,
-          fit_model: modelOverride ?? fitModel,
-        })) as unknown as MintpyPixelData;
+        const px = await queryPreferredPoint(
+          wsPath,
+          { row, col },
+          modelOverride ?? fitModel,
+          stepDateOverride,
+        );
         if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
-        if (px.status === "ok") {
+        if (px.status === "ok" && px.row != null && px.col != null) {
           setLastPickedCoords({
             row: px.row ?? row,
             col: px.col ?? col,
           });
+        } else if (px.status === "ok") {
+          setLastPickedCoords({ row, col });
         } else {
           setLastPickedCoords(null);
         }
@@ -1305,7 +1361,7 @@ export function InsarInversionTab({
         }
       }
     },
-    [effectiveCondaPrefix, fitModel]
+    [fitModel, queryPreferredPoint]
   );
 
   const loadPixelByLatLon = useCallback(
@@ -1313,13 +1369,7 @@ export function InsarInversionTab({
       const token = pixelQueryTrackerRef.current.beginPixelQuery();
       setQueryingPixel(true);
       try {
-        const px = (await insarMintpyQueryPixel({
-          workspace_dir: wsPath,
-          conda_env_path: effectiveCondaPrefix,
-          lat,
-          lon,
-          fit_model: fitModel,
-        })) as unknown as MintpyPixelData;
+        const px = await queryPreferredPoint(wsPath, { lat, lon }, fitModel);
         if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
         if (px.status === "ok" && px.row != null && px.col != null) {
           setLastPickedCoords({ row: px.row, col: px.col });
@@ -1337,7 +1387,7 @@ export function InsarInversionTab({
         }
       }
     },
-    [effectiveCondaPrefix, fitModel]
+    [fitModel, queryPreferredPoint]
   );
 
   const handleRunMintpyPipeline = async (
@@ -2585,7 +2635,7 @@ export function InsarInversionTab({
         max_points: 2000,
         row: effectiveStep05PixelData?.row ?? lastPickedCoords?.row,
         col: effectiveStep05PixelData?.col ?? lastPickedCoords?.col,
-        fit_model: fitModel,
+        fit_model: fitModel === "linear_seasonal" ? "linear_seasonal" : "linear",
         ...csvRefParams,
       });
       if (
@@ -2759,7 +2809,12 @@ export function InsarInversionTab({
   );
   const effectiveStep05PixelData = useMemo<MintpyPixelData | null>(() => {
     if (!pixelData) return null;
-    if (!drawerReferencePixel || !pixelData.dates?.length || !pixelData.corrected_mm?.length) {
+    if (
+      pixelData.compare_reference_applied === true ||
+      !drawerReferencePixel ||
+      !pixelData.dates?.length ||
+      !pixelData.corrected_mm?.length
+    ) {
       return pixelData;
     }
     const reRef = computeReReferencedSeries(
@@ -4331,13 +4386,42 @@ export function InsarInversionTab({
                   referencePixel={drawerReferencePixel}
                   onSetReferencePixel={setDrawerReferencePixel}
                   onResetReferencePixel={() => setDrawerReferencePixel(null)}
+                  workspaceDir={activePipelineWs}
+                  mintpyRelDir={activeMintpyRelDir}
+                  condaEnvPath={effectiveCondaPrefix}
                   fitModel={fitModel}
                   onChangeFitModel={(m) => {
                     setFitModel(m);
                     if (activePipelineWs && lastPickedCoords) {
-                      void loadPixelSeries(activePipelineWs, lastPickedCoords.row, lastPickedCoords.col, m);
+                      if (m !== "linear_step" || normalizeYyyyMmDd(drawerStepDate)) {
+                        void loadPixelSeries(activePipelineWs, lastPickedCoords.row, lastPickedCoords.col, m);
+                      }
                     }
                   }}
+                  stepDate={drawerStepDate}
+                  onChangeStepDate={(d) => {
+                    setDrawerStepDate(d);
+                    if (
+                      fitModel === "linear_step" &&
+                      normalizeYyyyMmDd(d) &&
+                      activePipelineWs &&
+                      lastPickedCoords
+                    ) {
+                      void loadPixelSeries(
+                        activePipelineWs,
+                        lastPickedCoords.row,
+                        lastPickedCoords.col,
+                        "linear_step",
+                        d,
+                      );
+                    }
+                  }}
+                  transectStart={transectStart}
+                  transectEnd={transectEnd}
+                  onChangeTransectStart={setTransectStart}
+                  onChangeTransectEnd={setTransectEnd}
+                  pickingTransectEndpoint={pickingTransectEndpoint}
+                  onRequestPickTransectEndpoint={setPickingTransectEndpoint}
                   pinnedPoints={pinnedPixels}
                   onChangePinnedPoints={setPinnedPixels}
                 />
@@ -4367,7 +4451,7 @@ export function InsarInversionTab({
               tempCohThreshold={tempCohText}
               referenceLalo={corrRefLalo}
               referenceDate={corrRefDate}
-              fitModel={fitModel}
+              fitModel={fitModel === "linear_seasonal" ? "linear_seasonal" : "linear"}
               onChangeDeramp={setCorrDeramp}
               onChangeTroposphere={(value) => setTropoMethod(value as Hyp3MintpyTropoMethod)}
               onChangeTopographicResidual={setCorrTopoRes}
@@ -4387,10 +4471,22 @@ export function InsarInversionTab({
                 }
               }}
               onPickLatLon={(lat, lon) => {
+                if (pickingTransectEndpoint === "start") {
+                  setTransectStart({ lat, lon });
+                  setPickingTransectEndpoint("end");
+                  return;
+                }
+                if (pickingTransectEndpoint === "end") {
+                  setTransectEnd({ lat, lon });
+                  setPickingTransectEndpoint(null);
+                  return;
+                }
                 if (activePipelineWs) {
                   void loadPixelByLatLon(activePipelineWs, lat, lon);
                 }
               }}
+              transectStart={transectStart}
+              transectEnd={transectEnd}
               onApplyCorrections={() => void handleReapplyCorrections()}
               onCheckWeather={() => void handleCheckWeather()}
               onExportFormat={(fmt) => void handleExportFormat(fmt)}

@@ -1,0 +1,420 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import test from "node:test";
+import { MESSAGES } from "../i18n/locales.ts";
+import {
+  INSAR_TS_INVARIANT_CODES,
+  buildAuditInvariantsPayload,
+  buildProfilePathSegments,
+  buildQueryPointPayload,
+  buildQueryProfilePayload,
+  buildWorkspaceSummaryPayload,
+  formatProfileSamplesCsv,
+  insarTsAuditInvariants,
+  insarTsQueryPoint,
+  insarTsQueryProfile,
+  insarTsWorkspaceSummary,
+  isFiniteNumber,
+  normalizePointResponse,
+  normalizeProfileResponse,
+  normalizeYyyyMmDd,
+  resolveMintpyRelDir,
+  setInsarTsTestAdapterForTests,
+  type InsarTsQueryPointResponse,
+  type InsarTsQueryProfileResponse,
+} from "./insarTsBridge.ts";
+
+test.afterEach(() => {
+  setInsarTsTestAdapterForTests(null);
+});
+
+test("isFiniteNumber strictly preserves 0 and rejects null/undefined/NaN/Infinity", () => {
+  assert.equal(isFiniteNumber(0), true);
+  assert.equal(isFiniteNumber(-0), true);
+  assert.equal(isFiniteNumber(0.0), true);
+  assert.equal(isFiniteNumber(null), false);
+  assert.equal(isFiniteNumber(undefined), false);
+  assert.equal(isFiniteNumber(Number.NaN), false);
+  assert.equal(isFiniteNumber(Number.POSITIVE_INFINITY), false);
+  assert.equal(isFiniteNumber("0"), false);
+});
+
+test("normalizeYyyyMmDd validates Gregorian dates strictly", () => {
+  assert.equal(normalizeYyyyMmDd("20240115"), "20240115");
+  assert.equal(normalizeYyyyMmDd("2024-02-29"), "20240229");
+  assert.equal(normalizeYyyyMmDd("2023-02-29"), null);
+  assert.equal(normalizeYyyyMmDd("20241301"), null);
+  assert.equal(normalizeYyyyMmDd("202401"), null);
+  assert.equal(normalizeYyyyMmDd(""), null);
+});
+
+test("resolveMintpyRelDir confines paths inside workspace and blocks traversal", () => {
+  assert.equal(resolveMintpyRelDir("/ws/project", "/ws/project/mintpy"), "mintpy");
+  assert.equal(resolveMintpyRelDir("/ws/project", "/ws/project/sub/mintpy"), "sub/mintpy");
+  assert.equal(resolveMintpyRelDir("/ws/project", "mintpy_run2"), "mintpy_run2");
+  assert.equal(resolveMintpyRelDir("/ws/project", "/ws/project"), ".");
+  assert.equal(resolveMintpyRelDir("/ws/project", "../escape"), "mintpy");
+  assert.equal(resolveMintpyRelDir("/ws/project", "/other/dir/mintpy"), "mintpy");
+  assert.equal(resolveMintpyRelDir("/ws/project", null), "mintpy");
+});
+
+test("payload builders match Rust deny_unknown_fields contract and preserve zero values", () => {
+  const ptPayload = buildQueryPointPayload({
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    lat: 0,
+    lon: 0,
+    row: 0,
+    col: 0,
+    fit_model: "linear_step",
+    step_date: "2024-06-01",
+    compare_ref_lat: 0,
+    compare_ref_lon: 0,
+  });
+  assert.deepEqual(ptPayload, {
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    lat: 0,
+    lon: 0,
+    row: 0,
+    col: 0,
+    fit_model: "linear_step",
+    step_date: "20240601",
+    compare_ref_lat: 0,
+    compare_ref_lon: 0,
+  });
+  assert.equal("conda_env_path" in ptPayload, false);
+
+  const profPayload = buildQueryProfilePayload({
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    start_lat: 0,
+    start_lon: 0,
+    end_lat: 1,
+    end_lon: 1,
+    n_samples: 999,
+    swath_width_m: 0,
+    epoch_date: "2025-01-01",
+  });
+  assert.equal(profPayload.n_samples, 512);
+  assert.equal(profPayload.swath_width_m, 0);
+  assert.equal(profPayload.start_lat, 0);
+  assert.equal(profPayload.start_lon, 0);
+  assert.equal(profPayload.epoch_date, "20250101");
+
+  const profMin = buildQueryProfilePayload({
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    start_lat: 10,
+    start_lon: 20,
+    end_lat: 11,
+    end_lon: 21,
+    n_samples: 1,
+    swath_width_m: 99999,
+  });
+  assert.equal(profMin.n_samples, 2);
+  assert.equal(profMin.swath_width_m, 5000);
+  assert.equal("epoch_date" in profMin, false);
+
+  const sumPayload = buildWorkspaceSummaryPayload({
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+  });
+  assert.deepEqual(sumPayload, { workspace_dir: "/tmp/ws", mintpy_rel_dir: "mintpy" });
+
+  const auditPayload = buildAuditInvariantsPayload({
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    compare_mintpy_rel_dir: "mintpy_desc",
+    max_adjacent_gradient_mm_per_px: 0,
+  });
+  assert.deepEqual(auditPayload, {
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    compare_mintpy_rel_dir: "mintpy_desc",
+    max_adjacent_gradient_mm_per_px: 0,
+  });
+});
+
+test("normalizePointResponse preserves finite 0.0 values and explicit statuses", () => {
+  const zeroResp = normalizePointResponse({
+    status: "ok",
+    row: 0,
+    col: 0,
+    lat: 0,
+    lon: 0,
+    unit: "mm",
+    los_sign: "positive_toward_satellite",
+    wavelength_m: 0.05546576,
+    orbit_direction: "ascending",
+    compare_reference_applied: false,
+    velocity_mm_yr: 0,
+    velocity_std_mm_yr: 0,
+    fitted_velocity_mm_yr: 0,
+    seasonal_amplitude_mm: 0,
+    step_offset_mm: 0,
+    temporal_coherence: 0,
+    dem_height_m: 0,
+    fit_model: "linear_step",
+    fit_rms_mm: 0,
+    dates: ["20240101", "20240701"],
+    raw_mm: [0, 0],
+    corrected_mm: [0, 0],
+    fitted_mm: [0, 0],
+    residual_mm: [0, 0],
+    invariant_flags: [],
+  });
+  assert.equal(zeroResp.status, "ok");
+  assert.equal(zeroResp.row, 0);
+  assert.equal(zeroResp.col, 0);
+  assert.equal(zeroResp.velocity_mm_yr, 0);
+  assert.equal(zeroResp.fitted_velocity_mm_yr, 0);
+  assert.equal(zeroResp.seasonal_amplitude_mm, 0);
+  assert.equal(zeroResp.step_offset_mm, 0);
+  assert.equal(zeroResp.temporal_coherence, 0);
+  assert.equal(zeroResp.dem_height_m, 0);
+  assert.equal(zeroResp.fit_rms_mm, 0);
+  assert.deepEqual(zeroResp.corrected_mm, [0, 0]);
+
+  assert.equal(normalizePointResponse({ status: "masked_nodata" }).status, "masked_nodata");
+  assert.equal(normalizePointResponse({ status: "out_of_bounds" }).status, "out_of_bounds");
+});
+
+test("buildProfilePathSegments breaks SVG path across invalid/masked gaps", () => {
+  const path = buildProfilePathSegments([
+    { x: 0, y: 10, valid: true },
+    { x: 10, y: 20, valid: true },
+    { x: 20, y: null, valid: false },
+    { x: 30, y: 15, valid: false },
+    { x: 40, y: 30, valid: true },
+    { x: 50, y: 25, valid: true },
+  ]);
+  assert.equal(path, "M0.0,10.0 L10.0,20.0 M40.0,30.0 L50.0,25.0");
+  assert.equal((path.match(/M/g) ?? []).length, 2);
+});
+
+test("formatProfileSamplesCsv preserves 0.0 and emits empty cells for masked samples", () => {
+  const profile: InsarTsQueryProfileResponse = normalizeProfileResponse({
+    status: "ok",
+    unit: "mm",
+    los_sign: "positive_toward_satellite",
+    swath_width_m: 0,
+    total_distance_km: 1.5,
+    nyquist_gradient_mm_per_px: 13.866,
+    max_adjacent_gradient_mm_per_px: 15.2,
+    aliasing_warning_count: 1,
+    samples: [
+      {
+        index: 0,
+        distance_km: 0,
+        lat: 39.9,
+        lon: 116.4,
+        row: 10,
+        col: 20,
+        valid: true,
+        velocity_mm_yr: 0,
+        velocity_std_mm_yr: 0.5,
+        cumulative_disp_mm: 0,
+        temporal_coherence: 0.91,
+        dem_height_m: 0,
+        adjacent_gradient_mm_per_px: 0,
+        aliasing_risk: "none",
+      },
+      {
+        index: 1,
+        distance_km: 0.75,
+        lat: 39.91,
+        lon: 116.41,
+        row: 11,
+        col: 21,
+        valid: false,
+        velocity_mm_yr: null,
+        velocity_std_mm_yr: null,
+        cumulative_disp_mm: null,
+        temporal_coherence: null,
+        dem_height_m: null,
+        adjacent_gradient_mm_per_px: null,
+        aliasing_risk: "none",
+      },
+      {
+        index: 2,
+        distance_km: 1.5,
+        lat: 39.92,
+        lon: 116.42,
+        row: 12,
+        col: 22,
+        valid: true,
+        velocity_mm_yr: -18.5,
+        velocity_std_mm_yr: 1.2,
+        cumulative_disp_mm: -22.5,
+        temporal_coherence: 0.82,
+        dem_height_m: 120.5,
+        adjacent_gradient_mm_per_px: 15.2,
+        aliasing_risk: "exceeded",
+      },
+    ],
+    invariant_flags: [],
+  });
+  const csv = formatProfileSamplesCsv(profile);
+  const lines = csv.split("\n");
+  assert.equal(lines.length, 4);
+  assert.equal(
+    lines[1],
+    "0,0.0000,39.900000,116.400000,10,20,true,0.0000,0.5000,0.000,0.9100,0.00,0.000,none",
+  );
+  assert.equal(
+    lines[2],
+    "1,0.7500,39.910000,116.410000,11,21,false,,,,,,,none",
+  );
+  assert.equal(
+    lines[3],
+    "2,1.5000,39.920000,116.420000,12,22,true,-18.5000,1.2000,-22.500,0.8200,120.50,15.200,exceeded",
+  );
+});
+
+test("bridge test adapter invokes all 4 co-sourced operations cleanly", async () => {
+  const seen: string[] = [];
+  setInsarTsTestAdapterForTests({
+    queryPoint: async (req) => {
+      seen.push(`point:${req.mintpy_rel_dir}:${req.fit_model}`);
+      return {
+        status: "ok",
+        unit: "mm",
+        los_sign: "positive_toward_satellite",
+        compare_reference_applied: false,
+        fit_model: req.fit_model ?? "linear",
+        dates: ["20240101"],
+        raw_mm: [0],
+        corrected_mm: [0],
+        fitted_mm: [0],
+        residual_mm: [0],
+        invariant_flags: [],
+      } as InsarTsQueryPointResponse;
+    },
+    queryProfile: async (req) => {
+      seen.push(`profile:${req.n_samples}:${req.swath_width_m}`);
+      return {
+        status: "ok",
+        unit: "mm",
+        los_sign: "positive_toward_satellite",
+        swath_width_m: req.swath_width_m ?? 0,
+        total_distance_km: 1,
+        nyquist_gradient_mm_per_px: 13.866,
+        aliasing_warning_count: 0,
+        samples: [],
+        invariant_flags: [],
+      };
+    },
+    workspaceSummary: async (req) => {
+      seen.push(`summary:${req.mintpy_rel_dir}`);
+      return {
+        files_present: {
+          velocity_h5: true,
+          timeseries_h5: true,
+          timeseries_base_h5: false,
+          temporal_coherence_h5: true,
+          mask_h5: true,
+          geometry_h5: true,
+        },
+        grid: { n_rows: 100, n_cols: 120 },
+        sensor: { los_sign: "positive_toward_satellite" },
+        temporal: { epoch_count: 10 },
+        reference_pixel: { valid: true },
+        velocity_stats_mm_yr: { valid_pixels: 9000, total_pixels: 12000, valid_ratio: 0.75 },
+        temporal_coherence_stats: { p50: 0.85 },
+        invariant_flags: [],
+      };
+    },
+    auditInvariants: async (req) => {
+      seen.push(`audit:${req.mintpy_rel_dir}`);
+      return {
+        overall_status: "pass",
+        pass_count: 7,
+        info_count: 0,
+        warn_count: 0,
+        fail_count: 0,
+        checks: [],
+        invariant_flags: [],
+      };
+    },
+  });
+
+  await insarTsQueryPoint({
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    row: 0,
+    col: 0,
+    fit_model: "linear_step",
+    step_date: "20240601",
+  });
+  await insarTsQueryProfile({
+    workspace_dir: "/tmp/ws",
+    mintpy_rel_dir: "mintpy",
+    start_lat: 39.9,
+    start_lon: 116.4,
+    end_lat: 40.0,
+    end_lon: 116.5,
+  });
+  await insarTsWorkspaceSummary({ workspace_dir: "/tmp/ws", mintpy_rel_dir: "mintpy" });
+  await insarTsAuditInvariants({ workspace_dir: "/tmp/ws", mintpy_rel_dir: "mintpy" });
+
+  assert.deepEqual(seen, [
+    "point:mintpy:linear_step",
+    "profile:64:0",
+    "summary:mintpy",
+    "audit:mintpy",
+  ]);
+});
+
+test("bridge invariant codes and operations stay aligned with contracts/v3/insar-ts-inspection.v1.json", () => {
+  const schemaPath = new URL("../../../contracts/v3/insar-ts-inspection.v1.json", import.meta.url);
+  const schema = JSON.parse(fs.readFileSync(schemaPath, "utf8")) as {
+    $defs: { InvariantCode: { enum: string[] } };
+    properties: {
+      operations: {
+        properties: Record<string, { properties: { ipc_command: { const: string } } }>;
+      };
+    };
+  };
+  assert.deepEqual([...INSAR_TS_INVARIANT_CODES], schema.$defs.InvariantCode.enum);
+  const ops = schema.properties.operations.properties;
+  assert.equal(ops.query_point.properties.ipc_command.const, "insar_ts_query_point");
+  assert.equal(ops.query_profile.properties.ipc_command.const, "insar_ts_query_profile");
+  assert.equal(ops.workspace_summary.properties.ipc_command.const, "insar_ts_workspace_summary");
+  assert.equal(ops.audit_invariants.properties.ipc_command.const, "insar_ts_audit_invariants");
+});
+
+test("Slice 3b i18n keys exist across zh-CN, en, and ja with zero banned words", () => {
+  const requiredKeys = [
+    "tsTabPoint",
+    "tsTabProfile",
+    "inversionFitStep",
+    "tsStepDateLabel",
+    "tsSeasonalAmpLabel",
+    "tsStepOffsetLabel",
+    "tsLosSignToward",
+    "tsLosSignAway",
+    "tsStatusMaskedTitle",
+    "tsStatusOobTitle",
+    "tsProfileRunBtn",
+    "tsProfileExportCsvBtn",
+    "tsProfileAliasingHint",
+    "tsAuditRunBtn",
+    "invSign001Title",
+    "invAlias002Title",
+    "invCrs003Title",
+    "invRef004Title",
+    "invEpoch005Title",
+    "invOrbit006Title",
+    "invBounds007Title",
+  ] as const;
+
+  for (const locale of ["zh-CN", "en", "ja"] as const) {
+    const hyp3 = MESSAGES[locale].panels.hyp3 as Record<string, string>;
+    for (const key of requiredKeys) {
+      assert.equal(typeof hyp3[key], "string", `${locale}.panels.hyp3.${key} missing`);
+      assert.ok(hyp3[key].trim().length > 0, `${locale}.panels.hyp3.${key} empty`);
+      assert.doesNotMatch(hyp3[key], /脚印|足迹/, `${locale}.panels.hyp3.${key} has banned word`);
+    }
+  }
+});
