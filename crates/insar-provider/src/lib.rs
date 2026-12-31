@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod cdse;
 pub mod declarative_catalog;
 pub mod diagnostics;
+pub mod egms;
 pub mod gacos_artifact;
 pub mod gacos_delivery;
 pub mod gdacs;

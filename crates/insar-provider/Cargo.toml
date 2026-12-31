@@ -20,12 +20,14 @@ s1-live-acceptance = []
 usgs-m2m-test-session = []
 
 [dependencies]
+base64 = "0.22"
 chrono = "0.4"
 geo = "0.29"
 geojson = { version = "0.24", features = ["geo-types"] }
 insar-core = { path = "../insar-core" }
 rayon = "1.12"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "system-proxy"] }
+ring = "0.17"
 rstar = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
