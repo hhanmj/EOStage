@@ -668,6 +668,13 @@ export function taskDataTypeKey(
     return "Sentinel-1";
   }
 
+  if (
+    providerLower === "open_geodata.xyz_tiles" ||
+    sourceProviderLower === "open_geodata.xyz_tiles"
+  ) {
+    return "builtin:basemap_tiles";
+  }
+
   const effectiveDataset =
     dataset ||
     (sourceProviderLower.startsWith("optical.") ||
@@ -821,7 +828,7 @@ export function taskDataTypeKey(
     }
 
     if (dsLower.includes("xyz") || dsLower.includes("tile")) {
-      return "瓦片底图";
+      return "builtin:basemap_tiles";
     }
 
     return dataset;
@@ -849,6 +856,7 @@ export function taskDataTypeLabel(typeKey: string): string {
   if (typeKey === "builtin:dem_convert") return t("downloads.filter.dem");
   if (typeKey === "builtin:precise_orbit") return t("downloads.filter.preciseOrbit");
   if (typeKey === "builtin:gem_active_faults") return t("downloads.filter.gemActiveFaults");
+  if (typeKey === "builtin:basemap_tiles") return t("downloads.domain.basemapTiles");
   if (typeKey === "builtin:other") return t("downloads.filter.other");
   return typeKey;
 }
@@ -1734,10 +1742,13 @@ export function normalizeTaskProviderLabel(
       return (
         inferHumanXyzProviderFromTitle(sceneTitle) ??
         inferHumanXyzProviderFromTitle(task?.name) ??
-        "XYZ Tiles"
+        t("downloads.domain.basemapTiles")
       );
     }
     return humanXyzSourceLabel(raw);
+  }
+  if (raw.toLowerCase().startsWith("open_geodata.")) {
+    return "";
   }
   const mapped = CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toLowerCase()];
   if (mapped) return mapped;

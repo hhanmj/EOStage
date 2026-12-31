@@ -430,6 +430,10 @@ fn run_direct_container_pipeline(
         }
     };
 
+    if spec.resume || spec.repair_missing_only {
+        tracker.seed_bytes_downloaded(writer.staging_bytes_written());
+    }
+
     let header_map = match build_header_map(&spec.validated_headers) {
         Ok(h) => Arc::new(h),
         Err(err) => {
@@ -950,6 +954,9 @@ fn run_sqlite_cached_pipeline(
     };
 
     let cached_count = cached_base_ok.len() as u64;
+    if cached_count > 0 || !cached_overlay_ok.is_empty() {
+        tracker.seed_bytes_downloaded(cache.cached_raw_bytes());
+    }
     if cached_count > 0 {
         tracker.record_cached_batch(cached_count);
     }
@@ -1185,6 +1192,8 @@ fn run_sqlite_cached_pipeline(
                             repair_done = repair_done.saturating_add(1);
                             if matches!(kind, TileFetchKind::Base) {
                                 tracker.record_repaired(byte_len);
+                            } else {
+                                tracker.record_overlay_network_bytes(byte_len);
                             }
                             tracker.set_stage_progress(
                                 TileDownloadPhase::RepairingMissing,
@@ -1194,6 +1203,8 @@ fn run_sqlite_cached_pipeline(
                             );
                         } else if matches!(kind, TileFetchKind::Base) {
                             tracker.record_completed(byte_len);
+                        } else {
+                            tracker.record_overlay_network_bytes(byte_len);
                         }
                         tiles_since_disk_check += 1;
                         bytes_since_disk_check = bytes_since_disk_check.saturating_add(byte_len);
@@ -1370,6 +1381,8 @@ fn run_sqlite_cached_pipeline(
                             repaired_done = repaired_done.saturating_add(1);
                             if matches!(job.kind, TileFetchKind::Base) {
                                 tracker.record_repaired(byte_len);
+                            } else {
+                                tracker.record_overlay_network_bytes(byte_len);
                             }
                             tracker.set_stage_progress(
                                 TileDownloadPhase::RepairingMissing,

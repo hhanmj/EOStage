@@ -12,10 +12,11 @@ import {
   type WaybackSyncedResultsPayload,
   type WaybackVersion,
   annotateWaybackReleaseChanges,
+  cancelWaybackPointDates,
   cancelWaybackScan,
   fetchWaybackVersions,
   getWaybackScanStatus,
-  inspectWaybackPointDates,
+  inspectWaybackPointDatesWithMeta,
   isValidWaybackVersionId,
   probeWaybackMaxZoom,
   startWaybackScan,
@@ -106,12 +107,14 @@ export function WaybackPanel({
   const [pointDatesLoading, setPointDatesLoading] = useState<boolean>(false);
   const [pointDatesQueried, setPointDatesQueried] = useState<boolean>(false);
   const [pointDates, setPointDates] = useState<AnnotatedWaybackReleaseCaptureInfo[]>([]);
+  const [pointDatesNotice, setPointDatesNotice] = useState<string | null>(null);
 
   const mountedRef = useRef<boolean>(true);
   const versionsGenRef = useRef<number>(0);
   const probeGenRef = useRef<number>(0);
   const scanGenRef = useRef<number>(0);
   const pointDatesGenRef = useRef<number>(0);
+  const activePointDatesReqIdRef = useRef<string | null>(null);
   const activeScanIdRef = useRef<string | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -229,9 +232,15 @@ export function WaybackPanel({
       setScanFromCache(false);
       setScanEffectiveLayer(null);
       pointDatesGenRef.current += 1;
+      const pendingPointReq = activePointDatesReqIdRef.current;
+      if (pendingPointReq) {
+        activePointDatesReqIdRef.current = null;
+        void cancelWaybackPointDates(pendingPointReq);
+      }
       setPointDatesLoading(false);
       setPointDatesQueried(false);
       setPointDates([]);
+      setPointDatesNotice(null);
     }
     onChangeProbedMaxZoom(null);
 
@@ -303,6 +312,11 @@ export function WaybackPanel({
       probeGenRef.current += 1;
       scanGenRef.current += 1;
       pointDatesGenRef.current += 1;
+      const pendingPointReq = activePointDatesReqIdRef.current;
+      if (pendingPointReq) {
+        activePointDatesReqIdRef.current = null;
+        void cancelWaybackPointDates(pendingPointReq);
+      }
       clearPollTimer();
       const pendingScanId = activeScanIdRef.current;
       if (pendingScanId) {
@@ -571,11 +585,29 @@ export function WaybackPanel({
     }
   }, [clearPollTimer, scanId]);
 
+  const handleCancelPointDates = useCallback(() => {
+    pointDatesGenRef.current += 1;
+    const currentReqId = activePointDatesReqIdRef.current;
+    activePointDatesReqIdRef.current = null;
+    if (currentReqId) {
+      void cancelWaybackPointDates(currentReqId);
+    }
+    setPointDatesLoading(false);
+    setPointDatesNotice(t("mapWorkbench.wayback.pointDatesCancelledNotice"));
+  }, [t]);
+
   const handleInspectPointDates = useCallback(async () => {
     if (!workingAoi || versions.length === 0) return;
     const gen = ++pointDatesGenRef.current;
+    const prevReqId = activePointDatesReqIdRef.current;
+    if (prevReqId) {
+      void cancelWaybackPointDates(prevReqId);
+    }
+    const reqId = `wb-pt-${Date.now()}-${gen}`;
+    activePointDatesReqIdRef.current = reqId;
     setPointDatesLoading(true);
     setPointDatesQueried(false);
+    setPointDatesNotice(null);
     const centerLon = (workingAoi.west + workingAoi.east) / 2;
     const centerLat = (workingAoi.south + workingAoi.north) / 2;
     const zoom = Math.min(20, Math.max(10, selectedZooms[selectedZooms.length - 1] ?? probedMaxZoom ?? 18));
@@ -591,25 +623,54 @@ export function WaybackPanel({
       }
     }
     try {
-      const raw = await inspectWaybackPointDates({
+      const res = await inspectWaybackPointDatesWithMeta({
         lon: centerLon,
         lat: centerLat,
         zoom,
         releaseIds: candidateIds,
+        requestId: reqId,
       });
       if (!mountedRef.current || gen !== pointDatesGenRef.current) return;
-      setPointDates(annotateWaybackReleaseChanges(raw));
-      setPointDatesQueried(true);
+      activePointDatesReqIdRef.current = null;
+      const failedCount = res.failed_count ?? 0;
+      const totalCount = res.total_count || candidateIds.length;
+      const hasAllFailed =
+        res.items.length === 0 && (Boolean(res.error) || (failedCount > 0 && failedCount >= totalCount));
+      setPointDates(annotateWaybackReleaseChanges(res.items));
+      setPointDatesQueried(!hasAllFailed);
+      if (res.cancelled) {
+        setPointDatesNotice(t("mapWorkbench.wayback.pointDatesCancelledNotice"));
+      } else if (hasAllFailed) {
+        setPointDatesNotice(t("mapWorkbench.wayback.pointDatesFailedNotice"));
+      } else if (failedCount > 0) {
+        setPointDatesNotice(
+          t("mapWorkbench.wayback.pointDatesPartialFailedNotice", {
+            inspected: res.inspected_count,
+            total: totalCount,
+            failed: failedCount,
+          }),
+        );
+      } else if (res.timed_out || res.partial) {
+        setPointDatesNotice(
+          t("mapWorkbench.wayback.pointDatesPartialNotice", {
+            inspected: res.inspected_count,
+            total: totalCount,
+          }),
+        );
+      }
     } catch {
       if (!mountedRef.current || gen !== pointDatesGenRef.current) return;
+      activePointDatesReqIdRef.current = null;
       setPointDates([]);
-      setPointDatesQueried(true);
+      setPointDatesQueried(false);
+      setPointDatesNotice(t("mapWorkbench.wayback.pointDatesFailedNotice"));
     } finally {
       if (mountedRef.current && gen === pointDatesGenRef.current) {
+        activePointDatesReqIdRef.current = null;
         setPointDatesLoading(false);
       }
     }
-  }, [workingAoi, versions, activeVersionId, selectedZooms, probedMaxZoom]);
+  }, [workingAoi, versions, activeVersionId, selectedZooms, probedMaxZoom, t]);
 
   const activeVersionMeta = useMemo(
     () => versions.find((v) => v.release_num === activeVersionId) ?? null,
@@ -835,29 +896,51 @@ export function WaybackPanel({
         {/* Release Date vs. Local Capture Date comparison at AOI centroid */}
         {workingAoi && versions.length > 0 && (
           <div className="flex flex-col gap-1.5 pt-1">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-sp-text-secondary">
+            <div className="flex flex-col gap-1">
+              <span className="text-xs font-medium text-sp-text-secondary leading-snug">
                 {t("mapWorkbench.wayback.pointDatesTitle")}
               </span>
-              <button
-                type="button"
-                data-testid="wayback-inspect-point-dates"
-                disabled={pointDatesLoading}
-                onClick={() => void handleInspectPointDates()}
-                className="h-6 px-2 rounded-sp-sm border border-sp-line bg-sp-surface text-xs text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                {pointDatesLoading ? (
-                  <Loader2 className="h-3 w-3 animate-spin shrink-0" />
-                ) : (
-                  <ScanSearch className="h-3 w-3 shrink-0" />
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  data-testid="wayback-inspect-point-dates"
+                  disabled={pointDatesLoading}
+                  onClick={() => void handleInspectPointDates()}
+                  className="h-6 px-2.5 rounded-sp-sm border border-sp-line bg-sp-surface text-xs text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {pointDatesLoading ? (
+                    <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                  ) : (
+                    <ScanSearch className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>
+                    {pointDatesLoading
+                      ? t("mapWorkbench.wayback.inspectingPointDates")
+                      : t("mapWorkbench.wayback.inspectPointDatesBtn")}
+                  </span>
+                </button>
+                {pointDatesLoading && (
+                  <button
+                    type="button"
+                    data-testid="wayback-cancel-point-dates"
+                    onClick={handleCancelPointDates}
+                    className="h-6 px-2 rounded-sp-sm border border-sp-line bg-sp-surface text-xs text-sp-text hover:bg-sp-hover inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <X className="h-3 w-3 shrink-0" />
+                    <span>{t("mapWorkbench.wayback.cancel")}</span>
+                  </button>
                 )}
-                <span>
-                  {pointDatesLoading
-                    ? t("mapWorkbench.wayback.inspectingPointDates")
-                    : t("mapWorkbench.wayback.inspectPointDatesBtn")}
-                </span>
-              </button>
+              </div>
             </div>
+
+            {pointDatesNotice && (
+              <span
+                data-testid="wayback-point-dates-notice"
+                className="text-xs text-sp-warning-text leading-snug"
+              >
+                {pointDatesNotice}
+              </span>
+            )}
 
             {pointDates.length > 0 && (
               <div
@@ -906,11 +989,11 @@ export function WaybackPanel({
                           >
                             {t("mapWorkbench.wayback.hasChangeBadge")}
                           </span>
-                        ) : (
+                        ) : item.capture_date ? (
                           <span className="shrink-0 text-xs font-sans text-sp-text-disabled">
                             {t("mapWorkbench.wayback.pointDatesUnchanged")}
                           </span>
-                        )}
+                        ) : null}
                       </span>
                       <span className="truncate font-sans" title={sensorLabel || undefined}>
                         {sensorLabel || "—"}
@@ -921,7 +1004,7 @@ export function WaybackPanel({
               </div>
             )}
 
-            {pointDatesQueried && pointDates.length === 0 && !pointDatesLoading && (
+            {pointDatesQueried && pointDates.length === 0 && !pointDatesLoading && !pointDatesNotice && (
               <span data-testid="wayback-point-dates-empty" className="text-xs text-sp-text-muted">
                 {t("mapWorkbench.wayback.pointDatesEmpty")}
               </span>

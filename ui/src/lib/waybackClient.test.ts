@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   WAYBACK_TILE_ORIGIN,
   annotateWaybackReleaseChanges,
+  buildWaybackSceneRows,
   formatWaybackSubfolderName,
   isValidWaybackSourceKey,
   isValidWaybackVersionId,
@@ -95,4 +96,26 @@ test("annotateWaybackReleaseChanges highlights releases where local imagery capt
   assert.equal(byId.get(100)?.has_local_change, true, "earliest capture marks initial baseline change");
   assert.equal(byId.get(200)?.has_local_change, true, "new capture date 2025-11-10 marks change");
   assert.equal(byId.get(300)?.has_local_change, false, "identical capture metadata is unchanged");
+});
+
+test("buildWaybackSceneRows formats primary title starting with full ISO date without Wayback prefix", () => {
+  const rows = buildWaybackSceneRows({
+    versions: [
+      {
+        release_num: "12718",
+        release_date: "2026-12-17",
+        label: "World Imagery (Wayback 2026-12-17)",
+        item_url: "",
+        metadata_layer_url: "",
+        layer_identifier: "WB_2026_R12",
+        tile_url_template: "",
+      },
+    ],
+    scanResult: null,
+    workingAoi: null,
+    workingGeometry: null,
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]?.file_name, "2026-12-17 · #12718");
+  assert.equal(rows[0]?.file_name?.startsWith("Wayback"), false);
 });
