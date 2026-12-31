@@ -208,10 +208,18 @@ class TestVectorZonalCore(unittest.TestCase):
                 out_base.mkdir()
                 os.environ["EOSTAGE_MOUNTS_JSON"] = json.dumps({"Zone-R": str(ro_dir)})
                 os.environ["EOSTAGE_OUTPUTS_DIR"] = str(out_base)
+                sample_in = ro_dir / "sample.geojson"
+                sample_in.write_text("{}", encoding="utf-8")
 
-                self.assertEqual(vz.resolve_input_path("Zone-R/sample.geojson"), ro_dir / "sample.geojson")
+                self.assertEqual(vz.resolve_input_path("Zone-R/sample.geojson").resolve(), sample_in.resolve())
                 resolved_w = vz.resolve_output_dir("Zone-W/run1")
                 self.assertEqual(resolved_w, (out_base / "run1").resolve())
+
+                # Unprefixed output path outside Zone-W must fail closed when _eostage_common is loaded.
+                if vz._common is not None:
+                    with self.assertRaises(vz.VectorZonalError) as ctx_out:
+                        vz.resolve_output_dir(str(base / "outside_dir"))
+                    self.assertEqual(ctx_out.exception.rule_id, "ZONE_VIOLATION")
 
                 with self.assertRaises(vz.VectorZonalError) as ctx_zf:
                     vz.resolve_output_dir(str(base / ".eostage"))

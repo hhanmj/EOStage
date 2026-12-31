@@ -139,6 +139,43 @@ class TestEoRasterChangeCore(unittest.TestCase):
         finally:
             erc.Window = old_win
 
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_preflight_checks_band_b_and_nodata_leading_swath_windows(self) -> None:
+        class _FakeWin:
+            def __init__(self, col_off: int, row_off: int, width: int, height: int) -> None:
+                self.col_off = col_off
+                self.row_off = row_off
+                self.width = width
+                self.height = height
+
+        class _FakeBand:
+            def __init__(self, arrays, dtype: str, nodata: float | None = -9999.0) -> None:
+                self._arrays = arrays
+                self.dtypes = (dtype,)
+                self.nodata = nodata
+
+            def block_windows(self, _band: int):
+                return [((i, 0), _FakeWin(0, i, 2, 1)) for i in range(len(self._arrays))]
+
+            def read(self, _band: int, window=None):
+                return self._arrays[window.row_off]
+
+        # Case 1: sa is uint16 DN, sb is float32 surface reflectance -> must raise PHY-OPT-001.
+        sa_int = _FakeBand([np.array([[2500, 3500]], dtype=np.uint16)], dtype="uint16", nodata=0)
+        sb_refl = _FakeBand([np.array([[0.12, 0.34]], dtype=np.float32)], dtype="float32", nodata=-9999.0)
+        with self.assertRaises(erc.RasterChangeError) as c1:
+            erc._preflight_float_reflectance(sa_int, sb_refl, "sentinel2_l2a_pb04", False)
+        self.assertEqual(c1.exception.rule_id, "PHY-OPT-001")
+
+        # Case 2: First 5 windows are all NoData (tilted swath corner), window 6 holds float reflectance -> must raise.
+        nodata_win = np.array([[-9999.0, -9999.0]], dtype=np.float32)
+        refl_win = np.array([[0.08, 0.45]], dtype=np.float32)
+        sa_swath = _FakeBand([nodata_win] * 5 + [refl_win], dtype="float32", nodata=-9999.0)
+        sb_swath = _FakeBand([nodata_win] * 5 + [refl_win], dtype="float32", nodata=-9999.0)
+        with self.assertRaises(erc.RasterChangeError) as c2:
+            erc._preflight_float_reflectance(sa_swath, sb_swath, "sentinel2_l2a_pb04", False)
+        self.assertEqual(c2.exception.rule_id, "PHY-OPT-001")
+
     def test_sidecar_schema_and_all_nodata_error(self) -> None:
         with self.assertRaises(erc.RasterChangeError) as ctx:
             erc.summarize_change_array([-9999.0, float("nan")], nodata=-9999.0)

@@ -187,17 +187,25 @@ def resolve_output_dir(raw: str | Path) -> Path:
     if ".." in p.parts:
         raise VectorZonalError("ZONE_VIOLATION", f"Output directory traversal is forbidden: {text}")
     parts = p.parts
+    target_arg = (Path(*parts[1:]) if len(parts) > 1 else Path(".")) if (parts and parts[0] == "Zone-W") else p
+    has_zone_w_env = bool(
+        os.environ.get("EOSTAGE_OUTPUTS_DIR", "").strip()
+        or os.environ.get("EOSTAGE_WORKSPACE_SCRATCH", "").strip()
+    )
+    if (
+        _common is not None
+        and hasattr(_common, "resolve_zone_w_output")
+        and (has_zone_w_env or (parts and parts[0] == "Zone-W"))
+    ):
+        try:
+            resolved_dir = Path(_common.resolve_zone_w_output(target_arg))
+            resolved_dir.mkdir(parents=True, exist_ok=True)
+            return resolved_dir
+        except Exception as exc:
+            raise VectorZonalError("ZONE_VIOLATION", str(exc)) from exc
     if parts and parts[0] == "Zone-W":
-        rel_tail = Path(*parts[1:]) if len(parts) > 1 else Path(".")
-        if _common is not None and hasattr(_common, "resolve_zone_w_output"):
-            try:
-                resolved_dir = Path(_common.resolve_zone_w_output(rel_tail))
-                resolved_dir.mkdir(parents=True, exist_ok=True)
-                return resolved_dir
-            except Exception as exc:
-                raise VectorZonalError("ZONE_VIOLATION", str(exc)) from exc
         out_base = Path(os.environ.get("EOSTAGE_OUTPUTS_DIR", str(Path.cwd() / "outputs")))
-        out_dir = out_base / rel_tail
+        out_dir = out_base / target_arg
     else:
         out_dir = p
     if _is_forbidden_zone_f(out_dir):
@@ -297,12 +305,18 @@ def emit_lineage_sidecar(
                 vertical_datum=item.get("vertical_datum"),
             )
         for item in outputs:
+            health = dict(item["health"]) if isinstance(item.get("health"), dict) else {}
+            if item.get("valid_fraction") is not None and "valid_fraction" not in health:
+                health["valid_fraction"] = item["valid_fraction"]
+            if item.get("stats") is not None and "stats" not in health:
+                health["stats"] = item["stats"]
             recorder.record_output(
                 Path(item["path"]),
                 role=str(item.get("role", "artifact")),
                 crs=item.get("crs"),
                 unit=item.get("unit"),
-                health=item.get("health"),
+                health=health if health else None,
+                out_dir=out_dir,
             )
         for chk in checks:
             recorder.record_check(str(chk["rule_id"]), str(chk["status"]), str(chk["detail"]))

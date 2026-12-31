@@ -188,17 +188,25 @@ def resolve_output_dir(raw: str | Path) -> Path:
     if ".." in p.parts:
         raise RasterChangeError("ZONE_VIOLATION", f"Output directory traversal is forbidden: {text}")
     parts = p.parts
+    target_arg = (Path(*parts[1:]) if len(parts) > 1 else Path(".")) if (parts and parts[0] == "Zone-W") else p
+    has_zone_w_env = bool(
+        os.environ.get("EOSTAGE_OUTPUTS_DIR", "").strip()
+        or os.environ.get("EOSTAGE_WORKSPACE_SCRATCH", "").strip()
+    )
+    if (
+        _common is not None
+        and hasattr(_common, "resolve_zone_w_output")
+        and (has_zone_w_env or (parts and parts[0] == "Zone-W"))
+    ):
+        try:
+            resolved_dir = Path(_common.resolve_zone_w_output(target_arg))
+            resolved_dir.mkdir(parents=True, exist_ok=True)
+            return resolved_dir
+        except Exception as exc:
+            raise RasterChangeError("ZONE_VIOLATION", str(exc)) from exc
     if parts and parts[0] == "Zone-W":
-        rel_tail = Path(*parts[1:]) if len(parts) > 1 else Path(".")
-        if _common is not None and hasattr(_common, "resolve_zone_w_output"):
-            try:
-                resolved_dir = Path(_common.resolve_zone_w_output(rel_tail))
-                resolved_dir.mkdir(parents=True, exist_ok=True)
-                return resolved_dir
-            except Exception as exc:
-                raise RasterChangeError("ZONE_VIOLATION", str(exc)) from exc
         out_base = Path(os.environ.get("EOSTAGE_OUTPUTS_DIR", str(Path.cwd() / "outputs")))
-        out_dir = out_base / rel_tail
+        out_dir = out_base / target_arg
     else:
         out_dir = p
     if _is_forbidden_zone_f(out_dir):
@@ -276,12 +284,18 @@ def emit_lineage_sidecar(
         for item in inputs:
             recorder.record_input(Path(item["path"]), crs=item.get("crs"), unit=item.get("unit"))
         for item in outputs:
+            health = dict(item["health"]) if isinstance(item.get("health"), dict) else {}
+            if item.get("valid_fraction") is not None and "valid_fraction" not in health:
+                health["valid_fraction"] = item["valid_fraction"]
+            if item.get("stats") is not None and "stats" not in health:
+                health["stats"] = item["stats"]
             recorder.record_output(
                 Path(item["path"]),
                 role=str(item.get("role", "artifact")),
                 crs=item.get("crs"),
                 unit=item.get("unit"),
-                health=item.get("health"),
+                health=health if health else None,
+                out_dir=out_dir,
             )
         for chk in checks:
             recorder.record_check(str(chk["rule_id"]), str(chk["status"]), str(chk["detail"]))
@@ -742,8 +756,39 @@ def _window_list(src: Any, *, bytes_per_pixel: int = 32, max_chunk_bytes: int | 
     return windows
 
 
+def _sample_float_band_range(src: Any, *, min_valid: int = 10000) -> tuple[float, float] | None:
+    """Collect valid pixel values across windows (no empty-window cutoff) until ``min_valid`` or EOF."""
+    vmin = math.inf
+    vmax = -math.inf
+    collected = 0
+    for win in _window_list(src):
+        arr = np.asarray(src.read(1, window=win), dtype=np.float64)
+        valid = np.isfinite(arr)
+        if src.nodata is not None and math.isfinite(src.nodata):
+            valid &= arr != float(src.nodata)
+        if np.any(valid):
+            v = arr[valid].ravel()
+            bmin = float(np.min(v))
+            bmax = float(np.max(v))
+            if bmin < vmin:
+                vmin = bmin
+            if bmax > vmax:
+                vmax = bmax
+            collected += int(v.size)
+        if collected >= min_valid:
+            break
+    if collected == 0:
+        return None
+    return (vmin, vmax)
+
+
 def _preflight_float_reflectance(sa: Any, sb: Any, sensor: str, allow_low_dn: bool) -> bool:
-    """Return True if per-window double-correction checks should be skipped."""
+    """Return True if per-window double-correction checks should be skipped.
+
+    Checks BOTH non-integer datasets (``sa`` and ``sb`` independently) across
+    windows until >= 10,000 valid pixels are inspected or EOF, so NoData-leading
+    swath margins or mixed uint16/float32 inputs cannot bypass PHY-OPT-001.
+    """
     key = sensor.strip().lower()
     if key == "reflectance_ready" or allow_low_dn:
         return False
@@ -751,26 +796,18 @@ def _preflight_float_reflectance(sa: Any, sb: Any, sensor: str, allow_low_dn: bo
     b_is_int = np.issubdtype(np.dtype(sb.dtypes[0]), np.integer)
     if a_is_int and b_is_int:
         return True
-    # Sample first few windows to detect already-calibrated float reflectance rasters
-    # without false-positiving on an isolated dark-shadow tile later in the scene.
-    sample_vals: list[float] = []
-    for win in _window_list(sa)[:4]:
-        arr = np.asarray(sa.read(1, window=win), dtype=np.float64)
-        valid = np.isfinite(arr)
-        if sa.nodata is not None and math.isfinite(sa.nodata):
-            valid &= arr != float(sa.nodata)
-        if np.any(valid):
-            sample_vals.extend(arr[valid].ravel()[:5000].tolist())
-        if len(sample_vals) >= 10000:
-            break
-    if sample_vals:
-        vmin, vmax = min(sample_vals), max(sample_vals)
-        if vmin >= REFLECTANCE_MIN and vmax <= REFLECTANCE_MAX:
-            raise RasterChangeError(
-                "PHY-OPT-001",
-                f"Scene sample range [{vmin:.4f}, {vmax:.4f}] already appears to be surface reflectance; "
-                f"refusing double-correction for sensor '{sensor}'. Use 'reflectance_ready' instead.",
-            )
+    for label, src, is_int in (("band_a", sa, a_is_int), ("band_b", sb, b_is_int)):
+        if is_int:
+            continue
+        bounds = _sample_float_band_range(src, min_valid=10000)
+        if bounds is not None:
+            vmin, vmax = bounds
+            if vmin >= REFLECTANCE_MIN and vmax <= REFLECTANCE_MAX:
+                raise RasterChangeError(
+                    "PHY-OPT-001",
+                    f"Scene sample range for {label} [{vmin:.4f}, {vmax:.4f}] already appears to be surface "
+                    f"reflectance; refusing double-correction for sensor '{sensor}'. Use 'reflectance_ready' instead.",
+                )
     return True
 
 
