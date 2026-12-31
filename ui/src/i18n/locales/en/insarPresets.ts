@@ -10,6 +10,7 @@ export const insarPresets: Messages["insarPresets"] = {
   bandLBandDetail: "NISAR / ALOS-2 · λ/4 ≤ 5.96 cm/px",
   workflowModeLabel: "Workflow",
   workflowModeMintpySbas: "MintPy SBAS Time Series",
+  workflowModeDinsarSinglePair: "Single-Pair D-InSAR",
   workflowModeDinsarOrPostseismic: "Single-Pair D-InSAR / Postseismic TS",
   applyBtn: "Apply Preset",
   applyWithBandBtn: "Apply {band} Preset",

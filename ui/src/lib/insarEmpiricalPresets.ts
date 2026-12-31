@@ -10,6 +10,7 @@ export type InsarRadarBand = 'c_band' | 'l_band';
 
 export type InsarWorkflowMode =
   | 'mintpy_sbas'
+  | 'dinsar_single_pair'
   | 'dinsar_single_pair_or_mintpy_postseismic';
 
 export interface InsarPresetCitation {
@@ -1092,6 +1093,94 @@ export function getEffectivePresetMintPyForBand(
   };
 }
 
+function mergeUniqueCitations(
+  primary: readonly InsarPresetCitation[] | undefined,
+  secondary: readonly InsarPresetCitation[] | undefined,
+): InsarPresetCitation[] {
+  const seen = new Set<string>();
+  const merged: InsarPresetCitation[] = [];
+  for (const c of [...(primary ?? []), ...(secondary ?? [])]) {
+    if (!c?.url || seen.has(c.url)) continue;
+    seen.add(c.url);
+    merged.push({ label: c.label, url: c.url });
+  }
+  return merged;
+}
+
+/**
+ * Hydrates a raw or legacy IPC preset payload against the local static SSOT
+ * fallback so missing optional fields never crash UI rendering.
+ */
+export function hydrateInsarStudyAreaPreset(
+  raw: Partial<InsarEmpiricalPresetSpec> & { id: InsarStudyAreaPresetId },
+): InsarEmpiricalPresetSpec {
+  const fallback = getInsarStudyAreaPresetById(raw.id);
+  const rawCitations = Array.isArray(raw.citations) ? raw.citations : [];
+  const fallbackAllCitations = fallback ? getAllPresetCitations(fallback) : [];
+  const primaryCitations = rawCitations.length > 0
+    ? mergeUniqueCitations(rawCitations, [])
+    : mergeUniqueCitations(fallback?.citations, []);
+  const primaryUrls = new Set(primaryCitations.map((c) => c.url));
+  const extraCitations = mergeUniqueCitations(
+    raw.additionalCitations,
+    fallbackAllCitations,
+  ).filter((c) => !primaryUrls.has(c.url));
+
+  const rawC = raw.cBandAdaptation ?? fallback?.cBandAdaptation;
+  const rawL = raw.lBandAdaptation ?? fallback?.lBandAdaptation;
+  const baseMintpy = fallback?.mintpy ?? raw.mintpy!;
+  const baseHyp3 = fallback?.hyp3 ?? raw.hyp3!;
+
+  return {
+    id: raw.id,
+    labelZh: raw.labelZh ?? fallback?.labelZh ?? raw.id,
+    labelEn: raw.labelEn ?? fallback?.labelEn ?? raw.id,
+    labelJa: raw.labelJa ?? fallback?.labelJa ?? raw.labelEn ?? fallback?.labelEn ?? raw.id,
+    summary: raw.summary ?? fallback?.summary ?? '',
+    recommendedSop: raw.recommendedSop ?? fallback?.recommendedSop ?? 'sop_03_hyp3_mintpy_sbas',
+    workflowMode: raw.workflowMode ?? fallback?.workflowMode ?? 'mintpy_sbas',
+    recommendedSensors: Array.isArray(raw.recommendedSensors)
+      ? [...raw.recommendedSensors]
+      : [...(fallback?.recommendedSensors ?? [])],
+    typicalRegions: Array.isArray(raw.typicalRegions)
+      ? [...raw.typicalRegions]
+      : [...(fallback?.typicalRegions ?? [])],
+    mintpy: { ...baseMintpy, ...(raw.mintpy ?? {}) },
+    hyp3: { ...baseHyp3, ...(raw.hyp3 ?? {}) },
+    dinsarPreset: raw.dinsarPreset
+      ? { ...raw.dinsarPreset }
+      : fallback?.dinsarPreset
+        ? { ...fallback.dinsarPreset }
+        : null,
+    cBandAdaptation: {
+      ...(fallback?.cBandAdaptation ?? rawC!),
+      ...(rawC ?? {}),
+      sensorExamples: Array.isArray(rawC?.sensorExamples)
+        ? [...rawC.sensorExamples]
+        : [...(fallback?.cBandAdaptation.sensorExamples ?? [])],
+    },
+    lBandAdaptation: {
+      ...(fallback?.lBandAdaptation ?? rawL!),
+      ...(rawL ?? {}),
+      sensorExamples: Array.isArray(rawL?.sensorExamples)
+        ? [...rawL.sensorExamples]
+        : [...(fallback?.lBandAdaptation.sensorExamples ?? [])],
+    },
+    validityBoundaries: Array.isArray(raw.validityBoundaries)
+      ? raw.validityBoundaries.map((vb) => ({ ...vb }))
+      : (fallback?.validityBoundaries ?? []).map((vb) => ({ ...vb })),
+    failureWarnings: Array.isArray(raw.failureWarnings)
+      ? raw.failureWarnings.map((fw) => ({ ...fw }))
+      : (fallback?.failureWarnings ?? []).map((fw) => ({ ...fw })),
+    forbiddenConfigs: Array.isArray(raw.forbiddenConfigs)
+      ? [...raw.forbiddenConfigs]
+      : [...(fallback?.forbiddenConfigs ?? [])],
+    physicsRationale: raw.physicsRationale ?? fallback?.physicsRationale ?? '',
+    citations: primaryCitations,
+    ...(extraCitations.length > 0 ? { additionalCitations: extraCitations } : {}),
+  };
+}
+
 export async function listInsarStudyAreaPresets(
   invokeOverride?: TauriInvokeFn,
 ): Promise<InsarEmpiricalPresetSpec[]> {
@@ -1103,7 +1192,7 @@ export async function listInsarStudyAreaPresets(
     }
     const presets = await invokeFn<InsarEmpiricalPresetSpec[]>('list_insar_study_area_presets');
     if (Array.isArray(presets) && presets.length > 0) {
-      return presets;
+      return presets.map((preset) => hydrateInsarStudyAreaPreset(preset));
     }
   } catch {
     // Non-Tauri browser/test environment or IPC error: fall back to static SSOT mirror.
@@ -1124,8 +1213,20 @@ export interface PresetDriftResult {
   overriddenKeys: string[];
 }
 
+function normalizeNoSentinel(raw: unknown, preserveCase = false): string {
+  if (raw === null || raw === undefined) {
+    return 'no';
+  }
+  const trimmed = String(raw).trim();
+  const lower = trimmed.toLowerCase();
+  if (!lower || lower === 'none' || lower === 'no') {
+    return 'no';
+  }
+  return preserveCase ? trimmed : lower;
+}
+
 function normalizeUnwrapMethodAlias(raw: string | null | undefined): string {
-  const lower = (raw ?? 'no').trim().toLowerCase().replace(/-/g, '_');
+  const lower = normalizeNoSentinel(raw).replace(/-/g, '_');
   if (lower === 'bridging_phase_closure') {
     return 'bridging+phase_closure';
   }
@@ -1238,7 +1339,23 @@ export function evaluatePresetDrift(
       continue;
     }
     if (key === 'inversionMaskDataset' && isNisar) {
-      if (candidate !== 'avgSpatialCoh') {
+      if (normalizeNoSentinel(candidate, true) !== 'avgSpatialCoh') {
+        overriddenKeys.push(key);
+      }
+      continue;
+    }
+    if (
+      key === 'unwrapErrorRamp' ||
+      key === 'inversionMaskDataset' ||
+      key === 'tropoMethod' ||
+      key === 'deramp' ||
+      key === 'ionosphericDelayMethod' ||
+      key === 'timeFuncPeriodic'
+    ) {
+      if (
+        normalizeNoSentinel(candidate, key === 'inversionMaskDataset') !==
+        normalizeNoSentinel(base[key], key === 'inversionMaskDataset')
+      ) {
         overriddenKeys.push(key);
       }
       continue;
@@ -1257,16 +1374,24 @@ export function evaluatePresetDrift(
 export function formatPresetOverrideLabel(
   preset: InsarEmpiricalPresetSpec,
   drift: PresetDriftResult,
-  locale: 'zh' | 'en' = 'zh',
+  locale: 'zh' | 'zh-CN' | 'en' | 'ja' = 'zh',
 ): string {
-  const baseLabel = locale === 'zh' ? preset.labelZh : preset.labelEn;
+  const baseLabel =
+    locale === 'ja'
+      ? preset.labelJa
+      : locale === 'en'
+        ? preset.labelEn
+        : preset.labelZh;
   if (!drift.hasOverrides) {
     return baseLabel;
   }
   const count = drift.overriddenKeys.length;
-  return locale === 'zh'
-    ? `${baseLabel} (已自定义 ${count} 项)`
-    : `${baseLabel} (Custom: ${count} override${count === 1 ? '' : 's'})`;
+  if (locale === 'ja') {
+    return `${baseLabel} (カスタム: ${count} 件)`;
+  }
+  return locale === 'en'
+    ? `${baseLabel} (Custom: ${count} override${count === 1 ? '' : 's'})`
+    : `${baseLabel} (已自定义 ${count} 项)`;
 }
 
 export type InsarPresetRedlineSeverity = 'error' | 'warning' | 'info';
@@ -1320,7 +1445,8 @@ export function evaluateInsarPresetRedlines(
 
   if (preset === 'earthquake_co_postseismic' && deramp !== 'no') {
     out.push({ code: 'coseismic_deramp', severity: 'error', field: 'deramp' });
-  } else if (preset === 'volcanic_deformation' && deramp !== 'no') {
+  } else if (preset === 'volcanic_deformation' && deramp === 'quadratic') {
+    // Volcanic preset default is linear (per Slice 1 contract); warn only on aggressive quadratic deramp.
     out.push({ code: 'volcano_deramp', severity: 'warning', field: 'deramp' });
   } else if (preset === 'permafrost_seasonal_freeze_thaw' && deramp !== 'no') {
     out.push({ code: 'permafrost_deramp', severity: 'warning', field: 'deramp' });
@@ -1404,6 +1530,7 @@ export interface InsarPresetCurrentConfig extends Partial<InsarPresetMintPyParam
   hyp3Looks?: string | null;
   hyp3PhaseFilter?: number | null;
   nisarApplyIonosphere?: boolean;
+  sourceKind?: string | null;
 }
 
 export interface InsarPresetDiffRow {
@@ -1521,10 +1648,8 @@ export function computePresetParameterDiff(
     const isPermafrost = preset.id === 'permafrost_seasonal_freeze_thaw';
     const miningLimitExceeded =
       isMining &&
-      typeof cur === 'number' &&
-      Number.isFinite(cur) &&
       pre !== null &&
-      cur > pre;
+      (cur === null || (typeof cur === 'number' && Number.isFinite(cur) && cur > pre));
     const permafrostCapped = isPermafrost && cur !== undefined && cur !== null;
     if (cur !== undefined || isMining || isPermafrost) {
       let severity: InsarPresetDiffSeverity = 'info';
@@ -1535,7 +1660,7 @@ export function computePresetParameterDiff(
       let rationaleValues: Record<string, string | number> | undefined =
         changed && pre !== null ? { days: pre } : undefined;
       if (isMining) {
-        severity = miningLimitExceeded || changed ? 'guardrail' : 'info';
+        severity = miningLimitExceeded ? 'guardrail' : 'info';
         rationaleKey = 'miningAliasingGuard';
         rationale = `Watch λ/4 aliasing ceiling (${adaptation.maxPhaseGradientCmPerPx} cm/px); escalate to POT when exceeded.`;
         rationaleValues = { limit: adaptation.maxPhaseGradientCmPerPx };
@@ -1593,6 +1718,23 @@ export function computePresetParameterDiff(
       presetValue: formatDiffScalar(target.networkConnNumMax, 'auto'),
       changed,
       rationale: changed ? 'Align with recommended network connectivity.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 4b. referenceMinCoherence
+  if (currentConfig.referenceMinCoherence !== undefined) {
+    const changed = !numEqual(currentConfig.referenceMinCoherence, target.referenceMinCoherence);
+    pushRow({
+      parameter: 'referenceMinCoherence',
+      rawCurrent: currentConfig.referenceMinCoherence,
+      rawPreset: target.referenceMinCoherence,
+      currentValue: formatDiffScalar(currentConfig.referenceMinCoherence),
+      presetValue: formatDiffScalar(target.referenceMinCoherence),
+      changed,
+      rationale: changed
+        ? 'Align with recommended reference pixel minimum coherence.'
+        : 'Matches recommended baseline.',
       rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
     });
   }
@@ -1660,13 +1802,15 @@ export function computePresetParameterDiff(
 
   // 8. unwrapErrorRamp (band-adapted)
   if (currentConfig.unwrapErrorRamp !== undefined) {
-    const changed = !strEqual(currentConfig.unwrapErrorRamp, target.unwrapErrorRamp);
+    const changed =
+      normalizeNoSentinel(currentConfig.unwrapErrorRamp) !==
+      normalizeNoSentinel(target.unwrapErrorRamp);
     pushRow({
       parameter: 'unwrapErrorRamp',
       rawCurrent: currentConfig.unwrapErrorRamp,
       rawPreset: target.unwrapErrorRamp,
-      currentValue: formatDiffScalar(currentConfig.unwrapErrorRamp, 'none'),
-      presetValue: formatDiffScalar(target.unwrapErrorRamp, 'none'),
+      currentValue: formatDiffScalar(normalizeNoSentinel(currentConfig.unwrapErrorRamp), 'none'),
+      presetValue: formatDiffScalar(normalizeNoSentinel(target.unwrapErrorRamp), 'none'),
       changed,
       rationale: changed ? 'Align unwrap error ramp with selected band.' : 'Matches recommended baseline.',
       rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
@@ -1690,14 +1834,16 @@ export function computePresetParameterDiff(
 
   // 10. inversionMaskDataset (band-adapted avgSpatialCoh for L-band)
   if (currentConfig.inversionMaskDataset !== undefined) {
-    const changed = currentConfig.inversionMaskDataset !== target.inversionMaskDataset;
+    const normCur = normalizeNoSentinel(currentConfig.inversionMaskDataset, true);
+    const normPre = normalizeNoSentinel(target.inversionMaskDataset, true);
+    const changed = normCur !== normPre;
     const isNisarHint = isLBand && changed;
     pushRow({
       parameter: 'inversionMaskDataset',
       rawCurrent: currentConfig.inversionMaskDataset,
       rawPreset: target.inversionMaskDataset,
-      currentValue: formatDiffScalar(currentConfig.inversionMaskDataset, 'none'),
-      presetValue: formatDiffScalar(target.inversionMaskDataset, 'none'),
+      currentValue: formatDiffScalar(normCur, 'none'),
+      presetValue: formatDiffScalar(normPre, 'none'),
       changed,
       rationale: isNisarHint
         ? 'Use avgSpatialCoh instead of temporalCoherence on zero-redundancy L-band stacks.'
@@ -1778,29 +1924,34 @@ export function computePresetParameterDiff(
     });
   }
 
-  // 15. ionosphericDelayMethod (L-band split_spectrum guardrail)
+  // 15. ionosphericDelayMethod (L-band split_spectrum guardrail; never infer from NISAR flag on C-band)
   {
+    const canDeriveIonoFromNisarFlag =
+      currentConfig.sourceKind === 'nisar_gunw' ||
+      (isLBand && currentConfig.sourceKind == null);
     const curMethod =
       currentConfig.ionosphericDelayMethod !== undefined
         ? currentConfig.ionosphericDelayMethod
-        : currentConfig.nisarApplyIonosphere !== undefined
+        : canDeriveIonoFromNisarFlag && currentConfig.nisarApplyIonosphere !== undefined
           ? currentConfig.nisarApplyIonosphere
             ? 'split_spectrum'
             : 'no'
           : undefined;
     if (curMethod !== undefined || isLBand) {
-      const changed = curMethod !== undefined && !strEqual(curMethod, target.ionosphericDelayMethod);
+      const normCur = curMethod !== undefined ? normalizeNoSentinel(curMethod) : undefined;
+      const normPre = normalizeNoSentinel(target.ionosphericDelayMethod);
+      const changed = normCur !== undefined && normCur !== normPre;
       const isIonoGuard =
         isLBand &&
-        target.ionosphericDelayMethod === 'split_spectrum' &&
-        (curMethod === undefined || strEqual(curMethod, 'no'));
+        normPre === 'split_spectrum' &&
+        (normCur === undefined || normCur === 'no');
       pushRow({
         parameter: 'ionosphericDelayMethod',
         rawCurrent: curMethod ?? null,
         rawPreset: target.ionosphericDelayMethod,
-        currentValue: curMethod === undefined ? '—' : formatDiffScalar(curMethod, 'none'),
-        presetValue: formatDiffScalar(target.ionosphericDelayMethod, 'none'),
-        changed: curMethod !== undefined ? changed : isIonoGuard,
+        currentValue: normCur === undefined ? '—' : formatDiffScalar(normCur, 'none'),
+        presetValue: formatDiffScalar(normPre, 'none'),
+        changed: normCur !== undefined ? changed : isIonoGuard,
         severity: isIonoGuard ? 'guardrail' : 'info',
         rationale: isIonoGuard
           ? 'L-band ionospheric delay is ~18.5x stronger; enable split_spectrum.'
@@ -1818,9 +1969,9 @@ export function computePresetParameterDiff(
 
   // 16. tropoMethod (urban/volcanic height_correlation prohibition guardrail)
   if (currentConfig.tropoMethod !== undefined) {
-    const cur = currentConfig.tropoMethod;
-    const changed = !strEqual(cur, target.tropoMethod);
-    const curLower = cur.trim().toLowerCase();
+    const curLower = normalizeNoSentinel(currentConfig.tropoMethod);
+    const preLower = normalizeNoSentinel(target.tropoMethod);
+    const changed = curLower !== preLower;
     const isHeightCorrForbidden =
       (preset.id === 'urban_subsidence' || preset.id === 'volcanic_deformation') &&
       curLower === 'height_correlation';
@@ -1840,10 +1991,10 @@ export function computePresetParameterDiff(
     }
     pushRow({
       parameter: 'tropoMethod',
-      rawCurrent: cur,
+      rawCurrent: currentConfig.tropoMethod,
       rawPreset: target.tropoMethod,
-      currentValue: formatDiffScalar(cur, 'none'),
-      presetValue: formatDiffScalar(target.tropoMethod, 'none'),
+      currentValue: formatDiffScalar(curLower, 'none'),
+      presetValue: formatDiffScalar(preLower, 'none'),
       changed,
       severity,
       rationale,
@@ -1851,11 +2002,12 @@ export function computePresetParameterDiff(
     });
   }
 
-  // 17. deramp (coseismic / volcano / permafrost guardrails)
+  // 17. deramp (coseismic / permafrost guardrails; volcanic only on quadratic so linear default stays clean)
   if (currentConfig.deramp !== undefined) {
-    const cur = currentConfig.deramp;
-    const changed = !strEqual(cur, target.deramp);
-    const curNonNo = cur.trim().toLowerCase() !== 'no';
+    const curLower = normalizeNoSentinel(currentConfig.deramp);
+    const preLower = normalizeNoSentinel(target.deramp);
+    const changed = curLower !== preLower;
+    const curNonNo = curLower !== 'no';
     let severity: InsarPresetDiffSeverity = 'info';
     let rationaleKey: InsarDiffRationaleKey = changed ? 'alignToPreset' : 'defaultMatch';
     let rationale = changed ? 'Align with recommended orbital deramp setting.' : 'Matches recommended baseline.';
@@ -1863,7 +2015,7 @@ export function computePresetParameterDiff(
       severity = 'guardrail';
       rationaleKey = 'coseismicDerampGuard';
       rationale = 'Forbid deramp on coseismic/postseismic stacks to preserve far-field elastic signal.';
-    } else if (preset.id === 'volcanic_deformation' && curNonNo) {
+    } else if (preset.id === 'volcanic_deformation' && curLower === 'quadratic') {
       severity = 'guardrail';
       rationaleKey = 'volcanoDerampGuard';
       rationale = 'Avoid deramp on volcanoes so long-wavelength magma-chamber signals remain intact.';
@@ -1874,10 +2026,10 @@ export function computePresetParameterDiff(
     }
     pushRow({
       parameter: 'deramp',
-      rawCurrent: cur,
+      rawCurrent: currentConfig.deramp,
       rawPreset: target.deramp,
-      currentValue: formatDiffScalar(cur, 'none'),
-      presetValue: formatDiffScalar(target.deramp, 'none'),
+      currentValue: formatDiffScalar(curLower, 'none'),
+      presetValue: formatDiffScalar(preLower, 'none'),
       changed,
       severity,
       rationale,
@@ -1900,6 +2052,43 @@ export function computePresetParameterDiff(
     });
   }
 
+  // 18b. topographicResidualPolyOrder
+  if (currentConfig.topographicResidualPolyOrder !== undefined) {
+    const changed = !numEqual(
+      currentConfig.topographicResidualPolyOrder,
+      target.topographicResidualPolyOrder,
+    );
+    pushRow({
+      parameter: 'topographicResidualPolyOrder',
+      rawCurrent: currentConfig.topographicResidualPolyOrder,
+      rawPreset: target.topographicResidualPolyOrder,
+      currentValue: formatDiffScalar(currentConfig.topographicResidualPolyOrder),
+      presetValue: formatDiffScalar(target.topographicResidualPolyOrder),
+      changed,
+      rationale: changed
+        ? 'Align with recommended DEM residual polynomial order.'
+        : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 18c. residualRmsCutoff
+  if (currentConfig.residualRmsCutoff !== undefined) {
+    const changed = !numEqual(currentConfig.residualRmsCutoff, target.residualRmsCutoff);
+    pushRow({
+      parameter: 'residualRmsCutoff',
+      rawCurrent: currentConfig.residualRmsCutoff,
+      rawPreset: target.residualRmsCutoff,
+      currentValue: formatDiffScalar(currentConfig.residualRmsCutoff),
+      presetValue: formatDiffScalar(target.residualRmsCutoff),
+      changed,
+      rationale: changed
+        ? 'Align with recommended residual RMS cutoff.'
+        : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
   // 19. timeFuncPolynomial
   if (currentConfig.timeFuncPolynomial !== undefined) {
     const changed = !numEqual(currentConfig.timeFuncPolynomial, target.timeFuncPolynomial);
@@ -1917,13 +2106,15 @@ export function computePresetParameterDiff(
 
   // 20. timeFuncPeriodic
   if (currentConfig.timeFuncPeriodic !== undefined) {
-    const changed = !strEqual(currentConfig.timeFuncPeriodic ?? 'no', target.timeFuncPeriodic ?? 'no');
+    const curNorm = normalizeNoSentinel(currentConfig.timeFuncPeriodic);
+    const preNorm = normalizeNoSentinel(target.timeFuncPeriodic);
+    const changed = curNorm !== preNorm;
     pushRow({
       parameter: 'timeFuncPeriodic',
       rawCurrent: currentConfig.timeFuncPeriodic,
       rawPreset: target.timeFuncPeriodic,
-      currentValue: formatDiffScalar(currentConfig.timeFuncPeriodic, 'none'),
-      presetValue: formatDiffScalar(target.timeFuncPeriodic, 'none'),
+      currentValue: formatDiffScalar(curNorm, 'none'),
+      presetValue: formatDiffScalar(preNorm, 'none'),
       changed,
       rationale: changed ? 'Align with recommended periodic term.' : 'Matches recommended baseline.',
       rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',

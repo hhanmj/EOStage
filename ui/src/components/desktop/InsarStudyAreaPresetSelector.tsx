@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
@@ -132,7 +132,7 @@ const WARNING_KEYS: Record<string, { message: MessageKey; mitigation: MessageKey
 export interface InsarStudyAreaPresetSelectorProps {
   presets?: readonly InsarEmpiricalPresetSpec[];
   selectedPresetId: InsarStudyAreaPresetId | null;
-  onSelectPreset: (preset: InsarEmpiricalPresetSpec) => void;
+  onSelectPreset: (preset: InsarEmpiricalPresetSpec, band: InsarRadarBand) => void;
   onApplyPreset?: (preset: InsarEmpiricalPresetSpec, band: InsarRadarBand) => void;
   requireConfirmApply?: boolean;
   band?: InsarRadarBand;
@@ -216,6 +216,16 @@ export function InsarStudyAreaPresetSelector({
     onChangeBand?.(next);
   };
 
+  useEffect(() => {
+    if (controlledBand === undefined) {
+      setInternalBand(sourceKind === "nisar_gunw" ? "l_band" : "c_band");
+    }
+  }, [sourceKind, controlledBand]);
+
+  useEffect(() => {
+    setPendingPresetId(null);
+  }, [selectedPresetId, requireConfirmApply]);
+
   const activePreset = selectedPresetId
     ? presets.find((p) => p.id === selectedPresetId) ?? null
     : null;
@@ -228,13 +238,64 @@ export function InsarStudyAreaPresetSelector({
     if (onApplyPreset) {
       onApplyPreset(preset, activeBand);
     } else {
-      onSelectPreset(preset);
+      onSelectPreset(preset, activeBand);
     }
     setPendingPresetId(null);
   };
 
+  const buildCurrentConfig = (): InsarPresetCurrentConfig => ({
+    networkMinCoherence: Number.isFinite(coherenceThreshold) ? coherenceThreshold : undefined,
+    ...(networkTempBaseMax !== undefined ? { networkTempBaseMax } : {}),
+    ...(networkPerpBaseMax != null && Number.isFinite(networkPerpBaseMax)
+      ? { networkPerpBaseMax }
+      : {}),
+    ...(networkConnNumMax !== undefined ? { networkConnNumMax } : {}),
+    unwrapErrorMethod,
+    ...(unwrapConnCompMinArea != null && Number.isFinite(unwrapConnCompMinArea)
+      ? { unwrapConnCompMinArea }
+      : {}),
+    ...(unwrapErrorBridgePtsRadius != null && Number.isFinite(unwrapErrorBridgePtsRadius)
+      ? { unwrapErrorBridgePtsRadius }
+      : {}),
+    ...(unwrapErrorRamp !== undefined ? { unwrapErrorRamp: unwrapErrorRamp ?? "" } : {}),
+    ...(inversionWeightFunc !== undefined
+      ? { inversionWeightFunc: inversionWeightFunc ?? "" }
+      : {}),
+    ...(inversionMaskDataset !== undefined
+      ? { inversionMaskDataset: inversionMaskDataset ?? "" }
+      : {}),
+    ...(inversionMaskThreshold != null && Number.isFinite(inversionMaskThreshold)
+      ? { inversionMaskThreshold }
+      : {}),
+    ...(minTempCoh != null && Number.isFinite(minTempCoh) ? { minTempCoh } : {}),
+    ...(shadowMask !== undefined ? { shadowMask } : {}),
+    solidEarthTides,
+    ...(ionosphericDelayMethod !== undefined && ionosphericDelayMethod !== null
+      ? { ionosphericDelayMethod }
+      : {}),
+    ...(sourceKind !== undefined ? { sourceKind } : {}),
+    ...(sourceKind === "nisar_gunw" || (activeBand === "l_band" && sourceKind == null)
+      ? { nisarApplyIonosphere }
+      : {}),
+    tropoMethod,
+    deramp,
+    topographicResidual,
+    stepFuncDate,
+    ...(hyp3Looks !== undefined ? { hyp3Looks } : {}),
+    ...(hyp3PhaseFilter !== undefined ? { hyp3PhaseFilter } : {}),
+  });
+
+  const currentConfig = buildCurrentConfig();
+
   const handlePresetClick = (preset: InsarEmpiricalPresetSpec) => {
     if (requireConfirmApply) {
+      if (
+        preset.id === selectedPresetId &&
+        computePresetParameterDiff(currentConfig, preset, activeBand).changedCount === 0
+      ) {
+        setPendingPresetId(null);
+        return;
+      }
       setPendingPresetId(preset.id);
     } else {
       commitPreset(preset);
@@ -252,16 +313,22 @@ export function InsarStudyAreaPresetSelector({
           tropoMethod: tropoMethod as InsarEmpiricalPresetSpec["mintpy"]["tropoMethod"],
           unwrapErrorMethod:
             unwrapErrorMethod as InsarEmpiricalPresetSpec["mintpy"]["unwrapErrorMethod"],
-          ...(inversionWeightFunc
+          ...(unwrapErrorRamp !== undefined
             ? {
-                inversionWeightFunc:
-                  inversionWeightFunc as InsarEmpiricalPresetSpec["mintpy"]["inversionWeightFunc"],
+                unwrapErrorRamp: (unwrapErrorRamp ??
+                  "no") as InsarEmpiricalPresetSpec["mintpy"]["unwrapErrorRamp"],
               }
             : {}),
-          ...(inversionMaskDataset
+          ...(inversionWeightFunc !== undefined
             ? {
-                inversionMaskDataset:
-                  inversionMaskDataset as InsarEmpiricalPresetSpec["mintpy"]["inversionMaskDataset"],
+                inversionWeightFunc: (inversionWeightFunc ??
+                  "") as InsarEmpiricalPresetSpec["mintpy"]["inversionWeightFunc"],
+              }
+            : {}),
+          ...(inversionMaskDataset !== undefined
+            ? {
+                inversionMaskDataset: (inversionMaskDataset ??
+                  "no") as InsarEmpiricalPresetSpec["mintpy"]["inversionMaskDataset"],
               }
             : {}),
           ...(inversionMaskThreshold != null && Number.isFinite(inversionMaskThreshold)
@@ -271,41 +338,6 @@ export function InsarStudyAreaPresetSelector({
         sourceKind,
       )
     : null;
-
-  const currentConfig: InsarPresetCurrentConfig = {
-    networkMinCoherence: Number.isFinite(coherenceThreshold) ? coherenceThreshold : undefined,
-    ...(networkTempBaseMax !== undefined ? { networkTempBaseMax } : {}),
-    ...(networkPerpBaseMax != null && Number.isFinite(networkPerpBaseMax)
-      ? { networkPerpBaseMax }
-      : {}),
-    ...(networkConnNumMax !== undefined ? { networkConnNumMax } : {}),
-    unwrapErrorMethod,
-    ...(unwrapConnCompMinArea != null && Number.isFinite(unwrapConnCompMinArea)
-      ? { unwrapConnCompMinArea }
-      : {}),
-    ...(unwrapErrorBridgePtsRadius != null && Number.isFinite(unwrapErrorBridgePtsRadius)
-      ? { unwrapErrorBridgePtsRadius }
-      : {}),
-    ...(unwrapErrorRamp ? { unwrapErrorRamp } : {}),
-    ...(inversionWeightFunc ? { inversionWeightFunc } : {}),
-    ...(inversionMaskDataset ? { inversionMaskDataset } : {}),
-    ...(inversionMaskThreshold != null && Number.isFinite(inversionMaskThreshold)
-      ? { inversionMaskThreshold }
-      : {}),
-    ...(minTempCoh != null && Number.isFinite(minTempCoh) ? { minTempCoh } : {}),
-    ...(shadowMask !== undefined ? { shadowMask } : {}),
-    solidEarthTides,
-    ...(ionosphericDelayMethod !== undefined && ionosphericDelayMethod !== null
-      ? { ionosphericDelayMethod }
-      : {}),
-    nisarApplyIonosphere,
-    tropoMethod,
-    deramp,
-    topographicResidual,
-    stepFuncDate,
-    ...(hyp3Looks !== undefined ? { hyp3Looks } : {}),
-    ...(hyp3PhaseFilter !== undefined ? { hyp3PhaseFilter } : {}),
-  };
 
   const diff = previewPreset
     ? computePresetParameterDiff(currentConfig, previewPreset, activeBand)
@@ -444,7 +476,9 @@ export function InsarStudyAreaPresetSelector({
               >
                 {previewPreset.workflowMode === "dinsar_single_pair_or_mintpy_postseismic"
                   ? t("insarPresets.workflowModeDinsarOrPostseismic")
-                  : t("insarPresets.workflowModeMintpySbas")}
+                  : previewPreset.workflowMode === "dinsar_single_pair"
+                    ? t("insarPresets.workflowModeDinsarSinglePair")
+                    : t("insarPresets.workflowModeMintpySbas")}
               </span>
               {activePreset && previewPreset.id === activePreset.id && drift?.hasOverrides && (
                 <span
@@ -476,7 +510,7 @@ export function InsarStudyAreaPresetSelector({
             </div>
           )}
 
-          {previewPreset.validityBoundaries.length > 0 && (
+          {(previewPreset.validityBoundaries?.length ?? 0) > 0 && (
             <div
               data-testid="insar-preset-validity-boundaries"
               className="space-y-1 border-t border-sp-line pt-1.5"
@@ -485,7 +519,7 @@ export function InsarStudyAreaPresetSelector({
                 {t("insarPresets.validity.sectionTitle")}
               </div>
               <div className="flex flex-col gap-1">
-                {previewPreset.validityBoundaries.map((vb) => {
+                {(previewPreset.validityBoundaries ?? []).map((vb) => {
                   const limitText =
                     activeBand === "l_band" ? vb.lBandLimit : vb.cBandLimit;
                   const summaryKey = BOUNDARY_KEYS[vb.code];
@@ -499,7 +533,7 @@ export function InsarStudyAreaPresetSelector({
                         <span className="font-mono text-xs font-semibold text-sp-text">
                           {vb.metric}
                         </span>
-                        <span className="whitespace-nowrap rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.25 font-mono text-xs text-sp-text-secondary tabular-nums">
+                        <span className="break-words max-w-full rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.25 font-mono text-xs text-sp-text-secondary tabular-nums">
                           {limitText}
                         </span>
                       </div>
@@ -513,7 +547,7 @@ export function InsarStudyAreaPresetSelector({
             </div>
           )}
 
-          {previewPreset.failureWarnings.length > 0 && (
+          {(previewPreset.failureWarnings?.length ?? 0) > 0 && (
             <div
               data-testid="insar-preset-failure-warnings"
               className="space-y-1 border-t border-sp-line pt-1.5"
@@ -522,7 +556,7 @@ export function InsarStudyAreaPresetSelector({
                 {t("insarPresets.validity.warningsTitle")}
               </div>
               <div className="space-y-1">
-                {previewPreset.failureWarnings.map((fw) => {
+                {(previewPreset.failureWarnings ?? []).map((fw) => {
                   const isCritical = fw.severity === "critical";
                   const warningKeys = WARNING_KEYS[fw.code];
                   return (
@@ -541,13 +575,21 @@ export function InsarStudyAreaPresetSelector({
                       ) : (
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                       )}
-                      <div className="min-w-0">
-                        <span className="mr-1 whitespace-nowrap font-semibold">
-                          {isCritical
-                            ? t("insarPresets.validity.severityCritical")
-                            : t("insarPresets.validity.severityWarning")}
-                        </span>
-                        <span>{warningKeys ? t(warningKeys.message) : fw.message}</span>
+                      <div className="min-w-0 space-y-0.5">
+                        <div>
+                          <span className="mr-1 whitespace-nowrap font-semibold">
+                            {isCritical
+                              ? t("insarPresets.validity.severityCritical")
+                              : t("insarPresets.validity.severityWarning")}
+                          </span>
+                          <span>{warningKeys ? t(warningKeys.message) : fw.message}</span>
+                        </div>
+                        <div className="text-xs opacity-90">
+                          <span className="mr-1 font-medium">
+                            {t("insarPresets.validity.mitigationLabel")}:
+                          </span>
+                          <span>{warningKeys ? t(warningKeys.mitigation) : fw.mitigation}</span>
+                        </div>
                       </div>
                     </div>
                   );
@@ -569,7 +611,7 @@ export function InsarStudyAreaPresetSelector({
                   key={c.url}
                   href={c.url}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="inline-flex items-center gap-0.5 text-sp-accent hover:underline"
                 >
                   <span>{c.label}</span>
@@ -589,7 +631,7 @@ export function InsarStudyAreaPresetSelector({
           isPendingSelection={pendingPreset !== null}
           defaultExpanded={pendingPreset !== null}
           onApply={
-            pendingPreset !== null || (activePreset && onApplyPreset)
+            pendingPreset !== null || (activePreset && (onApplyPreset || diff.changedCount > 0))
               ? () => commitPreset(previewPreset)
               : undefined
           }
@@ -616,6 +658,7 @@ export function InsarStudyAreaPresetSelector({
             {t("insarPresets.derampLabel")}
           </label>
           <SpSelect
+            aria-label={t("insarPresets.derampLabel")}
             data-testid="insar-deramp-select"
             value={deramp}
             onChange={(value) => {

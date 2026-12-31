@@ -8,6 +8,7 @@ export const insarPresets = {
   bandLBandDetail: "NISAR / ALOS-2 · λ/4 ≤ 5.96 cm/px",
   workflowModeLabel: "推荐流程",
   workflowModeMintpySbas: "MintPy SBAS 时序",
+  workflowModeDinsarSinglePair: "单对 D-InSAR",
   workflowModeDinsarOrPostseismic: "单对 D-InSAR / 震后时序",
   applyBtn: "应用预设",
   applyWithBandBtn: "应用 {band} 预设",

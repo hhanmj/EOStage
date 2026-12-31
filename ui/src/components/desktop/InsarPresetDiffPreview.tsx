@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -111,6 +111,30 @@ export function InsarPresetDiffPreview({
     defaultExpanded || isPendingSelection || diff.hasGuardrailChanges,
   );
   const [showAllRows, setShowAllRows] = useState<boolean>(false);
+  const prevPresetIdRef = useRef(preset.id);
+  const prevPendingRef = useRef(isPendingSelection);
+  const prevHasGuardrailRef = useRef(diff.hasGuardrailChanges);
+
+  useEffect(() => {
+    const presetChanged = prevPresetIdRef.current !== preset.id;
+    const pendingChanged = prevPendingRef.current !== isPendingSelection;
+    const guardrailRose = !prevHasGuardrailRef.current && diff.hasGuardrailChanges;
+
+    if (presetChanged || pendingChanged) {
+      setShowAllRows(false);
+    }
+    if (isPendingSelection || guardrailRose) {
+      setExpanded(true);
+    } else if (pendingChanged && !isPendingSelection && !diff.hasGuardrailChanges && !defaultExpanded) {
+      setExpanded(false);
+    } else if (presetChanged && !defaultExpanded && !diff.hasGuardrailChanges) {
+      setExpanded(false);
+    }
+
+    prevPresetIdRef.current = preset.id;
+    prevPendingRef.current = isPendingSelection;
+    prevHasGuardrailRef.current = diff.hasGuardrailChanges;
+  }, [preset.id, isPendingSelection, diff.hasGuardrailChanges, defaultExpanded]);
 
   const isExpanded = expanded || isPendingSelection;
   const bandLabel =
@@ -121,7 +145,10 @@ export function InsarPresetDiffPreview({
       : t("insarPresets.bandCBandDetail");
 
   const highlightedRows = diff.rows.filter(
-    (row) => row.changed || row.severity === "guardrail",
+    (row) =>
+      row.changed ||
+      row.severity === "guardrail" ||
+      (row.rationaleKey === "miningAliasingGuard" && row.currentValue === "—"),
   );
   const visibleRows = showAllRows
     ? diff.rows
@@ -231,16 +258,16 @@ export function InsarPresetDiffPreview({
               >
                 <thead>
                   <tr className="border-b border-sp-line bg-sp-surface text-xs font-medium text-sp-text-secondary">
-                    <th className="whitespace-nowrap px-2 py-1.5">
+                    <th scope="col" className="whitespace-nowrap px-2 py-1.5">
                       {t("insarPresets.diff.colParameter")}
                     </th>
-                    <th className="whitespace-nowrap px-2 py-1.5">
+                    <th scope="col" className="whitespace-nowrap px-2 py-1.5">
                       {t("insarPresets.diff.colCurrent")}
                     </th>
-                    <th className="whitespace-nowrap px-2 py-1.5">
+                    <th scope="col" className="whitespace-nowrap px-2 py-1.5">
                       {t("insarPresets.diff.colPreset")}
                     </th>
-                    <th className="px-2 py-1.5">
+                    <th scope="col" className="px-2 py-1.5">
                       {t("insarPresets.diff.colNote")}
                     </th>
                   </tr>

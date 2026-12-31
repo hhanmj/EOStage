@@ -10,6 +10,7 @@ export const insarPresets: Messages["insarPresets"] = {
   bandLBandDetail: "NISAR / ALOS-2 · λ/4 ≤ 5.96 cm/px",
   workflowModeLabel: "推奨フロー",
   workflowModeMintpySbas: "MintPy SBAS 時系列",
+  workflowModeDinsarSinglePair: "単一ペア D-InSAR",
   workflowModeDinsarOrPostseismic: "単一ペア D-InSAR / 余効時系列",
   applyBtn: "プリセットを適用",
   applyWithBandBtn: "{band} プリセットを適用",
@@ -185,7 +186,7 @@ export const insarPresets: Messages["insarPresets"] = {
       rationale: "急峻な植生斜面は層状対流圏遅延とシャドウの影響が強く、シャドウマスクと局所ブリッジ設定、二次多項式モデルで加速クリープを捉えます。",
     },
     mining_large_gradient_collapse: {
-      label: "鉱山大勾配沈下・崩落",
+      label: "鉱山大勾配沈下・陥没",
       summary: "短期間に位相エイリアシング上限へ近づく坑内採掘に伴う急勾配沈下漏斗。",
       rationale: "鉱山の急勾配崩落は短期間に大きな変動を生じるため、connNumMax=2 と弱フィルタ（0.3）で縞を保持し、λ/4 上限超過時は POT を併用します。",
     },

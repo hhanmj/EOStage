@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import React, { useState } from "react";
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import "../../test-utils/setup-dom.ts";
-import { I18nProvider } from "@/i18n";
+import { I18nProvider, LOCALE_STORAGE_KEY } from "@/i18n";
 import { InsarStudyAreaPresetSelector } from "./InsarStudyAreaPresetSelector";
 import {
   INSAR_STUDY_AREA_PRESETS_FALLBACK,
@@ -261,4 +261,181 @@ test("displays volcanic height_correlation prohibition guardrail in diff preview
   assert.ok(view.getByTestId("insar-preset-citations"));
   assert.ok(view.getByTestId("insar-preset-failure-warnings"));
   assert.ok(view.getByTestId("insar-preset-warning-INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN"));
+});
+
+test("R1 regressions: legacy payload safety, sourceKind band sync, onSelectPreset band arg, auto-expand guardrail, mitigation, and a11y", () => {
+  const prevLocale = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  try {
+  // P0-1: partial legacy preset lacking validityBoundaries/failureWarnings + dinsar_single_pair badge
+  const urban = INSAR_STUDY_AREA_PRESETS_FALLBACK[0];
+  const partialLegacy = {
+    ...urban,
+    workflowMode: "dinsar_single_pair" as const,
+    validityBoundaries: undefined,
+    failureWarnings: undefined,
+  } as unknown as InsarEmpiricalPresetSpec;
+  const legacyView = render(
+    <I18nProvider initialLocale="en">
+      <InsarStudyAreaPresetSelector
+        presets={[partialLegacy]}
+        selectedPresetId="urban_subsidence"
+        onSelectPreset={() => {}}
+        solidEarthTides={false}
+        onChangeSolidEarthTides={() => {}}
+        deramp="linear"
+        onChangeDeramp={() => {}}
+        topographicResidual={true}
+        onChangeTopographicResidual={() => {}}
+        stepFuncDate=""
+        onChangeStepFuncDate={() => {}}
+        tropoMethod="pyaps"
+        unwrapErrorMethod="bridging+phase_closure"
+        coherenceThreshold={0.65}
+        sourceKind="hyp3"
+        nisarApplyIonosphere={true}
+      />
+    </I18nProvider>,
+  );
+  assert.equal(legacyView.getByTestId("insar-preset-workflow-badge").textContent, "Single-Pair D-InSAR");
+  // P1-2: no phantom C-band ionosphericDelayMethod diff when sourceKind is hyp3
+  assert.equal(legacyView.queryByTestId("insar-preset-diff-row-ionosphericDelayMethod"), null);
+  // P2-3: SpSelect combobox accessible name + citation rel="noopener noreferrer"
+  const derampCombobox = legacyView.getByTestId("insar-deramp-select");
+  assert.ok(derampCombobox.getAttribute("aria-label")?.length);
+  for (const link of legacyView.getByTestId("insar-preset-citations").querySelectorAll("a")) {
+    assert.equal(link.getAttribute("rel"), "noopener noreferrer");
+  }
+  cleanup();
+
+  // P1-2 + P1-3 + P2-1 + P2-3: sourceKind sync, onSelectPreset(preset, band), empty inversionMaskDataset preserved,
+  // post-mount guardrail auto-expand, mitigation rendering, scope="col" headers
+  const selectedBands: Array<{ id: InsarStudyAreaPresetId; band: InsarRadarBand }> = [];
+  function LiveSyncHarness() {
+    const [sourceKind, setSourceKind] = useState<string | null>(null);
+    const [selectedPresetId, setSelectedPresetId] = useState<InsarStudyAreaPresetId | null>(
+      "earthquake_co_postseismic",
+    );
+    const [deramp, setDeramp] = useState<"no" | "linear" | "quadratic">("no");
+    const [maskDataset, setMaskDataset] = useState<string>("");
+
+    return (
+      <I18nProvider initialLocale="en">
+        <InsarStudyAreaPresetSelector
+          presets={INSAR_STUDY_AREA_PRESETS_FALLBACK}
+          selectedPresetId={selectedPresetId}
+          onSelectPreset={(preset, band) => {
+            selectedBands.push({ id: preset.id, band });
+            setSelectedPresetId(preset.id);
+          }}
+          solidEarthTides={true}
+          onChangeSolidEarthTides={() => {}}
+          deramp={deramp}
+          onChangeDeramp={setDeramp}
+          topographicResidual={true}
+          onChangeTopographicResidual={() => {}}
+          stepFuncDate="20250107"
+          onChangeStepFuncDate={() => {}}
+          tropoMethod="pyaps"
+          unwrapErrorMethod="bridging"
+          coherenceThreshold={0.6}
+          inversionMaskDataset={maskDataset}
+          sourceKind={sourceKind}
+        />
+        <button type="button" data-testid="switch-nisar" onClick={() => setSourceKind("nisar_gunw")}>NISAR</button>
+        <button type="button" data-testid="switch-hyp3" onClick={() => setSourceKind("hyp3")}>HyP3</button>
+        <button type="button" data-testid="trigger-guardrail" onClick={() => setDeramp("linear")}>Linear</button>
+        <button type="button" data-testid="set-mask-coh" onClick={() => setMaskDataset("coherence")}>Mask</button>
+      </I18nProvider>
+    );
+  }
+
+  const syncView = render(<LiveSyncHarness />);
+  assert.equal(syncView.getByTestId("insar-band-btn-c_band").getAttribute("aria-pressed"), "true");
+  // P2-1: mitigation text rendered inside warning card
+  assert.match(
+    syncView.getByTestId("insar-preset-warning-INSAR_WARN_DERAMP_REMOVES_REGIONAL_SIGNAL").textContent ?? "",
+    /Mitigation:/,
+  );
+
+  // Switch sourceKind -> nisar_gunw syncs uncontrolled band toggle to l_band (and auto-expands diff on L-band guardrail)
+  fireEvent.click(syncView.getByTestId("switch-nisar"));
+  assert.equal(syncView.getByTestId("insar-band-btn-l_band").getAttribute("aria-pressed"), "true");
+
+  // Apply button appears on active preset when band switch produces changes, and forwards activeBand to onSelectPreset
+  fireEvent.click(syncView.getByTestId("insar-preset-apply-btn"));
+  assert.deepEqual(selectedBands, [{ id: "earthquake_co_postseismic", band: "l_band" }]);
+
+  // Empty-string inversionMaskDataset is NOT dropped (diff row visible against avgSpatialCoh on L-band)
+  if (!syncView.queryByTestId("insar-preset-diff-table")) {
+    fireEvent.click(syncView.getByTestId("insar-preset-diff-toggle"));
+  }
+  assert.ok(syncView.getByTestId("insar-preset-diff-row-inversionMaskDataset"));
+  // Scope="col" on all diff table headers
+  for (const th of syncView.getByTestId("insar-preset-diff-table").querySelectorAll("th")) {
+    assert.equal(th.getAttribute("scope"), "col");
+  }
+  // Switch back to hyp3 (syncs band toggle to c_band, zero guardrails), collapse diff manually, then trigger guardrail post-mount -> auto-expands
+  fireEvent.click(syncView.getByTestId("switch-hyp3"));
+  assert.equal(syncView.getByTestId("insar-band-btn-c_band").getAttribute("aria-pressed"), "true");
+  if (syncView.queryByTestId("insar-preset-diff-table")) {
+    fireEvent.click(syncView.getByTestId("insar-preset-diff-toggle"));
+  }
+  assert.equal(syncView.queryByTestId("insar-preset-diff-table"), null);
+  fireEvent.click(syncView.getByTestId("trigger-guardrail"));
+  assert.ok(syncView.getByTestId("insar-preset-diff-table"));
+  assert.equal(
+    syncView.getByTestId("insar-preset-diff-row-deramp").getAttribute("data-severity"),
+    "guardrail",
+  );
+  cleanup();
+
+  // P1-3: mining undefined networkTempBaseMax renders deterministic lambda/4 advisory row,
+  // and clicking already-active preset with zero band diff does not enter pending preview
+  const mining = INSAR_STUDY_AREA_PRESETS_FALLBACK.find(
+    (p) => p.id === "mining_large_gradient_collapse",
+  )!;
+  const miningView = render(
+    <I18nProvider initialLocale="en">
+      <InsarStudyAreaPresetSelector
+        presets={INSAR_STUDY_AREA_PRESETS_FALLBACK}
+        selectedPresetId="mining_large_gradient_collapse"
+        requireConfirmApply={true}
+        onSelectPreset={() => {}}
+        solidEarthTides={mining.mintpy.solidEarthTides}
+        onChangeSolidEarthTides={() => {}}
+        deramp={mining.mintpy.deramp as "no" | "linear" | "quadratic"}
+        onChangeDeramp={() => {}}
+        topographicResidual={mining.mintpy.topographicResidual}
+        onChangeTopographicResidual={() => {}}
+        stepFuncDate=""
+        onChangeStepFuncDate={() => {}}
+        tropoMethod={mining.mintpy.tropoMethod}
+        unwrapErrorMethod={mining.mintpy.unwrapErrorMethod}
+        coherenceThreshold={mining.mintpy.networkMinCoherence}
+        inversionWeightFunc={mining.mintpy.inversionWeightFunc}
+        inversionMaskDataset={mining.mintpy.inversionMaskDataset}
+        inversionMaskThreshold={mining.mintpy.inversionMaskThreshold}
+        minTempCoh={mining.mintpy.minTempCoh}
+        shadowMask={mining.mintpy.shadowMask}
+        networkPerpBaseMax={mining.mintpy.networkPerpBaseMax}
+        networkConnNumMax={mining.mintpy.networkConnNumMax}
+        unwrapConnCompMinArea={mining.mintpy.unwrapConnCompMinArea}
+        unwrapErrorBridgePtsRadius={mining.mintpy.unwrapErrorBridgePtsRadius}
+        unwrapErrorRamp={mining.mintpy.unwrapErrorRamp}
+        sourceKind="hyp3"
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(miningView.getByTestId("insar-preset-btn-mining_large_gradient_collapse"));
+  assert.equal(miningView.queryByTestId("insar-preset-pending-badge"), null);
+  fireEvent.click(miningView.getByTestId("insar-preset-diff-toggle"));
+  assert.ok(miningView.getByTestId("insar-preset-diff-row-networkTempBaseMax"));
+  } finally {
+    if (prevLocale === null) {
+      window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, prevLocale);
+    }
+  }
 });
