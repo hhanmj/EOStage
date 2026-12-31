@@ -219,6 +219,24 @@ export function normalizeSbasInputsForBackend(
   };
 }
 
+export type LocalSbasInputFamily = "empty" | "nisar_h5" | "sentinel1" | "mixed";
+
+export function classifyLocalSbasInputFamily(
+  epochs: readonly LocalSbasEpochInput[],
+): LocalSbasInputFamily {
+  const nonBlank = epochs.filter((ep) => !isBlankLocalSbasEpoch(ep));
+  if (nonBlank.length === 0) return "empty";
+  let nisarCount = 0;
+  for (const ep of nonBlank) {
+    if ((ep.subswaths?.length ?? 0) === 0 && isNisarGslcH5Path(ep.tiff_path)) {
+      nisarCount += 1;
+    }
+  }
+  if (nisarCount === 0) return "sentinel1";
+  if (nisarCount === nonBlank.length) return "nisar_h5";
+  return "mixed";
+}
+
 export function isBlankLocalSbasEpoch(ep: LocalSbasEpochInput): boolean {
   const hasTop =
     ep.tiff_path.trim().length > 0 ||

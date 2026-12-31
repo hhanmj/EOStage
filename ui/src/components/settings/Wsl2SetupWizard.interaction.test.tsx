@@ -350,4 +350,70 @@ describe("Wsl2SetupWizard interaction tests", () => {
     });
     assert.deepEqual(uninstallCalls, [DEFAULT_WSL2_DISTRO_NAME]);
   });
+
+  it("preserves custom display_name, install_dir, and Zone-R/Zone-W settings when preflight runs on an existing local_wsl2 profile", async () => {
+    setWsl2PlatformOverrideForTests(true);
+    const existingCustomProfile: RemoteSshProfileRecord = {
+      profile_id: DEFAULT_WSL2_PROFILE_ID,
+      display_name: "My Custom WSL2 Workstation",
+      target_kind: "local_wsl2",
+      wsl2_target: {
+        id: `local_wsl2:${DEFAULT_WSL2_DISTRO_NAME}`,
+        distro_name: DEFAULT_WSL2_DISTRO_NAME,
+        install_dir_win: "D:\\Custom\\EOStage-WSL2",
+        work_root_posix: "/var/custom-eostage",
+        conda_env_dir: "/opt/custom-conda",
+        gpu_enabled: true,
+        network_policy: "deny",
+      },
+      host: "",
+      port: 22,
+      user: "",
+      auth: { mode: "ssh_agent" },
+      host_key_policy: "strict_yes",
+      known_hosts_file: null,
+      proxy_jump: null,
+      default_zone_r_root: "/mnt/d/sar-archive",
+      default_zone_w_root: "/var/custom-eostage",
+      default_partition: "wsl2-local",
+      default_account: null,
+      connect_timeout_secs: 30,
+    };
+    const upserted: RemoteSshProfileRecord[] = [];
+    const synced: RemoteSshProfileRecord[] = [];
+
+    setRemoteComputeTestAdapterForTests({
+      listProfiles: async () => [existingCustomProfile],
+      upsertProfile: async (profile) => {
+        upserted.push(profile);
+        return profile;
+      },
+    });
+    setWsl2RuntimeTestAdapterForTests({
+      preflight: async () => makePreflight({ gpu_available: true }),
+    });
+
+    const { getByTestId } = render(
+      <I18nProvider>
+        <Wsl2SetupWizard
+          onProfileSynced={(saved) => {
+            synced.push(saved);
+          }}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(getByTestId("wsl2-ready-badge"));
+      assert.equal(synced.length, 1);
+    });
+
+    // Identical existing profile must not be overwritten with defaults
+    assert.equal(upserted.length, 0);
+    assert.equal(synced[0].display_name, "My Custom WSL2 Workstation");
+    assert.equal(synced[0].wsl2_target?.install_dir_win, "D:\\Custom\\EOStage-WSL2");
+    assert.equal(synced[0].default_zone_r_root, "/mnt/d/sar-archive");
+    assert.equal(synced[0].default_zone_w_root, "/var/custom-eostage");
+    assert.equal(synced[0].wsl2_target?.conda_env_dir, "/opt/custom-conda");
+  });
 });

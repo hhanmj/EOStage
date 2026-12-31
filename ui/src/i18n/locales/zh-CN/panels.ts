@@ -2143,6 +2143,10 @@ layerManagerGeodataMosaic: "瓦片拼接成果",
     sbasEpochLabel: "历元 #{n}",
     sbasEpochIncompleteHint: "请同时填写 TIFF 与 XML 路径后保存该历元。",
     sbasNisarSelfContainedHint: "NISAR GSLC HDF5（已内嵌元数据与轨道）",
+    sbasMixedInputsError:
+      "无法在同一 SBAS 时序栈中混用 NISAR GSLC（.h5/.hdf5）与 Sentinel-1 TIFF/XML 或多子条带历元，请保持全部历元格式一致。",
+    sbasNoPairsFormedWarning:
+      "在最大时间基线（{{maxDt}} 天）与近邻数（k={{k}}）约束下未生成任何 SBAS 干涉对，请放宽时间基线或补充更近日期的历元。",
     sbasSharedDemLabel: "共享 DEM GeoTIFF",
     sbasPreflightBtn: "预检组网",
     sbasRunStackBtn: "生成 SBAS 栈",

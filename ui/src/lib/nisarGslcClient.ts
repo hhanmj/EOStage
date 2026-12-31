@@ -487,3 +487,191 @@ export async function listenNisarGslcProgress(
 }
 
 export const subscribeNisarGslcProgress = listenNisarGslcProgress;
+
+export interface NisarSbasPlannerEpochInput {
+  path: string;
+  date?: string | null;
+}
+
+export interface NisarSbasPlannedEpoch {
+  originalIndex: number;
+  sortedIndex: number;
+  path: string;
+  dateLabel: string;
+  timestampMs: number | null;
+  dtToRefDays: number;
+}
+
+export interface NisarSbasPlannedPair {
+  pairIndex: number;
+  referenceIndex: number;
+  secondaryIndex: number;
+  referencePath: string;
+  secondaryPath: string;
+  referenceDate: string;
+  secondaryDate: string;
+  temporalBaselineDays: number;
+}
+
+export interface NisarSbasNetworkPlan {
+  epochs: NisarSbasPlannedEpoch[];
+  pairs: NisarSbasPlannedPair[];
+  connectedComponents: number;
+}
+
+function parseCompactOrIsoTimestampMs(raw: string): { ms: number; dateLabel: string } | null {
+  const text = raw.trim();
+  if (!text) return null;
+  // ISO-like YYYY-MM-DD[T]HH:MM:SS[Z]
+  const isoMatch = text.match(
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/,
+  );
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+    const hour = isoMatch[4] ? Number(isoMatch[4]) : 0;
+    const min = isoMatch[5] ? Number(isoMatch[5]) : 0;
+    const sec = isoMatch[6] ? Number(isoMatch[6]) : 0;
+    const ms = Date.UTC(year, month - 1, day, hour, min, sec);
+    if (Number.isFinite(ms)) {
+      return { ms, dateLabel: `${isoMatch[1]}${isoMatch[2]}${isoMatch[3]}` };
+    }
+  }
+  // Compact YYYYMMDD[T]HHMMSS or YYYYMMDD
+  const compactMatch = text.match(/(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2}))?/);
+  if (compactMatch) {
+    const year = Number(compactMatch[1]);
+    const month = Number(compactMatch[2]);
+    const day = Number(compactMatch[3]);
+    if (year >= 1990 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      const hour = compactMatch[4] ? Number(compactMatch[4]) : 0;
+      const min = compactMatch[5] ? Number(compactMatch[5]) : 0;
+      const sec = compactMatch[6] ? Number(compactMatch[6]) : 0;
+      const ms = Date.UTC(year, month - 1, day, hour, min, sec);
+      if (Number.isFinite(ms)) {
+        return { ms, dateLabel: `${compactMatch[1]}${compactMatch[2]}${compactMatch[3]}` };
+      }
+    }
+  }
+  return null;
+}
+
+export function parseNisarEpochTimestampMs(
+  dateStr?: string | null,
+  filePath?: string | null,
+): { ms: number; dateLabel: string } | null {
+  if (dateStr) {
+    const fromDate = parseCompactOrIsoTimestampMs(dateStr);
+    if (fromDate) return fromDate;
+  }
+  if (filePath) {
+    const base = filePath.split(/[/\\]/).pop() ?? filePath;
+    const fromPath = parseCompactOrIsoTimestampMs(base);
+    if (fromPath) return fromPath;
+  }
+  return null;
+}
+
+/**
+ * Deterministic NISAR GSLC SBAS network planner mirroring `run_streaming_h5_sbas`:
+ * 1. Sort epochs ascending by acquisition timestamp.
+ * 2. For each epoch i, connect up to `kNearest` forward neighbors j > i with 0 < dt <= maxTemporalBaselineDays.
+ * 3. Compute exact undirected connected component count.
+ */
+export function planNisarSbasNetwork(
+  inputs: readonly NisarSbasPlannerEpochInput[],
+  maxTemporalBaselineDays: number,
+  kNearest: number,
+): NisarSbasNetworkPlan {
+  const effectiveMaxDt =
+    Number.isFinite(maxTemporalBaselineDays) && maxTemporalBaselineDays > 0
+      ? maxTemporalBaselineDays
+      : 60;
+  const effectiveK =
+    Number.isFinite(kNearest) && kNearest >= 1 ? Math.trunc(kNearest) : 3;
+
+  const annotated = inputs.map((item, idx) => {
+    const parsed = parseNisarEpochTimestampMs(item.date, item.path);
+    return {
+      originalIndex: idx,
+      path: item.path.trim(),
+      timestampMs: parsed?.ms ?? null,
+      dateLabel: item.date?.trim() || parsed?.dateLabel || `epoch_${idx}`,
+    };
+  });
+
+  annotated.sort((a, b) => {
+    if (a.timestampMs !== null && b.timestampMs !== null) {
+      if (a.timestampMs !== b.timestampMs) return a.timestampMs - b.timestampMs;
+    } else if (a.timestampMs !== null) {
+      return -1;
+    } else if (b.timestampMs !== null) {
+      return 1;
+    }
+    return a.originalIndex - b.originalIndex;
+  });
+
+  const refMs = annotated[0]?.timestampMs ?? null;
+  const epochs: NisarSbasPlannedEpoch[] = annotated.map((ep, sortedIndex) => ({
+    originalIndex: ep.originalIndex,
+    sortedIndex,
+    path: ep.path,
+    dateLabel: ep.dateLabel,
+    timestampMs: ep.timestampMs,
+    dtToRefDays:
+      refMs !== null && ep.timestampMs !== null
+        ? (ep.timestampMs - refMs) / 86_400_000
+        : 0,
+  }));
+
+  const pairs: NisarSbasPlannedPair[] = [];
+  for (let i = 0; i < epochs.length; i += 1) {
+    let conn = 0;
+    const ti = epochs[i].timestampMs;
+    for (let j = i + 1; j < epochs.length; j += 1) {
+      const tj = epochs[j].timestampMs;
+      const dt =
+        ti !== null && tj !== null ? (tj - ti) / 86_400_000 : Number.NaN;
+      if (conn < effectiveK && Number.isFinite(dt) && dt > 0 && dt <= effectiveMaxDt) {
+        pairs.push({
+          pairIndex: pairs.length,
+          referenceIndex: i,
+          secondaryIndex: j,
+          referencePath: epochs[i].path,
+          secondaryPath: epochs[j].path,
+          referenceDate: epochs[i].dateLabel,
+          secondaryDate: epochs[j].dateLabel,
+          temporalBaselineDays: dt,
+        });
+        conn += 1;
+      }
+    }
+  }
+
+  // Exact undirected connected component count via BFS
+  const adj: number[][] = Array.from({ length: epochs.length }, () => []);
+  for (const p of pairs) {
+    adj[p.referenceIndex].push(p.secondaryIndex);
+    adj[p.secondaryIndex].push(p.referenceIndex);
+  }
+  const visited = new Array<boolean>(epochs.length).fill(false);
+  let connectedComponents = 0;
+  for (let i = 0; i < epochs.length; i += 1) {
+    if (visited[i]) continue;
+    connectedComponents += 1;
+    const queue = [i];
+    visited[i] = true;
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const nxt of adj[cur]) {
+        if (!visited[nxt]) {
+          visited[nxt] = true;
+          queue.push(nxt);
+        }
+      }
+    }
+  }
+
+  return { epochs, pairs, connectedComponents };
+}

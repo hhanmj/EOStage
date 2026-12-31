@@ -2149,6 +2149,10 @@ layerManagerGeodataMosaic: "Tile mosaic result",
     sbasEpochLabel: "Epoch #{n}",
     sbasEpochIncompleteHint: "Fill both TIFF and XML paths to save this epoch.",
     sbasNisarSelfContainedHint: "NISAR GSLC HDF5 (self-contained metadata & orbit)",
+    sbasMixedInputsError:
+      "Cannot mix NISAR GSLC (.h5/.hdf5) epochs with Sentinel-1 TIFF/XML or multi-subswath epochs in the same SBAS stack. Keep all epochs in one sensor format.",
+    sbasNoPairsFormedWarning:
+      "No SBAS pairs formed within max temporal baseline ({{maxDt}} days) and k-nearest ({{k}}). Increase the temporal baseline or add closer epochs.",
     sbasSharedDemLabel: "Shared DEM GeoTIFF",
     sbasPreflightBtn: "Preflight network",
     sbasRunStackBtn: "Run SBAS stack",

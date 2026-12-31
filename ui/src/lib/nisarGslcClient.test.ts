@@ -15,6 +15,7 @@ import {
   isNisarGslcErrorCode,
   isTauriDesktopHost,
   listenNisarGslcProgress,
+  planNisarSbasNetwork,
   preflightNisarGslcPair,
   runNisarGslcPair,
   runNisarGslcSbas,
@@ -374,4 +375,43 @@ test("NISAR GSLC streaming defaults, worker count calculation, and fail-closed t
     () => assertValidStreamingOptions({ ram_budget_mb: 256 }),
     /NISAR_GSLC_INVALID_INPUT/,
   );
+});
+
+test("planNisarSbasNetwork sorts unsorted epochs chronologically and forms k_nearest=1 chain (not star)", () => {
+  const plan = planNisarSbasNetwork(
+    [
+      { path: "/data/NISAR_20260125.h5", date: "20260125" },
+      { path: "/data/NISAR_20260101.h5", date: "20260101" },
+      { path: "/data/NISAR_20260113.h5", date: "20260113" },
+    ],
+    60,
+    1,
+  );
+  assert.deepEqual(
+    plan.epochs.map((e) => e.dateLabel),
+    ["20260101", "20260113", "20260125"],
+  );
+  assert.equal(plan.pairs.length, 2);
+  assert.deepEqual(
+    plan.pairs.map((p) => [p.referenceDate, p.secondaryDate]),
+    [
+      ["20260101", "20260113"],
+      ["20260113", "20260125"],
+    ],
+  );
+  assert.equal(plan.connectedComponents, 1);
+});
+
+test("planNisarSbasNetwork reports 0 pairs and disconnected components when epochs exceed max_temporal_baseline_days", () => {
+  const plan = planNisarSbasNetwork(
+    [
+      { path: "/data/NISAR_20260101.h5", date: "20260101" },
+      { path: "/data/NISAR_20260401.h5", date: "20260401" },
+      { path: "/data/NISAR_20260701.h5", date: "20260701" },
+    ],
+    30,
+    3,
+  );
+  assert.equal(plan.pairs.length, 0);
+  assert.equal(plan.connectedComponents, 3);
 });

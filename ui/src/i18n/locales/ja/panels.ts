@@ -2145,6 +2145,10 @@ layerManagerGeodataMosaic: "タイル貼り合わせ成果",
     sbasEpochLabel: "時期 #{n}",
     sbasEpochIncompleteHint: "この保存には TIFF と XML の両方のパスが必要です。",
     sbasNisarSelfContainedHint: "NISAR GSLC HDF5（メタデータ・軌道情報を内包）",
+    sbasMixedInputsError:
+      "同一の SBAS スタック内で NISAR GSLC（.h5/.hdf5）エポックと Sentinel-1 TIFF/XML またはマルチサブスワスエポックを混在させることはできません。すべてのエポックを同一形式に統一してください。",
+    sbasNoPairsFormedWarning:
+      "最大時間ベースライン（{{maxDt}} 日）および近傍数（k={{k}}）の範囲内で SBAS ペアが形成されませんでした。時間ベースラインを広げるか、より近い日付のエポックを追加してください。",
     sbasSharedDemLabel: "共有 DEM GeoTIFF",
     sbasPreflightBtn: "ネット事前検証",
     sbasRunStackBtn: "SBAS スタック生成",

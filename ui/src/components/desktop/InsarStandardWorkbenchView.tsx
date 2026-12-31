@@ -6,6 +6,7 @@ import { isTauriDesktopHost, pickDirectory, pickOpenFile, type SceneRow } from "
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import {
+  classifyLocalSbasInputFamily,
   computePipelineNodeStaleSet,
   createInsarProject,
   hasInsarProjectTestAdapterForTests,
@@ -68,6 +69,7 @@ import {
   hasNisarGslcTestTransportForTests,
   isNisarGslcH5Path,
   NISAR_GSLC_STREAMING_DEFAULTS,
+  planNisarSbasNetwork,
   preflightNisarGslcPair,
   runNisarGslcPair,
   runNisarGslcSbas,
@@ -1419,14 +1421,21 @@ export function InsarStandardWorkbenchView({
     async (inputs: LocalSbasStackInputs) => {
       if (!canCallProjectApi || !inspection) return;
       const targetProjectId = inspection.manifest.project_id;
+      const sbasFamily = classifyLocalSbasInputFamily(inputs.epochs);
+      if (sbasFamily === "mixed") {
+        const msg = t("panels.insarWorkbench.sbasMixedInputsError");
+        setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+        emitTopToast({ tone: "danger", text: msg });
+        return;
+      }
       const myReqId = (sbasPreflightReqIdByProjectRef.current[targetProjectId] ?? 0) + 1;
       sbasPreflightReqIdByProjectRef.current[targetProjectId] = myReqId;
       const myGen = sbasPreflightGenByProjectRef.current[targetProjectId] ?? 0;
       const ep = inspection.effective_params;
       const normalizedInputs = normalizeSbasInputsForBackend(inputs);
-      const nisarH5Paths = inputs.epochs
-        .filter((row) => (row.subswaths?.length ?? 0) === 0 && isNisarGslcH5Path(row.tiff_path))
-        .map((row) => row.tiff_path.trim());
+      const nisarRows = inputs.epochs.filter(
+        (row) => (row.subswaths?.length ?? 0) === 0 && isNisarGslcH5Path(row.tiff_path),
+      );
       setSbasPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: true }));
       setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
       try {
@@ -1434,30 +1443,53 @@ export function InsarStandardWorkbenchView({
           project_id: targetProjectId,
           local_sbas_inputs: normalizedInputs,
         });
-        if (nisarH5Paths.length >= 2) {
+        if (sbasFamily === "nisar_h5" && nisarRows.length >= 2) {
           const procOpts = extractNisarProcessingOptions(
             inspection.effective_params,
             inspection.manifest.param_overrides,
             "sbas",
             condaEnvPath,
           );
-          const nisarRows = inputs.epochs.filter(
-            (row) => (row.subswaths?.length ?? 0) === 0 && isNisarGslcH5Path(row.tiff_path),
+          const maxDt =
+            typeof ep.max_temporal_baseline_days === "number" && ep.max_temporal_baseline_days > 0
+              ? ep.max_temporal_baseline_days
+              : 60;
+          const kNearest =
+            typeof ep.k_nearest === "number" && ep.k_nearest >= 1
+              ? Math.trunc(ep.k_nearest)
+              : 3;
+          const networkPlan = planNisarSbasNetwork(
+            nisarRows.map((row) => ({ path: row.tiff_path, date: row.date })),
+            maxDt,
+            kNearest,
           );
-          const epochDates = nisarRows.map((row, idx) => row.date?.trim() || `epoch_${idx}`);
           const pairResults: NisarGslcPreflightResponse[] = [];
-          for (let i = 1; i < nisarH5Paths.length; i += 1) {
-            const pairResp = await preflightNisarGslcPair({
+          if (networkPlan.pairs.length > 0) {
+            for (const plannedPair of networkPlan.pairs) {
+              const pairResp = await preflightNisarGslcPair({
+                project_id: targetProjectId,
+                root_dir: inspection.manifest.root_dir,
+                master_h5: plannedPair.referencePath,
+                secondary_h5: plannedPair.secondaryPath,
+                conda_env_path: procOpts.conda_env_path,
+                frequency: procOpts.frequency,
+                polarization: procOpts.polarization,
+                aoi_wgs84_bbox: inspection.manifest.aoi_summary?.bbox_wgs84 ?? undefined,
+              });
+              pairResults.push(pairResp);
+            }
+          } else if (networkPlan.epochs.length >= 2) {
+            const probeResp = await preflightNisarGslcPair({
               project_id: targetProjectId,
               root_dir: inspection.manifest.root_dir,
-              master_h5: nisarH5Paths[0],
-              secondary_h5: nisarH5Paths[i],
+              master_h5: networkPlan.epochs[0].path,
+              secondary_h5: networkPlan.epochs[1].path,
               conda_env_path: procOpts.conda_env_path,
               frequency: procOpts.frequency,
               polarization: procOpts.polarization,
               aoi_wgs84_bbox: inspection.manifest.aoi_summary?.bbox_wgs84 ?? undefined,
             });
-            pairResults.push(pairResp);
+            pairResults.push(probeResp);
           }
           if (
             activeProjectIdRef.current !== targetProjectId ||
@@ -1469,11 +1501,20 @@ export function InsarStandardWorkbenchView({
           const first = pairResults[0];
           const bbox = inspection.manifest.aoi_summary?.bbox_wgs84;
           const subswathLabel = `NISAR-GSLC (EPSG:${first?.epsg ?? 0})`;
+          const warnings = pairResults.flatMap((r) => r.warnings ?? []);
+          let noPairsMsg: string | null = null;
+          if (networkPlan.pairs.length === 0) {
+            noPairsMsg = t("panels.insarWorkbench.sbasNoPairsFormedWarning", {
+              maxDt: String(maxDt),
+              k: String(kNearest),
+            });
+            warnings.push(noPairsMsg);
+          }
           const resp: LocalSbasPreflightResponse = {
             plan: {
-              epochs: nisarH5Paths.map((_p, idx) => ({
+              epochs: networkPlan.epochs.map((epItem, idx) => ({
                 index: idx,
-                date: epochDates[idx] ?? `epoch_${idx}`,
+                date: epItem.dateLabel,
                 platform: "NISAR",
                 subswath: subswathLabel,
                 polarization: procOpts.polarization,
@@ -1483,28 +1524,27 @@ export function InsarStandardWorkbenchView({
                 orbit_source: "NISAR_GSLC_EMBEDDED",
                 lines: first?.overlap_height ?? 0,
                 samples: first?.overlap_width ?? 0,
-                dt_to_ref_days:
-                  idx === 0 ? 0 : (pairResults[idx - 1]?.temporal_baseline_days ?? 0),
+                dt_to_ref_days: epItem.dtToRefDays,
                 bperp_to_ref_m: 0,
               })),
-              pairs: pairResults.map((r, idx) => {
-                const refDate = epochDates[0] ?? "epoch_0";
-                const secDate = epochDates[idx + 1] ?? `epoch_${idx + 1}`;
+              pairs: networkPlan.pairs.map((plannedPair, idx) => {
+                const pairResp = pairResults[idx];
                 return {
                   pair_index: idx,
-                  reference_index: 0,
-                  secondary_index: idx + 1,
-                  reference_date: refDate,
-                  secondary_date: secDate,
-                  temporal_baseline_days: r.temporal_baseline_days,
+                  reference_index: plannedPair.referenceIndex,
+                  secondary_index: plannedPair.secondaryIndex,
+                  reference_date: plannedPair.referenceDate,
+                  secondary_date: plannedPair.secondaryDate,
+                  temporal_baseline_days:
+                    pairResp?.temporal_baseline_days ?? plannedPair.temporalBaselineDays,
                   perp_baseline_m: 0,
-                  pair_slug: `${refDate}_${secDate}`,
-                  hyp3_stem: `NISAR_${refDate}_${secDate}`,
-                  is_mst_edge: true,
+                  pair_slug: `${plannedPair.referenceDate}_${plannedPair.secondaryDate}`,
+                  hyp3_stem: `NISAR_${plannedPair.referenceDate}_${plannedPair.secondaryDate}`,
+                  is_mst_edge: plannedPair.secondaryIndex === plannedPair.referenceIndex + 1,
                 };
               }),
               reference_epoch_index: 0,
-              connected_components: 1,
+              connected_components: networkPlan.connectedComponents,
               target_grid: {
                 west_deg: bbox?.[0] ?? 0,
                 north_deg: bbox?.[3] ?? 0,
@@ -1513,11 +1553,14 @@ export function InsarStandardWorkbenchView({
                 resolution_deg: 0,
               },
               dem_source: "nisar_gslc_utm",
-              warnings: pairResults.flatMap((r) => r.warnings ?? []),
+              warnings,
             },
             output_dir_preview: `${inspection.manifest.root_dir}/work/nisar_sbas`,
           };
           setSbasPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: resp }));
+          if (noPairsMsg) {
+            setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: noPairsMsg }));
+          }
           setSelectedNodeId("l1_baseline_plan");
           setMobilePane("viewport");
           return;
@@ -1569,19 +1612,30 @@ export function InsarStandardWorkbenchView({
         }
       }
     },
-    [canCallProjectApi, condaEnvPath, inspection],
+    [canCallProjectApi, condaEnvPath, inspection, t],
   );
 
   const handleRunLocalSbas = useCallback(
     async (inputs: LocalSbasStackInputs) => {
       if (!canCallProjectApi || !inspection) return;
       const targetProjectId = inspection.manifest.project_id;
+      const sbasFamily = classifyLocalSbasInputFamily(inputs.epochs);
+      if (sbasFamily === "mixed") {
+        const msg = t("panels.insarWorkbench.sbasMixedInputsError");
+        setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+        setSbasLogsByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: [...(prev[targetProjectId] ?? []), `[error] ${msg}`],
+        }));
+        emitTopToast({ tone: "danger", text: msg });
+        return;
+      }
       const ep = inspection.effective_params;
       const normalizedInputs = normalizeSbasInputsForBackend(inputs);
       const nisarH5Paths = inputs.epochs
         .filter((row) => (row.subswaths?.length ?? 0) === 0 && isNisarGslcH5Path(row.tiff_path))
         .map((row) => row.tiff_path.trim());
-      if (nisarH5Paths.length >= 2) {
+      if (sbasFamily === "nisar_h5" && nisarH5Paths.length >= 2) {
         const streamingOpts = extractNisarStreamingOptions(
           inspection.effective_params,
           inspection.manifest.param_overrides,
@@ -1708,7 +1762,7 @@ export function InsarStandardWorkbenchView({
         setSbasRunningByProject((prev) => ({ ...prev, [targetProjectId]: false }));
       }
     },
-    [applyInspection, canCallProjectApi, condaEnvPath, inspection],
+    [applyInspection, canCallProjectApi, condaEnvPath, inspection, t],
   );
 
   const handleCancelLocalBurst = useCallback(async () => {

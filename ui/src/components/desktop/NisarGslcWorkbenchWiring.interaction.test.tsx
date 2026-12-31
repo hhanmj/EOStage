@@ -697,4 +697,257 @@ describe("NISAR GSLC gating, workbench execution wiring, and LocalWSL2 settings 
     assert.equal(probedSpecs[0].zone_r_dem_path, "/mnt/c/eostage/dem.tif");
     assert.equal(probedSpecs[0].slurm_account, null);
   });
+
+  it("InsarStandardWorkbenchView explicitly rejects mixed NISAR HDF5 + Sentinel-1 TIFF/XML SBAS stacks in both preflight and launch", async () => {
+    const invoked: string[] = [];
+    let recipeUpdates = 0;
+
+    const inspection = makeInspection(SOP02_RECIPE, {
+      local_sbas_inputs: {
+        epochs: [
+          { date: "20260101", tiff_path: "/data/NISAR_20260101.h5", xml_path: "", eof_path: null },
+          { date: "20260113", tiff_path: "/data/NISAR_20260113.h5", xml_path: "", eof_path: null },
+          {
+            date: "20260125",
+            tiff_path: "/data/s1a-iw1-slc-vv-20260125.tiff",
+            xml_path: "/data/s1a-iw1-slc-vv-20260125.xml",
+            eof_path: null,
+          },
+        ],
+        dem_path: null,
+      },
+    });
+    const entry: InsarProjectIndexEntry = {
+      project_id: inspection.manifest.project_id,
+      name: inspection.manifest.name,
+      root_dir: inspection.manifest.root_dir,
+      active_recipe_id: inspection.manifest.active_recipe_id,
+      updated_at: inspection.manifest.updated_at,
+      exists_on_disk: true,
+    };
+
+    setInsarProjectTestAdapterForTests({
+      listProjects: async () => [entry],
+      inspectProject: async () => inspection,
+      updateRecipe: async () => {
+        recipeUpdates += 1;
+        return inspection;
+      },
+    });
+    setNisarGslcTestTransportForTests({
+      invoke: async <T,>(command: string): Promise<T> => {
+        invoked.push(command);
+        throw new Error(`Unexpected command: ${command}`);
+      },
+      listen: async () => () => undefined,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <InsarStandardWorkbenchView
+          active
+          onSwitchToClassicStep={() => undefined}
+          earthdataReady
+          creditsSummary="100"
+          mintpyReady
+          mintpyLabel="MintPy"
+          assistantOpen={false}
+          onToggleAssistant={() => undefined}
+          onOpenAccountSettings={() => undefined}
+          scenes={[]}
+          pairingNetwork={null}
+          availableStacks={[]}
+          jobsPanelNode={null}
+          pipelineState={null}
+          hasResults={false}
+          resultMeta={null}
+          modeQuality={null}
+          workspaceDir={null}
+          logsTail={[]}
+          logsByStep={[]}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-sbas-preflight-btn"));
+    });
+
+    // 1. Preflight rejects mixed stack without calling backend
+    fireEvent.click(view.getByTestId("insar-sbas-preflight-btn"));
+    await waitFor(() => {
+      assert.match(
+        view.container.textContent ?? "",
+        /(Cannot mix NISAR GSLC|无法在同一 SBAS 时序栈中混用 NISAR GSLC|同一の SBAS スタック内で NISAR GSLC)/,
+      );
+    });
+    assert.equal(invoked.length, 0);
+    assert.equal(recipeUpdates, 0);
+
+    // 2. Launch/Run rejects mixed stack without calling backend
+    fireEvent.click(view.getByTestId("insar-pipeline-quick-run-btn"));
+    await waitFor(() => {
+      assert.match(
+        view.container.textContent ?? "",
+        /(Cannot mix NISAR GSLC|无法在同一 SBAS 时序栈中混用 NISAR GSLC|同一の SBAS スタック内で NISAR GSLC)/,
+      );
+    });
+    assert.equal(invoked.length, 0);
+    assert.equal(recipeUpdates, 0);
+  });
+
+  it("InsarStandardWorkbenchView NISAR SBAS preflight sorts 3 unsorted epochs with k_nearest=1 into chain e1-e2, e2-e3 and surfaces 0-pair warning when exceeding max_temporal_baseline_days", async () => {
+    const preflightPairs: Array<[string, string]> = [];
+
+    const chainInspection = makeInspection(SOP02_RECIPE, {
+      local_sbas_inputs: {
+        epochs: [
+          { date: "20260125", tiff_path: "/data/NISAR_20260125.h5", xml_path: "", eof_path: null },
+          { date: "20260101", tiff_path: "/data/NISAR_20260101.h5", xml_path: "", eof_path: null },
+          { date: "20260113", tiff_path: "/data/NISAR_20260113.h5", xml_path: "", eof_path: null },
+        ],
+        dem_path: null,
+      },
+      param_overrides: {
+        max_temporal_baseline_days: 60,
+        k_nearest: 1,
+      },
+    });
+    const entry: InsarProjectIndexEntry = {
+      project_id: chainInspection.manifest.project_id,
+      name: chainInspection.manifest.name,
+      root_dir: chainInspection.manifest.root_dir,
+      active_recipe_id: chainInspection.manifest.active_recipe_id,
+      updated_at: chainInspection.manifest.updated_at,
+      exists_on_disk: true,
+    };
+
+    setInsarProjectTestAdapterForTests({
+      listProjects: async () => [entry],
+      inspectProject: async () => chainInspection,
+      updateRecipe: async () => chainInspection,
+    });
+    setNisarGslcTestTransportForTests({
+      invoke: async <T,>(command: string, args?: Record<string, unknown>): Promise<T> => {
+        if (command === "preflight_nisar_gslc_pair") {
+          const req = args?.request as { master_h5: string; secondary_h5: string };
+          preflightPairs.push([req.master_h5, req.secondary_h5]);
+          return {
+            ok: true,
+            epsg: 32611,
+            dx_m: 10,
+            dy_m: 10,
+            wavelength_m: 0.2384,
+            overlap_width: 2048,
+            overlap_height: 2048,
+            overlap_ratio: 0.99,
+            temporal_baseline_days: 12,
+            pass_direction: "ASCENDING",
+            warnings: [],
+          } as T;
+        }
+        throw new Error(`Unexpected command: ${command}`);
+      },
+      listen: async () => () => undefined,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <InsarStandardWorkbenchView
+          active
+          onSwitchToClassicStep={() => undefined}
+          earthdataReady
+          creditsSummary="100"
+          mintpyReady
+          mintpyLabel="MintPy"
+          assistantOpen={false}
+          onToggleAssistant={() => undefined}
+          onOpenAccountSettings={() => undefined}
+          scenes={[]}
+          pairingNetwork={null}
+          availableStacks={[]}
+          jobsPanelNode={null}
+          pipelineState={null}
+          hasResults={false}
+          resultMeta={null}
+          modeQuality={null}
+          workspaceDir={null}
+          logsTail={[]}
+          logsByStep={[]}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-sbas-preflight-btn"));
+    });
+
+    fireEvent.click(view.getByTestId("insar-sbas-preflight-btn"));
+    await waitFor(() => {
+      assert.equal(preflightPairs.length, 2);
+    });
+    assert.deepEqual(preflightPairs, [
+      ["/data/NISAR_20260101.h5", "/data/NISAR_20260113.h5"],
+      ["/data/NISAR_20260113.h5", "/data/NISAR_20260125.h5"],
+    ]);
+    view.unmount();
+
+    // Now verify 0-pair disconnected warning when epochs exceed max_temporal_baseline_days
+    const spacedInspection = makeInspection(SOP02_RECIPE, {
+      local_sbas_inputs: {
+        epochs: [
+          { date: "20260101", tiff_path: "/data/NISAR_20260101.h5", xml_path: "", eof_path: null },
+          { date: "20260401", tiff_path: "/data/NISAR_20260401.h5", xml_path: "", eof_path: null },
+        ],
+        dem_path: null,
+      },
+      param_overrides: {
+        max_temporal_baseline_days: 30,
+        k_nearest: 3,
+      },
+    });
+    setInsarProjectTestAdapterForTests({
+      listProjects: async () => [entry],
+      inspectProject: async () => spacedInspection,
+      updateRecipe: async () => spacedInspection,
+    });
+
+    const spacedView = render(
+      <I18nProvider>
+        <InsarStandardWorkbenchView
+          active
+          onSwitchToClassicStep={() => undefined}
+          earthdataReady
+          creditsSummary="100"
+          mintpyReady
+          mintpyLabel="MintPy"
+          assistantOpen={false}
+          onToggleAssistant={() => undefined}
+          onOpenAccountSettings={() => undefined}
+          scenes={[]}
+          pairingNetwork={null}
+          availableStacks={[]}
+          jobsPanelNode={null}
+          pipelineState={null}
+          hasResults={false}
+          resultMeta={null}
+          modeQuality={null}
+          workspaceDir={null}
+          logsTail={[]}
+          logsByStep={[]}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(spacedView.getByTestId("insar-sbas-preflight-btn"));
+    });
+    fireEvent.click(spacedView.getByTestId("insar-sbas-preflight-btn"));
+    await waitFor(() => {
+      assert.match(
+        spacedView.container.textContent ?? "",
+        /(No SBAS pairs formed|未生成任何 SBAS 干涉对|SBAS ペアが形成されませんでした)/,
+      );
+    });
+  });
 });

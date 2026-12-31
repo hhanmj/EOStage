@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import {
+  listRemoteProfiles,
   upsertRemoteProfile,
   type RemoteSshProfileRecord,
 } from "../../shell/api/remoteCompute";
@@ -74,34 +75,50 @@ export function resetWsl2InstallStateForTests(): void {
 export function buildLocalWsl2ProfileRecord(
   report: Pick<Wsl2BootstrapPreflightReport, "target_distro" | "gpu_available">,
   installDirWin: string,
+  existing?: RemoteSshProfileRecord | null,
+  opts?: { overrideInstallDir?: boolean },
 ): RemoteSshProfileRecord {
-  const distroName = report.target_distro?.trim() || DEFAULT_WSL2_DISTRO_NAME;
-  const trimmedDir = installDirWin.trim() || "C:\\EOStage\\wsl2-isce3";
+  const existingTarget = existing?.wsl2_target;
+  const distroName =
+    report.target_distro?.trim() || existingTarget?.distro_name?.trim() || DEFAULT_WSL2_DISTRO_NAME;
+  const resolvedInstallDir =
+    opts?.overrideInstallDir && installDirWin.trim()
+      ? installDirWin.trim()
+      : existingTarget?.install_dir_win?.trim() ||
+        installDirWin.trim() ||
+        "C:\\EOStage\\wsl2-isce3";
+  const resolvedWorkRoot =
+    existingTarget?.work_root_posix?.trim() ||
+    existing?.default_zone_w_root?.trim() ||
+    DEFAULT_WSL2_WORK_ROOT_POSIX;
+  const resolvedCondaEnv =
+    existingTarget?.conda_env_dir?.trim() || DEFAULT_WSL2_CONDA_ENV_DIR;
   return {
-    profile_id: DEFAULT_WSL2_PROFILE_ID,
-    display_name: DEFAULT_WSL2_PROFILE_DISPLAY_NAME,
+    profile_id: existing?.profile_id?.trim() || DEFAULT_WSL2_PROFILE_ID,
+    display_name: existing?.display_name?.trim() || DEFAULT_WSL2_PROFILE_DISPLAY_NAME,
     target_kind: "local_wsl2",
     wsl2_target: {
-      id: `local_wsl2:${distroName}`,
+      id: existingTarget?.id?.trim() || `local_wsl2:${distroName}`,
       distro_name: distroName,
-      install_dir_win: trimmedDir,
-      work_root_posix: DEFAULT_WSL2_WORK_ROOT_POSIX,
-      conda_env_dir: DEFAULT_WSL2_CONDA_ENV_DIR,
+      install_dir_win: resolvedInstallDir,
+      work_root_posix: resolvedWorkRoot,
+      conda_env_dir: resolvedCondaEnv,
       gpu_enabled: Boolean(report.gpu_available),
-      network_policy: "deny",
+      network_policy: existingTarget?.network_policy ?? "deny",
     },
-    host: "",
-    port: 22,
-    user: "",
-    auth: { mode: "ssh_agent" },
-    host_key_policy: "strict_yes",
-    known_hosts_file: null,
-    proxy_jump: null,
-    default_zone_r_root: null,
-    default_zone_w_root: DEFAULT_WSL2_WORK_ROOT_POSIX,
-    default_partition: DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
-    default_account: null,
-    connect_timeout_secs: 20,
+    host: existing?.host ?? "",
+    port: existing?.port ?? 22,
+    user: existing?.user ?? "",
+    auth: existing?.auth ?? { mode: "ssh_agent" },
+    host_key_policy: existing?.host_key_policy ?? "strict_yes",
+    known_hosts_file: existing?.known_hosts_file ?? null,
+    proxy_jump: existing?.proxy_jump ?? null,
+    default_zone_r_root: existing?.default_zone_r_root ?? null,
+    default_zone_w_root: existing?.default_zone_w_root ?? resolvedWorkRoot,
+    default_partition:
+      existing?.default_partition?.trim() || DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
+    default_account: existing?.default_account ?? null,
+    connect_timeout_secs: existing?.connect_timeout_secs ?? 20,
   };
 }
 
@@ -187,13 +204,32 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
       dirOverride?: string,
     ): Promise<void> => {
       if (!nextReport.available) return;
-      const profile = buildLocalWsl2ProfileRecord(
-        nextReport,
-        dirOverride ?? installDirRef.current,
-      );
-      const sig = JSON.stringify(profile);
-      if (lastSyncedProfileSigRef.current === sig) return;
       try {
+        let existing: RemoteSshProfileRecord | null = null;
+        try {
+          const profiles = await listRemoteProfiles();
+          existing =
+            profiles.find(
+              (p) => p.profile_id === DEFAULT_WSL2_PROFILE_ID || p.target_kind === "local_wsl2",
+            ) ?? null;
+        } catch {
+          existing = null;
+        }
+        if (!isMountedRef.current) return;
+        const hasExplicitOverride = Boolean(dirOverride && dirOverride.trim());
+        const profile = buildLocalWsl2ProfileRecord(
+          nextReport,
+          dirOverride ?? installDirRef.current,
+          existing,
+          { overrideInstallDir: hasExplicitOverride },
+        );
+        const sig = JSON.stringify(profile);
+        if (lastSyncedProfileSigRef.current === sig) return;
+        if (existing && JSON.stringify(existing) === sig) {
+          lastSyncedProfileSigRef.current = sig;
+          onProfileSyncedRef.current?.(existing);
+          return;
+        }
         const saved = await upsertRemoteProfile(profile);
         if (!isMountedRef.current) return;
         lastSyncedProfileSigRef.current = sig;
