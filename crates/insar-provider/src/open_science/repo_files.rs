@@ -518,7 +518,7 @@ pub(crate) fn search_zenodo_records(
     let composed_query = build_zenodo_query(request);
     let client = build_http_client(config)?;
     let target_count = request.page_size as usize;
-    let max_pages = if request.bbox.is_some() {
+    let max_pages = if request.bbox.is_some() || !request.resource_formats.is_empty() {
         MAX_BBOX_SCAN_PAGES
     } else {
         1
@@ -616,14 +616,16 @@ pub(crate) fn search_figshare_articles(
             ),
         });
     }
-    if request.bbox.is_some() || request.license.is_some() {
+    if request.bbox.is_some() || request.license.is_some() || !request.resource_formats.is_empty() {
+        let msg = if !request.resource_formats.is_empty() {
+            "source 'figshare' skipped: Figshare summary search does not expose file formats"
+        } else {
+            "source 'figshare' skipped: Figshare search does not expose bbox or license metadata"
+        };
         return Ok(SourceSearchOutcome {
             hits: Vec::new(),
             total_available: None,
-            warning: Some(
-                "source 'figshare' skipped: Figshare search does not expose bbox or license metadata"
-                    .to_owned(),
-            ),
+            warning: Some(msg.to_owned()),
         });
     }
     let base = validate_api_base_url(&config.figshare_base_url, config.allow_loopback_base_urls)?;
@@ -683,6 +685,24 @@ fn matches_filters(hit: &OpenScienceDatasetHit, request: &NormalizedSearchReques
         let matched = hit
             .bbox
             .is_some_and(|hit_bbox| super::models::bboxes_intersect(hit_bbox, req_bbox));
+        if !matched {
+            return false;
+        }
+    }
+    if !request.resource_formats.is_empty() {
+        let matched = hit.files.iter().any(|asset| {
+            super::models::canonicalize_resource_format(
+                None,
+                asset.media_type.as_deref(),
+                Some(&asset.name),
+            )
+            .is_some_and(|canonical| {
+                request
+                    .resource_formats
+                    .iter()
+                    .any(|req_f| req_f.eq_ignore_ascii_case(canonical))
+            })
+        });
         if !matched {
             return false;
         }

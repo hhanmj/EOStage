@@ -12,10 +12,17 @@ import {
 } from "../../lib/dataSourceCatalogFacets";
 import type { SourceDescriptor } from "../../shell/api/types";
 import type {
+  ArcgisLayerQueryResult,
   OpenScienceFilesResponse,
   OpenScienceInvoker,
   OpenScienceSearchResponse,
+  OwidMaterializedResult,
 } from "../../lib/openScienceBridge";
+import {
+  getMapLayerRegistrySnapshot,
+  removeLayer,
+  selectRegistryOrderedLayers,
+} from "../../lib/mapLayers/mapLayerRegistry";
 
 function makeSource(resourceId: string, name: string, family = "dem"): SourceDescriptor {
   return {
@@ -1062,4 +1069,597 @@ test("OpenScienceDiscoveryPanel 1-click Download to Project shows spinner, SHA-2
   });
   const errEl = view.getByTestId("open-science-file-download-error-zenodo-5555-0");
   assert.match(errEl.textContent ?? "", /SHA-256 mismatch|OPEN_SCIENCE_CHECKSUM_MISMATCH/);
+});
+
+test("OpenScienceDiscoveryPanel Phase 2 supports CKAN/OWID/ArcGIS/Curated pills, format chips, OWID CSV+sidecar save, and MapLibre vector_top overlay with truncation badge", async () => {
+  const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+  const registeredLayerIds: string[] = [];
+
+  const mockSearchRes: OpenScienceSearchResponse = {
+    total: 3,
+    warnings: [],
+    per_source_status: [
+      { source: "ckan", ok: true, hit_count: 1, total_available: 1, elapsed_ms: 12, error: null },
+      { source: "owid", ok: true, hit_count: 1, total_available: 1, elapsed_ms: 18, error: null },
+      { source: "arcgis_feature", ok: true, hit_count: 1, total_available: 1, elapsed_ms: 5, error: null },
+      { source: "curated_picks", ok: true, hit_count: 0, total_available: 0, elapsed_ms: 1, error: null },
+    ],
+    hits: [
+      {
+        id: "ckan:data_gov_us:pkg-1",
+        doi: null,
+        title: "US Coastal Elevation GeoJSON",
+        description: "Data.gov spatial elevation contours.",
+        authors: [],
+        publisher: "NOAA",
+        publication_year: 2025,
+        license: "CC0-1.0",
+        source: "ckan",
+        landing_url: "https://catalog.data.gov/dataset/coastal-elevation",
+        bbox: [-122.5, 37.5, -122.0, 38.0],
+        keywords: ["elevation", "geojson"],
+        vertical_datum: null,
+        file_count: 1,
+        total_size_bytes: 4096,
+        files_loaded: true,
+        files: [
+          {
+            name: "contours.geojson",
+            download_url: "https://catalog.data.gov/files/contours.geojson",
+            size_bytes: 4096,
+            checksum: null,
+            media_type: "application/geo+json",
+          },
+        ],
+        portal_id: "data_gov_us",
+        overlap_ratio: 0.72,
+      },
+      {
+        id: "owid:annual-co2-emissions",
+        doi: null,
+        title: "Annual CO2 Emissions",
+        description: "Global CO2 emissions time series.",
+        authors: ["Our World in Data"],
+        publisher: "Our World in Data (OWID)",
+        publication_year: 2025,
+        license: "CC-BY-4.0",
+        source: "owid",
+        landing_url: "https://ourworldindata.org/grapher/annual-co2-emissions",
+        bbox: null,
+        keywords: ["owid", "csv"],
+        vertical_datum: null,
+        file_count: 2,
+        total_size_bytes: null,
+        files_loaded: true,
+        files: [],
+        portal_id: "owid",
+        citation_text: "Global Carbon Project (2025)",
+        units: ["tonnes"],
+      },
+      {
+        id: "arcgis:ntad_bridges",
+        doi: null,
+        title: "NTAD National Bridge Inventory (NBI)",
+        description: "Linear infrastructure bridges vector layer.",
+        authors: [],
+        publisher: "U.S. Department of Transportation - BTS (bts.gov)",
+        publication_year: null,
+        license: "US Public Domain (DOT/BTS)",
+        source: "arcgis_feature",
+        landing_url: "https://services.arcgis.com/example/FeatureServer/0",
+        bbox: [-180.0, 18.0, -64.0, 72.0],
+        keywords: ["arcgis", "ntad", "geojson"],
+        vertical_datum: null,
+        file_count: null,
+        total_size_bytes: null,
+        files_loaded: false,
+        files: [],
+        portal_id: "ntad_bridges",
+      },
+    ],
+  };
+
+  const mockOwidSaved: OwidMaterializedResult = {
+    workspace_id: "ws-active",
+    slug: "annual-co2-emissions",
+    title: "Annual CO2 Emissions",
+    citation: "Global Carbon Project (2025)",
+    units: ["tonnes"],
+    csv_saved_path: "/ws/downloads/open_science/owid/annual-co2-emissions.csv",
+    csv_relative_path: "downloads/open_science/owid/annual-co2-emissions.csv",
+    meta_saved_path: "/ws/downloads/open_science/owid/annual-co2-emissions.meta.json",
+    meta_relative_path: "downloads/open_science/owid/annual-co2-emissions.meta.json",
+    csv_bytes_written: 1024,
+    csv_sha256: "c".repeat(64),
+    meta_bytes_written: 512,
+    retrieved_at_utc: "2026-01-15T00:00:00Z",
+  };
+
+  const mockArcgisRes: ArcgisLayerQueryResult = {
+    layer_id: "ntad_bridges",
+    portal_id: "bts_ntad",
+    display_name: "NTAD National Bridge Inventory (NBI)",
+    publisher: "U.S. Department of Transportation - BTS (bts.gov)",
+    geometry_type: "Point",
+    feature_collection: {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          id: 1,
+          geometry: { type: "Point", coordinates: [-122.25, 37.8] },
+          properties: { OBJECTID: 1, FACILITY_CARRIED_007: "BAY BRIDGE" },
+        },
+      ],
+    },
+    feature_count: 5000,
+    vertex_count: 5000,
+    pages_fetched: 5,
+    bytes_fetched: 120000,
+    truncated: true,
+    truncation_reason: "truncated_result: reached feature limit (5000 features)",
+    default_style: { color: "#f59e0b", radius: 4 },
+    workspace_relative_path: "downloads/open_science/arcgis/ntad_bridges_123456abcdef.geojson",
+  };
+
+  const mockInvoker: OpenScienceInvoker = async <T,>(
+    command: string,
+    args?: Record<string, unknown>,
+  ): Promise<T> => {
+    calls.push({ command, args });
+    if (command === "open_science_search") return mockSearchRes as T;
+    if (command === "open_science_download_owid_to_workspace") return mockOwidSaved as T;
+    if (command === "open_science_query_arcgis_layer") return mockArcgisRes as T;
+    throw new Error(`unexpected command: ${command}`);
+  };
+
+  try {
+    const view = render(
+      <DataSourceCatalogModal
+        isOpen
+        initialCategory="open-science"
+        availableSources={SAMPLE_SOURCES}
+        activeResourceId="science.sentinel-1.slc.v1"
+        workingBbox={{ west: -122.5, south: 37.5, east: -122.0, north: 38.0 }}
+        openScienceInvoker={mockInvoker}
+        onClose={() => {}}
+        onSelectSource={() => {}}
+      />,
+    );
+
+    // Phase 2 source pills are present and toggleable
+    fireEvent.click(view.getByTestId("open-science-source-chip-ckan"));
+    fireEvent.click(view.getByTestId("open-science-source-chip-owid"));
+    fireEvent.click(view.getByTestId("open-science-source-chip-arcgis_feature"));
+    assert.ok(view.getByTestId("open-science-source-chip-curated_picks"));
+
+    // Select GEOJSON + CSV resource format filter chips
+    fireEvent.click(view.getByTestId("open-science-format-chip-GEOJSON"));
+    fireEvent.click(view.getByTestId("open-science-format-chip-CSV"));
+
+    fireEvent.change(view.getByTestId("open-science-query-input"), {
+      target: { value: "infrastructure" },
+    });
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-search-submit-btn"));
+    });
+
+    const searchCall = calls.find((c) => c.command === "open_science_search");
+    assert.ok(searchCall);
+    const req = (searchCall.args as { request: Record<string, unknown> }).request;
+    assert.deepEqual(req.resource_formats, ["GEOJSON", "CSV"]);
+    assert.ok((req.sources as string[]).includes("ckan"));
+    assert.ok((req.sources as string[]).includes("owid"));
+    assert.ok((req.sources as string[]).includes("arcgis_feature"));
+    assert.ok((req.sources as string[]).includes("curated_picks"));
+
+    // CKAN, OWID, and ArcGIS cards render cleanly
+    assert.ok(view.getByTestId("open-science-hit-ckan:data_gov_us:pkg-1"));
+    const owidCard = view.getByTestId("open-science-hit-owid:annual-co2-emissions");
+    assert.match(owidCard.textContent ?? "", /Global Carbon Project/);
+    assert.match(owidCard.textContent ?? "", /tonnes/);
+
+    // Materialize OWID CSV + Citation sidecar
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-owid-materialize-owid:annual-co2-emissions"));
+    });
+    const owidCall = calls.find((c) => c.command === "open_science_download_owid_to_workspace");
+    assert.ok(owidCall);
+    assert.equal(owidCall.args?.slug, "annual-co2-emissions");
+    const owidSavedEl = view.getByTestId("open-science-owid-saved-owid:annual-co2-emissions");
+    assert.match(
+      owidSavedEl.textContent ?? "",
+      /downloads\/open_science\/owid\/annual-co2-emissions\.csv/,
+    );
+    assert.match(
+      owidSavedEl.textContent ?? "",
+      /downloads\/open_science\/owid\/annual-co2-emissions\.meta\.json/,
+    );
+
+    // Overlay ArcGIS NTAD layer onto MapLibre with anchorSlot: "vector_top"
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-arcgis-overlay-arcgis:ntad_bridges"));
+    });
+    const arcgisCall = calls.find((c) => c.command === "open_science_query_arcgis_layer");
+    assert.ok(arcgisCall);
+    const arcgisReq = (arcgisCall.args as { request: Record<string, unknown> }).request;
+    assert.equal(arcgisReq.layer_id, "ntad_bridges");
+    assert.deepEqual(arcgisReq.bbox, [-122.5, 37.5, -122.0, 38.0]);
+    assert.equal(arcgisReq.save_to_workspace, true);
+
+    // Truncation badge renders cleanly
+    const truncBadge = view.getByTestId("open-science-arcgis-truncated-arcgis:ntad_bridges");
+    assert.ok(truncBadge);
+
+    // Verify MapLayerRegistry registered the layer with vector_top anchor slot
+    const layers = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual");
+    const overlaid = layers.find((l) => l.id.startsWith("os-arcgis:ntad_bridges:"));
+    assert.ok(overlaid, "expected ArcGIS NTAD layer registered in MapLayerRegistry");
+    registeredLayerIds.push(overlaid.id);
+    assert.equal(overlaid.sourceKind, "catalog_overlay");
+    assert.equal(overlaid.renderKind, "vector_geojson");
+    assert.equal(overlaid.anchorSlot, "vector_top");
+    assert.equal(overlaid.style.vectorStrokeColor, "#f59e0b");
+    assert.equal(overlaid.metadata?.truncated, true);
+  } finally {
+    for (const id of registeredLayerIds) {
+      removeLayer("manual", id);
+    }
+  }
+});
+
+test("DataSourceCatalogModal forwards isolated Agent AOI and agent:<sessionId> mapWorkspaceId to OpenScienceDiscoveryPanel", async () => {
+  const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+  const agentWorkspaceId = "agent:sess-isolated-9" as const;
+  const registeredLayerIds: string[] = [];
+
+  const mockInvoker: OpenScienceInvoker = async <T,>(
+    command: string,
+    args?: Record<string, unknown>,
+  ): Promise<T> => {
+    calls.push({ command, args });
+    if (command === "open_science_search") {
+      return {
+        total: 1,
+        warnings: [],
+        per_source_status: [
+          {
+            source: "arcgis_feature",
+            ok: true,
+            hit_count: 1,
+            total_available: 1,
+            elapsed_ms: 4,
+            error: null,
+          },
+        ],
+        hits: [
+          {
+            id: "arcgis:ntad_railways",
+            doi: null,
+            title: "NTAD North American Rail Network Lines",
+            description: "Linear infrastructure railways vector layer.",
+            authors: [],
+            publisher: "BTS",
+            publication_year: null,
+            license: "US Public Domain (DOT/BTS)",
+            source: "arcgis_feature",
+            landing_url: "https://services.arcgis.com/example/FeatureServer/0",
+            bbox: [-180.0, 18.0, -64.0, 72.0],
+            keywords: ["arcgis", "ntad", "geojson"],
+            vertical_datum: null,
+            file_count: null,
+            total_size_bytes: null,
+            files_loaded: false,
+            files: [],
+            portal_id: "ntad_railways",
+          },
+        ],
+      } as T;
+    }
+    if (command === "open_science_query_arcgis_layer") {
+      return {
+        layer_id: "ntad_railways",
+        portal_id: "bts_ntad",
+        display_name: "NTAD North American Rail Network Lines",
+        publisher: "BTS",
+        geometry_type: "LineString",
+        feature_collection: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              id: 7,
+              geometry: {
+                type: "LineString",
+                coordinates: [
+                  [-118.4, 34.0],
+                  [-118.2, 34.1],
+                ],
+              },
+              properties: { OBJECTID: 7 },
+            },
+          ],
+        },
+        feature_count: 1,
+        vertex_count: 2,
+        pages_fetched: 1,
+        bytes_fetched: 512,
+        truncated: false,
+        truncation_reason: null,
+        default_style: { color: "#ef4444", width: 2 },
+        workspace_relative_path: "downloads/open_science/arcgis/ntad_railways_999999abcdef.geojson",
+      } as T;
+    }
+    throw new Error(`unexpected command: ${command}`);
+  };
+
+  try {
+    const view = render(
+      <DataSourceCatalogModal
+        isOpen
+        initialCategory="open-science"
+        availableSources={SAMPLE_SOURCES}
+        activeResourceId="science.sentinel-1.slc.v1"
+        workingBbox={{ west: -118.5, south: 33.9, east: -118.1, north: 34.2 }}
+        mapWorkspaceId={agentWorkspaceId}
+        openScienceInvoker={mockInvoker}
+        onClose={() => {}}
+        onSelectSource={() => {}}
+      />,
+    );
+
+    fireEvent.click(view.getByTestId("open-science-source-chip-arcgis_feature"));
+    fireEvent.change(view.getByTestId("open-science-query-input"), {
+      target: { value: "railways" },
+    });
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-search-submit-btn"));
+    });
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-arcgis-overlay-arcgis:ntad_railways"));
+    });
+
+    const arcgisCall = calls.find((c) => c.command === "open_science_query_arcgis_layer");
+    assert.ok(arcgisCall);
+    const arcgisReq = (arcgisCall.args as { request: Record<string, unknown> }).request;
+    assert.deepEqual(arcgisReq.bbox, [-118.5, 33.9, -118.1, 34.2]);
+
+    const snapshot = getMapLayerRegistrySnapshot();
+    const agentLayers = selectRegistryOrderedLayers(snapshot, agentWorkspaceId);
+    const manualLayers = selectRegistryOrderedLayers(snapshot, "manual");
+    const overlaid = agentLayers.find((l) => l.id.startsWith("os-arcgis:ntad_railways:"));
+    assert.ok(overlaid, "expected layer registered in isolated agent:<sessionId> map workspace");
+    registeredLayerIds.push(overlaid.id);
+    assert.equal(overlaid.anchorSlot, "vector_top");
+    assert.equal(
+      manualLayers.some((l) => l.id.startsWith("os-arcgis:ntad_railways:")),
+      false,
+      "manual map workspace must remain untouched when opened from an isolated Agent session",
+    );
+  } finally {
+    for (const id of registeredLayerIds) {
+      removeLayer(agentWorkspaceId, id);
+    }
+  }
+});
+
+test("DataSourceCatalogModal forwards bound project workspaceId to ArcGIS overlay, OWID materialization, and file download IPC calls", async () => {
+  const calls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+  const agentMapWorkspaceId = "agent:sess-project-b" as const;
+  const boundProjectWorkspaceId = "ws-project-b";
+  const registeredLayerIds: string[] = [];
+
+  const mockInvoker: OpenScienceInvoker = async <T,>(
+    command: string,
+    args?: Record<string, unknown>,
+  ): Promise<T> => {
+    calls.push({ command, args });
+    if (command === "open_science_search") {
+      return {
+        total: 3,
+        warnings: [],
+        per_source_status: [
+          { source: "arcgis_feature", ok: true, hit_count: 1, total_available: 1, elapsed_ms: 4, error: null },
+          { source: "owid", ok: true, hit_count: 1, total_available: 1, elapsed_ms: 6, error: null },
+          { source: "zenodo", ok: true, hit_count: 1, total_available: 1, elapsed_ms: 8, error: null },
+        ],
+        hits: [
+          {
+            id: "arcgis:ntad_bridges",
+            doi: null,
+            title: "NTAD Bridges Project B",
+            description: "Bridge inventory for project B.",
+            authors: [],
+            publisher: "BTS",
+            publication_year: null,
+            license: "US Public Domain (DOT/BTS)",
+            source: "arcgis_feature",
+            landing_url: "https://services.arcgis.com/example/FeatureServer/0",
+            bbox: [-118.5, 33.9, -118.1, 34.2],
+            keywords: ["arcgis", "ntad"],
+            vertical_datum: null,
+            file_count: null,
+            total_size_bytes: null,
+            files_loaded: false,
+            files: [],
+            portal_id: "ntad_bridges",
+          },
+          {
+            id: "owid:annual-co2-emissions",
+            doi: null,
+            title: "Annual CO2 Emissions Project B",
+            description: "Global CO2 emissions time series.",
+            authors: ["Our World in Data"],
+            publisher: "Our World in Data (OWID)",
+            publication_year: 2025,
+            license: "CC-BY-4.0",
+            source: "owid",
+            landing_url: "https://ourworldindata.org/grapher/annual-co2-emissions",
+            bbox: null,
+            keywords: ["owid", "csv"],
+            vertical_datum: null,
+            file_count: 2,
+            total_size_bytes: null,
+            files_loaded: true,
+            files: [],
+            portal_id: "owid",
+          },
+          {
+            id: "zenodo:8888",
+            doi: "10.5281/zenodo.8888",
+            title: "Project B Subsidence Raster",
+            description: "Project B GeoTIFF sample.",
+            authors: ["Author"],
+            publisher: "Zenodo",
+            publication_year: 2025,
+            license: "CC-BY-4.0",
+            source: "zenodo",
+            landing_url: "https://zenodo.org/records/8888",
+            bbox: [-118.5, 33.9, -118.1, 34.2],
+            keywords: ["insar"],
+            vertical_datum: null,
+            file_count: 1,
+            total_size_bytes: 1024,
+            files_loaded: true,
+            files: [
+              {
+                name: "subsidence_b.tif",
+                download_url: "https://zenodo.org/api/records/8888/files/subsidence_b.tif/content",
+                size_bytes: 1024,
+                checksum: "sha256:" + "b".repeat(64),
+                media_type: "image/tiff",
+              },
+            ],
+          },
+        ],
+      } as T;
+    }
+    if (command === "open_science_query_arcgis_layer") {
+      return {
+        layer_id: "ntad_bridges",
+        portal_id: "bts_ntad",
+        display_name: "NTAD Bridges Project B",
+        publisher: "BTS",
+        geometry_type: "Point",
+        feature_collection: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              id: 1,
+              geometry: { type: "Point", coordinates: [-118.3, 34.05] },
+              properties: { OBJECTID: 1 },
+            },
+          ],
+        },
+        feature_count: 1,
+        vertex_count: 1,
+        pages_fetched: 1,
+        bytes_fetched: 256,
+        truncated: false,
+        truncation_reason: null,
+        default_style: { color: "#f59e0b", radius: 4 },
+        workspace_relative_path: "downloads/open_science/arcgis/ntad_bridges_projb.geojson",
+      } as T;
+    }
+    if (command === "open_science_download_owid_to_workspace") {
+      return {
+        workspace_id: boundProjectWorkspaceId,
+        slug: "annual-co2-emissions",
+        title: "Annual CO2 Emissions Project B",
+        citation: "Global Carbon Project (2025)",
+        units: ["tonnes"],
+        csv_saved_path: "/ws-b/downloads/open_science/owid/annual-co2-emissions.csv",
+        csv_relative_path: "downloads/open_science/owid/annual-co2-emissions.csv",
+        meta_saved_path: "/ws-b/downloads/open_science/owid/annual-co2-emissions.meta.json",
+        meta_relative_path: "downloads/open_science/owid/annual-co2-emissions.meta.json",
+        csv_bytes_written: 1024,
+        csv_sha256: "d".repeat(64),
+        meta_bytes_written: 512,
+        retrieved_at_utc: "2026-01-15T00:00:00Z",
+      } as T;
+    }
+    if (command === "open_science_download_file_to_workspace") {
+      return {
+        workspace_id: boundProjectWorkspaceId,
+        saved_path: "/ws-b/downloads/open_science/subsidence_b.tif",
+        relative_path: "downloads/open_science/subsidence_b.tif",
+        filename: "subsidence_b.tif",
+        bytes_written: 1024,
+        checksum_status: "verified_sha256",
+        computed_sha256: "b".repeat(64),
+        computed_md5: null,
+        expected_checksum: "sha256:" + "b".repeat(64),
+      } as T;
+    }
+    throw new Error(`unexpected command: ${command}`);
+  };
+
+  try {
+    const view = render(
+      <DataSourceCatalogModal
+        isOpen
+        initialCategory="open-science"
+        availableSources={SAMPLE_SOURCES}
+        activeResourceId="science.sentinel-1.slc.v1"
+        workingBbox={{ west: -118.5, south: 33.9, east: -118.1, north: 34.2 }}
+        mapWorkspaceId={agentMapWorkspaceId}
+        workspaceId={boundProjectWorkspaceId}
+        openScienceInvoker={mockInvoker}
+        onClose={() => {}}
+        onSelectSource={() => {}}
+      />,
+    );
+
+    fireEvent.click(view.getByTestId("open-science-source-chip-arcgis_feature"));
+    fireEvent.click(view.getByTestId("open-science-source-chip-owid"));
+    fireEvent.change(view.getByTestId("open-science-query-input"), {
+      target: { value: "project b" },
+    });
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-search-submit-btn"));
+    });
+
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-arcgis-overlay-arcgis:ntad_bridges"));
+    });
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-owid-materialize-owid:annual-co2-emissions"));
+    });
+    fireEvent.click(view.getByTestId("open-science-files-toggle-zenodo:8888"));
+    await act(async () => {
+      fireEvent.click(view.getByTestId("open-science-file-project-download-zenodo:8888-0"));
+    });
+
+    const arcgisCall = calls.find((c) => c.command === "open_science_query_arcgis_layer");
+    assert.ok(arcgisCall);
+    assert.equal(
+      (arcgisCall.args as { request: Record<string, unknown> }).request.workspace_id,
+      boundProjectWorkspaceId,
+    );
+
+    const owidCall = calls.find((c) => c.command === "open_science_download_owid_to_workspace");
+    assert.ok(owidCall);
+    assert.equal(
+      (owidCall.args as Record<string, unknown>).workspaceId,
+      boundProjectWorkspaceId,
+    );
+
+    const fileCall = calls.find((c) => c.command === "open_science_download_file_to_workspace");
+    assert.ok(fileCall);
+    assert.equal(
+      (fileCall.args as { request: Record<string, unknown> }).request.workspace_id,
+      boundProjectWorkspaceId,
+    );
+
+    const snapshot = getMapLayerRegistrySnapshot();
+    const agentLayers = selectRegistryOrderedLayers(snapshot, agentMapWorkspaceId);
+    const overlaid = agentLayers.find((l) => l.id.startsWith("os-arcgis:ntad_bridges:"));
+    assert.ok(overlaid, "expected ArcGIS overlay registered under agent:<sessionId> map workspace");
+    registeredLayerIds.push(overlaid.id);
+  } finally {
+    for (const id of registeredLayerIds) {
+      removeLayer(agentMapWorkspaceId, id);
+    }
+  }
 });

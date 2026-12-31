@@ -176,6 +176,7 @@ pub fn is_plannable_extension_side_effect_tool(tool_id: &str) -> bool {
                 | "remote_compute_submit_slurm"
                 | "remote_compute_cancel_slurm"
                 | "remote_compute_pullback_results"
+                | "open_science_materialize"
         )
 }
 

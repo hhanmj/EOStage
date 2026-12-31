@@ -1345,6 +1345,10 @@ fn open_science_commands_are_registered_and_guarded() {
         "open_science_search",
         "open_science_resolve_files",
         "open_science_download_file_to_workspace",
+        "open_science_list_registries",
+        "open_science_inspect_owid",
+        "open_science_download_owid_to_workspace",
+        "open_science_query_arcgis_layer",
     ] {
         assert!(
             shell.contains(&format!("open_science_commands::{command},")),

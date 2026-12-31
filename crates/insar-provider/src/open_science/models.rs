@@ -176,6 +176,7 @@ impl OpenScienceSearchRequest {
         if sources.is_empty() {
             sources.push(OpenScienceSource::DataCite);
             sources.push(OpenScienceSource::StacIndex);
+            sources.push(OpenScienceSource::CuratedPicks);
         }
 
         Ok(NormalizedSearchRequest {
@@ -1002,7 +1003,11 @@ mod tests {
         assert_eq!(norm.year_from, Some(2024));
         assert_eq!(
             norm.sources,
-            vec![OpenScienceSource::DataCite, OpenScienceSource::StacIndex]
+            vec![
+                OpenScienceSource::DataCite,
+                OpenScienceSource::StacIndex,
+                OpenScienceSource::CuratedPicks,
+            ]
         );
 
         let req_to = OpenScienceSearchRequest {
