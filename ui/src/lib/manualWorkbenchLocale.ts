@@ -218,7 +218,11 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       estMemoryLabel: string;
       streamingMemValue: string;
       bigTiffNote: string;
+      bigTiffDetail: string;
+      bigTiffDetailAria: string;
       cogStagingSuffix: string;
+      compactHeaderTitle: string;
+      builtinSummarySubtitle: string;
       limitExceededErr: string;
       gridSplitSuggestNotice: string;
       jpegLimitErr: string;
@@ -326,6 +330,9 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       emptySearchTitle: string;
       emptySearchWithAoiDesc: string;
       emptySearchNoAoiDesc: string;
+      xyzDirectTitle: string;
+      xyzDirectDesc: string;
+      xyzDirectNoAoiDesc: string;
       startSearchBtn: string;
       drawAoiBtn: string;
     };
@@ -766,7 +773,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       customHeadersPlaceholder: "Referer: https://example.com/\nAuthorization: Bearer your_token",
       customHeadersHint: "仅发送至自定义图源，绝不转发至第三方注记图层，密钥值不写入本地清单。",
       crsLabel: "图源坐标系与偏移纠偏",
-      crsAuto: "自动识别 (含 autonavi/amap 自动按 GCJ-02 纠偏)",
+      crsAuto: "自动识别（amap 自动按 GCJ-02 纠偏）",
       crsWgs84: "WGS84 / CGCS2000 国际标准坐标 (无偏移)",
       crsGcj02: "GCJ-02 国测局火星坐标 (自动反算纠偏至 WGS84)",
       crsAria: "图源坐标系",
@@ -788,8 +795,12 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       estFileSizeLabel: "预计输出文件大小",
       estMemoryLabel: "预计峰值内存",
       streamingMemValue: "约 {mem} · 流式写入",
-      bigTiffNote: "默认 EPSG:3857 GeoTIFF 采用纯 Rust 流式 BigTIFF 引擎（无需安装 Native GIS），支持 AOI 多边形/内洞裁剪、Deflate/LZW/JPEG 75 与多级金字塔，单幅上限 500,000 张；PNG/JPG 单图上限 65,536 张；COG/ENVI/重投影采用磁盘流式上限 500,000 张；PMTiles/MBTiles 单文件上限 2,000,000 张{cog}",
-      cogStagingSuffix: "（COG 暂存优先使用 SSD 临时工作目录，避免占满系统盘）",
+      bigTiffNote: "默认 GeoTIFF 纯 Rust 流式直出（免 Native GIS，上限 500,000 张）{cog}",
+      bigTiffDetail: "默认 EPSG:3857 GeoTIFF 采用纯 Rust 流式 BigTIFF 引擎（无需 Native GIS），支持 AOI 多边形/内洞裁剪、Deflate/LZW/JPEG 75 与多级金字塔，单幅上限 500,000 张；PNG/JPG 单图上限 65,536 张；COG/ENVI/非 3857 重投影/GCJ-02 纠偏采用磁盘流式上限 500,000 张（需 Native GIS）；PMTiles/MBTiles 单文件上限 2,000,000 张。",
+      bigTiffDetailAria: "查看各格式导出引擎与上限说明",
+      cogStagingSuffix: " · COG 暂存优先 SSD",
+      compactHeaderTitle: "XYZ 卫星与底图瓦片",
+      builtinSummarySubtitle: "{count} 种内置图源（含 Wayback 历史存档）+ 自定义 URL · 免账号",
       limitExceededErr: "超出当前导出模式上限：单期共需 {total} 张瓦片，最大允许 {cap} 张，已禁止创建任务。请缩小研究区、降低层级、勾选多边形裁剪，或在 GeoTIFF 中开启「大区域分幅网格 + VRT 索引」，或切换至 PMTiles / MBTiles（上限 2,000,000 张）。",
       gridSplitSuggestNotice: "提示：当前单幅 GeoTIFF 超过 500,000 张瓦片上限，建议在下方开启「大区域分幅网格 + VRT 索引」或切换至 PMTiles / MBTiles（上限 2,000,000 张）。",
       jpegLimitErr: "超出 JPEG 格式单边 65,535 px 极限（当前为 {w} × {h} px），已禁止创建任务。请缩小研究区或改选 GeoTIFF / COG / MBTiles。",
@@ -801,7 +812,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       exportFormatLabel: "导出栅格 / 归档格式",
       exportFormatAria: "导出栅格格式",
       stitchToggleTitle: "自动无缝拼接为单张带坐标栅格大图",
-      stitchToggleDesc: "默认 EPSG:3857 GeoTIFF 由纯 Rust 流式 BigTIFF 引擎直接生成（无需 Native GIS，单幅上限 500,000 张）；仅 COG / ENVI / 非 3857 重投影 / GCJ-02 纠偏需 Native GIS；取消勾选则导出原始散片（上限 200,000 张）。",
+      stitchToggleDesc: "取消勾选则导出原始散片（上限 200,000 张）。",
       gridSplitLabel: "大区域分幅网格 (Grid Auto-Split + VRT 索引)",
       gridSplitAria: "大区域分幅网格尺寸",
       gridSplitOff: "关闭（单幅 BigTIFF，上限 500,000 张）",
@@ -897,6 +908,9 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       emptySearchTitle: "尚未开始影像检索",
       emptySearchWithAoiDesc: "确认左侧传感器与时间条件后，即可获取可用影像。",
       emptySearchNoAoiDesc: "先在地图选定研究区并设置传感器与时间，即可获取可用影像。",
+      xyzDirectTitle: "瓦片直下模式 · 无需目录检索",
+      xyzDirectDesc: "已在左侧选定静态瓦片图源，请设置缩放层级与导出格式，直接点击底部按钮下载并自动拼接。",
+      xyzDirectNoAoiDesc: "先在地图选定研究区，再在左侧设置图源、缩放层级与导出格式即可直接下载。",
       startSearchBtn: "开始检索",
       drawAoiBtn: "框选研究区",
     },
@@ -1336,7 +1350,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       customHeadersPlaceholder: "Referer: https://example.com/\nAuthorization: Bearer your_token",
       customHeadersHint: "Sent only to your custom tile source; never forwarded to overlays or stored as values in manifests.",
       crsLabel: "Tile CRS & Offset Alignment",
-      crsAuto: "Auto-detect (applies GCJ-02 correction for AMap)",
+      crsAuto: "Auto (GCJ-02 for AMap)",
       crsWgs84: "WGS84 / CGCS2000 (Standard, no offset)",
       crsGcj02: "GCJ-02 (Auto-deoffset to WGS84)",
       crsAria: "Tile Source CRS",
@@ -1358,8 +1372,12 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       estFileSizeLabel: "Est. Output Size",
       estMemoryLabel: "Est. Peak Memory",
       streamingMemValue: "~{mem} · Streaming",
-      bigTiffNote: "Pure-Rust streaming BigTIFF (EPSG:3857) requires NO Native GIS install, supports AOI polygon/hole clip, Deflate/LZW/JPEG 75 & pyramids up to 500,000 tiles; PNG/JPG cap 65,536; on-disk COG/ENVI/warp cap 500,000; PMTiles/MBTiles cap 2,000,000 tiles{cog}",
-      cogStagingSuffix: " (COG staging prefers fast SSD workspace)",
+      bigTiffNote: "GeoTIFF streams via pure Rust (no Native GIS, up to 500,000 tiles){cog}",
+      bigTiffDetail: "Default EPSG:3857 GeoTIFF uses pure-Rust streaming BigTIFF (no Native GIS needed) with AOI polygon/hole clip, Deflate/LZW/JPEG 75 & pyramids up to 500,000 tiles; PNG/JPG cap 65,536; COG/ENVI/non-3857 warp/GCJ-02 use on-disk streaming up to 500,000 (Native GIS required); PMTiles/MBTiles cap 2,000,000 tiles.",
+      bigTiffDetailAria: "View export engine and format limits",
+      cogStagingSuffix: " · COG prefers SSD staging",
+      compactHeaderTitle: "XYZ Satellite & Basemap Tiles",
+      builtinSummarySubtitle: "{count} built-in sources (incl. Wayback) + Custom URL · Free",
       limitExceededErr: "Requires {total} tiles, exceeding limit of {cap}. Narrow AOI, lower zoom, enable polygon clipping, enable Grid Auto-Split + VRT index for GeoTIFF, or switch to PMTiles/MBTiles (cap 2,000,000).",
       gridSplitSuggestNotice: "Tip: Single BigTIFF exceeds 500,000 tiles. Enable Grid Auto-Split + VRT index below or switch to PMTiles / MBTiles (cap 2,000,000).",
       jpegLimitErr: "Exceeds JPEG 65,535 px limit ({w} × {h} px). Narrow AOI or choose GeoTIFF/COG/MBTiles.",
@@ -1371,7 +1389,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       exportFormatLabel: "Output Raster / Archive Format",
       exportFormatAria: "Output Format",
       stitchToggleTitle: "Auto-stitch into georeferenced raster mosaic",
-      stitchToggleDesc: "Default EPSG:3857 GeoTIFF uses pure-Rust streaming BigTIFF (no Native GIS needed, cap 500,000 tiles). Only COG / ENVI / non-3857 CRS / GCJ-02 warp require Native GIS. Uncheck for raw tiles (cap 200,000).",
+      stitchToggleDesc: "Uncheck to export raw loose tiles (cap 200,000).",
       gridSplitLabel: "Grid Auto-Split (+ VRT Mosaic Index)",
       gridSplitAria: "Grid auto-split max dimension",
       gridSplitOff: "Off (Single BigTIFF, up to 500,000 tiles)",
@@ -1467,6 +1485,9 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       emptySearchTitle: "No search started yet",
       emptySearchWithAoiDesc: "Review sensor and date parameters on the left to fetch scenes.",
       emptySearchNoAoiDesc: "Bind a study area on the map and set sensor/time to start.",
+      xyzDirectTitle: "Direct Tile Download · No Catalog Search",
+      xyzDirectDesc: "Static tile source selected. Pick zoom levels and output format on the left, then click the bottom button to download and stitch directly.",
+      xyzDirectNoAoiDesc: "Bind a study area on the map, then choose source, zooms, and output format on the left to download directly.",
       startSearchBtn: "Start Search",
       drawAoiBtn: "Draw Study Area",
     },
@@ -1906,7 +1927,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       customHeadersPlaceholder: "Referer: https://example.com/\nAuthorization: Bearer your_token",
       customHeadersHint: "カスタムソースにのみ送信され、注記オーバーレイやローカル記録には秘密値を保存しません。",
       crsLabel: "座標系・オフセット補正",
-      crsAuto: "自動判別 (autonavi/amap は GCJ-02 自動補正)",
+      crsAuto: "自動判別（amap は GCJ-02 補正）",
       crsWgs84: "WGS84 / CGCS2000 標準座標 (補正なし)",
       crsGcj02: "GCJ-02 座標を WGS84 へ逆算補正",
       crsAria: "タイルソース座標系",
@@ -1928,8 +1949,12 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       estFileSizeLabel: "推定出力サイズ",
       estMemoryLabel: "推定ピークメモリ",
       streamingMemValue: "約 {mem} · ストリーム書込",
-      bigTiffNote: "標準 EPSG:3857 GeoTIFF は純 Rust ストリーム BigTIFF で Native GIS 導入不要（AOI 多角形/中抜き切抜・Deflate/LZW/JPEG 75・ピラミッド対応、上限 500,000 枚）。PNG/JPG 単一上限 65,536 枚、COG/ENVI/再投影上限 500,000 枚、PMTiles/MBTiles 上限 2,000,000 枚{cog}",
-      cogStagingSuffix: "（COG 変換の一時領域には高速 SSD を優先使用）",
+      bigTiffNote: "GeoTIFF は純 Rust 直出力（Native GIS 不要・上限 500,000 枚）{cog}",
+      bigTiffDetail: "標準 EPSG:3857 GeoTIFF は純 Rust ストリーム BigTIFF（Native GIS 不要、AOI 多角形/中抜き切抜・Deflate/LZW/JPEG 75・ピラミッド対応、上限 500,000 枚）。PNG/JPG 上限 65,536 枚、COG/ENVI/非 3857 再投影/GCJ-02 補正は上限 500,000 枚（Native GIS 必要）、PMTiles/MBTiles 上限 2,000,000 枚。",
+      bigTiffDetailAria: "形式別の出力エンジン・上限詳細を表示",
+      cogStagingSuffix: " · COG は SSD 一時領域優先",
+      compactHeaderTitle: "XYZ 衛星・背景タイル",
+      builtinSummarySubtitle: "内蔵 {count} ソース（Wayback 含む）+ カスタム URL · 無料",
       limitExceededErr: "現在の出力モードの上限を超えています（必要 {total} 枚 / 上限 {cap} 枚）。範囲やズームを下げるか、GeoTIFF の「グリッド自動分割 + VRT」を有効にするか、PMTiles/MBTiles（上限 2,000,000 枚）に切り替えてください。",
       gridSplitSuggestNotice: "ヒント：単一 BigTIFF の上限 500,000 枚を超えています。下の「グリッド自動分割 + VRT」または PMTiles / MBTiles（上限 2,000,000 枚）をご利用ください。",
       jpegLimitErr: "JPEG の 1 辺 65,535 px 上限を超えています（{w} × {h} px）。GeoTIFF / COG / MBTiles をお選びください。",
@@ -1941,7 +1966,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       exportFormatLabel: "出力ラスタ / アーカイブ形式",
       exportFormatAria: "出力形式",
       stitchToggleTitle: "位置座標付き単一ラスタ画像へ自動結合",
-      stitchToggleDesc: "標準 EPSG:3857 GeoTIFF は純 Rust BigTIFF エンジンで直接結合（Native GIS 不要・上限 500,000 枚）。COG / ENVI / 非 3857 再投影 / GCJ-02 補正のみ Native GIS を使用。オフ時は元タイル保存（上限 200,000 枚）。",
+      stitchToggleDesc: "オフ時は元タイルを個別保存（上限 200,000 枚）。",
       gridSplitLabel: "グリッド自動分割 (+ VRT インデックス)",
       gridSplitAria: "グリッド自動分割サイズ",
       gridSplitOff: "オフ（単一 BigTIFF・上限 500,000 枚）",
@@ -2037,6 +2062,9 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       emptySearchTitle: "画像検索はまだ開始されていません",
       emptySearchWithAoiDesc: "左側のセンサー・期間条件を確認して画像を検索してください。",
       emptySearchNoAoiDesc: "先に地図上で研究領域を設定し、センサーと期間を指定してください。",
+      xyzDirectTitle: "タイル直接取得モード · カタログ検索不要",
+      xyzDirectDesc: "静的タイルソースが選択されています。左側でズームレベルと出力形式を設定し、下のボタンから直接取得・結合できます。",
+      xyzDirectNoAoiDesc: "先に地図上で研究領域を選択し、左側でソース・ズーム・出力形式を指定して直接取得してください。",
       startSearchBtn: "検索を開始",
       drawAoiBtn: "対象範囲を描画",
     },

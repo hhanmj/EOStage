@@ -270,4 +270,24 @@ test("computeTimelineYearMarkers places first, last, and spaced year ticks witho
   );
   assert.equal(sparse[0]?.positionPct, 0);
   assert.equal(sparse[sparse.length - 1]?.positionPct, 100);
+
+  // Realistic 200-release distribution (2014–2026, ~12 releases in 2024/2025/2026) keeps 2024 & 2025 labels
+  const dense: ReturnType<typeof mk>[] = [];
+  const countsByYear: Array<[number, number]> = [
+    [2014, 15], [2015, 16], [2016, 16], [2017, 16], [2018, 17],
+    [2019, 17], [2020, 17], [2021, 17], [2022, 17], [2023, 16],
+    [2024, 12], [2025, 12], [2026, 12],
+  ];
+  let seq = 1;
+  for (const [year, count] of countsByYear) {
+    for (let i = 0; i < count; i += 1) {
+      const month = String(Math.min(12, Math.floor((i * 12) / count) + 1)).padStart(2, "0");
+      dense.push(mk(String(seq++), `${year}-${month}-01`));
+    }
+  }
+  const denseMarkers = computeTimelineYearMarkers(dense);
+  const denseYears = denseMarkers.map((m) => m.year);
+  assert.ok(denseYears.includes("2024"), `expected 2024 tick, got: ${denseYears.join(",")}`);
+  assert.ok(denseYears.includes("2025"), `expected 2025 tick, got: ${denseYears.join(",")}`);
+  assert.ok(denseYears.includes("2026"), `expected 2026 tick, got: ${denseYears.join(",")}`);
 });

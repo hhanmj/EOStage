@@ -530,3 +530,19 @@ test("planXyzTileAsyncSubmission splits multi-zoom raster exports into one spec 
     assert.deepEqual(plan.specs[0]!.zoom_levels, [14, 15]);
   }
 });
+
+test("SSOT built-in XYZ source count matches catalog translations across locales", async () => {
+  const { XYZ_BUILTIN_SOURCE_COUNT, XYZ_BUILTIN_SOURCE_IDS, XYZ_LIVE_SOURCE_COUNT } = await import(
+    "./xyzTileSubmitPlanner.ts"
+  );
+  const { CATALOG_ITEM_TRANSLATIONS } = await import("./dataSourceCatalogTranslations.ts");
+  assert.equal(XYZ_BUILTIN_SOURCE_COUNT, XYZ_BUILTIN_SOURCE_IDS.length);
+  assert.equal(XYZ_BUILTIN_SOURCE_COUNT, 23);
+  assert.equal(XYZ_LIVE_SOURCE_COUNT, 22);
+  const en = CATALOG_ITEM_TRANSLATIONS["auxiliary.xyz-tiles.v1"]?.en;
+  const ja = CATALOG_ITEM_TRANSLATIONS["auxiliary.xyz-tiles.v1"]?.ja;
+  assert.ok(en?.subtitle.includes(`${XYZ_BUILTIN_SOURCE_COUNT} Built-in`));
+  assert.ok(en?.description.includes(`${XYZ_LIVE_SOURCE_COUNT} live`));
+  assert.ok(ja?.subtitle.includes(`${XYZ_BUILTIN_SOURCE_COUNT} ソース`));
+  assert.ok(ja?.description.includes(`${XYZ_LIVE_SOURCE_COUNT} 種`));
+});

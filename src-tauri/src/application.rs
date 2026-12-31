@@ -15780,7 +15780,7 @@ fn build_cache_summary(
             id: "admin_boundary_cache".to_owned(),
             label_zh: "行政区边界缓存".to_owned(),
             description_zh:
-                "已解析的中国省市县与全球行政区矢量边界缓存（按 30 天 TTL 与容量上限自动淘汰）"
+                "已解析的中国省市县与全球行政区矢量边界缓存（按 90 天 TTL 与容量上限自动淘汰）"
                     .to_owned(),
             location: sqlite_path.to_string_lossy().to_string(),
             size_bytes: admin_boundary_cache_bytes,

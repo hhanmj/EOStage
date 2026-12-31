@@ -61,6 +61,37 @@ export type XyzSubmitPlan =
   | { mode: "async"; specs: XyzTileTaskSpec[] }
   | { mode: "legacy"; reason: string };
 
+export const XYZ_BUILTIN_SOURCE_IDS = [
+  "arcgis_satellite",
+  "esri_wayback",
+  "eox_sentinel2_2024",
+  "nasa_blue_marble",
+  "nasa_modis_terra_true_color",
+  "nasa_viirs_snpp_true_color",
+  "google_satellite",
+  "google_hybrid",
+  "gaode_satellite",
+  "tianditu_satellite",
+  "arcgis_topo",
+  "opentopomap",
+  "tianditu_terrain",
+  "arcgis_street",
+  "google_map",
+  "gaode_map",
+  "tianditu_vector",
+  "tianditu_satellite_label",
+  "tianditu_vector_label",
+  "tianditu_terrain_label",
+  "osm",
+  "carto_light",
+  "carto_dark",
+] as const;
+
+export const XYZ_BUILTIN_SOURCE_COUNT = XYZ_BUILTIN_SOURCE_IDS.length;
+export const XYZ_LIVE_SOURCE_COUNT = XYZ_BUILTIN_SOURCE_IDS.filter(
+  (id) => id !== "esri_wayback",
+).length;
+
 const BUILTIN_XYZ_SOURCE_LABELS: Readonly<Record<string, string>> = {
   esri_wayback: "Esri Wayback",
   arcgis_satellite: "Esri World Imagery",

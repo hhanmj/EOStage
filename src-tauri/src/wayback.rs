@@ -29,6 +29,10 @@ const SCAN_CACHE_MAX_ENTRIES: usize = 50;
 const MAX_ACTIVE_SCANS: usize = 2;
 const MAX_SCAN_STATE_ENTRIES: usize = 32;
 const METADATA_TIMEOUT_SECS: u64 = 20;
+const POINT_INSPECT_OVERALL_DEADLINE: Duration = Duration::from_secs(18);
+const POINT_INSPECT_PER_REQ_TIMEOUT_SECS: u64 = 5;
+const POINT_INSPECT_MAX_WORKERS: usize = 8;
+const MAX_POINT_INSPECT_CANCEL_TOKENS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WaybackVersion {
@@ -785,6 +789,31 @@ fn query_metadata_layer_once(
     bbox: [f64; 4],
     return_geometry: bool,
 ) -> MetadataQueryOutcome {
+    query_metadata_layer_once_with_options(
+        app_data_dir,
+        validated_base,
+        layer_id,
+        bbox,
+        return_geometry,
+        METADATA_TIMEOUT_SECS,
+        3,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_metadata_layer_once_with_options(
+    app_data_dir: &Path,
+    validated_base: &Url,
+    layer_id: u32,
+    bbox: [f64; 4],
+    return_geometry: bool,
+    timeout_secs: u64,
+    max_attempts: usize,
+    deadline: Option<Instant>,
+    cancel_flag: Option<&AtomicBool>,
+) -> MetadataQueryOutcome {
     let mut query_url = validated_base.clone();
     {
         let mut path = query_url.path().trim_end_matches('/').to_owned();
@@ -824,13 +853,41 @@ fn query_metadata_layer_once(
     ];
     query_url.query_pairs_mut().extend_pairs(params);
 
-    for attempt in 0..3usize {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return MetadataQueryOutcome::TransientError("WAYBACK_CANCELLED".to_owned());
+        }
+        let effective_timeout_secs = if let Some(dl) = deadline {
+            let now = Instant::now();
+            if now >= dl {
+                return MetadataQueryOutcome::TransientError("WAYBACK_TIMEOUT".to_owned());
+            }
+            let remaining_secs = dl.duration_since(now).as_secs().max(1);
+            timeout_secs.min(remaining_secs).max(1)
+        } else {
+            timeout_secs.max(1)
+        };
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(150 * attempt as u64));
+            let wait_ms = 150 * attempt as u64;
+            let sleep_dur = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return MetadataQueryOutcome::TransientError("WAYBACK_TIMEOUT".to_owned());
+                    }
+                    Duration::from_millis(wait_ms).min(dl.duration_since(now))
+                }
+                None => Duration::from_millis(wait_ms),
+            };
+            std::thread::sleep(sleep_dur);
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return MetadataQueryOutcome::TransientError("WAYBACK_CANCELLED".to_owned());
+            }
         }
         #[cfg(test)]
         let resp_res = if query_url.scheme() == "http" {
-            build_http_client_with_timeout(app_data_dir, METADATA_TIMEOUT_SECS).and_then(|c| {
+            build_http_client_with_timeout(app_data_dir, effective_timeout_secs).and_then(|c| {
                 c.get(query_url.clone())
                     .header(reqwest::header::USER_AGENT, EOSTAGE_TILE_USER_AGENT)
                     .send()
@@ -844,7 +901,7 @@ fn query_metadata_layer_once(
                 None,
                 Some(is_trusted_wayback_metadata_host),
                 false,
-                METADATA_TIMEOUT_SECS,
+                effective_timeout_secs,
                 "WAYBACK_META",
             )
         };
@@ -856,7 +913,7 @@ fn query_metadata_layer_once(
             None,
             Some(is_trusted_wayback_metadata_host),
             false,
-            METADATA_TIMEOUT_SECS,
+            effective_timeout_secs,
             "WAYBACK_META",
         );
 
@@ -864,7 +921,7 @@ fn query_metadata_layer_once(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if code >= 500 {
-                    if attempt == 2 {
+                    if attempt + 1 >= attempts {
                         return MetadataQueryOutcome::DeadService5xx(format!("HTTP {code}"));
                     }
                     continue;
@@ -876,7 +933,7 @@ fn query_metadata_layer_once(
                     Ok(body) => {
                         if let Some(err_obj) = body.get("error") {
                             let err_code = err_obj["code"].as_i64().unwrap_or(0);
-                            if err_code >= 500 && attempt < 2 {
+                            if err_code >= 500 && attempt + 1 < attempts {
                                 continue;
                             }
                             if err_code >= 500 {
@@ -888,14 +945,14 @@ fn query_metadata_layer_once(
                         return MetadataQueryOutcome::Features(features);
                     }
                     Err(e) => {
-                        if attempt == 2 {
+                        if attempt + 1 >= attempts {
                             return MetadataQueryOutcome::TransientError(e.to_string());
                         }
                     }
                 }
             }
             Err(e) => {
-                if attempt == 2 {
+                if attempt + 1 >= attempts {
                     return MetadataQueryOutcome::TransientError(e.to_string());
                 }
             }
@@ -1555,23 +1612,118 @@ pub struct WaybackReleaseCaptureInfo {
     pub accuracy_m: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WaybackPointInspectResult {
+    pub items: Vec<WaybackReleaseCaptureInfo>,
+    #[serde(default)]
+    pub inspected_count: usize,
+    #[serde(default)]
+    pub total_count: usize,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+fn point_inspect_tokens() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static TOKENS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct PointInspectTokenGuard {
+    request_id: String,
+}
+
+impl Drop for PointInspectTokenGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = point_inspect_tokens().lock() {
+            map.remove(&self.request_id);
+        }
+    }
+}
+
+fn register_point_inspect_token(request_id: &str) -> (Arc<AtomicBool>, PointInspectTokenGuard) {
+    let flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = point_inspect_tokens().lock() {
+        if map.len() >= MAX_POINT_INSPECT_CANCEL_TOKENS {
+            if let Some(evict_key) = map.keys().next().cloned() {
+                if let Some(evict_flag) = map.remove(&evict_key) {
+                    evict_flag.store(true, Ordering::Release);
+                }
+            }
+        }
+        map.insert(request_id.to_owned(), Arc::clone(&flag));
+    }
+    (
+        flag,
+        PointInspectTokenGuard {
+            request_id: request_id.to_owned(),
+        },
+    )
+}
+
+/// Signal an active `inspect_point_dates_bounded` lookup to stop promptly.
+pub fn cancel_point_dates_inspect(request_id: &str) -> bool {
+    let key = request_id.trim();
+    if key.is_empty() {
+        return false;
+    }
+    if let Ok(map) = point_inspect_tokens().lock() {
+        if let Some(flag) = map.get(key) {
+            flag.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
 /// Inspect local imagery capture dates (`SRC_DATE` / `SRC_DATE2`), sensor
 /// description (`NICE_DESC`), resolution (`SRC_RES`), and accuracy (`SRC_ACC`)
-/// at a WGS-84 point `(lon, lat)` across up to 32 Esri Wayback release IDs.
-pub fn inspect_point_dates(
+/// at a WGS-84 point `(lon, lat)` across up to 32 Esri Wayback release IDs,
+/// enforcing an overall wall-clock deadline, short per-request timeout, and
+/// cooperative cancellation so slow networks return partial results cleanly.
+pub fn inspect_point_dates_bounded(
     app_data_dir: &Path,
     lon: f64,
     lat: f64,
     zoom: u8,
     release_ids: &[u32],
-) -> Result<Vec<WaybackReleaseCaptureInfo>, String> {
+    request_id: Option<&str>,
+) -> Result<WaybackPointInspectResult, String> {
     validate_point_inspect_inputs(lon, lat, release_ids)?;
     let deduped = dedup_positive_release_ids(release_ids);
     if deduped.is_empty() {
-        return Ok(Vec::new());
+        return Ok(WaybackPointInspectResult {
+            items: Vec::new(),
+            inspected_count: 0,
+            total_count: 0,
+            partial: false,
+            timed_out: false,
+            cancelled: false,
+        });
     }
+    let trimmed_id = request_id.map(str::trim).filter(|s| !s.is_empty());
+    let (cancel_flag, _guard) = match trimmed_id {
+        Some(id) => {
+            let (flag, guard) = register_point_inspect_token(id);
+            (Some(flag), Some(guard))
+        }
+        None => (None, None),
+    };
     let (versions, _, _) = get_wayback_versions(app_data_dir, false)?;
-    inspect_point_dates_with_versions(app_data_dir, lon, lat, zoom, &deduped, &versions)
+    inspect_point_dates_bounded_with_versions(
+        app_data_dir,
+        lon,
+        lat,
+        zoom,
+        &deduped,
+        &versions,
+        POINT_INSPECT_OVERALL_DEADLINE,
+        POINT_INSPECT_PER_REQ_TIMEOUT_SECS,
+        cancel_flag,
+    )
 }
 
 fn validate_point_inspect_inputs(lon: f64, lat: f64, release_ids: &[u32]) -> Result<(), String> {
@@ -1606,6 +1758,7 @@ fn dedup_positive_release_ids(release_ids: &[u32]) -> Vec<u32> {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn inspect_point_dates_with_versions(
     app_data_dir: &Path,
     lon: f64,
@@ -1614,10 +1767,43 @@ pub(crate) fn inspect_point_dates_with_versions(
     release_ids: &[u32],
     versions: &[WaybackVersion],
 ) -> Result<Vec<WaybackReleaseCaptureInfo>, String> {
+    Ok(inspect_point_dates_bounded_with_versions(
+        app_data_dir,
+        lon,
+        lat,
+        zoom,
+        release_ids,
+        versions,
+        POINT_INSPECT_OVERALL_DEADLINE,
+        POINT_INSPECT_PER_REQ_TIMEOUT_SECS,
+        None,
+    )?
+    .items)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inspect_point_dates_bounded_with_versions(
+    app_data_dir: &Path,
+    lon: f64,
+    lat: f64,
+    zoom: u8,
+    release_ids: &[u32],
+    versions: &[WaybackVersion],
+    overall_deadline: Duration,
+    per_request_timeout_secs: u64,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> Result<WaybackPointInspectResult, String> {
     validate_point_inspect_inputs(lon, lat, release_ids)?;
     let deduped = dedup_positive_release_ids(release_ids);
     if deduped.is_empty() {
-        return Ok(Vec::new());
+        return Ok(WaybackPointInspectResult {
+            items: Vec::new(),
+            inspected_count: 0,
+            total_count: 0,
+            partial: false,
+            timed_out: false,
+            cancelled: false,
+        });
     }
 
     let version_by_id: HashMap<u32, &WaybackVersion> = versions
@@ -1646,14 +1832,25 @@ pub(crate) fn inspect_point_dates_with_versions(
             ));
         }
     }
-    if targets.is_empty() {
-        return Ok(Vec::new());
+    let total_count = targets.len();
+    if total_count == 0 {
+        return Ok(WaybackPointInspectResult {
+            items: Vec::new(),
+            inspected_count: 0,
+            total_count: 0,
+            partial: false,
+            timed_out: false,
+            cancelled: false,
+        });
     }
 
-    let worker_count = targets.len().clamp(1, 4);
+    let deadline = Instant::now() + overall_deadline;
+    let timed_out_flag = Arc::new(AtomicBool::new(false));
+    let cancelled_flag = cancel_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let worker_count = total_count.clamp(1, POINT_INSPECT_MAX_WORKERS);
     let cursor = Arc::new(AtomicUsize::new(0));
     let results: Arc<Mutex<Vec<(usize, WaybackReleaseCaptureInfo)>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(targets.len())));
+        Arc::new(Mutex::new(Vec::with_capacity(total_count)));
     let targets = Arc::new(targets);
     let layers_to_try = Arc::new(layers_to_try);
     let app_dir = app_data_dir.to_path_buf();
@@ -1665,7 +1862,16 @@ pub(crate) fn inspect_point_dates_with_versions(
             let targets = Arc::clone(&targets);
             let layers = Arc::clone(&layers_to_try);
             let dir = app_dir.clone();
+            let timed_out_ref = Arc::clone(&timed_out_flag);
+            let cancel_ref = Arc::clone(&cancelled_flag);
             scope.spawn(move || loop {
+                if cancel_ref.load(Ordering::Acquire) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    timed_out_ref.store(true, Ordering::Release);
+                    break;
+                }
                 let pos = cursor.fetch_add(1, Ordering::AcqRel);
                 if pos >= targets.len() {
                     break;
@@ -1680,19 +1886,60 @@ pub(crate) fn inspect_point_dates_with_versions(
                     resolution_m: None,
                     accuracy_m: None,
                 };
+                let mut aborted = false;
                 if let Ok(valid_url) = validate_metadata_layer_url(meta_url) {
                     let mut matched_features: Vec<Value> = Vec::new();
                     for &layer_id in layers.iter() {
-                        match query_metadata_layer_once(
-                            &dir, &valid_url, layer_id, point_bbox, false,
+                        if cancel_ref.load(Ordering::Acquire) {
+                            aborted = true;
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            timed_out_ref.store(true, Ordering::Release);
+                            aborted = true;
+                            break;
+                        }
+                        match query_metadata_layer_once_with_options(
+                            &dir,
+                            &valid_url,
+                            layer_id,
+                            point_bbox,
+                            false,
+                            per_request_timeout_secs,
+                            1,
+                            Some(deadline),
+                            Some(&cancel_ref),
                         ) {
                             MetadataQueryOutcome::Features(feats) if !feats.is_empty() => {
                                 matched_features = feats;
                                 break;
                             }
                             MetadataQueryOutcome::DeadService5xx(_) => break,
+                            MetadataQueryOutcome::TransientError(ref err)
+                                if err == "WAYBACK_TIMEOUT" =>
+                            {
+                                timed_out_ref.store(true, Ordering::Release);
+                                aborted = true;
+                                break;
+                            }
+                            MetadataQueryOutcome::TransientError(ref err)
+                                if err == "WAYBACK_CANCELLED" =>
+                            {
+                                aborted = true;
+                                break;
+                            }
+                            MetadataQueryOutcome::TransientError(_)
+                                if Instant::now() >= deadline =>
+                            {
+                                timed_out_ref.store(true, Ordering::Release);
+                                aborted = true;
+                                break;
+                            }
                             _ => {}
                         }
+                    }
+                    if aborted {
+                        break;
                     }
                     if let Some(feat) = matched_features.first() {
                         let attrs = &feat["attributes"];
@@ -1736,7 +1983,20 @@ pub(crate) fn inspect_point_dates_with_versions(
         Err(arc) => arc.lock().map(|g| g.clone()).unwrap_or_default(),
     };
     collected.sort_by_key(|(idx, _)| *idx);
-    Ok(collected.into_iter().map(|(_, info)| info).collect())
+    let items: Vec<WaybackReleaseCaptureInfo> =
+        collected.into_iter().map(|(_, info)| info).collect();
+    let inspected_count = items.len();
+    let timed_out = timed_out_flag.load(Ordering::Acquire);
+    let cancelled = cancelled_flag.load(Ordering::Acquire);
+    let partial = inspected_count < total_count && (timed_out || cancelled);
+    Ok(WaybackPointInspectResult {
+        items,
+        inspected_count,
+        total_count,
+        partial,
+        timed_out,
+        cancelled,
+    })
 }
 
 #[cfg(test)]
@@ -2160,5 +2420,317 @@ mod tests {
         assert_eq!(val["capture_date"], "2024-05-15");
         assert_eq!(val["capture_date_end"], "2024-05-17");
         assert_eq!(val["source_desc"], "Maxar Vivid");
+    }
+
+    #[test]
+    fn inspect_point_dates_bounded_times_out_and_returns_partial_results() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wb_inspect_timeout_{}_{}",
+            std::process::id(),
+            SCAN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow mock wayback");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
+        listener.set_nonblocking(true).expect("nonblocking");
+        let srv = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_ref.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let stop_inner = Arc::clone(&stop_ref);
+                        handles.push(std::thread::spawn(move || {
+                            let mut buf = [0u8; 2048];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            let req_line = String::from_utf8_lossy(&buf[..n])
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .to_owned();
+                            if req_line.contains("/slow_") {
+                                for _ in 0..30 {
+                                    if stop_inner.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                            }
+                            let body = json!({
+                                "features": [{
+                                    "attributes": {
+                                        "OBJECTID": 1,
+                                        "SRC_DATE": 1715731200000_i64,
+                                        "NICE_DESC": "Fast Sensor"
+                                    }
+                                }]
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let versions: Vec<WaybackVersion> = (1..=12u32)
+            .map(|id| WaybackVersion {
+                release_num: id.to_string(),
+                release_date: format!("2025-01-{id:02}"),
+                label: format!("WB {id}"),
+                item_url: String::new(),
+                metadata_layer_url: if id <= 2 {
+                    format!("http://{addr}/fast_{id}/MapServer")
+                } else {
+                    format!("http://{addr}/slow_{id}/MapServer")
+                },
+                layer_identifier: format!("WB_{id}"),
+                tile_url_template: String::new(),
+            })
+            .collect();
+        let release_ids: Vec<u32> = (1..=12u32).collect();
+
+        let started = Instant::now();
+        let res = inspect_point_dates_bounded_with_versions(
+            &tmp_dir,
+            114.3,
+            30.5,
+            16,
+            &release_ids,
+            &versions,
+            Duration::from_millis(350),
+            1,
+            None,
+        )
+        .expect("bounded inspect must return cleanly on timeout");
+        let elapsed = started.elapsed();
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "bounded inspect must stop promptly after deadline, took {elapsed:?}"
+        );
+        assert!(res.timed_out, "expected timed_out=true");
+        assert!(res.partial, "expected partial=true");
+        assert_eq!(res.total_count, 12);
+        assert!(
+            res.inspected_count < res.total_count,
+            "expected partial inspected_count < total_count, got {}/{}",
+            res.inspected_count,
+            res.total_count
+        );
+        assert!(
+            res.items
+                .iter()
+                .any(|item| item.capture_date.as_deref() == Some("2024-05-15")),
+            "fast entries collected before deadline must be preserved"
+        );
+    }
+
+    #[test]
+    fn inspect_point_dates_bounded_honors_cancel_flag_promptly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wb_inspect_cancel_{}_{}",
+            std::process::id(),
+            SCAN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let versions = vec![WaybackVersion {
+            release_num: "100".to_owned(),
+            release_date: "2026-01-01".to_owned(),
+            label: "WB 100".to_owned(),
+            item_url: String::new(),
+            metadata_layer_url: "https://metadata.maptiles.arcgis.com/arcgis/rest/services/World_Imagery_Metadata_2026_r01/MapServer".to_owned(),
+            layer_identifier: "WB_100".to_owned(),
+            tile_url_template: String::new(),
+        }];
+
+        let (token, _guard) = register_point_inspect_token("req-cancel-test");
+        assert!(cancel_point_dates_inspect("req-cancel-test"));
+        assert!(token.load(Ordering::Acquire));
+
+        let started = Instant::now();
+        let res = inspect_point_dates_bounded_with_versions(
+            &tmp_dir,
+            114.3,
+            30.5,
+            16,
+            &[100],
+            &versions,
+            Duration::from_secs(10),
+            5,
+            Some(token),
+        )
+        .expect("cancelled inspect must succeed cleanly");
+        let elapsed = started.elapsed();
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert!(elapsed < Duration::from_millis(500));
+        assert!(res.cancelled);
+        assert!(res.partial);
+        assert_eq!(res.inspected_count, 0);
+        assert_eq!(res.total_count, 1);
+    }
+
+    #[test]
+    fn inspect_point_dates_breaks_on_json_5xx_and_flags_deadline_straddle() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wb_inspect_p2b_{}_{}",
+            std::process::id(),
+            SCAN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let hits_5xx = Arc::new(AtomicUsize::new(0));
+        let hits_5xx_srv = Arc::clone(&hits_5xx);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind p2b mock");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
+        listener.set_nonblocking(true).expect("nonblocking");
+        let srv = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_ref.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let hits_inner = Arc::clone(&hits_5xx_srv);
+                        handles.push(std::thread::spawn(move || {
+                            let mut buf = [0u8; 2048];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            let req_line = String::from_utf8_lossy(&buf[..n])
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .to_owned();
+                            if req_line.contains("/json503/") {
+                                hits_inner.fetch_add(1, Ordering::AcqRel);
+                                let body = json!({
+                                    "error": { "code": 503, "message": "Service unavailable" }
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = s.write_all(resp.as_bytes());
+                            } else {
+                                std::thread::sleep(Duration::from_millis(260));
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{truncated",
+                                );
+                            }
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        // 1) ArcGIS HTTP-200 JSON 503 must return DeadService5xx and stop layer cascade on attempt 1.
+        let base_url = Url::parse(&format!("http://{addr}/json503/MapServer")).expect("url");
+        let outcome = query_metadata_layer_once_with_options(
+            &tmp_dir,
+            &base_url,
+            3,
+            [114.0, 30.0, 114.01, 30.01],
+            false,
+            2,
+            1,
+            None,
+            None,
+        );
+        assert!(
+            matches!(outcome, MetadataQueryOutcome::DeadService5xx(_)),
+            "expected DeadService5xx on HTTP-200 JSON 503 with max_attempts=1"
+        );
+        let dead_versions = vec![WaybackVersion {
+            release_num: "777".to_owned(),
+            release_date: "2026-01-01".to_owned(),
+            label: "WB 777".to_owned(),
+            item_url: String::new(),
+            metadata_layer_url: format!("http://{addr}/json503/MapServer"),
+            layer_identifier: "WB_777".to_owned(),
+            tile_url_template: String::new(),
+        }];
+        let before = hits_5xx.load(Ordering::Acquire);
+        let _ = inspect_point_dates_bounded_with_versions(
+            &tmp_dir,
+            114.3,
+            30.5,
+            16,
+            &[777],
+            &dead_versions,
+            Duration::from_secs(5),
+            2,
+            None,
+        )
+        .expect("dead service inspect");
+        assert_eq!(
+            hits_5xx.load(Ordering::Acquire) - before,
+            1,
+            "JSON 503 with max_attempts=1 must break out of the fallback layer cascade after 1 call"
+        );
+
+        // 2) Deadline-straddling slow request on final layer must flag timed_out=true and omit false capture_date: None entry.
+        let slow_versions = vec![WaybackVersion {
+            release_num: "888".to_owned(),
+            release_date: "2026-02-01".to_owned(),
+            label: "WB 888".to_owned(),
+            item_url: String::new(),
+            metadata_layer_url: format!("http://{addr}/straddle/MapServer"),
+            layer_identifier: "WB_888".to_owned(),
+            tile_url_template: String::new(),
+        }];
+        let res = inspect_point_dates_bounded_with_versions(
+            &tmp_dir,
+            114.3,
+            30.5,
+            10,
+            &[888],
+            &slow_versions,
+            Duration::from_millis(120),
+            1,
+            None,
+        )
+        .expect("straddle inspect");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert!(
+            res.timed_out,
+            "deadline-straddling error must set timed_out=true"
+        );
+        assert_eq!(
+            res.items.len(),
+            0,
+            "deadline-straddling failure must not emit false capture_date: None row"
+        );
     }
 }

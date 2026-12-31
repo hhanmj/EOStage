@@ -1,6 +1,11 @@
 import { t } from "../i18n/index.ts";
-import { inspectWaybackPointDatesBridge, queryOpenGeodata } from "./bridge.ts";
+import {
+  cancelWaybackPointDatesBridge,
+  inspectWaybackPointDatesDetailedBridge,
+  queryOpenGeodata,
+} from "./bridge.ts";
 import type {
+  WaybackPointInspectResponse,
   WaybackProbeZoomResult,
   WaybackReleaseCaptureInfo,
   WaybackScanStatusResponse,
@@ -79,7 +84,19 @@ export async function inspectWaybackPointDates(params: {
   lat: number;
   zoom: number;
   releaseIds: readonly number[];
+  requestId?: string | null;
 }): Promise<WaybackReleaseCaptureInfo[]> {
+  const res = await inspectWaybackPointDatesWithMeta(params);
+  return res.items;
+}
+
+export async function inspectWaybackPointDatesWithMeta(params: {
+  lon: number;
+  lat: number;
+  zoom: number;
+  releaseIds: readonly number[];
+  requestId?: string | null;
+}): Promise<WaybackPointInspectResponse> {
   const cleanIds = Array.from(
     new Set(
       params.releaseIds
@@ -93,17 +110,38 @@ export async function inspectWaybackPointDates(params: {
     !Number.isFinite(params.zoom) ||
     cleanIds.length === 0
   ) {
-    return [];
+    return {
+      items: [],
+      inspected_count: 0,
+      total_count: 0,
+      partial: false,
+      timed_out: false,
+      cancelled: false,
+    };
   }
   const zoom = Math.min(20, Math.max(1, Math.round(params.zoom)));
   try {
-    return await inspectWaybackPointDatesBridge({
+    return await inspectWaybackPointDatesDetailedBridge({
       lon: params.lon,
       lat: params.lat,
       zoom,
       release_ids: cleanIds,
+      request_id: params.requestId ?? null,
     });
   } catch {
-    return [];
+    return {
+      items: [],
+      inspected_count: 0,
+      total_count: cleanIds.length,
+      partial: false,
+      timed_out: false,
+      cancelled: false,
+    };
   }
+}
+
+export async function cancelWaybackPointDates(requestId: string): Promise<void> {
+  const clean = String(requestId ?? "").trim();
+  if (!clean) return;
+  await cancelWaybackPointDatesBridge(clean).catch(() => {});
 }
