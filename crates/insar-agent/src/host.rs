@@ -249,6 +249,7 @@ pub trait UnifiedApplication: Send {
                 | "remote_compute_submit_slurm"
                 | "remote_compute_cancel_slurm"
                 | "remote_compute_pullback_results"
+                | "open_science_materialize"
         ) {
             let _ = cancel_flag;
             self.application_call_extension_tool_for_session(tool_id, input, session_id, run_id)

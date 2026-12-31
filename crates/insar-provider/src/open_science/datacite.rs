@@ -3,8 +3,9 @@ use serde_json::Value;
 use url::Url;
 
 use super::models::{
-    bboxes_intersect, escape_lucene_query, merge_bbox, NormalizedSearchRequest,
-    OpenScienceClientConfig, OpenScienceDatasetHit, OpenScienceError, OpenScienceSource,
+    bboxes_intersect, canonicalize_resource_format, escape_lucene_query, merge_bbox,
+    NormalizedSearchRequest, OpenScienceClientConfig, OpenScienceDatasetHit, OpenScienceError,
+    OpenScienceSource,
 };
 use super::repo_files::{
     build_http_client, normalize_doi, read_bounded_json, route_doi_to_source, strip_html_tags,
@@ -24,12 +25,29 @@ pub(crate) fn search_datacite_outcome(
     request: &NormalizedSearchRequest,
     config: &OpenScienceClientConfig,
 ) -> Result<SourceSearchOutcome, OpenScienceError> {
+    if !request.resource_formats.is_empty()
+        && request.query.is_empty()
+        && request.bbox.is_none()
+        && request.year_from.is_none()
+        && request.year_to.is_none()
+        && request.license.is_none()
+    {
+        return Ok(SourceSearchOutcome {
+            hits: Vec::new(),
+            total_available: Some(0),
+            warning: Some(
+                "source 'datacite' skipped: DataCite requires a text query or spatial/year/license filter alongside resource_formats"
+                    .to_owned(),
+            ),
+        });
+    }
+
     let base = validate_api_base_url(&config.datacite_base_url, config.allow_loopback_base_urls)?;
     let base_trimmed = base.as_str().trim_end_matches('/');
     let composed_query = build_datacite_query(request);
     let client = build_http_client(config)?;
     let target_count = request.page_size as usize;
-    let max_pages = if request.bbox.is_some() {
+    let max_pages = if request.bbox.is_some() || !request.resource_formats.is_empty() {
         MAX_BBOX_SCAN_PAGES
     } else {
         1
@@ -70,6 +88,10 @@ pub(crate) fn search_datacite_outcome(
         }
 
         for item in payload.data {
+            let formats_match = item_matches_resource_formats(&item.attributes.formats, request);
+            if !formats_match {
+                continue;
+            }
             let hit = map_datacite_item(item);
             if matches_request_filters(&hit, request) {
                 hits.push(hit);
@@ -152,6 +174,23 @@ fn build_datacite_query(request: &NormalizedSearchRequest) -> String {
         }
     }
     clauses.join(" AND ")
+}
+
+fn item_matches_resource_formats(
+    raw_formats: &[String],
+    request: &NormalizedSearchRequest,
+) -> bool {
+    if request.resource_formats.is_empty() {
+        return true;
+    }
+    raw_formats.iter().any(|fmt| {
+        canonicalize_resource_format(Some(fmt), Some(fmt), Some(fmt)).is_some_and(|canonical| {
+            request
+                .resource_formats
+                .iter()
+                .any(|req_f| req_f.eq_ignore_ascii_case(canonical))
+        })
+    })
 }
 
 fn matches_request_filters(hit: &OpenScienceDatasetHit, request: &NormalizedSearchRequest) -> bool {
@@ -483,6 +522,8 @@ pub(crate) struct DataCiteAttributes {
     subjects: Vec<DataCiteSubject>,
     #[serde(default)]
     geo_locations: Vec<DataCiteGeoLocation>,
+    #[serde(default)]
+    formats: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -901,5 +942,67 @@ mod tests {
         assert!(outcome2.hits.is_empty());
         assert_eq!(outcome2.total_available, Some(5));
         assert!(outcome2.warning.is_some());
+    }
+
+    #[test]
+    fn datacite_filters_by_resource_formats_and_skips_empty_query_format_only_search() {
+        use super::super::tests::{http_json_response, serve_sequence};
+
+        // 1. Format-only empty-query search skips cleanly without issuing network call
+        let format_only = OpenScienceSearchRequest {
+            resource_formats: Some(vec!["PARQUET".to_owned()]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalize format-only");
+        let skipped = search_datacite_outcome(&format_only, &OpenScienceClientConfig::default())
+            .expect("skip cleanly");
+        assert!(skipped.hits.is_empty());
+        assert_eq!(skipped.total_available, Some(0));
+        assert!(skipped
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("skipped")));
+
+        // 2. Keyword + format filters strictly against attributes.formats
+        let body = r#"{
+            "data": [
+                {
+                    "id": "10.5281/zenodo.7001",
+                    "attributes": {
+                        "doi": "10.5281/zenodo.7001",
+                        "titles": [{"title": "PDF Preprint Only"}],
+                        "formats": ["application/pdf"]
+                    }
+                },
+                {
+                    "id": "10.5281/zenodo.7002",
+                    "attributes": {
+                        "doi": "10.5281/zenodo.7002",
+                        "titles": [{"title": "GeoParquet Deformation Table"}],
+                        "formats": ["application/vnd.apache.parquet"]
+                    }
+                }
+            ],
+            "meta": {"total": 2}
+        }"#;
+        let (addr, handle) = serve_sequence(vec![http_json_response(body)]);
+        let config = OpenScienceClientConfig {
+            datacite_base_url: format!("http://{addr}"),
+            proxy_policy: insar_core::ProxyPolicy::Direct,
+            allow_loopback_base_urls: true,
+            ..Default::default()
+        };
+        let req = OpenScienceSearchRequest {
+            query: "deformation".to_owned(),
+            resource_formats: Some(vec!["PARQUET".to_owned()]),
+            ..Default::default()
+        }
+        .normalized()
+        .expect("normalize");
+        let outcome = search_datacite_outcome(&req, &config).expect("format filtered");
+        handle.join().expect("server");
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.hits[0].doi.as_deref(), Some("10.5281/zenodo.7002"));
     }
 }

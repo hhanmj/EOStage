@@ -31,7 +31,8 @@
         "negative_capability_routing",
         "volume_estimation_guardrails",
         "upstream_outage_attribution",
-        "fact_verification_citation"
+        "fact_verification_citation",
+        "scientific_physical_invariants"
       ]
     },
     "prompt": {

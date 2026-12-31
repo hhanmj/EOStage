@@ -8,15 +8,29 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 use serde::{Deserialize, Serialize};
 
-use crate::compute_target::{shell_single_quote as q, validate_abs_posix_path as vpath};
-use crate::insar_engine_adapter::{
-    finalize_mintpy_bridge, finalize_plan, finalize_preflight, parse_params, probe_bins,
-    probe_python_pkg, render_post_qc_script_with_nisar_qc, render_sbatch_preamble,
-    AdapterError as Err, AdapterPreflightReport as Pre, GeneratedEnginePlan as Plan,
-    GeneratedScriptFile, InsarEngineAdapter, InsarRemoteEngineKind as Kind,
-    InsarStackJobSpec as Spec, MintpyBridgeOutput as Bridge, SubmittedJobHandle as Hdl,
+use crate::compute_target::{
+    shell_single_quote as q, validate_abs_posix_path as vpath, ComputeTargetKind, LocalWsl2Target,
+    NetworkPolicy,
 };
-use crate::remote_transport::RemoteTransportExecutor as Tx;
+use crate::insar_engine_adapter::{
+    compute_engine_plan_digest, finalize_mintpy_bridge, finalize_plan, finalize_preflight,
+    parse_params, posix_dirname, probe_bins, probe_python_pkg, render_post_qc_script_with_nisar_qc,
+    render_sbatch_preamble, verify_engine_plan_digest, AdapterError as Err,
+    AdapterPreflightReport as Pre, GeneratedEnginePlan as Plan, GeneratedScriptFile,
+    InsarEngineAdapter, InsarRemoteEngineKind as Kind, InsarStackJobSpec as Spec,
+    MintpyBridgeOutput as Bridge, SubmittedJobHandle as Hdl, PREFLIGHT_TIMEOUT,
+};
+use crate::remote_transport::{
+    AllowedRemoteCommand as Cmd, RemoteTransportExecutor as Tx, TransportError,
+};
+use crate::wsl2_target::{
+    build_bwrap_sandbox_argv, paths_overlap as wsl2_paths_overlap, validate_bwrap_zone_r_source,
+    validate_ext4_dir_path, BwrapSandboxSpec, BwrapZoneRMount, DEFAULT_WSL2_USER,
+};
+
+pub const WSL2_SANDBOX_ENFORCEMENT_BWRAP: &str = "bwrap_ro_enforced";
+pub const WSL2_SANDBOX_ENFORCEMENT_UNCONFINED: &str = "wsl2_unconfined_warning";
+pub const WSL2_SANDBOX_UNAVAILABLE_CODE: &str = "WSL2_SANDBOX_UNAVAILABLE";
 
 pub const EARTHSCOPE_IONO_UNCERTAINTY_THRESHOLD_RAD: f64 = 1.5;
 const COMPASS_MINTPY_BLOCK: &str = "COMPASS s1_cslc.py produces L2 coregistered CSLC stacks \
@@ -106,6 +120,8 @@ pub struct Isce3Params {
     pub gpu_enabled: Option<bool>,
     pub ionosphere_method: Option<String>,
     pub conda_env_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esd_enabled: Option<bool>,
 }
 
 impl Isce3Params {
@@ -281,6 +297,10 @@ impl Isce3Adapter {
             }
             Isce3WorkflowKind::CompassS1Cslc => {
                 let pol_mode_q = yaml_quote(p.compass_pol_mode()?);
+                let esd_block = match p.esd_enabled {
+                    Some(enabled) => format!("      esd_correction:\n        enabled: {enabled}\n"),
+                    None => String::new(),
+                };
                 Ok(format!(
                     "runconfig:\n  name: compass_s1_cslc_runconfig\n  groups:\n\
                      \x20   pge_name_group:\n      pge_name: CSLC_S1_PGE\n\
@@ -289,7 +309,7 @@ impl Isce3Adapter {
                      \x20   dynamic_ancillary_file_group:\n      dem_file: {dem_q}\n\
                      \x20   static_ancillary_file_group: {{}}\n\
                      \x20   product_path_group:\n      product_path: {out_q}\n      scratch_path: {scratch_q}\n      sas_output_file: \"__EOSTAGE_SAS_OUT__\"\n\
-                     \x20   processing:\n      polarization: {pol_mode_q}\n\
+                     \x20   processing:\n      polarization: {pol_mode_q}\n{esd_block}\
                      \x20   worker:\n      internet_access: false\n      gpu_enabled: {gpu}\n"
                 ))
             }
@@ -385,6 +405,14 @@ impl InsarEngineAdapter for Isce3Adapter {
                 }
             }
         }
+        if tx.target_kind() == ComputeTargetKind::LocalWsl2 {
+            probe_bins(tx, c, &["bwrap"], &mut det)?;
+            if !det.contains_key("bwrap") {
+                blk.push(format!(
+                    "{WSL2_SANDBOX_UNAVAILABLE_CODE}: bubblewrap (bwrap) not found in LocalWsl2 PATH"
+                ));
+            }
+        }
         let want_gpu = (s.gpus > 0 || p.gpu_enabled == Some(true)) && p.gpu_enabled != Some(false);
         let mut rep = finalize_preflight(s, tx, c, want_gpu, (ver, det, w, blk))?;
         if want_gpu && !rep.gpu_available {
@@ -426,8 +454,18 @@ impl InsarEngineAdapter for Isce3Adapter {
             Isce3WorkflowKind::CompassS1Cslc => ("compass_cslc_runconfig.yaml", "s1_cslc.py"),
         };
         let (iono_on, spec_div) = p.iono_schema();
+        let esd_tag = match (p.workflow, p.esd_enabled) {
+            (Isce3WorkflowKind::CompassS1Cslc, Some(enabled)) => format!(" esd={enabled}"),
+            _ => String::new(),
+        };
+        if p.workflow == Isce3WorkflowKind::NisarInsar && p.esd_enabled == Some(true) {
+            warnings.push(
+                "esd_enabled applies only to Sentinel-1 COMPASS workflows and is ignored for NISAR L1 RSLC."
+                    .into(),
+            );
+        }
         let mut guardrails = vec![format!(
-            "ISCE3 {runner} freq={} pols={:?} iono={iono_on}/{spec_div} gpu={use_gpu}",
+            "ISCE3 {runner} freq={} pols={:?} iono={iono_on}/{spec_div} gpu={use_gpu}{esd_tag}",
             p.freq(),
             p.pols()
         )];
@@ -587,6 +625,373 @@ impl InsarEngineAdapter for Isce3Adapter {
             ));
         }
         Ok(br)
+    }
+}
+
+/// Strips inert `#SBATCH` directive lines from a generated batch script while
+/// preserving the `#!/usr/bin/env bash` shebang and all executable commands.
+pub fn strip_sbatch_directives(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    for line in script.lines() {
+        if line.trim_start().starts_with("#SBATCH") {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn rewrite_exit_sentinel_for_local_wsl2(script: &str) -> String {
+    let start_marker = "eostage_write_exit_sentinel() {";
+    let end_marker = "\ntrap eostage_write_exit_sentinel EXIT";
+    let local_trap = "eostage_write_exit_sentinel() {\n  local rc=$?\n  printf '{\"job_id\":\"%s\",\"target_kind\":\"local_wsl2\",\"exit_code\":%d}\\n' \"$EOSTAGE_RUN_ID\" \"$rc\" > \"${EOSTAGE_LOGS_DIR}/local_${EOSTAGE_RUN_ID}.exit_status.json\"\n}";
+    if let Some(start) = script.find(start_marker) {
+        if let Some(rel_end) = script[start..].find(end_marker) {
+            let mut out = String::with_capacity(script.len());
+            out.push_str(&script[..start]);
+            out.push_str(local_trap);
+            out.push_str(&script[start + rel_end..]);
+            return out;
+        }
+    }
+    script.to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalWsl2ExitStatus {
+    pub job_id: String,
+    pub target_kind: String,
+    pub exit_code: i32,
+}
+
+pub fn parse_local_wsl2_exit_status(raw: &str) -> Res<LocalWsl2ExitStatus> {
+    let parsed: LocalWsl2ExitStatus =
+        serde_json::from_str(raw.trim()).map_err(|e| Err::Serde(e.to_string()))?;
+    if parsed.target_kind != "local_wsl2" || parsed.job_id.trim().is_empty() {
+        return Err(Err::InvalidSpec(
+            "invalid LocalWsl2 exit_status sentinel payload".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalWsl2Isce3Plan {
+    pub engine_plan: Plan,
+    pub distro_name: String,
+    pub linux_user: String,
+    pub sandbox_enforcement: String,
+    pub bwrap_argv: Vec<String>,
+    pub wsl_exec_argv: Vec<String>,
+    pub exit_status_posix_path: String,
+    pub pgid_posix_path: String,
+    pub zone_r_mounts: Vec<BwrapZoneRMount>,
+    pub gpu_enabled: bool,
+}
+
+fn posix_under_root(path: &str, root: &str) -> bool {
+    let norm_root = root.trim_end_matches('/');
+    let norm_path = path.trim_end_matches('/');
+    !norm_root.is_empty()
+        && (norm_path == norm_root
+            || norm_path
+                .strip_prefix(norm_root)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
+impl Isce3Adapter {
+    /// Generates a Dockerless `LocalWsl2` execution plan reusing `Isce3Adapter`'s
+    /// canonical YAML runconfig, `eostage_post_qc.py`, `compute_engine_plan_digest`,
+    /// and `MintpyBridgeOutput` contract while stripping `#SBATCH` directives and
+    /// wrapping execution inside `bwrap` (`--unshare-net` + kernel-enforced Zone-R RO).
+    pub fn plan_for_wsl2(
+        &self,
+        host_spec: &Spec,
+        target: &LocalWsl2Target,
+        pre: &Pre,
+    ) -> Res<LocalWsl2Isce3Plan> {
+        if host_spec.engine != Kind::Isce3CompassNisar {
+            return Err(Err::InvalidSpec("adapter engine mismatch".into()));
+        }
+        host_spec.validate_common()?;
+        target
+            .validate()
+            .map_err(|e| Err::SecurityRejected(e.to_string()))?;
+        if target.network_policy != NetworkPolicy::Deny {
+            return Err(Err::SecurityRejected(
+                "LocalWsl2 ISCE3 execution requires NetworkPolicy::Deny (--unshare-net)".into(),
+            ));
+        }
+        if !pre.passed {
+            return Err(Err::PreflightBlocked(pre.blockers.clone()));
+        }
+
+        let norm_zw = host_spec.zone_w_run_dir.trim_end_matches('/');
+        validate_ext4_dir_path(norm_zw, "zone_w_run_dir")
+            .map_err(|e| Err::SecurityRejected(e.to_string()))?;
+        if !posix_under_root(norm_zw, &target.work_root_posix) {
+            return Err(Err::SecurityRejected(format!(
+                "zone_w_run_dir '{}' must reside beneath LocalWsl2 work_root_posix '{}'",
+                host_spec.zone_w_run_dir, target.work_root_posix
+            )));
+        }
+
+        let p = Isce3Params::from_spec(host_spec)?;
+        let conda_env_dir = p
+            .conda_env_dir
+            .clone()
+            .unwrap_or_else(|| target.conda_env_dir.clone());
+        validate_ext4_dir_path(&conda_env_dir, "conda_env_dir")
+            .map_err(|e| Err::SecurityRejected(e.to_string()))?;
+        if wsl2_paths_overlap(&conda_env_dir, norm_zw) {
+            return Err(Err::SecurityRejected(format!(
+                "conda_env_dir '{conda_env_dir}' must not overlap zone_w_run_dir '{norm_zw}'"
+            )));
+        }
+
+        let mut zone_r_mounts = vec![BwrapZoneRMount {
+            mount_id: "slc".to_owned(),
+            host_wsl_path: host_spec.zone_r_slc_dir.trim_end_matches('/').to_owned(),
+        }];
+
+        let dem_trimmed = host_spec.zone_r_dem_path.trim_end_matches('/');
+        let dem_file_name = dem_trimmed
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Err::InvalidSpec("zone_r_dem_path missing filename".into()))?;
+        let sandbox_dem_path = if let Some(dem_parent) = posix_dirname(dem_trimmed) {
+            if validate_bwrap_zone_r_source(dem_parent).is_ok()
+                && !wsl2_paths_overlap(dem_parent, norm_zw)
+                && !wsl2_paths_overlap(dem_parent, &conda_env_dir)
+            {
+                zone_r_mounts.push(BwrapZoneRMount {
+                    mount_id: "dem".to_owned(),
+                    host_wsl_path: dem_parent.to_owned(),
+                });
+                format!("/zone_r/dem/{dem_file_name}")
+            } else {
+                zone_r_mounts.push(BwrapZoneRMount {
+                    mount_id: "dem_file".to_owned(),
+                    host_wsl_path: dem_trimmed.to_owned(),
+                });
+                "/zone_r/dem_file".to_owned()
+            }
+        } else {
+            return Err(Err::InvalidSpec("invalid zone_r_dem_path".into()));
+        };
+
+        let sandbox_aux_dir = host_spec.zone_r_aux_dir.as_deref().map(|aux| {
+            zone_r_mounts.push(BwrapZoneRMount {
+                mount_id: "aux".to_owned(),
+                host_wsl_path: aux.trim_end_matches('/').to_owned(),
+            });
+            "/zone_r/aux".to_owned()
+        });
+        let sandbox_orbit_dir = host_spec.zone_r_orbit_dir.as_deref().map(|orb| {
+            zone_r_mounts.push(BwrapZoneRMount {
+                mount_id: "orbit".to_owned(),
+                host_wsl_path: orb.trim_end_matches('/').to_owned(),
+            });
+            "/zone_r/orbit".to_owned()
+        });
+
+        let mut sandbox_spec = host_spec.clone();
+        sandbox_spec.zone_r_slc_dir = "/zone_r/slc".to_owned();
+        sandbox_spec.zone_r_dem_path = sandbox_dem_path;
+        sandbox_spec.zone_r_aux_dir = sandbox_aux_dir;
+        sandbox_spec.zone_r_orbit_dir = sandbox_orbit_dir;
+        sandbox_spec.zone_w_run_dir = "/zone_w".to_owned();
+        if p.conda_env_dir.is_none() {
+            let mut params_obj = match sandbox_spec.engine_params {
+                serde_json::Value::Object(map) => map,
+                serde_json::Value::Null => serde_json::Map::new(),
+                other => {
+                    return Err(Err::InvalidEngineParams(format!(
+                        "expected object engine_params, got {other}"
+                    )));
+                }
+            };
+            params_obj.insert(
+                "conda_env_dir".to_owned(),
+                serde_json::Value::String(conda_env_dir.clone()),
+            );
+            sandbox_spec.engine_params = serde_json::Value::Object(params_obj);
+        }
+
+        let mut effective_pre = pre.clone();
+        if !target.gpu_enabled {
+            effective_pre.gpu_available = false;
+        }
+        let want_gpu =
+            (host_spec.gpus > 0 || p.gpu_enabled == Some(true)) && p.gpu_enabled != Some(false);
+        let use_gpu = want_gpu && effective_pre.gpu_available && target.gpu_enabled;
+
+        let raw_plan = self.plan_and_generate_scripts(&sandbox_spec, &effective_pre)?;
+        let entry_host_path = format!("{norm_zw}/scripts/eostage_isce3.sh");
+        let mut host_files = Vec::with_capacity(raw_plan.files_to_upload.len());
+        for f in raw_plan.files_to_upload {
+            let rel_name = f
+                .remote_abs_path
+                .strip_prefix("/zone_w/scripts/")
+                .ok_or_else(|| {
+                    Err::SecurityRejected(format!(
+                        "unexpected sandbox script path '{}'",
+                        f.remote_abs_path
+                    ))
+                })?;
+            if f.remote_abs_path == raw_plan.entry_sbatch_path {
+                let stripped = strip_sbatch_directives(&f.content);
+                let local_script = rewrite_exit_sentinel_for_local_wsl2(&stripped);
+                host_files.push(GeneratedScriptFile::new(
+                    entry_host_path.clone(),
+                    local_script,
+                    0o750,
+                ));
+            } else {
+                host_files.push(GeneratedScriptFile::new(
+                    format!("{norm_zw}/scripts/{rel_name}"),
+                    f.content,
+                    f.posix_mode,
+                ));
+            }
+        }
+
+        let bwrap_argv = build_bwrap_sandbox_argv(&BwrapSandboxSpec {
+            zone_r_mounts: zone_r_mounts.clone(),
+            zone_w_ext4_path: norm_zw.to_owned(),
+            conda_env_dir,
+            work_subdir_rel: "work".to_owned(),
+            gpu_enabled: use_gpu,
+            network_policy: NetworkPolicy::Deny,
+            workspace_scratch_dir: Some("/zone_w/work".to_owned()),
+            outputs_dir: Some("/zone_w/outputs".to_owned()),
+            mounts_json: None,
+            extra_env: BTreeMap::new(),
+            command_argv: vec![
+                "/bin/bash".to_owned(),
+                "/zone_w/scripts/eostage_isce3.sh".to_owned(),
+            ],
+        })
+        .map_err(|e| Err::SecurityRejected(e.to_string()))?;
+
+        let mut wsl_exec_argv = vec![
+            "-d".to_owned(),
+            target.distro_name.clone(),
+            "-u".to_owned(),
+            DEFAULT_WSL2_USER.to_owned(),
+            "--exec".to_owned(),
+        ];
+        wsl_exec_argv.extend(bwrap_argv.iter().cloned());
+
+        let plan_digest_sha256 =
+            compute_engine_plan_digest(host_spec, &entry_host_path, &host_files)?;
+        let mut guardrails = raw_plan.empirical_guardrails_applied;
+        guardrails.push(format!(
+            "LocalWsl2 bwrap sandbox: {WSL2_SANDBOX_ENFORCEMENT_BWRAP} (--unshare-net, Zone-R RO)"
+        ));
+
+        let engine_plan = Plan {
+            engine: Kind::Isce3CompassNisar,
+            plan_digest_sha256,
+            entry_sbatch_path: entry_host_path,
+            files_to_upload: host_files,
+            slurm_submit_argv: wsl_exec_argv.clone(),
+            stage_chain_count: raw_plan.stage_chain_count,
+            estimated_disk_gb: raw_plan.estimated_disk_gb,
+            empirical_guardrails_applied: guardrails,
+            warnings: raw_plan.warnings,
+        };
+
+        Ok(LocalWsl2Isce3Plan {
+            engine_plan,
+            distro_name: target.distro_name.clone(),
+            linux_user: DEFAULT_WSL2_USER.to_owned(),
+            sandbox_enforcement: WSL2_SANDBOX_ENFORCEMENT_BWRAP.to_owned(),
+            bwrap_argv,
+            wsl_exec_argv,
+            exit_status_posix_path: format!(
+                "{norm_zw}/logs/local_{}.exit_status.json",
+                host_spec.run_id
+            ),
+            pgid_posix_path: format!("{norm_zw}/logs/local_{}.pgid", host_spec.run_id),
+            zone_r_mounts,
+            gpu_enabled: use_gpu,
+        })
+    }
+}
+
+/// Thin `LocalWsl2` execution runner that stages verified `Isce3Adapter` plans
+/// over `Wsl2LocalTransport` (or `MockWsl2Transport`) without SLURM `sbatch`/`squeue`
+/// and reuses `PullbackValidator` + `MintpyBridgeOutput`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalWsl2ExecutionRunner;
+
+impl LocalWsl2ExecutionRunner {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn stage_plan(
+        &self,
+        host_spec: &Spec,
+        wsl2_plan: &LocalWsl2Isce3Plan,
+        tx: &dyn Tx,
+        cancel: &Flag,
+    ) -> Res<()> {
+        if tx.target_kind() != ComputeTargetKind::LocalWsl2 {
+            return Err(Err::InvalidSpec(format!(
+                "LocalWsl2ExecutionRunner requires LocalWsl2 transport, got {:?}",
+                tx.target_kind()
+            )));
+        }
+        verify_engine_plan_digest(host_spec, &wsl2_plan.engine_plan)?;
+        tx.ensure_connected(cancel)?;
+
+        let zw = host_spec.zone_w_run_dir.trim_end_matches('/');
+        let mut argv: Vec<String> = ["mkdir", "-p", "--"].map(str::to_owned).into();
+        argv.extend(["scripts", "logs", "work", "outputs", "qc"].map(|d| format!("{zw}/{d}")));
+        let mk = tx.exec_allowlisted(Cmd::PrepareZoneWRunDir, &argv, PREFLIGHT_TIMEOUT, cancel)?;
+        if mk.exit_code != 0 {
+            return Err(TransportError::CommandFailed {
+                exit_code: mk.exit_code,
+                stderr: mk.stderr,
+            }
+            .into());
+        }
+
+        for f in &wsl2_plan.engine_plan.files_to_upload {
+            let actual =
+                tx.upload_text_file(&f.remote_abs_path, &f.content, f.posix_mode, cancel)?;
+            if !actual.eq_ignore_ascii_case(&f.sha256) {
+                return Err(Err::PlanDigestMismatch {
+                    expected: f.sha256.clone(),
+                    actual,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn collect_mintpy_compatible_outputs(
+        &self,
+        handle: &Hdl,
+        host_spec: &Spec,
+        tx: &dyn Tx,
+        local_dest: &Path,
+        cancel: &Flag,
+    ) -> Res<Bridge> {
+        if tx.target_kind() != ComputeTargetKind::LocalWsl2 {
+            return Err(Err::InvalidSpec(format!(
+                "LocalWsl2ExecutionRunner requires LocalWsl2 transport, got {:?}",
+                tx.target_kind()
+            )));
+        }
+        Isce3Adapter::new()
+            .collect_mintpy_compatible_outputs(handle, host_spec, tx, local_dest, cancel)
     }
 }
 
@@ -1243,5 +1648,272 @@ mod tests {
             .filter(|f| f.starts_with("GUNW_") && f.ends_with(".h5"))
             .collect();
         assert_eq!(matched, vec!["GUNW_NISAR_L2_20260617_20260629.h5"]);
+    }
+
+    #[test]
+    fn isce3_params_esd_enabled_is_backward_compatible_and_rendered_for_compass() {
+        // Legacy JSON without esd_enabled deserializes with None.
+        let legacy: Isce3Params =
+            serde_json::from_str(r#"{"workflow":"compass_s1_cslc","polarizations":["VV"]}"#)
+                .unwrap();
+        assert_eq!(legacy.esd_enabled, None);
+
+        let pre_c = preflight_ok(
+            I3,
+            &[
+                ("isce3", "python:isce3:0.23.0"),
+                ("compass", "python:compass:0.5.4"),
+                ("s1_cslc.py", "/opt/eostage-env/bin/s1_cslc.py"),
+            ],
+            false,
+        );
+        let spec_esd = spec_with(
+            I3,
+            "S1",
+            r#"{"workflow":"compass_s1_cslc","polarizations":["VV"],"esd_enabled":true}"#,
+        );
+        let plan_esd = Isce3Adapter::new()
+            .plan_and_generate_scripts(&spec_esd, &pre_c)
+            .unwrap();
+        let yaml = plan_esd
+            .files_to_upload
+            .iter()
+            .find(|f| f.remote_abs_path.ends_with("compass_cslc_runconfig.yaml"))
+            .unwrap();
+        assert!(yaml
+            .content
+            .contains("esd_correction:\n        enabled: true"));
+        assert!(plan_esd
+            .empirical_guardrails_applied
+            .iter()
+            .any(|g| g.contains("esd=true")));
+
+        // Legacy COMPASS without esd_enabled omits esd_correction block to keep existing digests stable.
+        let spec_no_esd = spec_with(
+            I3,
+            "S1",
+            r#"{"workflow":"compass_s1_cslc","polarizations":["VV"]}"#,
+        );
+        let plan_no_esd = Isce3Adapter::new()
+            .plan_and_generate_scripts(&spec_no_esd, &pre_c)
+            .unwrap();
+        let yaml_legacy = plan_no_esd
+            .files_to_upload
+            .iter()
+            .find(|f| f.remote_abs_path.ends_with("compass_cslc_runconfig.yaml"))
+            .unwrap();
+        assert!(!yaml_legacy.content.contains("esd_correction:"));
+
+        // Setting esd_enabled=true on NISAR emits a non-fatal warning.
+        let pre_n = preflight_ok(
+            I3,
+            &[
+                ("isce3", "python:isce3:0.23.0"),
+                ("insar.py", "/opt/eostage-env/bin/insar.py"),
+            ],
+            false,
+        );
+        let plan_n = Isce3Adapter::new()
+            .plan_and_generate_scripts(
+                &spec_with(
+                    I3,
+                    "NISAR",
+                    r#"{"workflow":"nisar_insar","esd_enabled":true}"#,
+                ),
+                &pre_n,
+            )
+            .unwrap();
+        assert!(plan_n.warnings.iter().any(|w| w.contains("esd_enabled")));
+    }
+
+    #[test]
+    fn isce3_local_wsl2_plan_bwrap_stage_and_pullback_reuse_adapter_contracts() {
+        use crate::remote_transport::RemoteCommandOutput;
+        use crate::wsl2_transport::MockWsl2Transport;
+        use std::path::PathBuf;
+
+        let target = LocalWsl2Target {
+            id: "local_wsl2:EOStage-ISCE3".to_owned(),
+            distro_name: "EOStage-ISCE3".to_owned(),
+            install_dir_win: PathBuf::from(
+                r"C:\Users\alice\AppData\Local\EOStage\wsl2\EOStage-ISCE3",
+            ),
+            work_root_posix: "/var/eostage".to_owned(),
+            conda_env_dir: "/opt/eostage-env".to_owned(),
+            gpu_enabled: true,
+            network_policy: NetworkPolicy::Deny,
+        };
+
+        let mut host_spec = spec_with(
+            I3,
+            "NISAR",
+            r#"{"workflow":"nisar_insar","frequency":"A","polarizations":["HH"],"ionosphere_method":"split_main_band"}"#,
+        );
+        host_spec.zone_r_slc_dir = "/mnt/d/SAR/NISAR_RSLC".to_owned();
+        host_spec.zone_r_dem_path = "/mnt/d/DEM/cop30.tif".to_owned();
+        host_spec.zone_r_aux_dir = None;
+        host_spec.zone_r_orbit_dir = Some("/mnt/d/ORBITS".to_owned());
+        host_spec.zone_w_run_dir = "/var/eostage/runs/run_01".to_owned();
+        host_spec.gpus = 1;
+
+        let pre = preflight_ok(
+            I3,
+            &[
+                ("isce3", "python:isce3:0.23.0"),
+                ("nisar", "python:nisar:0.14.0"),
+                ("insar.py", "/opt/eostage-env/bin/insar.py"),
+                ("bwrap", "/usr/bin/bwrap"),
+            ],
+            true,
+        );
+
+        let ad = Isce3Adapter::new();
+        let wsl2_plan = ad.plan_for_wsl2(&host_spec, &target, &pre).unwrap();
+
+        // Canonical plan digest verifies cleanly against host_spec.
+        verify_engine_plan_digest(&host_spec, &wsl2_plan.engine_plan).unwrap();
+        assert_eq!(
+            wsl2_plan.engine_plan.entry_sbatch_path,
+            "/var/eostage/runs/run_01/scripts/eostage_isce3.sh"
+        );
+        assert_eq!(
+            wsl2_plan.sandbox_enforcement,
+            WSL2_SANDBOX_ENFORCEMENT_BWRAP
+        );
+        assert!(wsl2_plan.gpu_enabled);
+        assert!(wsl2_plan.bwrap_argv.contains(&"--unshare-net".to_owned()));
+        assert!(wsl2_plan.bwrap_argv.contains(&"--unshare-pid".to_owned()));
+        assert!(wsl2_plan.bwrap_argv.contains(&"/dev/dxg".to_owned()));
+        assert!(wsl2_plan
+            .bwrap_argv
+            .contains(&"/usr/lib/wsl/lib".to_owned()));
+        assert!(wsl2_plan.bwrap_argv.windows(3).any(|w| {
+            w[0] == "--ro-bind" && w[1] == "/mnt/d/SAR/NISAR_RSLC" && w[2] == "/zone_r/slc"
+        }));
+        assert!(wsl2_plan
+            .bwrap_argv
+            .windows(3)
+            .any(|w| { w[0] == "--ro-bind" && w[1] == "/mnt/d/DEM" && w[2] == "/zone_r/dem" }));
+        assert!(wsl2_plan.bwrap_argv.windows(3).any(|w| {
+            w[0] == "--bind" && w[1] == "/var/eostage/runs/run_01" && w[2] == "/zone_w"
+        }));
+
+        // Entry script strips #SBATCH directives and writes local_<run_id>.exit_status.json.
+        let entry = wsl2_plan
+            .engine_plan
+            .files_to_upload
+            .iter()
+            .find(|f| f.remote_abs_path == wsl2_plan.engine_plan.entry_sbatch_path)
+            .unwrap();
+        assert!(!entry.content.contains("#SBATCH"));
+        assert!(entry
+            .content
+            .contains("local_${EOSTAGE_RUN_ID}.exit_status.json"));
+        assert!(entry.content.contains("SLC_RO_DIR='/zone_r/slc'"));
+        assert!(!entry.content.contains("/mnt/d/SAR"));
+
+        // Runconfig inside bwrap references sandboxed /zone_r/dem/cop30.tif and /zone_w/outputs.
+        let rc = wsl2_plan
+            .engine_plan
+            .files_to_upload
+            .iter()
+            .find(|f| f.remote_abs_path.ends_with("nisar_insar_runconfig.yaml"))
+            .unwrap();
+        assert!(rc.content.contains("dem_file: \"/zone_r/dem/cop30.tif\""));
+        assert!(rc.content.contains("product_path: \"/zone_w/outputs\""));
+        assert!(rc.content.contains("gpu_enabled: true"));
+
+        // AllowLocalhost MUST fail closed!
+        let mut bad_target = target.clone();
+        bad_target.network_policy = NetworkPolicy::AllowLocalhost;
+        assert_sec(ad.plan_for_wsl2(&host_spec, &bad_target, &pre));
+
+        // Zone-W outside work_root_posix MUST fail closed!
+        let mut bad_zw = host_spec.clone();
+        bad_zw.zone_w_run_dir = "/mnt/d/not_ext4/run_01".to_owned();
+        assert_sec(ad.plan_for_wsl2(&bad_zw, &target, &pre));
+
+        // Stage via LocalWsl2ExecutionRunner + MockWsl2Transport and pull back validated QC!
+        let mock = Arc::new(MockWsl2Transport::new(
+            "local_wsl2:EOStage-ISCE3",
+            "EOStage-ISCE3",
+        ));
+        mock.push_exec_result(Ok(RemoteCommandOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 2,
+            transport_used: ComputeTargetKind::LocalWsl2,
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let runner = LocalWsl2ExecutionRunner::new();
+        runner
+            .stage_plan(&host_spec, &wsl2_plan, mock.as_ref(), &cancel)
+            .unwrap();
+        let uploaded = mock.uploaded_files();
+        assert_eq!(uploaded.len(), wsl2_plan.engine_plan.files_to_upload.len());
+        assert!(uploaded.contains_key("/var/eostage/runs/run_01/scripts/eostage_isce3.sh"));
+        assert!(uploaded.contains_key("/var/eostage/runs/run_01/scripts/eostage_post_qc.py"));
+
+        // Pull back validated QC via MockWsl2Transport & PullbackValidator!
+        let qc_metrics =
+            br#"{"median_ionosphere_uncertainty_rad":1.95,"range_banding_detected":false}"#;
+        let qc_sha = crate::remote_transport::sha256_hex(qc_metrics);
+        let manifest = format!(
+            r#"{{"schema_version":1,"run_id":"run_01","files":[{{"rel_path":"qc_metrics.json","byte_size":{},"sha256":"{qc_sha}","is_quicklook_png":false,"allow_derived_h5":false}}]}}"#,
+            qc_metrics.len()
+        );
+        mock.seed_remote_file(
+            "/var/eostage/runs/run_01/qc/pullback_manifest.v1.json",
+            manifest.into_bytes(),
+        );
+        mock.seed_remote_file(
+            "/var/eostage/runs/run_01/qc/qc_metrics.json",
+            qc_metrics.to_vec(),
+        );
+
+        let local_dest =
+            std::env::temp_dir().join(format!("eostage_isce3_wsl2_pb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&local_dest);
+        std::fs::create_dir_all(&local_dest).unwrap();
+        let handle = Hdl {
+            engine: Kind::Isce3CompassNisar,
+            project_id: host_spec.project_id.clone(),
+            run_id: host_spec.run_id.clone(),
+            plan_digest_sha256: wsl2_plan.engine_plan.plan_digest_sha256.clone(),
+            client_submission_token: "wsl2tok12345".to_owned(),
+            slurm_job_id: "wsl2:run_01".to_owned(),
+            slurm_job_name: "eo_wsl2_run_01".to_owned(),
+            dependent_job_ids: vec![],
+            zone_w_run_dir: host_spec.zone_w_run_dir.clone(),
+            reused_existing_job: false,
+        };
+        let bridge = runner
+            .collect_mintpy_compatible_outputs(
+                &handle,
+                &host_spec,
+                mock.as_ref(),
+                &local_dest,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(bridge.mintpy_load_processor, "nisar");
+        assert!(bridge
+            .qc_warnings
+            .iter()
+            .any(|w| w.contains("ionospherePhaseScreenUncertainty") && w.contains("1.950")));
+
+        // Parse local exit sentinel.
+        let parsed = parse_local_wsl2_exit_status(
+            r#"{"job_id":"run_01","target_kind":"local_wsl2","exit_code":0}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.exit_code, 0);
+        assert!(parse_local_wsl2_exit_status(
+            r#"{"job_id":"","target_kind":"local_wsl2","exit_code":0}"#
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&local_dest);
     }
 }

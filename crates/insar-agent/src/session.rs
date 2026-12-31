@@ -4717,6 +4717,54 @@ fn card_snapshot(
             });
             Ok((snapshot, "local_insar".to_owned(), serde_json::Map::new()))
         }
+        Some("open_science_materialize") => {
+            let kind = input
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("file");
+            let target = match kind {
+                "owid" => input
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .map(|s| format!("OWID: {s}"))
+                    .unwrap_or_else(|| "OWID CSV + metadata".to_owned()),
+                "arcgis_layer" => input
+                    .get("layer_id")
+                    .and_then(Value::as_str)
+                    .map(|s| format!("ArcGIS: {s}"))
+                    .unwrap_or_else(|| "ArcGIS FeatureServer GeoJSON".to_owned()),
+                _ => input
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .map(|s| format!("Open Science file: {s}"))
+                    .unwrap_or_else(|| "Open Science asset".to_owned()),
+            };
+            let estimated_bytes = input
+                .get("expected_size_bytes")
+                .and_then(Value::as_u64)
+                .map(Value::from)
+                .unwrap_or(Value::Null);
+            let snapshot = json!({
+                "kind": "extension_open_science",
+                "tool_id": "open_science_materialize",
+                "source": "open_science",
+                "range": {
+                    "aoi_name": Value::Null,
+                    "area_km2": Value::Null,
+                    "time_range": Value::Null,
+                    "product": target,
+                },
+                "estimated_bytes": estimated_bytes,
+                "output_dir": input.get("workspace_id").cloned().unwrap_or(Value::Null),
+                "result_count": 1,
+                "already_queued_count": Value::Null,
+                "orbit_directions": [],
+                "selected_items_preview": [],
+            });
+            Ok((snapshot, "open_science".to_owned(), serde_json::Map::new()))
+        }
         Some(tool) if tool.starts_with("mcp__") => {
             let rest = tool.strip_prefix("mcp__").unwrap_or(tool);
             let (connector, op) = rest.split_once("__").unwrap_or(("mcp", rest));
@@ -10162,6 +10210,7 @@ where
                     | "remote_compute_submit_slurm"
                     | "remote_compute_cancel_slurm"
                     | "remote_compute_pullback_results"
+                    | "open_science_materialize"
             )
             || (web_tainted && is_mutating_mcp)
         {
@@ -10235,6 +10284,12 @@ where
                         "requires_user_confirmation",
                         "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接创建或启动 NISAR 裁剪下载任务。",
                         "请不要重复直接调用 nisar_create_subset_task；请改用 propose_plan 提交 create_task 步骤，在 input.options 中显式传入 nisar_subset: true、subset_mode: \"aoi_subset\"、selected_frequency（如 \"A\"）、selected_polarizations（如 [\"HH\",\"HV\"]）及可选 aoi_bbox，以及 layout: \"direct\"、concurrency: 4，让用户在桌面确认卡上核对裁剪体积并批准执行。",
+                    ))
+                } else if call.name == "open_science_materialize" {
+                    Some((
+                        "requires_user_confirmation",
+                        "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接将开放科研数据下载或落盘到工作区目录。",
+                        "请先向用户说明待落盘的数据来源（文件/OWID 指标/ArcGIS 图层）与目标类型，并通过 propose_plan 提交 open_science_materialize 步骤等待用户在桌面确认卡上批准（或待用户切换为自动批准模式后再调用）。",
                     ))
                 } else {
                     Some((
@@ -17556,6 +17611,7 @@ where
                     "gis_external_execute" => "受控外部 GIS 工具链执行",
                     "geo_vector_prepare" => "影像语义矢量准备与切片预览",
                     "geo_vector_vectorize" => "影像标注矢量化与成图导出",
+                    "open_science_materialize" => "开放科研数据下载与工作区落盘",
                     _ if tool_id.starts_with("mcp__") => "外部 MCP 工具执行",
                     _ => "本地 GIS 栅格/矢量处理",
                 };

@@ -114,6 +114,9 @@ jobs:
       - name: Check bundled Agent Skills contract & AST script guard
         run: python3 scripts/check_skills_contract.py
 
+      - name: Validate Agent Skills boundaries & AST security guard
+        run: python3 scripts/validate_agent_skills.py --strict
+
       - name: Test Agent Skills contract validator
         run: python3 -m unittest scripts/test_check_skills_contract.py
 

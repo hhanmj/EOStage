@@ -17316,6 +17316,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return null;
   }, [activeAgentSessionId, activeWorkspaceV2Id, agentOpenSessionId, paletteSessions, paletteWorkspaces]);
 
+  const catalogWorkspaceId = useMemo(() => {
+    if (effectivePageRoute === "agent") {
+      const sessId = agentOpenSessionId ?? activeAgentSessionId;
+      if (sessId) {
+        const sess = paletteSessions.find((s) => s.session_id === sessId);
+        const boundWsId = sess?.workspace_id?.trim();
+        if (boundWsId) return boundWsId;
+      }
+    }
+    return activeWorkspace?.workspace_id ?? activeWorkspaceV2Id ?? null;
+  }, [
+    effectivePageRoute,
+    agentOpenSessionId,
+    activeAgentSessionId,
+    paletteSessions,
+    activeWorkspace?.workspace_id,
+    activeWorkspaceV2Id,
+  ]);
+
   useEffect(() => {
     if (newChatNonce > 0) {
       void syncActiveWorkspaceV2ForSession(null);
@@ -18522,7 +18541,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       navigate("workbench");
                     }
                   }}
-                  workingBbox={workingAoi}
+                  workingBbox={useAgentTopbarAoi ? agentEffectiveAoi : workingAoi}
+                  mapWorkspaceId={
+                    effectivePageRoute === "agent" && agentIsIsolated && activeAgentSessionId
+                      ? `agent:${activeAgentSessionId}`
+                      : "manual"
+                  }
+                  workspaceId={catalogWorkspaceId}
                   onOpenAccountSettings={() => {
                     setDataCatalogOpen(false);
                     setDataCatalogInitialCategory(undefined);

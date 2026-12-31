@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -5,13 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use insar_agent::session::StoreAccess;
 use insar_core::ProxyPolicy;
 use insar_provider::network_proxy::blocking_builder_with_proxy;
 use insar_provider::open_science::{
-    resolve_open_science_files, search_open_science, validate_public_https_url,
-    OpenScienceClientConfig, OpenScienceError, OpenScienceFilesRequest, OpenScienceFilesResponse,
-    OpenScienceSearchRequest, OpenScienceSearchResponse,
+    embedded_arcgis_layers, embedded_ckan_portals, embedded_curated_picks, owid_inspect_chart,
+    owid_sidecar_json, query_arcgis_layer, resolve_open_science_files, search_open_science,
+    validate_owid_slug, validate_public_https_url, ArcgisLayerQueryRequest, ArcgisLayerQueryResult,
+    ArcgisLayerSpec, CkanPortalSpec, CuratedGeosciencePick, OpenScienceClientConfig,
+    OpenScienceError, OpenScienceFilesRequest, OpenScienceFilesResponse, OpenScienceSearchRequest,
+    OpenScienceSearchResponse, OwidChartMetadata,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -57,6 +62,38 @@ pub struct OpenScienceDownloadFileResult {
     pub computed_sha256: String,
     pub computed_md5: Option<String>,
     pub expected_checksum: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenScienceCuratedProviderSummary {
+    pub provider_id: String,
+    pub publisher: String,
+    pub pick_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenScienceRegistriesResponse {
+    pub ckan_portals: Vec<CkanPortalSpec>,
+    pub arcgis_layers: Vec<ArcgisLayerSpec>,
+    pub curated_providers: Vec<OpenScienceCuratedProviderSummary>,
+    pub curated_picks: Vec<CuratedGeosciencePick>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwidMaterializedResult {
+    pub workspace_id: String,
+    pub slug: String,
+    pub title: String,
+    pub citation: String,
+    pub units: Vec<String>,
+    pub csv_saved_path: String,
+    pub csv_relative_path: String,
+    pub meta_saved_path: String,
+    pub meta_relative_path: String,
+    pub csv_bytes_written: u64,
+    pub csv_sha256: String,
+    pub meta_bytes_written: u64,
+    pub retrieved_at_utc: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -459,7 +496,7 @@ fn validate_download_hop_url(
     validate_public_https_url(raw).map_err(map_open_science_error)
 }
 
-fn ensure_confined_download_dir(workspace_root: &Path) -> Result<PathBuf, ShellError> {
+fn ensure_confined_subdir(workspace_root: &Path, subdirs: &[&str]) -> Result<PathBuf, ShellError> {
     let root_meta = fs::symlink_metadata(workspace_root).map_err(|err| {
         open_science_err(
             "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
@@ -483,7 +520,23 @@ fn ensure_confined_download_dir(workspace_root: &Path) -> Result<PathBuf, ShellE
     })?;
 
     let mut cursor = root_canon.clone();
-    for seg in ["downloads", "open_science"] {
+    for &seg in subdirs {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains('/')
+            || seg.contains('\\')
+            || seg.contains(':')
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(open_science_err(
+                "OPEN_SCIENCE_INVALID_FILENAME",
+                "open_science.invalid_request",
+                format!("unsafe download subdirectory segment '{seg}'"),
+            ));
+        }
         cursor.push(seg);
         match fs::symlink_metadata(&cursor) {
             Ok(meta) => {
@@ -530,11 +583,16 @@ fn ensure_confined_download_dir(workspace_root: &Path) -> Result<PathBuf, ShellE
     Ok(dest_dir_canon)
 }
 
+#[allow(dead_code)]
+fn ensure_confined_download_dir(workspace_root: &Path) -> Result<PathBuf, ShellError> {
+    ensure_confined_subdir(workspace_root, &["downloads", "open_science"])
+}
+
 #[derive(Debug, Clone)]
-struct DownloadLimits {
-    max_bytes: u64,
-    idle_timeout: Duration,
-    allow_loopback: bool,
+pub(crate) struct DownloadLimits {
+    pub(crate) max_bytes: u64,
+    pub(crate) idle_timeout: Duration,
+    pub(crate) allow_loopback: bool,
 }
 
 impl Default for DownloadLimits {
@@ -555,6 +613,11 @@ const OPEN_SCIENCE_TRUSTED_PROXY_HOSTS: &[&str] = &[
     "datadryad.org",
     "dataverse.harvard.edu",
     "ess-dive.lbl.gov",
+    "catalog.data.gov",
+    "open.canada.ca",
+    "ourworldindata.org",
+    "services.arcgis.com",
+    "geo.dot.gov",
 ];
 
 const OPEN_SCIENCE_TRUSTED_STORAGE_SUFFIXES: &[&str] =
@@ -960,10 +1023,101 @@ fn publish_partial_file_without_clobber(
     ))
 }
 
-fn download_open_science_file_core(
+pub(crate) fn download_open_science_file_core(
     request: &OpenScienceDownloadFileRequest,
     workspace_id: &str,
     workspace_root: &Path,
+    proxy_policy: ProxyPolicy,
+    limits: &DownloadLimits,
+) -> Result<OpenScienceDownloadFileResult, ShellError> {
+    download_open_science_file_to_subdir_core(
+        request,
+        workspace_id,
+        workspace_root,
+        &["downloads", "open_science"],
+        false,
+        proxy_policy,
+        limits,
+    )
+}
+
+fn validate_csv_partial_file(partial_path: &Path, bytes_written: u64) -> Result<(), ShellError> {
+    if bytes_written == 0 {
+        return Err(open_science_err(
+            "OPEN_SCIENCE_INVALID_CSV",
+            "open_science.upstream_error",
+            "downloaded OWID CSV payload is empty",
+        ));
+    }
+    let mut file = fs::File::open(partial_path).map_err(|err| {
+        open_science_err(
+            "OPEN_SCIENCE_IO_ERROR",
+            "open_science.invalid_request",
+            format!("failed to inspect downloaded CSV file: {err}"),
+        )
+    })?;
+    let mut head = [0u8; 8192];
+    let n = file.read(&mut head).map_err(|err| {
+        open_science_err(
+            "OPEN_SCIENCE_IO_ERROR",
+            "open_science.invalid_request",
+            format!("failed to read downloaded CSV header: {err}"),
+        )
+    })?;
+    let slice = &head[..n];
+    if slice.contains(&0) {
+        return Err(open_science_err(
+            "OPEN_SCIENCE_INVALID_CSV",
+            "open_science.upstream_error",
+            "downloaded OWID CSV contains binary NUL bytes",
+        ));
+    }
+    // Trim trailing partial UTF-8 sequence only when we hit the 8 KiB probe cap.
+    let valid_text = match std::str::from_utf8(slice) {
+        Ok(s) => s,
+        Err(err) if n == head.len() && err.error_len().is_none() => {
+            std::str::from_utf8(&slice[..err.valid_up_to()]).map_err(|_| {
+                open_science_err(
+                    "OPEN_SCIENCE_INVALID_CSV",
+                    "open_science.upstream_error",
+                    "downloaded OWID CSV is not valid UTF-8",
+                )
+            })?
+        }
+        Err(_) => {
+            return Err(open_science_err(
+                "OPEN_SCIENCE_INVALID_CSV",
+                "open_science.upstream_error",
+                "downloaded OWID CSV is not valid UTF-8",
+            ));
+        }
+    };
+    let trimmed = valid_text.trim_start_matches('\u{feff}').trim_start();
+    let head_lc = trimmed.get(..32).unwrap_or(trimmed).to_ascii_lowercase();
+    if head_lc.starts_with("<!doctype") || head_lc.starts_with("<html") {
+        return Err(open_science_err(
+            "OPEN_SCIENCE_INVALID_CSV",
+            "open_science.upstream_error",
+            "downloaded OWID CSV endpoint returned an HTML page instead of CSV",
+        ));
+    }
+    let first_line = trimmed.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() || !first_line.contains(',') {
+        return Err(open_science_err(
+            "OPEN_SCIENCE_INVALID_CSV",
+            "open_science.upstream_error",
+            "downloaded OWID CSV is missing a valid comma-separated header row",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn download_open_science_file_to_subdir_core(
+    request: &OpenScienceDownloadFileRequest,
+    workspace_id: &str,
+    workspace_root: &Path,
+    subdirs: &[&str],
+    require_valid_csv_header: bool,
     proxy_policy: ProxyPolicy,
     limits: &DownloadLimits,
 ) -> Result<OpenScienceDownloadFileResult, ShellError> {
@@ -1092,8 +1246,8 @@ fn download_open_science_file_core(
         }
     }
 
-    // Create confined `<workspace_root>/downloads/open_science/` only after HTTP 2xx.
-    let dest_dir = ensure_confined_download_dir(workspace_root)?;
+    // Create confined `<workspace_root>/<subdirs...>/` only after HTTP 2xx.
+    let dest_dir = ensure_confined_subdir(workspace_root, subdirs)?;
     let final_path = dest_dir.join(&filename);
     if let Ok(meta) = fs::symlink_metadata(&final_path) {
         if meta.file_type().is_symlink() || meta.is_dir() {
@@ -1297,6 +1451,13 @@ fn download_open_science_file_core(
         None => "unverified".to_owned(),
     };
 
+    if require_valid_csv_header {
+        if let Err(err) = validate_csv_partial_file(&partial_path, bytes_written) {
+            let _ = fs::remove_file(&partial_path);
+            return Err(err);
+        }
+    }
+
     let (published_path, published_filename) =
         match publish_partial_file_without_clobber(&dest_dir, &partial_path, &filename) {
             Ok(published) => published,
@@ -1310,7 +1471,7 @@ fn download_open_science_file_core(
     Ok(OpenScienceDownloadFileResult {
         workspace_id: workspace_id.to_owned(),
         saved_path: display_saved_path.to_string_lossy().into_owned(),
-        relative_path: format!("downloads/open_science/{published_filename}"),
+        relative_path: format!("{}/{published_filename}", subdirs.join("/")),
         filename: published_filename,
         bytes_written,
         checksum_status,
@@ -1320,7 +1481,275 @@ fn download_open_science_file_core(
     })
 }
 
-fn resolve_open_science_download_root(
+fn write_bytes_atomic_confined(
+    dest_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, String), ShellError> {
+    let clean_name = sanitize_open_science_filename(filename)?;
+    let seq = PARTIAL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let partial_path = dest_dir.join(format!(
+        ".{clean_name}.{}.{seq}.partial",
+        std::process::id()
+    ));
+    let write_res = (|| -> Result<(), ShellError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial_path)
+            .map_err(|err| {
+                open_science_err(
+                    "OPEN_SCIENCE_IO_ERROR",
+                    "open_science.invalid_request",
+                    format!("failed to create staging file: {err}"),
+                )
+            })?;
+        file.write_all(bytes).map_err(|err| {
+            open_science_err(
+                "OPEN_SCIENCE_IO_ERROR",
+                "open_science.invalid_request",
+                format!("failed to write staging file: {err}"),
+            )
+        })?;
+        file.sync_all().map_err(|err| {
+            open_science_err(
+                "OPEN_SCIENCE_IO_ERROR",
+                "open_science.invalid_request",
+                format!("failed to sync staging file: {err}"),
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&partial_path);
+        return Err(err);
+    }
+    match publish_partial_file_without_clobber(dest_dir, &partial_path, &clean_name) {
+        Ok(published) => Ok(published),
+        Err(err) => {
+            let _ = fs::remove_file(&partial_path);
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn list_open_science_registries_core(
+) -> Result<OpenScienceRegistriesResponse, ShellError> {
+    let ckan_portals = embedded_ckan_portals().map_err(map_open_science_error)?;
+    let arcgis_layers = embedded_arcgis_layers().map_err(map_open_science_error)?;
+    let curated_picks = embedded_curated_picks().map_err(map_open_science_error)?;
+
+    let mut provider_map: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    for pick in &curated_picks {
+        let entry = provider_map
+            .entry(pick.provider_id.clone())
+            .or_insert_with(|| (pick.publisher.clone(), 0));
+        entry.1 = entry.1.saturating_add(1);
+    }
+    let curated_providers = provider_map
+        .into_iter()
+        .map(
+            |(provider_id, (publisher, pick_count))| OpenScienceCuratedProviderSummary {
+                provider_id,
+                publisher,
+                pick_count,
+            },
+        )
+        .collect();
+
+    Ok(OpenScienceRegistriesResponse {
+        ckan_portals,
+        arcgis_layers,
+        curated_providers,
+        curated_picks,
+    })
+}
+
+pub(crate) fn inspect_owid_with_policy(
+    slug: &str,
+    proxy_policy: ProxyPolicy,
+) -> Result<OwidChartMetadata, ShellError> {
+    let clean_slug = validate_owid_slug(slug).map_err(map_open_science_error)?;
+    let config = OpenScienceClientConfig::default().with_proxy_policy(proxy_policy);
+    owid_inspect_chart(&clean_slug, &config).map_err(map_open_science_error)
+}
+
+pub(crate) fn materialize_owid_to_workspace_core(
+    slug: &str,
+    workspace_id: &str,
+    workspace_root: &Path,
+    config: &OpenScienceClientConfig,
+    limits: &DownloadLimits,
+) -> Result<OwidMaterializedResult, ShellError> {
+    // Redline 1: validate slug & workspace root before any network or disk side effect.
+    let clean_slug = validate_owid_slug(slug).map_err(map_open_science_error)?;
+    let ws_meta = fs::symlink_metadata(workspace_root).map_err(|err| {
+        open_science_err(
+            "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+            "open_science.invalid_request",
+            format!("workspace root unavailable: {err}"),
+        )
+    })?;
+    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
+        return Err(open_science_err(
+            "OPEN_SCIENCE_SYMLINK_REJECTED",
+            "open_science.invalid_request",
+            "workspace root must be a real non-symlink directory",
+        ));
+    }
+
+    let meta = owid_inspect_chart(&clean_slug, config).map_err(map_open_science_error)?;
+    let csv_req = OpenScienceDownloadFileRequest {
+        download_url: meta.csv_url.clone(),
+        filename: format!("{clean_slug}.csv"),
+        checksum: None,
+        expected_size_bytes: None,
+        workspace_id: Some(workspace_id.to_owned()),
+        dataset_id: Some(format!("owid:{clean_slug}")),
+    };
+    let csv_res = download_open_science_file_to_subdir_core(
+        &csv_req,
+        workspace_id,
+        workspace_root,
+        &["downloads", "open_science", "owid"],
+        true,
+        config.proxy_policy,
+        limits,
+    )?;
+
+    let retrieved_at_utc = Utc::now().to_rfc3339();
+    let sidecar_val = owid_sidecar_json(&meta, &csv_res.computed_sha256, &retrieved_at_utc);
+    let sidecar_bytes = serde_json::to_vec_pretty(&sidecar_val).map_err(|err| {
+        let _ = fs::remove_file(&csv_res.saved_path);
+        open_science_err(
+            "OPEN_SCIENCE_IO_ERROR",
+            "open_science.invalid_request",
+            format!("failed to serialize OWID sidecar metadata: {err}"),
+        )
+    })?;
+
+    let dest_dir = ensure_confined_subdir(workspace_root, &["downloads", "open_science", "owid"])?;
+    let meta_stem = csv_res.filename.strip_suffix(".csv").unwrap_or(&clean_slug);
+    let meta_filename = format!("{meta_stem}.meta.json");
+    let (meta_published_path, meta_published_name) =
+        match write_bytes_atomic_confined(&dest_dir, &meta_filename, &sidecar_bytes) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = fs::remove_file(&csv_res.saved_path);
+                return Err(err);
+            }
+        };
+
+    let mut units = Vec::new();
+    for col in &meta.columns {
+        if let Some(u) = col.unit.as_deref().filter(|s| !s.is_empty()) {
+            if !units
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(u))
+            {
+                units.push(u.to_owned());
+            }
+        }
+    }
+
+    let meta_display_path = crate::local_file_actions::windows_display_path(&meta_published_path);
+    Ok(OwidMaterializedResult {
+        workspace_id: workspace_id.to_owned(),
+        slug: meta.slug,
+        title: meta.title,
+        citation: meta.citation,
+        units,
+        csv_saved_path: csv_res.saved_path,
+        csv_relative_path: csv_res.relative_path,
+        meta_saved_path: meta_display_path.to_string_lossy().into_owned(),
+        meta_relative_path: format!("downloads/open_science/owid/{meta_published_name}"),
+        csv_bytes_written: csv_res.bytes_written,
+        csv_sha256: csv_res.computed_sha256,
+        meta_bytes_written: sidecar_bytes.len() as u64,
+        retrieved_at_utc,
+    })
+}
+
+fn arcgis_query_short_hash(request: &ArcgisLayerQueryRequest) -> String {
+    let key = serde_json::json!({
+        "layer_id": request.layer_id.trim().to_ascii_lowercase(),
+        "bbox": request.bbox,
+        "aoi_geojson": request.aoi_geojson,
+        "where_clause": request.where_clause.as_deref().map(str::trim),
+        "out_fields": request.out_fields,
+        "max_features": request.max_features,
+    });
+    let bytes = serde_json::to_vec(&key).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(12);
+    for b in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub(crate) fn query_and_persist_arcgis_layer_core(
+    request: &ArcgisLayerQueryRequest,
+    workspace_root: Option<&Path>,
+    config: &OpenScienceClientConfig,
+) -> Result<(ArcgisLayerQueryResult, Option<PathBuf>), ShellError> {
+    // Redline 1: validate workspace_root upfront when persistence is requested.
+    if request.save_to_workspace {
+        let Some(ws_root) = workspace_root else {
+            return Err(open_science_err(
+                "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+                "open_science.invalid_request",
+                "workspace root required to persist ArcGIS GeoJSON",
+            ));
+        };
+        let meta = fs::symlink_metadata(ws_root).map_err(|err| {
+            open_science_err(
+                "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+                "open_science.invalid_request",
+                format!("workspace root unavailable: {err}"),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(open_science_err(
+                "OPEN_SCIENCE_SYMLINK_REJECTED",
+                "open_science.invalid_request",
+                "workspace root must be a real non-symlink directory",
+            ));
+        }
+    }
+
+    let mut result = query_arcgis_layer(request, config).map_err(map_open_science_error)?;
+    if !request.save_to_workspace {
+        return Ok((result, None));
+    }
+
+    let ws_root = workspace_root.ok_or_else(|| {
+        open_science_err(
+            "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+            "open_science.invalid_request",
+            "workspace root required to persist ArcGIS GeoJSON",
+        )
+    })?;
+    let dest_dir = ensure_confined_subdir(ws_root, &["downloads", "open_science", "arcgis"])?;
+    let short_hash = arcgis_query_short_hash(request);
+    let safe_layer_id = sanitize_open_science_filename(&result.layer_id)?;
+    let filename = format!("{safe_layer_id}_{short_hash}.geojson");
+    let geojson_bytes = serde_json::to_vec(&result.feature_collection).map_err(|err| {
+        open_science_err(
+            "OPEN_SCIENCE_IO_ERROR",
+            "open_science.invalid_request",
+            format!("failed to serialize ArcGIS GeoJSON: {err}"),
+        )
+    })?;
+    let (published_path, published_name) =
+        write_bytes_atomic_confined(&dest_dir, &filename, &geojson_bytes)?;
+    result.workspace_relative_path =
+        Some(format!("downloads/open_science/arcgis/{published_name}"));
+    Ok((result, Some(published_path)))
+}
+
+pub(crate) fn resolve_open_science_download_root(
     ws_root_dir: Option<&str>,
     default_export_root: Option<&str>,
 ) -> Result<PathBuf, ShellError> {
@@ -1340,7 +1769,20 @@ fn resolve_open_science_download_root(
         })
 }
 
-fn map_open_science_error(err: OpenScienceError) -> ShellError {
+/// Unified workspace Open Science base-root resolver shared across desktop IPC
+/// (`open_science_download_file_to_workspace`, `open_science_download_owid_to_workspace`,
+/// `open_science_query_arcgis_layer`), Agent materialization (`open_science_materialize`),
+/// and `geo_compute` Zone-R read-only mounts so Default Workspace (`root_dir == None`)
+/// and named project workspaces always target the exact same `downloads/open_science` root.
+pub(crate) fn resolve_workspace_open_science_root(
+    ws: &insar_agent::WorkspaceRecord,
+    default_export_root: Option<&str>,
+) -> Result<PathBuf, ShellError> {
+    let clean_default = default_export_root.map(str::trim).filter(|s| !s.is_empty());
+    resolve_open_science_download_root(ws.root_dir.as_deref(), clean_default)
+}
+
+pub(crate) fn map_open_science_error(err: OpenScienceError) -> ShellError {
     let (code, key) = match &err {
         OpenScienceError::InvalidRequest(_) => (
             "OPEN_SCIENCE_INVALID_REQUEST",
@@ -1479,10 +1921,8 @@ pub async fn open_science_download_file_to_workspace(
                             format!("workspace '{ws_id}' not found"),
                         )
                     })?;
-                let root = resolve_open_science_download_root(
-                    ws.root_dir.as_deref(),
-                    default_export_root.as_deref(),
-                )?;
+                let root =
+                    resolve_workspace_open_science_root(&ws, default_export_root.as_deref())?;
                 Ok::<_, ShellError>((ws_id, root))
             })
             .map_err(agent_error)??;
@@ -1523,6 +1963,284 @@ pub async fn open_science_download_file_to_workspace(
             verified_dirs.record(parent);
         }
         Ok(res)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+fn resolve_and_prepare_workspace_for_ipc(
+    app: &tauri::AppHandle,
+    requested_workspace_id: Option<&str>,
+    requested_workspace_root: Option<&str>,
+    default_export_root: Option<&str>,
+) -> Result<(String, PathBuf), ShellError> {
+    let agent_state = app.state::<AgentHostState>();
+    let data_root = agent_state.application().data_root();
+    let preferred_ws_id = requested_workspace_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            agent_state
+                .host()
+                .ok()
+                .and_then(|h| h.active_workspace_id())
+        });
+
+    let (ws_id, authorized_root, all_authorized_roots) = agent_state
+        .application()
+        .with_store(|store| {
+            let ws_id = crate::workspace_commands::resolve_active_workspace_id_for_aoi(
+                store,
+                data_root.as_deref(),
+                preferred_ws_id.as_deref(),
+            )
+            .ok_or_else(|| {
+                open_science_err(
+                    "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+                    "open_science.invalid_request",
+                    "no active project workspace available for download",
+                )
+            })?;
+            let ws = store
+                .get_workspace(&ws_id)
+                .map_err(|err| {
+                    open_science_err(
+                        "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+                        "open_science.invalid_request",
+                        err.to_string(),
+                    )
+                })?
+                .ok_or_else(|| {
+                    open_science_err(
+                        "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+                        "open_science.invalid_request",
+                        format!("workspace '{ws_id}' not found"),
+                    )
+                })?;
+            let primary_root = resolve_workspace_open_science_root(&ws, default_export_root)?;
+            let mut allowed = vec![primary_root.clone()];
+            if let Ok(all_ws) = store.list_workspaces(false) {
+                for item in all_ws {
+                    if let Some(dir) = item
+                        .root_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let p = PathBuf::from(dir);
+                        if !crate::local_file_actions::sensitive_reason(&p) {
+                            allowed.push(p);
+                        }
+                    }
+                }
+            }
+            if let Ok(fallback) = crate::local_file_actions::resolve_workbench_export_directory(
+                None,
+                default_export_root,
+            ) {
+                allowed.push(fallback);
+            }
+            Ok::<_, ShellError>((ws_id, primary_root, allowed))
+        })
+        .map_err(agent_error)??;
+
+    let workspace_root = if let Some(explicit_raw) = requested_workspace_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let candidate = PathBuf::from(explicit_raw);
+        if crate::local_file_actions::sensitive_reason(&candidate) {
+            return Err(open_science_err(
+                "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+                "open_science.invalid_request",
+                "explicit workspace_root points to a restricted directory",
+            ));
+        }
+        let cand_meta = fs::symlink_metadata(&candidate).map_err(|err| {
+            open_science_err(
+                "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+                "open_science.invalid_request",
+                format!("explicit workspace_root unavailable: {err}"),
+            )
+        })?;
+        if cand_meta.file_type().is_symlink() || !cand_meta.is_dir() {
+            return Err(open_science_err(
+                "OPEN_SCIENCE_SYMLINK_REJECTED",
+                "open_science.invalid_request",
+                "workspace root must be a real non-symlink directory",
+            ));
+        }
+        let cand_canon = fs::canonicalize(&candidate).map_err(|err| {
+            open_science_err(
+                "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+                "open_science.invalid_request",
+                format!("failed to canonicalize explicit workspace_root: {err}"),
+            )
+        })?;
+        let is_authorized = all_authorized_roots.iter().any(|allowed_root| {
+            fs::canonicalize(allowed_root)
+                .map(|c| c == cand_canon)
+                .unwrap_or(false)
+        });
+        if !is_authorized {
+            return Err(open_science_err(
+                "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+                "open_science.invalid_request",
+                "explicit workspace_root is outside authorized project workspaces",
+            ));
+        }
+        cand_canon
+    } else {
+        match fs::symlink_metadata(&authorized_root) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(open_science_err(
+                        "OPEN_SCIENCE_SYMLINK_REJECTED",
+                        "open_science.invalid_request",
+                        "workspace root must be a real non-symlink directory",
+                    ));
+                }
+            }
+            Err(_) => {
+                fs::create_dir_all(&authorized_root).map_err(|err| {
+                    open_science_err(
+                        "OPEN_SCIENCE_WORKSPACE_UNAVAILABLE",
+                        "open_science.invalid_request",
+                        format!("failed to prepare workspace directory: {err}"),
+                    )
+                })?;
+            }
+        }
+        authorized_root
+    };
+
+    Ok((ws_id, workspace_root))
+}
+
+fn record_exported_output(app: &tauri::AppHandle, saved_path: &Path) {
+    let agent_state = app.state::<AgentHostState>();
+    agent_state.record_exported_file(saved_path.to_path_buf());
+    if let (Some(parent), Some(verified_dirs)) = (
+        saved_path.parent(),
+        app.try_state::<crate::local_file_actions::VerifiedLocalOutputDirectories>(),
+    ) {
+        verified_dirs.record(parent);
+    }
+}
+
+#[tauri::command]
+pub async fn open_science_list_registries(
+    window: WebviewWindow,
+    state: State<'_, ApplicationServiceState>,
+) -> Result<OpenScienceRegistriesResponse, ShellError> {
+    validate_application_window(&window)?;
+    let proxy_policy = state.ordinary_proxy_policy();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = proxy_policy;
+        list_open_science_registries_core()
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn open_science_inspect_owid(
+    window: WebviewWindow,
+    state: State<'_, ApplicationServiceState>,
+    slug: String,
+) -> Result<OwidChartMetadata, ShellError> {
+    validate_application_window(&window)?;
+    let clean_slug = validate_owid_slug(&slug).map_err(map_open_science_error)?;
+    let proxy_policy = state.ordinary_proxy_policy();
+    tauri::async_runtime::spawn_blocking(move || {
+        inspect_owid_with_policy(&clean_slug, proxy_policy)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn open_science_download_owid_to_workspace(
+    window: WebviewWindow,
+    state: State<'_, ApplicationServiceState>,
+    slug: String,
+    workspace_root: Option<String>,
+    workspace_id: Option<String>,
+) -> Result<OwidMaterializedResult, ShellError> {
+    validate_application_window(&window)?;
+    // Redline 1: validate slug before any network, store, or disk side effect.
+    let clean_slug = validate_owid_slug(&slug).map_err(map_open_science_error)?;
+    let proxy_policy = state.ordinary_proxy_policy();
+    let default_export_root = crate::agent::default_agent_export_root(&state);
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (ws_id, resolved_root) = resolve_and_prepare_workspace_for_ipc(
+            &app,
+            workspace_id.as_deref(),
+            workspace_root.as_deref(),
+            default_export_root.as_deref(),
+        )?;
+        let config = OpenScienceClientConfig::default().with_proxy_policy(proxy_policy);
+        let res = materialize_owid_to_workspace_core(
+            &clean_slug,
+            &ws_id,
+            &resolved_root,
+            &config,
+            &DownloadLimits::default(),
+        )?;
+        record_exported_output(&app, Path::new(&res.csv_saved_path));
+        record_exported_output(&app, Path::new(&res.meta_saved_path));
+        Ok(res)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn open_science_query_arcgis_layer(
+    window: WebviewWindow,
+    state: State<'_, ApplicationServiceState>,
+    request: ArcgisLayerQueryRequest,
+) -> Result<ArcgisLayerQueryResult, ShellError> {
+    validate_application_window(&window)?;
+    // Redline 1: validate basic request fields before spawning any work.
+    if request.layer_id.trim().is_empty() {
+        return Err(open_science_err(
+            "OPEN_SCIENCE_INVALID_REQUEST",
+            "open_science.invalid_request",
+            "ArcGIS layer_id must not be empty",
+        ));
+    }
+    if request.bbox.is_none() && request.aoi_geojson.is_none() {
+        return Err(open_science_err(
+            "OPEN_SCIENCE_INVALID_REQUEST",
+            "open_science.invalid_request",
+            "ArcGIS spatial query requires bbox or aoi_geojson",
+        ));
+    }
+    let proxy_policy = state.ordinary_proxy_policy();
+    let default_export_root = crate::agent::default_agent_export_root(&state);
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let workspace_root = if request.save_to_workspace {
+            let (_ws_id, resolved_root) = resolve_and_prepare_workspace_for_ipc(
+                &app,
+                request.workspace_id.as_deref(),
+                None,
+                default_export_root.as_deref(),
+            )?;
+            Some(resolved_root)
+        } else {
+            None
+        };
+        let config = OpenScienceClientConfig::default().with_proxy_policy(proxy_policy);
+        let (result, persisted_path) =
+            query_and_persist_arcgis_layer_core(&request, workspace_root.as_deref(), &config)?;
+        if let Some(saved_path) = persisted_path {
+            record_exported_output(&app, &saved_path);
+        }
+        Ok(result)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -2421,5 +3139,322 @@ mod tests {
             ),
             "non-443 port must NOT be admitted by open-science proxy allowlist"
         );
+    }
+
+    #[test]
+    fn phase2_trusted_proxy_allowlist_and_embedded_registries_valid() {
+        for host in [
+            "https://catalog.data.gov/api/3/action/package_search",
+            "https://open.canada.ca/data/api/3/action/package_search",
+            "https://ourworldindata.org/grapher/co2.csv",
+            "https://services.arcgis.com/xOi1kZaI0eWDREZv/ArcGIS/rest/services/NTAD_National_Bridge_Inventory/FeatureServer/0/query",
+            "https://geo.dot.gov/server/rest/services/Hosted/Natural_Gas_Pipelines_US_EIA/FeatureServer/0/query",
+        ] {
+            let url = reqwest::Url::parse(host).unwrap();
+            assert!(
+                is_trusted_open_science_proxy_host(&url),
+                "expected Tier-1 HTTPS:443 host to be trusted: {host}"
+            );
+        }
+
+        for blocked in [
+            "http://catalog.data.gov/api/3/action/package_search",
+            "https://catalog.data.gov:8443/api/3/action/package_search",
+            "https://127.0.0.1/grapher/co2.csv",
+            "https://10.0.0.5/FeatureServer/0/query",
+            "https://vpce-abc123.s3.us-east-1.vpce.amazonaws.com/file.tif",
+        ] {
+            let url = reqwest::Url::parse(blocked).unwrap();
+            assert!(
+                !is_trusted_open_science_proxy_host(&url),
+                "expected non-Tier-1/private/vpce URL to be rejected: {blocked}"
+            );
+        }
+
+        let registries = list_open_science_registries_core().expect("embedded registries");
+        assert!(registries
+            .ckan_portals
+            .iter()
+            .any(|p| p.id == "data_gov_us"));
+        assert!(registries
+            .arcgis_layers
+            .iter()
+            .any(|l| l.id == "ntad_bridges"));
+        assert!(registries
+            .arcgis_layers
+            .iter()
+            .any(|l| l.id == "ntad_railways"));
+        assert!(registries
+            .curated_providers
+            .iter()
+            .any(|p| p.provider_id == "pangaea"));
+        assert!(registries
+            .curated_providers
+            .iter()
+            .any(|p| p.provider_id == "bodc"));
+        assert!(registries
+            .curated_providers
+            .iter()
+            .any(|p| p.provider_id == "fao"));
+    }
+
+    #[test]
+    fn open_science_owid_materialize_writes_csv_and_meta_sidecar_confined() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let ws = std::env::temp_dir().join(format!(
+            "eostage-os-owid-{}-{}",
+            std::process::id(),
+            PARTIAL_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&ws).unwrap();
+
+        let limits = DownloadLimits {
+            max_bytes: 1024 * 1024,
+            idle_timeout: Duration::from_secs(10),
+            allow_loopback: true,
+        };
+
+        // 1. Invalid slug fails closed with ZERO disk side effects
+        let bad_err = materialize_owid_to_workspace_core(
+            "../evil",
+            "ws-owid",
+            &ws,
+            &OpenScienceClientConfig::default(),
+            &limits,
+        )
+        .expect_err("traversal slug must fail closed");
+        assert_eq!(bad_err.code, "OPEN_SCIENCE_INVALID_REQUEST");
+        assert!(!ws.join("downloads").exists());
+
+        // 2. Valid OWID metadata + CSV materializes atomic paired files
+        let meta_body = r#"{
+            "chart": {
+                "title": "Annual CO2 Emissions",
+                "subtitle": "Measured in tonnes",
+                "citation": "Global Carbon Project (2025)",
+                "license": "CC-BY-4.0"
+            },
+            "dateDownloaded": "2026-01-15",
+            "columns": {
+                "co2": {
+                    "titleShort": "Annual CO2",
+                    "unit": "tonnes",
+                    "shortUnit": "t",
+                    "timespan": "1950-2024"
+                }
+            }
+        }"#;
+        let csv_body = "Entity,Code,Year,co2\nWorld,OWID_WRL,2024,37000000000\n";
+        let meta_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            meta_body.len(),
+            meta_body
+        );
+        let csv_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            csv_body.len(),
+            csv_body
+        );
+        let html_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 26\r\nConnection: close\r\n\r\n<!DOCTYPE html><html></html>";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let meta_resp_2 = meta_resp.clone();
+        let server = thread::spawn(move || {
+            let responses = [meta_resp, csv_resp, meta_resp_2, html_resp.to_owned()];
+            for resp in responses {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let config = OpenScienceClientConfig {
+            owid_base_url: format!("http://{addr}"),
+            allow_loopback_base_urls: true,
+            proxy_policy: ProxyPolicy::Direct,
+            ..Default::default()
+        };
+
+        let result = materialize_owid_to_workspace_core(
+            "annual-co2-emissions",
+            "ws-owid",
+            &ws,
+            &config,
+            &limits,
+        )
+        .expect("OWID materialization succeeds");
+
+        assert_eq!(
+            result.csv_relative_path,
+            "downloads/open_science/owid/annual-co2-emissions.csv"
+        );
+        assert_eq!(
+            result.meta_relative_path,
+            "downloads/open_science/owid/annual-co2-emissions.meta.json"
+        );
+        assert_eq!(result.citation, "Global Carbon Project (2025)");
+        assert_eq!(result.units, vec!["tonnes".to_owned()]);
+        assert_eq!(result.csv_bytes_written, csv_body.len() as u64);
+
+        let csv_disk = fs::read_to_string(&result.csv_saved_path).unwrap();
+        assert_eq!(csv_disk, csv_body);
+        let meta_disk: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&result.meta_saved_path).unwrap()).unwrap();
+        assert_eq!(meta_disk["schema_version"], "eostage.owid_sidecar.v1");
+        assert_eq!(meta_disk["sha256"], result.csv_sha256);
+        assert_eq!(meta_disk["citation"], "Global Carbon Project (2025)");
+
+        // 3. HTML masquerading as CSV is rejected before publish
+        let html_err = materialize_owid_to_workspace_core(
+            "html-error-chart",
+            "ws-owid",
+            &ws,
+            &config,
+            &limits,
+        )
+        .expect_err("HTML payload must be rejected");
+        assert_eq!(html_err.code, "OPEN_SCIENCE_INVALID_CSV");
+        assert!(!ws
+            .join("downloads/open_science/owid/html-error-chart.csv")
+            .exists());
+        assert!(!ws
+            .join("downloads/open_science/owid/html-error-chart.meta.json")
+            .exists());
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn open_science_arcgis_query_persists_confined_geojson_and_reports_truncation() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let ws = std::env::temp_dir().join(format!(
+            "eostage-os-arcgis-{}-{}",
+            std::process::id(),
+            PARTIAL_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&ws).unwrap();
+
+        let geojson_body = r#"{
+            "type": "FeatureCollection",
+            "exceededTransferLimit": true,
+            "features": [
+                {
+                    "type": "Feature",
+                    "id": 101,
+                    "geometry": {"type": "Point", "coordinates": [-122.25, 37.80]},
+                    "properties": {"OBJECTID": 101, "FACILITY_CARRIED_007": "BAY BRIDGE"}
+                },
+                {
+                    "type": "Feature",
+                    "id": 102,
+                    "geometry": {"type": "Point", "coordinates": [-122.24, 37.81]},
+                    "properties": {"OBJECTID": 102, "FACILITY_CARRIED_007": "OAKLAND SPAN"}
+                }
+            ]
+        }"#;
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/geo+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            geojson_body.len(),
+            geojson_body
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let resp2 = http_resp.clone();
+        let server = thread::spawn(move || {
+            for r in [http_resp, resp2] {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(r.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let config = OpenScienceClientConfig {
+            allow_loopback_base_urls: true,
+            proxy_policy: ProxyPolicy::Direct,
+            arcgis_metadata_cache_ttl: Duration::ZERO,
+            arcgis_layers_override: Some(vec![ArcgisLayerSpec {
+                id: "ntad_bridges".into(),
+                portal_id: "bts_ntad".into(),
+                display_name: "NTAD Bridges".into(),
+                publisher: "BTS".into(),
+                category: "linear_infrastructure".into(),
+                geometry_type: "Point".into(),
+                service_url: format!("http://{addr}/FeatureServer/0"),
+                out_fields: vec!["OBJECTID".into(), "FACILITY_CARRIED_007".into()],
+                default_max_record_count: 1000,
+                default_style: insar_provider::open_science::ArcgisLayerStyle {
+                    color: "#f59e0b".into(),
+                    radius: Some(4.0),
+                    width: None,
+                },
+            }]),
+            ..Default::default()
+        };
+
+        // 1. Read-only query (save_to_workspace = false) creates zero files
+        let (preview_res, preview_path) = query_and_persist_arcgis_layer_core(
+            &ArcgisLayerQueryRequest {
+                layer_id: "ntad_bridges".into(),
+                bbox: Some([-122.5, 37.5, -122.0, 38.0]),
+                max_features: Some(1),
+                save_to_workspace: false,
+                ..Default::default()
+            },
+            None,
+            &config,
+        )
+        .expect("read-only ArcGIS query succeeds");
+        assert!(preview_path.is_none());
+        assert!(preview_res.workspace_relative_path.is_none());
+        assert_eq!(preview_res.feature_count, 1);
+        assert!(preview_res.truncated);
+        assert!(preview_res.truncation_reason.is_some());
+        assert!(!ws.join("downloads").exists());
+
+        // 2. Persisted query (save_to_workspace = true) writes confined GeoJSON
+        let (saved_res, saved_path) = query_and_persist_arcgis_layer_core(
+            &ArcgisLayerQueryRequest {
+                layer_id: "ntad_bridges".into(),
+                bbox: Some([-122.5, 37.5, -122.0, 38.0]),
+                max_features: Some(1),
+                save_to_workspace: true,
+                ..Default::default()
+            },
+            Some(&ws),
+            &config,
+        )
+        .expect("persisted ArcGIS query succeeds");
+        let persisted = saved_path.expect("persisted geojson path");
+        assert!(persisted.exists());
+        let rel = saved_res
+            .workspace_relative_path
+            .as_deref()
+            .expect("relative path set");
+        assert!(rel.starts_with("downloads/open_science/arcgis/ntad_bridges_"));
+        assert!(rel.ends_with(".geojson"));
+        assert!(saved_res.truncated);
+        assert_eq!(saved_res.default_style.color, "#f59e0b");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&persisted).unwrap()).unwrap();
+        assert_eq!(parsed["type"], "FeatureCollection");
+        assert_eq!(parsed["features"].as_array().unwrap().len(), 1);
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&ws);
     }
 }

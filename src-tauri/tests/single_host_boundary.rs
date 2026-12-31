@@ -1345,6 +1345,10 @@ fn open_science_commands_are_registered_and_guarded() {
         "open_science_search",
         "open_science_resolve_files",
         "open_science_download_file_to_workspace",
+        "open_science_list_registries",
+        "open_science_inspect_owid",
+        "open_science_download_owid_to_workspace",
+        "open_science_query_arcgis_layer",
     ] {
         assert!(
             shell.contains(&format!("open_science_commands::{command},")),
@@ -1368,4 +1372,46 @@ fn open_science_commands_are_registered_and_guarded() {
             "{command} must run off the window thread"
         );
     }
+}
+
+#[test]
+fn wsl2_commands_are_registered_and_guarded() {
+    let shell = include_str!("../src/lib.rs");
+    let wsl2_cmds = include_str!("../src/wsl2_commands.rs");
+
+    assert!(
+        wsl2_cmds.contains("tauri::async_runtime::spawn_blocking("),
+        "wsl2_commands must offload blocking work via spawn_blocking"
+    );
+
+    for command in [
+        "wsl2_preflight",
+        "wsl2_install_rootfs",
+        "wsl2_uninstall_rootfs",
+        "wsl2_cancel_run",
+    ] {
+        assert!(
+            shell.contains(&format!("wsl2_commands::{command},")),
+            "{command} must be registered in generate_handler!"
+        );
+        let body = command_block(wsl2_cmds, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must be async"
+        );
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{command} must validate application window"
+        );
+        assert!(
+            body.contains("run_blocking(move ||"),
+            "{command} must run off the window thread"
+        );
+    }
+
+    let install_body = command_block(wsl2_cmds, "wsl2_install_rootfs");
+    assert!(
+        install_body.contains("state.ordinary_proxy_policy()"),
+        "wsl2_install_rootfs must respect app network proxy policy"
+    );
 }

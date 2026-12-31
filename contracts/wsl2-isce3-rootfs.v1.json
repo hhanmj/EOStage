@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "distro_name": "EOStage-ISCE3",
+  "default_user": "eostage",
+  "work_root_posix": "/var/eostage",
+  "conda_env_dir": "/opt/eostage-env",
+  "rootfs_version": "0.2.1",
+  "arch": "x86_64",
+  "archive_format": "tar.gz",
+  "allowed_https_origins": [
+    "https://github.com/hhanmj/EOStage/releases/download/"
+  ],
+  "download_url_template": "https://github.com/hhanmj/EOStage/releases/download/wsl2-rootfs-v{rootfs_version}/eostage-isce3-rootfs-{rootfs_version}-{arch}.tar.gz",
+  "download_url": "https://github.com/hhanmj/EOStage/releases/download/wsl2-rootfs-v0.2.1/eostage-isce3-rootfs-0.2.1-x86_64.tar.gz",
+  "compressed_sha256": "__RELEASE_ARTIFACT_SHA256__",
+  "uncompressed_tar_sha256": "__RELEASE_ARTIFACT_TAR_SHA256__",
+  "max_archive_bytes": 6442450944,
+  "min_free_disk_gb": 25.0,
+  "min_wsl_kernel": "5.15.0",
+  "recommended_gpu_wsl_kernel": "5.15.0",
+  "expected_packages": {
+    "isce3": "0.23.0",
+    "nisar": "0.14.0",
+    "compass": "0.5.4",
+    "dolphin": "0.28.0",
+    "mintpy": "1.6.1",
+    "snaphu": "2.0.7",
+    "numpy": "1.26.4",
+    "gdal": "3.9.2",
+    "h5py": "3.11.0",
+    "bwrap": "0.9.0"
+  },
+  "wsl_conf_policy": {
+    "default_user": "eostage",
+    "automount_enabled": true,
+    "automount_options": "metadata,umask=22,fmask=11",
+    "interop_enabled": false,
+    "append_windows_path": false
+  }
+}
