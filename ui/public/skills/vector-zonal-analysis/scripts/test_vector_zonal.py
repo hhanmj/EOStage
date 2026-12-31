@@ -132,6 +132,37 @@ class TestVectorZonalCore(unittest.TestCase):
         self.assertAlmostEqual(stats["min"], 0.0, places=6)
         self.assertAlmostEqual(stats["max"], 20.0, places=6)
 
+    def test_projected_feet_crs_unit_conversion_for_buffer(self) -> None:
+        wkt_ft = (
+            'PROJCS["NAD83 / California zone 3 (ftUS)",'
+            'GEOGCS["NAD83",DATUM["North_American_Datum_1983",'
+            'SPHEROID["GRS 1980",6378137,298.257222101]],'
+            'UNIT["degree",0.0174532925199433]],'
+            'UNIT["US survey foot",0.3048006096012192]]'
+        )
+        native_dist, factor, area_scale = vz.compute_buffer_distance_and_area_scale(100.0, wkt_ft)
+        self.assertAlmostEqual(factor, 0.3048006096012192, places=10)
+        self.assertAlmostEqual(native_dist, 100.0 / 0.3048006096012192, places=6)
+        self.assertAlmostEqual(area_scale, factor * factor, places=10)
+
+        wkt_intl_ft = 'PROJCS["State Plane Intl Ft",GEOGCS["WGS 84",UNIT["degree",0.0174533]],UNIT["foot",0.3048]]'
+        d_ft, f_ft, a_ft = vz.compute_buffer_distance_and_area_scale(304.8, wkt_intl_ft)
+        self.assertAlmostEqual(f_ft, 0.3048, places=10)
+        self.assertAlmostEqual(d_ft, 1000.0, places=6)
+        self.assertAlmostEqual(a_ft, 0.3048 * 0.3048, places=10)
+
+    def test_in_zone_nodata_preserved_in_valid_fraction(self) -> None:
+        # 100 in-polygon pixels (1 valid = 5.0, 99 NoData = -9999.0) + 10 outside-polygon pixels
+        data = [[5.0] + [-9999.0] * 9] + [[-9999.0] * 10 for _ in range(9)] + [[999.0] * 10]
+        inside_mask = [[True] * 10 for _ in range(10)] + [[False] * 10]
+        inside = vz.extract_in_polygon_pixels(data, inside_mask)
+        stats = vz.compute_zonal_stats(inside, nodata=-9999.0, categorical=False)
+        self.assertEqual(stats["total_count"], 100)
+        self.assertEqual(stats["valid_count"], 1)
+        self.assertEqual(stats["nodata_count"], 99)
+        self.assertAlmostEqual(stats["valid_fraction"], 0.01, places=6)
+        self.assertAlmostEqual(stats["mean"], 5.0, places=6)
+
     def test_zonal_stats_all_nodata_returns_null_not_zero(self) -> None:
         stats = vz.compute_zonal_stats([-9999.0, float("nan")], nodata=-9999.0)
         self.assertEqual(stats["status"], "all_nodata")
@@ -196,7 +227,7 @@ class TestVectorZonalCore(unittest.TestCase):
             os.environ["CPL_VSIL_CURL_ALLOWED_EXTENSIONS"] = "NONE"
 
             # Embedded VSI URI & control char must be blocked.
-            for bad in ("vrt:///vsicurl/https://example.com/a.tif", "file:///etc/passwd", "a\nb.tif"):
+            for bad in ("vrt:///vsicurl/https://example.com/a.tif", "file:///nonexistent/local/sample.geojson", "a\nb.tif"):
                 with self.assertRaises(vz.VectorZonalError):
                     vz.resolve_input_path(bad)
 
@@ -222,7 +253,7 @@ class TestVectorZonalCore(unittest.TestCase):
                     self.assertEqual(ctx_out.exception.rule_id, "ZONE_VIOLATION")
 
                 with self.assertRaises(vz.VectorZonalError) as ctx_zf:
-                    vz.resolve_output_dir(str(base / ".eostage"))
+                    vz.resolve_output_dir(str(base / "scratch" / ".runs"))
                 self.assertEqual(ctx_zf.exception.rule_id, "ZONE_VIOLATION")
 
                 sample = resolved_w / "zonal_stats.json"

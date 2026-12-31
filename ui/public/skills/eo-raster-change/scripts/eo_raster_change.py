@@ -134,9 +134,21 @@ def _reject_remote_uri(raw: str | Path) -> str:
 
 
 def _is_forbidden_zone_f(path: Path) -> bool:
+    raw_forbidden = os.environ.get("EOSTAGE_FORBIDDEN_PATHS_JSON", "").strip()
+    if raw_forbidden:
+        try:
+            items = json.loads(raw_forbidden)
+        except json.JSONDecodeError:
+            items = []
+        if isinstance(items, list):
+            resolved = path.resolve(strict=False)
+            for entry in items:
+                if not isinstance(entry, str) or not entry.strip():
+                    continue
+                forb_root = Path(entry.strip()).resolve(strict=False)
+                if resolved == forb_root or forb_root in resolved.parents:
+                    return True
     parts_lower = [p.lower() for p in path.parts]
-    if ".eostage" in parts_lower:
-        return True
     for i in range(len(parts_lower) - 1):
         if parts_lower[i] == "scratch" and parts_lower[i + 1] == ".runs":
             return True
@@ -811,6 +823,31 @@ def _preflight_float_reflectance(sa: Any, sb: Any, sensor: str, allow_low_dn: bo
     return True
 
 
+def build_output_profile(
+    src_profile: dict[str, Any],
+    *,
+    height: int,
+    width: int,
+    nodata: float = DEFAULT_NODATA,
+) -> dict[str, Any]:
+    """Build a valid GeoTIFF output profile resetting incompatible inherited block sizes."""
+    profile = dict(src_profile)
+    profile.pop("blockxsize", None)
+    profile.pop("blockysize", None)
+    profile.update(
+        driver="GTiff",
+        dtype="float32",
+        count=1,
+        nodata=nodata,
+        compress="deflate",
+    )
+    if height >= 16 and width >= 16:
+        profile.update(tiled=True, blockxsize=256, blockysize=256)
+    else:
+        profile.update(tiled=False)
+    return profile
+
+
 def _write_index_geotiff(
     path_a: Path,
     path_b: Path,
@@ -843,14 +880,11 @@ def _write_index_geotiff(
                     (sm.height, sm.width),
                 )
             skip_block_dc = _preflight_float_reflectance(sa, sb, sensor, allow_low_dn)
-            profile = sa.profile.copy()
-            profile.update(
-                driver="GTiff",
-                dtype="float32",
-                count=1,
+            profile = build_output_profile(
+                sa.profile,
+                height=sa.height,
+                width=sa.width,
                 nodata=DEFAULT_NODATA,
-                tiled=True,
-                compress="deflate",
             )
             tmp_path = out_path.with_name(f"{out_path.name}.tmp.{os.getpid()}")
             valid_total = 0

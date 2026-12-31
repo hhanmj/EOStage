@@ -2237,7 +2237,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "对断层线执行 500 米缓冲区分析，若输入为 EPSG:4326 则自动重投影至合适 UTM 带"
     ],
     "fileCount": 3,
-    "totalBytes": 60707,
+    "totalBytes": 67975,
     "files": [
       {
         "path": "SKILL.md",
@@ -2246,12 +2246,12 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "scripts/test_vector_zonal.py",
-        "sizeBytes": 13141,
+        "sizeBytes": 15035,
         "kind": "script"
       },
       {
         "path": "scripts/vector_zonal.py",
-        "sizeBytes": 41663,
+        "sizeBytes": 47037,
         "kind": "script"
       }
     ]
@@ -2279,7 +2279,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "对 Landsat C2 L2 近红外与短波红外波段分块计算 NBR 指数并输出 -9999 NoData"
     ],
     "fileCount": 3,
-    "totalBytes": 59111,
+    "totalBytes": 61427,
     "files": [
       {
         "path": "SKILL.md",
@@ -2288,12 +2288,12 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "scripts/eo_raster_change.py",
-        "sizeBytes": 44046,
+        "sizeBytes": 45187,
         "kind": "script"
       },
       {
         "path": "scripts/test_eo_raster_change.py",
-        "sizeBytes": 9725,
+        "sizeBytes": 10900,
         "kind": "script"
       }
     ]
@@ -2321,7 +2321,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "基于 GNSS CSV 时序绘制含 95% 置信阴影带与误差棒的 GRL 单栏插图"
     ],
     "fileCount": 4,
-    "totalBytes": 46702,
+    "totalBytes": 47260,
     "files": [
       {
         "path": "SKILL.md",
@@ -2335,7 +2335,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "scripts/pub_carto.py",
-        "sizeBytes": 32627,
+        "sizeBytes": 33185,
         "kind": "script"
       },
       {
@@ -2368,7 +2368,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "核验 Sentinel-1 或 NISAR 升降轨二维分解条件数并将解缠相位弧度换算为毫米"
     ],
     "fileCount": 3,
-    "totalBytes": 44665,
+    "totalBytes": 45223,
     "files": [
       {
         "path": "SKILL.md",
@@ -2377,7 +2377,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "scripts/geodetic_qa.py",
-        "sizeBytes": 31571,
+        "sizeBytes": 32129,
         "kind": "script"
       },
       {

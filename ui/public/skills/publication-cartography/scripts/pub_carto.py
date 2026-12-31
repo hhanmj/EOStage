@@ -182,9 +182,21 @@ def _reject_remote_uri(raw: str | Path) -> str:
 
 
 def _is_forbidden_zone_f(path: Path) -> bool:
+    raw_forbidden = os.environ.get("EOSTAGE_FORBIDDEN_PATHS_JSON", "").strip()
+    if raw_forbidden:
+        try:
+            items = json.loads(raw_forbidden)
+        except json.JSONDecodeError:
+            items = []
+        if isinstance(items, list):
+            resolved = path.resolve(strict=False)
+            for entry in items:
+                if not isinstance(entry, str) or not entry.strip():
+                    continue
+                forb_root = Path(entry.strip()).resolve(strict=False)
+                if resolved == forb_root or forb_root in resolved.parents:
+                    return True
     parts_lower = [p.lower() for p in path.parts]
-    if ".eostage" in parts_lower:
-        return True
     for i in range(len(parts_lower) - 1):
         if parts_lower[i] == "scratch" and parts_lower[i + 1] == ".runs":
             return True

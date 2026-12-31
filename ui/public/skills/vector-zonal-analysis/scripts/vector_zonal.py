@@ -49,9 +49,11 @@ except ImportError:
 
 try:
     import rasterio
+    from rasterio.features import geometry_mask as _rio_geometry_mask
     from rasterio.mask import mask as _rio_mask
 except ImportError:
     rasterio = None  # type: ignore[assignment]
+    _rio_geometry_mask = None  # type: ignore[assignment]
     _rio_mask = None  # type: ignore[assignment]
 
 SKILL_ID = "vector-zonal-analysis"
@@ -133,9 +135,21 @@ def _reject_remote_uri(raw: str | Path) -> str:
 
 
 def _is_forbidden_zone_f(path: Path) -> bool:
+    raw_forbidden = os.environ.get("EOSTAGE_FORBIDDEN_PATHS_JSON", "").strip()
+    if raw_forbidden:
+        try:
+            items = json.loads(raw_forbidden)
+        except json.JSONDecodeError:
+            items = []
+        if isinstance(items, list):
+            resolved = path.resolve(strict=False)
+            for entry in items:
+                if not isinstance(entry, str) or not entry.strip():
+                    continue
+                forb_root = Path(entry.strip()).resolve(strict=False)
+                if resolved == forb_root or forb_root in resolved.parents:
+                    return True
     parts_lower = [p.lower() for p in path.parts]
-    if ".eostage" in parts_lower:
-        return True
     for i in range(len(parts_lower) - 1):
         if parts_lower[i] == "scratch" and parts_lower[i + 1] == ".runs":
             return True
@@ -819,6 +833,82 @@ def _atomic_write_geojson(gdf: Any, target: Path) -> Path:
     return target
 
 
+def projected_linear_unit_factor_to_meters(crs_obj: Any) -> float:
+    """Return conversion factor from projected CRS linear units to meters (1.0 for meters)."""
+    if crs_obj is None:
+        raise VectorZonalError("PHY-CRS-003", "Missing CRS when inspecting linear units.")
+    # Prefer pyproj when installed
+    if pyproj is not None:
+        try:
+            parsed = crs_obj if isinstance(crs_obj, pyproj.CRS) else pyproj.CRS.from_user_input(parse_crs_string(crs_obj))
+            if parsed.axis_info:
+                factor = parsed.axis_info[0].unit_conversion_factor
+                if factor is not None and math.isfinite(float(factor)) and float(factor) > 0.0:
+                    return float(factor)
+        except Exception:
+            pass
+    # rasterio.crs.CRS exposes linear_units_factor -> (unit_name, factor_to_m)
+    luf = getattr(crs_obj, "linear_units_factor", None)
+    if isinstance(luf, (tuple, list)) and len(luf) == 2:
+        try:
+            factor = float(luf[1])
+            if math.isfinite(factor) and factor > 0.0:
+                return factor
+        except (TypeError, ValueError):
+            pass
+    text = parse_crs_string(crs_obj)
+    if not text:
+        raise VectorZonalError("PHY-CRS-003", "Empty CRS when inspecting linear units.")
+    # Strip embedded GEOGCS/BASEGEOGCRS/GEOGCRS blocks before reading WKT linear UNIT[..., factor]
+    upper = text.upper()
+    # Look for the last UNIT["...", <factor>] in a projected WKT definition
+    unit_matches = re.findall(r'UNIT\s*\[\s*"([^"]+)"\s*,\s*([0-9.eE+-]+)\s*[\],]', text, flags=re.IGNORECASE)
+    if unit_matches and ("PROJCS[" in upper or "PROJCRS[" in upper or "PROJECTEDCRS[" in upper):
+        last_name, last_factor_str = unit_matches[-1]
+        if "DEGREE" not in last_name.upper():
+            factor = float(last_factor_str)
+            if math.isfinite(factor) and factor > 0.0:
+                return factor
+    lower = text.lower()
+    if any(tok in lower for tok in ("us survey foot", "us_survey_foot", "foot_us", "ftus", "survey foot", "+units=us-ft")):
+        return 1200.0 / 3937.0
+    if any(tok in lower for tok in ("international foot", "foot", "+units=ft")):
+        return 0.3048
+    if "+to_meter=" in lower:
+        m = re.search(r"\+to_meter=([0-9.eE+-]+)", lower)
+        if m:
+            factor = float(m.group(1))
+            if math.isfinite(factor) and factor > 0.0:
+                return factor
+    return 1.0
+
+
+def compute_buffer_distance_and_area_scale(distance_m: float, crs_obj: Any) -> tuple[float, float, float]:
+    """Return ``(native_distance, unit_factor_to_m, area_to_m2_scale)`` for metric buffers."""
+    if not math.isfinite(distance_m) or distance_m < 0.0:
+        raise VectorZonalError("INVALID_DISTANCE", f"Buffer distance must be finite and >= 0, got {distance_m}.")
+    factor = projected_linear_unit_factor_to_meters(crs_obj)
+    if not math.isfinite(factor) or factor <= 0.0:
+        raise VectorZonalError("PHY-CRS-003", f"Invalid linear unit conversion factor: {factor}.")
+    return (float(distance_m) / factor, factor, factor * factor)
+
+
+def extract_in_polygon_pixels(band_data: Any, inside_mask: Any) -> Any:
+    """Select ALL in-polygon pixels (preserving in-zone NoData/NaN for valid_fraction)."""
+    if np is not None:
+        arr = np.asarray(band_data, dtype=np.float64)
+        mask = np.asarray(inside_mask, dtype=bool)
+        if arr.shape != mask.shape:
+            raise VectorZonalError("PHY-CRS-004", f"Band shape {arr.shape} != polygon mask shape {mask.shape}.")
+        return arr[mask]
+    out: list[float] = []
+    for row_v, row_m in zip(band_data, inside_mask):
+        for v, m in zip(row_v, row_m):
+            if bool(m):
+                out.append(float(v))
+    return out
+
+
 def _cmd_zonal(args: argparse.Namespace) -> int:
     zones_path = resolve_input_path(args.zones)
     raster_path = resolve_input_path(args.raster)
@@ -856,17 +946,29 @@ def _cmd_zonal(args: argparse.Namespace) -> int:
                 stats = _empty_zonal_result(0, 0, args.categorical)
             else:
                 try:
-                    clipped, _ = _rio_mask(src, [geom.__geo_interface__], crop=True, filled=False)
+                    clipped, clipped_transform = _rio_mask(
+                        src, [geom.__geo_interface__], crop=True, filled=True, indexes=args.band
+                    )
                 except ValueError as exc:
                     if "do not overlap" in str(exc).lower():
                         stats = _empty_zonal_result(0, 0, args.categorical)
                     else:
                         raise
                 else:
-                    band = clipped[args.band - 1]
-                    valid_raw = np.asarray(band.data, dtype=np.float64)
-                    mask = np.asarray(band.mask, dtype=bool)
-                    inside = valid_raw[~mask]
+                    if _rio_geometry_mask is None:
+                        raise VectorZonalError(
+                            "OPTIONAL_DEP_MISSING",
+                            "GeoTIFF zonal statistics require 'rasterio.features.geometry_mask'.",
+                        )
+                    # Compute polygon membership independently so in-zone NoData/NaN pixels remain
+                    # in total_count, nodata_count, and valid_fraction (only outside pixels excluded).
+                    inside_mask = _rio_geometry_mask(
+                        [geom.__geo_interface__],
+                        out_shape=clipped.shape,
+                        transform=clipped_transform,
+                        invert=True,
+                    )
+                    inside = extract_in_polygon_pixels(clipped, inside_mask)
                     stats = compute_zonal_stats(inside, nodata=nodata, categorical=args.categorical)
             rec: dict[str, Any] = {"zone_id": str(zone_id), "unit": args.unit}
             rec.update(stats)
@@ -942,8 +1044,11 @@ def _cmd_buffer(args: argparse.Namespace) -> int:
         gdf = gdf.to_crs(rec)
         reprojected_to = rec
     used_crs = parse_crs_string(gdf.crs)
-    gdf["geometry"] = gdf.geometry.buffer(float(args.distance_m))
-    gdf["buffer_area_m2"] = gdf.geometry.area
+    native_distance, linear_unit_to_m, area_to_m2_scale = compute_buffer_distance_and_area_scale(
+        float(args.distance_m), gdf.crs
+    )
+    gdf["geometry"] = gdf.geometry.buffer(native_distance)
+    gdf["buffer_area_m2"] = gdf.geometry.area * area_to_m2_scale
     out_vec = _atomic_write_geojson(gdf, _resolve_output(out_dir, "buffered.geojson"))
     meta_path = atomic_write_json(
         _resolve_output(out_dir, "buffer_meta.json"),
@@ -952,6 +1057,8 @@ def _cmd_buffer(args: argparse.Namespace) -> int:
             "skill_version": SKILL_VERSION,
             "mode": "buffer",
             "distance_m": float(args.distance_m),
+            "distance_native_units": native_distance,
+            "linear_unit_to_m": linear_unit_to_m,
             "source_crs": orig_crs,
             "output_crs": used_crs,
             "auto_reprojected_to": reprojected_to,

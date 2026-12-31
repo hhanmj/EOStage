@@ -176,6 +176,27 @@ class TestEoRasterChangeCore(unittest.TestCase):
             erc._preflight_float_reflectance(sa_swath, sb_swath, "sentinel2_l2a_pb04", False)
         self.assertEqual(c2.exception.rule_id, "PHY-OPT-001")
 
+    def test_build_output_profile_resets_striped_block_sizes(self) -> None:
+        striped_1 = {"driver": "GTiff", "tiled": False, "blockxsize": 100, "blockysize": 1, "dtype": "uint16"}
+        out_1 = erc.build_output_profile(striped_1, height=100, width=100)
+        self.assertTrue(out_1["tiled"])
+        self.assertEqual(out_1["blockxsize"] % 16, 0)
+        self.assertEqual(out_1["blockysize"] % 16, 0)
+        self.assertEqual(out_1["dtype"], "float32")
+        self.assertEqual(out_1["nodata"], erc.DEFAULT_NODATA)
+
+        striped_13 = {"driver": "GTiff", "tiled": False, "blockxsize": 50, "blockysize": 13, "dtype": "float32"}
+        out_13 = erc.build_output_profile(striped_13, height=64, width=64)
+        self.assertTrue(out_13["tiled"])
+        self.assertEqual(out_13["blockxsize"], 256)
+        self.assertEqual(out_13["blockysize"], 256)
+
+        tiny = {"driver": "GTiff", "tiled": False, "blockxsize": 8, "blockysize": 1, "dtype": "uint16"}
+        out_tiny = erc.build_output_profile(tiny, height=8, width=8)
+        self.assertFalse(out_tiny["tiled"])
+        self.assertNotIn("blockxsize", out_tiny)
+        self.assertNotIn("blockysize", out_tiny)
+
     def test_sidecar_schema_and_all_nodata_error(self) -> None:
         with self.assertRaises(erc.RasterChangeError) as ctx:
             erc.summarize_change_array([-9999.0, float("nan")], nodata=-9999.0)
