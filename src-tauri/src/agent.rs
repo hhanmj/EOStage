@@ -2920,6 +2920,16 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
             if !custom.enabled || disabled_skills.contains(&custom.id) {
                 continue;
             }
+            let custom_dir = data_dir.join("skills_custom").join(&custom.id);
+            match load_skill_pack_context(Some(data_dir), &custom_dir) {
+                Err(_denied) => continue,
+                Ok(Some((_, _, perms)))
+                    if !perms.has(insar_agent::skill_pack::SkillPackCapability::DataRead) =>
+                {
+                    continue;
+                }
+                Ok(_) => {}
+            }
             let safe_name = insar_agent::history::outbound_text(custom.name.trim());
             let safe_slash = insar_agent::history::outbound_text(custom.slash_command.trim());
             let safe_desc = truncate_skill_summary(
@@ -2946,7 +2956,10 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
 
 fn render_skill_catalog_summary(app_data_dir: Option<&Path>) -> Option<String> {
     let manager = match app_data_dir {
-        Some(data_dir) => crate::control_plane::load_skill_catalog_on_startup(data_dir, false).ok(),
+        Some(data_dir) => {
+            let allow_offline = crate::control_plane::read_allow_offline_catalog_override(data_dir);
+            crate::control_plane::load_skill_catalog_on_startup(data_dir, allow_offline).ok()
+        }
         None => {
             let cfg = insar_agent::skill_catalog::SkillCatalogConfig::new(
                 std::env::temp_dir().join("eostage-skill-catalog-embedded-only"),
@@ -3513,10 +3526,31 @@ fn search_skill_matches(
     hits
 }
 
+struct ResolvedSkillSource {
+    skill_dir: PathBuf,
+    source_label: String,
+    pack_root: Option<PathBuf>,
+    available_files: Vec<String>,
+    inline_fallback: Option<String>,
+}
+
+fn resolve_skill_pack_file_path(skill_prefix: &str, rel_str: &str) -> Result<String, &'static str> {
+    if skill_prefix.is_empty() {
+        return Ok(rel_str.to_owned());
+    }
+    if rel_str.starts_with(skill_prefix) {
+        return Ok(rel_str.to_owned());
+    }
+    if rel_str.starts_with("skills/") {
+        return Err("FILE_OUTSIDE_ALLOWLIST");
+    }
+    Ok(format!("{skill_prefix}{rel_str}"))
+}
+
 fn resolve_skill_dir_and_source(
     app_data_dir: Option<&Path>,
     skill_id: &str,
-) -> Option<(PathBuf, String, Vec<String>, Option<String>)> {
+) -> Option<ResolvedSkillSource> {
     if let Some(data_dir) = app_data_dir {
         if let Some(custom) = crate::application::load_custom_skills_at(data_dir)
             .into_iter()
@@ -3533,15 +3567,16 @@ fn resolve_skill_dir_and_source(
             } else {
                 vec!["SKILL.md".to_owned()]
             };
-            return Some((
-                dir,
-                "custom".to_owned(),
-                files,
-                Some(format!(
+            return Some(ResolvedSkillSource {
+                skill_dir: dir.clone(),
+                source_label: "custom".to_owned(),
+                pack_root: Some(dir),
+                available_files: files,
+                inline_fallback: Some(format!(
                     "# {}\n\n{}\n\n{}\n",
                     custom.name, custom.description, custom.prompt
                 )),
-            ));
+            });
         }
         if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
             if let Ok(mut status) =
@@ -3553,20 +3588,21 @@ fn resolve_skill_dir_and_source(
                         continue;
                     }
                     if let Some(bundled) = plugin.bundled_skills.iter().find(|s| s.id == skill_id) {
-                        let skill_dir = PathBuf::from(&plugin.install_path)
-                            .join("skills")
-                            .join(&bundled.id);
+                        let plugin_root = PathBuf::from(&plugin.install_path);
+                        let skill_dir = plugin_root.join("skills").join(&bundled.id);
                         let files = if skill_dir.is_dir() {
                             collect_relative_skill_files(&skill_dir)
                         } else {
                             vec!["SKILL.md".to_owned()]
                         };
-                        return Some((
+                        return Some(ResolvedSkillSource {
                             skill_dir,
-                            format!("plugin:{}", plugin.id),
-                            files,
-                            (!bundled.prompt.trim().is_empty()).then(|| bundled.prompt.clone()),
-                        ));
+                            source_label: format!("plugin:{}", plugin.id),
+                            pack_root: Some(plugin_root),
+                            available_files: files,
+                            inline_fallback: (!bundled.prompt.trim().is_empty())
+                                .then(|| bundled.prompt.clone()),
+                        });
                     }
                 }
             }
@@ -3588,7 +3624,13 @@ fn resolve_skill_dir_and_source(
             } else {
                 manifest_files
             };
-            return Some((skill_dir, "builtin".to_owned(), files, None));
+            return Some(ResolvedSkillSource {
+                skill_dir,
+                source_label: "builtin".to_owned(),
+                pack_root: None,
+                available_files: files,
+                inline_fallback: None,
+            });
         }
     }
     let embedded_files = embedded_builtin_skill_files(skill_id);
@@ -3598,7 +3640,13 @@ fn resolve_skill_dir_and_source(
         } else {
             manifest_files
         };
-        return Some((PathBuf::new(), "builtin".to_owned(), files, None));
+        return Some(ResolvedSkillSource {
+            skill_dir: PathBuf::new(),
+            source_label: "builtin".to_owned(),
+            pack_root: None,
+            available_files: files,
+            inline_fallback: None,
+        });
     }
     None
 }
@@ -3628,9 +3676,7 @@ fn execute_skill_read(app_data_dir: Option<&Path>, input: &Value) -> Value {
         }
     }
 
-    let Some((skill_dir, source_label, available_files, inline_fallback)) =
-        resolve_skill_dir_and_source(app_data_dir, skill_id)
-    else {
+    let Some(resolved) = resolve_skill_dir_and_source(app_data_dir, skill_id) else {
         if let Some(data_dir) = app_data_dir {
             if let Ok(rt_plugins) = crate::application::discover_runtime_plugins_dir() {
                 let plugins =
@@ -3655,42 +3701,91 @@ fn execute_skill_read(app_data_dir: Option<&Path>, input: &Value) -> Value {
             "message": format!("未找到技能 `{skill_id}`"),
         });
     };
+    let skill_dir = resolved.skill_dir;
+    let source_label = resolved.source_label;
+    let inline_fallback = resolved.inline_fallback;
 
-    let mut pack_root_and_ctx: Option<(PathBuf, VerifiedSkillPackContext)> = None;
-    let available_files: Vec<String> = if source_label.starts_with("plugin:") {
-        if let Some(data_dir) = app_data_dir {
-            let plugin_id = source_label.strip_prefix("plugin:").unwrap_or("");
-            let plugin_root = data_dir.join("plugins").join(plugin_id);
-            match load_skill_pack_context(Some(data_dir), &plugin_root) {
-                Ok(Some((manifest, digest, effective))) => {
-                    if !effective.has(insar_agent::skill_pack::SkillPackCapability::DataRead) {
-                        return json!({
-                            "ok": false,
-                            "skill_id": skill_id,
-                            "pack_id": manifest.id,
-                            "error": "PERMISSION_DENIED",
-                            "recoverable": false,
-                            "message": "该技能包尚未授予 data.read 权限",
-                        });
-                    }
-                    let allowlist: Vec<String> =
-                        manifest.files.iter().map(|f| f.path.clone()).collect();
-                    pack_root_and_ctx =
-                        Some((plugin_root, VerifiedSkillPackContext { manifest, digest }));
-                    allowlist
-                }
-                Ok(None) => available_files,
-                Err(mut err_json) => {
-                    err_json["skill_id"] = json!(skill_id);
-                    return err_json;
+    let mut pack_root_and_ctx: Option<(PathBuf, VerifiedSkillPackContext, String)> = None;
+    let available_files: Vec<String> =
+        if source_label.starts_with("plugin:") || source_label == "custom" {
+            let Some(pack_root) = resolved.pack_root else {
+                return json!({
+                    "ok": false,
+                    "skill_id": skill_id,
+                    "error": "FILE_OUTSIDE_ALLOWLIST",
+                    "recoverable": false,
+                    "message": "skill pack root directory is missing",
+                });
+            };
+            if source_label.starts_with("plugin:") {
+                let root_ok = std::fs::symlink_metadata(&pack_root)
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(false);
+                if !root_ok {
+                    return json!({
+                        "ok": false,
+                        "skill_id": skill_id,
+                        "error": "FILE_OUTSIDE_ALLOWLIST",
+                        "recoverable": false,
+                        "message": "plugin skill pack root must be a regular non-symlink directory",
+                    });
                 }
             }
+            if let Some(data_dir) = app_data_dir {
+                match load_skill_pack_context(Some(data_dir), &pack_root) {
+                    Ok(Some((manifest, digest, effective))) => {
+                        if !effective.has(insar_agent::skill_pack::SkillPackCapability::DataRead) {
+                            return json!({
+                                "ok": false,
+                                "skill_id": skill_id,
+                                "pack_id": manifest.id,
+                                "error": "PERMISSION_DENIED",
+                                "recoverable": false,
+                                "message": "该技能包尚未授予 data.read 权限",
+                            });
+                        }
+                        let candidate_prefix = format!("skills/{skill_id}/");
+                        let skill_prefix = if source_label.starts_with("plugin:")
+                            && (skill_dir != pack_root
+                                || manifest
+                                    .files
+                                    .iter()
+                                    .any(|f| f.path.starts_with(&candidate_prefix)))
+                        {
+                            candidate_prefix
+                        } else {
+                            String::new()
+                        };
+                        let scoped_files: Vec<String> = manifest
+                            .files
+                            .iter()
+                            .filter_map(|f| {
+                                if skill_prefix.is_empty() {
+                                    Some(f.path.clone())
+                                } else {
+                                    f.path.strip_prefix(&skill_prefix).map(str::to_owned)
+                                }
+                            })
+                            .collect();
+                        pack_root_and_ctx = Some((
+                            pack_root,
+                            VerifiedSkillPackContext { manifest, digest },
+                            skill_prefix,
+                        ));
+                        scoped_files
+                    }
+                    Ok(None) => resolved.available_files,
+                    Err(mut err_json) => {
+                        err_json["skill_id"] = json!(skill_id);
+                        return err_json;
+                    }
+                }
+            } else {
+                resolved.available_files
+            }
         } else {
-            available_files
-        }
-    } else {
-        available_files
-    };
+            resolved.available_files
+        };
 
     if let Some(query) = input
         .get("query")
@@ -3698,18 +3793,21 @@ fn execute_skill_read(app_data_dir: Option<&Path>, input: &Value) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Some((pack_root, ctx)) = &pack_root_and_ctx {
+        if let Some((pack_root, ctx, skill_prefix)) = &pack_root_and_ctx {
             let needle = query.to_ascii_lowercase();
             let mut hits = Vec::new();
-            for rel_str in &available_files {
-                let Ok(text) = read_verified_skill_pack_file(pack_root, ctx, rel_str) else {
+            for display_rel in &available_files {
+                let Ok(pack_rel) = resolve_skill_pack_file_path(skill_prefix, display_rel) else {
+                    continue;
+                };
+                let Ok(text) = read_verified_skill_pack_file(pack_root, ctx, &pack_rel) else {
                     continue;
                 };
                 for (idx, line) in text.lines().enumerate() {
                     if line.to_ascii_lowercase().contains(&needle) {
                         let raw_snippet: String = line.trim().chars().take(220).collect();
                         hits.push(json!({
-                            "file_path": rel_str,
+                            "file_path": display_rel,
                             "line": idx + 1,
                             "snippet": sanitize_skill_markdown_for_tool_result(&raw_snippet),
                         }));
@@ -3778,13 +3876,35 @@ fn execute_skill_read(app_data_dir: Option<&Path>, input: &Value) -> Value {
                 }
             };
             let rel_str = rel_path.to_string_lossy().replace('\\', "/");
-            if let Some((pack_root, ctx)) = &pack_root_and_ctx {
-                match read_verified_skill_pack_file(pack_root, ctx, &rel_str) {
+            if let Some((pack_root, ctx, skill_prefix)) = &pack_root_and_ctx {
+                let pack_rel = match resolve_skill_pack_file_path(skill_prefix, &rel_str) {
+                    Ok(p) => p,
+                    Err(code) => {
+                        return json!({
+                            "ok": false,
+                            "skill_id": skill_id,
+                            "pack_id": ctx.manifest.id,
+                            "error": code,
+                            "recoverable": false,
+                            "file_path": rel_str,
+                            "available_files": available_files,
+                        });
+                    }
+                };
+                match read_verified_skill_pack_file(pack_root, ctx, &pack_rel) {
                     Ok(content) => {
                         let bytes = content.len();
+                        let display_rel = if !skill_prefix.is_empty() {
+                            pack_rel
+                                .strip_prefix(skill_prefix)
+                                .unwrap_or(&rel_str)
+                                .to_owned()
+                        } else {
+                            rel_str
+                        };
                         files_out.push(json!({
-                            "file_path": rel_str,
-                            "path": rel_str,
+                            "file_path": display_rel,
+                            "path": display_rel,
                             "bytes": bytes,
                             "content": sanitize_skill_markdown_for_tool_result(&content),
                         }));
@@ -3866,17 +3986,41 @@ fn execute_skill_read(app_data_dir: Option<&Path>, input: &Value) -> Value {
         }
     };
     let rel_str = rel_path.to_string_lossy().replace('\\', "/");
-    if let Some((pack_root, ctx)) = &pack_root_and_ctx {
-        return match read_verified_skill_pack_file(pack_root, ctx, &rel_str) {
-            Ok(content) => json!({
-                "ok": true,
-                "skill_id": skill_id,
-                "source": source_label,
-                "content_digest": ctx.digest,
-                "file_path": rel_str,
-                "available_files": available_files,
-                "content": sanitize_skill_markdown_for_tool_result(&content),
-            }),
+    if let Some((pack_root, ctx, skill_prefix)) = &pack_root_and_ctx {
+        let pack_rel = match resolve_skill_pack_file_path(skill_prefix, &rel_str) {
+            Ok(p) => p,
+            Err(code) => {
+                return json!({
+                    "ok": false,
+                    "skill_id": skill_id,
+                    "pack_id": ctx.manifest.id,
+                    "error": code,
+                    "recoverable": false,
+                    "file_path": rel_str,
+                    "available_files": available_files,
+                });
+            }
+        };
+        return match read_verified_skill_pack_file(pack_root, ctx, &pack_rel) {
+            Ok(content) => {
+                let display_rel = if !skill_prefix.is_empty() {
+                    pack_rel
+                        .strip_prefix(skill_prefix)
+                        .unwrap_or(&rel_str)
+                        .to_owned()
+                } else {
+                    rel_str
+                };
+                json!({
+                    "ok": true,
+                    "skill_id": skill_id,
+                    "source": source_label,
+                    "content_digest": ctx.digest,
+                    "file_path": display_rel,
+                    "available_files": available_files,
+                    "content": sanitize_skill_markdown_for_tool_result(&content),
+                })
+            }
             Err(mut err_json) => {
                 err_json["skill_id"] = json!(skill_id);
                 err_json["available_files"] = json!(available_files);
@@ -14080,6 +14224,283 @@ data: [DONE]
     }
 
     #[test]
+    fn dotted_reverse_dns_skill_pack_via_installer_enforces_scoping_grants_and_uninstall() {
+        use insar_agent::skill_pack::{
+            compute_canonical_content_digest_hex, sha256_hex, SkillPackCapability,
+            SkillPackGrantStore, SkillPackManifestV1,
+        };
+
+        let uniq = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("eostage-dotted-pack-r2-{uniq}"));
+        let rt_plugins = root.join("rt-plugins");
+        let pack_id = "eostage.sar.coherence-qa";
+        // Folder in runtime_plugins_dir uses sanitized hyphenated name while plugin.json keeps dotted ID.
+        let staging_dir = rt_plugins.join("eostage-sar-coherence-qa");
+        let active_rel = "skills/coherence-active/SKILL.md";
+        let disabled_rel = "skills/coherence-disabled/SKILL.md";
+        let schema_rel = "schemas/check.json";
+        let active_md = b"# Coherence Active\nStep 1: verify phase.\n";
+        let disabled_md = b"# Coherence Disabled\nSECRET_SIBLING_TOKEN_42\n";
+        let schema_bytes = br#"{"type":"object","properties":{},"additionalProperties":false}"#;
+
+        std::fs::create_dir_all(staging_dir.join("skills/coherence-active")).unwrap();
+        std::fs::create_dir_all(staging_dir.join("skills/coherence-disabled")).unwrap();
+        std::fs::create_dir_all(staging_dir.join("schemas")).unwrap();
+        std::fs::write(staging_dir.join(active_rel), active_md).unwrap();
+        std::fs::write(staging_dir.join(disabled_rel), disabled_md).unwrap();
+        std::fs::write(staging_dir.join(schema_rel), schema_bytes).unwrap();
+        std::fs::write(staging_dir.join("unlisted.txt"), b"UNLISTED_SECRET").unwrap();
+        std::fs::write(
+            staging_dir.join("plugin.json"),
+            serde_json::to_string(&json!({
+                "id": pack_id,
+                "name": "Coherence QA Pack",
+                "version": "1.0.0",
+                "enabled": true,
+                "bundledSkills": [
+                    {
+                        "id": "coherence-active",
+                        "name": "Coherence Active",
+                        "description": "Active coherence skill",
+                        "path": active_rel
+                    },
+                    {
+                        "id": "coherence-disabled",
+                        "name": "Coherence Disabled",
+                        "description": "Disabled sibling skill",
+                        "path": disabled_rel
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let manifest_text = |min_host: &str, max_host: &str| {
+            let mut files = vec![
+                json!({ "path": schema_rel, "kind": "schema", "sha256": sha256_hex(schema_bytes), "size_bytes": schema_bytes.len() }),
+                json!({ "path": active_rel, "kind": "entrypoint", "sha256": sha256_hex(active_md), "size_bytes": active_md.len() }),
+                json!({ "path": disabled_rel, "kind": "entrypoint", "sha256": sha256_hex(disabled_md), "size_bytes": disabled_md.len() }),
+            ];
+            files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 1,
+                "id": pack_id,
+                "name": "Coherence QA Pack",
+                "version": "1.0.0",
+                "api_version": "eostage.skill-pack.v1",
+                "min_host_version": min_host,
+                "max_host_version_exclusive": max_host,
+                "permissions": {
+                    "data.read": true,
+                    "task.commit": false,
+                    "script.run": false,
+                    "mcp.tools": false
+                },
+                "files": files,
+                "lifetime": {
+                    "session_scoped_handles": true,
+                    "max_job_ttl_seconds": 1800,
+                    "cleanup_on_session_close": true
+                }
+            }))
+            .unwrap()
+        };
+        std::fs::write(
+            staging_dir.join("skill-pack.manifest.v1.json"),
+            manifest_text("0.2.0", "0.3.0"),
+        )
+        .unwrap();
+
+        // Install via real installer so install_path is plugins/eostage-sar-coherence-qa while plugin.id is dotted.
+        let installed = crate::application::install_plugin_package_at(
+            &root,
+            &rt_plugins,
+            &crate::application::PluginInstallRequest {
+                plugin_id: Some(pack_id.to_owned()),
+                source_path: None,
+                raw_content: None,
+                fallback_name: None,
+            },
+        )
+        .expect("install dotted pack");
+        let plugin_dir = PathBuf::from(installed.installed_plugin.unwrap().install_path);
+        assert!(plugin_dir.ends_with("eostage-sar-coherence-qa"));
+
+        // Disable sibling skill explicitly.
+        save_disabled_items_at(
+            &root,
+            &AgentDisabledItems {
+                disabled_skills: vec!["coherence-disabled".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. P0-1: Default-deny MUST NOT fall open on dotted pack IDs.
+        let denied = execute_skill_read(Some(&root), &json!({ "skill_id": "coherence-active" }));
+        assert_eq!(denied["ok"], false, "{denied}");
+        assert_eq!(denied["error"], "PERMISSION_DENIED", "{denied}");
+        assert_eq!(denied["recoverable"], false, "{denied}");
+
+        // 2. P2-2: Grant data.read via host helper (recomputes canonical digest).
+        let digest = crate::application::set_skill_pack_capability_at(
+            &root,
+            &plugin_dir,
+            SkillPackCapability::DataRead,
+            true,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .expect("grant data.read");
+        let (inspected_id, inspected_digest, _declared, effective) =
+            crate::application::inspect_skill_pack_grants_at(
+                &root,
+                &plugin_dir,
+                env!("CARGO_PKG_VERSION"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(inspected_id, pack_id);
+        assert_eq!(inspected_digest, digest);
+        assert!(effective.data_read);
+        assert!(!effective.mcp_tools);
+
+        // 3. P1-1: Default omitted file_path ("SKILL.md") succeeds and scopes available_files strictly to coherence-active.
+        let ok_default =
+            execute_skill_read(Some(&root), &json!({ "skill_id": "coherence-active" }));
+        assert_eq!(ok_default["ok"], true, "{ok_default}");
+        assert_eq!(ok_default["file_path"], "SKILL.md");
+        assert_eq!(ok_default["content_digest"], digest);
+        assert_eq!(ok_default["available_files"], json!(["SKILL.md"]));
+
+        // 4. P1-1: Query and direct path cannot bleed into disabled sibling skill or non-skill schema file.
+        let query_disabled = execute_skill_read(
+            Some(&root),
+            &json!({ "skill_id": "coherence-active", "query": "SECRET_SIBLING_TOKEN_42" }),
+        );
+        assert_eq!(query_disabled["ok"], true, "{query_disabled}");
+        assert_eq!(
+            query_disabled["matches"].as_array().unwrap().len(),
+            0,
+            "{query_disabled}"
+        );
+        let read_sibling = execute_skill_read(
+            Some(&root),
+            &json!({ "skill_id": "coherence-active", "file_path": disabled_rel }),
+        );
+        assert_eq!(read_sibling["ok"], false, "{read_sibling}");
+        assert_eq!(
+            read_sibling["error"], "FILE_OUTSIDE_ALLOWLIST",
+            "{read_sibling}"
+        );
+        let read_unlisted = execute_skill_read(
+            Some(&root),
+            &json!({ "skill_id": "coherence-active", "file_path": "unlisted.txt" }),
+        );
+        assert_eq!(read_unlisted["ok"], false, "{read_unlisted}");
+        assert_eq!(
+            read_unlisted["error"], "FILE_OUTSIDE_ALLOWLIST",
+            "{read_unlisted}"
+        );
+
+        // 5. Tamper returns DIGEST_MISMATCH.
+        std::fs::write(plugin_dir.join(active_rel), b"# Tampered\n").unwrap();
+        let tampered = execute_skill_read(Some(&root), &json!({ "skill_id": "coherence-active" }));
+        assert_eq!(tampered["ok"], false, "{tampered}");
+        assert_eq!(tampered["error"], "DIGEST_MISMATCH", "{tampered}");
+        std::fs::write(plugin_dir.join(active_rel), active_md).unwrap();
+
+        // 6. Incompatible host SemVer returns HOST_VERSION_INCOMPATIBLE.
+        std::fs::write(
+            plugin_dir.join("skill-pack.manifest.v1.json"),
+            manifest_text("0.9.0", "1.0.0"),
+        )
+        .unwrap();
+        let incompat = execute_skill_read(Some(&root), &json!({ "skill_id": "coherence-active" }));
+        assert_eq!(incompat["ok"], false, "{incompat}");
+        assert_eq!(incompat["error"], "HOST_VERSION_INCOMPATIBLE", "{incompat}");
+
+        // 7. P2-2: Uninstalling plugin revokes persisted grants cleanly.
+        crate::application::uninstall_plugin_package_at(&root, &rt_plugins, pack_id)
+            .expect("uninstall dotted pack");
+        let grants_after = SkillPackGrantStore::load_from_path(
+            &root.join(crate::application::SKILL_PACK_GRANTS_REL_PATH),
+        )
+        .unwrap();
+        assert!(!grants_after.user_grant_for(pack_id, &digest).data_read);
+
+        // 8. P0-1: Declarative pack placed under skills_custom/ is also gated (never bypasses trust chain).
+        let custom_dir = root.join("skills_custom").join("custom-decl-skill");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let custom_md = b"# Custom Pack Skill\n";
+        std::fs::write(custom_dir.join("SKILL.md"), custom_md).unwrap();
+        std::fs::write(
+            custom_dir.join("skill.json"),
+            json!({
+                "id": "custom-decl-skill",
+                "name": "Custom Decl Skill",
+                "slash_command": "/custom-decl-skill",
+                "description": "Custom declarative pack",
+                "enabled": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let custom_manifest_raw = serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "id": "eostage.custom.decl",
+            "name": "Custom Decl Skill",
+            "version": "1.0.0",
+            "api_version": "eostage.skill-pack.v1",
+            "min_host_version": "0.2.0",
+            "max_host_version_exclusive": "0.3.0",
+            "permissions": {
+                "data.read": true,
+                "task.commit": false,
+                "script.run": false,
+                "mcp.tools": false
+            },
+            "files": [{
+                "path": "SKILL.md",
+                "kind": "entrypoint",
+                "sha256": sha256_hex(custom_md),
+                "size_bytes": custom_md.len()
+            }],
+            "lifetime": {
+                "session_scoped_handles": true,
+                "max_job_ttl_seconds": 1800,
+                "cleanup_on_session_close": true
+            }
+        }))
+        .unwrap();
+        std::fs::write(
+            custom_dir.join("skill-pack.manifest.v1.json"),
+            &custom_manifest_raw,
+        )
+        .unwrap();
+        let parsed_custom = SkillPackManifestV1::parse_json(&custom_manifest_raw).unwrap();
+        let _ = compute_canonical_content_digest_hex(&parsed_custom, &custom_dir).unwrap();
+        let custom_denied =
+            execute_skill_read(Some(&root), &json!({ "skill_id": "custom-decl-skill" }));
+        assert_eq!(custom_denied["ok"], false, "{custom_denied}");
+        assert_eq!(
+            custom_denied["error"], "PERMISSION_DENIED",
+            "{custom_denied}"
+        );
+        let prompt = build_desktop_extension_system_prompt(Some(&root));
+        assert!(!prompt.contains("custom-decl-skill"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn desktop_extension_prompt_and_tools_pass_outbound_safe_value_across_all_protocols() {
         use insar_agent_model::{transport::ModelRoute, Message, Protocol};
 
@@ -14627,12 +15048,11 @@ data: [DONE]
         );
 
         // Runtime resolve_skill_dir_and_source must agree with catalog precedence!
-        let (_, sar_src, _, _) =
-            resolve_skill_dir_and_source(Some(&root), "sar-insar-textbook").unwrap();
-        assert_eq!(sar_src, "custom");
-        let (_, overlap_src, _, _) =
+        let sar_resolved = resolve_skill_dir_and_source(Some(&root), "sar-insar-textbook").unwrap();
+        assert_eq!(sar_resolved.source_label, "custom");
+        let overlap_resolved =
             resolve_skill_dir_and_source(Some(&root), "overlap-plugin-skill").unwrap();
-        assert_eq!(overlap_src, "plugin:a-plugin-first");
+        assert_eq!(overlap_resolved.source_label, "plugin:a-plugin-first");
 
         // Removing custom skill falls back cleanly to plugin:a-plugin-first (still deduplicated)
         let _ = std::fs::remove_dir_all(&custom_dir);

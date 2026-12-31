@@ -14322,6 +14322,143 @@ pub fn skill_pack_allows_mcp_tools(
     Ok(Some(digest))
 }
 
+fn read_verified_skill_pack_manifest(
+    plugin_dir: &std::path::Path,
+) -> Result<Option<insar_agent::skill_pack::SkillPackManifestV1>, String> {
+    use insar_agent::skill_pack::{SkillPackManifestV1, MAX_SKILL_PACK_MANIFEST_BYTES};
+    use std::io::Read as _;
+
+    let manifest_path = plugin_dir.join(SKILL_PACK_MANIFEST_FILENAME);
+    let meta = match std::fs::symlink_metadata(&manifest_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("SKILL_PACK_MANIFEST_IO: {err}")),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("FILE_OUTSIDE_ALLOWLIST".to_owned());
+    }
+    if meta.len() > MAX_SKILL_PACK_MANIFEST_BYTES as u64 {
+        return Err("SKILL_PACK_MANIFEST_TOO_LARGE".to_owned());
+    }
+    let file =
+        std::fs::File::open(&manifest_path).map_err(|e| format!("SKILL_PACK_MANIFEST_IO: {e}"))?;
+    let mut raw = Vec::new();
+    file.take((MAX_SKILL_PACK_MANIFEST_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("SKILL_PACK_MANIFEST_IO: {e}"))?;
+    if raw.len() > MAX_SKILL_PACK_MANIFEST_BYTES {
+        return Err("SKILL_PACK_MANIFEST_TOO_LARGE".to_owned());
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| "SKILL_PACK_SCHEMA_INVALID".to_owned())?;
+    let manifest = SkillPackManifestV1::parse_json(text)
+        .map_err(|_| "SKILL_PACK_SCHEMA_INVALID".to_owned())?;
+    Ok(Some(manifest))
+}
+
+/// Inspects declared and effective permissions for a declarative skill pack
+/// installed at `plugin_dir`. Returns `Ok(None)` for legacy plugins without
+/// `skill-pack.manifest.v1.json`.
+#[allow(dead_code)]
+pub fn inspect_skill_pack_grants_at(
+    app_data_dir: &std::path::Path,
+    plugin_dir: &std::path::Path,
+    host_version: &str,
+) -> Result<
+    Option<(
+        String,
+        String,
+        insar_agent::skill_pack::SkillPackPermissions,
+        insar_agent::skill_pack::SkillPackPermissions,
+    )>,
+    String,
+> {
+    use insar_agent::skill_pack::{
+        compute_canonical_content_digest_hex, SkillPackGrantStore, SkillPackPermissions,
+    };
+
+    let Some(manifest) = read_verified_skill_pack_manifest(plugin_dir)? else {
+        return Ok(None);
+    };
+    if !manifest
+        .evaluate_host_compatibility(host_version)
+        .is_compatible()
+    {
+        return Err("HOST_VERSION_INCOMPATIBLE".to_owned());
+    }
+    let digest = compute_canonical_content_digest_hex(&manifest, plugin_dir)
+        .map_err(|_| "DIGEST_MISMATCH".to_owned())?;
+    let grants =
+        SkillPackGrantStore::load_from_path(&app_data_dir.join(SKILL_PACK_GRANTS_REL_PATH))
+            .map_err(|_| "PERMISSION_DENIED".to_owned())?;
+    grants
+        .verify_pinned_digest(&manifest.id, &digest)
+        .map_err(|_| "DIGEST_MISMATCH".to_owned())?;
+    let effective =
+        grants.effective_permissions(&manifest, &digest, SkillPackPermissions::allow_all());
+    Ok(Some((manifest.id, digest, manifest.permissions, effective)))
+}
+
+/// Grants or revokes a single capability for a declarative skill pack,
+/// recomputing its canonical content digest from `plugin_dir` at grant time.
+#[allow(dead_code)]
+pub fn set_skill_pack_capability_at(
+    app_data_dir: &std::path::Path,
+    plugin_dir: &std::path::Path,
+    capability: insar_agent::skill_pack::SkillPackCapability,
+    allowed: bool,
+    host_version: &str,
+) -> Result<String, String> {
+    use insar_agent::skill_pack::{
+        compute_canonical_content_digest_hex, SkillPackCapability, SkillPackGrantStore,
+    };
+
+    let Some(manifest) = read_verified_skill_pack_manifest(plugin_dir)? else {
+        return Err("SKILL_PACK_MANIFEST_NOT_FOUND".to_owned());
+    };
+    if !manifest
+        .evaluate_host_compatibility(host_version)
+        .is_compatible()
+    {
+        return Err("HOST_VERSION_INCOMPATIBLE".to_owned());
+    }
+    let digest = compute_canonical_content_digest_hex(&manifest, plugin_dir)
+        .map_err(|_| "DIGEST_MISMATCH".to_owned())?;
+    let grants_path = app_data_dir.join(SKILL_PACK_GRANTS_REL_PATH);
+    let mut grants = SkillPackGrantStore::load_from_path(&grants_path)
+        .map_err(|_| "SKILL_PACK_GRANT_STORE_INVALID".to_owned())?;
+    grants
+        .set_permission(&manifest.id, &digest, capability, allowed)
+        .map_err(|e| e.to_string())?;
+    grants
+        .save_atomic(&grants_path)
+        .map_err(|e| e.to_string())?;
+    if capability == SkillPackCapability::McpTools {
+        crate::mcp_client::invalidate_connector_cache(None);
+    }
+    Ok(digest)
+}
+
+/// Removes all persisted grants for `pack_id` from `<app_data_dir>/skill-packs/grants.json`.
+pub fn revoke_skill_pack_grants_at(
+    app_data_dir: &std::path::Path,
+    pack_id: &str,
+) -> Result<(), String> {
+    use insar_agent::skill_pack::SkillPackGrantStore;
+
+    let grants_path = app_data_dir.join(SKILL_PACK_GRANTS_REL_PATH);
+    if !grants_path.exists() {
+        return Ok(());
+    }
+    let mut grants = SkillPackGrantStore::load_from_path(&grants_path)
+        .map_err(|_| "SKILL_PACK_GRANT_STORE_INVALID".to_owned())?;
+    grants.revoke_all_grants_for_pack(pack_id);
+    grants
+        .save_atomic(&grants_path)
+        .map_err(|e| e.to_string())?;
+    crate::mcp_client::invalidate_connector_cache(None);
+    Ok(())
+}
+
 pub fn load_effective_mcp_connectors_at(
     app_data_dir: &std::path::Path,
     runtime_plugins_dir: &std::path::Path,
@@ -15038,9 +15175,16 @@ pub fn uninstall_plugin_package_at(
 ) -> Result<PluginMutationResponse, String> {
     let safe_id = sanitize_plugin_id(plugin_id);
     let plugin_dir = app_data_dir.join("plugins").join(&safe_id);
+    if let Ok(Some(manifest)) = read_verified_skill_pack_manifest(&plugin_dir) {
+        let _ = revoke_skill_pack_grants_at(app_data_dir, &manifest.id);
+    }
     if let Some(pkg) = inspect_plugin_package_dir(&plugin_dir, true, false) {
+        if pkg.id != safe_id {
+            let _ = revoke_skill_pack_grants_at(app_data_dir, &pkg.id);
+        }
         cleanup_legacy_plugin_copies_at(app_data_dir, &[pkg]);
     }
+    let _ = revoke_skill_pack_grants_at(app_data_dir, plugin_id);
     if plugin_dir.exists() {
         std::fs::remove_dir_all(&plugin_dir)
             .map_err(|e| format!("PLUGIN_UNINSTALL_FAILED: {e}"))?;

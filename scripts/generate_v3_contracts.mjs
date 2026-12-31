@@ -2284,6 +2284,44 @@ export function validateSkillPackManifestSchema(schema) {
   if (!Array.isArray(exposureModes) || !exposureModes.includes("none") || !exposureModes.includes("catalog_first")) {
     throw new Error("skill-pack manifest schema invalid mcpExposure.mode enum");
   }
+  if (schema.properties?.files?.uniqueItems !== true) {
+    throw new Error("skill-pack manifest schema must set files.uniqueItems=true");
+  }
+  const relPathPattern = schema.$defs?.relativePosixPath?.pattern;
+  if (typeof relPathPattern !== "string") {
+    throw new Error("skill-pack manifest schema missing relativePosixPath pattern");
+  }
+  const relPathRe = new RegExp(relPathPattern);
+  const badPaths = [
+    "/abs/SKILL.md",
+    "skills/foo/",
+    "skills//SKILL.md",
+    "skills\\SKILL.md",
+    "C:/SKILL.md",
+    "../SKILL.md",
+    "skills/./SKILL.md",
+    "SKILL.md.",
+    " skills/SKILL.md",
+    "skills/CON.md",
+    "NUL",
+    "COM1.json",
+    "LPT9",
+    "bad\tname.md",
+  ];
+  for (const bad of badPaths) {
+    if (relPathRe.test(bad)) {
+      throw new Error(`skill-pack manifest relativePosixPath must reject: ${JSON.stringify(bad)}`);
+    }
+  }
+  const goodPaths = ["SKILL.md", "skills/demo/SKILL.md", "references/phase-qa.md", "schemas/check.json"];
+  for (const good of goodPaths) {
+    if (!relPathRe.test(good)) {
+      throw new Error(`skill-pack manifest relativePosixPath must accept: ${JSON.stringify(good)}`);
+    }
+  }
+  if (!Array.isArray(schema.allOf) || schema.allOf.length < 2) {
+    throw new Error("skill-pack manifest schema must declare allOf cross-field invariants");
+  }
 }
 
 export function validateErrorPrescriptions(registry, schema) {

@@ -20,13 +20,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, SecondsFormat, Utc};
 use insar_agent::skill_catalog::{
     verify_and_parse_signed_skill_catalog, CatalogRefreshInput, CatalogRefreshOutcome,
-    CatalogSignatureVerifier, ProductionEd25519Verifier, SkillCatalogConfig, SkillCatalogError,
-    SkillCatalogManager, StaticKeysEd25519Verifier, OFFLINE_OVERRIDE_FILENAME,
+    CatalogSignatureVerifier, CatalogTier, ProductionEd25519Verifier, SkillCatalogConfig,
+    SkillCatalogError, SkillCatalogManager, StaticKeysEd25519Verifier, OFFLINE_OVERRIDE_FILENAME,
 };
+use insar_agent::skill_pack::sha256_hex;
 use insar_core::control_plane_overlay::{
     verify_and_parse_control_plane_overlay, verify_and_parse_control_plane_overlay_with_keys,
-    ControlPlaneOverlayV1, OverlayError, ReleaseNoticeV1, DEFAULT_REFRESH_HINT_SECONDS,
-    EMBEDDED_OVERLAY_BASELINE_REVISION, MAX_REFRESH_HINT_SECONDS, MIN_REFRESH_HINT_SECONDS,
+    ControlPlaneOverlayV1, OverlayError, ReleaseNoticeV1, SkillPackCatalogPointerV1,
+    DEFAULT_REFRESH_HINT_SECONDS, EMBEDDED_OVERLAY_BASELINE_REVISION, MAX_REFRESH_HINT_SECONDS,
+    MIN_REFRESH_HINT_SECONDS,
 };
 use insar_core::ed25519_trust::{TrustedEd25519Key, MAX_SIGNATURE_BYTES, MAX_SIGNED_JSON_BYTES};
 use insar_core::{set_active_control_plane_overlay_revision, ResourceRegistry};
@@ -46,6 +48,7 @@ use serde_json::json;
 
 pub const CONTROL_PLANE_DIR_NAME: &str = "control-plane";
 pub const SKILL_CATALOG_OVERRIDE_DIR_NAME: &str = "skill-catalog";
+pub const SKILL_CATALOG_CONFIG_FILENAME: &str = "config.v1.json";
 pub const OVERLAY_CACHE_FILENAME: &str = "control-plane-overlay.v1.json";
 pub const OVERLAY_SIG_CACHE_FILENAME: &str = "control-plane-overlay.v1.json.sig";
 pub const OVERLAY_META_CACHE_FILENAME: &str = "control-plane-meta.v1.json";
@@ -177,6 +180,7 @@ struct RuntimeState {
     status: ControlPlaneStatus,
     last_manual_refresh: Option<Instant>,
     active_expires_at: Option<DateTime<Utc>>,
+    active_skill_pack_catalog: Option<SkillPackCatalogPointerV1>,
 }
 
 fn runtime_state() -> &'static Mutex<RuntimeState> {
@@ -186,6 +190,7 @@ fn runtime_state() -> &'static Mutex<RuntimeState> {
             status: ControlPlaneStatus::default(),
             last_manual_refresh: None,
             active_expires_at: None,
+            active_skill_pack_catalog: None,
         })
     })
 }
@@ -229,6 +234,7 @@ pub fn reset_runtime_for_tests() {
     guard.status = ControlPlaneStatus::default();
     guard.last_manual_refresh = None;
     guard.active_expires_at = None;
+    guard.active_skill_pack_catalog = None;
 }
 
 /// Explicit endpoint/verifier configuration used by deterministic loopback E2E tests.
@@ -595,6 +601,7 @@ pub fn load_cached_overlay_on_startup_with_keys(
     if let Ok(mut guard) = runtime_state().lock() {
         guard.status = status.clone();
         guard.active_expires_at = expires_at;
+        guard.active_skill_pack_catalog = overlay.skill_pack_catalog.clone();
     }
     status
 }
@@ -614,6 +621,7 @@ fn fail_closed_status(meta: &ControlPlaneMetaV1, error_code: &str) -> ControlPla
     if let Ok(mut guard) = runtime_state().lock() {
         guard.status = status.clone();
         guard.active_expires_at = None;
+        guard.active_skill_pack_catalog = None;
     }
     status
 }
@@ -921,7 +929,40 @@ fn fetch_and_verify_from_origin(
 /// Manual refresh entrypoint invoked by `shell_refresh_control_plane` (enforces
 /// 60-second client-side debounce).
 pub fn refresh_now(app_data_dir: &Path) -> ControlPlaneRefreshResult {
-    refresh_with_config(app_data_dir, &ControlPlaneEndpointConfig::default(), true)
+    let result = refresh_with_config(app_data_dir, &ControlPlaneEndpointConfig::default(), true);
+    if result.outcome != "debounced" {
+        let allow_offline = read_allow_offline_catalog_override(app_data_dir);
+        let pointer = active_skill_pack_catalog_pointer();
+        let _ = refresh_skill_catalog_with_pointer(app_data_dir, allow_offline, pointer.as_ref());
+    }
+    result
+}
+
+fn active_skill_pack_catalog_pointer() -> Option<SkillPackCatalogPointerV1> {
+    match runtime_state().lock() {
+        Ok(guard) => guard.active_skill_pack_catalog.clone(),
+        Err(poisoned) => poisoned.into_inner().active_skill_pack_catalog.clone(),
+    }
+}
+
+/// Reads the opt-in Tier 1 `allow_offline_catalog_override` flag from
+/// `<app_data_dir>/skill-catalog/config.v1.json`. Defaults strictly to `false`
+/// on missing, symlinked, oversized, or malformed config files.
+pub fn read_allow_offline_catalog_override(app_data_dir: &Path) -> bool {
+    let cfg_path = app_data_dir
+        .join(SKILL_CATALOG_OVERRIDE_DIR_NAME)
+        .join(SKILL_CATALOG_CONFIG_FILENAME);
+    let Ok(bytes) = read_bounded_file(&cfg_path, 4 * 1024) else {
+        return false;
+    };
+    #[derive(Deserialize)]
+    struct SkillCatalogLocalConfig {
+        #[serde(default)]
+        allow_offline_catalog_override: bool,
+    }
+    serde_json::from_slice::<SkillCatalogLocalConfig>(&bytes)
+        .map(|c| c.allow_offline_catalog_override)
+        .unwrap_or(false)
 }
 
 /// Refresh with explicit endpoint/verifier configuration (used by background loop
@@ -1105,6 +1146,9 @@ pub fn refresh_with_config(
                     .map(ControlPlaneReleaseNoticeView::from),
             };
             let upgraded = overlay.revision > min_revision;
+            if let Ok(mut guard) = runtime_state().lock() {
+                guard.active_skill_pack_catalog = overlay.skill_pack_catalog.clone();
+            }
             set_status(next_status.clone(), expires_at);
             ControlPlaneRefreshResult {
                 outcome: "updated".to_owned(),
@@ -1285,6 +1329,13 @@ pub fn start_background_refresh_thread(app: tauri::AppHandle, app_data_dir: Path
                     &ControlPlaneEndpointConfig::default(),
                     false,
                 );
+                let allow_offline = read_allow_offline_catalog_override(&app_data_dir);
+                let pointer = active_skill_pack_catalog_pointer();
+                let _ = refresh_skill_catalog_with_pointer(
+                    &app_data_dir,
+                    allow_offline,
+                    pointer.as_ref(),
+                );
                 if result.outcome == "updated"
                     || (result.outcome == "fallback_embedded" && result.previous_revision > 0)
                 {
@@ -1373,6 +1424,7 @@ fn fetch_and_verify_skill_catalog_from_origin(
     target: OriginTarget<'_>,
     etag: Option<&str>,
     min_revision: u64,
+    expected_pointer: Option<&SkillPackCatalogPointerV1>,
     config: &ControlPlaneEndpointConfig,
     now_utc: DateTime<Utc>,
     verifier: &dyn CatalogSignatureVerifier,
@@ -1471,11 +1523,23 @@ fn fetch_and_verify_skill_catalog_from_origin(
         }
     };
 
+    let effective_min_rev = match expected_pointer {
+        Some(ptr) => min_revision.max(ptr.revision).max(1),
+        None => min_revision.max(1),
+    };
+    if let Some(ptr) = expected_pointer {
+        let actual_sha = sha256_hex(&raw_json);
+        if actual_sha != ptr.sha256 {
+            return SkillCatalogFetchOutcome::SecurityRejected {
+                reason_code: "CATALOG_POINTER_SHA256_MISMATCH".to_owned(),
+            };
+        }
+    }
     if let Err(err) = verify_and_parse_signed_skill_catalog(
         &raw_json,
         &raw_sig,
         now_utc.timestamp(),
-        min_revision.max(1),
+        effective_min_rev,
         false,
         verifier,
     ) {
@@ -1497,16 +1561,50 @@ pub fn refresh_skill_catalog_now(
     app_data_dir: &Path,
     allow_offline_override: bool,
 ) -> CatalogRefreshOutcome {
-    refresh_skill_catalog_with_config(
+    let pointer = active_skill_pack_catalog_pointer();
+    refresh_skill_catalog_with_pointer(app_data_dir, allow_offline_override, pointer.as_ref())
+}
+
+/// Refreshes the Ed25519-signed skill pack catalog using an optional signed
+/// control-plane pointer (`ControlPlaneOverlayV1.skill_pack_catalog`).
+pub fn refresh_skill_catalog_with_pointer(
+    app_data_dir: &Path,
+    allow_offline_override: bool,
+    pointer: Option<&SkillPackCatalogPointerV1>,
+) -> CatalogRefreshOutcome {
+    let (primary_json, primary_sig, fallback_json, fallback_sig) = match pointer {
+        Some(ptr) => (
+            ptr.json_path.clone(),
+            ptr.sig_path.clone(),
+            if ptr.json_path.starts_with("/control-plane/") {
+                ptr.json_path.clone()
+            } else {
+                CONTROL_PLANE_FALLBACK_SKILL_CATALOG_PATH.to_owned()
+            },
+            if ptr.sig_path.starts_with("/control-plane/") {
+                ptr.sig_path.clone()
+            } else {
+                CONTROL_PLANE_FALLBACK_SKILL_CATALOG_SIG_PATH.to_owned()
+            },
+        ),
+        None => (
+            CONTROL_PLANE_SKILL_CATALOG_PATH.to_owned(),
+            CONTROL_PLANE_SKILL_CATALOG_SIG_PATH.to_owned(),
+            CONTROL_PLANE_FALLBACK_SKILL_CATALOG_PATH.to_owned(),
+            CONTROL_PLANE_FALLBACK_SKILL_CATALOG_SIG_PATH.to_owned(),
+        ),
+    };
+    refresh_skill_catalog_with_pointer_and_config(
         app_data_dir,
         &ControlPlaneEndpointConfig {
-            primary_overlay_path: CONTROL_PLANE_SKILL_CATALOG_PATH.to_owned(),
-            primary_sig_path: CONTROL_PLANE_SKILL_CATALOG_SIG_PATH.to_owned(),
-            fallback_overlay_path: CONTROL_PLANE_FALLBACK_SKILL_CATALOG_PATH.to_owned(),
-            fallback_sig_path: CONTROL_PLANE_FALLBACK_SKILL_CATALOG_SIG_PATH.to_owned(),
+            primary_overlay_path: primary_json,
+            primary_sig_path: primary_sig,
+            fallback_overlay_path: fallback_json,
+            fallback_sig_path: fallback_sig,
             ..ControlPlaneEndpointConfig::default()
         },
         allow_offline_override,
+        pointer,
     )
 }
 
@@ -1517,6 +1615,23 @@ pub fn refresh_skill_catalog_with_config(
     app_data_dir: &Path,
     config: &ControlPlaneEndpointConfig,
     allow_offline_override: bool,
+) -> CatalogRefreshOutcome {
+    refresh_skill_catalog_with_pointer_and_config(
+        app_data_dir,
+        config,
+        allow_offline_override,
+        None,
+    )
+}
+
+/// Deterministic skill-catalog refresh accepting explicit endpoint/key overrides
+/// and an optional signed overlay pointer.
+#[doc(hidden)]
+pub fn refresh_skill_catalog_with_pointer_and_config(
+    app_data_dir: &Path,
+    config: &ControlPlaneEndpointConfig,
+    allow_offline_override: bool,
+    expected_pointer: Option<&SkillPackCatalogPointerV1>,
 ) -> CatalogRefreshOutcome {
     let _refresh_guard = match refresh_coordinator_lock().lock() {
         Ok(g) => g,
@@ -1539,14 +1654,19 @@ pub fn refresh_skill_catalog_with_config(
             Err(err) => {
                 return CatalogRefreshOutcome::KeptCached {
                     revision: 0,
-                    active_tier: insar_agent::skill_catalog::CatalogTier::BuiltinEmbedded,
+                    active_tier: CatalogTier::BuiltinEmbedded,
                     reason_code: err.code().to_owned(),
                 };
             }
         };
 
     let min_revision = manager.verified_cache_revision();
-    let meta_etag = if min_revision > 0 {
+    // Only send If-None-Match when a fresh verified local cache is actively loaded;
+    // corrupted, evicted, or expired caches must force a 200 OK full fetch so the
+    // local cache can self-heal while still enforcing min_revision anti-rollback.
+    let meta_etag = if manager.resolved().active_tier == CatalogTier::VerifiedLocalCache
+        && !manager.resolved().stale_offline
+    {
         let meta_path = cache_dir(app_data_dir).join("skill-catalog-meta.v1.json");
         read_bounded_file(&meta_path, 16 * 1024)
             .ok()
@@ -1570,13 +1690,14 @@ pub fn refresh_skill_catalog_with_config(
         },
         meta_etag.as_deref(),
         min_revision,
+        expected_pointer,
         config,
         now_utc,
         verifier,
     );
 
     // Strictly fall back to static mirror on transport/HTTP errors only — NEVER
-    // on signature, duplicate-key, rollback, expiry, URL, or size rejections.
+    // on signature, duplicate-key, rollback, expiry, URL, pointer hash, or size rejections.
     if matches!(
         fetch_outcome,
         SkillCatalogFetchOutcome::TransportFailure { .. }
@@ -1591,6 +1712,7 @@ pub fn refresh_skill_catalog_with_config(
                 },
                 meta_etag.as_deref(),
                 min_revision,
+                expected_pointer,
                 config,
                 now_utc,
                 verifier,
@@ -1711,6 +1833,8 @@ mod skill_catalog_tests {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             hits_bg.fetch_add(1, Ordering::AcqRel);
                             let mut buf = [0u8; 4096];
                             let n = stream.read(&mut buf).unwrap_or(0);
@@ -1928,7 +2052,7 @@ mod skill_catalog_tests {
         let dead_cfg = ControlPlaneEndpointConfig {
             primary_origin: "http://127.0.0.1:9".to_owned(),
             fallback_origin: None,
-            ..cfg
+            ..cfg.clone()
         };
         match refresh_skill_catalog_with_config(&root, &dead_cfg, false) {
             CatalogRefreshOutcome::KeptCached {
@@ -1944,6 +2068,155 @@ mod skill_catalog_tests {
             }
             other => panic!("expected KeptCached, got {other:?}"),
         }
+
+        // 7. Pointer SHA-256 mismatch rejects without fallback mirror hit.
+        let rev4_json = sample_catalog_bytes(4, "Pack Rev 4");
+        let rev4_sig = sign_catalog(&pair, &rev4_json);
+        let ptr_primary = StubServer::start(HashMap::from([
+            (
+                CONTROL_PLANE_SKILL_CATALOG_PATH.to_owned(),
+                (200, rev4_json.clone()),
+            ),
+            (
+                CONTROL_PLANE_SKILL_CATALOG_SIG_PATH.to_owned(),
+                (200, rev4_sig.clone()),
+            ),
+        ]));
+        let ptr_fallback = StubServer::start(HashMap::from([
+            (
+                CONTROL_PLANE_FALLBACK_SKILL_CATALOG_PATH.to_owned(),
+                (200, rev4_json.clone()),
+            ),
+            (
+                CONTROL_PLANE_FALLBACK_SKILL_CATALOG_SIG_PATH.to_owned(),
+                (200, rev4_sig.clone()),
+            ),
+        ]));
+        let bad_ptr = SkillPackCatalogPointerV1 {
+            artifact_type: "eostage.skill_pack_catalog.v1".to_owned(),
+            revision: 4,
+            json_path: CONTROL_PLANE_SKILL_CATALOG_PATH.to_owned(),
+            sig_path: CONTROL_PLANE_SKILL_CATALOG_SIG_PATH.to_owned(),
+            sha256: "b".repeat(64),
+        };
+        let cfg_ptr = ControlPlaneEndpointConfig {
+            primary_origin: ptr_primary.origin.clone(),
+            fallback_origin: Some(ptr_fallback.origin.clone()),
+            ..cfg.clone()
+        };
+        assert_eq!(
+            refresh_skill_catalog_with_pointer_and_config(&root, &cfg_ptr, false, Some(&bad_ptr)),
+            CatalogRefreshOutcome::KeptCached {
+                revision: 3,
+                active_tier: CatalogTier::VerifiedLocalCache,
+                reason_code: "CATALOG_POINTER_SHA256_MISMATCH".to_owned(),
+            }
+        );
+        assert_eq!(ptr_fallback.hits.load(Ordering::Acquire), 0);
+
+        // Matching pointer SHA-256 and revision commits rev 4 cleanly.
+        let good_ptr = SkillPackCatalogPointerV1 {
+            sha256: sha256_hex(&rev4_json),
+            ..bad_ptr
+        };
+        assert_eq!(
+            refresh_skill_catalog_with_pointer_and_config(&root, &cfg_ptr, false, Some(&good_ptr)),
+            CatalogRefreshOutcome::Updated {
+                previous_revision: 3,
+                new_revision: 4,
+                active_tier: CatalogTier::VerifiedLocalCache,
+            }
+        );
+        drop(ptr_primary);
+        drop(ptr_fallback);
+
+        // 8. Corrupted active cache omits If-None-Match so a 200 OK full fetch self-heals instead of stalling on 304.
+        let meta_path = cache_dir(&root).join("skill-catalog-meta.v1.json");
+        let mut meta_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        meta_val["etag"] = json!("\"etag-rev4\"");
+        let active_json_name = meta_val["active_json_file"].as_str().unwrap().to_owned();
+        std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta_val).unwrap()).unwrap();
+        std::fs::write(cache_dir(&root).join(&active_json_name), b"{corrupt").unwrap();
+
+        let seen_if_none_match = Arc::new(AtomicBool::new(false));
+        let seen_flag = Arc::clone(&seen_if_none_match);
+        let heal_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let heal_port = heal_listener.local_addr().unwrap().port();
+        heal_listener.set_nonblocking(true).unwrap();
+        let heal_stop = Arc::new(AtomicBool::new(false));
+        let heal_stop_bg = Arc::clone(&heal_stop);
+        let heal_json = rev4_json.clone();
+        let heal_sig = rev4_sig.clone();
+        let heal_handle = std::thread::spawn(move || {
+            while !heal_stop_bg.load(Ordering::Acquire) {
+                match heal_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.to_ascii_lowercase().contains("if-none-match:") {
+                            seen_flag.store(true, Ordering::Release);
+                        }
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let body = if path == CONTROL_PLANE_SKILL_CATALOG_SIG_PATH {
+                            &heal_sig
+                        } else {
+                            &heal_json
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let heal_cfg = ControlPlaneEndpointConfig {
+            primary_origin: format!("http://127.0.0.1:{heal_port}"),
+            fallback_origin: None,
+            ..cfg
+        };
+        assert_eq!(
+            refresh_skill_catalog_with_config(&root, &heal_cfg, false),
+            CatalogRefreshOutcome::Updated {
+                previous_revision: 4,
+                new_revision: 4,
+                active_tier: CatalogTier::VerifiedLocalCache,
+            }
+        );
+        heal_stop.store(true, Ordering::Release);
+        let _ = heal_handle.join();
+        assert!(
+            !seen_if_none_match.load(Ordering::Acquire),
+            "If-None-Match must be omitted when recovering a corrupted cache"
+        );
+
+        // 9. allow_offline_catalog_override local config defaults false and parses true cleanly.
+        assert!(!read_allow_offline_catalog_override(&root));
+        let cfg_dir = root.join(SKILL_CATALOG_OVERRIDE_DIR_NAME);
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join(SKILL_CATALOG_CONFIG_FILENAME),
+            br#"{"allow_offline_catalog_override": true}"#,
+        )
+        .unwrap();
+        assert!(read_allow_offline_catalog_override(&root));
+        std::fs::write(cfg_dir.join(SKILL_CATALOG_CONFIG_FILENAME), b"{bad json").unwrap();
+        assert!(!read_allow_offline_catalog_override(&root));
 
         let _ = std::fs::remove_dir_all(&root);
     }

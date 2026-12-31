@@ -39,8 +39,8 @@ use insar_agent::script_artifact::{
 };
 use insar_agent::session::StoreAccess;
 use insar_agent_mcp::catalog_protocol::{
-    CAPABILITY_PROFILE_CATALOG_V1, META_TOOL_CATALOG, META_TOOL_EXECUTE, META_TOOL_JOB,
-    META_TOOL_READ_RESULT, META_TOOL_SCHEMA,
+    normalize_meta_tool_name, CatalogDispatcher, CatalogToolSchema, CatalogToolTier, ExecutionMode,
+    CAPABILITY_PROFILE_CATALOG_V1, META_TOOL_CATALOG, META_TOOL_SCHEMA,
 };
 use insar_agent_mcp::output_confinement::validate_output_name;
 use insar_agent_mcp::recoverable_error::{McpErrorCode, StructuredMcpError};
@@ -434,15 +434,88 @@ pub fn catalog_meta_tool_specs() -> Vec<McpToolSpec> {
     ]
 }
 
-fn map_catalog_meta_tool_name(tool_name: &str) -> Option<&'static str> {
-    match tool_name {
-        "eostage_catalog" => Some(META_TOOL_CATALOG),
-        "eostage_schema" => Some(META_TOOL_SCHEMA),
-        "eostage_execute" => Some(META_TOOL_EXECUTE),
-        "eostage_job" => Some(META_TOOL_JOB),
-        "eostage_read_result" => Some(META_TOOL_READ_RESULT),
-        _ => None,
+fn catalog_tier_and_permissions(spec: &McpToolSpec) -> (CatalogToolTier, Vec<String>) {
+    match spec.tier {
+        McpToolTier::Read => (CatalogToolTier::Read, vec!["data.read".to_owned()]),
+        McpToolTier::Disclose => (
+            CatalogToolTier::Disclose,
+            vec!["data.read".to_owned(), "task.commit".to_owned()],
+        ),
+        McpToolTier::Confirm => {
+            if spec.name == "eostage_code_runner_run" {
+                (
+                    CatalogToolTier::Confirm,
+                    vec!["data.read".to_owned(), "script.run".to_owned()],
+                )
+            } else {
+                (
+                    CatalogToolTier::Confirm,
+                    vec!["data.read".to_owned(), "task.commit".to_owned()],
+                )
+            }
+        }
     }
+}
+
+fn build_metadata_catalog_dispatcher(session_jobs: Arc<SessionJobRegistry>) -> CatalogDispatcher {
+    let mut dispatcher = CatalogDispatcher::new(1, session_jobs, None);
+    for spec in builtin_mcp_tool_specs() {
+        let (tier, required_permissions) = catalog_tier_and_permissions(&spec);
+        let title = spec
+            .name
+            .strip_prefix("eostage_")
+            .unwrap_or(spec.name)
+            .split('_')
+            .filter(|p| !p.is_empty())
+            .map(|part| {
+                let mut chars = part.chars();
+                match chars.next() {
+                    Some(first) => {
+                        let mut out = first.to_uppercase().to_string();
+                        out.push_str(chars.as_str());
+                        out
+                    }
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let summary = if spec.description.chars().count() > 160 {
+            let prefix: String = spec.description.chars().take(157).collect();
+            format!("{prefix}...")
+        } else {
+            spec.description.to_owned()
+        };
+        let schema = CatalogToolSchema {
+            ok: true,
+            tool_id: spec.name.to_owned(),
+            pack_id: Some("eostage.builtin.core".to_owned()),
+            title,
+            group: "eostage_builtin".to_owned(),
+            version: MCP_SERVER_VERSION.to_owned(),
+            execution_mode: ExecutionMode::SyncRead,
+            tier,
+            required_permissions,
+            result_handle_params: Vec::new(),
+            output_confinement: None,
+            input_schema: spec.input_schema,
+            output_schema: None,
+            summary,
+        };
+        dispatcher.register_tool(
+            schema,
+            Duration::from_secs(MCP_TOOL_RUN_DEFAULT_TIMEOUT_SEC),
+            Arc::new(|_ctx| {
+                Box::pin(async {
+                    Err(StructuredMcpError::new(
+                        McpErrorCode::InternalExecutionError,
+                        "metadata-only catalog dispatcher cannot execute tools",
+                    ))
+                })
+            }),
+        );
+    }
+    dispatcher
 }
 
 struct ConnSlotGuard {
@@ -1166,13 +1239,24 @@ fn dispatch_catalog_meta_tool(
     };
     let args_val = Value::Object(arguments.clone());
     let cancel = CancellationToken::new();
-    let client = HostBackendMcpClient::new(session_id, raw_token_for_redaction, backend);
-    let adapter = LegacyMcpCatalogAdapter::new(client)
-        .with_group("eostage_builtin")
-        .with_pack_id("eostage.builtin.core")
-        .with_jobs(Arc::clone(session_jobs));
-
-    let outcome = rt.block_on(adapter.dispatch_meta_tool(&sid, meta_tool, &args_val, &cancel));
+    let outcome = match meta_tool {
+        META_TOOL_CATALOG | META_TOOL_SCHEMA => {
+            let dispatcher = build_metadata_catalog_dispatcher(Arc::clone(session_jobs));
+            rt.block_on(dispatcher.dispatch_meta_tool(&sid, meta_tool, &args_val, &cancel))
+        }
+        _ => {
+            let client = HostBackendMcpClient::new(session_id, raw_token_for_redaction, backend);
+            let adapter = LegacyMcpCatalogAdapter::new(client)
+                .with_group("eostage_builtin")
+                .with_pack_id("eostage.builtin.core")
+                .with_jobs(Arc::clone(session_jobs));
+            let res = rt.block_on(adapter.dispatch_meta_tool(&sid, meta_tool, &args_val, &cancel));
+            match res {
+                Ok(v) => Ok(v),
+                Err(err) => Err(adapter.inner().take_last_error().unwrap_or(err)),
+            }
+        }
+    };
     match outcome {
         Ok(payload) => {
             let ws_root = backend.workspace_root();
@@ -1190,10 +1274,7 @@ fn dispatch_catalog_meta_tool(
                 }
             })
         }
-        Err(err) => {
-            let effective_err = adapter.inner().take_last_error().unwrap_or(err);
-            mcp_structured_error_result(req_id, &effective_err)
-        }
+        Err(effective_err) => mcp_structured_error_result(req_id, &effective_err),
     }
 }
 
@@ -1341,7 +1422,7 @@ pub fn dispatch_mcp_jsonrpc_with_registry(
                 .and_then(Value::as_object)
                 .unwrap_or(&empty_map);
 
-            if let Some(meta_tool) = map_catalog_meta_tool_name(tool_name) {
+            if let Some(meta_tool) = normalize_meta_tool_name(tool_name) {
                 return Some(dispatch_catalog_meta_tool(
                     req_id,
                     meta_tool,
@@ -4268,7 +4349,7 @@ mod tests {
             serde_json::from_str(&resp_body).unwrap()
         };
 
-        // 1. eostage_catalog returns compact summaries for all 10 legacy tools.
+        // 1. Both prefixed `eostage_catalog` and canonical `catalog` return compact summaries with accurate tiers.
         let cat = call(1, "eostage_catalog", json!({ "limit": 20 }));
         assert_eq!(cat["result"]["isError"], json!(false), "{cat}");
         let items = cat["result"]["structuredContent"]["items"]
@@ -4277,7 +4358,42 @@ mod tests {
         assert_eq!(items.len(), 10);
         assert!(items[0].get("input_schema").is_none());
 
-        // 2. eostage_schema returns full schema for one tool.
+        let cat_canonical = call(11, "catalog", json!({ "limit": 20 }));
+        assert_eq!(
+            cat_canonical["result"]["isError"],
+            json!(false),
+            "{cat_canonical}"
+        );
+        let canonical_items = cat_canonical["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(canonical_items.len(), 10);
+        let ws_item = canonical_items
+            .iter()
+            .find(|i| i["tool_id"] == "eostage_get_workspace_state")
+            .unwrap();
+        assert_eq!(ws_item["tier"], json!("read"));
+        assert_eq!(ws_item["required_permissions"], json!(["data.read"]));
+        let aoi_item = canonical_items
+            .iter()
+            .find(|i| i["tool_id"] == "eostage_set_working_aoi")
+            .unwrap();
+        assert_eq!(aoi_item["tier"], json!("disclose"));
+        assert_eq!(
+            aoi_item["required_permissions"],
+            json!(["data.read", "task.commit"])
+        );
+        let run_item = canonical_items
+            .iter()
+            .find(|i| i["tool_id"] == "eostage_code_runner_run")
+            .unwrap();
+        assert_eq!(run_item["tier"], json!("confirm"));
+        assert_eq!(
+            run_item["required_permissions"],
+            json!(["data.read", "script.run"])
+        );
+
+        // 2. Both `eostage_schema` and canonical `schema` return full schema and accurate tier metadata.
         let schema = call(
             2,
             "eostage_schema",
@@ -4285,6 +4401,21 @@ mod tests {
         );
         assert_eq!(schema["result"]["isError"], json!(false), "{schema}");
         assert!(schema["result"]["structuredContent"]["input_schema"].is_object());
+        assert_eq!(schema["result"]["structuredContent"]["tier"], json!("read"));
+        let schema_dl = call(
+            12,
+            "schema",
+            json!({ "tool_id": "eostage_create_download_task" }),
+        );
+        assert_eq!(schema_dl["result"]["isError"], json!(false), "{schema_dl}");
+        assert_eq!(
+            schema_dl["result"]["structuredContent"]["tier"],
+            json!("confirm")
+        );
+        assert_eq!(
+            schema_dl["result"]["structuredContent"]["required_permissions"],
+            json!(["data.read", "task.commit"])
+        );
 
         // 3. Strict schema rejects unexpected `output_name` with `unknown_param` (recoverable=true),
         //    and output confinement rejects Windows reserved names and traversal directly.
