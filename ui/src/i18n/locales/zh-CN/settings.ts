@@ -1114,6 +1114,7 @@ export const settings = {
     clearedNotice: "已清除系统钥匙串中的 CDS API v2 密钥。",
     errorInvalid: "无法验证或保存该 CDS API v2 密钥。",
     errorStatusUnavailableAfterSave: "保存已返回，但钥匙串状态为不可用，请检查系统钥匙串权限。",
+    errorKeychainNotConfirmedAfterSave: "保存已返回，但因环境变量或 RC 文件密钥正在生效，未能确认钥匙串写入结果。",
     errorStillConfiguredAfterClear: "钥匙串条目已清除，但当前仍检测到环境变量或 RC 文件密钥处于生效状态。",
     errorClear: "清除 CDS API v2 密钥失败，请稍后重试。",
     errorStatus: "无法读取 CDS API v2 密钥状态。",

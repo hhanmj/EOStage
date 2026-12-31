@@ -16,6 +16,7 @@ import { Popconfirm } from "@/components/ui/Popconfirm";
 import { openExternalUrl } from "@/lib/bridge";
 import {
   CDS_PORTAL_URL,
+  WEATHER_CREDENTIALS_CHANGED_EVENT,
   credentialClearCdsKey,
   credentialReadCdsStatus,
   credentialSaveCdsKey,
@@ -74,6 +75,8 @@ export function CdsApiKeyCredentialCard({
   const operationLockRef = useRef(false);
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
+  const tRef = useRef(t);
+  tRef.current = t;
 
   const resolveErrorMessage = useCallback(
     (err: unknown): string => {
@@ -98,6 +101,7 @@ export function CdsApiKeyCredentialCard({
     }
   }, []);
 
+  // Mount-only lifecycle effect decoupled from `t` so locale switches never invalidate in-flight mutations.
   useEffect(() => {
     mountedRef.current = true;
     const gen = ++generationRef.current;
@@ -109,7 +113,7 @@ export function CdsApiKeyCredentialCard({
       } catch {
         if (!mountedRef.current || gen !== generationRef.current) return;
         setSource("unavailable");
-        setFeedback({ tone: "error", message: t("settings.cds.errorStatus") });
+        setFeedback({ tone: "error", message: tRef.current("settings.cds.errorStatus") });
       }
     })();
     return () => {
@@ -118,7 +122,33 @@ export function CdsApiKeyCredentialCard({
       operationLockRef.current = false;
       setDraftKey("");
     };
-  }, [applySource, t]);
+  }, [applySource]);
+
+  // Refresh presence-only status when another view modifies CDS credentials.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onChanged = (event: Event) => {
+      const accountId = (event as CustomEvent<{ accountId?: string } | undefined>)?.detail
+        ?.accountId;
+      if (accountId && accountId !== "cds") return;
+      if (operationLockRef.current) return;
+      const gen = ++generationRef.current;
+      void (async () => {
+        try {
+          const nextSource = await credentialReadCdsStatus();
+          if (!mountedRef.current || gen !== generationRef.current) return;
+          applySource(nextSource);
+        } catch {
+          if (!mountedRef.current || gen !== generationRef.current) return;
+          setSource("unavailable");
+        }
+      })();
+    };
+    window.addEventListener(WEATHER_CREDENTIALS_CHANGED_EVENT, onChanged);
+    return () => {
+      window.removeEventListener(WEATHER_CREDENTIALS_CHANGED_EVENT, onChanged);
+    };
+  }, [applySource]);
 
   const handleSave = useCallback(async () => {
     if (operationLockRef.current || saving || clearing) return;
@@ -144,8 +174,13 @@ export function CdsApiKeyCredentialCard({
       if (!mountedRef.current || gen !== generationRef.current) return;
       const confirmedSource = normalizeCdsCredentialSource(res.status?.cds);
       applySource(confirmedSource);
-      if (isCdsSourceConfigured(confirmedSource)) {
+      if (confirmedSource === "keychain") {
         setFeedback({ tone: "success", message: t("settings.cds.savedNotice") });
+      } else if (confirmedSource === "env" || confirmedSource === "rc_file") {
+        setFeedback({
+          tone: "error",
+          message: t("settings.cds.errorKeychainNotConfirmedAfterSave"),
+        });
       } else {
         setFeedback({
           tone: "error",
@@ -341,7 +376,7 @@ export function CdsApiKeyCredentialCard({
           rel="noopener noreferrer"
           data-testid="cds-api-portal-link"
           onClick={(e) => void handleOpenPortal(e)}
-          className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-sp-text underline decoration-sp-text-muted underline-offset-2 hover:text-sp-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>{t("settings.cds.portalLinkLabel")}</span>

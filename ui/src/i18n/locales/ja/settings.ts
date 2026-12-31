@@ -978,6 +978,7 @@ export const settings: Messages["settings"] = {
     clearedNotice: "キーチェーン内の CDS API v2 キーを削除しました。",
     errorInvalid: "CDS API v2 キーの検証または保存に失敗しました。",
     errorStatusUnavailableAfterSave: "保存処理は完了しましたが、キーリングが利用不可状態を返しました。権限を確認してください。",
+    errorKeychainNotConfirmedAfterSave: "保存処理は完了しましたが、環境変数または RC ファイルのキーが有効なため、キーチェーンへの保存を確認できませんでした。",
     errorStillConfiguredAfterClear: "キーチェーンの項目は削除されましたが、環境変数または RC ファイルのキーが引き続き有効です。",
     errorClear: "CDS API v2 キーの削除に失敗しました。",
     errorStatus: "CDS API v2 の鍵状態を取得できませんでした。",

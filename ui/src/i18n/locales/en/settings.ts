@@ -977,6 +977,7 @@ export const settings: Messages["settings"] = {
     clearedNotice: "Stored Copernicus CDS API v2 key cleared.",
     errorInvalid: "Failed to validate or save the CDS API v2 key.",
     errorStatusUnavailableAfterSave: "Save returned, but the keyring reports status unavailable. Check OS keyring permissions.",
+    errorKeychainNotConfirmedAfterSave: "Save returned, but keychain storage could not be confirmed because an environment variable or RC file key is active.",
     errorStillConfiguredAfterClear: "Keychain entry was cleared, but an environment variable or RC file key is still active.",
     errorClear: "Failed to clear the CDS API v2 key.",
     errorStatus: "Unable to read CDS API v2 credential status.",

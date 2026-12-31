@@ -209,8 +209,13 @@ export interface InsarMintpyResultPanelProps {
   onCheckWeather: () => void;
   onCrosscheckGacosEra5?: () => void;
   crosscheckingGacos?: boolean;
+  gacosCrosscheckDisabled?: boolean;
+  gacosCrosscheckDisabledHint?: string | null;
   gacosCrosscheckResult?: WeatherCrosscheckResponse | null;
   gacosCrosscheckError?: string | null;
+  /** Optional verified stratified risk flag or AOI relief (m) for dimensionally valid threshold checks. */
+  stratifiedRiskFlag?: string | null;
+  aoiReliefM?: number | null;
   onExportFormat: (fmt: "geotiff" | "gpkg" | "shp" | "csv" | "qc_brief") => void;
   lastExportInfo?: { format: string; output_path: string; size_bytes: number } | null;
   onPushToMap?: () => void;
@@ -303,8 +308,12 @@ export function InsarMintpyResultPanel({
   onCheckWeather,
   onCrosscheckGacosEra5,
   crosscheckingGacos = false,
+  gacosCrosscheckDisabled = false,
+  gacosCrosscheckDisabledHint = null,
   gacosCrosscheckResult = null,
   gacosCrosscheckError = null,
+  stratifiedRiskFlag = null,
+  aoiReliefM = null,
   onExportFormat,
   lastExportInfo,
   onPushToMap,
@@ -1915,24 +1924,35 @@ export function InsarMintpyResultPanel({
             </button>
 
             {troposphere === "gacos" && onCrosscheckGacosEra5 && (
-              <button
-                type="button"
-                data-testid="insar-gacos-crosscheck-btn"
-                disabled={crosscheckingGacos || epochCount === 0}
-                onClick={onCrosscheckGacosEra5}
-                className="eo-settings-btn-secondary text-[13px] disabled:opacity-45"
-              >
-                {crosscheckingGacos ? (
-                  <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.75} />
-                ) : (
-                  <Scale className="h-4 w-4" strokeWidth={1.75} />
+              <div className="inline-flex flex-col items-start gap-1">
+                <button
+                  type="button"
+                  data-testid="insar-gacos-crosscheck-btn"
+                  disabled={crosscheckingGacos || epochCount === 0 || gacosCrosscheckDisabled}
+                  title={gacosCrosscheckDisabled && gacosCrosscheckDisabledHint ? gacosCrosscheckDisabledHint : undefined}
+                  onClick={onCrosscheckGacosEra5}
+                  className="eo-settings-btn-secondary text-[13px] disabled:opacity-45"
+                >
+                  {crosscheckingGacos ? (
+                    <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.75} />
+                  ) : (
+                    <Scale className="h-4 w-4" strokeWidth={1.75} />
+                  )}
+                  <span>
+                    {crosscheckingGacos
+                      ? t("panels.hyp3.weatherGacosCrosscheckingBtn")
+                      : t("panels.hyp3.weatherGacosCrosscheckBtn")}
+                  </span>
+                </button>
+                {gacosCrosscheckDisabled && gacosCrosscheckDisabledHint && (
+                  <span
+                    data-testid="insar-gacos-crosscheck-hint"
+                    className="text-xs text-sp-text-muted"
+                  >
+                    {gacosCrosscheckDisabledHint}
+                  </span>
                 )}
-                <span>
-                  {crosscheckingGacos
-                    ? t("panels.hyp3.weatherGacosCrosscheckingBtn")
-                    : t("panels.hyp3.weatherGacosCrosscheckBtn")}
-                </span>
-              </button>
+              </div>
             )}
 
             <button
@@ -1979,16 +1999,26 @@ export function InsarMintpyResultPanel({
                 ? "ECMWF Open Data"
                 : providerRaw === "cds_api_v2"
                   ? "CDS API v2"
-                  : "Open-Meteo";
+                  : providerRaw === "open_meteo_fallback"
+                    ? "Open-Meteo"
+                    : providerRaw
+                      ? providerRaw
+                      : t("panels.hyp3.weatherUnknownProvider");
           const isNativeProvider =
             providerRaw === "arco_era5" || providerRaw === "ecmwf_open_data";
           const fmtNum = (val: number | null | undefined, digits: number) =>
             typeof val === "number" && Number.isFinite(val) ? val.toFixed(digits) : "--";
           const gradVal = weatherReport.stratified_gradient_mm_km;
+          // Dimensionally valid check per tropo_physics.rs: |dZTD/dz| * relief_km > 15 mm
+          // OR explicit backend risk flag. Never compare raw mm/km directly to 15 mm.
           const isStratifiedHigh =
-            typeof gradVal === "number" &&
-            Number.isFinite(gradVal) &&
-            Math.abs(gradVal) >= STRATIFIED_TROPO_HIGH_THRESHOLD_MM;
+            stratifiedRiskFlag === STRATIFIED_TROPO_HIGH_FLAG ||
+            (typeof gradVal === "number" &&
+              Number.isFinite(gradVal) &&
+              typeof aoiReliefM === "number" &&
+              Number.isFinite(aoiReliefM) &&
+              aoiReliefM >= 0 &&
+              Math.abs(gradVal) * (aoiReliefM / 1000) > STRATIFIED_TROPO_HIGH_THRESHOLD_MM);
           const hasTropoMetrics =
             (typeof weatherReport.tcwv_kg_m2 === "number" && Number.isFinite(weatherReport.tcwv_kg_m2)) ||
             (typeof weatherReport.zhd_mm === "number" && Number.isFinite(weatherReport.zhd_mm)) ||

@@ -9,6 +9,8 @@ import {
   credentialSaveCdsKey,
   extractWeatherErrorCode,
   formatWeatherError,
+  isEpochTimestampExact,
+  isValidWgs84Bbox,
   scrubWeatherSecretText,
   setWeatherInvokerForTest,
   validateCdsApiKey,
@@ -194,7 +196,16 @@ describe("weather API & PR #332 IPC contracts", () => {
     });
     await weatherCrosscheckGacosEra5({
       workspace_dir: "/ws",
-      gacos_samples: [{ epoch_utc: "2025-07-14T12:00:00Z", gacos_ztd_rel_path: "GACOS/20250714.ztd" }],
+      gacos_samples: [
+        {
+          epoch_utc: "2025-07-14T12:00:00Z",
+          gacos_ztd_rel_path: "GACOS/20250714.ztd",
+          gacos_rsc_rel_path: "GACOS/20250714.ztd.rsc",
+          latitude: 20.5,
+          longitude: 10.5,
+        },
+      ],
+      era5_staged_rel_paths: ["weather/ERA5/ERA5_20250714_12.json"],
     });
     await weatherStageMintpyEra5({
       workspace_dir: "/ws",
@@ -249,5 +260,56 @@ describe("weather API & PR #332 IPC contracts", () => {
     assert.equal(formatWeatherError({}, "fallback"), "fallback");
     assert.ok(!scrubWeatherSecretText("Authorization: Bearer my-tok").includes("my-tok"));
     assert.equal(WEATHER_CREDENTIALS_CHANGED_EVENT, "eostage:credentials-changed");
+  });
+
+  it("supports antimeridian WGS84 bboxes, rejects projected meters, and distinguishes exact UTC timestamps", () => {
+    assert.equal(isValidWgs84Bbox([170, -10, -170, 10]), true);
+    assert.equal(isValidWgs84Bbox([10, 20, 11, 21]), true);
+    assert.equal(isValidWgs84Bbox([500000, 4000000, 510000, 4010000]), false);
+    assert.equal(isValidWgs84Bbox([10, 25, 11, 20]), false);
+    assert.equal(isValidWgs84Bbox([10, 20, 10, 21]), false);
+
+    assert.equal(isEpochTimestampExact("2025-07-14T13:21:42Z"), true);
+    assert.equal(isEpochTimestampExact("20250714T132142Z"), true);
+    assert.equal(isEpochTimestampExact("20250714"), false);
+    assert.equal(isEpochTimestampExact("2025-07-14"), false);
+  });
+
+  it("serializes CDS save and clear mutations through a module-level FIFO queue", async () => {
+    const order: string[] = [];
+    let releaseSave: (() => void) | null = null;
+    setWeatherInvokerForTest(async <T,>(command: string) => {
+      order.push(`start:${command}`);
+      if (command === "credential_save_cds_key") {
+        await new Promise<void>((resolve) => {
+          releaseSave = resolve;
+        });
+        order.push("end:credential_save_cds_key");
+        return {
+          ok: true,
+          removed: false,
+          status: { ok: true, cdse: "none", usgs: "none", earthdata: "none", earthdata_input: {}, bhoonidhi: "none", opentopography: "none", gacos: "none", cds: "keychain" },
+        } as T;
+      }
+      order.push("end:credential_clear_cds_key");
+      return {
+        ok: true,
+        removed: true,
+        status: { ok: true, cdse: "none", usgs: "none", earthdata: "none", earthdata_input: {}, bhoonidhi: "none", opentopography: "none", gacos: "none", cds: "none" },
+      } as T;
+    });
+
+    const pSave = credentialSaveCdsKey("synthetic-fifo-key");
+    const pClear = credentialClearCdsKey();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(order, ["start:credential_save_cds_key"]);
+    releaseSave?.();
+    await Promise.all([pSave, pClear]);
+    assert.deepEqual(order, [
+      "start:credential_save_cds_key",
+      "end:credential_save_cds_key",
+      "start:credential_clear_cds_key",
+      "end:credential_clear_cds_key",
+    ]);
   });
 });

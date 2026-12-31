@@ -170,4 +170,144 @@ describe("CdsApiKeyCredentialCard", () => {
     );
     assert.ok(!accountIds.includes("cds-api-settings-card"));
   });
+
+  it("refuses keychain success when save returns env/rc_file, reacts to external credentials-changed, and serializes unmount+remount Clear behind Save", async () => {
+    const order: string[] = [];
+    let currentSource = "none";
+    let releaseSave: (() => void) | null = null;
+    setWeatherInvokerForTest(async <T,>(command: string) => {
+      if (command === "credential_status") {
+        return makeStatus(currentSource) as T;
+      }
+      if (command === "credential_save_cds_key") {
+        order.push("start:save");
+        if (releaseSave === null && order.length === 1) {
+          return { ok: true, removed: false, status: makeStatus("env") } as T;
+        }
+        await new Promise<void>((resolve) => {
+          releaseSave = resolve;
+        });
+        currentSource = "keychain";
+        order.push("end:save");
+        return { ok: true, removed: false, status: makeStatus(currentSource) } as T;
+      }
+      if (command === "credential_clear_cds_key") {
+        order.push("start:clear");
+        currentSource = "none";
+        order.push("end:clear");
+        return { ok: true, removed: true, status: makeStatus(currentSource) } as T;
+      }
+      throw new Error(`unexpected ${command}`);
+    });
+
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+    const view1 = render(
+      <I18nProvider>
+        <CdsApiKeyCredentialCard />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.equal(view1.getByTestId("cds-api-status-badge").textContent?.trim(), "Not Configured");
+    });
+
+    // Save masked by env must show alert, NOT keychain success
+    const input1 = view1.getByTestId("cds-api-key-input") as HTMLInputElement;
+    fireEvent.change(input1, { target: { value: SYNTHETIC_CDS_KEY } });
+    fireEvent.click(view1.getByTestId("cds-api-save-btn"));
+    await waitFor(() => {
+      assert.equal(view1.getByTestId("cds-api-status-badge").textContent?.trim(), "Environment");
+      assert.equal(view1.getByTestId("cds-api-feedback").getAttribute("role"), "alert");
+    });
+
+    // Portal link uses high-contrast semantic token (no low-contrast text-primary)
+    const portalLink = view1.getByTestId("cds-api-portal-link");
+    assert.ok(!portalLink.className.includes("text-primary"));
+    assert.ok(portalLink.className.includes("text-sp-text"));
+
+    // Start in-flight Save on mount 1, unmount immediately, remount as mount 2 with keychain status,
+    // and trigger Clear -> FIFO queue must finish Save BEFORE starting Clear!
+    fireEvent.change(input1, { target: { value: SYNTHETIC_CDS_KEY } });
+    fireEvent.click(view1.getByTestId("cds-api-save-btn"));
+    await waitFor(() => {
+      assert.equal(order.filter((x) => x === "start:save").length, 2);
+    });
+    view1.unmount();
+
+    currentSource = "keychain";
+    const view2 = render(
+      <I18nProvider>
+        <CdsApiKeyCredentialCard />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.equal(view2.getByTestId("cds-api-status-badge").textContent?.trim(), "Keychain");
+    });
+    fireEvent.click(view2.getByTestId("cds-api-clear-btn"));
+    const confirmDialog = await waitFor(() => view2.getByTestId("cds-api-clear-confirm"));
+    fireEvent.click(confirmDialog.querySelectorAll("button")[1] as HTMLButtonElement);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(!order.includes("start:clear"), "Clear must wait for unmounted Save to finish");
+    releaseSave?.();
+    await waitFor(() => {
+      assert.ok(order.includes("end:clear"));
+    });
+    assert.ok(order.indexOf("end:save") < order.indexOf("start:clear"));
+    assert.equal(view2.getByTestId("cds-api-status-badge").textContent?.trim(), "Not Configured");
+
+    // External eostage:credentials-changed event refreshes status cleanly
+    currentSource = "rc_file";
+    window.dispatchEvent(
+      new window.CustomEvent(WEATHER_CREDENTIALS_CHANGED_EVENT, { detail: { accountId: "cds" } }),
+    );
+    await waitFor(() => {
+      assert.equal(view2.getByTestId("cds-api-status-badge").textContent?.trim(), "RC File");
+    });
+  });
+
+  it("does not stick saving=true when locale changes mid-Save", async () => {
+    let releaseSave: (() => void) | null = null;
+    setWeatherInvokerForTest(async <T,>(command: string) => {
+      if (command === "credential_status") return makeStatus("none") as T;
+      if (command === "credential_save_cds_key") {
+        await new Promise<void>((resolve) => {
+          releaseSave = resolve;
+        });
+        return { ok: true, removed: false, status: makeStatus("keychain") } as T;
+      }
+      throw new Error(`unexpected ${command}`);
+    });
+
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+    const view = render(
+      <I18nProvider>
+        <CdsApiKeyCredentialCard />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.equal(view.getByTestId("cds-api-status-badge").textContent?.trim(), "Not Configured");
+    });
+
+    const input = view.getByTestId("cds-api-key-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: SYNTHETIC_CDS_KEY } });
+    fireEvent.click(view.getByTestId("cds-api-save-btn"));
+    await waitFor(() => {
+      assert.equal((view.getByTestId("cds-api-save-btn") as HTMLButtonElement).disabled, true);
+    });
+
+    // Switch locale while Save is in flight, then resolve Save -> MUST transition cleanly to Keychain
+    view.rerender(
+      <I18nProvider initialLocale="zh-CN">
+        <CdsApiKeyCredentialCard />
+      </I18nProvider>,
+    );
+    releaseSave?.();
+    await waitFor(() => {
+      assert.equal(view.getByTestId("cds-api-status-badge").getAttribute("data-testid"), "cds-api-status-badge");
+      assert.equal(
+        view.getByTestId("cds-api-credential-card").getAttribute("data-cds-credential-status"),
+        "keychain",
+      );
+    });
+    assert.equal((view.getByTestId("cds-api-clear-btn") as HTMLButtonElement).disabled, false);
+  });
 });

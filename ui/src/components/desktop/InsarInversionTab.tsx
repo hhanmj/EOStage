@@ -74,12 +74,13 @@ import {
 } from "@/shell/api/insarMintpy";
 import {
   formatWeatherError,
+  isEpochTimestampExact,
+  isValidWgs84Bbox,
   weatherCrosscheckGacosEra5,
   weatherPlanAtmosphericQuery,
-  weatherStageMintpyEra5,
+  type InsarAtmosphericEpochPoint,
   type WeatherCrosscheckResponse,
   type WeatherPlanQueryResponse,
-  type WeatherStageMintpyEra5Response,
 } from "@/shell/api/weather";
 import {
   generateMintpyPrepBundle,
@@ -598,7 +599,11 @@ export function InsarInversionTab({
   const [weatherReport, setWeatherReport] = useState<InsarTransitWeatherReport | null>(null);
   const [stagingEra5, setStagingEra5] = useState<boolean>(false);
   const [era5Plan, setEra5Plan] = useState<WeatherPlanQueryResponse | null>(null);
-  const [era5Staged, setEra5Staged] = useState<WeatherStageMintpyEra5Response | null>(null);
+  const [era5PlanIsDateEstimate, setEra5PlanIsDateEstimate] = useState<boolean>(false);
+  const [era5StagedRelPathsByEpoch, setEra5StagedRelPathsByEpoch] = useState<
+    Record<string, string>
+  >({});
+  const [atmosphericSeries] = useState<readonly InsarAtmosphericEpochPoint[] | null>(null);
   const [era5StageError, setEra5StageError] = useState<string | null>(null);
   const [crosscheckingGacos, setCrosscheckingGacos] = useState<boolean>(false);
   const [gacosCrosscheckResult, setGacosCrosscheckResult] =
@@ -797,7 +802,8 @@ export function InsarInversionTab({
     gacosCrosscheckOpRef.current += 1;
     setStagingEra5(false);
     setEra5Plan(null);
-    setEra5Staged(null);
+    setEra5PlanIsDateEstimate(false);
+    setEra5StagedRelPathsByEpoch({});
     setEra5StageError(null);
     setCrosscheckingGacos(false);
     setGacosCrosscheckResult(null);
@@ -1639,7 +1645,8 @@ export function InsarInversionTab({
     gacosCrosscheckOpRef.current += 1;
     setStagingEra5(false);
     setEra5Plan(null);
-    setEra5Staged(null);
+    setEra5PlanIsDateEstimate(false);
+    setEra5StagedRelPathsByEpoch({});
     setEra5StageError(null);
     setCrosscheckingGacos(false);
     setGacosCrosscheckResult(null);
@@ -2361,8 +2368,10 @@ export function InsarInversionTab({
         setPickingTransectEndpoint(null);
         setDrawerStepDate("");
         setWeatherReport(null);
+        setWorkspaceResult(null);
         setEra5Plan(null);
-        setEra5Staged(null);
+        setEra5PlanIsDateEstimate(false);
+        setEra5StagedRelPathsByEpoch({});
         setEra5StageError(null);
         setGacosCrosscheckResult(null);
         setGacosCrosscheckError(null);
@@ -2797,121 +2806,101 @@ export function InsarInversionTab({
     }
   };
 
-  const resolveWeatherQueryInputs = (): {
-    bbox: [number, number, number, number];
-    epochsUtc: string[];
-  } | null => {
+  const resolveWeatherQueryInputs = ():
+    | {
+        ok: true;
+        bbox: [number, number, number, number];
+        epochsUtc: string[];
+        hasExactHours: boolean;
+      }
+    | { ok: false; reason: "projected_crs" | "missing_inputs" } => {
     let bbox: [number, number, number, number] | null = null;
     const ovBounds = overviewData?.bounds_latlon;
     if (ovBounds && ovBounds.length >= 4) {
-      const south = Number(ovBounds[0]);
-      const west = Number(ovBounds[1]);
-      const north = Number(ovBounds[2]);
-      const east = Number(ovBounds[3]);
-      if (
-        [south, west, north, east].every(Number.isFinite) &&
-        south >= -90 &&
-        north <= 90 &&
-        west >= -180 &&
-        east <= 180 &&
-        south < north &&
-        west < east
-      ) {
-        bbox = [west, south, east, north];
+      const candidate: [number, number, number, number] = [
+        Number(ovBounds[1]),
+        Number(ovBounds[0]),
+        Number(ovBounds[3]),
+        Number(ovBounds[2]),
+      ];
+      if (isValidWgs84Bbox(candidate)) {
+        bbox = candidate;
       }
     }
     if (!bbox && activeStack?.common_bounds && activeStack.common_bounds.length >= 4) {
-      const [west, south, east, north] = activeStack.common_bounds.map(Number);
-      if (
-        [west, south, east, north].every(Number.isFinite) &&
-        south >= -90 &&
-        north <= 90 &&
-        west >= -180 &&
-        east <= 180 &&
-        south < north &&
-        west < east
-      ) {
-        bbox = [west, south, east, north];
+      if (activeStack.crs_epsg === 4326) {
+        const candidate: [number, number, number, number] = [
+          Number(activeStack.common_bounds[0]),
+          Number(activeStack.common_bounds[1]),
+          Number(activeStack.common_bounds[2]),
+          Number(activeStack.common_bounds[3]),
+        ];
+        if (isValidWgs84Bbox(candidate)) {
+          bbox = candidate;
+        }
+      } else if (activeStack.crs_epsg != null) {
+        return { ok: false, reason: "projected_crs" };
       }
     }
-    if (!bbox) return null;
+    if (!bbox) return { ok: false, reason: "missing_inputs" };
 
     const rawDates =
       overviewData?.dates && overviewData.dates.length > 0
         ? overviewData.dates
         : activeStack?.epoch_dates ?? [];
     const epochsUtc: string[] = [];
+    let hasExactHours = true;
     for (const d of rawDates) {
-      const norm = normalizeYyyyMmDd(d);
+      const trimmed = d.trim();
+      if (isEpochTimestampExact(trimmed)) {
+        epochsUtc.push(trimmed);
+        continue;
+      }
+      const norm = normalizeYyyyMmDd(trimmed);
       if (!norm) continue;
+      hasExactHours = false;
       epochsUtc.push(`${norm.slice(0, 4)}-${norm.slice(4, 6)}-${norm.slice(6, 8)}T12:00:00Z`);
     }
-    if (epochsUtc.length === 0) return null;
-    return { bbox, epochsUtc };
+    if (epochsUtc.length === 0) return { ok: false, reason: "missing_inputs" };
+    return { ok: true, bbox, epochsUtc, hasExactHours };
   };
 
+  // Pure read-only planning action: never writes a multi-epoch summary into canonical
+  // per-epoch ERA5_YYYYMMDD_HH.json files and stays repeatable with zero clobber.
   const handleStageEra5ViaArco = async () => {
-    const inputs = resolveWeatherQueryInputs();
-    if (!inputs) {
-      setEra5StageError(t("panels.hyp3.weatherEra5MissingInputs"));
+    const resolved = resolveWeatherQueryInputs();
+    if (!resolved.ok) {
+      setEra5StageError(
+        resolved.reason === "projected_crs"
+          ? t("panels.hyp3.weatherEra5ProjectedCrsError")
+          : t("panels.hyp3.weatherEra5MissingInputs"),
+      );
       return;
     }
-    const targetWsDir = (
-      workspaceResult?.workspace_dir ||
-      activePipelineWs ||
-      workspaceDir
-    ).trim();
+    const snapshotWsDir = activePipelineWs.trim() || workspaceResult?.workspace_dir?.trim() || "";
     const runGen = hydrateGenRef.current;
     const opId = ++era5StageOpRef.current;
     setStagingEra5(true);
     setEra5StageError(null);
-    setEra5Staged(null);
+    setEra5PlanIsDateEstimate(!resolved.hasExactHours);
     try {
       const plan = await weatherPlanAtmosphericQuery({
-        bbox: inputs.bbox,
-        acquisition_epochs_utc: inputs.epochsUtc,
+        bbox: resolved.bbox,
+        acquisition_epochs_utc: resolved.epochsUtc,
         variables: ["tcwv", "sp", "t2m", "z_sfc"],
         preferred_tier: "arco_era5",
       });
       if (
         !mountedRef.current ||
         hydrateGenRef.current !== runGen ||
-        era5StageOpRef.current !== opId
+        era5StageOpRef.current !== opId ||
+        (snapshotWsDir &&
+          activeWorkspaceRef.current &&
+          activeWorkspaceRef.current !== snapshotWsDir)
       ) {
         return;
       }
       setEra5Plan(plan);
-
-      if (targetWsDir && plan.arco_epoch_count > 0) {
-        const firstEpochDigits = inputs.epochsUtc[0].replace(/[^0-9]/g, "");
-        const epochToken = `${firstEpochDigits.slice(0, 8)}_${firstEpochDigits.slice(8, 10) || "12"}`;
-        const staged = await weatherStageMintpyEra5({
-          workspace_dir: targetWsDir,
-          epoch_token_utc: epochToken,
-          payload_format: "json",
-          payload_json: {
-            kind: "arco_era5_fetch_plan",
-            observations_decoded: false,
-            epoch_count: inputs.epochsUtc.length,
-            arco_epoch_count: plan.arco_epoch_count,
-            ecmwf_epoch_count: plan.ecmwf_epoch_count,
-            cds_epoch_count: plan.cds_epoch_count,
-            estimated_total_bytes: plan.estimated_total_bytes,
-            bbox: plan.bbox,
-          },
-          bbox: plan.bbox,
-          variables: ["tcwv", "sp", "t2m", "z_sfc"],
-          provider_id: "arco_era5",
-        });
-        if (
-          !mountedRef.current ||
-          hydrateGenRef.current !== runGen ||
-          era5StageOpRef.current !== opId
-        ) {
-          return;
-        }
-        setEra5Staged(staged);
-      }
     } catch (err) {
       if (
         mountedRef.current &&
@@ -2927,35 +2916,90 @@ export function InsarInversionTab({
     }
   };
 
-  const handleCrosscheckGacosEra5 = async () => {
-    const targetWsDir = activePipelineWs.trim();
+  const matchedGacosEra5Entries = useMemo(() => {
     const dates = overviewData?.dates ?? [];
-    if (!targetWsDir || dates.length === 0) {
-      setGacosCrosscheckError(t("panels.hyp3.weatherGacosCrosscheckMissingInputs"));
+    const entries: Array<{
+      epochUtc: string;
+      dateKey: string;
+      era5RelPath: string;
+    }> = [];
+    for (const raw of dates) {
+      const norm = normalizeYyyyMmDd(raw);
+      if (!norm) continue;
+      const era5RelPath = era5StagedRelPathsByEpoch[norm];
+      if (!era5RelPath) continue;
+      const trimmed = raw.trim();
+      // Quantitative GACOS cross-check requires real UTC acquisition timestamps.
+      if (!isEpochTimestampExact(trimmed)) continue;
+      entries.push({ epochUtc: trimmed, dateKey: norm, era5RelPath });
+    }
+    return entries;
+  }, [era5StagedRelPathsByEpoch, overviewData?.dates]);
+
+  const gacosCrosscheckDisabled = !activePipelineWs.trim() || matchedGacosEra5Entries.length === 0;
+  const gacosCrosscheckDisabledHint = gacosCrosscheckDisabled
+    ? t("panels.hyp3.weatherGacosCrosscheckNeedsStagedEra5")
+    : null;
+
+  const handleCrosscheckGacosEra5 = async () => {
+    const snapshotWsDir = activePipelineWs.trim();
+    const snapshotEntries = [...matchedGacosEra5Entries];
+    if (!snapshotWsDir || snapshotEntries.length === 0) {
+      setGacosCrosscheckError(t("panels.hyp3.weatherGacosCrosscheckNeedsStagedEra5"));
       return;
     }
+    // Derive windowed sampling coordinates from active pixel, reference pixel, or AOI centroid.
+    let sampleLat: number | null =
+      pixelData?.status === "ok" && isFiniteNumber(pixelData.lat) ? pixelData.lat : null;
+    let sampleLon: number | null =
+      pixelData?.status === "ok" && isFiniteNumber(pixelData.lon) ? pixelData.lon : null;
+    if (
+      (sampleLat == null || sampleLon == null) &&
+      isFiniteNumber(overviewData?.reference_lat) &&
+      isFiniteNumber(overviewData?.reference_lon)
+    ) {
+      sampleLat = overviewData.reference_lat;
+      sampleLon = overviewData.reference_lon;
+    }
+    if ((sampleLat == null || sampleLon == null) && overviewData?.bounds_latlon?.length === 4) {
+      const b = overviewData.bounds_latlon;
+      const south = Number(b[0]);
+      const west = Number(b[1]);
+      const north = Number(b[2]);
+      const east = Number(b[3]);
+      if (isValidWgs84Bbox([west, south, east, north])) {
+        sampleLat = (south + north) / 2;
+        sampleLon =
+          east >= west
+            ? (west + east) / 2
+            : ((west + (east + 360)) / 2 > 180
+                ? (west + (east + 360)) / 2 - 360
+                : (west + (east + 360)) / 2);
+      }
+    }
+
     const runGen = hydrateGenRef.current;
     const opId = ++gacosCrosscheckOpRef.current;
     setCrosscheckingGacos(true);
     setGacosCrosscheckError(null);
     setGacosCrosscheckResult(null);
     try {
-      const gacosSamples = dates
-        .map((d) => normalizeYyyyMmDd(d))
-        .filter((d): d is string => Boolean(d))
-        .map((d) => ({
-          epoch_utc: `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}T12:00:00Z`,
-          gacos_ztd_rel_path: `GACOS/${d}.ztd`,
-          gacos_rsc_rel_path: `GACOS/${d}.ztd.rsc`,
-        }));
       const res = await weatherCrosscheckGacosEra5({
-        workspace_dir: targetWsDir,
-        gacos_samples: gacosSamples,
+        workspace_dir: snapshotWsDir,
+        gacos_samples: snapshotEntries.map((entry) => ({
+          epoch_utc: entry.epochUtc,
+          gacos_ztd_rel_path: `GACOS/${entry.dateKey}.ztd`,
+          gacos_rsc_rel_path: `GACOS/${entry.dateKey}.ztd.rsc`,
+          ...(sampleLat != null && sampleLon != null
+            ? { latitude: sampleLat, longitude: sampleLon }
+            : {}),
+        })),
+        era5_staged_rel_paths: snapshotEntries.map((entry) => entry.era5RelPath),
       });
       if (
         !mountedRef.current ||
         hydrateGenRef.current !== runGen ||
-        activeWorkspaceRef.current !== targetWsDir ||
+        activeWorkspaceRef.current !== snapshotWsDir ||
         gacosCrosscheckOpRef.current !== opId
       ) {
         return;
@@ -2965,7 +3009,7 @@ export function InsarInversionTab({
       if (
         mountedRef.current &&
         hydrateGenRef.current === runGen &&
-        activeWorkspaceRef.current === targetWsDir &&
+        activeWorkspaceRef.current === snapshotWsDir &&
         gacosCrosscheckOpRef.current === opId
       ) {
         setGacosCrosscheckError(
@@ -4456,15 +4500,13 @@ export function InsarInversionTab({
                             size: formatBytes(era5Plan.estimated_total_bytes),
                           })}
                         </div>
-                        {era5Staged && (
+                        {era5PlanIsDateEstimate && (
                           <div
-                            data-testid="insar-era5-staged-path"
-                            title={era5Staged.saved_path}
-                            className="font-mono text-sp-success-text truncate"
+                            data-testid="insar-era5-date-estimate-warning"
+                            className="flex items-start gap-1 rounded-sp-sm bg-sp-warning-bg px-1.5 py-1 text-xs text-sp-warning-text"
                           >
-                            {t("panels.hyp3.weatherEra5StagedPath", {
-                              path: era5Staged.relative_path,
-                            })}
+                            <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>{t("panels.hyp3.weatherEra5DateEstimateWarning")}</span>
                           </div>
                         )}
                         <div className="text-xs text-sp-text-muted">{era5Plan.attribution}</div>
@@ -5004,7 +5046,7 @@ export function InsarInversionTab({
                   onRequestPickTransectEndpoint={setPickingTransectEndpoint}
                   pinnedPoints={pinnedPixels}
                   onChangePinnedPoints={setPinnedPixels}
-                  weatherReport={weatherReport}
+                  atmosphericSeries={atmosphericSeries}
                 />
               }
               pinnedPoints={pinnedPixels}
@@ -5026,6 +5068,8 @@ export function InsarInversionTab({
               checkingWeather={checkingWeather}
               onCrosscheckGacosEra5={() => void handleCrosscheckGacosEra5()}
               crosscheckingGacos={crosscheckingGacos}
+              gacosCrosscheckDisabled={gacosCrosscheckDisabled}
+              gacosCrosscheckDisabledHint={gacosCrosscheckDisabledHint}
               gacosCrosscheckResult={gacosCrosscheckResult}
               gacosCrosscheckError={gacosCrosscheckError}
               exportingFormat={exportingFormat}

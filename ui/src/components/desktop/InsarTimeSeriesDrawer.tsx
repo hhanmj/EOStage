@@ -35,7 +35,7 @@ import {
   type InsarTsWorkspaceSummaryResponse,
 } from "@/lib/insarTsBridge";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
-import type { InsarTransitWeatherReport } from "@/shell/api/insarMintpy";
+import type { InsarAtmosphericEpochPoint } from "@/shell/api/weather";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
 import { InsarInvariantBadges } from "./InsarInvariantBadges";
 import {
@@ -176,7 +176,8 @@ export interface InsarTimeSeriesDrawerProps {
   pickingTransectEndpoint?: "start" | "end" | null;
   onRequestPickTransectEndpoint?: (target: "start" | "end" | null) => void;
   onExportProfileCsvOverride?: (csv: string, filename: string) => void;
-  weatherReport?: InsarTransitWeatherReport | null;
+  /** Verified per-epoch atmospheric sounding points for optional ERA5 Wet Delay overlay. */
+  atmosphericSeries?: readonly InsarAtmosphericEpochPoint[] | null;
   svgTestId?: string;
   onClose?: () => void;
   className?: string;
@@ -233,7 +234,7 @@ export function InsarTimeSeriesDrawer({
   pickingTransectEndpoint = null,
   onRequestPickTransectEndpoint,
   onExportProfileCsvOverride,
-  weatherReport = null,
+  atmosphericSeries = null,
   svgTestId = "insar-pixel-timeseries-svg",
   onClose,
   className,
@@ -516,13 +517,13 @@ export function InsarTimeSeriesDrawer({
   }, [chartWidth, fittedSeries, pinnedPoints, rawByDate, series]);
 
   const era5Overlay = useMemo(() => {
-    if (!geometry || !weatherReport?.samples || weatherReport.samples.length === 0) {
+    if (!geometry || !atmosphericSeries || atmosphericSeries.length === 0) {
       return null;
     }
     const zwdByDate = new Map<string, number>();
     const losByDate = new Map<string, number>();
-    for (const s of weatherReport.samples) {
-      const key = normalizeDateKey(s.date);
+    for (const s of atmosphericSeries) {
+      const key = normalizeDateKey(s.epoch_utc);
       if (isFiniteNumber(s.zwd_mm)) {
         zwdByDate.set(key, s.zwd_mm);
       }
@@ -533,11 +534,38 @@ export function InsarTimeSeriesDrawer({
     const valueMap = zwdByDate.size > 0 ? zwdByDate : losByDate;
     if (valueMap.size === 0) return null;
 
-    const alignedVals: Array<number | null> = geometry.points.map((pt) => {
-      const v = valueMap.get(normalizeDateKey(pt.date));
-      return v !== undefined && isFiniteNumber(v) ? v : null;
+    // Map plotted X positions by normalized date key, then walk the FULL original
+    // epoch timeline (`pixelData.dates`) so gaps where displacement AND weather
+    // are both missing strictly break the SVG path instead of bridging straight.
+    const pointByDate = new Map<string, (typeof geometry.points)[number]>();
+    for (const pt of geometry.points) {
+      pointByDate.set(normalizeDateKey(pt.date), pt);
+    }
+    const fullTimelineKeys: string[] = [];
+    const seenTimeline = new Set<string>();
+    const sourceDates =
+      pixelData?.dates && pixelData.dates.length > 0
+        ? pixelData.dates
+        : geometry.points.map((p) => p.date);
+    for (const d of sourceDates) {
+      const k = normalizeDateKey(d);
+      if (!seenTimeline.has(k)) {
+        seenTimeline.add(k);
+        fullTimelineKeys.push(k);
+      }
+    }
+
+    const alignedEntries = fullTimelineKeys.map((key) => {
+      const pt = pointByDate.get(key);
+      const val = valueMap.get(key);
+      if (!pt || val === undefined || !isFiniteNumber(val)) {
+        return null;
+      }
+      return { pt, valueMm: val };
     });
-    const finiteVals = alignedVals.filter((v): v is number => v !== null);
+    const finiteVals = alignedEntries
+      .filter((e): e is { pt: (typeof geometry.points)[number]; valueMm: number } => e !== null)
+      .map((e) => e.valueMm);
     if (finiteVals.length === 0) return null;
 
     const rawMin = Math.min(...finiteVals);
@@ -548,20 +576,18 @@ export function InsarTimeSeriesDrawer({
     const innerH = CHART_H - PAD_T - PAD_B;
     const mapEra5Y = (v: number) => PAD_T + ((maxV - v) / (maxV - minV)) * innerH;
 
-    // Break path segments strictly across missing / non-finite epochs.
     let segOpen = false;
     const dParts: string[] = [];
     const pts: Array<{ x: number; y: number; valueMm: number; date: string }> = [];
-    for (let i = 0; i < geometry.points.length; i += 1) {
-      const v = alignedVals[i];
-      if (v === null) {
+    for (const entry of alignedEntries) {
+      if (!entry) {
         segOpen = false;
         continue;
       }
-      const x = geometry.points[i].x;
-      const y = mapEra5Y(v);
+      const x = entry.pt.x;
+      const y = mapEra5Y(entry.valueMm);
       dParts.push(`${segOpen ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`);
-      pts.push({ x, y, valueMm: v, date: geometry.points[i].date });
+      pts.push({ x, y, valueMm: entry.valueMm, date: entry.pt.date });
       segOpen = true;
     }
     return {
@@ -571,7 +597,7 @@ export function InsarTimeSeriesDrawer({
       maxMm: rawMax,
       metric: zwdByDate.size > 0 ? "zwd" : "los",
     };
-  }, [geometry, weatherReport?.samples]);
+  }, [atmosphericSeries, geometry, pixelData?.dates]);
 
   const combinedFlags = useMemo(
     () =>

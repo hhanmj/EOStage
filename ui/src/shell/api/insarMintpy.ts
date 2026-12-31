@@ -527,10 +527,6 @@ export interface InsarTransitWeatherSample {
   temperature_mean_c: number | null;
   wind_speed_max_kmh: number | null;
   atmospheric_risk: string;
-  /** Optional epoch-aligned wet zenith delay (mm) when atmospheric sounding data is supplied. */
-  zwd_mm?: number | null;
-  /** Optional epoch-aligned radar LOS atmospheric delay estimate (mm) when supplied. */
-  los_delay_est_mm?: number | null;
 }
 
 export interface InsarTransitWeatherReport {

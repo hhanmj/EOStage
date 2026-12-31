@@ -54,6 +54,38 @@ export type CdsCredentialSource =
   | "none"
   | "unavailable";
 
+/** Verified per-epoch atmospheric sounding point for optional chart overlay. */
+export interface InsarAtmosphericEpochPoint {
+  epoch_utc: string;
+  source: string;
+  zwd_mm?: number | null;
+  los_delay_est_mm?: number | null;
+  zhd_mm?: number | null;
+  ztd_mm?: number | null;
+}
+
+/** Validates a WGS84 bounding box `[west, south, east, north]`, allowing antimeridian crossings (`west > east`). */
+export function isValidWgs84Bbox(raw: readonly number[] | null | undefined): raw is [number, number, number, number] {
+  if (!raw || raw.length < 4) return false;
+  const west = Number(raw[0]);
+  const south = Number(raw[1]);
+  const east = Number(raw[2]);
+  const north = Number(raw[3]);
+  if (![west, south, east, north].every(Number.isFinite)) return false;
+  if (south < -90 || north > 90 || west < -180 || east > 180) return false;
+  if (south >= north || west === east) return false;
+  return true;
+}
+
+/** Returns true only when a timestamp string includes an explicit UTC hour/minute (not calendar-date-only). */
+export function isEpochTimestampExact(raw: string): boolean {
+  const trimmed = raw.trim();
+  return (
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed) ||
+    /^\d{8}T\d{6}Z?$/i.test(trimmed)
+  );
+}
+
 export interface WeatherCdsCredentialStatus {
   configured: boolean;
   source: CdsCredentialSource;
@@ -354,6 +386,36 @@ export type CdsApiKeyValidationResult =
     };
 
 let testOverrideInvoker: WeatherInvoker | null = null;
+const cdsMutationQueues = new Map<string, Promise<unknown>>();
+
+function enqueueCdsMutation<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = cdsMutationQueues.get(CDS_API_KEYRING_SERVICE) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  cdsMutationQueues.set(CDS_API_KEYRING_SERVICE, next);
+  void next.finally(() => {
+    if (cdsMutationQueues.get(CDS_API_KEYRING_SERVICE) === next) {
+      cdsMutationQueues.delete(CDS_API_KEYRING_SERVICE);
+    }
+  });
+  return next;
+}
+
+function buildSafeCredentialStatus(
+  raw: Partial<DesktopCredentialStatus> | null | undefined,
+  cdsSource: CdsCredentialSource,
+): DesktopCredentialStatus {
+  return {
+    ok: Boolean(raw?.ok),
+    cdse: typeof raw?.cdse === "string" ? raw.cdse : "none",
+    usgs: typeof raw?.usgs === "string" ? raw.usgs : "none",
+    earthdata: typeof raw?.earthdata === "string" ? raw.earthdata : "none",
+    earthdata_input: raw?.earthdata_input ?? {},
+    bhoonidhi: typeof raw?.bhoonidhi === "string" ? raw.bhoonidhi : "none",
+    opentopography: typeof raw?.opentopography === "string" ? raw.opentopography : "none",
+    gacos: typeof raw?.gacos === "string" ? raw.gacos : "none",
+    cds: cdsSource,
+  };
+}
 
 /** Overrides the Tauri IPC invoker strictly for unit and interaction tests. */
 export function setWeatherInvokerForTest(invoker: WeatherInvoker | null): void {
@@ -526,7 +588,8 @@ export async function weatherCatalogStatus(
   );
   const source = normalizeCdsCredentialSource(raw?.cds_credentials?.source);
   return {
-    ...raw,
+    ok: Boolean(raw?.ok),
+    datasets: Array.isArray(raw?.datasets) ? raw.datasets : [],
     cds_credentials: {
       configured: isCdsSourceConfigured(source),
       source,
@@ -536,6 +599,11 @@ export async function weatherCatalogStatus(
           ? raw.cds_credentials.keyring_service
           : CDS_API_KEYRING_SERVICE,
     },
+    arco_era5_metadata_url:
+      typeof raw?.arco_era5_metadata_url === "string" ? raw.arco_era5_metadata_url : "",
+    default_attribution:
+      typeof raw?.default_attribution === "string" ? raw.default_attribution : "",
+    arco_era5_live_status: raw?.arco_era5_live_status ?? null,
   };
 }
 
@@ -581,6 +649,7 @@ export async function credentialReadCdsStatus(): Promise<CdsCredentialSource> {
 
 /**
  * Validates raw CDS API key locally before IPC and stores it in the OS keyring.
+ * Serialized through a module-level FIFO queue so unmount/remount cannot race.
  * Matches Rust `credential_save_cds_key(window, api_key: String)` -> `{ apiKey }`.
  */
 export async function credentialSaveCdsKey(apiKey: string): Promise<DesktopCredentialMutation> {
@@ -588,39 +657,38 @@ export async function credentialSaveCdsKey(apiKey: string): Promise<DesktopCrede
   if (!check.ok) {
     throw new Error(check.code);
   }
-  const raw = await invokeWeather<DesktopCredentialMutation>("credential_save_cds_key", {
-    apiKey,
+  return enqueueCdsMutation(async () => {
+    const raw = await invokeWeather<DesktopCredentialMutation>("credential_save_cds_key", {
+      apiKey,
+    });
+    const cdsSource = normalizeCdsCredentialSource(raw?.status?.cds);
+    const normalized: DesktopCredentialMutation = {
+      ok: Boolean(raw?.ok),
+      removed: Boolean(raw?.removed),
+      status: buildSafeCredentialStatus(raw?.status, cdsSource),
+    };
+    if (cdsSource === "keychain") {
+      dispatchCdsCredentialsChanged();
+    }
+    return normalized;
   });
-  const cdsSource = normalizeCdsCredentialSource(raw?.status?.cds);
-  const normalized: DesktopCredentialMutation = {
-    ok: Boolean(raw?.ok),
-    removed: Boolean(raw?.removed),
-    status: {
-      ...raw.status,
-      cds: cdsSource,
-    },
-  };
-  if (isCdsSourceConfigured(cdsSource)) {
-    dispatchCdsCredentialsChanged();
-  }
-  return normalized;
 }
 
 /**
  * Clears the stored CDS API key from the OS keyring.
+ * Serialized through the shared module-level FIFO queue.
  * Dispatches `eostage:credentials-changed` (`detail: { accountId: "cds" }`).
  */
 export async function credentialClearCdsKey(): Promise<DesktopCredentialMutation> {
-  const raw = await invokeWeather<DesktopCredentialMutation>("credential_clear_cds_key");
-  const cdsSource = normalizeCdsCredentialSource(raw?.status?.cds);
-  const normalized: DesktopCredentialMutation = {
-    ok: Boolean(raw?.ok),
-    removed: Boolean(raw?.removed),
-    status: {
-      ...raw.status,
-      cds: cdsSource,
-    },
-  };
-  dispatchCdsCredentialsChanged();
-  return normalized;
+  return enqueueCdsMutation(async () => {
+    const raw = await invokeWeather<DesktopCredentialMutation>("credential_clear_cds_key");
+    const cdsSource = normalizeCdsCredentialSource(raw?.status?.cds);
+    const normalized: DesktopCredentialMutation = {
+      ok: Boolean(raw?.ok),
+      removed: Boolean(raw?.removed),
+      status: buildSafeCredentialStatus(raw?.status, cdsSource),
+    };
+    dispatchCdsCredentialsChanged();
+    return normalized;
+  });
 }
