@@ -1814,11 +1814,20 @@ fn params_from_effective_map(
             .and_then(|v| v.as_f64())
             .filter(|v| v.is_finite())
     };
+    let get_u32 = |k: &str| {
+        eff.get(k)
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+    };
     InsarPipelineConfigParams {
         network_coherence_based: get_bool("network_coherence_based"),
         network_min_coherence: get_f64("network_min_coherence"),
         network_keep_min_span_tree: get_bool("network_keep_min_span_tree"),
+        network_temp_base_max: get_f64("network_temp_base_max"),
+        network_perp_base_max: get_f64("network_perp_base_max"),
+        network_conn_num_max: get_u32("network_conn_num_max"),
         reference_lalo: get_str("reference_lalo"),
+        reference_min_coherence: get_f64("reference_min_coherence"),
         unwrap_error_method: get_str("unwrap_error_method").map(|raw| {
             let lower = raw.to_ascii_lowercase().replace('-', "_");
             if lower == "bridging_phase_closure" {
@@ -1829,18 +1838,24 @@ fn params_from_effective_map(
         }),
         unwrap_conn_comp_min_area: get_f64("unwrap_conn_comp_min_area"),
         unwrap_error_ramp: get_str("unwrap_error_ramp"),
-        unwrap_error_bridge_pts_radius: eff
-            .get("unwrap_error_bridge_pts_radius")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok()),
+        unwrap_error_bridge_pts_radius: get_u32("unwrap_error_bridge_pts_radius"),
         tropo_method: get_str("tropo_method"),
         inversion_weight_func: get_str("inversion_weight_func"),
         inversion_mask_dataset: get_str("inversion_mask_dataset"),
         inversion_mask_threshold: get_f64("inversion_mask_threshold"),
+        min_temp_coh: get_f64("min_temp_coh"),
+        shadow_mask: get_bool("shadow_mask"),
         solid_earth_tides: get_bool("solid_earth_tides"),
+        ionospheric_delay_method: get_str("ionospheric_delay_method"),
         deramp: get_str("deramp"),
         topographic_residual: get_bool("topographic_residual"),
+        topographic_residual_poly_order: get_u32("topographic_residual_poly_order"),
         topographic_residual_step_func_date: get_str("topographic_residual_step_func_date"),
+        residual_rms_cutoff: get_f64("residual_rms_cutoff"),
+        time_func_polynomial: get_u32("time_func_polynomial"),
+        time_func_periodic: get_str("time_func_periodic"),
+        time_func_log: get_str("time_func_log"),
+        sensor_band: get_str("sensor_band"),
         study_area_preset_id: get_str("study_area_preset_id"),
         nisar_apply_ionosphere_correction: get_bool("nisar_apply_ionosphere_correction"),
         nisar_frequency: get_str("nisar_frequency").map(|s| {
@@ -11240,6 +11255,7 @@ mod tests {
                 deramp: "no",
                 topographic_residual: false,
                 topographic_residual_step_func_date: None,
+                ..Default::default()
             },
         );
         assert!(cfg.contains("# EOStage-Source: nisar_l2_gslc"));
