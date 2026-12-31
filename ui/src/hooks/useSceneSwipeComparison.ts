@@ -60,6 +60,7 @@ export function useSceneSwipeComparison({
       return {
         id: scene.scene_id,
         title: scene.file_name || scene.scene_id,
+        origin: "search_footprint",
         acquisitionDate: scene.acquisition_datetime?.slice(0, 10) || undefined,
         bbox,
         tileUrlTemplate,

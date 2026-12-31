@@ -138,6 +138,20 @@ test("AOI renders white outer casing directly beneath yellow outline with hollow
       const idx = (id: string) => order.indexOf(id);
       assert.ok(idx(aoiFillId) >= 0 && idx(aoiFillId) < idx(aoiCasingId));
       assert.ok(idx(aoiCasingId) < idx(aoiOutlineId));
+      const sceneFpLineId = `${computeUnifiedBaseLayerId("workbench:scene-footprints")}-line`;
+      if (idx(sceneFpLineId) >= 0) {
+        assert.ok(
+          idx(aoiOutlineId) < idx(sceneFpLineId),
+          `${label}: hollow AOI outline must sit strictly below scene footprints`,
+        );
+      }
+      const selectedOutlineId = "globe-selected-fill-outline";
+      if (idx(selectedOutlineId) >= 0) {
+        assert.ok(
+          idx(aoiOutlineId) < idx(selectedOutlineId),
+          `${label}: hollow AOI outline must sit strictly below selected scene outline`,
+        );
+      }
     };
 
     await waitFor(() => {

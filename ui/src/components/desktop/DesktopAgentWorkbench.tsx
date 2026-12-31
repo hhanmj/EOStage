@@ -3017,10 +3017,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
     ? `agent:${activeSessionId}`
     : "agent:draft";
   const agentUnifiedWorkspace = useUnifiedMapLayerWorkspace(agentMapWorkspaceId);
-  const agentGeeLayerCount = agentUnifiedWorkspace.orderedLayerIds.filter(
-    (id) => agentUnifiedWorkspace.layersById[id]?.origin === "gee_cloud",
-  ).length;
-  const hasAgentGeeLayers = agentGeeLayerCount > 0;
+  const agentAnalyticalLayerCount = agentUnifiedWorkspace.orderedLayerIds.filter((id) => {
+    const origin = agentUnifiedWorkspace.layersById[id]?.origin;
+    return (
+      origin === "local_file" ||
+      origin === "geo_compute" ||
+      origin === "open_science" ||
+      origin === "insar_product" ||
+      origin === "gee_cloud"
+    );
+  }).length;
+  const hasAgentAnalyticalLayers = agentAnalyticalLayerCount > 0;
 
   const fitScenesOrAoiBounds = useCallback(
     (poolScenes: readonly SceneRow[]) => {
@@ -9509,9 +9516,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   chrome="panel"
                   resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator || dockMode === "full"}
                   disableSceneHoverCard
-                  hasExternalTopRightToolbar={effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers || hasMapPreviewAvailable}
+                  hasExternalTopRightToolbar={effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentAnalyticalLayers || hasMapPreviewAvailable}
                   topOverlayOffsetClass="top-3"
-                  stackPopoverTopClass={effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers || hasMapPreviewAvailable ? "top-24" : "top-14"}
+                  stackPopoverTopClass={effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentAnalyticalLayers || hasMapPreviewAvailable ? "top-24" : "top-14"}
                   fitScope="aoi-and-results"
                   lockViewportOnSceneChange={true}
                   popupTitleMode="display_name"
@@ -9599,27 +9606,27 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 />
 
                 {/* Split-map top-right action strip (keeps bottom-left clean with legend + coordinates only) */}
-                {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers || hasMapPreviewAvailable) && (
+                {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentAnalyticalLayers || hasMapPreviewAvailable) && (
                   <div
                     data-testid="agent-map-top-toolbar"
                     className="pointer-events-none absolute top-12 right-3 z-[635] flex max-w-[calc(100%-4.5rem)] flex-wrap items-center justify-end gap-1.5"
                   >
-                    {effectiveScenes.length === 0 && (Boolean(workbenchAoi) || hasAgentGeeLayers) && (
+                    {effectiveScenes.length === 0 && (Boolean(workbenchAoi) || hasAgentAnalyticalLayers) && (
                       <span
                         data-testid="agent-map-provenance-badge"
                         className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text inline-flex items-center gap-1.5 shadow-overlay backdrop-blur-md select-none"
                       >
                         <Layers className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" aria-hidden="true" />
                         <span>
-                          {hasAgentGeeLayers
+                          {hasAgentAnalyticalLayers
                             ? t("agent.workbench.mapProvenanceLayers", {
-                                count: agentGeeLayerCount,
+                                count: agentAnalyticalLayerCount,
                               })
                             : t("agent.workbench.mapProvenanceStudyArea")}
                         </span>
                       </span>
                     )}
-                    {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
+                    {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentAnalyticalLayers) && (
                       <button
                         type="button"
                         data-testid="btn-agent-fit-bounds"
@@ -9637,7 +9644,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         <span>{t("agent.multiBatch.fitMapExtent")}</span>
                       </button>
                     )}
-                    {onOpenInMapWorkbench && (effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
+                    {onOpenInMapWorkbench && (effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentAnalyticalLayers) && (
                       <button
                         type="button"
                         data-testid="btn-sync-agent-to-workbench"

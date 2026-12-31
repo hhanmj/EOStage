@@ -30,6 +30,7 @@ import { useI18n } from "@/i18n";
 import { openExternalUrl, revealLocalFile, type Bbox } from "@/lib/bridge";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import { explainMessageKey } from "@/shell/api/errorExplanations";
+import { MAP_GENERAL_FOOTPRINT_COLOR } from "@/lib/sceneFootprintColor";
 import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
 import type {
   MapWorkspaceId,
@@ -650,7 +651,7 @@ export function OpenScienceDiscoveryPanel({
       );
       if (!isMountedRef.current || gen !== fileResolveGenRef.current) return;
       const hash = shortOverlayHash(`${res.layer_id}:${validBbox.join(",")}`);
-      const color = res.default_style?.color || "#38bdf8";
+      const color = res.default_style?.color || MAP_GENERAL_FOOTPRINT_COLOR;
       onRegisterLayer(
         mapWorkspaceId,
         {

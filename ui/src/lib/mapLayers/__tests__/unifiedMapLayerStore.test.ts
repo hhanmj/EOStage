@@ -591,4 +591,42 @@ describe("unifiedMapLayerStore — SSOT Engine, Workspace Isolation & Lifecycle"
     });
     assert.equal(changedOrigin.swipeEligible, true);
   });
+
+  it("P1-B: copyWorkspaceTo excludes ephemeral, derived, transient, and system layers", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("agent:s1", {
+      id: "user-gee",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "User GEE",
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "https://example.com/{z}/{x}/{y}.png" },
+    });
+    store.upsertLayer("agent:s1", {
+      id: "derived-fp",
+      origin: "search_footprint",
+      renderKind: "geojson_vector",
+      title: "Derived Footprints",
+      metadata: { derivedByWorkbenchMap: true, ephemeral: true },
+      payload: { renderKind: "geojson_vector", data: null },
+    });
+    store.upsertLayer("agent:s1", {
+      id: "transient:insar-markers",
+      origin: "insar_product",
+      renderKind: "geojson_vector",
+      title: "Markers",
+      payload: { renderKind: "geojson_vector", data: null },
+    });
+    store.upsertLayer("agent:s1", {
+      id: "system:basemap",
+      origin: "xyz_basemap",
+      renderKind: "xyz_tile",
+      title: "Basemap",
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "" },
+    });
+
+    const copied = store.copyWorkspaceTo("agent:s1", "manual");
+    assert.equal(copied, 1);
+    const manual = store.getWorkspaceSnapshot("manual");
+    assert.deepEqual(manual.orderedLayerIds, ["user-gee"]);
+  });
 });

@@ -8,6 +8,13 @@ import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 import { LAYER_GROUP_IDS, LAYER_ORIGINS } from "../../lib/mapLayers/unifiedTypes";
 import { GisLayerManagerPanel } from "./GisLayerManagerPanel";
 import { MapSwipeCompareHud } from "./MapSwipeCompareHud";
+import {
+  syncInsarOverlayToUnifiedStore,
+  upsertInsarOverlayInUnifiedStore,
+} from "../../lib/mapLayers/layerInputHelpers";
+import { UnifiedMapLibreRenderer } from "../../lib/spatial/unifiedMapLibreRenderer";
+import { WorkbenchMap } from "../WorkbenchMap";
+import { createMapLibreRuntime } from "../../test-utils/mapLibreRuntime";
 
 const BBOX: [number, number, number, number] = [110, 30, 111, 31];
 const SAMPLE_PNG =
@@ -245,4 +252,195 @@ test("GisLayerManagerPanel origin badges localize cleanly in en and ja with zero
   assert.equal(jaView.getByTestId("gis-layer-origin-badge-gee-ndvi").textContent?.trim(), "GEE クラウド");
   assert.equal(jaView.getByTestId("gis-layer-origin-badge-insar-vel").textContent?.trim(), "InSAR 成果");
   window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+});
+
+test("P1-A: InSAR product overlay carries real renderable image URL into unified renderer snapshot", async () => {
+  upsertInsarOverlayInUnifiedStore(
+    "manual",
+    {
+      id: "insar-los-test",
+      title: "LOS Velocity",
+      insarProjectId: "proj-1",
+      productKind: "los_velocity",
+      boundsWgs84: BBOX,
+      previewDataUrl: SAMPLE_PNG,
+      unit: "mm/yr",
+      opacity: 0.85,
+    },
+    { autoZoom: false },
+  );
+  const stored = unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["insar-los-test"];
+  assert.ok(stored);
+  assert.equal(stored.payload.renderKind, "cog_image");
+  assert.equal(stored.payload.imageUrl, SAMPLE_PNG);
+  assert.deepEqual(stored.payload.bounds, BBOX);
+
+  const globe = createMapLibreRuntime(false);
+  const map = new globe.runtime.Map({
+    container: document.createElement("div"),
+    center: [0, 0],
+    zoom: 1,
+    style: { version: 8, sources: {}, layers: [] },
+  } as never);
+  const decodedUrls: string[] = [];
+  const renderer = new UnifiedMapLibreRenderer({
+    loadImage: async (url) => {
+      decodedUrls.push(url);
+      return { src: url, crossOrigin: "" } as HTMLImageElement;
+    },
+  });
+  renderer.reconcile(map as never, unifiedMapLayerStore.getWorkspaceSnapshot("manual"), {
+    projection: "mercator",
+  });
+  await Promise.resolve();
+  const sourceIds = renderer.getOwnedSourceIds();
+  assert.equal(sourceIds.length, 1);
+  const srcSpec = globe.sources.get(sourceIds[0]) as { type?: string; image?: { src?: string } } | undefined;
+  assert.equal(srcSpec?.type, "image");
+  assert.deepEqual(decodedUrls, [SAMPLE_PNG]);
+  assert.equal(srcSpec?.image?.src, SAMPLE_PNG);
+
+  const updatedPng = `${SAMPLE_PNG}#updated`;
+  assert.equal(
+    syncInsarOverlayToUnifiedStore("manual", {
+      id: "insar-los-test",
+      boundsWgs84: BBOX,
+      previewDataUrl: updatedPng,
+    }),
+    true,
+  );
+  const updatedLayer = unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["insar-los-test"];
+  assert.equal(updatedLayer?.payload.renderKind, "cog_image");
+  assert.equal(updatedLayer?.payload.imageUrl, updatedPng);
+});
+
+test("P2-D: MapSwipeCompareHud clear button clears a single pinned swipe layer via parent callback", () => {
+  let cleared = 0;
+  const view = render(
+    <I18nProvider>
+      <MapSwipeCompareHud
+        workspaceId="manual"
+        swipeLeftLayer={{
+          id: "single-pin-scene",
+          title: "Single Scene",
+          origin: "search_footprint",
+          bbox: BBOX,
+          previewDataUrl: SAMPLE_PNG,
+        }}
+        swipeRightLayer={null}
+        onClearSwipe={() => {
+          cleared += 1;
+        }}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(view.getByTestId("scene-swipe-clear"));
+  assert.equal(cleared, 1);
+});
+
+test("P1-B & P1-C: WorkbenchMap isolates derived layers across A -> B -> A workspace switches and syncs controlled visibility toggles", async () => {
+  const globe = createMapLibreRuntime(false);
+  const fakeImg = async (url: string) => ({ src: url, crossOrigin: "" }) as HTMLImageElement;
+  unifiedMapLayerStore.upsertLayer("manual", {
+    id: "user-manual-layer",
+    origin: "local_file",
+    renderKind: "cog_image",
+    title: "Manual GeoTIFF",
+    bbox: BBOX,
+    payload: { renderKind: "cog_image", imageUrl: SAMPLE_PNG, bounds: BBOX },
+  });
+  unifiedMapLayerStore.upsertLayer("agent:sess-b", {
+    id: "user-agent-layer",
+    origin: "gee_cloud",
+    renderKind: "xyz_tile",
+    title: "Agent GEE",
+    bbox: BBOX,
+    payload: { renderKind: "xyz_tile", tileUrlTemplate: "https://example.test/{z}/{x}/{y}.png", bounds: BBOX },
+  });
+  const sharedProps = {
+    bbox: { west: BBOX[0], south: BBOX[1], east: BBOX[2], north: BBOX[3], crs: "EPSG:4326" as const },
+    aoiBbox: { west: BBOX[0], south: BBOX[1], east: BBOX[2], north: BBOX[3], crs: "EPSG:4326" as const },
+    aoiName: "AOI Test",
+    scenes: [],
+    selectedSceneId: null,
+    onSceneSelect: () => {},
+    chrome: "panel" as const,
+    declutter: true,
+    layerKey: "cartoLight" as const,
+    tiandituToken: "",
+    onLayerChange: () => {},
+    drawMode: "rect" as const,
+    drawActive: false,
+    onDrawModeChange: () => {},
+    onDrawActiveChange: () => {},
+    onClearLayers: () => {},
+    onRectDraw: () => {},
+    onPolygonDraw: () => {},
+    onPointDraw: () => {},
+    globeRuntimeLoader: async () => globe.runtime,
+    globeImageLoader: fakeImg,
+    geodataRasterOverlay: {
+      id: "test-dem-overlay",
+      label: "Test DEM",
+      bbox: { west: BBOX[0], south: BBOX[1], east: BBOX[2], north: BBOX[3], crs: "EPSG:4326" as const },
+      previewDataUrl: SAMPLE_PNG,
+    },
+    localPmTiles: {
+      archive_id: "pm-1",
+      name: "test.pmtiles",
+      path: "/tmp/test.pmtiles",
+      bounds: BBOX,
+      min_zoom: 0,
+      max_zoom: 12,
+      layer_names: ["roads"],
+      file_size_bytes: 1024,
+    },
+  };
+
+  const view = render(
+    <I18nProvider>
+      <div style={{ width: 800, height: 600 }}>
+        <WorkbenchMap {...sharedProps} mapWorkspaceId="manual" />
+      </div>
+    </I18nProvider>,
+  );
+
+  // Controlled visibility toggles push bidirectionally through unifiedMapLayerStore.
+  const geodataBtn = view.getByTestId("btn-toggle-geodata-raster-overlay");
+  fireEvent.click(geodataBtn);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["geodata:active"]?.style.visible, false);
+  fireEvent.click(geodataBtn);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["geodata:active"]?.style.visible, true);
+
+  const pmBtn = view.getByTestId("local-pmtiles-toggle-visibility");
+  fireEvent.click(pmBtn);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["local:pmtiles"]?.style.visible, false);
+
+  unifiedMapLayerStore.setLayerVisibility("manual", "system:terrain", false);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["system:terrain"]?.style.visible, false);
+
+  // Workspace switch A -> B -> A preserves user layers and sweeps derived layers from prior workspace.
+  view.rerender(
+    <I18nProvider>
+      <div style={{ width: 800, height: 600 }}>
+        <WorkbenchMap {...sharedProps} mapWorkspaceId="agent:sess-b" />
+      </div>
+    </I18nProvider>,
+  );
+  assert.ok(unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["user-manual-layer"]);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["geodata:active"], undefined);
+  assert.ok(unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-b").layersById["user-agent-layer"]);
+  assert.ok(unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-b").layersById["geodata:active"]);
+
+  view.rerender(
+    <I18nProvider>
+      <div style={{ width: 800, height: 600 }}>
+        <WorkbenchMap {...sharedProps} mapWorkspaceId="manual" />
+      </div>
+    </I18nProvider>,
+  );
+  assert.ok(unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["user-manual-layer"]);
+  assert.ok(unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["geodata:active"]);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-b").layersById["geodata:active"], undefined);
+  assert.ok(unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-b").layersById["user-agent-layer"]);
 });

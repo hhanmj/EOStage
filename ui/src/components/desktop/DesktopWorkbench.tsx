@@ -5312,6 +5312,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         p98AbsMmYr: layer.p98AbsMmYr,
         vminMmYr: layer.vminMmYr,
         vmaxMmYr: layer.vmaxMmYr,
+        previewDataUrl: layer.pngDataUrl,
         managedByInsarMapBinding: true,
       });
       setInsarMapInspectMode(caps.supportsPixelQuery ? "query" : "off");
@@ -5414,6 +5415,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               stretchMode: mergedRefOverlay.stretchMode,
               vabsOverrideMmYr: mergedRefOverlay.vabsOverrideMmYr,
               p98AbsMmYr: mergedRefOverlay.p98AbsMmYr,
+              previewDataUrl: mergedRefOverlay.pngDataUrl,
               managedByInsarMapBinding: true,
             });
           }
@@ -5499,6 +5501,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           if (insarMapOverlayActiveIdRef.current === snapshotLayer.id) {
             syncInsarOverlayToUnifiedStore("manual", {
               ...mergedRefOverlay,
+              previewDataUrl: mergedRefOverlay.pngDataUrl,
               colormap: normalizeVelocityColormap(mergedRefOverlay.colormap),
               referenceLat: mergedRefOverlay.referenceLat,
               referenceLon: mergedRefOverlay.referenceLon,
@@ -5724,6 +5727,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             stretchMode: mergedOverlay.stretchMode,
             vabsOverrideMmYr: mergedOverlay.vabsOverrideMmYr,
             p98AbsMmYr: mergedOverlay.p98AbsMmYr,
+            previewDataUrl: mergedOverlay.pngDataUrl,
             managedByInsarMapBinding: true,
           });
           const maskOrFringeChanged =
@@ -5873,6 +5877,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         // Sync Crameri colormap & stretch metadata into MapLayerRegistry if tracked.
         syncInsarOverlayToUnifiedStore("manual", {
           ...mergedOverlay,
+          previewDataUrl: mergedOverlay.pngDataUrl,
           colormap: normalizeVelocityColormap(mergedOverlay.colormap),
         });
       } catch {

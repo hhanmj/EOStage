@@ -793,4 +793,164 @@ describe("unifiedPersistence.ts — Dehydrate, Hydrate, Debounce & Legacy Storag
       "/tiles/rich/{z}/{x}/{y}.png",
     );
   });
+
+  it("P0-1: guards unhydrated production store against clobbering localStorage until hydrateFromStorage runs", () => {
+    const storage = createMemoryStorage();
+    const writer = createUnifiedMapLayerStore({ storage, debounceMs: 0, autoHydrate: false });
+    writer.upsertLayer("manual", {
+      id: "persisted-geotiff",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "Saved DEM",
+      provenance: { filePath: "/data/dem.tif" },
+      payload: { renderKind: "cog_image", bounds: [10, 20, 11, 21] },
+    });
+    const rawBefore = storage.getItem(UNIFIED_MAP_LAYERS_STORAGE_KEY);
+    assert.ok(rawBefore && rawBefore.includes("persisted-geotiff"));
+
+    const guarded = createUnifiedMapLayerStore({
+      storage,
+      debounceMs: 0,
+      autoHydrate: false,
+      deferPersistenceUntilHydrated: true,
+    });
+    // Pre-hydration write (e.g. mount-time derived layer upsert) must NOT clobber storage.
+    guarded.upsertLayer("manual", {
+      id: "pre-hydrate-layer",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "Transient",
+      payload: { renderKind: "cog_image", bounds: [0, 0, 1, 1] },
+    });
+    assert.equal(guarded.flushPersistence(), false);
+    assert.equal(storage.getItem(UNIFIED_MAP_LAYERS_STORAGE_KEY), rawBefore);
+
+    // Once hydrated, persisted layer loads and subsequent writes persist cleanly.
+    assert.equal(guarded.hydrateFromStorage(), true);
+    assert.ok(guarded.getWorkspaceSnapshot("manual").layersById["persisted-geotiff"]);
+    assert.equal(guarded.getWorkspaceSnapshot("manual").layersById["pre-hydrate-layer"], undefined);
+
+    guarded.upsertLayer("manual", {
+      id: "post-hydrate-layer",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "After Hydrate",
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "https://example.com/{z}/{x}/{y}.png" },
+    });
+    const rawAfter = storage.getItem(UNIFIED_MAP_LAYERS_STORAGE_KEY) ?? "";
+    assert.ok(rawAfter.includes("persisted-geotiff"));
+    assert.ok(rawAfter.includes("post-hydrate-layer"));
+  });
+
+  it("P0-1: migrateLegacyStorage merges and deduplicates ALL legacy storage buckets without dropping later keys", () => {
+    const storage = createMemoryStorage();
+    storage.setItem(
+      "eostage.mapLayers.v1",
+      JSON.stringify({
+        workspaces: {
+          manual: {
+            layers: [
+              { id: "shared-id", title: "From Primary Bucket", kind: "local_raster", origin: "local_file", localPath: "/a.tif" },
+              { id: "only-in-v1", title: "Primary Only", kind: "local_raster", origin: "local_file", localPath: "/b.tif" },
+            ],
+          },
+        },
+      }),
+    );
+    storage.setItem(
+      "eostage.geeMapLayers.v1",
+      JSON.stringify({
+        workspaces: {
+          manual: {
+            layers: [
+              { id: "gee:shared-id", title: "From Secondary Bucket", kind: "gee_raster", origin: "gee_cloud", tileUrlTemplate: "https://earthengine.googleapis.com/v1/x/{z}/{x}/{y}" },
+              { id: "gee:only-in-gee", title: "GEE Only", kind: "gee_raster", origin: "gee_cloud", tileUrlTemplate: "https://earthengine.googleapis.com/v1/y/{z}/{x}/{y}" },
+            ],
+          },
+          "agent:sess-2": {
+            layers: [
+              { id: "gee:agent-layer", title: "Agent GEE", kind: "gee_raster", origin: "gee_cloud", tileUrlTemplate: "https://earthengine.googleapis.com/v1/z/{z}/{x}/{y}" },
+            ],
+          },
+        },
+      }),
+    );
+
+    const migrated = migrateLegacyStorage(storage);
+    assert.ok(migrated);
+    const manual = migrated.workspaces["manual"];
+    assert.ok(manual);
+    assert.equal(manual.layersById["shared-id"]?.title, "From Primary Bucket");
+    assert.ok(manual.layersById["only-in-v1"]);
+    assert.ok(manual.layersById["only-in-gee"]);
+    assert.equal(manual.layersById["only-in-gee"]?.origin, "gee_cloud");
+    assert.ok(migrated.workspaces["agent:sess-2"]?.layersById["agent-layer"]);
+  });
+
+  it("P0-1: migrates GEE Code Runner records with script filePath and genuine EE tile URL as gee_cloud", () => {
+    const geeHost = ["earthengine", "googleapis", "com"].join(".");
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "code-runner:ee-ndvi-1",
+        operation: "python_script_gee_ndvi",
+        provenance: { filePath: "/workspace/scripts/ndvi.py" },
+        tileUrlTemplate: `https://${geeHost}/v1/projects/demo/maps/abc/tiles/{z}/{x}/{y}`,
+      } as never),
+      "gee_cloud",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "ee-tile-with-script",
+        localPath: "/workspace/scripts/run.py",
+        tileUrlTemplate: `https://${geeHost}/v1/projects/demo/maps/xyz/tiles/{z}/{x}/{y}`,
+      }),
+      "gee_cloud",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "code-runner:local-dem-1",
+        operation: "python_script_slope",
+        localPath: "/workspace/outputs/slope.tif",
+      }),
+      "geo_compute",
+    );
+  });
+
+  it("P1-B: dehydrateStoreSnapshot and hydrateWorkspaceFromPersisted exclude ephemeral, derived, transient, and system layers", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "user-layer",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "User GeoTIFF",
+      provenance: { filePath: "/data/user.tif" },
+      payload: { renderKind: "cog_image", bounds: [0, 0, 1, 1] },
+    });
+    store.upsertLayer("manual", {
+      id: "derived-aoi",
+      origin: "aoi_boundary",
+      renderKind: "aoi_outline",
+      title: "AOI",
+      metadata: { derivedByWorkbenchMap: true, ephemeral: true },
+      payload: { renderKind: "aoi_outline", geojson: null, bbox: [0, 0, 1, 1] },
+    });
+    store.upsertLayer("manual", {
+      id: "transient:admin-boundary-preview",
+      origin: "aoi_boundary",
+      renderKind: "geojson_vector",
+      title: "Admin Preview",
+      payload: { renderKind: "geojson_vector", data: null },
+    });
+    store.upsertLayer("manual", {
+      id: "system:terrain",
+      origin: "xyz_basemap",
+      renderKind: "terrain_dem",
+      title: "Terrain",
+      payload: { renderKind: "terrain_dem", demUrlTemplate: "" },
+    });
+
+    const dehydrated = dehydrateStoreSnapshot(store.getSnapshot());
+    const ids = dehydrated.workspaces["manual"]?.orderedLayerIds ?? [];
+    assert.deepEqual(ids, ["user-layer"]);
+  });
 });

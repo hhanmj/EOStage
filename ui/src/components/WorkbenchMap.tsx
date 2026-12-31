@@ -1,6 +1,7 @@
 import { AOI_BOUNDARY_SSOT, AOI_BBOX_FALLBACK_STYLE } from "@/lib/spatial/aoiStyle";
 import { formatByteSize } from "@/lib/formatByteSize";
 import {
+  isContinentalPassSpan,
   isContinentalPassSwotFootprint,
   isSwotSceneRow,
 } from "@/lib/asfFullSceneTask";
@@ -3703,30 +3704,73 @@ function WorkbenchMapComponent({
     sigs: new Map(),
   });
 
+  const prevControlledVisibilityRef = useRef<{
+    workspaceId: MapWorkspaceId;
+    values: Map<string, boolean>;
+  }>({
+    workspaceId: mapWorkspaceId,
+    values: new Map(),
+  });
+
   useEffect(() => {
     const nextIds = new Set<string>();
     const nextSigs = new Map<string, string>();
     const sameWorkspace = prevDerivedIdsRef.current.workspaceId === mapWorkspaceId;
     const prevSigs = sameWorkspace ? prevDerivedIdsRef.current.sigs : new Map<string, string>();
+    const sameControlledWs = prevControlledVisibilityRef.current.workspaceId === mapWorkspaceId;
+    const prevControlled = sameControlledWs
+      ? prevControlledVisibilityRef.current.values
+      : new Map<string, boolean>();
+    const nextControlled = new Map<string, boolean>();
     const currentLayersById =
       unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById;
+    const isControlledVisibilityId = (id: string): boolean =>
+      id === "geodata:active" ||
+      id === "local:pmtiles" ||
+      id === "system:place-labels" ||
+      id === "system:terrain" ||
+      id.startsWith("agent:");
     const upsertDerived = (input: Parameters<typeof unifiedMapLayerStore.upsertLayer>[1]) => {
-      nextIds.add(input.id);
+      const taggedInput: typeof input = {
+        ...input,
+        metadata: {
+          ...(input.metadata ?? {}),
+          derivedByWorkbenchMap: true,
+          ephemeral: true,
+        },
+      };
+      nextIds.add(taggedInput.id);
+      const controlledVis =
+        isControlledVisibilityId(taggedInput.id) &&
+        typeof taggedInput.style?.visible === "boolean"
+          ? taggedInput.style.visible
+          : undefined;
+      if (controlledVis !== undefined) {
+        nextControlled.set(taggedInput.id, controlledVis);
+      }
       let sig: string;
       try {
-        sig = JSON.stringify(input);
+        sig = JSON.stringify(taggedInput);
       } catch {
-        sig = `${input.id}:${input.title}:${Date.now()}`;
+        sig = `${taggedInput.id}:${taggedInput.title}:${Date.now()}`;
       }
-      nextSigs.set(input.id, sig);
-      if (currentLayersById[input.id] && prevSigs.get(input.id) === sig) {
-        return;
+      nextSigs.set(taggedInput.id, sig);
+      const existingLayer = currentLayersById[taggedInput.id];
+      if (!existingLayer || prevSigs.get(taggedInput.id) !== sig) {
+        unifiedMapLayerStore.upsertLayer(mapWorkspaceId, taggedInput, {
+          autoZoom: false,
+          placeOnTop: false,
+          preserveExistingStyle: true,
+        });
       }
-      unifiedMapLayerStore.upsertLayer(mapWorkspaceId, input, {
-        autoZoom: false,
-        placeOnTop: false,
-        preserveExistingStyle: true,
-      });
+      if (
+        controlledVis !== undefined &&
+        existingLayer &&
+        prevControlled.has(taggedInput.id) &&
+        prevControlled.get(taggedInput.id) !== controlledVis
+      ) {
+        unifiedMapLayerStore.setLayerVisibility(mapWorkspaceId, taggedInput.id, controlledVis);
+      }
     };
 
     const aoiEffectiveBbox =
@@ -3914,8 +3958,8 @@ function WorkbenchMapComponent({
               sceneLabel: scene.product_key || scene.scene_id || sid,
               orbitDirection: scene.orbit_direction ?? "",
               isOptical: isOpticalScene(scene),
+              isContinentalPass: isContinentalPassSpan(scene),
               color: sceneFootprintColor(scene),
-              selected: selectedSceneId !== null && sid === selectedSceneId,
             },
             geometry: geom,
           };
@@ -4488,6 +4532,7 @@ function WorkbenchMapComponent({
       }
     }
     prevDerivedIdsRef.current = { workspaceId: mapWorkspaceId, ids: nextIds, sigs: nextSigs };
+    prevControlledVisibilityRef.current = { workspaceId: mapWorkspaceId, values: nextControlled };
   }, [
     mapWorkspaceId,
     aoiBbox,
@@ -4502,7 +4547,6 @@ function WorkbenchMapComponent({
     xyzTileCoverageBbox,
     scenes,
     sceneBbox,
-    selectedSceneId,
     orbitLabels,
     pinnedPreviews,
     extraFootprintLayers,
@@ -4526,14 +4570,45 @@ function WorkbenchMapComponent({
     t,
   ]);
 
-  // Panel-driven terrain toggle feeds the globe terrain state (store -> renderer).
-  const gisTerrainRecord = unifiedWorkspace.layersById["system:terrain"];
+  // Sweep derived layers in the prior workspace on switch/unmount without touching the new workspace.
   useEffect(() => {
-    if (!gisTerrainRecord) return;
-    setTerrainEnabled((current) =>
-      current === gisTerrainRecord.style.visible ? current : gisTerrainRecord.style.visible,
-    );
-  }, [gisTerrainRecord]);
+    const ownedWs = mapWorkspaceId;
+    return () => {
+      const ref = prevDerivedIdsRef.current;
+      if (ref.workspaceId !== ownedWs) return;
+      const wsSnap = unifiedMapLayerStore.getWorkspaceSnapshot(ownedWs);
+      for (const oldId of ref.ids) {
+        const cur = wsSnap.layersById[oldId];
+        if (!cur || cur.metadata?.derivedByWorkbenchMap !== true) continue;
+        if (!cur.removable) {
+          unifiedMapLayerStore.updateLayerMeta(ownedWs, oldId, { removable: true });
+        }
+        unifiedMapLayerStore.removeLayer(ownedWs, oldId);
+      }
+      if (prevDerivedIdsRef.current.workspaceId === ownedWs) {
+        prevDerivedIdsRef.current = { workspaceId: ownedWs, ids: new Set(), sigs: new Map() };
+      }
+    };
+  }, [mapWorkspaceId]);
+
+  // Panel-driven toggles feed local chip/globe state (store -> chip, keyed on visibility value only).
+  const gisTerrainVisible = unifiedWorkspace.layersById["system:terrain"]?.style.visible;
+  useEffect(() => {
+    if (gisTerrainVisible === undefined) return;
+    setTerrainEnabled((current) => (current === gisTerrainVisible ? current : gisTerrainVisible));
+  }, [gisTerrainVisible]);
+
+  const gisGeodataVisible = unifiedWorkspace.layersById["geodata:active"]?.style.visible;
+  useEffect(() => {
+    if (gisGeodataVisible === undefined) return;
+    setGeodataOverlayVisible((current) => (current === gisGeodataVisible ? current : gisGeodataVisible));
+  }, [gisGeodataVisible]);
+
+  const gisLocalPmTilesVisible = unifiedWorkspace.layersById["local:pmtiles"]?.style.visible;
+  useEffect(() => {
+    if (gisLocalPmTilesVisible === undefined) return;
+    setLocalPmTilesVisible((current) => (current === gisLocalPmTilesVisible ? current : gisLocalPmTilesVisible));
+  }, [gisLocalPmTilesVisible]);
 
   const geodataOverlayToggleChip = hasGeodataOverlayAvailable ? (
     <button
@@ -4542,7 +4617,9 @@ function WorkbenchMapComponent({
       aria-pressed={geodataOverlayVisible}
       onClick={(e) => {
         e.stopPropagation();
-        setGeodataOverlayVisible((prev) => !prev);
+        const next = !geodataOverlayVisible;
+        setGeodataOverlayVisible(next);
+        unifiedMapLayerStore.setLayerVisibility(mapWorkspaceId, "geodata:active", next);
       }}
       title={
         t(geodataOverlayVisible ? "panels.map.hideRasterOverlayTitle" : "panels.map.showRasterOverlayTitle", {
@@ -5285,7 +5362,11 @@ function WorkbenchMapComponent({
     && (!preview.descriptor?.render_profile_id || preview.descriptor.render_profile_id === ASF_SENTINEL1_GRD_GEOGRAPHIC_PREVIEW_PROFILE)
     && isValidBbox(renderedPreviewBbox),
   );
-  const prevCatalogPreviewRef = useRef<{ sig: string; id: string | null }>({ sig: "", id: null });
+  const prevCatalogPreviewRef = useRef<{ workspaceId: MapWorkspaceId; sig: string; id: string | null }>({
+    workspaceId: mapWorkspaceId,
+    sig: "",
+    id: null,
+  });
   useEffect(() => {
     const id = previewTileLayerVisible && previewTileLayer?.identity
       ? `transient:catalog-preview:${previewTileLayer.identity}`
@@ -5311,7 +5392,7 @@ function WorkbenchMapComponent({
             opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
             blendMode: "normal",
           },
-          metadata: { panelHidden: true },
+          metadata: { panelHidden: true, derivedByWorkbenchMap: true, ephemeral: true },
           payload: {
             renderKind: "xyz_tile",
             tileUrlTemplate: previewTileLayer.urlTemplate.trim(),
@@ -5340,7 +5421,7 @@ function WorkbenchMapComponent({
             opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
             blendMode: "normal",
           },
-          metadata: { panelHidden: true },
+          metadata: { panelHidden: true, derivedByWorkbenchMap: true, ephemeral: true },
           payload: {
             renderKind: "cog_image",
             imageUrl: preview.url,
@@ -5349,28 +5430,41 @@ function WorkbenchMapComponent({
         };
       }
     }
+    const prevWs = prevCatalogPreviewRef.current.workspaceId;
     const prevId = prevCatalogPreviewRef.current.id;
-    if (prevId && prevId !== (nextInput?.id ?? null)) {
-      const cur = unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById[prevId];
-      if (cur) {
-        if (!cur.removable) unifiedMapLayerStore.updateLayerMeta(mapWorkspaceId, prevId, { removable: true });
-        unifiedMapLayerStore.removeLayer(mapWorkspaceId, prevId);
+    if (prevId && (prevWs !== mapWorkspaceId || prevId !== (nextInput?.id ?? null))) {
+      const cur = unifiedMapLayerStore.getWorkspaceSnapshot(prevWs).layersById[prevId];
+      if (cur && cur.metadata?.derivedByWorkbenchMap === true) {
+        if (!cur.removable) unifiedMapLayerStore.updateLayerMeta(prevWs, prevId, { removable: true });
+        unifiedMapLayerStore.removeLayer(prevWs, prevId);
       }
     }
     const sig = nextInput ? `${mapWorkspaceId}:${JSON.stringify(nextInput)}` : "";
     if (!nextInput) {
-      prevCatalogPreviewRef.current = { sig: "", id: null };
+      prevCatalogPreviewRef.current = { workspaceId: mapWorkspaceId, sig: "", id: null };
       return;
     }
     const exists = Boolean(unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById[id]);
-    if (exists && prevCatalogPreviewRef.current.sig === sig && prevId === id) return;
-    prevCatalogPreviewRef.current = { sig, id };
+    if (exists && prevWs === mapWorkspaceId && prevCatalogPreviewRef.current.sig === sig && prevId === id) return;
+    prevCatalogPreviewRef.current = { workspaceId: mapWorkspaceId, sig, id };
     unifiedMapLayerStore.upsertLayer(mapWorkspaceId, nextInput, {
       autoZoom: false,
       placeOnTop: false,
       preserveExistingStyle: true,
     });
   }, [mapWorkspaceId, previewTileLayerVisible, previewTileLayer, previewMapVisible, preview?.url, renderedPreviewBbox]);
+  useEffect(() => {
+    const ownedWs = mapWorkspaceId;
+    return () => {
+      const ref = prevCatalogPreviewRef.current;
+      if (ref.workspaceId !== ownedWs || !ref.id) return;
+      const cur = unifiedMapLayerStore.getWorkspaceSnapshot(ownedWs).layersById[ref.id];
+      if (cur && cur.metadata?.derivedByWorkbenchMap === true) {
+        if (!cur.removable) unifiedMapLayerStore.updateLayerMeta(ownedWs, ref.id, { removable: true });
+        unifiedMapLayerStore.removeLayer(ownedWs, ref.id);
+      }
+    };
+  }, [mapWorkspaceId]);
   const displaySceneBbox = unsupportedAoiProjection
     ? null
     : aoiEnvelope
@@ -5712,12 +5806,12 @@ function WorkbenchMapComponent({
   );
 
   const handleUnifiedClearSwipe = useCallback(() => {
-    if (unifiedSwipeState.isControlled && onClearSwipe) {
+    if (onClearSwipe && (unifiedSwipeState.isControlled || Boolean(swipeLeftLayer || swipeRightLayer))) {
       onClearSwipe();
       return;
     }
     unifiedMapLayerStore.clearSwipe(mapWorkspaceId);
-  }, [unifiedSwipeState.isControlled, onClearSwipe, mapWorkspaceId]);
+  }, [unifiedSwipeState.isControlled, onClearSwipe, swipeLeftLayer, swipeRightLayer, mapWorkspaceId]);
 
   const globeLayers = useMemo(() => {
     const swipedLayerIds = unifiedSwipeState.swipedIds;
@@ -6177,7 +6271,7 @@ function WorkbenchMapComponent({
           mapWorkspaceId,
           {
             ...aoiLayer,
-            metadata: { ...(aoiLayer.metadata ?? {}), preserveWorldCopy },
+            metadata: { ...(aoiLayer.metadata ?? {}), preserveWorldCopy, derivedByWorkbenchMap: true, ephemeral: true },
             payload: {
               ...aoiLayer.payload,
               geojson: globeLayers.aoi as unknown as Record<string, unknown>,
@@ -6199,7 +6293,7 @@ function WorkbenchMapComponent({
           mapWorkspaceId,
           {
             ...scenesLayer,
-            metadata: { ...(scenesLayer.metadata ?? {}), preserveWorldCopy },
+            metadata: { ...(scenesLayer.metadata ?? {}), preserveWorldCopy, derivedByWorkbenchMap: true, ephemeral: true },
             payload: {
               ...scenesLayer.payload,
               data: globeLayers.scenes as unknown as Record<string, unknown>,
@@ -6214,7 +6308,10 @@ function WorkbenchMapComponent({
   }, [mapWorkspaceId, globeMode, globeLayers.aoi, globeLayers.scenes]);
 
   // Sync InSAR reference & pixel markers into the unified pipeline so markers render in unified mode.
-  const prevInsarMarkersSigRef = useRef<string>("");
+  const prevInsarMarkersSigRef = useRef<{ workspaceId: MapWorkspaceId; sig: string }>({
+    workspaceId: mapWorkspaceId,
+    sig: "",
+  });
   useEffect(() => {
     const insarLayer = insarMapBinding?.layer ?? null;
     const id = "transient:insar-markers";
@@ -6226,21 +6323,29 @@ function WorkbenchMapComponent({
             insarMapBinding?.dinsarPixelData ?? null,
           )
         : null;
+    const prevWs = prevInsarMarkersSigRef.current.workspaceId;
+    if (prevWs !== mapWorkspaceId && prevInsarMarkersSigRef.current.sig) {
+      const prevCur = unifiedMapLayerStore.getWorkspaceSnapshot(prevWs).layersById[id];
+      if (prevCur && prevCur.metadata?.derivedByWorkbenchMap === true) {
+        if (!prevCur.removable) unifiedMapLayerStore.updateLayerMeta(prevWs, id, { removable: true });
+        unifiedMapLayerStore.removeLayer(prevWs, id);
+      }
+    }
     if (!geojson) {
-      if (prevInsarMarkersSigRef.current) {
-        prevInsarMarkersSigRef.current = "";
+      if (prevInsarMarkersSigRef.current.sig) {
         const cur = unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById[id];
-        if (cur) {
+        if (cur && cur.metadata?.derivedByWorkbenchMap === true) {
           if (!cur.removable) unifiedMapLayerStore.updateLayerMeta(mapWorkspaceId, id, { removable: true });
           unifiedMapLayerStore.removeLayer(mapWorkspaceId, id);
         }
+        prevInsarMarkersSigRef.current = { workspaceId: mapWorkspaceId, sig: "" };
       }
       return;
     }
     const sig = `${mapWorkspaceId}:${JSON.stringify(geojson)}`;
     const exists = Boolean(unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById[id]);
-    if (exists && prevInsarMarkersSigRef.current === sig) return;
-    prevInsarMarkersSigRef.current = sig;
+    if (exists && prevWs === mapWorkspaceId && prevInsarMarkersSigRef.current.sig === sig) return;
+    prevInsarMarkersSigRef.current = { workspaceId: mapWorkspaceId, sig };
     unifiedMapLayerStore.upsertLayer(
       mapWorkspaceId,
       {
@@ -6255,7 +6360,7 @@ function WorkbenchMapComponent({
         reorderable: false,
         swipeEligible: false,
         style: { visible: true, opacity: 1, blendMode: "normal" },
-        metadata: { panelHidden: true },
+        metadata: { panelHidden: true, derivedByWorkbenchMap: true, ephemeral: true },
         payload: {
           renderKind: "geojson_vector",
           data: geojson as unknown as Record<string, unknown>,
@@ -6267,6 +6372,18 @@ function WorkbenchMapComponent({
       { autoZoom: false, placeOnTop: false, preserveExistingStyle: true },
     );
   }, [mapWorkspaceId, insarMapBinding?.layer, insarMapBinding?.pixelData, insarMapBinding?.dinsarPixelData]);
+  useEffect(() => {
+    const ownedWs = mapWorkspaceId;
+    return () => {
+      if (prevInsarMarkersSigRef.current.workspaceId !== ownedWs || !prevInsarMarkersSigRef.current.sig) return;
+      const id = "transient:insar-markers";
+      const cur = unifiedMapLayerStore.getWorkspaceSnapshot(ownedWs).layersById[id];
+      if (cur && cur.metadata?.derivedByWorkbenchMap === true) {
+        if (!cur.removable) unifiedMapLayerStore.updateLayerMeta(ownedWs, id, { removable: true });
+        unifiedMapLayerStore.removeLayer(ownedWs, id);
+      }
+    };
+  }, [mapWorkspaceId]);
 
   // Forward controlled `swipeLeftLayer` / `swipeRightLayer` props into the unified
   // snapshot handed to `WorkbenchGlobeMap` so controlled swipe mounts identically.
@@ -6288,7 +6405,7 @@ function WorkbenchMapComponent({
       nextLayersById[spec.id] = {
         id: spec.id,
         workspaceId: unifiedWorkspace.workspaceId,
-        origin: spec.origin ?? "gee_cloud",
+        origin: spec.origin ?? "search_footprint",
         renderKind: tileUrl ? "xyz_tile" : "cog_image",
         groupId: "rasters",
         zSlot: "eostage-anchor-raster-top",
@@ -7651,7 +7768,10 @@ function WorkbenchMapComponent({
             onToggleProbeMode={handleToggleProbeMode}
             onToggleAgentLayer={onToggleAgentLayer}
             onRemoveAgentLayer={onRemoveAgentLayer}
-            onToggleGeodataVisible={(visible) => setGeodataOverlayVisible(visible)}
+            onToggleGeodataVisible={(visible) => {
+              setGeodataOverlayVisible(visible);
+              unifiedMapLayerStore.setLayerVisibility(mapWorkspaceId, "geodata:active", visible);
+            }}
             onClearGeodataOverlay={onClearGeodataOverlay}
             onClearLocalPmTiles={() => updateActiveLocalPmTiles(null)}
             onRemovePinnedPreview={onRemovePinnedPreview}
@@ -7685,7 +7805,11 @@ function WorkbenchMapComponent({
               aria-pressed={localPmTilesVisible}
               title={localPmTilesVisible ? t("panels.map.localPmTilesHide") : t("panels.map.localPmTilesShow")}
               aria-label={localPmTilesVisible ? t("panels.map.localPmTilesHide") : t("panels.map.localPmTilesShow")}
-              onClick={() => setLocalPmTilesVisible((prev) => !prev)}
+              onClick={() => {
+                const next = !localPmTilesVisible;
+                setLocalPmTilesVisible(next);
+                unifiedMapLayerStore.setLayerVisibility(mapWorkspaceId, "local:pmtiles", next);
+              }}
               className="inline-flex h-6 w-6 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
             >
               {localPmTilesVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}

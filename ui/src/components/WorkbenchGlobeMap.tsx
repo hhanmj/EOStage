@@ -1112,10 +1112,25 @@ export function ensureAoiOnTop(map: MapLibreMap): void {
   const footprintBeforeId = map.getLayer(ANCHOR_CATALOG_FOOTPRINTS)
     ? ANCHOR_CATALOG_FOOTPRINTS
     : undefined;
-  const footprintOrder = [
+  const legacyAoiOrder = [
     "globe-aoi-fill",
     "globe-aoi-fill-casing",
     "globe-aoi-fill-outline",
+  ];
+  for (const id of legacyAoiOrder) {
+    if (map.getLayer(id)) {
+      try {
+        if (footprintBeforeId) {
+          map.moveLayer(id, footprintBeforeId);
+        } else {
+          map.moveLayer(id);
+        }
+      } catch {
+        // Ignore ordering errors during style transitions.
+      }
+    }
+  }
+  const footprintOrder = [
     "globe-hovered-halo",
     "globe-scene-fill-outline",
     "globe-scene-fill-outline-dashed",
@@ -1138,8 +1153,10 @@ export function ensureAoiOnTop(map: MapLibreMap): void {
     }
   }
 
-  const aoiBeforeId = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
+  // Keep hollow unified AOI layers strictly below footprints & hover/selected halos.
   ensureUnifiedAoiOnTop(map as never);
+
+  const aoiBeforeId = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
   const aoiEditOrder = [
     AOI_FILL_LAYER_ID,
     AOI_LINE_CASING_LAYER_ID,
