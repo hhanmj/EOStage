@@ -1,0 +1,796 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import {
+  DEFAULT_LEGACY_STORAGE_KEYS,
+  inferFileFormatFromPath,
+  inferUnifiedLayerOrigin,
+  migrateLegacyStorage,
+  migrateLegacyWorkspaceState,
+  stripLegacyGeePrefix,
+} from "../migration.ts";
+import {
+  MAX_PERSISTED_FOOTPRINT_FEATURES,
+  MAX_PERSISTED_GEOJSON_BYTES,
+  UNIFIED_MAP_LAYERS_STORAGE_KEY,
+  createDebouncedPersistenceController,
+  dehydrateLayer,
+  dehydrateStoreSnapshot,
+  hydrateStoreFromPersisted,
+  type StorageAdapter,
+} from "../unifiedPersistence.ts";
+import { createUnifiedMapLayerStore } from "../unifiedMapLayerStore.ts";
+import {
+  UNIFIED_ANCHOR_AOI_TOP,
+  UNIFIED_ANCHOR_RASTER_TOP,
+  UNIFIED_ANCHOR_VECTOR_TOP,
+} from "../unifiedTypes.ts";
+
+function createMemoryStorage(initial: Record<string, string> = {}): StorageAdapter & {
+  data: Map<string, string>;
+  setCalls: number;
+  throwQuotaOnce?: boolean;
+} {
+  const data = new Map<string, string>(Object.entries(initial));
+  const adapter = {
+    data,
+    setCalls: 0,
+    throwQuotaOnce: false,
+    getItem(key: string): string | null {
+      return data.has(key) ? data.get(key)! : null;
+    },
+    setItem(key: string, value: string): void {
+      adapter.setCalls += 1;
+      if (adapter.throwQuotaOnce) {
+        adapter.throwQuotaOnce = false;
+        throw new Error("QuotaExceededError");
+      }
+      data.set(key, value);
+    },
+    removeItem(key: string): void {
+      data.delete(key);
+    },
+  };
+  return adapter;
+}
+
+describe("migration.ts — Legacy Prefix Stripping, Origin Inference & Workspace Migration", () => {
+  it("strips single and nested legacy gee: prefixes without breaking empty edge cases", () => {
+    assert.equal(stripLegacyGeePrefix("gee:ndvi-1"), "ndvi-1");
+    assert.equal(stripLegacyGeePrefix("gee:gee:local-gis:/a.tif"), "local-gis:/a.tif");
+    assert.equal(stripLegacyGeePrefix("plain-id"), "plain-id");
+    assert.equal(stripLegacyGeePrefix("gee:"), "gee:");
+  });
+
+  it("infers all 8 LayerOrigin types accurately and never mislabels non-GEE layers as gee_cloud", () => {
+    assert.equal(inferUnifiedLayerOrigin({ id: "aoi", kind: "aoi" }), "aoi_boundary");
+    assert.equal(inferUnifiedLayerOrigin({ id: "base-sat", kind: "basemap" }), "xyz_basemap");
+    assert.equal(inferUnifiedLayerOrigin({ id: "labels", kind: "place_labels" }), "xyz_basemap");
+    assert.equal(inferUnifiedLayerOrigin({ id: "dem-3d", kind: "terrain" }), "xyz_basemap");
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "gee:local-gis:/tmp/hefei.tif",
+        sourceKind: "local_raster",
+        localPath: "/tmp/hefei.tif",
+      }),
+      "local_file",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "gee:geo-vector:buf-5km",
+        datasetId: "geo_vector",
+        operation: "geo_vector",
+        localPath: "/tmp/buf_5km.geojson",
+      }),
+      "geo_compute",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "insar-vel:hefei:01",
+        sourceKind: "insar_deck",
+      }),
+      "insar_product",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "cat-1",
+        sourceKind: "catalog_overlay",
+        datasetId: "copernicus_dem_glo30",
+      }),
+      "open_science",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "fp-s2",
+        sourceKind: "catalog_overlay",
+        datasetId: "sentinel-2-l2a",
+      }),
+      "search_footprint",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "gee:ndvi-2025",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index_ndvi",
+      }),
+      "gee_cloud",
+    );
+
+    assert.equal(inferFileFormatFromPath("/data/scene.cog.tif"), "cog");
+    assert.equal(inferFileFormatFromPath("/data/dem.tif"), "geotiff");
+    assert.equal(inferFileFormatFromPath("/data/roads.shp"), "shapefile");
+    assert.equal(inferFileFormatFromPath("/data/area.kml"), "kml");
+    assert.equal(inferFileFormatFromPath("/data/area.kmz"), "kmz");
+    assert.equal(inferFileFormatFromPath("/data/parcels.gpkg"), "gpkg");
+    assert.equal(inferFileFormatFromPath("/data/tiles.pmtiles"), "pmtiles");
+  });
+
+  it("migrates legacy mapLayerStore + geeMapLayerStore records, deduplicates gee: collisions in favor of richer record, and normalizes swipe", () => {
+    const migrated = migrateLegacyWorkspaceState({
+      workspaceId: "manual",
+      orderedLayerIds: ["gee:ndvi-1", "ndvi-1", "gee:local-gis:/data/roads.kml", "aoi-main"],
+      layersById: {
+        // Sparse duplicate with gee: prefix
+        "gee:ndvi-1": {
+          id: "gee:ndvi-1",
+          title: "NDVI Sparse",
+          kind: "gee_raster",
+          origin: "gee",
+          visible: true,
+          opacity: 0.7,
+        },
+        // Richer bare record
+        "ndvi-1": {
+          id: "ndvi-1",
+          title: "NDVI Rich",
+          datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+          operation: "index_ndvi",
+          tileUrlTemplate: "https://tiles.example.com/{z}/{x}/{y}.png",
+          bbox: { west: 116.8, south: 31.5, east: 117.6, north: 32.1 },
+          visible: true,
+          opacity: 0.85,
+          visMin: -0.2,
+          visMax: 0.8,
+          palette: ["#d73027", "#1a9850"],
+        },
+        "gee:local-gis:/data/roads.kml": {
+          id: "gee:local-gis:/data/roads.kml",
+          title: "roads.kml",
+          sourceKind: "local_vector",
+          localPath: "/data/roads.kml",
+          vectorGeoJson: { type: "FeatureCollection", features: [] },
+          bbox: [116.8, 31.5, 117.6, 32.1],
+          visible: true,
+          opacity: 0.9,
+        },
+        "aoi-main": {
+          id: "aoi-main",
+          kind: "aoi",
+          title: "Study Area",
+          source: { bbox: { west: 116.8, south: 31.5, east: 117.6, north: 32.1 } },
+        },
+      },
+      groupVisible: { overlay: false, vector: true },
+      swipe: {
+        enabled: true,
+        leftLayerId: "gee:ndvi-1",
+        rightLayerId: "ndvi-2",
+        positionPct: 35,
+      },
+      layers: [
+        {
+          id: "gee:ndvi-2",
+          title: "NDVI 2024",
+          datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+          operation: "index_ndvi",
+          tileUrlTemplate: "https://tiles.example.com/2024/{z}/{x}/{y}.png",
+          bbox: [116.8, 31.5, 117.6, 32.1],
+          visible: true,
+          opacity: 0.9,
+        },
+      ],
+    });
+
+    // Zero gee: prefixes remain anywhere
+    assert.ok(migrated.orderedLayerIds.every((id) => !id.startsWith("gee:")));
+    assert.equal(migrated.layersById["ndvi-1"]?.title, "NDVI Rich");
+    assert.equal(migrated.layersById["ndvi-1"]?.origin, "gee_cloud");
+    assert.equal(migrated.layersById["ndvi-1"]?.zSlot, UNIFIED_ANCHOR_RASTER_TOP);
+    assert.deepEqual(migrated.layersById["ndvi-1"]?.bbox, [116.8, 31.5, 117.6, 32.1]);
+
+    // Local KML classified as local_file in vectors_top
+    const localVec = migrated.layersById["local-gis:/data/roads.kml"];
+    assert.ok(localVec);
+    assert.equal(localVec.origin, "local_file");
+    assert.equal(localVec.zSlot, UNIFIED_ANCHOR_VECTOR_TOP);
+    assert.equal(localVec.provenance.fileFormat, "kml");
+
+    // AOI sits at top of strata
+    assert.equal(migrated.orderedLayerIds[0], "aoi-main");
+    assert.equal(migrated.layersById["aoi-main"]?.zSlot, UNIFIED_ANCHOR_AOI_TOP);
+
+    // Group visibility mapped from legacy overlay/vector
+    assert.equal(migrated.groupVisible.rasters, false);
+    assert.equal(migrated.groupVisible.vectors_top, true);
+
+    // Swipe normalized from positionPct -> splitRatio with bare IDs
+    assert.equal(migrated.swipe.active, true);
+    assert.equal(migrated.swipe.leftLayerId, "ndvi-1");
+    assert.equal(migrated.swipe.rightLayerId, "ndvi-2");
+    assert.equal(migrated.swipe.splitRatio, 0.35);
+  });
+});
+
+describe("unifiedPersistence.ts — Dehydrate, Hydrate, Debounce & Legacy Storage Migration", () => {
+  it("strips blob: URLs (marking pending_reattach), oversized GeoJSON (>256 KB), and >500 search footprints", () => {
+    const store = createUnifiedMapLayerStore({ storage: null });
+
+    // 1. Local GeoTIFF with ephemeral blob: URL
+    const blobLayer = store.upsertLayer("manual", {
+      id: "local-dem",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "hefei_dem.tif",
+      bbox: [116.8, 31.5, 117.6, 32.1],
+      provenance: { filePath: "/data/hefei_dem.tif", fileFormat: "geotiff" },
+      payload: {
+        renderKind: "cog_image",
+        imageUrl: "blob:http://localhost:5173/abc-123",
+        bounds: [116.8, 31.5, 117.6, 32.1],
+      },
+      style: { opacity: 0.72, blendMode: "multiply", colormapId: "batlow" },
+    });
+
+    // 2. Oversized GeoJSON (>256 KB) backed by local file
+    const hugePadding = "x".repeat(MAX_PERSISTED_GEOJSON_BYTES + 2048);
+    store.upsertLayer("manual", {
+      id: "local-big-vec",
+      origin: "local_file",
+      renderKind: "geojson_vector",
+      title: "big.geojson",
+      provenance: { filePath: "/data/big.geojson", fileFormat: "geojson" },
+      payload: {
+        renderKind: "geojson_vector",
+        data: { type: "FeatureCollection", features: [{ type: "Feature", properties: { pad: hugePadding }, geometry: null }] },
+      },
+    });
+
+    // 3. Ephemeral search_footprint with > 500 features (must be omitted from persisted layers)
+    const manyFeatures = Array.from({ length: MAX_PERSISTED_FOOTPRINT_FEATURES + 5 }, (_, idx) => ({
+      type: "Feature",
+      id: `s-${idx}`,
+      properties: {},
+      geometry: null,
+    }));
+    const bigFootprint = store.upsertLayer("manual", {
+      id: "fp-big",
+      origin: "search_footprint",
+      renderKind: "geojson_vector",
+      title: "Search Results",
+      payload: {
+        renderKind: "geojson_vector",
+        data: { type: "FeatureCollection", features: manyFeatures },
+        featureCount: manyFeatures.length,
+      },
+    });
+
+    // 4. Small AOI + GEE cloud layer (must persist completely)
+    store.upsertLayer("manual", {
+      id: "aoi-1",
+      origin: "aoi_boundary",
+      renderKind: "aoi_outline",
+      title: "AOI",
+      payload: {
+        renderKind: "aoi_outline",
+        geojson: { type: "Polygon", coordinates: [[[116, 31], [117, 31], [117, 32], [116, 32], [116, 31]]] },
+      },
+    });
+
+    assert.equal(dehydrateLayer(bigFootprint), null);
+    const dehydratedBlob = dehydrateLayer(blobLayer);
+    assert.ok(dehydratedBlob);
+    assert.equal(dehydratedBlob.requiresReattach, true);
+    assert.equal(
+      dehydratedBlob.payload.renderKind === "cog_image" ? dehydratedBlob.payload.imageUrl : "err",
+      undefined,
+    );
+
+    store.setGroupCollapsed("manual", "rasters", true);
+    const persisted = dehydrateStoreSnapshot(store.getSnapshot());
+    assert.equal(persisted.schemaVersion, 2);
+
+    const hydrated = hydrateStoreFromPersisted(JSON.parse(JSON.stringify(persisted)));
+    assert.ok(hydrated);
+    const ws = hydrated.workspaces.manual;
+    assert.equal(ws.groupCollapsed.rasters, true);
+    assert.equal(ws.layersById["fp-big"], undefined);
+    assert.equal(ws.layersById["local-dem"]?.hydrationStatus, "pending_reattach");
+    assert.equal(ws.layersById["local-dem"]?.style.opacity, 0.72);
+    assert.equal(ws.layersById["local-dem"]?.style.blendMode, "multiply");
+    assert.equal(ws.layersById["local-dem"]?.style.colormapId, "batlow");
+    assert.equal(ws.layersById["local-big-vec"]?.hydrationStatus, "pending_reattach");
+    assert.equal(
+      ws.layersById["local-big-vec"]?.payload.renderKind === "geojson_vector"
+        ? ws.layersById["local-big-vec"].payload.data
+        : "err",
+      null,
+    );
+    assert.equal(ws.layersById["aoi-1"]?.hydrationStatus, "ready");
+    assert.ok(
+      ws.layersById["aoi-1"]?.payload.renderKind === "aoi_outline" &&
+        ws.layersById["aoi-1"].payload.geojson !== null,
+    );
+  });
+
+  it("debounces persistence writes, flushes cleanly, and recovers from QuotaExceededError", async () => {
+    const storage = createMemoryStorage();
+    const controller = createDebouncedPersistenceController({
+      storage,
+      debounceMs: 20,
+    });
+    const store = createUnifiedMapLayerStore({ storage: null });
+    store.upsertLayer("manual", {
+      id: "gee-1",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "NDVI",
+      pinned: true,
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "https://t/{z}/{x}/{y}.png" },
+    });
+
+    // Rapid scheduleSave calls coalesce into a single write
+    controller.scheduleSave(store.getSnapshot());
+    controller.scheduleSave(store.getSnapshot());
+    controller.scheduleSave(store.getSnapshot());
+    assert.equal(storage.setCalls, 0);
+
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.equal(storage.setCalls, 1);
+
+    // QuotaExceededError fallback retries cleanly without throwing
+    storage.throwQuotaOnce = true;
+    assert.equal(controller.flush(store.getSnapshot()), true);
+    assert.ok(storage.getItem(UNIFIED_MAP_LAYERS_STORAGE_KEY));
+    controller.dispose();
+  });
+
+  it("migrateLegacyStorage upgrades v1 storage into eostage.unifiedMapLayers.v2 while leaving legacy key intact", () => {
+    const legacyKey = DEFAULT_LEGACY_STORAGE_KEYS[0];
+    const legacyPayload = JSON.stringify({
+      schemaVersion: 1,
+      workspaces: {
+        manual: {
+          orderedLayerIds: ["gee:local-gis:/data/city.tif"],
+          layersById: {
+            "gee:local-gis:/data/city.tif": {
+              id: "gee:local-gis:/data/city.tif",
+              title: "city.tif",
+              sourceKind: "local_raster",
+              localPath: "/data/city.tif",
+              bbox: [116, 31, 117, 32],
+              visible: true,
+              opacity: 0.8,
+            },
+          },
+        },
+      },
+    });
+
+    const storage = createMemoryStorage({ [legacyKey]: legacyPayload });
+    const migrated = migrateLegacyStorage(storage);
+    assert.ok(migrated);
+    const layer = migrated.workspaces.manual?.layersById["local-gis:/data/city.tif"];
+    assert.ok(layer);
+    assert.equal(layer.origin, "local_file");
+
+    // v2 key written AND legacy key preserved untouched for safe rollback
+    assert.ok(storage.getItem(UNIFIED_MAP_LAYERS_STORAGE_KEY));
+    assert.equal(storage.getItem(legacyKey), legacyPayload);
+  });
+
+  it("P0-1: guards stripLegacyGeePrefix, migrateLegacyWorkspaceState, and migrateLegacyStorage against malformed/corrupted payloads", () => {
+    assert.equal(stripLegacyGeePrefix(null), "");
+    assert.equal(stripLegacyGeePrefix(undefined), "");
+    assert.equal(stripLegacyGeePrefix(42), "");
+    assert.equal(stripLegacyGeePrefix({}), "");
+
+    // Null / non-object workspace input returns clean empty workspace
+    const fromNull = migrateLegacyWorkspaceState(null as never);
+    assert.equal(fromNull.workspaceId, "manual");
+    assert.deepEqual(fromNull.orderedLayerIds, []);
+
+    // Malformed orderedLayerIds, layersById, layers, style, provenance, metadata
+    const messy = migrateLegacyWorkspaceState({
+      workspaceId: "agent:",
+      orderedLayerIds: "not-an-array" as never,
+      layersById: {
+        bad1: null as never,
+        bad2: [] as never,
+        valid: {
+          id: "gee:local-gis:/data/ok.tif",
+          localPath: "/data/ok.tif",
+          style: "broken" as never,
+          provenance: "broken" as never,
+          metadata: "broken" as never,
+          referenceLatLon: [Number.NaN, 12] as [number, number],
+        },
+      },
+      layers: [null as never, { id: 123 as never }, { id: "" }],
+      groupCollapsed: { rasters: "yes" as never, aoi: true },
+    });
+    assert.equal(messy.workspaceId, "manual");
+    assert.deepEqual(messy.orderedLayerIds, ["local-gis:/data/ok.tif"]);
+    assert.equal(messy.layersById["local-gis:/data/ok.tif"]?.style.referenceLatLon, undefined);
+    assert.equal(messy.groupCollapsed.rasters, false);
+    assert.equal(messy.groupCollapsed.aoi, true);
+
+    // Corrupted first legacy key does not block migration from second legacy key
+    const storage = createMemoryStorage({
+      [DEFAULT_LEGACY_STORAGE_KEYS[0]]: JSON.stringify({ workspaces: { broken: null } }),
+      [DEFAULT_LEGACY_STORAGE_KEYS[1]]: JSON.stringify({
+        workspaces: {
+          "  agent:sess-2  ": {
+            orderedLayerIds: ["gee:local-gis:/data/ok.tif"],
+            layersById: {
+              "gee:local-gis:/data/ok.tif": {
+                id: "gee:local-gis:/data/ok.tif",
+                localPath: "/data/ok.tif",
+              },
+            },
+          },
+        },
+      }),
+    });
+    const migrated = migrateLegacyStorage(storage);
+    assert.ok(migrated);
+    assert.ok(migrated.workspaces["agent:sess-2"]?.layersById["local-gis:/data/ok.tif"]);
+  });
+
+  it("P1-1: accurately infers InSAR, GeoCompute, Open Science/NTAD/DOIs, footprints, non-GEE fallbacks, and local:pmtiles", () => {
+    // InSAR variants
+    assert.equal(
+      inferUnifiedLayerOrigin({ id: "remote-hpc-01", localPath: "/tmp/out.tif" }),
+      "insar_product",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({ id: "vel-1", insarProjectId: "proj-mx", localPath: "/tmp/v.tif" }),
+      "insar_product",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({ id: "ts-1", mintpyWorkspaceDir: "/tmp/mintpy", localPath: "/tmp/v.h5" }),
+      "insar_product",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "unw-1",
+        metadata: { legacyOperation: "hyp3_dinsar" },
+        localPath: "/tmp/phase.unw",
+      }),
+      "insar_product",
+    );
+
+    // GeoCompute variants
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "code-runner:plot-1",
+        localPath: "/tmp/plot.tif",
+      }),
+      "geo_compute",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "script-out-1",
+        metadata: { legacyOperation: "python_script_ndvi", legacySourceKind: "geo_compute" },
+      }),
+      "geo_compute",
+    );
+
+    // Open Science / Open Geodata / ArcGIS / NTAD / Phase 2 DOIs / paths
+    assert.equal(inferUnifiedLayerOrigin({ id: "os-arcgis:roads" }), "open_science");
+    assert.equal(inferUnifiedLayerOrigin({ id: "arcgis:parcels" }), "open_science");
+    assert.equal(inferUnifiedLayerOrigin({ id: "ntad_rail" }), "open_science");
+    assert.equal(
+      inferUnifiedLayerOrigin({ id: "layer-1", metadata: { source: "arcgis_feature" } }),
+      "open_science",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({ id: "layer-2", datasetId: "opera_disp_s1" }),
+      "open_science",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({ id: "layer-3", datasetId: "nasa_black_marble" }),
+      "open_science",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({ id: "layer-4", datasetId: "bhoonidhi_eos04_sm" }),
+      "open_science",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({ id: "layer-5", datasetId: "10.5281/zenodo.123456" }),
+      "open_science",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({ id: "layer-6", metadata: { provider: "figshare" } }),
+      "open_science",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "layer-7",
+        localPath: "/data/downloads/open_science/faults.geojson",
+      }),
+      "open_science",
+    );
+    // gee_catalog must remain gee_cloud, NOT open_science
+    assert.equal(
+      inferUnifiedLayerOrigin({ id: "gee-cat-1", datasetId: "gee_catalog" }),
+      "gee_cloud",
+    );
+
+    // Legacy preview / agent_synced / tile-coverage-extent / workbench / external -> non-GEE
+    assert.equal(inferUnifiedLayerOrigin({ id: "prev-1", kind: "preview" }), "search_footprint");
+    assert.equal(inferUnifiedLayerOrigin({ id: "ag-1", kind: "agent_synced" }), "search_footprint");
+    assert.equal(inferUnifiedLayerOrigin({ id: "xyz:tile-coverage-extent" }), "search_footprint");
+    assert.equal(inferUnifiedLayerOrigin({ id: "wb-1", origin: "workbench" }), "local_file");
+    assert.equal(inferUnifiedLayerOrigin({ id: "ext-1", origin: "external" }), "open_science");
+    assert.equal(inferUnifiedLayerOrigin({ id: "unknown-1" }), "local_file");
+
+    // Genuine GEE tile URL -> gee_cloud
+    const geeHost = ["earthengine", "googleapis", "com"].join(".");
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "gee-1",
+        tileUrlTemplate: `${geeHost}/v1/projects/x/maps/y/tiles/{z}/{x}/{y}`,
+      }),
+      "gee_cloud",
+    );
+
+    // local:pmtiles with subtitle path -> pmtiles_vector at vector-top with provenance.filePath
+    const wsPm = migrateLegacyWorkspaceState({
+      workspaceId: "manual",
+      layers: [
+        {
+          id: "local:pmtiles",
+          title: "Buildings",
+          subtitle: "/data/buildings.pmtiles",
+        },
+      ],
+    });
+    const pm = wsPm.layersById["local:pmtiles"];
+    assert.ok(pm);
+    assert.equal(pm.origin, "local_file");
+    assert.equal(pm.renderKind, "pmtiles_vector");
+    assert.equal(pm.zSlot, UNIFIED_ANCHOR_VECTOR_TOP);
+    assert.equal(pm.provenance.filePath, "/data/buildings.pmtiles");
+  });
+
+  it("P1-2 & P2-1: enforces swipeEligible, locked AOI/basemap, renderKind===payload.renderKind, and workspace key normalization on hydrate", () => {
+    const rawPersisted = {
+      schemaVersion: 2,
+      savedAt: Date.now(),
+      workspaces: {
+        "agent:": {
+          orderedLayerIds: ["aoi-1", "base-1", "vec-1", "ras-1"],
+          layers: [
+            {
+              id: "aoi-1",
+              origin: "aoi_boundary",
+              renderKind: "aoi_outline",
+              groupId: "rasters", // tampered
+              zSlot: UNIFIED_ANCHOR_RASTER_TOP, // tampered
+              title: "AOI",
+              pinned: false,
+              swipeEligible: false,
+              style: { visible: true, opacity: 1, blendMode: "normal", fillOpacity: 0.7 },
+              provenance: {},
+              payload: { renderKind: "aoi_outline", geojson: null },
+              createdAt: 1,
+              updatedAt: 1,
+            },
+            {
+              id: "base-1",
+              origin: "xyz_basemap",
+              renderKind: "xyz_tile",
+              groupId: "vectors_top", // tampered
+              zSlot: UNIFIED_ANCHOR_VECTOR_TOP, // tampered
+              title: "Satellite",
+              pinned: false,
+              swipeEligible: false,
+              style: { visible: true, opacity: 1, blendMode: "normal" },
+              provenance: {},
+              payload: { renderKind: "xyz_tile", tileUrlTemplate: "/base/{z}/{x}/{y}.png" },
+              createdAt: 1,
+              updatedAt: 1,
+            },
+            {
+              id: "vec-1",
+              origin: "local_file",
+              renderKind: "cog_image", // mismatches payload.renderKind
+              groupId: "vectors_top",
+              zSlot: UNIFIED_ANCHOR_VECTOR_TOP,
+              title: "Vec",
+              pinned: false,
+              removable: true,
+              reorderable: true,
+              swipeEligible: false,
+              style: { visible: true, opacity: 1, blendMode: "normal" },
+              provenance: {},
+              payload: { renderKind: "geojson_vector", data: null },
+              createdAt: 1,
+              updatedAt: 1,
+            },
+            {
+              id: "ras-1",
+              origin: "gee_cloud",
+              renderKind: "xyz_tile",
+              groupId: "rasters",
+              zSlot: UNIFIED_ANCHOR_RASTER_TOP,
+              title: "Ras",
+              pinned: false,
+              removable: true,
+              reorderable: true,
+              swipeEligible: true,
+              style: { visible: true, opacity: 1, blendMode: "normal" },
+              provenance: {},
+              payload: { renderKind: "xyz_tile", tileUrlTemplate: "/tiles/{z}/{x}/{y}.png" },
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          groupVisible: { rasters: "bad" as never, aoi: false },
+          groupCollapsed: { rasters: 123 as never, basemap: true },
+          swipe: { active: true, leftLayerId: "vec-1", rightLayerId: "ras-1", splitRatio: 0.5 },
+        },
+      },
+    };
+
+    const hydrated = hydrateStoreFromPersisted(rawPersisted);
+    assert.ok(hydrated);
+    const ws = hydrated.workspaces.manual;
+    assert.ok(ws);
+    assert.equal(ws.layersById["aoi-1"]?.zSlot, UNIFIED_ANCHOR_AOI_TOP);
+    assert.equal(ws.layersById["aoi-1"]?.groupId, "aoi");
+    assert.equal(ws.layersById["aoi-1"]?.style.fillOpacity, 0);
+    assert.equal(ws.layersById["aoi-1"]?.removable, false);
+    assert.equal(ws.layersById["base-1"]?.groupId, "basemap");
+    assert.equal(ws.layersById["base-1"]?.removable, false);
+    assert.equal(ws.layersById["base-1"]?.reorderable, false);
+    assert.equal(ws.layersById["vec-1"]?.renderKind, "geojson_vector");
+    assert.equal(ws.swipe.active, false);
+    assert.equal(ws.swipe.leftLayerId, null);
+    assert.equal(ws.groupVisible.rasters, true);
+    assert.equal(ws.groupVisible.aoi, false);
+    assert.equal(ws.groupCollapsed.rasters, false);
+    assert.equal(ws.groupCollapsed.basemap, true);
+  });
+
+  it("P1-3: strips oversized/redundant data: URLs & metadata blobs, drops oldest unpinned incrementally, and recovers via emergency pinned tier", () => {
+    const store = createUnifiedMapLayerStore({ storage: null });
+    const dataPrefix = ["data", "image/png;base64,"].join(":");
+    const bigDataUrl = `${dataPrefix}${"A".repeat(40 * 1024)}`;
+    const smallDataUrl = `${dataPrefix}iVBORw0KGgo=`;
+
+    // File-backed cog_image with small data: URL -> stripped + requiresReattach
+    const fileBacked = store.upsertLayer("manual", {
+      id: "file-data-url",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "File Backed",
+      provenance: { filePath: "/data/a.tif" },
+      payload: { renderKind: "cog_image", imageUrl: smallDataUrl, bounds: [0, 0, 1, 1] },
+      metadata: {
+        keep: "small",
+        hugeBlob: "Z".repeat(40 * 1024),
+        legacyPreviewDataUrl: smallDataUrl,
+      },
+    });
+    const deh = dehydrateLayer(fileBacked);
+    assert.ok(deh);
+    assert.equal(deh.requiresReattach, true);
+    assert.equal(deh.payload.renderKind === "cog_image" ? deh.payload.imageUrl : "err", undefined);
+    assert.equal(deh.metadata?.keep, "small");
+    assert.equal(deh.metadata?.hugeBlob, undefined);
+    assert.equal(deh.metadata?.legacyPreviewDataUrl, undefined);
+
+    // Non-file-backed oversized data: URL (>32KB) -> stripped
+    const memBig = store.upsertLayer("manual", {
+      id: "mem-big-data",
+      origin: "geo_compute",
+      renderKind: "cog_image",
+      title: "Memory Big",
+      payload: { renderKind: "cog_image", imageUrl: bigDataUrl, bounds: [0, 0, 1, 1] },
+    });
+    const dehBig = dehydrateLayer(memBig);
+    assert.ok(dehBig);
+    assert.equal(dehBig.payload.renderKind === "cog_image" ? dehBig.payload.imageUrl : "err", undefined);
+
+    // Incremental oldest-first eviction + emergency pinned tier under tight UTF-8 byte budget
+    const tightStore = createUnifiedMapLayerStore({ storage: null });
+    tightStore.upsertLayer("manual", {
+      id: "pinned-vec",
+      origin: "local_file",
+      renderKind: "geojson_vector",
+      title: "Pinned",
+      pinned: true,
+      createdAt: 100,
+      provenance: { filePath: "/data/pinned.geojson" },
+      payload: {
+        renderKind: "geojson_vector",
+        data: { type: "FeatureCollection", features: [{ type: "Feature", properties: { label: "地图数据".repeat(400) }, geometry: null }] },
+      },
+      metadata: { note: "extra".repeat(300) },
+    });
+    tightStore.upsertLayer("manual", {
+      id: "unpinned-old",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "Old",
+      pinned: false,
+      createdAt: 200,
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "/old/{z}/{x}/{y}.png" },
+    });
+    tightStore.upsertLayer("manual", {
+      id: "unpinned-new",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "New",
+      pinned: false,
+      createdAt: 500,
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "/new/{z}/{x}/{y}.png" },
+    });
+
+    const storage = createMemoryStorage();
+    const ctrl = createDebouncedPersistenceController({
+      storage,
+      debounceMs: 0,
+      maxBytes: 1200,
+    });
+    assert.equal(ctrl.flush(tightStore.getSnapshot()), true);
+    const saved = JSON.parse(storage.getItem(UNIFIED_MAP_LAYERS_STORAGE_KEY)!);
+    const savedLayers = saved.workspaces.manual.layers as Array<{ id: string; payload: { data?: unknown }; metadata?: unknown }>;
+    // Pinned layer survived, with heavy geojson & metadata stripped in emergency tier
+    const pinnedSaved = savedLayers.find((l) => l.id === "pinned-vec");
+    assert.ok(pinnedSaved);
+    assert.equal(pinnedSaved.payload.data, null);
+    assert.equal(pinnedSaved.metadata, undefined);
+    // Oldest unpinned layer dropped before newest
+    assert.equal(savedLayers.some((l) => l.id === "unpinned-old"), false);
+  });
+
+  it("preserves pinned: true across duplicate collision when richer unpinned record is absorbed before poorer pinned gee: duplicate", () => {
+    const migrated = migrateLegacyWorkspaceState({
+      workspaceId: "manual",
+      orderedLayerIds: ["ndvi-1", "gee:ndvi-1"],
+      layersById: {
+        // Richer unpinned record absorbed first
+        "ndvi-1": {
+          id: "ndvi-1",
+          title: "NDVI Rich",
+          datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+          operation: "index_ndvi",
+          tileUrlTemplate: "/tiles/rich/{z}/{x}/{y}.png",
+          bbox: [116.8, 31.5, 117.6, 32.1],
+          pinned: false,
+          visMin: -0.2,
+          visMax: 0.8,
+          palette: ["#d73027", "#1a9850"],
+        },
+        // Poorer pinned gee: duplicate absorbed second
+        "gee:ndvi-1": {
+          id: "gee:ndvi-1",
+          title: "NDVI Sparse Pinned",
+          kind: "gee_raster",
+          origin: "gee",
+          pinned: true,
+        },
+      },
+    });
+
+    const winner = migrated.layersById["ndvi-1"];
+    assert.ok(winner);
+    assert.equal(winner.title, "NDVI Rich");
+    assert.equal(winner.pinned, true);
+    assert.equal(
+      winner.payload.renderKind === "xyz_tile" ? winner.payload.tileUrlTemplate : "",
+      "/tiles/rich/{z}/{x}/{y}.png",
+    );
+  });
+});
