@@ -128,7 +128,7 @@ SIMPLE_SKILL_MD = "---\nname: {slug}\ndescription: Sample skill.\n---\n\n# Sampl
 class CheckSkillsContractTests(unittest.TestCase):
     def test_repo_bundled_skills_pass_contract(self) -> None:
         count, errors = validator.run_contract_validation()
-        self.assertGreaterEqual(count, 35)
+        self.assertGreaterEqual(count, validator.MIN_BUILTIN_SKILL_COUNT)
         self.assertEqual(errors, [], f"Unexpected repo validation errors: {errors}")
 
     def test_valid_multiline_yaml_and_nested_metadata(self) -> None:
@@ -816,7 +816,7 @@ class CheckSkillsContractTests(unittest.TestCase):
             count, errors = validator.run_contract_validation(root, manifest_path, None)
             self.assertEqual(count, 0)
             self.assertTrue(
-                any("fail-closed baseline requires >= 35" in e for e in errors),
+                any(f"fail-closed baseline requires >= {validator.MIN_BUILTIN_SKILL_COUNT}" in e for e in errors),
                 errors,
             )
 
