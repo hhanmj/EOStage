@@ -42,6 +42,7 @@ import {
   createDefaultSwipeState,
   dehydrateStoreSnapshot,
   hydrateStoreFromPersisted,
+  isEphemeralUnifiedLayer,
   normalizeUnifiedWorkspaceId,
   type StorageAdapter,
 } from "./unifiedPersistence.ts";
@@ -411,6 +412,28 @@ export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOri
     (typeof legacy.tileUrlTemplate === "string" ? legacy.tileUrlTemplate : undefined) ??
     (typeof src.tileUrlTemplate === "string" ? src.tileUrlTemplate : undefined);
   const geeLayerId = typeof src.geeLayerId === "string" ? src.geeLayerId : undefined;
+  const hasExplicitGeeTileOrAsset =
+    (typeof tileUrl === "string" && /earthengine\.googleapis\.com/i.test(tileUrl)) ||
+    (typeof datasetId === "string" && datasetId.trim().toLowerCase() === "gee_catalog") ||
+    (typeof datasetId === "string" && GEE_ASSET_PATH_PREFIX_RE.test(datasetId.trim()));
+  const metaRunner = typeof meta.runner === "string" ? meta.runner.toLowerCase() : undefined;
+  const metaCloud = typeof meta.cloud === "string" ? meta.cloud.toLowerCase() : undefined;
+  const isGeeCodeRunner =
+    (bareId.startsWith("code-runner:") &&
+      (hasExplicitGeeTileOrAsset ||
+        origin === "gee" ||
+        origin === "gee_cloud" ||
+        sourceKind === "gee_cloud" ||
+        kind === "gee_raster" ||
+        kind === "gee_vector" ||
+        metaRunner === "gee" ||
+        metaCloud === "gee" ||
+        (typeof operation === "string" && /\b(?:gee|earth[_\s-]?engine|ee)\b/i.test(operation)))) ||
+    (typeof operation === "string" && /^(?:gee[_-]|python_script_gee)/i.test(operation.trim()));
+  const hasWeakGenericGeeTagOnly =
+    !hasExplicitGeeTileOrAsset &&
+    !isGeeCodeRunner &&
+    !bareId.startsWith("gee-cloud:");
 
   // 1. Explicit AOI
   if (kind === "aoi" || origin === "aoi" || origin === "aoi_boundary" || bareId === "aoi") {
@@ -446,16 +469,19 @@ export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOri
   }
 
   // 4. GeoCompute / GeoVector / CodeRunner (must precede generic localPath check!)
+  // Genuine GEE Code Runner outputs carrying explicit GEE provenance or EE tile URLs stay `gee_cloud`.
   if (
-    sourceKind === "geo_compute" ||
-    origin === "geo_compute" ||
-    datasetId === "geo_compute" ||
-    datasetId === "geo_vector" ||
-    operation === "geo_vector" ||
-    (typeof operation === "string" && operation.startsWith("python_script_")) ||
-    bareId.startsWith("geo-vector:") ||
-    bareId.startsWith("geo-compute:") ||
-    bareId.startsWith("code-runner:")
+    !hasExplicitGeeTileOrAsset &&
+    !isGeeCodeRunner &&
+    (sourceKind === "geo_compute" ||
+      origin === "geo_compute" ||
+      datasetId === "geo_compute" ||
+      datasetId === "geo_vector" ||
+      operation === "geo_vector" ||
+      (typeof operation === "string" && operation.startsWith("python_script_")) ||
+      bareId.startsWith("geo-vector:") ||
+      bareId.startsWith("geo-compute:") ||
+      bareId.startsWith("code-runner:"))
   ) {
     return "geo_compute";
   }
@@ -498,7 +524,8 @@ export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOri
     return "search_footprint";
   }
 
-  // 7. Local files (GeoTIFF, SHP, KML, KMZ, GeoJSON, GPKG, PMTiles, Workbench)
+  // 7. Explicit local file markers OR sparse legacy local borrow-shell records
+  // carrying `filePath` with only weak generic `gee`/`gee_raster` tags and no EE URL/asset.
   if (
     sourceKind === "local_file" ||
     sourceKind === "local_raster" ||
@@ -511,13 +538,14 @@ export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOri
     origin === "workbench" ||
     bareId.startsWith("local-gis:") ||
     bareId.startsWith("local:") ||
-    Boolean(filePath)
+    (Boolean(filePath) && hasWeakGenericGeeTagOnly)
   ) {
     return "local_file";
   }
 
-  // 8. Genuine Google Earth Engine cloud assets / tiles
+  // 8. Genuine Google Earth Engine cloud assets / tiles / GEE Code Runner records.
   if (
+    isGeeCodeRunner ||
     isGenuineGeeAssetOrTile(
       bareId,
       origin,
@@ -534,6 +562,11 @@ export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOri
   // 9. Already a valid unified origin
   if (origin && VALID_UNIFIED_ORIGINS.has(origin)) {
     return origin as LayerOrigin;
+  }
+
+  // 10. Implicit local file fallback when a durable file path exists.
+  if (Boolean(filePath)) {
+    return "local_file";
   }
 
   // Never default ambiguous/unknown records to gee_cloud.
@@ -1369,7 +1402,9 @@ export function migrateLegacyStorage(
     // Fall through to legacy migration if v2 is corrupted.
   }
 
-  // 2. Scan legacy keys and migrate into v2 (leaving legacy keys intact).
+  // 2. Scan ALL legacy keys, merge & deduplicate workspaces/layers into v2 (leaving legacy keys intact).
+  const mergedWorkspaces: Record<string, UnifiedWorkspaceSnapshot> = {};
+
   for (const key of legacyKeys) {
     try {
       const rawText = storage.getItem(key);
@@ -1378,14 +1413,14 @@ export function migrateLegacyStorage(
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
 
       const obj = parsed as Record<string, unknown>;
-      const workspaces: Record<string, UnifiedWorkspaceSnapshot> = {};
+      const bucketWorkspaces: Record<string, UnifiedWorkspaceSnapshot> = {};
 
       if (obj.workspaces && typeof obj.workspaces === "object" && !Array.isArray(obj.workspaces)) {
         for (const [wsId, wsRaw] of Object.entries(obj.workspaces as Record<string, unknown>)) {
           if (!wsRaw || typeof wsRaw !== "object" || Array.isArray(wsRaw)) continue;
           try {
             const normalizedWsId = normalizeUnifiedWorkspaceId(wsId);
-            workspaces[normalizedWsId] = migrateLegacyWorkspaceState({
+            bucketWorkspaces[normalizedWsId] = migrateLegacyWorkspaceState({
               ...(wsRaw as LegacyWorkspaceMigrationInput),
               workspaceId: normalizedWsId,
             });
@@ -1400,7 +1435,7 @@ export function migrateLegacyStorage(
         const wsId = normalizeUnifiedWorkspaceId(
           typeof obj.workspaceId === "string" ? obj.workspaceId : "manual",
         );
-        workspaces[wsId] = migrateLegacyWorkspaceState({
+        bucketWorkspaces[wsId] = migrateLegacyWorkspaceState({
           ...(obj as LegacyWorkspaceMigrationInput),
           workspaceId: wsId,
         });
@@ -1408,26 +1443,92 @@ export function migrateLegacyStorage(
         continue;
       }
 
-      if (Object.keys(workspaces).length === 0) continue;
+      for (const [wsId, incomingWs] of Object.entries(bucketWorkspaces)) {
+        // Filter reserved/ephemeral WorkbenchMap layers out of migrated legacy snapshots.
+        const filteredIncomingOrder = incomingWs.orderedLayerIds.filter((id) => {
+          const layer = incomingWs.layersById[id];
+          return Boolean(layer && !isEphemeralUnifiedLayer(layer));
+        });
+        const filteredIncomingById: Record<string, UnifiedMapLayer> = {};
+        for (const id of filteredIncomingOrder) {
+          filteredIncomingById[id] = incomingWs.layersById[id];
+        }
+        const cleanedIncoming: UnifiedWorkspaceSnapshot = {
+          ...incomingWs,
+          orderedLayerIds: filteredIncomingOrder,
+          layersById: filteredIncomingById,
+        };
 
-      const migratedSnapshot: UnifiedMapLayerStoreSnapshot = {
-        schemaVersion: 2,
-        version: 1,
-        workspaces,
-      };
-
-      try {
-        const persistedV2 = dehydrateStoreSnapshot(migratedSnapshot);
-        storage.setItem(targetKey, JSON.stringify(persistedV2));
-      } catch {
-        // Storage write failure must never block in-memory migration.
+        const existingWs = mergedWorkspaces[wsId];
+        if (!existingWs) {
+          mergedWorkspaces[wsId] = cleanedIncoming;
+          continue;
+        }
+        // Merge & deduplicate by bare ID using richness/pinned precedence so a richer
+        // or pinned record in a later bucket upgrades a sparse stub from an earlier bucket.
+        const nextLayersById: Record<string, UnifiedMapLayer> = { ...existingWs.layersById };
+        const nextOrder = [...existingWs.orderedLayerIds];
+        const seenIds = new Set(nextOrder);
+        for (const id of cleanedIncoming.orderedLayerIds) {
+          const incomingLayer = cleanedIncoming.layersById[id];
+          if (!incomingLayer) continue;
+          const existingLayer = nextLayersById[id];
+          if (!existingLayer) {
+            seenIds.add(id);
+            nextLayersById[id] = incomingLayer;
+            nextOrder.push(id);
+          } else if (scoreLayerRichness(incomingLayer) > scoreLayerRichness(existingLayer)) {
+            nextLayersById[id] = {
+              ...existingLayer,
+              ...incomingLayer,
+              pinned: existingLayer.pinned || incomingLayer.pinned,
+            };
+          } else if (incomingLayer.pinned && !existingLayer.pinned) {
+            nextLayersById[id] = {
+              ...existingLayer,
+              pinned: true,
+            };
+          }
+        }
+        const sortedOrder = sortOrderedLayerIdsByStrata(nextOrder, nextLayersById);
+        const swipe =
+          existingWs.swipe.active
+            ? existingWs.swipe
+            : cleanedIncoming.swipe.active &&
+                cleanedIncoming.swipe.leftLayerId &&
+                cleanedIncoming.swipe.rightLayerId &&
+                nextLayersById[cleanedIncoming.swipe.leftLayerId]?.swipeEligible &&
+                nextLayersById[cleanedIncoming.swipe.rightLayerId]?.swipeEligible
+              ? cleanedIncoming.swipe
+              : existingWs.swipe;
+        mergedWorkspaces[wsId] = {
+          ...existingWs,
+          orderedLayerIds: sortedOrder,
+          layersById: nextLayersById,
+          swipe,
+        };
       }
-      return migratedSnapshot;
     } catch {
       // Corrupted legacy key must never throw or block subsequent legacyKeys.
       continue;
     }
   }
 
-  return null;
+  if (Object.keys(mergedWorkspaces).length === 0) {
+    return null;
+  }
+
+  const migratedSnapshot: UnifiedMapLayerStoreSnapshot = {
+    schemaVersion: 2,
+    version: 1,
+    workspaces: mergedWorkspaces,
+  };
+
+  try {
+    const persistedV2 = dehydrateStoreSnapshot(migratedSnapshot);
+    storage.setItem(targetKey, JSON.stringify(persistedV2));
+  } catch {
+    // Storage write failure must never block in-memory migration.
+  }
+  return migratedSnapshot;
 }

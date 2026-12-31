@@ -1,5 +1,7 @@
 import type { ComposerAttachment } from "@/components/desktop/agent/composerAttachments";
-import type { MapWorkspaceId } from "@/lib/mapLayerStore.ts";
+import type { MapWorkspaceId, UnifiedMapLayer } from "./mapLayers/unifiedTypes.ts";
+import { unifiedMapLayerStore } from "./mapLayers/unifiedMapLayerStore.ts";
+import { buildLocalFileLayerInput } from "./mapLayers/layerInputHelpers.ts";
 import { t } from "@/i18n";
 import {
   getDesktopShellBridge,
@@ -11,7 +13,6 @@ import {
   CRAMERI_LEGACY_ALIASES,
   isCrameriZeroAnchored,
 } from "./crameriColormaps.ts";
-import { pushGeeMapLayer, type GeeMapLayerItem } from "@/lib/geeCloudSuiteClient";
 
 export const LOCAL_RASTER_EXTENSIONS: ReadonlySet<string> = new Set([
   ".tif",
@@ -217,11 +218,15 @@ export function hasPolygonalVectorFeatures(geojson: unknown): boolean {
  * closed with a user error) instead of silently substituting `layer.bbox`.
  */
 export function requiresDeferredVectorAoiResolution(
-  layer: Pick<GeeMapLayerItem, "sourceKind" | "aoiGeometry" | "aoiGeometryDeferred" | "vectorGeoJson">,
+  layer: Pick<UnifiedMapLayer, "origin" | "renderKind" | "payload">,
 ): boolean {
-  if (layer.sourceKind !== "local_vector") return false;
-  if (layer.aoiGeometry && typeof layer.aoiGeometry === "object") return false;
-  return Boolean(layer.aoiGeometryDeferred || hasPolygonalVectorFeatures(layer.vectorGeoJson));
+  if (layer.origin !== "local_file" || layer.payload.renderKind !== "geojson_vector") {
+    return false;
+  }
+  if (layer.payload.aoiGeometry && typeof layer.payload.aoiGeometry === "object") return false;
+  return Boolean(
+    layer.payload.aoiGeometryDeferred || hasPolygonalVectorFeatures(layer.payload.data),
+  );
 }
 
 export function resolveCrameriPaletteStops(colormapId: string | null | undefined): string[] {
@@ -239,7 +244,7 @@ export function resolveCrameriPaletteStops(colormapId: string | null | undefined
 export function pushLocalGisResultToMapLayer(
   result: DesktopLocalGisInspectResult,
   workspaceId: MapWorkspaceId = "manual",
-): { ok: true; layer: GeeMapLayerItem } | { ok: false; error: string } {
+): { ok: true; layer: UnifiedMapLayer } | { ok: false; error: string } {
   if (!result.ok) {
     return { ok: false, error: result.error || t("errors.bridgeText.localGisReadFailed") };
   }
@@ -295,36 +300,31 @@ export function pushLocalGisResultToMapLayer(
         ? result.zero_anchored
         : Boolean(colormapId && palette.length >= 2 && isCrameriZeroAnchored(colormapId))
       : false;
-  const layer = pushGeeMapLayer(
-    {
+  const layer = unifiedMapLayerStore.upsertLayer(
+    workspaceId,
+    buildLocalFileLayerInput({
       id: `local-gis:${result.path}`,
       title: result.file_name,
-      datasetId: result.kind === "raster" ? "local_raster" : "local_vector",
-      operation: result.kind,
-      sourceKind: result.kind === "raster" ? "local_raster" : "local_vector",
-      localPath: result.path,
+      filePath: result.path,
+      kind: result.kind,
       bbox: result.wgs84_bbox,
-      tileUrlTemplate: null,
       previewDataUrl: result.kind === "raster" ? result.preview_data_url ?? null : null,
-      vectorGeoJson: result.kind === "vector" ? (result.vector_geojson as Record<string, any>) ?? null : null,
+      vectorGeoJson:
+        result.kind === "vector" ? ((result.vector_geojson as Record<string, unknown>) ?? null) : null,
       aoiGeometry: result.aoi_geometry ?? null,
       aoiGeometryDeferred:
         result.kind === "vector" &&
         !result.aoi_geometry &&
         Boolean(result.aoi_geometry_deferred || hasPolygonalVectorFeatures(result.vector_geojson)),
-      visMin: stretchVmin ?? 0,
-      visMax: stretchVmax ?? 1,
-      palette,
       colormapId,
       stretchVmin,
       stretchVmax,
+      palette,
       zeroAnchored,
-      unit: "",
       opacity: result.kind === "raster" ? 0.9 : 0.95,
       pinned: false,
-    },
-    true,
-    workspaceId,
+    }),
+    { autoZoom: true, placeOnTop: true },
   );
   return { ok: true, layer };
 }
@@ -332,7 +332,7 @@ export function pushLocalGisResultToMapLayer(
 export async function loadLocalGisPathToMapLayer(
   path: string,
   options?: { maxPreviewDim?: number; workspaceId?: MapWorkspaceId },
-): Promise<{ ok: true; layer: GeeMapLayerItem } | { ok: false; error: string }> {
+): Promise<{ ok: true; layer: UnifiedMapLayer } | { ok: false; error: string }> {
   const inspected = await inspectLocalGisFile(path, {
     renderPreview: true,
     ...(typeof options?.maxPreviewDim === "number"

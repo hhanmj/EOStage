@@ -17,18 +17,15 @@ import {
 } from "../../lib/desktopShellBridge";
 import {
   GEE_QUOTA_CONFIGURATION_URL,
-  clearUnpinnedGeeMapLayers,
   formatLocalizedGeeTierLabel,
-  getGeeLayerStoreSnapshot,
   pushGeeArtifactToMap,
-  pushGeeMapLayer,
-  resetGeeLayerStoreForTest,
   setGeeQueryInvokerForTest,
-  setGeeSwipeState,
-  truncateWorkspaceGeeLayersFromSeq,
 } from "../../lib/geeCloudSuiteClient";
+import { getUnifiedLayerTileUrl } from "../../lib/mapLayers/layerInputHelpers";
+import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
-import { GeeLayerStackHud } from "./GeeLayerStackAndSwipe";
+import { GisLayerManagerPanel } from "../map/GisLayerManagerPanel";
+import { MapSwipeCompareHud } from "../map/MapSwipeCompareHud";
 import { GeeWorkbenchPanel, extractGeeErrorMessage } from "./GeeCatalogAutocomplete";
 import { updateWorkbenchToolOptions, getWorkbenchToolOptions } from "./ManualConditionsPanel";
 
@@ -37,7 +34,7 @@ const __dirname = path.dirname(__filename);
 
 test.afterEach(() => {
   cleanup();
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   setGeeQueryInvokerForTest(null);
   clearTestDesktopShellBridge();
   updateWorkbenchToolOptions({
@@ -195,63 +192,77 @@ test("3. Quota guardrail card never silently downsamples and dispatches full-res
   assert.ok(view.getByTestId("gee-artifact-card"));
 });
 
-test("4. GeeLayerStackHud manages multi-layer stack pinning and split-screen swipe comparison", async () => {
-  pushGeeMapLayer(
+test("4. MapSwipeCompareHud manages multi-layer stack pinning and split-screen swipe comparison", async () => {
+  unifiedMapLayerStore.upsertLayer(
+    "manual",
     {
       id: "layer-before",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
       title: "巢湖 NDWI · 2024 枯水期",
-      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
-      operation: "before",
       bbox: [117.2, 31.4, 117.9, 31.8],
-      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/demo/maps/m1/tiles/{z}/{x}/{y}",
-      visMin: -1,
-      visMax: 1,
-      palette: ["#d73027", "#1a9850"],
-      unit: "NDWI",
       pinned: true,
+      style: {
+        visible: true,
+        opacity: 0.9,
+        legend: { min: -1, max: 1, palette: ["#d73027", "#1a9850"], unit: "NDWI" },
+      },
+      provenance: { datasetId: "COPERNICUS/S2_SR_HARMONIZED", operation: "before" },
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/demo/maps/m1/tiles/{z}/{x}/{y}",
+        bounds: [117.2, 31.4, 117.9, 31.8],
+      },
     },
-    false
+    { autoZoom: false },
   );
-  pushGeeMapLayer(
+  unifiedMapLayerStore.upsertLayer(
+    "manual",
     {
       id: "layer-after",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
       title: "巢湖 NDWI · 2025 丰水期",
-      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
-      operation: "after",
       bbox: [117.2, 31.4, 117.9, 31.8],
-      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/demo/maps/m2/tiles/{z}/{x}/{y}",
-      visMin: -1,
-      visMax: 1,
-      palette: ["#d73027", "#1a9850"],
-      unit: "NDWI",
       pinned: false,
+      style: {
+        visible: true,
+        opacity: 0.9,
+        legend: { min: -1, max: 1, palette: ["#d73027", "#1a9850"], unit: "NDWI" },
+      },
+      provenance: { datasetId: "COPERNICUS/S2_SR_HARMONIZED", operation: "after" },
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/demo/maps/m2/tiles/{z}/{x}/{y}",
+        bounds: [117.2, 31.4, 117.9, 31.8],
+      },
     },
-    false
+    { autoZoom: false },
   );
-  setGeeSwipeState({
-    enabled: true,
-    positionPct: 50,
+  unifiedMapLayerStore.setSwipeState("manual", {
+    active: true,
+    splitRatio: 0.5,
     leftLayerId: "layer-before",
     rightLayerId: "layer-after",
   });
 
-  const view = render(<GeeLayerStackHud />);
-  const divider = view.getByTestId("gee-swipe-divider");
+  const view = render(<MapSwipeCompareHud workspaceId="manual" />);
+  const divider = view.getByTestId("map-swipe-divider");
   assert.equal(divider.getAttribute("aria-valuenow"), "50");
 
   await act(async () => {
     fireEvent.keyDown(divider, { key: "ArrowRight" });
   });
-  assert.equal(getGeeLayerStoreSnapshot().swipe.positionPct, 55);
+  assert.equal(Math.round(unifiedMapLayerStore.getWorkspaceSnapshot("manual").swipe.splitRatio * 100), 55);
 
   // Source switch clears unpinned layer while keeping pinned layer intact
   await act(async () => {
-    clearUnpinnedGeeMapLayers();
+    unifiedMapLayerStore.clearUnpinnedLayers("manual");
   });
-  const snap = getGeeLayerStoreSnapshot();
-  assert.equal(snap.layers.length, 1);
-  assert.equal(snap.layers[0].id, "layer-before");
-  assert.equal(snap.swipe.enabled, false);
+  const snap = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+  assert.equal(snap.orderedLayerIds.length, 1);
+  assert.equal(snap.orderedLayerIds[0], "layer-before");
+  assert.equal(snap.swipe.active, false);
 });
 
 test("5. GeeWorkbenchPanel supports bilingual search and live pre-flight scene check", async () => {
@@ -607,7 +618,7 @@ test("8. All GEE desktop UI surfaces comply 100% with Settings Token Rules A-J",
   const targetFiles = [
     "GeeCatalogAutocomplete.tsx",
     "GeeScriptConfirmCard.tsx",
-    "GeeLayerStackAndSwipe.tsx",
+    "../map/MapSwipeCompareHud.tsx",
   ];
 
   const REGEX_A = /\brounded-control\b/g;
@@ -1013,10 +1024,10 @@ test("13. DesktopWorkbench clears unpinned GEE layers when switching out of gee 
   const wbContent = fs.readFileSync(wbFile, "utf8");
   const modeHandlerIdx = wbContent.indexOf("onScientificModeChange={(nextMode) => {");
   assert.ok(modeHandlerIdx > 0, "DesktopWorkbench must wire onScientificModeChange");
-  const modeHandlerSlice = wbContent.slice(modeHandlerIdx, modeHandlerIdx + 320);
+  const modeHandlerSlice = wbContent.slice(modeHandlerIdx, modeHandlerIdx + 420);
   assert.ok(
-    modeHandlerSlice.includes("clearUnpinnedGeeMapLayers();"),
-    "onScientificModeChange must call clearUnpinnedGeeMapLayers() so unpinned GEE layers do not stay stuck when switching to DEM/SAR/Orbit/Convert"
+    modeHandlerSlice.includes('unifiedMapLayerStore.clearUnpinnedLayers("manual");'),
+    "onScientificModeChange must call clearUnpinnedLayers so unpinned GEE layers do not stay stuck when switching to DEM/SAR/Orbit/Convert"
   );
 });
 
@@ -1235,21 +1246,28 @@ test("15. [P2-2] GEE UI surfaces, all 8 backend quota tiers, #account-card-gee a
     },
   } as any);
 
-  pushGeeMapLayer(
+  unifiedMapLayerStore.upsertLayer(
+    "manual",
     {
       id: "layer-i18n-1",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
       title: "Sentinel-2 NDVI",
-      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
-      operation: "index",
       bbox: [117.2, 31.8, 117.3, 31.9],
-      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/demo/maps/m1/tiles/{z}/{x}/{y}",
-      visMin: 0,
-      visMax: 1,
-      palette: ["#000000", "#00ff00"],
-      unit: "NDVI",
       pinned: false,
+      style: {
+        visible: true,
+        opacity: 0.9,
+        legend: { min: 0, max: 1, palette: ["#000000", "#00ff00"], unit: "NDVI" },
+      },
+      provenance: { datasetId: "COPERNICUS/S2_SR_HARMONIZED", operation: "index" },
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/demo/maps/m1/tiles/{z}/{x}/{y}",
+        bounds: [117.2, 31.8, 117.3, 31.9],
+      },
     },
-    false
+    { autoZoom: false },
   );
 
   function LocaleSwitchHarness() {
@@ -1275,7 +1293,7 @@ test("15. [P2-2] GEE UI surfaces, all 8 backend quota tiers, #account-card-gee a
           summary={{ ok: true, approval_id: "appr-en", env_ready: true, blocked_reasons: [] }}
           scriptPreview="RESULT = {'ok': 1}"
         />
-        <GeeLayerStackHud />
+        <GisLayerManagerPanel workspaceId="manual" />
         <AccountsSettingsTab />
       </div>
     );
@@ -1299,7 +1317,8 @@ test("15. [P2-2] GEE UI surfaces, all 8 backend quota tiers, #account-card-gee a
   assert.equal(resolveAgentToolDisplayName("gee_cloud_analyze"), "GEE Live Cloud Analysis");
   assert.ok(liveView.getByText("GEE Catalog Search (Official + Community)"));
   assert.ok(liveView.getByText("Approve & Run Cloud Analysis"));
-  assert.ok(liveView.getByText("GEE Cloud Layer Stack (1)"));
+  assert.equal(liveView.getByTestId("gis-layer-manager-count").textContent?.trim(), "1/1");
+  assert.ok(liveView.getByText("GEE Cloud"));
   assert.ok(liveView.getByText(/Partner Research \(Partner\) · 150h \/ month/));
   assert.ok(liveView.getByText(/Cardless free research mode active/));
 
@@ -1326,7 +1345,7 @@ test("15. [P2-2] GEE UI surfaces, all 8 backend quota tiers, #account-card-gee a
     fireEvent.click(liveView.getByTestId("gee-workbench-analyze-btn"));
   });
   await settle(40);
-  const pushedEn = getGeeLayerStoreSnapshot().layers.find((l) => l.id === "art-live-locale");
+  const pushedEn = unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["art-live-locale"];
   assert.equal(pushedEn?.title, "Harmonized Sentinel-2 Surface Reflectance (2025-05~06)");
 
   // Switch live to Japanese (`ja`)
@@ -1338,7 +1357,8 @@ test("15. [P2-2] GEE UI surfaces, all 8 backend quota tiers, #account-card-gee a
   assert.equal(resolveAgentToolDisplayName("gee_cloud_analyze"), "GEE クラウドリアルタイム解析");
   assert.ok(liveView.getByText("GEE 全カタログ検索（公式＋コミュニティ）"));
   assert.ok(liveView.getByText("承認してクラウド解析を実行"));
-  assert.ok(liveView.getByText("GEE クラウド解析レイヤースタック (2)"));
+  assert.equal(liveView.getByTestId("gis-layer-manager-count").textContent?.trim(), "2/2");
+  assert.equal(liveView.getAllByText("GEE クラウド").length, 2);
   assert.ok(liveView.getByText(/パートナー研究枠 \(Partner\) · 月間 150 時間/));
   assert.ok(liveView.getByText(/現在はカード登録不要の無料研究モード/));
   assert.ok(within(geeCard).getByText("設定済み"));
@@ -1454,13 +1474,13 @@ test("16. [P2-NEW-1] GeeScriptConfirmCard resets post-execution scriptDoneResult
   assert.ok(view.getByText("新疆戈壁 NDVI 分析结果"));
   assert.ok(view.getByText(/0\.1222/));
 
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   await act(async () => {
     fireEvent.click(view.getByTestId("gee-push-to-map-btn"));
   });
-  const mapLayers = getGeeLayerStoreSnapshot().layers;
+  const mapLayers = unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds;
   assert.equal(mapLayers.length, 1);
-  assert.equal(mapLayers[0].id, "art-xinjiang");
+  assert.equal(mapLayers[0], "art-xinjiang");
 
   // Part C: Source guard verifying DesktopAgentWorkbench keys GeeScriptConfirmCard by session + run + call + seq
   const workbenchSrc = fs.readFileSync(
@@ -1608,10 +1628,10 @@ test("17. GeeWorkbenchPanel unifies GEE dataset selection, adapts operators, off
   assert.ok(analyzeCall);
   assert.strictEqual(analyzeCall.gee_params.asset_id, "COPERNICUS/S1_GRD");
   assert.strictEqual(analyzeCall.gee_params.operation, "composite");
-  const mounted = getGeeLayerStoreSnapshot().layers;
-  assert.strictEqual(mounted.length, 1);
+  const wsMounted = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+  assert.strictEqual(wsMounted.orderedLayerIds.length, 1);
   assert.strictEqual(
-    mounted[0].tileUrlTemplate,
+    getUnifiedLayerTileUrl(wsMounted.layersById[wsMounted.orderedLayerIds[0]]),
     "https://earthengine.googleapis.com/v1/projects/demo/maps/s1/tiles/{z}/{x}/{y}"
   );
 });
@@ -1770,7 +1790,7 @@ test("19. Slow GEE requests show live elapsed timer after 1s and active 中止 c
     tile_url_template: "https://example.com/{z}/{x}/{y}",
   });
   await settle(40);
-  assert.strictEqual(getGeeLayerStoreSnapshot().layers.length, 0);
+  assert.strictEqual(unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds.length, 0);
   assert.ok(view.getByTestId("gee-workbench-status-note").textContent?.includes("已中止当前 GEE 操作"));
 });
 
@@ -2325,7 +2345,7 @@ test("25. GeeScriptConfirmCard updates provenance strip from resolved download a
 });
 
 test("De-editorized Cloud Analysis Plan card & non-manual Agent workspace swipe enablement", async () => {
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   const cardView = render(
     <GeeScriptConfirmCard
       toolId="gee_script_inspect"
@@ -2397,17 +2417,17 @@ test("De-editorized Cloud Analysis Plan card & non-manual Agent workspace swipe 
     { createdAtEventSeq: 9 }
   );
 
-  const hudView = render(<GeeLayerStackHud workspaceId="agent:sess-swipe" />);
-  assert.ok(hudView.getByTestId("gee-swipe-divider"));
-  assert.equal(getGeeLayerStoreSnapshot("agent:sess-swipe").swipe.enabled, true);
-  assert.equal(getGeeLayerStoreSnapshot("manual").layers.length, 0);
-  assert.equal(getGeeLayerStoreSnapshot("manual").swipe.enabled, false);
+  const hudView = render(<MapSwipeCompareHud workspaceId="agent:sess-swipe" />);
+  assert.ok(hudView.getByTestId("map-swipe-divider"));
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-swipe").swipe.active, true);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds.length, 0);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").swipe.active, false);
   hudView.unmount();
 });
 
 
 test("P1-1: GeeScriptConfirmCard binds approval + dual-swipe push to originating seq/session and rolls back on truncate", async () => {
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   const calls: Array<Record<string, any>> = [];
   setGeeQueryInvokerForTest(async (req) => {
     calls.push(req);
@@ -2481,20 +2501,24 @@ test("P1-1: GeeScriptConfirmCard binds approval + dual-swipe push to originating
   await act(async () => {
     fireEvent.click(view.getByTestId("gee-push-swipe-btn"));
   });
-  const snapshot = getGeeLayerStoreSnapshot("agent:sess-rollback");
-  assert.equal(snapshot.layers.length, 2);
-  assert.ok(snapshot.layers.every((layer) => layer.createdAtEventSeq === 12));
-  assert.equal(snapshot.swipe.enabled, true);
+  const snapshot = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-rollback");
+  assert.equal(snapshot.orderedLayerIds.length, 2);
+  assert.ok(
+    snapshot.orderedLayerIds.every(
+      (id) => snapshot.layersById[id]?.provenance.agentTurnSeq === 12,
+    ),
+  );
+  assert.equal(snapshot.swipe.active, true);
 
-  const removed = truncateWorkspaceGeeLayersFromSeq("agent:sess-rollback", 12);
+  const removed = unifiedMapLayerStore.truncateWorkspaceFromSeq("agent:sess-rollback", 12);
   assert.equal(removed.length, 2);
-  const after = getGeeLayerStoreSnapshot("agent:sess-rollback");
-  assert.equal(after.layers.length, 0);
-  assert.equal(after.swipe.enabled, false);
+  const after = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-rollback");
+  assert.equal(after.orderedLayerIds.length, 0);
+  assert.equal(after.swipe.active, false);
 });
 
 test("P1-1: quota confirmation download posts session id and originating event seq", async () => {
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   const calls: Array<Record<string, any>> = [];
   setGeeQueryInvokerForTest(async (req) => {
     calls.push(req);
@@ -2582,27 +2606,38 @@ test("P2-S4: GeeLayerStackHud dynamic restyle updates store & validates range, p
     return { ok: true };
   });
 
-  pushGeeMapLayer(
+  unifiedMapLayerStore.upsertLayer(
+    "agent:sess-p2s4",
     {
       id: "art-restyle-1",
-      artifactId: "art-restyle-1",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
       title: "Hefei NDVI 2024",
-      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
-      operation: "index",
       bbox: [117.18, 31.78, 117.32, 31.90],
-      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/orig/tiles/{z}/{x}/{y}",
-      visMin: -0.2,
-      visMax: 0.8,
-      palette: ["#d73027", "#1a9850"],
-      unit: "NDVI",
+      style: {
+        visible: true,
+        opacity: 0.9,
+        stretchVmin: -0.2,
+        stretchVmax: 0.8,
+        legend: { min: -0.2, max: 0.8, palette: ["#d73027", "#1a9850"], unit: "NDVI" },
+      },
+      provenance: {
+        artifactId: "art-restyle-1",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index",
+      },
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/orig/tiles/{z}/{x}/{y}",
+        bounds: [117.18, 31.78, 117.32, 31.90],
+      },
     },
-    false,
-    "agent:sess-p2s4"
+    { autoZoom: false },
   );
 
   let probeToggled = 0;
   const view = render(
-    <GeeLayerStackHud
+    <GisLayerManagerPanel
       workspaceId="agent:sess-p2s4"
       probeModeActive={false}
       onToggleProbeMode={() => {
@@ -2611,26 +2646,27 @@ test("P2-S4: GeeLayerStackHud dynamic restyle updates store & validates range, p
     />
   );
 
-  fireEvent.click(view.getByTestId("gee-toggle-probe-btn"));
+  fireEvent.click(view.getByTestId("gis-layer-probe-toggle"));
   assert.equal(probeToggled, 1);
 
-  fireEvent.click(view.getByTestId("gee-restyle-toggle-art-restyle-1"));
-  assert.ok(view.getByTestId("gee-restyle-panel-art-restyle-1"));
+  fireEvent.click(view.getByTestId("gis-layer-title-art-restyle-1"));
+  fireEvent.click(view.getByTestId("layer-restyle-toggle-art-restyle-1"));
+  assert.ok(view.getByTestId("layer-restyle-panel-art-restyle-1"));
 
   // Invalid range must show alert and skip backend call
-  fireEvent.change(view.getByTestId("gee-restyle-min-art-restyle-1"), { target: { value: "0.9" } });
-  fireEvent.change(view.getByTestId("gee-restyle-max-art-restyle-1"), { target: { value: "0.5" } });
+  fireEvent.change(view.getByTestId("layer-restyle-min-art-restyle-1"), { target: { value: "0.9" } });
+  fireEvent.change(view.getByTestId("layer-restyle-max-art-restyle-1"), { target: { value: "0.5" } });
   await act(async () => {
-    fireEvent.click(view.getByTestId("gee-restyle-apply-art-restyle-1"));
+    fireEvent.click(view.getByTestId("layer-restyle-apply-art-restyle-1"));
   });
   assert.equal(calls.length, 0);
   assert.ok(view.getByRole("alert"));
 
   // Valid range + Viridis preset calls gee_restyle_layer with session_id and updates store
-  fireEvent.change(view.getByTestId("gee-restyle-min-art-restyle-1"), { target: { value: "0.0" } });
-  fireEvent.change(view.getByTestId("gee-restyle-max-art-restyle-1"), { target: { value: "0.85" } });
+  fireEvent.change(view.getByTestId("layer-restyle-min-art-restyle-1"), { target: { value: "0.0" } });
+  fireEvent.change(view.getByTestId("layer-restyle-max-art-restyle-1"), { target: { value: "0.85" } });
   await act(async () => {
-    fireEvent.click(view.getByTestId("gee-restyle-palette-viridis"));
+    fireEvent.click(view.getByTestId("layer-restyle-preset-viridis"));
   });
   await settle(40);
   const restyleCall = calls.find((c) => c.dataset === "gee_restyle_layer");
@@ -2639,14 +2675,15 @@ test("P2-S4: GeeLayerStackHud dynamic restyle updates store & validates range, p
   assert.equal(restyleCall.gee_params.artifact_id, "art-restyle-1");
   assert.equal(restyleCall.gee_params.vis_min, 0);
   assert.equal(restyleCall.gee_params.vis_max, 0.85);
-  const updated = getGeeLayerStoreSnapshot("agent:sess-p2s4").layers[0];
+  const updated = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-p2s4").layersById["art-restyle-1"];
+  assert.ok(updated);
   assert.equal(
-    updated.tileUrlTemplate,
+    getUnifiedLayerTileUrl(updated),
     "https://earthengine.googleapis.com/v1/projects/p/maps/new-viridis/tiles/{z}/{x}/{y}"
   );
-  assert.equal(updated.visMin, 0);
-  assert.equal(updated.visMax, 0.85);
-  assert.deepEqual(updated.palette, ["#440154", "#31688e", "#35b779", "#fde725"]);
+  assert.equal(updated.style.stretchVmin, 0);
+  assert.equal(updated.style.stretchVmax, 0.85);
+  assert.deepEqual(updated.style.legend?.palette, ["#440154", "#31688e", "#35b779", "#fde725"]);
 });
 
 test("P2-S4: GeeScriptConfirmCard renders healing log and EECU badge", async () => {
@@ -2717,58 +2754,82 @@ test("P1-1/P2-2: RGB composite restyle omits paletteColors and stale restyle com
     };
   });
 
-  pushGeeMapLayer(
+  unifiedMapLayerStore.upsertLayer(
+    "agent:sess-rgb",
     {
       id: "rgb-layer-a",
-      artifactId: "rgb-layer-a",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
       title: "S2 True Color RGB",
-      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
-      operation: "composite",
       bbox: [117.1, 31.7, 117.3, 31.9],
-      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-old/tiles/{z}/{x}/{y}",
-      visMin: 0,
-      visMax: 3000,
-      palette: [],
-      unit: "DN",
+      style: {
+        visible: true,
+        opacity: 0.9,
+        stretchVmin: 0,
+        stretchVmax: 3000,
+        legend: { min: 0, max: 3000, unit: "DN" },
+      },
+      provenance: {
+        artifactId: "rgb-layer-a",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "composite",
+      },
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-old/tiles/{z}/{x}/{y}",
+        bounds: [117.1, 31.7, 117.3, 31.9],
+      },
     },
-    false,
-    "agent:sess-rgb"
+    { autoZoom: false },
   );
-  pushGeeMapLayer(
+  unifiedMapLayerStore.upsertLayer(
+    "agent:sess-rgb",
     {
       id: "ndvi-layer-b",
-      artifactId: "ndvi-layer-b",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
       title: "Hefei NDVI",
-      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
-      operation: "index",
       bbox: [117.1, 31.7, 117.3, 31.9],
-      tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/ndvi-old/tiles/{z}/{x}/{y}",
-      visMin: -0.2,
-      visMax: 0.8,
-      palette: ["#d73027", "#1a9850"],
-      unit: "NDVI",
+      style: {
+        visible: true,
+        opacity: 0.9,
+        stretchVmin: -0.2,
+        stretchVmax: 0.8,
+        legend: { min: -0.2, max: 0.8, palette: ["#d73027", "#1a9850"], unit: "NDVI" },
+      },
+      provenance: {
+        artifactId: "ndvi-layer-b",
+        datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+        operation: "index",
+      },
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://earthengine.googleapis.com/v1/projects/p/maps/ndvi-old/tiles/{z}/{x}/{y}",
+        bounds: [117.1, 31.7, 117.3, 31.9],
+      },
     },
-    false,
-    "agent:sess-rgb"
+    { autoZoom: false },
   );
 
-  const view = render(<GeeLayerStackHud workspaceId="agent:sess-rgb" />);
+  const view = render(<GisLayerManagerPanel workspaceId="agent:sess-rgb" />);
 
   // RGB composite must NOT render single-band palette presets or send `palette`
-  fireEvent.click(view.getByTestId("gee-restyle-toggle-rgb-layer-a"));
-  assert.equal(view.queryByTestId("gee-restyle-palette-viridis"), null);
-  fireEvent.change(view.getByTestId("gee-restyle-min-rgb-layer-a"), { target: { value: "100" } });
-  fireEvent.change(view.getByTestId("gee-restyle-max-rgb-layer-a"), { target: { value: "3500" } });
-  fireEvent.click(view.getByTestId("gee-restyle-apply-rgb-layer-a"));
+  fireEvent.click(view.getByTestId("gis-layer-title-rgb-layer-a"));
+  fireEvent.click(view.getByTestId("layer-restyle-toggle-rgb-layer-a"));
+  assert.equal(view.queryByTestId("layer-restyle-preset-viridis"), null);
+  fireEvent.change(view.getByTestId("layer-restyle-min-rgb-layer-a"), { target: { value: "100" } });
+  fireEvent.change(view.getByTestId("layer-restyle-max-rgb-layer-a"), { target: { value: "3500" } });
+  fireEvent.click(view.getByTestId("layer-restyle-apply-rgb-layer-a"));
   await settle(20);
   const callA = calls.find((c) => c.gee_params?.artifact_id === "rgb-layer-a");
   assert.ok(callA, "RGB restyle request must be sent");
   assert.equal(callA.gee_params.palette, undefined, "RGB composite must NOT send paletteColors");
 
   // Switch to Layer B while Layer A request is still in flight
-  fireEvent.click(view.getByTestId("gee-restyle-toggle-ndvi-layer-b"));
+  fireEvent.click(view.getByTestId("gis-layer-title-ndvi-layer-b"));
+  fireEvent.click(view.getByTestId("layer-restyle-toggle-ndvi-layer-b"));
   assert.equal(
-    (view.getByTestId("gee-restyle-min-ndvi-layer-b") as HTMLInputElement).value,
+    (view.getByTestId("layer-restyle-min-ndvi-layer-b") as HTMLInputElement).value,
     "-0.20"
   );
 
@@ -2787,13 +2848,14 @@ test("P1-1/P2-2: RGB composite restyle omits paletteColors and stale restyle com
   });
   await settle(20);
   assert.equal(
-    (view.getByTestId("gee-restyle-min-ndvi-layer-b") as HTMLInputElement).value,
+    (view.getByTestId("layer-restyle-min-ndvi-layer-b") as HTMLInputElement).value,
     "-0.20",
     "late Layer A response must not overwrite Layer B drawer inputs"
   );
-  const updatedA = getGeeLayerStoreSnapshot("agent:sess-rgb").layers.find((l) => l.id === "rgb-layer-a");
+  const updatedA = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-rgb").layersById["rgb-layer-a"];
+  assert.ok(updatedA);
   assert.equal(
-    updatedA?.tileUrlTemplate,
+    getUnifiedLayerTileUrl(updatedA),
     "https://earthengine.googleapis.com/v1/projects/p/maps/rgb-late/tiles/{z}/{x}/{y}"
   );
 });
@@ -2821,13 +2883,17 @@ test("GeeLayerStackHud excludes change-detection before/after period layers from
   pushGeeArtifactToMap(diffRecord, "swipe", ws, { autoZoom: false });
   pushGeeArtifactToMap(diffRecord, "single", ws, { autoZoom: false });
 
-  const view = render(<GeeLayerStackHud workspaceId={ws} />);
+  const view = render(<GisLayerManagerPanel workspaceId={ws} />);
   await settle(20);
   // Period layers share the diff artifact ID and must not expose artifact-level restyling.
-  assert.equal(view.queryByTestId("gee-restyle-toggle-chg-art-1-before"), null);
-  assert.equal(view.queryByTestId("gee-restyle-toggle-chg-art-1-after"), null);
+  assert.equal(view.queryByTestId("layer-restyle-toggle-chg-art-1-before"), null);
+  assert.equal(view.queryByTestId("layer-restyle-toggle-chg-art-1-after"), null);
   // Primary diff/composite layer retains artifact-level restyling.
-  assert.ok(view.getByTestId("gee-restyle-toggle-chg-art-1"));
+  const primaryRow = view.getByTestId("gis-layer-row-chg-art-1");
+  const primaryToggle = primaryRow.querySelector("button[aria-expanded]");
+  assert.ok(primaryToggle);
+  fireEvent.click(primaryToggle);
+  assert.ok(view.getByTestId("layer-restyle-toggle-chg-art-1"));
 });
 
 test("GeeWorkbenchPanel surfaces retry action on GEE_OAUTH_TOKEN_EXCHANGE_REQUEST_FAILED and invokes retry", async () => {

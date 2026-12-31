@@ -73,10 +73,10 @@ test("P1-1: cards receive originating event seq/sessionId and bind push-to-map r
   const vector = readUi("components/desktop/GeoVectorArtifactCard.tsx");
   assert.ok(vector.includes("createdAtEventSeq: eventSeq"), "vector card push must bind createdAtEventSeq");
   const vectorClient = readUi("lib/geoVectorClient.ts");
-  assert.ok(vectorClient.includes("createdAtEventSeq: options?.createdAtEventSeq"));
+  assert.ok(vectorClient.includes("agentTurnSeq: options.createdAtEventSeq"));
 });
 
-test("P1-3: fixture edit-resend truncates cloud layers and session delete resets mapLayerStore bucket", () => {
+test("P1-3: fixture edit-resend truncates cloud layers and session delete resets unifiedMapLayerStore bucket", () => {
   const agent = readUi("components/desktop/DesktopAgentWorkbench.tsx");
   const editStart = agent.indexOf("const handleEditResendTurn = async");
   const revertStart = agent.indexOf("const handleConfirmRevertAndEdit = async");
@@ -86,7 +86,7 @@ test("P1-3: fixture edit-resend truncates cloud layers and session delete resets
   assert.ok(fixtureIdx >= 0, "fixture branch must exist");
   const fixtureBranch = editBody.slice(fixtureIdx, editBody.indexOf("if (!activeSessionId || !bridge?.agent)"));
   assert.ok(
-    fixtureBranch.includes("truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq)"),
+    fixtureBranch.includes("unifiedMapLayerStore.truncateWorkspaceFromSeq(agentMapWorkspaceId, beforeSeq)"),
     "fixture edit-resend must roll back cloud layers from the edited turn seq",
   );
 
@@ -128,12 +128,8 @@ test("P1-3: fixture edit-resend truncates cloud layers and session delete resets
   assert.ok(deletedIdx > 0, "history page onSessionDeleted handler must exist");
   const deletedBlock = desktop.slice(deletedIdx, deletedIdx + 900);
   assert.ok(
-    deletedBlock.includes("resetWorkspaceLayers(`agent:${deletedId}`)"),
-    "onSessionDeleted must resetWorkspaceLayers(agent:<deletedId>)",
-  );
-  assert.ok(
-    deletedBlock.includes("resetWorkspaceGeeLayers(`agent:${deletedId}`)"),
-    "onSessionDeleted must also clear cloud layers for the deleted session",
+    deletedBlock.includes("unifiedMapLayerStore.resetWorkspace(`agent:${deletedId}`)"),
+    "onSessionDeleted must resetWorkspace(agent:<deletedId>)",
   );
   assert.ok(
     deletedBlock.includes("dropAgentSessionWorkspaceCache(deletedId)"),

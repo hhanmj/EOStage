@@ -18,11 +18,8 @@ import type {
   OpenScienceSearchResponse,
   OwidMaterializedResult,
 } from "../../lib/openScienceBridge";
-import {
-  getMapLayerRegistrySnapshot,
-  removeLayer,
-  selectRegistryOrderedLayers,
-} from "../../lib/mapLayers/mapLayerRegistry";
+import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
+import { UNIFIED_ANCHOR_VECTOR_TOP } from "../../lib/mapLayers/unifiedTypes";
 
 function makeSource(resourceId: string, name: string, family = "dem"): SourceDescriptor {
   return {
@@ -1291,19 +1288,21 @@ test("OpenScienceDiscoveryPanel Phase 2 supports CKAN/OWID/ArcGIS/Curated pills,
     const truncBadge = view.getByTestId("open-science-arcgis-truncated-arcgis:ntad_bridges");
     assert.ok(truncBadge);
 
-    // Verify MapLayerRegistry registered the layer with vector_top anchor slot
-    const layers = selectRegistryOrderedLayers(getMapLayerRegistrySnapshot(), "manual");
-    const overlaid = layers.find((l) => l.id.startsWith("os-arcgis:ntad_bridges:"));
-    assert.ok(overlaid, "expected ArcGIS NTAD layer registered in MapLayerRegistry");
+    // Verify unifiedMapLayerStore registered the layer with origin: open_science and vector_top anchor
+    const ws = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+    const overlaid = ws.orderedLayerIds
+      .map((id) => ws.layersById[id])
+      .find((l) => l?.id.startsWith("os-arcgis:ntad_bridges:"));
+    assert.ok(overlaid, "expected ArcGIS NTAD layer registered in unifiedMapLayerStore");
     registeredLayerIds.push(overlaid.id);
-    assert.equal(overlaid.sourceKind, "catalog_overlay");
-    assert.equal(overlaid.renderKind, "vector_geojson");
-    assert.equal(overlaid.anchorSlot, "vector_top");
-    assert.equal(overlaid.style.vectorStrokeColor, "#f59e0b");
+    assert.equal(overlaid.origin, "open_science");
+    assert.equal(overlaid.renderKind, "geojson_vector");
+    assert.equal(overlaid.zSlot, UNIFIED_ANCHOR_VECTOR_TOP);
+    assert.equal(overlaid.style.strokeColor, "#f59e0b");
     assert.equal(overlaid.metadata?.truncated, true);
   } finally {
     for (const id of registeredLayerIds) {
-      removeLayer("manual", id);
+      unifiedMapLayerStore.removeLayer("manual", id);
     }
   }
 });
@@ -1424,21 +1423,23 @@ test("DataSourceCatalogModal forwards isolated Agent AOI and agent:<sessionId> m
     const arcgisReq = (arcgisCall.args as { request: Record<string, unknown> }).request;
     assert.deepEqual(arcgisReq.bbox, [-118.5, 33.9, -118.1, 34.2]);
 
-    const snapshot = getMapLayerRegistrySnapshot();
-    const agentLayers = selectRegistryOrderedLayers(snapshot, agentWorkspaceId);
-    const manualLayers = selectRegistryOrderedLayers(snapshot, "manual");
-    const overlaid = agentLayers.find((l) => l.id.startsWith("os-arcgis:ntad_railways:"));
+    const agentWs = unifiedMapLayerStore.getWorkspaceSnapshot(agentWorkspaceId);
+    const manualWs = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+    const overlaid = agentWs.orderedLayerIds
+      .map((id) => agentWs.layersById[id])
+      .find((l) => l?.id.startsWith("os-arcgis:ntad_railways:"));
     assert.ok(overlaid, "expected layer registered in isolated agent:<sessionId> map workspace");
     registeredLayerIds.push(overlaid.id);
-    assert.equal(overlaid.anchorSlot, "vector_top");
+    assert.equal(overlaid.origin, "open_science");
+    assert.equal(overlaid.zSlot, UNIFIED_ANCHOR_VECTOR_TOP);
     assert.equal(
-      manualLayers.some((l) => l.id.startsWith("os-arcgis:ntad_railways:")),
+      manualWs.orderedLayerIds.some((id) => id.startsWith("os-arcgis:ntad_railways:")),
       false,
       "manual map workspace must remain untouched when opened from an isolated Agent session",
     );
   } finally {
     for (const id of registeredLayerIds) {
-      removeLayer(agentWorkspaceId, id);
+      unifiedMapLayerStore.removeLayer(agentWorkspaceId, id);
     }
   }
 });
@@ -1652,14 +1653,15 @@ test("DataSourceCatalogModal forwards bound project workspaceId to ArcGIS overla
       boundProjectWorkspaceId,
     );
 
-    const snapshot = getMapLayerRegistrySnapshot();
-    const agentLayers = selectRegistryOrderedLayers(snapshot, agentMapWorkspaceId);
-    const overlaid = agentLayers.find((l) => l.id.startsWith("os-arcgis:ntad_bridges:"));
+    const agentWs = unifiedMapLayerStore.getWorkspaceSnapshot(agentMapWorkspaceId);
+    const overlaid = agentWs.orderedLayerIds
+      .map((id) => agentWs.layersById[id])
+      .find((l) => l?.id.startsWith("os-arcgis:ntad_bridges:"));
     assert.ok(overlaid, "expected ArcGIS overlay registered under agent:<sessionId> map workspace");
     registeredLayerIds.push(overlaid.id);
   } finally {
     for (const id of registeredLayerIds) {
-      removeLayer(agentMapWorkspaceId, id);
+      unifiedMapLayerStore.removeLayer(agentMapWorkspaceId, id);
     }
   }
 });

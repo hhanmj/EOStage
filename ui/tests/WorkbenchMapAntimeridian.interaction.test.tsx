@@ -5,7 +5,8 @@ import { cloneElement, createElement } from "react";
 import { act, render, waitFor } from "@testing-library/react";
 import { WorkbenchMap } from "../src/components/WorkbenchMap";
 import { createMapLibreRuntime } from "../src/test-utils/mapLibreRuntime";
-import { resetMapLayerStoreForTest } from "../src/lib/mapLayerStore";
+import { resetUnifiedTestStore as resetMapLayerStoreForTest } from "../src/test-utils/unifiedLayerTestHelper";
+import { computeUnifiedBaseLayerId, computeUnifiedSourceId } from "../src/lib/spatial/unifiedMapLibreRenderer";
 
 type Boundary = ReturnType<typeof createMapLibreRuntime>;
 type RenderedMap = { container: HTMLElement; globe: Boundary; rerender: (ui: ReturnType<typeof createElement>) => Promise<void> };
@@ -23,7 +24,12 @@ async function withProductionMap(
   };
   const view = render(createElement(WorkbenchMap, { ...props, ...loaders }));
   try {
-    await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), suffix));
+    await waitFor(() => {
+      assert.ok(globe.state.map, suffix);
+      if (props.aoiBbox || props.bbox) {
+        assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`), suffix);
+      }
+    });
     await check({
       container: view.container, globe,
       rerender: async ui => {
@@ -64,7 +70,7 @@ function bounds(points: number[][]) {
 }
 
 function previewBounds(view: RenderedMap) {
-  const entry = [...view.globe.sources].find(([id]) => id.startsWith("globe-image-catalog-preview-"));
+  const entry = [...view.globe.sources].find(([id]) => id === computeUnifiedSourceId("transient:catalog-preview"));
   return entry ? bounds(entry[1].coordinates) : null;
 }
 
@@ -72,7 +78,7 @@ function tileEvents(globe: Boundary, url: string) {
   const entry = [...globe.sources].find(([, source]) => source.tiles?.includes(url));
   assert.ok(entry, "preview tile source must mount");
   const [sourceId, source] = entry;
-  assert.ok(globe.layers.has(sourceId));
+  assert.ok(globe.layers.has(sourceId.replace("eostage-uni-src-", "eostage-uni-lyr-")));
   return {
     sourceId, source,
     load: () => globe.emit("sourcedata", { sourceId, isSourceLoaded: true }),
@@ -96,6 +102,7 @@ test("optical tile completion requires a successful image and rejects events fro
   };
   await withProductionMap(suffix, props, async (view, boundary) => {
     const events = () => tileEvents(boundary, props.previewTileLayer.urlTemplate);
+    await waitFor(() => assert.ok(events()));
     const old = events();
     await act(async () => { old.load(); });
     assert.equal(changes.at(-1)?.status, "loading", "Source completion alone is not image evidence");
@@ -292,10 +299,12 @@ test("production Landsat tile Preview waits for real load and ignores stale tile
     assert.equal(lifecycle.at(-1)?.status, "loading");
     const firstLayer = tileEvents(boundary, first.urlTemplate);
     assert.deepEqual(firstLayer.source.bounds, [-123.5, 44, -122, 45.5]);
+    const firstLayerId = firstLayer.sourceId.replace("eostage-uni-src-", "eostage-uni-lyr-");
+    await waitFor(() => assert.ok(boundary.layers.has(firstLayerId)));
     const order = boundary.state.layerOrder;
-    assert.ok(order.includes("globe-scene-fill"));
-    assert.ok(order.indexOf(firstLayer.sourceId) > order.indexOf("globe-scene-fill"));
-    assert.ok(order.indexOf(firstLayer.sourceId) < order.indexOf("globe-aoi-fill"));
+    assert.ok(order.indexOf(firstLayerId) < order.indexOf("eostage-anchor-raster-top"));
+    assert.ok(order.indexOf(firstLayerId) < order.indexOf("eostage-anchor-catalog-footprints"));
+    assert.ok(order.indexOf(firstLayerId) < order.indexOf("eostage-anchor-aoi-top"));
     await act(async () => firstLayer.tileload());
     assert.equal(status(), "ready");
     assert.equal(lifecycle.at(-1)?.status, "ready");
@@ -387,7 +396,7 @@ test("a drawn dateline polygon is canonical while preserving two request windows
 
 test("production WorkbenchMap renders the AOI layer in one New Zealand world copy", async () => {
   await withProductionMap("antimeridian-aoi", nzMapProps({ scenes: [], preview: undefined, previewGeometry: null }), async (view) => {
-    const positions = longitudes(view, "globe-aoi");
+    const positions = longitudes(view, computeUnifiedSourceId("aoi:active"));
     assert.ok(positions.length > 0, "production AOI polygon was not rendered");
     assert.ok(positions.every((value) => value >= 160 && value <= 190));
     assert.match(view.container.textContent ?? "", /跨日期变更线.*2 段/);
@@ -396,7 +405,7 @@ test("production WorkbenchMap renders the AOI layer in one New Zealand world cop
 
 test("production WorkbenchMap renders scene footprint in the AOI world copy", async () => {
   await withProductionMap("antimeridian-scene", nzMapProps({ preview: undefined, previewGeometry: null }), async (view) => {
-    const positions = longitudes(view, "globe-scenes");
+    const positions = longitudes(view, computeUnifiedSourceId("workbench:scene-footprints"));
     assert.ok(positions.length > 0, "production scene footprint was not rendered");
     assert.ok(positions.every((value) => value >= 160 && value <= 190));
   });
@@ -435,8 +444,8 @@ test("production WorkbenchMap keeps realistic decimal New Zealand AOI and scene 
     preview: undefined,
     previewGeometry: null,
   }), async (view, boundary) => {
-    assert.ok(polygons(view, "globe-aoi")[0]);
-    assert.ok(polygons(view, "globe-scenes")[0]);
+    assert.ok(polygons(view, computeUnifiedSourceId("aoi:active"))[0]);
+    assert.ok(polygons(view, computeUnifiedSourceId("workbench:scene-footprints"))[0]);
     const fit = lastFit(boundary);
     assert.ok(fit);
     assert.ok(fit[1][1] - fit[0][1] < 30, "real provider decimals must not trigger a near-global fit");
@@ -481,11 +490,11 @@ test("production WorkbenchMap keeps ordinary China AOI, scene, Preview, and cand
     previewGeometry: hubeiScene.footprint_geojson,
     previewRenderAuthority: undefined,
   }), async (view) => {
-    assert.ok(polygons(view, "globe-aoi")[0]);
-    assert.ok(polygons(view, "globe-scenes")[0]);
+    assert.ok(polygons(view, computeUnifiedSourceId("aoi:active"))[0]);
+    assert.ok(polygons(view, computeUnifiedSourceId("workbench:scene-footprints"))[0]);
     const previewExtent = previewBounds(view);
     assert.deepEqual(previewExtent, [[30, 110], [32, 112]]);
-    assert.deepEqual(bounds(polygons(view, "globe-extra-admin-candidates")[0][0]), [[30, 110], [32, 112]]);
+    assert.deepEqual(bounds(polygons(view, computeUnifiedSourceId("transient:admin-candidates"))[0][0]), [[30, 110], [32, 112]]);
   });
 });
 
@@ -503,8 +512,8 @@ test("Gaode tile protocol corrects the basemap while WGS84 display and authority
     preview: undefined,
     previewGeometry: null,
   }), async (view, boundary) => {
-    const aoiLongitudes = longitudes(view, "globe-aoi");
-    const sceneLongitudes = longitudes(view, "globe-scenes");
+    const aoiLongitudes = longitudes(view, computeUnifiedSourceId("aoi:active"));
+    const sceneLongitudes = longitudes(view, computeUnifiedSourceId("workbench:scene-footprints"));
     // MapLibre corrects Gaode tiles through the protocol, so adding a
     // second GCJ offset to the camera or vectors would misalign them.
     const style = boundary.state.styles.at(-1);
@@ -602,7 +611,7 @@ test("Beijing municipality and Hubei province AOIs admit the same valid scene fo
       previewGeometry: null,
     }), async (view) => {
       assert.ok(
-        polygons(view, "globe-scenes")[0],
+        polygons(view, computeUnifiedSourceId("workbench:scene-footprints"))[0],
         `${value.id} must not suppress a valid SearchBatch footprint`,
       );
     });
@@ -628,11 +637,11 @@ test("production WorkbenchMap renders the real AOI polygon and a distinct contai
     previewGeometry: null,
   }), async (view) => {
     assert.ok(
-      polygons(view, "globe-aoi")[0],
+      polygons(view, computeUnifiedSourceId("aoi:active"))[0],
       "real AOI polygon must remain visible",
     );
-    assert.deepEqual(polygons(view, "globe-aoi"), [irregularHubei.coordinates]);
-    assert.deepEqual(bounds(polygons(view, "globe-extra-dem-envelope")[0][0]), [[28.95, 107.95], [34.05, 116.05]]);
+    assert.deepEqual(polygons(view, computeUnifiedSourceId("aoi:active")), [irregularHubei.coordinates]);
+    assert.deepEqual(bounds(polygons(view, computeUnifiedSourceId("transient:dem-envelope"))[0][0]), [[28.95, 107.95], [34.05, 116.05]]);
     assert.match(view.container.textContent ?? "", /AOI 真实边界/);
     assert.match(view.container.textContent ?? "", /DEM 下载范围/);
   });
@@ -731,7 +740,7 @@ test("production WorkbenchMap still hides a scene with no page authority for a c
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    assert.equal(polygons(view, "globe-scenes").length, 0);
+    assert.equal(polygons(view, computeUnifiedSourceId("workbench:scene-footprints")).length, 0);
   });
 });
 
@@ -794,9 +803,9 @@ test("production WorkbenchMap consumes native exact-180 authority without rotati
     preview: undefined,
     previewGeometry: null,
   }), async (view, boundary) => {
-    const positions = longitudes(view, "globe-aoi");
+    const positions = longitudes(view, computeUnifiedSourceId("aoi:active"));
     assert.ok(positions.every((value) => value >= -90 && value <= 90));
-    assert.deepEqual(bounds(polygons(view, "globe-aoi")[0][0]), [[0, -90], [1, 90]]);
+    assert.deepEqual(bounds(polygons(view, computeUnifiedSourceId("aoi:active"))[0][0]), [[0, -90], [1, 90]]);
     const flight = boundary.state.flies.at(-1);
     assert.ok(Math.abs(flight.center[0]) < 1e-6 && flight.zoom < 2);
   });
@@ -841,7 +850,7 @@ test("production WorkbenchMap uses the native scene copy even when it extends be
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    const positions = longitudes(view, "globe-scenes");
+    const positions = longitudes(view, computeUnifiedSourceId("workbench:scene-footprints"));
     assert.ok(positions.includes(201));
     assert.ok(positions.every((value) => value >= 179 && value <= 201));
   });
@@ -878,9 +887,9 @@ test("production WorkbenchMap renders every disconnected component from native A
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    const copies = polygons(view, "globe-aoi");
+    const copies = polygons(view, computeUnifiedSourceId("aoi:active"));
     assert.equal(copies.length, 2);
-    const positions = longitudes(view, "globe-aoi");
+    const positions = longitudes(view, computeUnifiedSourceId("aoi:active"));
     assert.ok(positions.includes(100));
     assert.ok(positions.includes(120));
   });
@@ -899,7 +908,7 @@ test("production WorkbenchMap hides unsupported exact-180 AOI without native ren
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    assert.equal(polygons(view, "globe-aoi").length, 0);
+    assert.equal(polygons(view, computeUnifiedSourceId("aoi:active")).length, 0);
   });
 });
 
@@ -937,9 +946,9 @@ test("production WorkbenchMap renders native global AOI copies as two visible po
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    const copies = polygons(view, "globe-aoi");
+    const copies = polygons(view, computeUnifiedSourceId("aoi:active"));
     assert.equal(copies.length, 2);
-    const positions = longitudes(view, "globe-aoi");
+    const positions = longitudes(view, computeUnifiedSourceId("aoi:active"));
     assert.ok(positions.includes(-179));
     assert.ok(positions.includes(179));
   });
@@ -993,7 +1002,7 @@ test("production WorkbenchMap renders a full-world scene copy and hides its wide
       render_bbox: { west: 180, south: 0, east: 540, north: 1, crs: "EPSG:4326" },
     },
   }), async (view) => {
-    const positions = longitudes(view, "globe-scenes");
+    const positions = longitudes(view, computeUnifiedSourceId("workbench:scene-footprints"));
     assert.ok(positions.includes(540));
     assert.equal(previewBounds(view), null);
   });
@@ -1061,9 +1070,9 @@ test("production WorkbenchMap renders both exact seam scene copies on a full-wor
       render_bbox: { west: -190, south: -1, east: 190, north: 1, crs: "EPSG:4326" },
     },
   }), async (view) => {
-    const copies = polygons(view, "globe-scenes");
+    const copies = polygons(view, computeUnifiedSourceId("workbench:scene-footprints"));
     assert.equal(copies.length, 2);
-    const positions = longitudes(view, "globe-scenes");
+    const positions = longitudes(view, computeUnifiedSourceId("workbench:scene-footprints"));
     assert.ok(positions.includes(-190));
     assert.ok(positions.includes(190));
     assert.equal(previewBounds(view), null);
@@ -1112,7 +1121,7 @@ test("production WorkbenchMap rejects a reversed full-world scene copy", async (
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    assert.equal(polygons(view, "globe-scenes").length, 0);
+    assert.equal(polygons(view, computeUnifiedSourceId("workbench:scene-footprints")).length, 0);
   });
 });
 
@@ -1243,13 +1252,13 @@ test("production WorkbenchMap keeps a global seam scene on the honest raw fallba
     preview: undefined,
     previewGeometry: null,
   }), async (view, boundary) => {
-    const aoiLongitudes = longitudes(view, "globe-aoi");
+    const aoiLongitudes = longitudes(view, computeUnifiedSourceId("aoi:active"));
     assert.ok(aoiLongitudes.every((value) => value >= -180 && value <= 180));
-    const sceneLongitudes = longitudes(view, "globe-scenes");
+    const sceneLongitudes = longitudes(view, computeUnifiedSourceId("workbench:scene-footprints"));
     assert.ok(sceneLongitudes.includes(-179));
     assert.ok(sceneLongitudes.includes(179));
     assert.ok(sceneLongitudes.every((value) => value >= -180 && value <= 180));
-    assert.deepEqual(bounds(polygons(view, "globe-aoi")[0][0]), [[-90, -180], [90, 180]]);
+    assert.deepEqual(bounds(polygons(view, computeUnifiedSourceId("aoi:active"))[0][0]), [[-90, -180], [90, 180]]);
     assert.deepEqual(lastFit(boundary), [[-90, -180], [90, 180]]);
   });
 });
@@ -1261,7 +1270,7 @@ test("production WorkbenchMap preserves scene click selection after render proje
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    const scene = view.globe.sources.get("globe-scenes").data.features[0];
+    const scene = view.globe.sources.get(computeUnifiedSourceId("workbench:scene-footprints")).data.features[0];
     assert.ok(scene);
     view.globe.state.queryRenderedFeaturesOverride = () => [scene];
     act(() => view.globe.emit("click", { point: { x: 179, y: -40 } }));

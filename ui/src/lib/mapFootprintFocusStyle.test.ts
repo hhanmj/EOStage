@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  MAP_AOI_BOUNDARY_PANE_Z_INDEX,
-  MAP_PREVIEW_PANE_Z_INDEX,
-  MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX,
-} from "./mapLayerOrder.ts";
+  UNIFIED_ANCHOR_AOI_TOP,
+  UNIFIED_ANCHOR_CATALOG_FOOTPRINTS,
+  UNIFIED_ANCHOR_RASTER_TOP,
+} from "./mapLayers/unifiedTypes.ts";
+import { ANCHOR_RANK_MAP } from "./mapLayers/unifiedZOrder.ts";
 
 const css = readFileSync(new URL("../index.css", import.meta.url), "utf8");
 const workbenchMap = readFileSync(
@@ -59,18 +60,34 @@ test("scene focus contract rejects broad focus-outline fixtures", () => {
   }
 });
 
-test("MapLibre AOI layers sit strictly below scene footprints so AOI fill never covers scene highlights", () => {
+test("MapLibre 9-anchor stack places hollow AOI strictly below search footprints and reserves AOI_TOP for edit handles", () => {
   const globeMap = readFileSync(
     new URL("../components/WorkbenchGlobeMap.tsx", import.meta.url),
     "utf8",
   );
-  assert.ok(
-    MAP_AOI_BOUNDARY_PANE_Z_INDEX > MAP_PREVIEW_PANE_Z_INDEX,
-    "AOI outline stays visible above base preview panes",
+  const renderer = readFileSync(
+    new URL("./spatial/unifiedMapLibreRenderer.ts", import.meta.url),
+    "utf8",
   );
   assert.ok(
-    MAP_AOI_BOUNDARY_PANE_Z_INDEX < MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX,
-    `expected aoi-boundary-pane (${MAP_AOI_BOUNDARY_PANE_Z_INDEX}) < gis-scene-footprints (${MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX})`,
+    ANCHOR_RANK_MAP[UNIFIED_ANCHOR_RASTER_TOP] <
+      ANCHOR_RANK_MAP[UNIFIED_ANCHOR_CATALOG_FOOTPRINTS],
+    "search footprints sit above analytical rasters",
+  );
+  assert.ok(
+    ANCHOR_RANK_MAP[UNIFIED_ANCHOR_CATALOG_FOOTPRINTS] <
+      ANCHOR_RANK_MAP[UNIFIED_ANCHOR_AOI_TOP],
+    "AOI edit handle anchor sits above footprints",
+  );
+  assert.match(
+    renderer,
+    /passiveAoiEntries\.push\(entry\)/,
+    "hollow passive AOI layers must be routed below search footprints in syncStackOrder",
+  );
+  assert.match(
+    renderer,
+    /const passiveAoiBeforeId = firstFootprintLayerId \?\? catalogBeforeId;/,
+    "ensureUnifiedAoiOnTop must keep hollow AOI strictly below scene footprints",
   );
   // WorkbenchMap delegates both 2D and 3D rendering to WorkbenchGlobeMap.
   assert.match(workbenchMap, /<WorkbenchGlobeMap\b/);

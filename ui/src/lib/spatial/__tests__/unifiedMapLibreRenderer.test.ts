@@ -421,16 +421,16 @@ describe("UnifiedMapLibreRenderer", () => {
     assert.ok(idx(ANCHOR_RASTER_TOP) < idx(ANCHOR_SWIPE_CLIP));
     assert.ok(idx(ANCHOR_SWIPE_CLIP) < idx(baseId("place-labels")));
     assert.ok(idx(baseId("place-labels")) < idx(ANCHOR_PLACE_LABELS));
-    assert.ok(idx(ANCHOR_PLACE_LABELS) < idx(`${baseId("scene-fp-1")}-line`));
+    assert.ok(idx(ANCHOR_PLACE_LABELS) < idx(`${baseId("primary-aoi")}-aoi-fill`));
+    assert.ok(idx(`${baseId("primary-aoi")}-aoi-fill`) < idx(`${baseId("primary-aoi")}-aoi-casing`));
+    assert.ok(idx(`${baseId("primary-aoi")}-aoi-casing`) < idx(`${baseId("primary-aoi")}-aoi-outline`));
+    assert.ok(idx(`${baseId("primary-aoi")}-aoi-outline`) < idx(`${baseId("scene-fp-1")}-line`));
     assert.ok(idx(`${baseId("scene-fp-1")}-line`) < idx(ANCHOR_CATALOG_FOOTPRINTS));
     assert.ok(idx(ANCHOR_CATALOG_FOOTPRINTS) < idx(`${baseId("local-vec")}-line`));
     assert.ok(idx(`${baseId("local-vec")}-line`) < idx(`${baseId("open-pmtiles")}-line`));
     assert.ok(idx(`${baseId("open-pmtiles")}-line`) < idx(ANCHOR_VECTOR_TOP));
     assert.ok(idx(ANCHOR_VECTOR_TOP) < idx(ANCHOR_DECK_TOP));
-    assert.ok(idx(ANCHOR_DECK_TOP) < idx(`${baseId("primary-aoi")}-aoi-fill`));
-    assert.ok(idx(`${baseId("primary-aoi")}-aoi-fill`) < idx(`${baseId("primary-aoi")}-aoi-casing`));
-    assert.ok(idx(`${baseId("primary-aoi")}-aoi-casing`) < idx(`${baseId("primary-aoi")}-aoi-outline`));
-    assert.ok(idx(`${baseId("primary-aoi")}-aoi-outline`) < idx(ANCHOR_AOI_TOP));
+    assert.ok(idx(ANCHOR_DECK_TOP) < idx(ANCHOR_AOI_TOP));
 
     // Hollow AOI invariance: fill-opacity MUST stay 0 despite caller requesting 0.85!
     assert.equal(map.paintProp(`${baseId("primary-aoi")}-aoi-fill`, "fill-opacity"), 0);
@@ -459,8 +459,9 @@ describe("UnifiedMapLibreRenderer", () => {
     map.moveLayer(`${baseId("primary-aoi")}-aoi-outline`, ANCHOR_BASEMAP);
     ensureUnifiedAoiOnTop(map);
     assert.equal(map.paintProp(`${baseId("primary-aoi")}-aoi-fill`, "fill-opacity"), 0);
-    assert.ok(idx(ANCHOR_DECK_TOP) < idx(`${baseId("primary-aoi")}-aoi-outline`));
-    assert.ok(idx(`${baseId("primary-aoi")}-aoi-outline`) < idx(ANCHOR_AOI_TOP));
+    assert.ok(idx(ANCHOR_PLACE_LABELS) < idx(`${baseId("primary-aoi")}-aoi-outline`));
+    assert.ok(idx(`${baseId("primary-aoi")}-aoi-outline`) < idx(`${baseId("scene-fp-1")}-line`));
+    assert.ok(idx(`${baseId("scene-fp-1")}-line`) < idx(ANCHOR_CATALOG_FOOTPRINTS));
   });
 
   it("handles 2D <-> 3D projection toggles and style.load re-hydration via forceFullSync", () => {
@@ -1158,13 +1159,227 @@ describe("UnifiedMapLibreRenderer", () => {
 
     const src = map.getSource(computeUnifiedSourceId("fp-unified")) as { promoteId?: string };
     assert.equal(src.promoteId, "sceneId");
-    const lineSpec = map.layerSpec(`${computeUnifiedBaseLayerId("fp-unified")}-line`);
+    const base = computeUnifiedBaseLayerId("fp-unified");
+    const hoverHaloSpec = map.layerSpec(`${base}-hover-halo`);
+    assert.ok(hoverHaloSpec, "dedicated 7px hover halo layer must be mounted");
+    const hoverHaloPaint = hoverHaloSpec?.paint as Record<string, unknown>;
+    assert.equal(hoverHaloPaint["line-color"], "#fde047");
+    assert.equal(hoverHaloPaint["line-width"], 7);
+    assert.ok(JSON.stringify(hoverHaloPaint["line-opacity"]).includes("feature-state"));
+    assert.ok(JSON.stringify(hoverHaloPaint["line-opacity"]).includes("hover"));
+
+    const dashedSpec = map.layerSpec(`${base}-line-dashed`);
+    assert.ok(dashedSpec, "continental pass dashed layer must be mounted");
+    assert.deepEqual((dashedSpec?.paint as Record<string, unknown>)["line-dasharray"], [5, 4]);
+    assert.ok(JSON.stringify(dashedSpec?.filter).includes("isContinentalPass"));
+
+    const lineSpec = map.layerSpec(`${base}-line`);
     const paint = lineSpec?.paint as Record<string, unknown>;
     assert.ok(Array.isArray(paint["line-color"]));
     assert.ok(Array.isArray(paint["line-width"]));
     assert.ok(Array.isArray(paint["line-opacity"]));
     assert.ok(JSON.stringify(paint["line-width"]).includes("feature-state"));
-    assert.ok(JSON.stringify(paint["line-color"]).includes("selected"));
-    assert.ok(JSON.stringify(paint["line-color"]).includes("hover"));
+    assert.ok(JSON.stringify(paint["line-width"]).includes("selected"));
+    assert.ok(JSON.stringify(paint["line-width"]).includes("hover"));
+    assert.ok(
+      !JSON.stringify(paint["line-color"]).includes("hover"),
+      "orbit direction color stays visible inside the 7px hover halo",
+    );
+
+    // Layer opacity = 0 must scale hover-halo and dashed stroke opacity expressions to 0.
+    store.setLayerOpacity("manual", "fp-unified", 0);
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    const zeroHaloOp = JSON.stringify(map.paintProp(`${base}-hover-halo`, "line-opacity"));
+    assert.ok(zeroHaloOp.includes(",0,0]") || zeroHaloOp.endsWith(",0]"), `expected 0 hover halo opacity, got ${zeroHaloOp}`);
+    const zeroDashedOp = JSON.stringify(map.paintProp(`${base}-line-dashed`, "line-opacity"));
+    assert.ok(zeroDashedOp.includes(",0,0]") || zeroDashedOp.endsWith(",0]"), `expected 0 dashed opacity, got ${zeroDashedOp}`);
+  });
+
+  it("P1-D: single-field casingOpacity updates re-render cleanly via cache key and source signature", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "cased-vec",
+      origin: "local_file",
+      renderKind: "geojson_vector",
+      title: "Cased Vector",
+      metadata: { casingColor: "#000000", casingWidth: 4, casingOpacity: 0.9 },
+      payload: {
+        renderKind: "geojson_vector",
+        data: { type: "FeatureCollection", features: [] },
+      },
+    });
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer();
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    const casingId = `${computeUnifiedBaseLayerId("cased-vec")}-casing`;
+    assert.equal(map.paintProp(casingId, "line-opacity"), 0.9);
+
+    store.updateLayerMeta("manual", "cased-vec", {
+      metadata: { casingColor: "#000000", casingWidth: 4, casingOpacity: 0.25 },
+    });
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    assert.equal(map.paintProp(casingId, "line-opacity"), 0.25);
+  });
+
+  it("P2-A: cleanupPartialMount removes casing, hover-halo, and line-dashed layers", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer();
+    const base = computeUnifiedBaseLayerId("partial-fp");
+    const srcId = computeUnifiedSourceId("partial-fp");
+    map.addSource(srcId, { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+    map.addLayer({ id: `${base}-casing`, type: "line", source: srcId });
+    map.addLayer({ id: `${base}-hover-halo`, type: "line", source: srcId });
+    map.addLayer({ id: `${base}-line-dashed`, type: "line", source: srcId });
+
+    // Trigger fault isolation by passing a throwing layer on mount via proxy.
+    let threw = false;
+    const faultyMap = Object.create(map) as MockMapLibre;
+    faultyMap.addLayer = (spec: Record<string, unknown>, beforeId?: string) => {
+      if (String(spec.id).endsWith("-point") && !threw) {
+        threw = true;
+        throw new Error("simulated mount fault");
+      }
+      map.addLayer(spec, beforeId);
+    };
+    store.upsertLayer("manual", {
+      id: "partial-fp",
+      origin: "search_footprint",
+      renderKind: "geojson_vector",
+      title: "Partial",
+      payload: {
+        renderKind: "geojson_vector",
+        data: { type: "FeatureCollection", features: [] },
+      },
+    });
+    renderer.reconcile(faultyMap, store.getWorkspaceSnapshot("manual"));
+    assert.equal(map.getLayer(`${base}-casing`), undefined);
+    assert.equal(map.getLayer(`${base}-hover-halo`), undefined);
+    assert.equal(map.getLayer(`${base}-line-dashed`), undefined);
+    assert.equal(map.getSource(srcId), undefined);
+  });
+
+  it("PR328 P2-2: mounts distinct data-driven InSAR marker styles and reference label symbol layer and cleans them up", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "transient:insar-markers",
+      origin: "insar_product",
+      renderKind: "geojson_vector",
+      groupId: "vectors_top",
+      zSlot: "eostage-anchor-vector-top",
+      title: "insar-markers",
+      metadata: {
+        panelHidden: true,
+        derivedByWorkbenchMap: true,
+        ephemeral: true,
+        pointStyles: [
+          { kind: "insar_reference", color: "#d97706", radius: 6, strokeColor: "#ffffff", strokeWidth: 2 },
+          { kind: "insar_pixel", color: "#0f172a", radius: 5, strokeColor: "#ffffff", strokeWidth: 2 },
+          { color: "#0f172a", radius: 5, strokeColor: "#ffffff", strokeWidth: 2 },
+        ],
+        labelStyle: {
+          field: "label",
+          color: "#d97706",
+          haloColor: "#ffffff",
+          kinds: ["insar_reference"],
+          size: 12,
+          offset: [0, -1.4],
+        },
+      },
+      payload: {
+        renderKind: "geojson_vector",
+        data: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: { kind: "insar_reference", label: "Ref ★" },
+              geometry: { type: "Point", coordinates: [110.5, 30.5] },
+            },
+            {
+              type: "Feature",
+              properties: { kind: "insar_pixel", label: "Px" },
+              geometry: { type: "Point", coordinates: [110.6, 30.6] },
+            },
+          ],
+        },
+        featureCount: 2,
+      },
+    });
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer();
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+
+    const base = computeUnifiedBaseLayerId("transient:insar-markers");
+    const pointSpec = map.layerSpec(`${base}-point`);
+    assert.ok(pointSpec);
+    const pointPaint = pointSpec?.paint as Record<string, unknown>;
+    assert.deepEqual(pointPaint["circle-color"], [
+      "match",
+      ["get", "kind"],
+      "insar_reference",
+      "#d97706",
+      "insar_pixel",
+      "#0f172a",
+      "#0f172a",
+    ]);
+    assert.deepEqual(pointPaint["circle-radius"], [
+      "match",
+      ["get", "kind"],
+      "insar_reference",
+      6,
+      "insar_pixel",
+      5,
+      5,
+    ]);
+
+    const labelSpec = map.layerSpec(`${base}-label`);
+    assert.ok(labelSpec, "reference label symbol layer must be mounted");
+    assert.equal(labelSpec?.type, "symbol");
+    assert.deepEqual(labelSpec?.filter, [
+      "all",
+      ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]],
+      ["in", ["get", "kind"], ["literal", ["insar_reference"]]],
+    ]);
+    assert.deepEqual((labelSpec?.layout as Record<string, unknown>)["text-field"], [
+      "to-string",
+      ["get", "label"],
+    ]);
+
+    // Removal tears down both point and label symbol layers.
+    store.removeLayer("manual", "transient:insar-markers");
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    assert.equal(map.getLayer(`${base}-point`), undefined);
+    assert.equal(map.getLayer(`${base}-label`), undefined);
+    assert.equal(map.getSource(computeUnifiedSourceId("transient:insar-markers")), undefined);
+
+    // Partial mount fault removes leaked -label symbol layer too.
+    const partialMap = new MockMapLibre();
+    const partialBase = computeUnifiedBaseLayerId("partial-insar-markers");
+    const partialSrc = computeUnifiedSourceId("partial-insar-markers");
+    partialMap.addSource(partialSrc, { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+    partialMap.addLayer({ id: `${partialBase}-label`, type: "symbol", source: partialSrc });
+    let threw = false;
+    const faulty = Object.create(partialMap) as MockMapLibre;
+    faulty.addLayer = (spec: Record<string, unknown>, beforeId?: string) => {
+      if (String(spec.id).endsWith("-point") && !threw) {
+        threw = true;
+        throw new Error("simulated marker mount fault");
+      }
+      partialMap.addLayer(spec, beforeId);
+    };
+    store.upsertLayer("manual", {
+      id: "partial-insar-markers",
+      origin: "insar_product",
+      renderKind: "geojson_vector",
+      title: "Partial Markers",
+      payload: {
+        renderKind: "geojson_vector",
+        data: { type: "FeatureCollection", features: [] },
+      },
+    });
+    renderer.reconcile(faulty, store.getWorkspaceSnapshot("manual"));
+    assert.equal(partialMap.getLayer(`${partialBase}-label`), undefined);
+    assert.equal(partialMap.getSource(partialSrc), undefined);
   });
 });

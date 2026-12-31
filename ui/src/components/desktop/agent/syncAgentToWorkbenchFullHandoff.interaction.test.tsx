@@ -17,8 +17,8 @@ import {
   clearAgentSessionWorkspaceCache,
   setAgentSessionWorkspaceState,
 } from "@/shell/api/agentSessionWorkspace";
-import { resetGeeLayerStoreForTest } from "@/lib/geeCloudSuiteClient";
-import { resetMapLayerStoreForTest } from "@/lib/mapLayerStore";
+import { computeUnifiedBaseLayerId } from "@/lib/spatial/unifiedMapLibreRenderer";
+import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
 import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale } from "@/i18n";
 import type { Bbox, SceneRow } from "@/lib/bridge";
 import type { SourceDescriptor, SourceView } from "@/shell/api/types";
@@ -360,8 +360,8 @@ test.afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
   clearAgentSessionWorkspaceCache();
-  resetGeeLayerStoreForTest();
-  resetMapLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
+  unifiedMapLayerStore.resetForTest();
   window.localStorage.clear();
   window.location.hash = "";
   setCurrentLocale("zh-CN");
@@ -621,9 +621,10 @@ test("Fallback extraFootprintLayers renders strictly hollow outlines (fill-opaci
     </I18nProvider>
   );
 
+  const agentBase = computeUnifiedBaseLayerId("agent:sess-fallback::batch-1");
   await waitFor(() => {
-    const fillLayer = fake.layers.get("globe-extra-synced-agent-sess-fallback::batch-1-fill");
-    const lineLayer = fake.layers.get("globe-extra-synced-agent-sess-fallback::batch-1-line");
+    const fillLayer = fake.layers.get(`${agentBase}-fill`);
+    const lineLayer = fake.layers.get(`${agentBase}-line`);
     assert.ok(fillLayer, "Expected fallback extra fill layer to be synced");
     assert.ok(lineLayer, "Expected fallback extra line layer to be synced");
     assert.equal(
@@ -631,7 +632,9 @@ test("Fallback extraFootprintLayers renders strictly hollow outlines (fill-opaci
       0,
       "Fallback synced-agent layer MUST have fill-opacity 0 (no solid purple fill stacking)"
     );
-    assert.ok(lineLayer.paint["line-opacity"] > 0, "Fallback synced-agent outline must remain visible");
+    const lineOp = lineLayer.paint["line-opacity"];
+    const baseLineOp = Array.isArray(lineOp) ? Number(lineOp[lineOp.length - 1]) : Number(lineOp);
+    assert.ok(baseLineOp > 0, "Fallback synced-agent outline must remain visible");
   });
 });
 

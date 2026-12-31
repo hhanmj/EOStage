@@ -150,7 +150,17 @@ export function createMapLibreRuntime(styleLoaded = true, sceneKey = "") {
       }
     }
     setPaintProperty(id: string, property: string, value: any) { state.paints.set(`${id}:${property}`, value); }
-    removeLayer(id: string) { layers.delete(id); const idx = state.layerOrder.indexOf(id); if (idx >= 0) state.layerOrder.splice(idx, 1); }
+    removeLayer(id: string) {
+      layers.delete(id);
+      const idx = state.layerOrder.indexOf(id);
+      if (idx >= 0) state.layerOrder.splice(idx, 1);
+      for (const key of Array.from(state.paints.keys())) {
+        if (key.startsWith(`${id}:`)) state.paints.delete(key);
+      }
+      for (const key of Object.keys(state.layouts)) {
+        if (key.startsWith(`${id}:`)) delete state.layouts[key];
+      }
+    }
     removeSource(id: string) {
       // Real MapLibre refuses removeSource while any layer still references it.
       const stillReferenced = Array.from(layers.values()).some((layer) => (layer as any).source === id);

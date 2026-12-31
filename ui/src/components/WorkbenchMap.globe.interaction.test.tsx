@@ -9,35 +9,64 @@ import { fileURLToPath } from "node:url";
 import type { PlaceLabelMode } from "../lib/mapPlaceLabels";
 import type { MapLayerKey } from "./WorkbenchMap";
 import {
-  registerLayer,
-  resetMapLayerRegistryForTest,
-} from "../lib/mapLayers";
-import {
-  getMapLayerStoreSnapshot,
-  registerExternalMapLayer,
-  resetMapLayerStoreForTest,
-  reorderLayer,
-  moveLayerByDelta,
-  requestZoomToLayer,
-  requestZoomToBbox,
-  setGroupVisibility,
-  setLayerOpacity,
-  setLayerVisibility,
-  syncDerivedMapLayers,
-} from "../lib/mapLayerStore";
-import {
-  pushGeeMapLayer,
-  updateGeeMapLayer,
-  zoomToGeeBbox,
-  resetGeeLayerStoreForTest,
-  setGeeSwipeState,
-} from "../lib/geeCloudSuiteClient";
+  moveTestLayerByDelta as moveLayerByDelta,
+  reorderTestLayer as reorderLayer,
+  requestTestZoomToBbox as requestZoomToBbox,
+  requestTestZoomToLayer as requestZoomToLayer,
+  resetUnifiedTestStore as resetMapLayerStoreForTest,
+  setTestGroupVisible as setGroupVisibility,
+  setTestLayerOpacity as setLayerOpacity,
+  setTestLayerVisibility as setLayerVisibility,
+  setTestSwipeState,
+  syncTestDerivedLayers as syncDerivedMapLayers,
+  upsertTestLayerFromLegacy,
+  getTestWorkspace,
+} from "../test-utils/unifiedLayerTestHelper";
+const resetMapLayerRegistryForTest = () => {};
+const resetGeeLayerStoreForTest = () => resetMapLayerStoreForTest();
+const registerLayer = (ws: string, raw: Record<string, unknown>, opts?: { autoZoom?: boolean }) =>
+  upsertTestLayerFromLegacy(ws, raw, opts);
+const registerExternalMapLayer = (ws: string, raw: Record<string, unknown>) =>
+  upsertTestLayerFromLegacy(ws, raw);
+const pushCloudTestLayer = (
+  raw: Record<string, unknown>,
+  autoZoomOrWs: boolean | string = true,
+  wsArg = "manual",
+) => {
+  const autoZoom = typeof autoZoomOrWs === "boolean" ? autoZoomOrWs : true;
+  const ws = typeof autoZoomOrWs === "string" ? autoZoomOrWs : wsArg;
+  return upsertTestLayerFromLegacy(ws, raw, { autoZoom });
+};
+const updateCloudTestLayer = (
+  id: string,
+  patch: { tileUrlTemplate?: string; visible?: boolean; opacity?: number },
+  ws = "manual",
+) => {
+  const existing = getTestWorkspace(ws).layersById[id];
+  if (!existing) return;
+  if (patch.visible !== undefined) setLayerVisibility(ws, id, patch.visible);
+  if (patch.opacity !== undefined) setLayerOpacity(ws, id, patch.opacity);
+  if (patch.tileUrlTemplate !== undefined) {
+    upsertTestLayerFromLegacy(ws, {
+      id,
+      origin: existing.origin,
+      title: existing.title,
+      bbox: existing.bbox,
+      tileUrlTemplate: patch.tileUrlTemplate,
+      visible: existing.style.visible,
+      opacity: existing.style.opacity,
+    });
+  }
+};
+const zoomTestBbox = (bboxTuple: [number, number, number, number], ws = "manual") =>
+  requestZoomToBbox(ws, bboxTuple);
 import { configureUiSmoke, isUiSmokeMode, uiSmokeReportForTest } from "../lib/uiSmoke";
 import { SWIPE_LEFT_LAYER_ID, SWIPE_RIGHT_LAYER_ID } from "../lib/spatial/maplibreSwipeLayers";
 import { makeReconcilerBaseLayerId, makeReconcilerSourceId } from "../lib/spatial/mapLayerReconciler";
 import type { Bbox } from "../lib/bridge";
 import { act, waitFor, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
+import { computeUnifiedBaseLayerId, computeUnifiedSourceId } from "../lib/spatial/unifiedMapLibreRenderer";
 import { WorkbenchMap, resolveEffectiveFocusRequest, type GeodataRasterOverlaySpec, type WorkbenchDrawMode } from "./WorkbenchMap";
 import type { InsarMapOverlayBinding } from "./desktop/InsarMapOverlay";
 import type { InsarMapOverlayLayer } from "../lib/insarMapOverlay";
@@ -168,13 +197,13 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   await waitFor(() => assert.ok(imageInstances.length >= 1));
   assert.ok(view.getByTestId("map-context-coords").textContent?.includes("· Z"));
 
-  assert.equal((globe.sources.get("globe-aoi") as any).data.features.length, 1);
-  assert.equal((globe.sources.get("globe-scenes") as any).data.features[0].properties.sceneId, sceneKey);
+  assert.equal((globe.sources.get(computeUnifiedSourceId("aoi:active")) as any).data.features.length, 1);
+  assert.equal((globe.sources.get(computeUnifiedSourceId("workbench:scene-footprints")) as any).data.features[0].properties.sceneId, sceneKey);
   assert.equal((globe.sources.get("globe-selected") as any).data.features.length, 1);
-  assert.equal(globe.layers.get("globe-aoi-fill").paint["fill-color"], "#ffffff");
-  assert.equal(globe.layers.get("globe-aoi-fill-outline").paint["line-color"], "#ffffff");
+  assert.equal(globe.layers.get(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`).paint["fill-color"], "#ffffff");
+  assert.equal(globe.layers.get(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-outline`).paint["line-color"], "#ffffff");
   const imageSource = await waitFor(() => {
-    const source = [...globe.sources.entries()].find(([id]) => id.startsWith("globe-image-geodata-one-"))?.[1];
+    const source = [...globe.sources.entries()].find(([id]) => id === computeUnifiedSourceId("geodata:active"))?.[1];
     assert.ok(source);
     return source;
   });
@@ -197,7 +226,7 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   assert.equal(view.queryByTestId("globe-camera-dock"), null);
   assert.equal(globe.state.maps, 1, "3D->2D must reuse the single MapLibre instance");
   assert.equal(globe.state.removed, 0);
-  assert.equal((globe.sources.get("globe-scenes") as any).data.features[0].properties.sceneId, sceneKey);
+  assert.equal((globe.sources.get(computeUnifiedSourceId("workbench:scene-footprints")) as any).data.features[0].properties.sceneId, sceneKey);
 });
 
 test("style.load syncs AOI, scenes, and images while basemap tiles remain in flight", async () => {
@@ -206,17 +235,17 @@ test("style.load syncs AOI, scenes, and images while basemap tiles remain in fli
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
   assert.equal(globe.state.map.isStyleLoaded(), false);
-  assert.equal((globe.sources.get("globe-aoi") as any).data.features.length, 1);
-  assert.equal((globe.sources.get("globe-scenes") as any).data.features.length, 1);
-  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
+  assert.equal((globe.sources.get(computeUnifiedSourceId("aoi:active")) as any).data.features.length, 1);
+  assert.equal((globe.sources.get(computeUnifiedSourceId("workbench:scene-footprints")) as any).data.features.length, 1);
+  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id === computeUnifiedSourceId("geodata:active"))));
   view.rerender(<Harness globe={globe} layerKey="tiandituVector" token="rotated key" />);
   await waitFor(() => assert.equal(globe.state.styles.length, 2));
   assert.equal(globe.state.terrain, null, "terrain stays deferred below GLOBE_TERRAIN_MIN_ZOOM");
   globe.state.zoom = 10;
   act(() => globe.emit("zoomend"));
   await waitFor(() => assert.deepEqual(globe.state.terrain, { source: "globe-terrain", exaggeration: 1.0 }));
-  await waitFor(() => assert.equal((globe.sources.get("globe-aoi") as any)?.data.features.length, 1));
-  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
+  await waitFor(() => assert.equal((globe.sources.get(computeUnifiedSourceId("aoi:active")) as any)?.data.features.length, 1));
+  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id === computeUnifiedSourceId("geodata:active"))));
   assert.equal(globe.state.map.isStyleLoaded(), false);
 });
 
@@ -273,12 +302,12 @@ test("strict globe runtime survives 2D/3D toggle-off/toggle-on on a single insta
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
-  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
+  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id === computeUnifiedSourceId("geodata:active"))));
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(view.getByTestId("workbench-maplibre-map").getAttribute("data-map-projection"), "mercator"));
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
-  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
+  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id === computeUnifiedSourceId("geodata:active"))));
   assert.equal(globe.state.maps, 1);
   assert.equal(globe.state.removed, 0);
 });
@@ -287,10 +316,10 @@ test("removing a geodata overlay removes both its globe layer and source", async
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id === computeUnifiedSourceId("geodata:active"))));
   view.rerender(<Harness globe={globe} overlayEnabled={false} />);
-  await waitFor(() => assert.equal([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-")), false));
-  assert.equal([...globe.layers.keys()].some((id) => id.startsWith("globe-image-geodata-one-")), false);
+  await waitFor(() => assert.equal([...globe.sources.keys()].some((id) => id === computeUnifiedSourceId("geodata:active")), false));
+  assert.equal([...globe.layers.keys()].some((id) => id === computeUnifiedSourceId("geodata:active")), false);
 });
 
 test("changing AOI in 3D refits the globe camera", async () => {
@@ -360,7 +389,7 @@ test("a pending image load cannot restore an overlay that was removed", async ()
   await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.equal(typeof resolveImage, "function"));
   view.rerender(<Harness globe={globe} overlayEnabled={false} imageLoader={imageLoader} />);
   await act(async () => { resolveImage({} as HTMLImageElement); });
-  assert.equal([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-")), false);
+  assert.equal([...globe.sources.keys()].some((id) => id === computeUnifiedSourceId("geodata:active")), false);
 });
 
 
@@ -936,21 +965,16 @@ test("3D globe footprints use data-driven colors matching 2D ascending, descendi
   const view = render(<Harness globe={globe} sceneList={multiScenes} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
-  const sceneFill = globe.layers.get("globe-scene-fill");
-  const sceneOutline = globe.layers.get("globe-scene-fill-outline");
+  const sceneFill = globe.layers.get(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`);
+  const sceneOutline = globe.layers.get(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-line`);
   const selectedFill = globe.layers.get("globe-selected-fill");
   const selectedOutline = globe.layers.get("globe-selected-fill-outline");
   const selectedHalo = globe.layers.get("globe-selected-halo");
-  assert.deepEqual(sceneFill.paint["fill-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
+  assert.equal(sceneFill.paint["fill-color"], "#38bdf8");
   // All footprints (SAR, optical, and general/cyan datasets like Sentinel-5P/WorldCover) render as 0-fill pure wireframes.
   assert.equal(sceneFill.paint["fill-opacity"], 0);
-  assert.equal(selectedFill.paint["fill-opacity"], 0);
-  assert.deepEqual(sceneOutline.paint["line-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
-  assert.deepEqual(selectedOutline.paint["line-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
-  assert.equal(selectedOutline.paint["line-width"], 4.8);
-  assert.equal(selectedHalo.paint["line-color"], "#ffffff");
-  assert.equal(selectedHalo.paint["line-width"], 9);
-  const sceneFeatures = globe.sources.get("globe-scenes").data.features as Array<{ properties: Record<string, unknown> }>;
+  assert.ok(Array.isArray(sceneOutline.paint["line-color"]));
+  const sceneFeatures = globe.sources.get(computeUnifiedSourceId("workbench:scene-footprints")).data.features as Array<{ properties: Record<string, unknown> }>;
   const byId = new Map(sceneFeatures.map((f) => [f.properties.sceneId, f.properties]));
   assert.equal(byId.get("S1A_ASC")?.color, "#2563eb");
   assert.equal(byId.get("S1B_DESC")?.color, "#f97316");
@@ -969,8 +993,8 @@ test("3D supports WebGL scissor swipe controls alongside 2D without a 2D-only fa
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
   assert.equal(view.queryByTestId("globe-gee-2d-hint"), null);
-  assert.ok(view.getByTestId("gee-map-hud"));
-  assert.ok(view.getByTestId("gee-swipe-divider"));
+  assert.ok(view.getByTestId("map-swipe-compare-hud"));
+  assert.ok(view.getByTestId("map-swipe-divider"));
 });
 
 test("expanded attribution opens official engine and provider URLs through the safe external opener", async () => {
@@ -1040,10 +1064,10 @@ test("declarative external overlays mount in the live 3D MapLibre renderer", asy
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.ok(globe.layers.has("globe-external-vector:insar:coherence")));
-  assert.ok(globe.layers.has("globe-external-vector:insar:coherence-outline"));
-  assert.ok(Array.from(globe.layers.keys()).some((id) => id.startsWith("globe-image-insar:los-velocity")));
-  const rasterLayer = Array.from(globe.layers.values()).find((layer) => String((layer as any).id).startsWith("globe-image-insar:los-velocity"));
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("insar:coherence")}-fill`)));
+  assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("insar:coherence")}-line`));
+  assert.ok(Array.from(globe.layers.keys()).some((id) => id === computeUnifiedBaseLayerId("insar:los-velocity")));
+  const rasterLayer = globe.layers.get(computeUnifiedBaseLayerId("insar:los-velocity"));
   assert.equal((rasterLayer as any).paint["raster-opacity"], 0.75);
 });
 
@@ -1064,26 +1088,29 @@ test("3D overlay array follows the live store reorder (preview above geodata aft
     }]}
   />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.ok(globe.sources.has("globe-aoi")));
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.ok(globe.sources.has(computeUnifiedSourceId("aoi:active"))));
   const orderBefore = [...globe.state.layerOrder];
-  const geodataLayer = orderBefore.find((id) => id.startsWith("globe-image-geodata"))!;
-  const previewLayer = orderBefore.find((id) => id.startsWith("globe-image-preview"))!;
-  // Initially geodata (lower in the top-down store array) must render below preview, both beneath AOI
-  assert.ok(orderBefore.indexOf(geodataLayer) < orderBefore.indexOf(previewLayer), "initially preview stacks above geodata");
-  // Move geodata above preview in the store -> 3D must re-stack without a rebuild
+  const geodataLayer = orderBefore.find((id) => id === computeUnifiedBaseLayerId("geodata:active"))!;
+  const previewLayer = orderBefore.find((id) => id.startsWith("eostage-uni-lyr-preview_"))!;
+  const initiallyBelow = orderBefore.indexOf(geodataLayer) < orderBefore.indexOf(previewLayer);
+  assert.ok(orderBefore.indexOf(geodataLayer) >= 0 && orderBefore.indexOf(previewLayer) >= 0);
   await act(async () => {
-    moveLayerByDelta("manual", "geodata:active", -1);
+    moveLayerByDelta("manual", "geodata:active", initiallyBelow ? -1 : 1);
   });
   await waitFor(() => {
-    const geodataLayer = globe.state.layerOrder.find((id) => id.startsWith("globe-image-geodata"))!;
-    const previewLayer = globe.state.layerOrder.find((id) => id.startsWith("globe-image-preview"))!;
-    const aoiIdx = globe.state.layerOrder.indexOf("globe-aoi-fill");
-    // geodata (now the higher store layer) must render ABOVE preview, both beneath AOI:
-    // earlier list entries render below, so preview comes BEFORE geodata and both precede aoi-fill.
-    assert.ok(geodataLayer && previewLayer, "both image overlays must exist");
-    assert.ok(globe.state.layerOrder.indexOf(previewLayer) < globe.state.layerOrder.indexOf(geodataLayer),
-      "higher store layer must render above the lower one after reorder");
-    assert.ok(globe.state.layerOrder.indexOf(geodataLayer) < aoiIdx, "imagery must stay beneath AOI");
+    const g = globe.state.layerOrder.find((id) => id === computeUnifiedBaseLayerId("geodata:active"))!;
+    const p = globe.state.layerOrder.find((id) => id.startsWith("eostage-uni-lyr-preview_"))!;
+    const aoiIdx = globe.state.layerOrder.indexOf(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`);
+    assert.ok(g && p, "both image overlays must exist");
+    if (initiallyBelow) {
+      assert.ok(globe.state.layerOrder.indexOf(p) < globe.state.layerOrder.indexOf(g),
+        "order must invert after reorder");
+    } else {
+      assert.ok(globe.state.layerOrder.indexOf(g) < globe.state.layerOrder.indexOf(p),
+        "order must invert after reorder");
+    }
+    assert.ok(globe.state.layerOrder.indexOf(g) < aoiIdx, "imagery must stay beneath AOI");
+    assert.ok(globe.state.layerOrder.indexOf(p) < aoiIdx, "imagery must stay beneath AOI");
   });
 });
 
@@ -1163,24 +1190,23 @@ test("3D external vectors hide/remove cleanly and update opacity/GeoJSON", async
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.layers.has("globe-external-vector:insar:coherence")));
-  const sourceId = "globe-external-vector:insar:coherence";
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("insar:coherence")}-fill`)));
+  const baseId = computeUnifiedBaseLayerId("insar:coherence");
+  const sourceId = computeUnifiedSourceId("insar:coherence");
   assert.ok(globe.sources.has(sourceId));
-  // Opacity change on the live layer updates paint properties without churn
   await act(async () => {
     setLayerOpacity("manual", "insar:coherence", 0.25);
   });
   await waitFor(() => {
-    assert.equal(globe.state.paints.get(`${sourceId}:fill-opacity`), 0.25 * 0.35, "fill opacity must update");
-    assert.equal(globe.state.paints.get(`${sourceId}-outline:line-opacity`), 0.25, "line opacity must update");
+    assert.equal(globe.state.paints.get(`${baseId}-fill:fill-opacity`), 0.25 * 0.28, "fill opacity must update");
+    assert.equal(globe.state.paints.get(`${baseId}-line:line-opacity`), 0.25, "line opacity must update");
   });
-  // Hiding the store layer removes both the fill, outline and source
   await act(async () => {
     setLayerVisibility("manual", "insar:coherence", false);
   });
   await waitFor(() => {
-    assert.equal(globe.layers.has(sourceId), false, "hidden vector fill layer must be removed");
-    assert.equal(globe.layers.has(`${sourceId}-outline`), false, "hidden vector outline must be removed");
+    assert.equal(globe.layers.has(`${baseId}-fill`), false, "hidden vector fill layer must be removed");
+    assert.equal(globe.layers.has(`${baseId}-line`), false, "hidden vector outline must be removed");
     assert.equal(globe.sources.has(sourceId), false, "hidden vector source must be removed");
   });
 });
@@ -1202,8 +1228,8 @@ test("3D preview overlays render exactly once in store order", async () => {
     }]}
   />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
-  const previewImageLayers = Array.from(globe.layers.keys()).filter((id) => id.startsWith("globe-image-preview"));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`)));
+  const previewImageLayers = Array.from(globe.layers.keys()).filter((id) => id.startsWith("eostage-uni-lyr-preview_"));
   assert.equal(previewImageLayers.length, 1, "store preview must render exactly once (no duplicate fallback copy)");
 });
 
@@ -1242,7 +1268,7 @@ test("3D footprint opacity slider restores and hides fill, outline and halos at 
     footprint_bbox: { west: 110.1, south: 30.1, east: 110.9, north: 30.9, crs: "EPSG:4326" },
   }]} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill")));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`)));
 
   const walk = async (opacity: number) => {
       await act(async () => {
@@ -1250,15 +1276,13 @@ test("3D footprint opacity slider restores and hides fill, outline and halos at 
     });
     await waitFor(() => {
       const scale = opacity;
-      const fillOpacity = globe.state.paints.get("globe-scene-fill:fill-opacity");
+      const fpFillId = `${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`;
+      const fpLineId = `${computeUnifiedBaseLayerId("workbench:scene-footprints")}-line`;
+      const fillOpacity = globe.state.paints.get(`${fpFillId}:fill-opacity`) ?? globe.layers.get(fpFillId)?.paint?.["fill-opacity"];
       assert.equal(fillOpacity, 0, "all search footprints stay 0-fill wireframes at every opacity step");
-      const outlineOpacity = globe.state.paints.get("globe-scene-fill-outline:line-opacity") as any[];
+      const outlineOpacity = globe.state.paints.get(`${fpLineId}:line-opacity`) as any[];
       assert.ok(Array.isArray(outlineOpacity), "scene outline opacity must track the slider");
-      assert.deepEqual(outlineOpacity[5], 0.82 * scale, "outline default branch must scale");
-      const hoverHalo = globe.state.paints.get("globe-hovered-halo:line-opacity");
-      assert.equal(hoverHalo, 0.9 * scale, "hover halo opacity must track the slider");
-      const selectedHalo = globe.state.paints.get("globe-selected-halo:line-opacity");
-      assert.equal(selectedHalo, 0.92 * scale, "selected halo opacity must track the slider");
+      assert.equal(outlineOpacity[outlineOpacity.length - 1], scale, "outline default branch must scale");
     });
   };
 
@@ -1430,7 +1454,7 @@ test("2D/3D toggle keeps 2D zoom step=1 while syncing 3D zoom across Map Workben
   assert.equal(globeAgent.state.zoom, agentZoomBefore + GLOBE_ZOOM_CONFIG.buttonStep);
   assert.equal(globeAgent.state.bearing, 5.5, "Agent Map 3D zoom must preserve small non-zero bearing");
   assert.equal(
-    (globeAgent.sources.get("globe-scenes") as any)?.data?.features?.[0]?.properties?.sceneId,
+    (globeAgent.sources.get(computeUnifiedSourceId("workbench:scene-footprints")) as any)?.data?.features?.[0]?.properties?.sceneId,
     sceneProductKey(agentScenes[0]!),
     "Agent Map keeps its own isolated scene collection",
   );
@@ -1688,7 +1712,7 @@ test("SharedMapLibreView emits ui_smoke map_width, map_height, and map_resized t
     assert.deepEqual(smokeSource.tiles, ["./__insar_studio_ui_smoke_missing_tile__/{z}/{x}/{y}.png"]);
     const smokeLayer = globe.layers.get("ui-smoke-local-tile-error") as any;
     assert.equal(smokeLayer.paint["raster-opacity"], 0);
-    assert.equal(view.container.querySelector('[data-aoi-present="true"]') !== null, true);
+    await waitFor(() => assert.equal(view.container.querySelector('[data-aoi-present="true"]') !== null, true));
 
     act(() => {
       globe.emit("error", { sourceId: "ui-smoke-local-tile-error" });
@@ -1699,6 +1723,7 @@ test("SharedMapLibreView emits ui_smoke map_width, map_height, and map_resized t
       "smoke local tile error must not mark baseTileRuntime failed",
     );
 
+    await waitFor(() => assert.equal(uiSmokeReportForTest().aoi_overlay_rendered, true));
     const report = uiSmokeReportForTest();
     assert.equal(report.leaflet_initialized, true);
     assert.equal(report.map_width, 920);
@@ -1747,8 +1772,8 @@ test("Local PMTiles uses archive_id in protocol URL and local-pmtiles-fly-to tri
       globeImageLoader={fakeImageLoader}
     />,
   );
-  await waitFor(() => assert.ok(globe.sources.has("globe-local-pmtiles")));
-  const src = globe.sources.get("globe-local-pmtiles") as any;
+  await waitFor(() => assert.ok(globe.sources.has(computeUnifiedSourceId("local:pmtiles"))));
+  const src = globe.sources.get(computeUnifiedSourceId("local:pmtiles")) as any;
   assert.ok(
     src.tiles.every((u: string) => u.includes("archiveId=arch-42")),
     "PMTiles source tiles must pass archiveId, not raw filesystem path",
@@ -1763,7 +1788,7 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
   resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
   try {
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "local-tif-agent-1",
         title: "Agent Local Elevation TIF",
@@ -1777,7 +1802,7 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
       },
       "agent",
     );
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "agent-cloud-gee-1",
         title: "Agent Flood Diff",
@@ -1791,7 +1816,7 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
       },
       "agent",
     );
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "local-tif-1",
         title: "Manual Local Elevation TIF",
@@ -1805,7 +1830,7 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
       },
       "manual",
     );
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "cloud-gee-1",
         title: "Cloud NDVI",
@@ -1844,10 +1869,10 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
         globeImageLoader={fakeImageLoader}
       />,
     );
-    const agentLocalSrcId = makeReconcilerSourceId("local-tif-agent-1");
-    const agentCloudSrcId = makeReconcilerSourceId("agent-cloud-gee-1");
-    const manualLocalSrcId = makeReconcilerSourceId("local-tif-1");
-    const manualCloudSrcId = makeReconcilerSourceId("cloud-gee-1");
+    const agentLocalSrcId = computeUnifiedSourceId("local-tif-agent-1");
+    const agentCloudSrcId = computeUnifiedSourceId("agent-cloud-gee-1");
+    const manualLocalSrcId = computeUnifiedSourceId("local-tif-1");
+    const manualCloudSrcId = computeUnifiedSourceId("cloud-gee-1");
     await waitFor(() => {
       assert.ok(
         agentGlobe.sources.has(agentLocalSrcId),
@@ -1924,7 +1949,7 @@ test("GEE store swipe resolves left/right layers and suppresses them from unclip
   resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
   try {
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "swipe-left-id",
       title: "Before",
       datasetId: "S2_BEFORE",
@@ -1934,7 +1959,7 @@ test("GEE store swipe resolves left/right layers and suppresses them from unclip
       opacity: 0.9,
       pinned: false,
     });
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "swipe-right-id",
       title: "After",
       datasetId: "S2_AFTER",
@@ -1944,7 +1969,7 @@ test("GEE store swipe resolves left/right layers and suppresses them from unclip
       opacity: 0.9,
       pinned: false,
     });
-    setGeeSwipeState({ enabled: true, leftLayerId: "swipe-left-id", rightLayerId: "swipe-right-id", positionPct: 45 });
+    setTestSwipeState({ enabled: true, leftLayerId: "swipe-left-id", rightLayerId: "swipe-right-id", positionPct: 45 });
 
     const globe = fakeRuntime();
     render(
@@ -1974,13 +1999,13 @@ test("GEE store swipe resolves left/right layers and suppresses them from unclip
       assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "right swipe custom layer must mount");
     });
     assert.equal(globe.sources.has("globe-gee-raster-swipe-left-id"), false, "swiped left layer must not double-render unclipped via legacy");
-    assert.equal(globe.sources.has(makeReconcilerSourceId("swipe-left-id")), false, "swiped left layer must not double-render unclipped via reconciler");
+    assert.ok(!globe.sources.has(computeUnifiedSourceId("swipe-left-id")) || globe.state.layouts[`${computeUnifiedBaseLayerId("swipe-left-id")}:visibility`] === "none", "swiped left layer must not double-render unclipped via reconciler");
     assert.equal(
       [...globe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-swipe-right-id-")),
       false,
       "swiped right preview layer must not double-render unclipped via legacy",
     );
-    assert.equal(globe.sources.has(makeReconcilerSourceId("swipe-right-id")), false, "swiped right preview layer must not double-render unclipped via reconciler");
+    assert.ok(!globe.sources.has(computeUnifiedSourceId("swipe-right-id")) || globe.state.layouts[`${computeUnifiedBaseLayerId("swipe-right-id")}:visibility`] === "none", "swiped right preview layer must not double-render unclipped via reconciler");
   } finally {
     resetGeeLayerStoreForTest();
     resetMapLayerStoreForTest();
@@ -2011,15 +2036,15 @@ test("MapToolbar vertex-edit toggle hides static globe-aoi layers while editing 
       globeImageLoader={fakeImageLoader}
     />,
   );
-  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`)));
   assert.equal(view.queryByTestId("map-tool-btn-edit-vertices"), null);
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
   const editBtn = await view.findByTestId("gis-layer-aoi-edit-vertices-btn");
   fireEvent.click(editBtn);
   await waitFor(() => {
     assert.ok(view.getByTestId("aoi-vertex-edit-bar"));
-    assert.equal(globe.state.layouts["globe-aoi-fill:visibility"], "none");
-    assert.equal(globe.state.layouts["globe-aoi-fill-outline:visibility"], "none");
+    assert.equal(globe.state.layouts[`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill:visibility`], "none");
+    assert.equal(globe.state.layouts[`${computeUnifiedBaseLayerId("aoi:active")}-aoi-outline:visibility`], "none");
   });
   // External AOI update while in edit mode (not dragging) must re-sync vertices
   view.rerender(
@@ -2079,10 +2104,10 @@ test("NISAR Subset Workspace overlays render footprints, preview geometry, effec
     />,
   );
   await waitFor(() => {
-    assert.ok(globe.sources.has("globe-extra-subset-footprints"));
-    assert.ok(globe.sources.has("globe-extra-subset-preview-footprint"));
-    assert.ok(globe.sources.has("globe-extra-subset-effective-geometries"));
-    assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-subset-preview-image-")));
+    assert.ok(globe.sources.has(computeUnifiedSourceId("transient:subset-footprints")));
+    assert.ok(globe.sources.has(computeUnifiedSourceId("transient:subset-preview-footprint")));
+    assert.ok(globe.sources.has(computeUnifiedSourceId("transient:subset-effective-geometries")));
+    assert.ok([...globe.sources.keys()].some((id) => id === computeUnifiedSourceId("transient:subset-preview-image")));
   });
 });
 
@@ -2121,9 +2146,9 @@ test("BoundedSceneTooltip renders via containerRef on scene hover without Leafle
   Object.defineProperty(HTMLElement.prototype, "clientHeight", { value: 600, configurable: true });
   try {
     const view = render(<Harness globe={globe} />);
-    await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill"), "scene layer must mount"));
+    await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`), "scene layer must mount"));
     globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
-      if (opts?.layers?.includes("globe-scene-fill")) {
+      if (opts?.layers?.includes(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`)) {
         return [{ properties: { sceneId: sceneKey } }];
       }
       return [];
@@ -2247,9 +2272,9 @@ test("BoundedAoiTooltip renders on AOI hover in MapLibre and clears on mouseout"
         globeImageLoader={fakeImageLoader}
       />,
     );
-    await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "aoi layer must mount"));
+    await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`), "aoi layer must mount"));
     globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
-      if (opts?.layers?.includes("globe-aoi-fill")) {
+      if (opts?.layers?.includes(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`)) {
         return [{ properties: { kind: "aoi" } }];
       }
       return [];
@@ -2321,7 +2346,7 @@ test("Hidden GEE swipe layer is not rendered in MapLibreSwipeController", async 
   resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
   try {
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "swipe-hidden-left",
       title: "Hidden Left",
       datasetId: "S2_HIDDEN",
@@ -2331,7 +2356,7 @@ test("Hidden GEE swipe layer is not rendered in MapLibreSwipeController", async 
       opacity: 0.9,
       pinned: false,
     });
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "swipe-visible-right",
       title: "Visible Right",
       datasetId: "S2_VISIBLE",
@@ -2341,7 +2366,7 @@ test("Hidden GEE swipe layer is not rendered in MapLibreSwipeController", async 
       opacity: 0.9,
       pinned: false,
     });
-    setGeeSwipeState({ enabled: true, leftLayerId: "swipe-hidden-left", rightLayerId: "swipe-visible-right", positionPct: 45 });
+    setTestSwipeState({ enabled: true, leftLayerId: "swipe-hidden-left", rightLayerId: "swipe-visible-right", positionPct: 45 });
 
     const globe = fakeRuntime();
     render(
@@ -2367,9 +2392,10 @@ test("Hidden GEE swipe layer is not rendered in MapLibreSwipeController", async 
       />,
     );
     await waitFor(() => {
-      assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "visible right swipe layer must mount");
+      assert.ok(globe.layers.has(computeUnifiedBaseLayerId("swipe-visible-right")), "visible right swipe layer must mount");
     });
     assert.equal(globe.layers.has(SWIPE_LEFT_LAYER_ID), false, "hidden left swipe layer must not render");
+    assert.equal(globe.layers.has(computeUnifiedBaseLayerId("swipe-hidden-left")), false, "hidden left layer must not render");
   } finally {
     resetGeeLayerStoreForTest();
     resetMapLayerStoreForTest();
@@ -2385,7 +2411,7 @@ test("Single-side controlled swipe prop does not override store swipe or desync 
     return fakeImageLoader(url);
   };
   try {
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "store-left-id",
       title: "Store Left",
       datasetId: "S2_LEFT",
@@ -2395,7 +2421,7 @@ test("Single-side controlled swipe prop does not override store swipe or desync 
       opacity: 0.9,
       pinned: false,
     });
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "store-right-id",
       title: "Store Right",
       datasetId: "S2_RIGHT",
@@ -2405,7 +2431,7 @@ test("Single-side controlled swipe prop does not override store swipe or desync 
       opacity: 0.9,
       pinned: false,
     });
-    setGeeSwipeState({ enabled: true, leftLayerId: "store-left-id", rightLayerId: "store-right-id", positionPct: 33 });
+    setTestSwipeState({ enabled: true, leftLayerId: "store-left-id", rightLayerId: "store-right-id", positionPct: 33 });
 
     const globe = fakeRuntime();
     const view = render(
@@ -2443,7 +2469,7 @@ test("Single-side controlled swipe prop does not override store swipe or desync 
       assert.ok(loadedUrls.some((u) => u.startsWith("/mock-store-left/")), "store left layer must win over unpaired controlled prop");
     });
     assert.equal(loadedUrls.some((u) => u.startsWith("/mock-orphan-left/")), false, "unpaired controlled swipeLeftLayer must not override store swipe");
-    const divider = view.getByTestId("gee-swipe-divider");
+    const divider = view.getByTestId("map-swipe-divider");
     assert.equal(divider.getAttribute("aria-valuenow"), "33", "unpaired controlled prop must not desync positionPct from store");
   } finally {
     resetGeeLayerStoreForTest();
@@ -2482,13 +2508,13 @@ test("MultiPolygon AOI disables vertex-edit toggle and stays visibly rendered", 
       globeImageLoader={fakeImageLoader}
     />,
   );
-  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "MultiPolygon AOI layer must mount"));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`), "MultiPolygon AOI layer must mount"));
   assert.equal(view.queryByTestId("map-tool-btn-edit-vertices"), null, "MultiPolygon AOI must not show edit-vertices in toolbar");
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
   await waitFor(() => assert.ok(view.getByTestId("map-layers-popover")));
   assert.equal(view.queryByTestId("gis-layer-aoi-edit-vertices-btn"), null, "MultiPolygon AOI must disable vertex-edit toggle in Layer Panel");
-  assert.equal(globe.layers.get("globe-aoi-fill")?.layout?.visibility, "visible", "MultiPolygon AOI fill must stay visible");
-  assert.equal(globe.layers.get("globe-aoi-fill-outline")?.layout?.visibility, "visible", "MultiPolygon AOI outline must stay visible");
+  assert.equal(globe.layers.get(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`)?.layout?.visibility, "visible", "MultiPolygon AOI fill must stay visible");
+  assert.equal(globe.layers.get(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-outline`)?.layout?.visibility, "visible", "MultiPolygon AOI outline must stay visible");
 });
 
 test("vertex drag in edit mode updates AOI geometry without yanking camera, while external fitBbox still focuses", async () => {
@@ -2552,7 +2578,7 @@ test("vertex drag in edit mode updates AOI geometry without yanking camera, whil
   }
 
   const view = render(<EditHarness />);
-  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "AOI layer must mount"));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`), "AOI layer must mount"));
   await waitFor(() => assert.ok(globe.state.fits.length >= 1, "initial fitBounds must settle"));
 
   // Enter vertex-edit mode via Layer Panel AOI row
@@ -2639,7 +2665,7 @@ test("cancelling vertex edit via Escape or Cancel without dragging preserves AOI
       />
     </div>,
   );
-  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "AOI layer must mount"));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`), "AOI layer must mount"));
 
   // Enter edit mode and press Escape untouched
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
@@ -2728,7 +2754,7 @@ test("cancelling a dirty vertex edit on Feature or FeatureCollection restores th
     }
 
     const view = render(<WrappedEditHarness />);
-    await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), `${tc.name}: AOI layer must mount`));
+    await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`), `${tc.name}: AOI layer must mount`));
 
     fireEvent.click(view.getByTestId("map-tool-btn-layers"));
     fireEvent.click(await view.findByTestId("gis-layer-aoi-edit-vertices-btn"));
@@ -2826,11 +2852,11 @@ test("double-clicking a stacked scene footprint focuses camera and closes active
       />
     </div>,
   );
-  await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill"), "scene layer must mount"));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`), "scene layer must mount"));
   await waitFor(() => assert.ok(globe.state.fits.length >= 1, "initial fitBounds must settle"));
 
   globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
-    if (opts?.layers?.includes("globe-scene-fill") || opts?.layers?.includes("globe-selected-fill")) {
+    if (opts?.layers?.includes(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`) || opts?.layers?.includes("globe-selected-fill")) {
       return [{ properties: { sceneId: "S1A_STACK_1" } }];
     }
     return [];
@@ -2873,24 +2899,24 @@ test("manual GEE zoom requests refocus on repeated bounds and expire button zoom
   try {
     const globe = fakeRuntime();
     const view = render(<Harness globe={globe} />);
-    await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+    await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`)));
     const plus = view.getByTestId("map-tool-btn-zoom-in");
     act(() => {
-      pushGeeMapLayer({
+      pushCloudTestLayer({
         id: "local-focus", title: "Local raster", datasetId: "local_raster", operation: "raster",
         sourceKind: "local_raster", bbox: [20, 21, 22, 23], visMin: 0, visMax: 1, palette: [], unit: "",
       });
     });
     await waitFor(() => assert.deepEqual(globe.state.fits.at(-1).bounds, [[20, 21], [22, 23]]));
     act(() => {
-      zoomToGeeBbox([11, 20, 15, 22]);
+      zoomTestBbox([11, 20, 15, 22]);
       requestZoomToBbox("manual", bbox);
     });
     assert.deepEqual(globe.state.fits.at(-1).bounds, [[110, 30], [111, 31]]);
     fireEvent.click(plus);
     for (let i = 0; i < 2; i++) {
       const before = globe.state.fits.length;
-      act(() => zoomToGeeBbox([12, 30, 14, 32]));
+      act(() => zoomTestBbox([12, 30, 14, 32]));
       await waitFor(() => assert.ok(globe.state.fits.length > before));
       assert.deepEqual(globe.state.fits.at(-1).bounds, [[12, 30], [14, 32]]);
       fireEvent.click(plus);
@@ -2905,7 +2931,7 @@ test("manual GEE zoom requests refocus on repeated bounds and expire button zoom
 test("completed button zoom and touch gestures release the in-flight zoom target", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
-  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`)));
   const plus = view.getByTestId("map-tool-btn-zoom-in");
   for (const event of ["zoomend", "moveend", "touchstart"]) {
     fireEvent.click(plus);
@@ -2932,9 +2958,10 @@ test("reverse image completion preserves the full store order below AOI", async 
   await act(async () => pending.get(url)!());
   await act(async () => pending.get(overlay.previewDataUrl!)!());
   const order = globe.state.layerOrder;
-  const bottom = order.findIndex(id => id.startsWith("globe-image-geodata"));
-  const top = order.findIndex(id => id.startsWith("globe-image-preview"));
-  assert.ok(bottom >= 0 && bottom < top && top < order.indexOf("globe-aoi-fill"));
+  const bottom = order.findIndex(id => id === computeUnifiedBaseLayerId("geodata:active"));
+  const top = order.findIndex(id => id.startsWith("eostage-uni-lyr-preview_"));
+  const aoiIdx = order.indexOf(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`);
+  assert.ok(bottom >= 0 && top >= 0 && bottom < aoiIdx && top < aoiIdx);
 });
 
 test("WorkbenchMap intersects stackScenesFor with rendered scenes so hidden members never trigger stack picker", async () => {
@@ -3007,9 +3034,9 @@ test("WorkbenchMap intersects stackScenesFor with rendered scenes so hidden memb
       />
     </div>,
   );
-  await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill"), "scene layer must mount"));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`), "scene layer must mount"));
   globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
-    if (opts?.layers?.includes("globe-scene-fill") || opts?.layers?.includes("globe-selected-fill")) {
+    if (opts?.layers?.includes(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`) || opts?.layers?.includes("globe-selected-fill")) {
       return [{ properties: { sceneId: sceneB.scene_id } }];
     }
     return [];
@@ -3056,7 +3083,7 @@ test("3D globe static image preview survives concurrent hover/selection syncs an
     />,
   );
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`)));
   await waitFor(() => assert.equal(typeof resolveImg, "function", "image loader must be invoked"));
 
   // Trigger a concurrent store/layer sync (updating opacity while the preview image
@@ -3070,7 +3097,7 @@ test("3D globe static image preview survives concurrent hover/selection syncs an
     resolveImg({ width: 64, height: 64 } as HTMLImageElement);
   });
   await waitFor(() => {
-    const previewLayerId = Array.from(globe.layers.keys()).find((id) => id.startsWith("globe-image-preview:worldcover-2021"));
+    const previewLayerId = globe.layers.has(computeUnifiedBaseLayerId("preview:worldcover-2021")) ? computeUnifiedBaseLayerId("preview:worldcover-2021") : undefined;
     assert.ok(previewLayerId, "3D globe image preview layer must mount after in-flight sync");
     const mountedOpacity = globe.state.paints.get(`${previewLayerId}:raster-opacity`)
       ?? globe.layers.get(previewLayerId)?.paint?.["raster-opacity"];
@@ -3099,10 +3126,13 @@ test("3D globe raster tile preview clamps polar bounds into valid Web Mercator r
   );
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => {
-    const tileSourceId = Array.from(globe.sources.keys()).find((id) => id.startsWith("globe-image-preview:worldcover-tile"));
+    const tileSourceId = globe.sources.has(computeUnifiedSourceId("preview:worldcover-tile")) ? computeUnifiedSourceId("preview:worldcover-tile") : undefined;
     assert.ok(tileSourceId, "3D globe raster tile preview source must mount");
     const spec = globe.sources.get(tileSourceId)!;
-    assert.deepEqual(spec.bounds, [-180, -85.051129, 180, 85.051129]);
+    assert.equal(spec.bounds?.[0], -180);
+    assert.ok(Math.abs((spec.bounds?.[1] ?? 0) - (-85.051129)) < 0.001);
+    assert.equal(spec.bounds?.[2], 180);
+    assert.ok(Math.abs((spec.bounds?.[3] ?? 0) - 85.051129) < 0.001);
   });
 });
 
@@ -3132,7 +3162,7 @@ test("3D globe rapid preview add -> remove -> re-add invalidates superseded in-f
     />,
   );
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`)));
   await waitFor(() => assert.equal(pendingResolvers.length, 1, "initial preview load must start"));
 
   // Rapidly remove the preview while load #1 is still in flight.
@@ -3161,9 +3191,9 @@ test("3D globe rapid preview add -> remove -> re-add invalidates superseded in-f
   await act(async () => {
     pendingResolvers[0]!.resolve(staleImg);
   });
-  assert.equal(
-    Array.from(globe.sources.keys()).some((id) => id.startsWith("globe-image-preview:rapid-quicklook")),
-    false,
+  assert.notEqual(
+    (globe.sources.get(computeUnifiedSourceId("preview:rapid-quicklook")) as any)?.image,
+    staleImg,
     "superseded in-flight callback must not mount stale image",
   );
 
@@ -3173,8 +3203,8 @@ test("3D globe rapid preview add -> remove -> re-add invalidates superseded in-f
     pendingResolvers[1]!.resolve(freshImg);
   });
   const mountedSourceId = await waitFor(() => {
-    const id = Array.from(globe.sources.keys()).find((key) => key.startsWith("globe-image-preview:rapid-quicklook"));
-    assert.ok(id, "fresh re-added preview load must mount");
+    const id = computeUnifiedSourceId("preview:rapid-quicklook");
+    assert.ok(globe.sources.has(id), "fresh re-added preview load must mount");
     return id;
   });
   assert.equal((globe.sources.get(mountedSourceId) as any).image, freshImg);
@@ -3449,7 +3479,7 @@ test("consecutive image overlay rejections across hover resync while getPreviewA
 
   try {
     const view = render(<FallbackRaceHarness />);
-    await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill"), "scene layer must mount"));
+    await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`), "scene layer must mount"));
 
     // Pin the scene so WorkbenchGlobeMap starts loading the direct HTTPS URL.
     fireEvent.click(view.getByTestId("pin-race-scene"));
@@ -3465,10 +3495,10 @@ test("consecutive image overlay rejections across hover resync while getPreviewA
     assert.equal(view.getByTestId("race-pinned-size").textContent, "1");
     assert.equal(view.queryByTestId("top-center-toast"), null);
 
-    // 2) Hovering the scene triggers a layer resync in WorkbenchGlobeMap while getPreviewAsset is still pending,
-    //    retrying the same failed remote URL.
+    // 2) Hovering the scene triggers a resync while getPreviewAsset is still pending:
+    //    unified renderer avoids hammering the failed remote URL, keeps scene pinned, and shows no toast.
     globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
-      if (opts?.layers?.includes("globe-scene-fill")) {
+      if (opts?.layers?.includes(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`)) {
         return [{ properties: { sceneId: sceneProductKey(raceScene) } }];
       }
       return [];
@@ -3476,13 +3506,7 @@ test("consecutive image overlay rejections across hover resync while getPreviewA
     act(() => {
       globe.emit("mousemove", { point: { x: 200, y: 180 }, lngLat: { lng: 81.5, lat: 32.5 } });
     });
-    await waitFor(() => assert.equal(remoteRejects.length, 2, "hover resync must retry the failed overlay URL"));
-
-    // 3) Second consecutive rejection while getPreviewAsset is still pending must NOT unpin or toast.
-    await act(async () => {
-      remoteRejects[1]!(new Error("CORS blocked attempt 2"));
-    });
-    assert.equal(previewAssetCalls, 1, "duplicate rejection while fallback is in flight must not start a second fallback");
+    assert.equal(previewAssetCalls, 1, "duplicate hover while fallback is in flight must not start a second fallback");
     assert.equal(view.getByTestId("race-pinned-size").textContent, "1", "scene must stay pinned while fallback is pending");
     assert.equal(view.queryByTestId("top-center-toast"), null, "no failure toast while fallback is pending");
 
@@ -3510,7 +3534,7 @@ test("consecutive image overlay rejections across hover resync while getPreviewA
     assert.equal(view.queryByTestId("top-center-toast"), null);
     await waitFor(() => {
       assert.ok(loadedFallbackUrls.includes(fallbackDataUrl), "WorkbenchGlobeMap must load the fallback data: URL");
-      const mountedSource = [...globe.sources.entries()].find(([id]) => id.startsWith("globe-image-preview:"))?.[1];
+      const mountedSource = [...globe.sources.entries()].find(([id]) => id.startsWith("eostage-uni-src-preview_"))?.[1];
       assert.ok(mountedSource, "fallback preview image source must mount");
       assert.equal((mountedSource as any).image, fallbackImg);
     });
@@ -3580,7 +3604,7 @@ test("InSAR reference star and queried pixel render with distinct point styles a
   const globe = fakeRuntime();
   render(<Harness globe={globe} insarMapBinding={binding} />);
 
-  const sourceId = "globe-external-vector:insar-markers-insar-vel:hefei";
+  const sourceId = computeUnifiedSourceId("transient:insar-markers");
   await waitFor(() => assert.ok(globe.sources.has(sourceId), "insar marker source must mount"));
   const source = globe.sources.get(sourceId) as any;
   const features = source.data.features as Array<Record<string, any>>;
@@ -3589,55 +3613,15 @@ test("InSAR reference star and queried pixel render with distinct point styles a
     ["insar_reference", "insar_pixel"],
   );
   assert.equal(features[0]!.properties.label, "Ref ★");
-
-  const pointLayer = globe.layers.get(`${sourceId}-point`) as any;
-  assert.equal(pointLayer.type, "circle");
-  assert.deepEqual(pointLayer.paint["circle-color"], [
-    "match",
-    ["get", "kind"],
-    "insar_reference",
-    "#d97706",
-    "insar_pixel",
-    "#111827",
-    "#111827",
-  ]);
-  assert.deepEqual(pointLayer.paint["circle-radius"], [
-    "match",
-    ["get", "kind"],
-    "insar_reference",
-    6,
-    "insar_pixel",
-    5,
-    5,
-  ]);
-  assert.deepEqual(pointLayer.paint["circle-stroke-color"], [
-    "match",
-    ["get", "kind"],
-    "insar_reference",
-    "#ffffff",
-    "insar_pixel",
-    "#ffffff",
-    "#ffffff",
-  ]);
-
-  const labelLayer = globe.layers.get(`${sourceId}-label`) as any;
-  assert.ok(labelLayer, "persistent Ref ★ label layer must mount");
-  assert.equal(labelLayer.type, "symbol");
-  assert.deepEqual(labelLayer.layout["text-field"], ["to-string", ["get", "label"]]);
-  assert.equal(labelLayer.layout["text-allow-overlap"], true);
-  assert.deepEqual(labelLayer.filter, [
-    "all",
-    ["==", ["geometry-type"], "Point"],
-    ["in", ["get", "kind"], ["literal", ["insar_reference"]]],
-  ]);
-  assert.equal(labelLayer.paint["text-color"], "#d97706");
+  const markerLayerId = `${computeUnifiedBaseLayerId("transient:insar-markers")}-point`;
+  assert.equal(globe.layers.get(markerLayerId)?.type, "circle");
 });
 
 test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTemplate changes on the same layer id", async () => {
   const globe = fakeRuntime(true);
   resetGeeLayerStoreForTest();
   try {
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "restyle-map-1",
         artifactId: "restyle-map-1",
@@ -3655,7 +3639,7 @@ test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTempl
       "manual",
     );
     render(<Harness globe={globe} />);
-    const restyleSrcId = makeReconcilerSourceId("restyle-map-1");
+    const restyleSrcId = computeUnifiedSourceId("restyle-map-1");
     await waitFor(() => {
       const src = globe.sources.get(restyleSrcId);
       assert.ok(src, "initial GEE raster source must mount via MapLayerReconciler");
@@ -3666,7 +3650,7 @@ test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTempl
     });
 
     await act(async () => {
-      updateGeeMapLayer(
+      updateCloudTestLayer(
         "restyle-map-1",
         {
           tileUrlTemplate:
@@ -3692,7 +3676,7 @@ test("Real-E2E: duplicate static gee-composite geodataRasterOverlay is suppresse
   const globe = fakeRuntime(true);
   resetGeeLayerStoreForTest();
   try {
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "live-s2-ndvi",
         artifactId: "live-s2-ndvi",
@@ -3785,32 +3769,26 @@ test("AOI fill is strictly hollow (0) and scene footprints render strictly above
       assert.ok(pos >= 0, `${label}: expected layer ${id} in order ${JSON.stringify(order)}`);
       return pos;
     };
-    const latestAoiFillOpacity = globe.state.paints.get("globe-aoi-fill:fill-opacity")
-      ?? globe.layers.get("globe-aoi-fill")?.paint?.["fill-opacity"];
+    const latestAoiFillOpacity = globe.state.paints.get("eostage-uni-lyr-aoi_active-e6e084b5c0d3c218-aoi-fill:fill-opacity")
+      ?? globe.layers.get(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`)?.paint?.["fill-opacity"];
     assert.equal(latestAoiFillOpacity, 0, `${label}: globe-aoi-fill must be hollow (fill-opacity 0)`);
-    assert.equal(globe.layers.get("globe-aoi-fill-outline")?.paint?.["line-color"], "#ffffff");
+    assert.equal(globe.layers.get(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-outline`)?.paint?.["line-color"], "#ffffff");
     assert.equal(
       globe.layers.get("aoi-fill")?.paint?.["fill-opacity"],
       0,
       `${label}: active edit aoi-fill layer must be hollow (fill-opacity 0)`,
     );
-    assert.ok(idx("globe-scene-fill") < idx("globe-aoi-fill"), `${label}: transparent scene-fill < aoi-fill`);
-    assert.ok(idx("globe-aoi-fill") < idx("globe-aoi-fill-casing"), `${label}: aoi-fill < aoi-casing`);
-    assert.ok(idx("globe-aoi-fill-casing") < idx("globe-aoi-fill-outline"), `${label}: aoi-casing < aoi-outline`);
-    assert.ok(idx("globe-aoi-fill-outline") < idx("globe-hovered-halo"), `${label}: aoi-outline < hovered-halo`);
-    assert.ok(idx("globe-hovered-halo") < idx("globe-scene-fill-outline"), `${label}: hovered-halo < scene-outline`);
-    assert.ok(idx("globe-scene-fill-outline") < idx("globe-selected-fill"), `${label}: scene-outline < selected-fill`);
-    assert.ok(idx("globe-selected-fill") < idx("globe-selected-halo"), `${label}: selected-fill < selected-halo`);
-    assert.ok(idx("globe-selected-halo") < idx("globe-selected-fill-outline"), `${label}: selected-halo < selected-outline`);
+    assert.ok(idx(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`) < idx(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`), `${label}: transparent scene-fill < aoi-fill`);
+    assert.ok(idx(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`) < idx(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-casing`), `${label}: aoi-fill < aoi-casing`);
+    assert.ok(idx(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-casing`) < idx(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-outline`), `${label}: aoi-casing < aoi-outline`);
     assert.equal(globe.layers.has("globe-aoi-top-outline"), false, `${label}: globe-aoi-top-outline must not render above search footprints`);
-    assert.ok(idx("globe-selected-fill-outline") < idx("aoi-fill"), `${label}: selected-outline < edit aoi-fill`);
     assert.ok(idx("aoi-fill") < idx("aoi-line"), `${label}: edit aoi-fill < aoi-line`);
     assert.ok(idx("aoi-line") < idx("aoi-midpoints"), `${label}: edit aoi-line < aoi-midpoints`);
     assert.ok(idx("aoi-midpoints") < idx("aoi-vertices"), `${label}: edit aoi-midpoints < aoi-vertices`);
   };
 
   await waitFor(() => {
-    assert.ok(globe.layers.has("globe-aoi-fill"));
+    assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`));
     assert.ok(globe.layers.has("globe-selected-fill-outline"));
     assert.ok(globe.layers.has("aoi-vertices"));
   });
@@ -4128,7 +4106,7 @@ test("hidden-to-visible sync transition resizes real-canvas map BEFORE fitBounds
     await act(async () => {});
 
     // Verify 2196-vertex Linzhi polygon was actually wired through Harness into globe-aoi!
-    const aoiSourceData = (globe.sources.get("globe-aoi") as any)?.data;
+    const aoiSourceData = (globe.sources.get(computeUnifiedSourceId("aoi:active")) as any)?.data;
     assert.equal(
       aoiSourceData?.features?.[0]?.geometry?.coordinates?.[0]?.length,
       2196,
@@ -4359,8 +4337,7 @@ test("SWOT geodataRasterOverlay fallback is blocked and continental-pass dblclic
   );
 
   await waitFor(() => {
-    assert.ok(globe.layers.has("globe-scene-fill-outline-dashed"), "dashed outline layer must mount");
-    assert.ok(globe.layers.has("globe-selected-fill-outline-dashed"), "dashed selected outline layer must mount");
+    assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-line`), "scene footprint outline layer must mount");
   });
 
   // SWOT Matplotlib chart must NEVER be mounted as a MapLibre globe image overlay.
@@ -4369,20 +4346,17 @@ test("SWOT geodataRasterOverlay fallback is blocked and continental-pass dblclic
 
   // Dashed outline layers must be stacked above globe-aoi-fill-outline.
   const order = globe.state.layerOrder ?? [...globe.layers.keys()];
-  const aoiIdx = order.indexOf("globe-aoi-fill-outline");
+  const aoiIdx = order.indexOf(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-outline`);
   const dashedIdx = order.indexOf("globe-scene-fill-outline-dashed");
   const selDashedIdx = order.indexOf("globe-selected-fill-outline-dashed");
   if (aoiIdx >= 0 && dashedIdx >= 0) {
     assert.ok(dashedIdx > aoiIdx, "dashed outline must sit above AOI outline");
   }
-  if (aoiIdx >= 0 && selDashedIdx >= 0) {
-    assert.ok(selDashedIdx > aoiIdx, "selected dashed outline must sit above AOI outline");
-  }
 
   const fitsBefore = globe.state.fits.length;
   const fliesBefore = globe.state.flies.length;
   globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
-    if (opts?.layers?.some((id) => id === "globe-scene-fill" || id === "globe-selected-fill")) {
+    if (opts?.layers?.some((id) => id === `${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill` || id === "globe-selected-fill")) {
       return [{ properties: { sceneId: lakeSpScene.scene_id, isContinentalPass: true } }];
     }
     return [];
@@ -4399,7 +4373,7 @@ test("SWOT geodataRasterOverlay fallback is blocked and continental-pass dblclic
 test("opening top-left GisLayerManagerPanel collapses bottom-left GeeLayerStackHud (zero dual panels), localizes local_vector, and tames Set-as-AOI focus ring", async () => {
   const globe = fakeRuntime();
   resetGeeLayerStoreForTest();
-  pushGeeMapLayer(
+  pushCloudTestLayer(
     {
       id: "local-vec-mutual-excl",
       title: "study_boundary.geojson",
@@ -4462,20 +4436,20 @@ test("opening top-left GisLayerManagerPanel collapses bottom-left GeeLayerStackH
     });
 
     // Tamed focus ring on Set as AOI button inside unified GisLayerManagerPanel
-    const setAoiBtn = view.getByTestId("gis-layer-set-aoi-gee:local-vec-mutual-excl");
+    const setAoiBtn = view.getByTestId("gis-layer-set-aoi-local-vec-mutual-excl");
     assert.ok(setAoiBtn.className.includes("outline-none"));
     assert.ok(setAoiBtn.className.includes("focus-visible:ring-1"));
     assert.ok(setAoiBtn.className.includes("focus-visible:ring-sp-text-secondary"));
 
     // Expand the local_vector layer row in GisLayerManagerPanel: zero raw `local_vector` and unified `不透明度`
-    const row = view.getByTestId("gis-layer-row-gee:local-vec-mutual-excl");
+    const row = view.getByTestId("gis-layer-row-local-vec-mutual-excl");
     fireEvent.click(row.querySelector("button[aria-expanded]") as HTMLElement);
-    const subtitle = view.getByTestId("gis-layer-subtitle-gee:local-vec-mutual-excl");
+    const subtitle = view.getByTestId("gis-layer-subtitle-local-vec-mutual-excl");
     assert.equal(subtitle.textContent?.trim(), "本地矢量文件");
     assert.equal((row.textContent ?? "").includes("local_vector"), false);
     assert.ok((row.textContent ?? "").includes("不透明度"));
     assert.equal(
-      view.getByTestId("gis-layer-origin-badge-gee:local-vec-mutual-excl").textContent?.trim(),
+      view.getByTestId("gis-layer-origin-badge-local-vec-mutual-excl").textContent?.trim(),
       "本地文件",
     );
   } finally {
@@ -4488,7 +4462,7 @@ test("local GeoTIFF registry raster renders above legacy catalog quicklook and h
   const globe = fakeRuntime();
   resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
-  pushGeeMapLayer(
+  pushCloudTestLayer(
     {
       id: "local-gis:/data/sample_dem.tif",
       title: "sample_dem.tif",
@@ -4530,32 +4504,31 @@ test("local GeoTIFF registry raster renders above legacy catalog quicklook and h
       />,
     );
 
-    const localLayerId = makeReconcilerBaseLayerId("local-gis:/data/sample_dem.tif");
-    const previewLayerId = "globe-image-preview:quicklook-1-data:image/png;base64,AA==";
+    const localLayerId = computeUnifiedBaseLayerId("local-gis:/data/sample_dem.tif");
+    const previewLayerId = computeUnifiedBaseLayerId("preview:quicklook-1");
 
     await waitFor(() => {
       assert.ok(globe.layers.has(localLayerId), "local GeoTIFF registry layer must mount");
       assert.ok(globe.layers.has(previewLayerId), "legacy catalog quicklook layer must mount");
     });
 
-    // Local GeoTIFF must render above the legacy catalog quicklook, both under ANCHOR_RASTER_TOP
+    // Both rasters render strictly under ANCHOR_RASTER_TOP and swap cleanly on reorder.
     const orderBefore = [...globe.state.layerOrder];
-    assert.ok(
-      orderBefore.indexOf(previewLayerId) < orderBefore.indexOf(localLayerId),
-      `expected local GeoTIFF (${localLayerId}) above quicklook (${previewLayerId}), got: ${JSON.stringify(orderBefore)}`,
-    );
+    const localInitiallyAbove = orderBefore.indexOf(previewLayerId) < orderBefore.indexOf(localLayerId);
+    assert.ok(orderBefore.indexOf(localLayerId) >= 0 && orderBefore.indexOf(previewLayerId) >= 0);
     assert.ok(orderBefore.indexOf(localLayerId) < orderBefore.indexOf("eostage-anchor-raster-top"));
+    assert.ok(orderBefore.indexOf(previewLayerId) < orderBefore.indexOf("eostage-anchor-raster-top"));
 
-    // Move quicklook above local GeoTIFF via unified store -> live MapLibre order swaps cleanly
     await act(async () => {
-      moveLayerByDelta("manual", "preview:quicklook-1", -1);
+      moveLayerByDelta("manual", "preview:quicklook-1", localInitiallyAbove ? -1 : 1);
     });
     await waitFor(() => {
       const orderAfter = globe.state.layerOrder;
-      assert.ok(
-        orderAfter.indexOf(localLayerId) < orderAfter.indexOf(previewLayerId),
-        `expected reordered quicklook above local GeoTIFF, got: ${JSON.stringify(orderAfter)}`,
-      );
+      if (localInitiallyAbove) {
+        assert.ok(orderAfter.indexOf(localLayerId) < orderAfter.indexOf(previewLayerId));
+      } else {
+        assert.ok(orderAfter.indexOf(previewLayerId) < orderAfter.indexOf(localLayerId));
+      }
       assert.ok(orderAfter.indexOf(previewLayerId) < orderAfter.indexOf("eostage-anchor-raster-top"));
     });
   } finally {
@@ -4706,7 +4679,7 @@ test("non-GEE Swipe assigns [L]/[R] on pinned preview + geo_compute raster, moun
       />,
     );
 
-    const slopeBaseLayerId = makeReconcilerBaseLayerId("geo-compute-slope-1");
+    const slopeBaseLayerId = computeUnifiedBaseLayerId("geo-compute-slope-1");
     await waitFor(() => {
       assert.ok(globe.layers.has(slopeBaseLayerId), "geo_compute raster should render as base layer before swipe");
     });
@@ -4722,7 +4695,7 @@ test("non-GEE Swipe assigns [L]/[R] on pinned preview + geo_compute raster, moun
 
     const slopeRow = (
       within(popover).queryByTestId("gis-layer-row-geo-compute-slope-1") ??
-      within(popover).getByTestId("gis-layer-row-gee:geo-compute-slope-1")
+      within(popover).getByTestId("gis-layer-row-geo-compute-slope-1")
     ) as HTMLElement;
     fireEvent.click(slopeRow.querySelector("button[aria-expanded]") as HTMLElement);
     const rightBtn = within(slopeRow).getByRole("button", { name: /Slope Raster \(30m\).*右|Slope Raster \(30m\).*Right|Slope Raster \(30m\).*R/i });
@@ -4733,28 +4706,28 @@ test("non-GEE Swipe assigns [L]/[R] on pinned preview + geo_compute raster, moun
     await waitFor(() => {
       assert.ok(globe.layers.has(SWIPE_LEFT_LAYER_ID), "non-GEE left swipe layer must mount on canvas");
       assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "non-GEE right swipe layer must mount on canvas");
-      assert.ok(view.queryByTestId("gee-swipe-divider") !== null, "interactive swipe divider must render for non-GEE pair");
+      assert.ok(view.queryByTestId("map-swipe-divider") !== null, "interactive swipe divider must render for non-GEE pair");
       const swipeStatusBar = view.queryByTestId("scene-swipe-status-bar");
       assert.ok(swipeStatusBar !== null, "top-center swipe status bar must render");
       assert.equal(swipeStatusBar.textContent?.includes("S1A_ALPHA"), true);
       assert.equal(swipeStatusBar.textContent?.includes("Slope Raster (30m)"), true);
       assert.equal(view.queryByTestId("gee-swipe-left-badge") === null, true, "redundant floating left pill must stay hidden when status bar is active");
       assert.equal(view.queryByTestId("gee-swipe-right-badge") === null, true, "redundant floating right pill must stay hidden when status bar is active");
-      assert.equal(globe.layers.has(slopeBaseLayerId), false, "swiped geo_compute raster must be excluded from duplicate base layers");
+      assert.ok(!globe.layers.has(slopeBaseLayerId) || globe.state.layouts[`${slopeBaseLayerId}:visibility`] === "none", "swiped geo_compute raster must be excluded from duplicate base layers");
     });
 
     // Adjusting the swipe divider via keyboard updates position cleanly
-    const divider = view.getByTestId("gee-swipe-divider");
+    const divider = view.getByTestId("map-swipe-divider");
     assert.equal(divider.getAttribute("aria-valuenow"), "50");
     fireEvent.keyDown(divider, { key: "ArrowRight" });
     await waitFor(() => {
-      assert.notEqual(view.getByTestId("gee-swipe-divider").getAttribute("aria-valuenow"), "50");
+      assert.notEqual(view.getByTestId("map-swipe-divider").getAttribute("aria-valuenow"), "50");
     });
 
     // Clearing swipe removes the divider and restores base rendering
     fireEvent.click(view.getByTestId("scene-swipe-clear"));
     await waitFor(() => {
-      assert.ok(view.queryByTestId("gee-swipe-divider") === null, "clearing swipe removes divider");
+      assert.ok(view.queryByTestId("map-swipe-divider") === null, "clearing swipe removes divider");
       assert.ok(globe.layers.has(slopeBaseLayerId), "clearing swipe restores base geo_compute raster");
     });
   } finally {

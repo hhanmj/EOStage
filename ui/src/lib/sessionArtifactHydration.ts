@@ -1,10 +1,10 @@
 import type { AgentStreamEvent } from "@/lib/generated/v3-contracts";
 import {
-  getGeeLayerStoreSnapshot,
   pushGeeArtifactToMap,
   type GeeArtifactRecord,
 } from "./geeCloudSuiteClient.ts";
-import type { MapWorkspaceId } from "./mapLayerStore.ts";
+import { unifiedMapLayerStore } from "./mapLayers/unifiedMapLayerStore.ts";
+import type { MapWorkspaceId } from "./mapLayers/unifiedTypes.ts";
 
 export interface DiscoveredSessionArtifact {
   artifactId: string;
@@ -107,9 +107,14 @@ export function hasHydratedSessionArtifact(
   eventSeq: number,
 ): boolean {
   if (!artifactId || !Number.isFinite(eventSeq)) return false;
-  return getGeeLayerStoreSnapshot(workspaceId).layers.some(
-    (layer) => layer.artifactId === artifactId && layer.createdAtEventSeq === eventSeq,
-  );
+  const ws = unifiedMapLayerStore.getWorkspaceSnapshot(workspaceId);
+  return ws.orderedLayerIds.some((id) => {
+    const layer = ws.layersById[id];
+    return (
+      layer?.provenance.artifactId === artifactId &&
+      layer?.provenance.agentTurnSeq === eventSeq
+    );
+  });
 }
 
 function artifactHasSwipePair(artifact: GeeArtifactRecord): boolean {

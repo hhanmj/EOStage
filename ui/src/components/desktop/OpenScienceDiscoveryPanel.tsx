@@ -30,10 +30,13 @@ import { useI18n } from "@/i18n";
 import { openExternalUrl, revealLocalFile, type Bbox } from "@/lib/bridge";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import { explainMessageKey } from "@/shell/api/errorExplanations";
-import {
-  registerLayer,
-} from "@/lib/mapLayers/mapLayerRegistry";
-import type { MapLayerInput, MapLayerRecord, MapWorkspaceId } from "@/lib/mapLayers/types";
+import { MAP_GENERAL_FOOTPRINT_COLOR } from "@/lib/sceneFootprintColor";
+import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
+import type {
+  MapWorkspaceId,
+  UnifiedMapLayer,
+  UnifiedMapLayerInput,
+} from "@/lib/mapLayers/unifiedTypes";
 import {
   downloadOpenScienceFileToWorkspace,
   downloadOwidToWorkspace,
@@ -262,14 +265,20 @@ function toOpenScienceBbox(bbox?: Bbox | null): OpenScienceBbox | undefined {
 
 export type OpenScienceRegisterLayerFn = (
   workspaceId: MapWorkspaceId,
-  input: MapLayerInput,
+  input: UnifiedMapLayerInput,
   options?: {
     autoZoom?: boolean;
     placeOnTop?: boolean;
     preserveExistingStyle?: boolean;
     zoomNonce?: number;
   },
-) => MapLayerRecord;
+) => UnifiedMapLayer;
+
+const defaultOpenScienceRegisterLayer: OpenScienceRegisterLayerFn = (
+  workspaceId,
+  input,
+  options,
+) => unifiedMapLayerStore.upsertLayer(workspaceId, input, options);
 
 export interface OpenScienceDiscoveryPanelProps {
   initialQuery?: string;
@@ -286,7 +295,7 @@ export function OpenScienceDiscoveryPanel({
   invoker,
   mapWorkspaceId = "manual",
   workspaceId,
-  onRegisterLayer = registerLayer,
+  onRegisterLayer = defaultOpenScienceRegisterLayer,
 }: OpenScienceDiscoveryPanelProps) {
   const { t } = useI18n();
   const effectiveWorkspaceId = workspaceId?.trim() || undefined;
@@ -642,33 +651,37 @@ export function OpenScienceDiscoveryPanel({
       );
       if (!isMountedRef.current || gen !== fileResolveGenRef.current) return;
       const hash = shortOverlayHash(`${res.layer_id}:${validBbox.join(",")}`);
-      const color = res.default_style?.color || "#38bdf8";
+      const color = res.default_style?.color || MAP_GENERAL_FOOTPRINT_COLOR;
       onRegisterLayer(
         mapWorkspaceId,
         {
           id: `os-arcgis:${res.layer_id}:${hash}`,
-          sourceKind: "catalog_overlay",
-          renderKind: "vector_geojson",
-          anchorSlot: "vector_top",
+          origin: "open_science",
+          renderKind: "geojson_vector",
           title: res.display_name || hit.title,
           subtitle: res.publisher || hit.publisher || undefined,
           bbox: validBbox,
-          renderSpec: {
-            renderKind: "vector_geojson",
+          pinned: false,
+          removable: true,
+          reorderable: true,
+          swipeEligible: false,
+          payload: {
+            renderKind: "geojson_vector",
             data: res.feature_collection,
             featureCount: res.feature_count,
           },
           style: {
             opacity: 1,
             visible: true,
-            vectorStrokeColor: color,
-            vectorStrokeWidth: res.default_style?.width ?? 2,
-            vectorFillColor: color,
-            vectorPointRadius: res.default_style?.radius ?? 4,
+            blendMode: "normal",
+            strokeColor: color,
+            strokeWidth: res.default_style?.width ?? 2,
+            fillColor: color,
+            pointRadius: res.default_style?.radius ?? 4,
           },
           provenance: {
             datasetId: res.layer_id,
-            localPath: res.workspace_relative_path ?? null,
+            ...(res.workspace_relative_path ? { filePath: res.workspace_relative_path } : {}),
           },
           metadata: {
             source: "arcgis_feature",

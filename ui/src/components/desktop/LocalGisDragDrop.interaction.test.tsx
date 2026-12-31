@@ -11,11 +11,7 @@ import {
   type DesktopInspectLocalGisFileRequest,
   type DesktopLocalGisInspectResult,
 } from "../../lib/desktopShellBridge";
-import {
-  getGeeLayerStoreSnapshot,
-  pushGeeMapLayer,
-  resetGeeLayerStoreForTest,
-} from "../../lib/geeCloudSuiteClient";
+import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 import {
   createComposerGisRefAttachment,
   inspectLocalGisFile,
@@ -24,10 +20,6 @@ import {
   requiresDeferredVectorAoiResolution,
   resolveCrameriPaletteStops,
 } from "../../lib/localGisDrop";
-import {
-  getMapLayerRegistrySnapshot,
-  selectWorkspaceBucket,
-} from "../../lib/mapLayers/mapLayerRegistry";
 import { CRAMERI_BASE_STOPS } from "../../lib/crameriColormaps";
 import { useNativeVectorDropTarget } from "../../lib/vectorDropImport";
 import {
@@ -37,13 +29,13 @@ import {
   type ComposerAttachment,
 } from "./agent/composerAttachments";
 import { AgentComposer } from "./AgentComposer";
-import { GeeLayerStackHud } from "./GeeLayerStackAndSwipe";
+import { GisLayerManagerPanel } from "../map/GisLayerManagerPanel";
 import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
 
 afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
 });
 
 const SAMPLE_RASTER_RESULT: Extract<DesktopLocalGisInspectResult, { ok: true }> = {
@@ -250,9 +242,16 @@ test("coordinate-based drop routing dispatches map drop to layer stack and chat 
     position: { x: 1600, y: 600 },
     scaleFactor: 2,
   });
-  await waitFor(() => assert.equal(getGeeLayerStoreSnapshot().layers.length, 1));
+  await waitFor(() =>
+    assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds.length, 1),
+  );
   assert.equal(calls[0].render_preview, true);
-  assert.equal(getGeeLayerStoreSnapshot().layers[0].sourceKind, "local_raster");
+  {
+    const ws = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+    const first = ws.layersById[ws.orderedLayerIds[0]];
+    assert.equal(first?.origin, "local_file");
+    assert.equal(first?.renderKind, "cog_image");
+  }
 
   // Drop shapefile bundle onto chat zone (physical coords with scaleFactor=2 -> CSS 200, 300)
   emitLocalDesktopHostEvent("workbench:file-drop", {
@@ -272,8 +271,15 @@ test("coordinate-based drop routing dispatches map drop to layer stack and chat 
   const loadBtn = view.container.querySelector('[data-testid^="composer-attachment-load-map-"]') as HTMLButtonElement;
   assert.ok(loadBtn);
   fireEvent.click(loadBtn);
-  await waitFor(() => assert.equal(getGeeLayerStoreSnapshot().layers.length, 2));
-  assert.equal(getGeeLayerStoreSnapshot().layers[0].sourceKind, "local_vector");
+  await waitFor(() =>
+    assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds.length, 2),
+  );
+  {
+    const ws = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+    const top = ws.layersById[ws.orderedLayerIds[0]];
+    assert.equal(top?.origin, "local_file");
+    assert.equal(top?.renderKind, "geojson_vector");
+  }
 });
 
 test("toWireAttachments emits strictly allowed SendAttachment fields without UI-only GIS properties", () => {
@@ -293,43 +299,39 @@ test("toWireAttachments emits strictly allowed SendAttachment fields without UI-
   assert.ok(!("gisKind" in wire[0]));
 });
 
-test("unified layer stack shows Set as AOI button and keeps local layers visible when GEE bridge is disabled", async () => {
-  pushGeeMapLayer({
+test("unified layer manager shows Set as AOI button and keeps local layers visible with local_file origin", async () => {
+  unifiedMapLayerStore.upsertLayer("manual", {
     id: "local-gis:D:/data/study.shp",
+    origin: "local_file",
+    renderKind: "geojson_vector",
     title: "study.shp",
-    datasetId: "local_vector",
-    operation: "vector",
-    sourceKind: "local_vector",
-    localPath: "D:/data/study.shp",
     bbox: [117.0, 31.6, 117.5, 32.1],
-    tileUrlTemplate: null,
-    previewDataUrl: null,
-    vectorGeoJson: SAMPLE_VECTOR_RESULT.vector_geojson as Record<string, any>,
-    aoiGeometry: SAMPLE_VECTOR_RESULT.aoi_geometry as Record<string, any>,
-    visMin: 0,
-    visMax: 1,
-    palette: [],
-    unit: "",
+    provenance: { filePath: "D:/data/study.shp", fileFormat: "shapefile" },
+    payload: {
+      renderKind: "geojson_vector",
+      data: SAMPLE_VECTOR_RESULT.vector_geojson as Record<string, unknown>,
+      aoiGeometry: SAMPLE_VECTOR_RESULT.aoi_geometry as Record<string, unknown>,
+    },
   });
 
   const aoiCalls: Array<{ id: string; localPath?: string | null }> = [];
   const view = render(
-    <GeeLayerStackHud
-      onSetLayerAsAoi={(layer) => aoiCalls.push({ id: layer.id, localPath: layer.localPath })}
+    <GisLayerManagerPanel
+      workspaceId="manual"
+      onSetLayerAsAoi={(layer) => aoiCalls.push({ id: layer.id, localPath: layer.provenance.filePath })}
     />,
   );
 
-  // Unified title switches away from GEE-only label when local layers are present
-  assert.match(view.container.textContent || "", /地图图层栈 \(1\)/);
+  const badge = view.getByTestId("gis-layer-origin-badge-local-gis:D:/data/study.shp");
+  assert.equal(badge.getAttribute("data-origin"), "local_file");
 
   const btn = view.container.querySelector(
-    '[data-testid="gee-layer-set-aoi-local-gis:D:/data/study.shp"]',
+    '[data-testid="gis-layer-set-aoi-local-gis:D:/data/study.shp"]',
   ) as HTMLButtonElement;
-  assert.ok(btn, "Set as AOI button must exist on unified layer stack item");
+  assert.ok(btn, "Set as AOI button must exist on unified layer manager item");
   fireEvent.click(btn);
   assert.equal(aoiCalls.length, 1);
   assert.equal(aoiCalls[0].localPath, "D:/data/study.shp");
-
 });
 
 test("degraded gpkg / unreferenced raster fails map push with reason but builds valid chat ref", () => {
@@ -499,9 +501,12 @@ test("KML with consecutive duplicate vertices succeeds through both map-layer dr
   const inspected = await inspectLocalGisFile("D:/data/dup_ring.kml", { renderPreview: true });
   const pushed = pushLocalGisResultToMapLayer(inspected);
   assert.equal(pushed.ok, true);
-  assert.equal(getGeeLayerStoreSnapshot().layers.length, 1);
-  assert.equal(getGeeLayerStoreSnapshot().layers[0].sourceKind, "local_vector");
-  assert.deepEqual(getGeeLayerStoreSnapshot().layers[0].bbox, [117.1, 31.7, 117.4, 32.0]);
+  const wsAfterKml = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+  assert.equal(wsAfterKml.orderedLayerIds.length, 1);
+  const kmlLayer = wsAfterKml.layersById[wsAfterKml.orderedLayerIds[0]];
+  assert.equal(kmlLayer?.origin, "local_file");
+  assert.equal(kmlLayer?.renderKind, "geojson_vector");
+  assert.deepEqual(kmlLayer?.bbox, [117.1, 31.7, 117.4, 32.0]);
 
   // 2) AOI-panel drop path
   const aoiImported = await importVectorPreview(
@@ -708,7 +713,11 @@ test("DesktopAgentWorkbench ignores late Load-to-Map completion after session sw
   resolveDeferredPreview(SAMPLE_RASTER_RESULT);
   await new Promise((r) => setTimeout(r, 30));
 
-  assert.equal(getGeeLayerStoreSnapshot().layers.length, 0, "stale Load-to-Map must not push layer");
+  assert.equal(
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds.length,
+    0,
+    "stale Load-to-Map must not push layer",
+  );
   assert.ok(!panelOpenCalls.includes(true), "stale Load-to-Map must not open map split pane");
   assert.ok(
     view.container.querySelector('[data-testid="composer-attachment-error"]') === null,
@@ -855,7 +864,10 @@ test("deferred polygon vector layers require on-demand AOI resolution instead of
   const pushedDeferred = pushLocalGisResultToMapLayer(deferredResult);
   assert.equal(pushedDeferred.ok, true);
   if (pushedDeferred.ok) {
-    assert.equal(pushedDeferred.layer.aoiGeometryDeferred, true);
+    assert.equal(pushedDeferred.layer.payload.renderKind, "geojson_vector");
+    if (pushedDeferred.layer.payload.renderKind === "geojson_vector") {
+      assert.equal(pushedDeferred.layer.payload.aoiGeometryDeferred, true);
+    }
     assert.equal(requiresDeferredVectorAoiResolution(pushedDeferred.layer), true);
   }
 
@@ -875,7 +887,10 @@ test("deferred polygon vector layers require on-demand AOI resolution instead of
   const pushedResolved = pushLocalGisResultToMapLayer(SAMPLE_VECTOR_RESULT);
   assert.equal(pushedResolved.ok, true);
   if (pushedResolved.ok) {
-    assert.equal(pushedResolved.layer.aoiGeometryDeferred, false);
+    assert.equal(pushedResolved.layer.payload.renderKind, "geojson_vector");
+    if (pushedResolved.layer.payload.renderKind === "geojson_vector") {
+      assert.equal(pushedResolved.layer.payload.aoiGeometryDeferred, false);
+    }
     assert.equal(requiresDeferredVectorAoiResolution(pushedResolved.layer), false);
   }
 
@@ -929,27 +944,25 @@ test("pushLocalGisResultToMapLayer forwards Crameri colormap_id and stretch boun
   const pushedVel = pushLocalGisResultToMapLayer(velRes, "manual");
   assert.equal(pushedVel.ok, true);
   if (pushedVel.ok) {
-    assert.equal(pushedVel.layer.colormapId, "roma");
-    assert.equal(pushedVel.layer.stretchVmin, -42.5);
-    assert.equal(pushedVel.layer.stretchVmax, 42.5);
-    assert.equal(pushedVel.layer.zeroAnchored, true);
-    assert.equal(pushedVel.layer.visMin, -42.5);
-    assert.equal(pushedVel.layer.visMax, 42.5);
-    assert.deepEqual(pushedVel.layer.palette, [...CRAMERI_BASE_STOPS.roma]);
+    assert.equal(pushedVel.layer.origin, "local_file");
+    assert.equal(pushedVel.layer.style.colormapId, "roma");
+    assert.equal(pushedVel.layer.style.stretchVmin, -42.5);
+    assert.equal(pushedVel.layer.style.stretchVmax, 42.5);
+    assert.equal(pushedVel.layer.style.legend?.zeroAnchored, true);
+    assert.deepEqual(pushedVel.layer.style.legend?.palette, [...CRAMERI_BASE_STOPS.roma]);
   }
-  const velRec = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[
-    "local-gis:D:/data/los_velocity.tif"
-  ];
-  assert.ok(velRec && velRec.sourceKind === "local_file");
-  assert.equal(velRec.colormapId, "roma");
-  assert.equal(velRec.stretchVmin, -42.5);
-  assert.equal(velRec.stretchVmax, 42.5);
-  assert.equal(velRec.zeroAnchored, true);
-  assert.equal(velRec.legend.continuous?.colormapId, "roma");
-  assert.equal(velRec.legend.continuous?.zeroAnchored, true);
-  assert.equal(velRec.legend.continuous?.min, -42.5);
-  assert.equal(velRec.legend.continuous?.max, 42.5);
-  assert.deepEqual(velRec.legend.continuous?.palette, [...CRAMERI_BASE_STOPS.roma]);
+  const velRec =
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById[
+      "local-gis:D:/data/los_velocity.tif"
+    ];
+  assert.ok(velRec && velRec.origin === "local_file");
+  assert.equal(velRec.style.colormapId, "roma");
+  assert.equal(velRec.style.stretchVmin, -42.5);
+  assert.equal(velRec.style.stretchVmax, 42.5);
+  assert.equal(velRec.style.legend?.zeroAnchored, true);
+  assert.equal(velRec.style.legend?.min, -42.5);
+  assert.equal(velRec.style.legend?.max, 42.5);
+  assert.deepEqual(velRec.style.legend?.palette, [...CRAMERI_BASE_STOPS.roma]);
 
   // Asymmetric coastal topo-bathy DEM (oleron) preserves zeroAnchored=true and exact asymmetric bounds
   const coastalDemRes: Extract<DesktopLocalGisInspectResult, { ok: true }> = {
@@ -963,16 +976,15 @@ test("pushLocalGisResultToMapLayer forwards Crameri colormap_id and stretch boun
   };
   const pushedCoastal = pushLocalGisResultToMapLayer(coastalDemRes, "manual");
   assert.equal(pushedCoastal.ok, true);
-  const coastalRec = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[
-    "local-gis:D:/data/coastal_oleron_dem.tif"
-  ];
-  assert.ok(coastalRec && coastalRec.sourceKind === "local_file");
-  assert.equal(coastalRec.colormapId, "oleron");
-  assert.equal(coastalRec.zeroAnchored, true);
-  assert.equal(coastalRec.legend.continuous?.colormapId, "oleron");
-  assert.equal(coastalRec.legend.continuous?.zeroAnchored, true);
-  assert.equal(coastalRec.legend.continuous?.min, -250);
-  assert.equal(coastalRec.legend.continuous?.max, 1400);
+  const coastalRec =
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById[
+      "local-gis:D:/data/coastal_oleron_dem.tif"
+    ];
+  assert.ok(coastalRec && coastalRec.origin === "local_file");
+  assert.equal(coastalRec.style.colormapId, "oleron");
+  assert.equal(coastalRec.style.legend?.zeroAnchored, true);
+  assert.equal(coastalRec.style.legend?.min, -250);
+  assert.equal(coastalRec.style.legend?.max, 1400);
 
   // Categorical GDAL palette rasters keep empty continuous legend so RasterColorbarLegendCard is not misleading.
   const palRes: Extract<DesktopLocalGisInspectResult, { ok: true }> = {
@@ -986,12 +998,13 @@ test("pushLocalGisResultToMapLayer forwards Crameri colormap_id and stretch boun
   const pushedPal = pushLocalGisResultToMapLayer(palRes, "manual");
   assert.equal(pushedPal.ok, true);
   if (pushedPal.ok) {
-    assert.equal(pushedPal.layer.colormapId, "gdal_palette");
-    assert.deepEqual(pushedPal.layer.palette, []);
+    assert.equal(pushedPal.layer.style.colormapId, "gdal_palette");
+    assert.equal(pushedPal.layer.style.legend?.palette, undefined);
   }
-  const palRec = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "manual").layersById[
-    "local-gis:D:/data/worldcover.tif"
-  ];
-  assert.ok(palRec && palRec.sourceKind === "local_file");
-  assert.equal(palRec.legend.continuous, undefined);
+  const palRec =
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById[
+      "local-gis:D:/data/worldcover.tif"
+    ];
+  assert.ok(palRec && palRec.origin === "local_file");
+  assert.equal(palRec.style.legend, undefined);
 });

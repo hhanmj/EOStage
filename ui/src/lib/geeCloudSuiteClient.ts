@@ -1,23 +1,9 @@
-import {
-  clearUnpinnedWorkspaceCloudLayers,
-  copyWorkspaceCloudLayersToManual,
-  getWorkspaceCloudSnapshot,
-  migrateWorkspaceCloudLayers,
-  pushWorkspaceCloudLayer,
-  removeWorkspaceCloudLayer,
-  resetMapLayerStoreForTest,
-  resetWorkspaceCloudLayers,
-  setWorkspaceCloudSwipePair,
-  setWorkspaceCloudSwipeState,
-  subscribeMapLayerStore,
-  truncateWorkspaceCloudLayersFromSeq,
-  updateWorkspaceCloudLayer,
-  zoomToWorkspaceCloudBbox,
-  type CloudLayerStoreSnapshot,
-  type CloudMapLayerItem,
-  type CloudSwipeState,
-  type MapWorkspaceId,
-} from "./mapLayerStore.ts";
+import { unifiedMapLayerStore } from "./mapLayers/unifiedMapLayerStore.ts";
+import type {
+  BboxTuple,
+  LayerLegendSpec,
+  MapWorkspaceId,
+} from "./mapLayers/unifiedTypes.ts";
 import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
 import { getCurrentLocale, t, translate } from "@/i18n";
 
@@ -746,79 +732,8 @@ export function resolveSessionIdFromWorkspaceId(
   return sid;
 }
 // ============================================================================
-// Workspace-Bucketed Cloud Layer Facade (backed exclusively by `mapLayerStore`)
+// Pure GEE Artifact -> Unified Map Layer Store Registration
 // ============================================================================
-
-export type GeeMapLayerItem = CloudMapLayerItem;
-export type GeeSwipeState = CloudSwipeState;
-export type GeeLayerStoreSnapshot = CloudLayerStoreSnapshot;
-
-export function getGeeLayerStoreSnapshot(
-  workspaceId: MapWorkspaceId = "manual"
-): GeeLayerStoreSnapshot {
-  return getWorkspaceCloudSnapshot(workspaceId);
-}
-
-export function subscribeGeeLayerStore(listener: () => void): () => void {
-  return subscribeMapLayerStore(listener);
-}
-
-export function resetGeeLayerStoreForTest(): void {
-  resetMapLayerStoreForTest();
-}
-
-export function resetWorkspaceGeeLayers(workspaceId: MapWorkspaceId): void {
-  resetWorkspaceCloudLayers(workspaceId);
-}
-
-export function migrateWorkspaceGeeLayers(
-  fromWorkspaceId: MapWorkspaceId,
-  toWorkspaceId: MapWorkspaceId
-): void {
-  migrateWorkspaceCloudLayers(fromWorkspaceId, toWorkspaceId);
-}
-
-/**
- * Explicit Copy-on-Handoff helper: deep-clones cloud / vector / local GIS layers
- * (and active swipe pair if present) from an Agent session workspace into Manual Workbench
- * ONLY when explicitly invoked by the user's sync-to-workbench action.
- */
-export function copyWorkspaceGeeLayersToManual(sourceWorkspaceId: MapWorkspaceId): number {
-  return copyWorkspaceCloudLayersToManual(sourceWorkspaceId);
-}
-
-/**
- * Atomic turn-revert rollback: removes all cloud layers in `workspaceId` whose
- * `createdAtEventSeq >= beforeSeq` and clears dangling swipe references.
- */
-export function truncateWorkspaceGeeLayersFromSeq(
-  workspaceId: MapWorkspaceId,
-  beforeSeq: number
-): string[] {
-  return truncateWorkspaceCloudLayersFromSeq(workspaceId, beforeSeq);
-}
-
-/**
- * Registers a GIS layer (GEE cloud, local raster/vector, or geo-compute
- * output) directly through the unified registry with an EXPLICIT sourceKind
- * resolved by the legacy adapter — local and compute layers are never
- * smuggled behind a `gee:` cloud shell. The registry is the single source of
- * truth; the legacy cloud snapshot is derived from it on read.
- */
-export function pushGeeMapLayer(
-  input: Omit<GeeMapLayerItem, "visible" | "opacity" | "pinned"> & {
-    visible?: boolean;
-    opacity?: number;
-    pinned?: boolean;
-  },
-  autoZoomOrWorkspace: boolean | MapWorkspaceId = true,
-  workspaceIdArg: MapWorkspaceId = "manual"
-): GeeMapLayerItem {
-  const autoZoom = typeof autoZoomOrWorkspace === "boolean" ? autoZoomOrWorkspace : true;
-  const workspaceId: MapWorkspaceId =
-    typeof autoZoomOrWorkspace === "string" ? autoZoomOrWorkspace : workspaceIdArg;
-  return pushWorkspaceCloudLayer(input, autoZoom, workspaceId);
-}
 
 export function formatCompactGeeDateRangeTag(
   startDate?: string | null,
@@ -880,6 +795,28 @@ export function resolveGeeArtifactDisplayTitle(record: GeeArtifactRecord): strin
   return `${baseTitle} (${tag})`;
 }
 
+function buildGeeRasterPayload(
+  tileUrlTemplate: string | null | undefined,
+  previewDataUrl: string | null | undefined,
+  bbox: BboxTuple,
+) {
+  const tileUrl = typeof tileUrlTemplate === "string" ? tileUrlTemplate.trim() : "";
+  const imgUrl = typeof previewDataUrl === "string" ? previewDataUrl.trim() : "";
+  if (tileUrl) {
+    return {
+      renderKind: "xyz_tile" as const,
+      tileUrlTemplate: tileUrl,
+      bounds: bbox,
+      ...(imgUrl ? { previewDataUrl: imgUrl } : {}),
+    };
+  }
+  return {
+    renderKind: "cog_image" as const,
+    ...(imgUrl ? { imageUrl: imgUrl } : {}),
+    bounds: bbox,
+  };
+}
+
 export function pushGeeArtifactToMap(
   record: GeeArtifactRecord,
   mode: "single" | "swipe" = "single",
@@ -887,7 +824,10 @@ export function pushGeeArtifactToMap(
   options?: { createdAtEventSeq?: number | null; autoZoom?: boolean }
 ): void {
   const createdAtEventSeq = options?.createdAtEventSeq ?? null;
+  const autoZoom = options?.autoZoom ?? true;
   const displayTitle = resolveGeeArtifactDisplayTitle(record);
+  const bbox: BboxTuple = record.bbox;
+
   if (
     mode === "swipe" &&
     (record.before_tile_url_template || record.before_preview_data_url) &&
@@ -895,110 +835,168 @@ export function pushGeeArtifactToMap(
   ) {
     const beforeId = `${record.artifact_id}-before`;
     const afterId = `${record.artifact_id}-after`;
-    const beforeLayer: GeeMapLayerItem = {
-      id: beforeId,
-      title: t("mapWorkbench.gee.beforePeriodSuffix", { title: displayTitle }),
-      datasetId: record.dataset_id,
-      operation: "before",
-      bbox: record.bbox,
-      visible: true,
-      opacity: 0.92,
-      pinned: true,
-      tileUrlTemplate: record.before_tile_url_template,
-      previewDataUrl: record.before_preview_data_url,
-      visMin: -1,
-      visMax: 1,
-      palette: ["#d73027", "#fee08b", "#1a9850"],
-      unit: record.unit,
-      createdAtEventSeq,
-      artifactId: record.artifact_id,
-    };
-    const afterLayer: GeeMapLayerItem = {
-      id: afterId,
-      title: t("mapWorkbench.gee.afterPeriodSuffix", { title: displayTitle }),
-      datasetId: record.dataset_id,
-      operation: "after",
-      bbox: record.bbox,
-      visible: true,
-      opacity: 0.92,
-      pinned: true,
-      tileUrlTemplate: record.after_tile_url_template,
-      previewDataUrl: record.after_preview_data_url,
-      visMin: -1,
-      visMax: 1,
-      palette: ["#d73027", "#fee08b", "#1a9850"],
-      unit: record.unit,
-      createdAtEventSeq,
-      artifactId: record.artifact_id,
-    };
-    setWorkspaceCloudSwipePair(
-      beforeLayer,
-      afterLayer,
-      record.bbox,
-      workspaceId,
-      options?.autoZoom ?? true
+    const beforePayload = buildGeeRasterPayload(
+      record.before_tile_url_template,
+      record.before_preview_data_url,
+      bbox,
     );
+    const afterPayload = buildGeeRasterPayload(
+      record.after_tile_url_template,
+      record.after_preview_data_url,
+      bbox,
+    );
+    const swipePalette = ["#d73027", "#fee08b", "#1a9850"];
+    const swipeLegend: LayerLegendSpec = {
+      min: -1,
+      max: 1,
+      unit: record.unit || undefined,
+      palette: swipePalette,
+    };
+    unifiedMapLayerStore.upsertLayer(
+      workspaceId,
+      {
+        id: beforeId,
+        origin: "gee_cloud",
+        renderKind: beforePayload.renderKind,
+        title: t("mapWorkbench.gee.beforePeriodSuffix", { title: displayTitle }),
+        subtitle: record.dataset_id,
+        bbox,
+        pinned: true,
+        removable: true,
+        reorderable: true,
+        swipeEligible: true,
+        style: {
+          visible: true,
+          opacity: 0.92,
+          blendMode: "normal",
+          stretchVmin: -1,
+          stretchVmax: 1,
+          legend: swipeLegend,
+        },
+        provenance: {
+          datasetId: record.dataset_id,
+          artifactId: record.artifact_id,
+          operation: "before",
+          ...(createdAtEventSeq != null && Number.isFinite(createdAtEventSeq)
+            ? { agentTurnSeq: createdAtEventSeq }
+            : {}),
+        },
+        payload: beforePayload,
+        metadata: {
+          unit: record.unit || "",
+          palette: swipePalette,
+          operation: "before",
+          artifactId: record.artifact_id,
+        },
+      },
+      { autoZoom: false, placeOnTop: true },
+    );
+    unifiedMapLayerStore.upsertLayer(
+      workspaceId,
+      {
+        id: afterId,
+        origin: "gee_cloud",
+        renderKind: afterPayload.renderKind,
+        title: t("mapWorkbench.gee.afterPeriodSuffix", { title: displayTitle }),
+        subtitle: record.dataset_id,
+        bbox,
+        pinned: true,
+        removable: true,
+        reorderable: true,
+        swipeEligible: true,
+        style: {
+          visible: true,
+          opacity: 0.92,
+          blendMode: "normal",
+          stretchVmin: -1,
+          stretchVmax: 1,
+          legend: swipeLegend,
+        },
+        provenance: {
+          datasetId: record.dataset_id,
+          artifactId: record.artifact_id,
+          operation: "after",
+          ...(createdAtEventSeq != null && Number.isFinite(createdAtEventSeq)
+            ? { agentTurnSeq: createdAtEventSeq }
+            : {}),
+        },
+        payload: afterPayload,
+        metadata: {
+          unit: record.unit || "",
+          palette: swipePalette,
+          operation: "after",
+          artifactId: record.artifact_id,
+        },
+      },
+      { autoZoom, placeOnTop: true },
+    );
+    unifiedMapLayerStore.setSwipeState(workspaceId, {
+      active: true,
+      leftLayerId: beforeId,
+      rightLayerId: afterId,
+      splitRatio: 0.5,
+    });
     return;
   }
 
-  pushGeeMapLayer(
+  const palette = Array.isArray(record.palette) ? record.palette : [];
+  const hasVector = Boolean(record.vector_geojson);
+  const payload = hasVector
+    ? {
+        renderKind: "geojson_vector" as const,
+        data: record.vector_geojson as Record<string, unknown>,
+      }
+    : buildGeeRasterPayload(record.tile_url_template, record.preview_data_url, bbox);
+  const legend: LayerLegendSpec | undefined =
+    !hasVector &&
+    Number.isFinite(record.vis_min) &&
+    Number.isFinite(record.vis_max)
+      ? {
+          min: record.vis_min,
+          max: record.vis_max,
+          unit: record.unit || undefined,
+          ...(palette.length >= 2 ? { palette } : {}),
+        }
+      : undefined;
+
+  unifiedMapLayerStore.upsertLayer(
+    workspaceId,
     {
       id: record.artifact_id,
+      origin: "gee_cloud",
+      renderKind: payload.renderKind,
       title: displayTitle,
-      datasetId: record.dataset_id,
-      operation: record.operation,
-      bbox: record.bbox,
-      tileUrlTemplate: record.tile_url_template,
-      previewDataUrl: record.preview_data_url,
-      vectorGeoJson: record.vector_geojson ?? null,
-      visMin: record.vis_min,
-      visMax: record.vis_max,
-      palette: Array.isArray(record.palette) ? record.palette : [],
-      unit: record.unit || "",
-      stats: record.stats,
+      subtitle: record.dataset_id,
+      bbox,
       pinned: false,
-      createdAtEventSeq,
-      artifactId: record.artifact_id,
+      removable: true,
+      reorderable: true,
+      swipeEligible: !hasVector,
+      style: {
+        visible: true,
+        opacity: hasVector ? 0.95 : 0.9,
+        blendMode: "normal",
+        ...(Number.isFinite(record.vis_min) ? { stretchVmin: record.vis_min } : {}),
+        ...(Number.isFinite(record.vis_max) ? { stretchVmax: record.vis_max } : {}),
+        ...(legend ? { legend } : {}),
+      },
+      provenance: {
+        datasetId: record.dataset_id,
+        artifactId: record.artifact_id,
+        operation: record.operation,
+        ...(createdAtEventSeq != null && Number.isFinite(createdAtEventSeq)
+          ? { agentTurnSeq: createdAtEventSeq }
+          : {}),
+      },
+      payload,
+      metadata: {
+        unit: record.unit || "",
+        palette,
+        stats: record.stats ?? null,
+        operation: record.operation,
+        artifactId: record.artifact_id,
+      },
     },
-    options?.autoZoom ?? true,
-    workspaceId
+    { autoZoom, placeOnTop: true },
   );
-}
-
-export function updateGeeMapLayer(
-  id: string,
-  patch: Partial<
-    Pick<
-      GeeMapLayerItem,
-      "visible" | "opacity" | "pinned" | "title" | "tileUrlTemplate" | "visMin" | "visMax" | "palette"
-    >
-  >,
-  workspaceId: MapWorkspaceId = "manual"
-): void {
-  updateWorkspaceCloudLayer(id, patch, workspaceId);
-}
-
-export function removeGeeMapLayer(
-  id: string,
-  workspaceId: MapWorkspaceId = "manual"
-): void {
-  removeWorkspaceCloudLayer(id, workspaceId);
-}
-
-export function clearUnpinnedGeeMapLayers(workspaceId: MapWorkspaceId = "manual"): void {
-  clearUnpinnedWorkspaceCloudLayers(workspaceId);
-}
-
-export function setGeeSwipeState(
-  patch: Partial<GeeSwipeState>,
-  workspaceId: MapWorkspaceId = "manual"
-): void {
-  setWorkspaceCloudSwipeState(patch, workspaceId);
-}
-
-export function zoomToGeeBbox(
-  bbox: [number, number, number, number],
-  workspaceId: MapWorkspaceId = "manual"
-): void {
-  zoomToWorkspaceCloudBbox(bbox, workspaceId);
 }

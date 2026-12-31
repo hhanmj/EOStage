@@ -42,6 +42,7 @@ import {
   createDefaultGroupVisibility,
   createDefaultSwipeState,
   getDefaultBrowserStorage,
+  isEphemeralUnifiedLayer,
   normalizeUnifiedWorkspaceId,
   type DebouncedPersistenceController,
   type StorageAdapter,
@@ -75,6 +76,8 @@ export interface CreateUnifiedMapLayerStoreOptions {
   debounceMs?: number;
   maxStorageBytes?: number;
   autoHydrate?: boolean;
+  /** When true, ignore persistence writes/flushes until `hydrateFromStorage()` runs. */
+  deferPersistenceUntilHydrated?: boolean;
 }
 
 const EMPTY_WORKSPACE_CACHE_MAX_SIZE = 64;
@@ -318,8 +321,10 @@ export function createUnifiedMapLayerStore(
     },
   };
 
+  let hydrated = Boolean(options?.autoHydrate) || !options?.deferPersistenceUntilHydrated;
+
   const notify = (shouldPersist = true): void => {
-    if (shouldPersist) {
+    if (shouldPersist && hydrated) {
       persistence.scheduleSave(state);
     }
     for (const listener of listeners) {
@@ -363,6 +368,7 @@ export function createUnifiedMapLayerStore(
   const hydrateFromStorage = (): boolean => {
     // Cancel any pending debounced save before applying freshly hydrated disk state.
     persistence.dispose();
+    hydrated = true;
     const loaded =
       persistence.load() ??
       (resolvedStorage ? migrateLegacyStorage(resolvedStorage, undefined, storageKey) : null);
@@ -1176,18 +1182,24 @@ export function createUnifiedMapLayerStore(
       }
       const target = state.workspaces[toKey] ?? createEmptyWorkspaceSnapshot(toKey);
       const mergedLayersById: Record<string, UnifiedMapLayer> = { ...target.layersById };
+      const promotedIds: string[] = [];
       for (const id of source.orderedLayerIds) {
         const layer = source.layersById[id];
-        if (!layer) continue;
+        if (!layer || isEphemeralUnifiedLayer(layer)) continue;
         mergedLayersById[id] = {
           ...layer,
           workspaceId: toKey,
         };
+        promotedIds.push(id);
       }
+      if (promotedIds.length === 0 && !source.swipe.active && !source.viewportCommand) {
+        return false;
+      }
+      const promotedSet = new Set(promotedIds);
       const mergedOrder = sortOrderedLayerIdsByStrata(
         [
-          ...source.orderedLayerIds,
-          ...target.orderedLayerIds.filter((id) => !source.layersById[id]),
+          ...promotedIds,
+          ...target.orderedLayerIds.filter((id) => !promotedSet.has(id)),
         ],
         mergedLayersById,
       );
@@ -1243,7 +1255,7 @@ export function createUnifiedMapLayerStore(
 
       for (const id of source.orderedLayerIds) {
         const orig = source.layersById[id];
-        if (!orig) continue;
+        if (!orig || isEphemeralUnifiedLayer(orig)) continue;
         const cloned = deepClone(orig);
         cloned.workspaceId = toKey;
         if (clearTurnSeq) {
@@ -1253,10 +1265,13 @@ export function createUnifiedMapLayerStore(
         clonedLayers.push(cloned);
       }
 
+      if (clonedLayers.length === 0) return 0;
+
+      const copiedIdSet = new Set(clonedLayers.map((layer) => layer.id));
       const nextOrder = sortOrderedLayerIdsByStrata(
         [
-          ...source.orderedLayerIds.filter((id) => Boolean(nextLayersById[id])),
-          ...target.orderedLayerIds.filter((id) => !source.layersById[id]),
+          ...source.orderedLayerIds.filter((id) => copiedIdSet.has(id)),
+          ...target.orderedLayerIds.filter((id) => !copiedIdSet.has(id)),
         ],
         nextLayersById,
       );
@@ -1341,6 +1356,7 @@ export function createUnifiedMapLayerStore(
     },
 
     flushPersistence(): boolean {
+      if (!hydrated) return false;
       return persistence.flush(state);
     },
 
@@ -1352,6 +1368,7 @@ export function createUnifiedMapLayerStore(
       persistence.dispose();
       emptyWorkspaceCache.clear();
       focusSequence = 1;
+      hydrated = !options?.deferPersistenceUntilHydrated;
       state = {
         schemaVersion: 2,
         version: 0,
@@ -1444,4 +1461,5 @@ export { isLayerEffectivelyVisible };
 
 export const unifiedMapLayerStore: UnifiedMapLayerStore = createUnifiedMapLayerStore({
   autoHydrate: false,
+  deferPersistenceUntilHydrated: true,
 });

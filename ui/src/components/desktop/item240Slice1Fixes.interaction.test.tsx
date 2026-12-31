@@ -12,6 +12,7 @@ import { DesktopTitlebar } from "./DesktopTitlebar";
 import { AgentPlanCard } from "./AgentPlanCard";
 import { AgentConfirmCard } from "./AgentConfirmCard";
 import { UnifiedTurnProcessHeader } from "./agent/AgentThinkingCard";
+import { computeUnifiedBaseLayerId } from "../../lib/spatial/unifiedMapLibreRenderer";
 import { WorkbenchMap } from "../WorkbenchMap";
 import { createMapLibreRuntime } from "../../test-utils/mapLibreRuntime";
 import {
@@ -241,8 +242,9 @@ test("Bug #4: AOI_BOUNDARY_SSOT locks pure white outline + deep charcoal casing,
   const fallbackLegend = view.getByTestId("map-dock-legend");
   assert.ok(fallbackLegend.textContent?.includes("边界外包框预览（在线轮廓暂不可用）"));
 
+  const adminBase = computeUnifiedBaseLayerId("transient:admin-boundary-preview");
   await waitFor(() => {
-    assert.ok(globe.layers.has("globe-extra-admin-boundary-preview-line"));
+    assert.ok(globe.layers.has(`${adminBase}-line`));
   });
   assert.equal(
     globe.layers.has("globe-external-vector:admin-boundary-preview"),
@@ -251,7 +253,7 @@ test("Bug #4: AOI_BOUNDARY_SSOT locks pure white outline + deep charcoal casing,
   );
   assert.ok(
     Array.isArray(
-      globe.layers.get("globe-extra-admin-boundary-preview-line")?.paint?.["line-dasharray"]
+      globe.layers.get(`${adminBase}-line`)?.paint?.["line-dasharray"]
     ),
     "fallback bbox line must carry line-dasharray"
   );
@@ -260,7 +262,7 @@ test("Bug #4: AOI_BOUNDARY_SSOT locks pure white outline + deep charcoal casing,
   const resolvedLegend = view.getByTestId("map-dock-legend");
   assert.ok(resolvedLegend.textContent?.includes("AOI 真实边界"));
   await waitFor(() => {
-    const lineLayer = globe.layers.get("globe-extra-admin-boundary-preview-line");
+    const lineLayer = globe.layers.get(`${adminBase}-line`);
     assert.ok(lineLayer);
     assert.equal(lineLayer.paint?.["line-color"], "#ffffff");
     assert.equal(lineLayer.paint?.["line-dasharray"], undefined);
@@ -271,10 +273,10 @@ test("Bug #4: AOI_BOUNDARY_SSOT locks pure white outline + deep charcoal casing,
     "resolved admin-boundary-preview must NOT carry purple externalVectors layer"
   );
   const fillOpacity =
-    globe.state.paints.get("globe-extra-admin-boundary-preview-fill:fill-opacity") ??
-    globe.layers.get("globe-extra-admin-boundary-preview-fill")?.paint?.["fill-opacity"];
+    globe.state.paints.get(`${adminBase}-fill:fill-opacity`) ??
+    globe.layers.get(`${adminBase}-fill`)?.paint?.["fill-opacity"];
   assert.equal(fillOpacity, 0, "resolved preview interior must stay hollow");
-  const casingLayer = globe.layers.get("globe-extra-admin-boundary-preview-casing");
+  const casingLayer = globe.layers.get(`${adminBase}-casing`);
   assert.equal(casingLayer?.paint?.["line-color"], "#0f172a");
   assert.equal(casingLayer?.paint?.["line-width"], 5);
 });
