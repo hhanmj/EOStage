@@ -2129,7 +2129,16 @@ export type DesktopApplicationBridge = {
     lat: number;
     zoom: number;
     release_ids: number[];
+    request_id?: string | null;
   }): Promise<import("./waybackLogic.ts").WaybackReleaseCaptureInfo[]>;
+  waybackInspectPointDatesDetailed?(request: {
+    lon: number;
+    lat: number;
+    zoom: number;
+    release_ids: number[];
+    request_id?: string | null;
+  }): Promise<import("./waybackLogic.ts").WaybackPointInspectResponse>;
+  waybackCancelPointDates?(requestId: string): Promise<boolean>;
   nisarSubsetSubmitBackground?(request: any): Promise<any>;
   nisarSubsetSubmitBackgroundBatch?(request: any): Promise<any>;
   nisarWriteMultiframeManifest?(request: any): Promise<any>;

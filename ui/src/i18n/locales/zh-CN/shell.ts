@@ -37,6 +37,7 @@ export const shell = {
     statusPartial: "部分就绪",
     statusMissing: "未安装 / 缺失",
     installPath: "安装路径",
+    installPathBundled: "内置（随主程序）",
     fileCount: "文件数",
     size: "磁盘占用",
     capabilities: "支持能力",

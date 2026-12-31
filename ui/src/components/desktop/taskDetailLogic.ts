@@ -553,7 +553,14 @@ export function resolveTaskDetailProviderLabel(
     return unknownLabel;
   }
 
-  return task.source_provider_id || unknownLabel;
+  if (
+    task.source_provider_id &&
+    !task.source_provider_id.trim().toLowerCase().startsWith("open_geodata.") &&
+    task.source_provider_id.trim().toLowerCase() !== "open_geodata.xyz_tiles"
+  ) {
+    return task.source_provider_id;
+  }
+  return unknownLabel;
 }
 
 export interface TaskDetailPageEntryLike {

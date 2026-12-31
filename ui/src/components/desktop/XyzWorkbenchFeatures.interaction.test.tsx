@@ -1,7 +1,7 @@
 import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
-import React from "react";
+import React, { act } from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { waitFor, within } from "@testing-library/react";
 import { registerHooks } from "node:module";
@@ -465,5 +465,249 @@ test("DesktopWorkbench first-run storage-required resume submits XYZ via async a
     asyncSubmittedSpecs.length,
     1,
     "custom GCJ-02 task must NOT submit before Native GIS runtime is installed",
+  );
+});
+
+test("WaybackPanel cancel button stops in-flight point-dates lookup promptly and sends cancel request", async () => {
+  const cancelledIds: string[] = [];
+  let resolveLookup: ((val: unknown) => void) | null = null;
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      openGeodataQuery: async (req: { dataset?: string }) => {
+        if (req.dataset === "esri_wayback_versions") {
+          return {
+            ok: true,
+            count: 1,
+            cache_source: "test",
+            fetched_at_epoch_secs: 1700000000,
+            versions: [
+              {
+                release_num: "12718",
+                release_date: "2026-12-17",
+                label: "Wayback 2026-12-17",
+                item_url: "",
+                metadata_layer_url: "",
+                layer_identifier: "",
+                tile_url_template: "",
+              },
+            ],
+          };
+        }
+        if (req.dataset === "esri_wayback_probe_zoom") {
+          return { ok: true, version_id: "12718", max_zoom: 19 };
+        }
+        return { ok: true };
+      },
+      waybackInspectPointDatesDetailed: () =>
+        new Promise((resolve) => {
+          resolveLookup = resolve;
+        }),
+      waybackCancelPointDates: async (requestId: string) => {
+        cancelledIds.push(requestId);
+        return true;
+      },
+    },
+  } as unknown as DesktopShellBridge);
+
+  const view = render(
+    <WaybackPanel
+      workingAoi={{ west: 114.2, south: 30.4, east: 114.4, north: 30.6 }}
+      selectedZooms={[12]}
+      activeVersionId="12718"
+      selectedPeriods={[{ releaseNum: "12718", dateLabel: "2026-12-17" }]}
+      probedMaxZoom={19}
+      onChangeActiveVersionId={() => {}}
+      onChangeSelectedPeriods={() => {}}
+      onChangeProbedMaxZoom={() => {}}
+    />,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("wayback-inspect-point-dates") !== null);
+  });
+
+  // Click compare -> button shows short loading label and inline Cancel button appears
+  fireEvent.click(view.getByTestId("wayback-inspect-point-dates"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("wayback-cancel-point-dates") !== null);
+  });
+  const btnWhileLoading = view.getByTestId("wayback-inspect-point-dates") as HTMLButtonElement;
+  assert.equal(btnWhileLoading.disabled, true);
+  assert.ok(
+    btnWhileLoading.textContent?.includes("查询中") || btnWhileLoading.textContent?.includes("Querying"),
+    `expected short loading label, got: ${btnWhileLoading.textContent}`,
+  );
+
+  // Click Cancel -> button re-enables immediately and cancel IPC is sent
+  fireEvent.click(view.getByTestId("wayback-cancel-point-dates"));
+  await waitFor(() => {
+    assert.equal(cancelledIds.length, 1);
+    assert.equal((view.getByTestId("wayback-inspect-point-dates") as HTMLButtonElement).disabled, false);
+  });
+  assert.ok(view.queryByTestId("wayback-point-dates-notice") !== null);
+
+  // Late response from cancelled lookup MUST be ignored
+  act(() => {
+    resolveLookup?.({
+      items: [
+        { release_id: 12718, release_date: "2026-12-17", capture_date: "2026-11-01" },
+      ],
+      inspected_count: 1,
+      total_count: 1,
+      partial: false,
+      timed_out: false,
+      cancelled: false,
+    });
+  });
+  assert.equal(view.queryByTestId("wayback-point-dates-table"), null);
+});
+
+test("WaybackPanel displays honest partial notice when point-dates lookup times out", async () => {
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      openGeodataQuery: async (req: { dataset?: string }) => {
+        if (req.dataset === "esri_wayback_versions") {
+          return {
+            ok: true,
+            count: 2,
+            cache_source: "test",
+            fetched_at_epoch_secs: 1700000000,
+            versions: [
+              {
+                release_num: "12718",
+                release_date: "2026-12-17",
+                label: "Wayback 2026-12-17",
+                item_url: "",
+                metadata_layer_url: "",
+                layer_identifier: "",
+                tile_url_template: "",
+              },
+              {
+                release_num: "3692",
+                release_date: "2025-11-18",
+                label: "Wayback 2025-11-18",
+                item_url: "",
+                metadata_layer_url: "",
+                layer_identifier: "",
+                tile_url_template: "",
+              },
+            ],
+          };
+        }
+        if (req.dataset === "esri_wayback_probe_zoom") {
+          return { ok: true, version_id: "12718", max_zoom: 19 };
+        }
+        return { ok: true };
+      },
+      waybackInspectPointDatesDetailed: async () => ({
+        items: [
+          {
+            release_id: 12718,
+            release_date: "2026-12-17",
+            capture_date: "2026-10-01",
+            source_desc: "Maxar",
+            resolution_m: 0.3,
+          },
+        ],
+        inspected_count: 1,
+        total_count: 2,
+        partial: true,
+        timed_out: true,
+        cancelled: false,
+      }),
+    },
+  } as unknown as DesktopShellBridge);
+
+  const view = render(
+    <WaybackPanel
+      workingAoi={{ west: 114.2, south: 30.4, east: 114.4, north: 30.6 }}
+      selectedZooms={[12]}
+      activeVersionId="12718"
+      selectedPeriods={[{ releaseNum: "12718", dateLabel: "2026-12-17" }]}
+      probedMaxZoom={19}
+      onChangeActiveVersionId={() => {}}
+      onChangeSelectedPeriods={() => {}}
+      onChangeProbedMaxZoom={() => {}}
+    />,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("wayback-inspect-point-dates") !== null);
+  });
+  fireEvent.click(view.getByTestId("wayback-inspect-point-dates"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("wayback-point-dates-table") !== null);
+    assert.ok(view.queryByTestId("wayback-point-dates-notice") !== null);
+  });
+  const notice = view.getByTestId("wayback-point-dates-notice").textContent || "";
+  assert.ok(notice.includes("1/2"), `expected partial ratio 1/2 in notice, got: ${notice}`);
+});
+
+test("WaybackPanel surfaces explicit error notice on IPC/upstream failure instead of empty metadata", async () => {
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      openGeodataQuery: async (req: { dataset?: string }) => {
+        if (req.dataset === "esri_wayback_versions") {
+          return {
+            ok: true,
+            count: 2,
+            cache_source: "test",
+            fetched_at_epoch_secs: 1700000000,
+            versions: [
+              {
+                release_num: "12718",
+                release_date: "2026-12-17",
+                label: "Wayback 2026-12-17",
+                item_url: "",
+                metadata_layer_url: "",
+                layer_identifier: "",
+                tile_url_template: "",
+              },
+              {
+                release_num: "10001",
+                release_date: "2025-11-18",
+                label: "Wayback 2025-11-18",
+                item_url: "",
+                metadata_layer_url: "",
+                layer_identifier: "",
+                tile_url_template: "",
+              },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+      waybackInspectPointDatesDetailed: async () => {
+        throw new Error("HTTP 503 Service Unavailable");
+      },
+    },
+  } as unknown as DesktopShellBridge);
+
+  const view = render(
+    <WaybackPanel
+      workingAoi={{ west: 114.2, south: 30.4, east: 114.4, north: 30.6 }}
+      selectedZooms={[12]}
+      activeVersionId="12718"
+      selectedPeriods={[{ releaseNum: "12718", dateLabel: "2026-12-17" }]}
+      probedMaxZoom={19}
+      onChangeActiveVersionId={() => {}}
+      onChangeSelectedPeriods={() => {}}
+      onChangeProbedMaxZoom={() => {}}
+    />,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("wayback-inspect-point-dates") !== null);
+  });
+  fireEvent.click(view.getByTestId("wayback-inspect-point-dates"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("wayback-point-dates-notice") !== null);
+  });
+  assert.ok(
+    view.queryByTestId("wayback-point-dates-empty") === null,
+    "upstream failure must NOT render the empty/no-metadata state",
   );
 });

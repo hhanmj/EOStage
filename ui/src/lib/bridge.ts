@@ -12666,20 +12666,85 @@ export async function inspectWaybackPointDatesBridge(request: {
   lat: number;
   zoom: number;
   release_ids: number[];
+  request_id?: string | null;
 }): Promise<import("./waybackLogic.ts").WaybackReleaseCaptureInfo[]> {
+  const detailed = await inspectWaybackPointDatesDetailedBridge(request);
+  return detailed.items;
+}
+
+export async function inspectWaybackPointDatesDetailedBridge(request: {
+  lon: number;
+  lat: number;
+  zoom: number;
+  release_ids: number[];
+  request_id?: string | null;
+}): Promise<import("./waybackLogic.ts").WaybackPointInspectResponse> {
+  const empty: import("./waybackLogic.ts").WaybackPointInspectResponse = {
+    items: [],
+    inspected_count: 0,
+    total_count: request.release_ids.length,
+    failed_count: 0,
+    partial: false,
+    timed_out: false,
+    cancelled: false,
+  };
   if (!isTauriDesktopHost()) {
-    return [];
+    return empty;
   }
   const bridge = getDesktopShellBridge();
+  const detailedFn = bridge?.application?.waybackInspectPointDatesDetailed;
+  if (typeof detailedFn === "function") {
+    try {
+      const res = await detailedFn(request);
+      return res ?? empty;
+    } catch (err) {
+      return {
+        ...empty,
+        failed_count: request.release_ids.length,
+        partial: true,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
   const fn = bridge?.application?.waybackInspectPointDates;
   if (typeof fn !== "function") {
-    return [];
+    return empty;
   }
   try {
     const rows = await fn(request);
-    return Array.isArray(rows) ? rows : [];
+    const items = Array.isArray(rows) ? rows : [];
+    return {
+      items,
+      inspected_count: items.length,
+      total_count: request.release_ids.length,
+      failed_count: 0,
+      partial: false,
+      timed_out: false,
+      cancelled: false,
+    };
+  } catch (err) {
+    return {
+      ...empty,
+      failed_count: request.release_ids.length,
+      partial: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function cancelWaybackPointDatesBridge(requestId: string): Promise<boolean> {
+  if (!isTauriDesktopHost()) {
+    return false;
+  }
+  const bridge = getDesktopShellBridge();
+  const fn = bridge?.application?.waybackCancelPointDates;
+  if (typeof fn !== "function") {
+    return false;
+  }
+  try {
+    return Boolean(await fn(requestId));
   } catch {
-    return [];
+    return false;
   }
 }
 
