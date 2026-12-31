@@ -1192,6 +1192,8 @@ fn run_sqlite_cached_pipeline(
                             repair_done = repair_done.saturating_add(1);
                             if matches!(kind, TileFetchKind::Base) {
                                 tracker.record_repaired(byte_len);
+                            } else {
+                                tracker.record_overlay_network_bytes(byte_len);
                             }
                             tracker.set_stage_progress(
                                 TileDownloadPhase::RepairingMissing,
@@ -1201,6 +1203,8 @@ fn run_sqlite_cached_pipeline(
                             );
                         } else if matches!(kind, TileFetchKind::Base) {
                             tracker.record_completed(byte_len);
+                        } else {
+                            tracker.record_overlay_network_bytes(byte_len);
                         }
                         tiles_since_disk_check += 1;
                         bytes_since_disk_check = bytes_since_disk_check.saturating_add(byte_len);
@@ -1377,6 +1381,8 @@ fn run_sqlite_cached_pipeline(
                             repaired_done = repaired_done.saturating_add(1);
                             if matches!(job.kind, TileFetchKind::Base) {
                                 tracker.record_repaired(byte_len);
+                            } else {
+                                tracker.record_overlay_network_bytes(byte_len);
                             }
                             tracker.set_stage_progress(
                                 TileDownloadPhase::RepairingMissing,
