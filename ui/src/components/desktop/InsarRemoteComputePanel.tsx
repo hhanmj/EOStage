@@ -14,7 +14,9 @@ import {
 import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { SpSelect } from "@/components/ui/SpSelect";
+import { Wsl2SetupWizard } from "@/components/settings/Wsl2SetupWizard";
 import type { RemoteComputeProjectBinding } from "@/shell/api/insarProject";
+import { DEFAULT_WSL2_SLURM_PARTITION_SENTINEL } from "@/shell/api/wsl2Runtime";
 import {
   DEFAULT_MAX_PULLBACK_BYTES,
   DOLPHIN_BANDWIDTH_OPTIONS,
@@ -161,11 +163,17 @@ export function InsarRemoteComputePanel({
     [aoiSnwe],
   );
 
+  const [targetMode, setTargetMode] = useState<"remote_ssh_slurm" | "local_wsl2">(
+    "remote_ssh_slurm",
+  );
+  const [wsl2Ready, setWsl2Ready] = useState(false);
   const [profiles, setProfiles] = useState<RemoteSshProfileRecord[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(true);
   const [selectedProfileId, setSelectedProfileId] = useState<string>(
     remoteComputeBinding?.profile_id?.trim() || "",
   );
+  const targetModeRef = useRef(targetMode);
+  targetModeRef.current = targetMode;
 
   const [engine, setEngine] = useState<RemoteInsarEngineKind>(
     resolveBindingEngine(remoteComputeBinding) ?? "isce2_tops_stack",
@@ -290,10 +298,25 @@ export function InsarRemoteComputePanel({
     setCancelConfirmArmed(false);
   }, [activeToken]);
 
-  const selectedProfile = useMemo(
-    () => profiles.find((p) => p.profile_id === selectedProfileId) ?? null,
-    [profiles, selectedProfileId],
+  const isLocalWsl2Mode = targetMode === "local_wsl2";
+
+  const modeProfiles = useMemo(
+    () => profiles.filter((p) => (p.target_kind === "local_wsl2") === isLocalWsl2Mode),
+    [profiles, isLocalWsl2Mode],
   );
+
+  const selectedProfile = useMemo(
+    () =>
+      modeProfiles.find((p) => p.profile_id === selectedProfileId) ??
+      profiles.find((p) => p.profile_id === selectedProfileId) ??
+      null,
+    [modeProfiles, profiles, selectedProfileId],
+  );
+
+  const isSelectedLocalWsl2 = isLocalWsl2Mode || selectedProfile?.target_kind === "local_wsl2";
+  const effectiveEngine: RemoteInsarEngineKind = isLocalWsl2Mode
+    ? "isce3_compass_nisar"
+    : engine;
 
   const applyProfileDefaults = useCallback(
     (profile: RemoteSshProfileRecord, overwrite = false) => {
@@ -323,6 +346,45 @@ export function InsarRemoteComputePanel({
     [effectiveProjectId],
   );
 
+  const handleWsl2ProfileSynced = useCallback(
+    (synced: RemoteSshProfileRecord) => {
+      setProfiles((prev) => {
+        const idx = prev.findIndex((p) => p.profile_id === synced.profile_id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = synced;
+          return next;
+        }
+        return [...prev, synced];
+      });
+      if (targetModeRef.current === "local_wsl2") {
+        setSelectedProfileId(synced.profile_id);
+        applyProfileDefaults(synced, false);
+      }
+    },
+    [applyProfileDefaults],
+  );
+
+  const handleTargetModeChange = useCallback(
+    (nextMode: "remote_ssh_slurm" | "local_wsl2") => {
+      setTargetMode(nextMode);
+      setPreflightResult(null);
+      setErrorState(null);
+      const wantWsl2 = nextMode === "local_wsl2";
+      if (wantWsl2) {
+        setEngine("isce3_compass_nisar");
+      }
+      const matching = profiles.filter((p) => (p.target_kind === "local_wsl2") === wantWsl2);
+      if (matching.length > 0) {
+        setSelectedProfileId(matching[0].profile_id);
+        applyProfileDefaults(matching[0], true);
+      } else {
+        setSelectedProfileId("");
+      }
+    },
+    [applyProfileDefaults, profiles],
+  );
+
   const loadProfilesAndJobs = useCallback(
     async (reconcileActive: boolean) => {
       const reqSeq = ++requestSeqRef.current;
@@ -334,13 +396,15 @@ export function InsarRemoteComputePanel({
         ]);
         if (!mountedRef.current || reqSeq !== requestSeqRef.current) return;
         setProfiles(profileList);
-        if (profileList.length > 0) {
+        const wantWsl2 = targetModeRef.current === "local_wsl2";
+        const modeList = profileList.filter((p) => (p.target_kind === "local_wsl2") === wantWsl2);
+        if (modeList.length > 0) {
           setSelectedProfileId((prev) => {
-            const existing = profileList.find((p) => p.profile_id === prev);
+            const existing = modeList.find((p) => p.profile_id === prev);
             const fromBinding = remoteComputeBinding?.profile_id
-              ? profileList.find((p) => p.profile_id === remoteComputeBinding.profile_id)
+              ? modeList.find((p) => p.profile_id === remoteComputeBinding.profile_id)
               : undefined;
-            const chosen = existing ?? fromBinding ?? profileList[0];
+            const chosen = existing ?? fromBinding ?? modeList[0];
             applyProfileDefaults(chosen, false);
             return chosen.profile_id;
           });
@@ -376,9 +440,19 @@ export function InsarRemoteComputePanel({
     void loadProfilesAndJobs(true);
   }, [loadProfilesAndJobs]);
 
+  const modeJobs = useMemo(() => {
+    const wsl2Ids = new Set(
+      profiles.filter((p) => p.target_kind === "local_wsl2").map((p) => p.profile_id),
+    );
+    return jobs.filter((j) => {
+      const isWsl2Job = wsl2Ids.has(j.profile_id) || j.profile_id.startsWith("local-wsl2");
+      return isLocalWsl2Mode ? isWsl2Job : !isWsl2Job;
+    });
+  }, [isLocalWsl2Mode, jobs, profiles]);
+
   const activeJob = useMemo(
-    () => jobs.find((j) => j.client_submission_token === activeToken) ?? jobs[0] ?? null,
-    [activeToken, jobs],
+    () => modeJobs.find((j) => j.client_submission_token === activeToken) ?? modeJobs[0] ?? null,
+    [activeToken, modeJobs],
   );
 
   const activeJobState: ComputeJobState | null =
@@ -429,16 +503,17 @@ export function InsarRemoteComputePanel({
   // Always uses fresh independent `runId` for new preflight/submit (never reuses activeJob.run_id).
   const buildSpec = useCallback((): InsarStackJobSpec => {
     const engineMeta =
-      REMOTE_ENGINE_OPTIONS.find((opt) => opt.engine === engine) ?? REMOTE_ENGINE_OPTIONS[0];
+      REMOTE_ENGINE_OPTIONS.find((opt) => opt.engine === effectiveEngine) ??
+      REMOTE_ENGINE_OPTIONS[0];
     const slcTrimmed = zoneRSlcDir.trim();
     const topsAuxOrbit =
-      engine === "isce2_tops_stack"
+      effectiveEngine === "isce2_tops_stack"
         ? deriveIsce2TopsAuxOrbitDirs({
             zoneRSlcDir: slcTrimmed,
             zoneRRoot: slcTrimmed ? null : selectedProfile?.default_zone_r_root,
           })
         : null;
-    const isDolphin = engine === "opera_dolphin";
+    const isDolphin = effectiveEngine === "opera_dolphin";
     const resolvedSensor = isDolphin
       ? resolveDolphinSensor(dolphinBandwidthMode)
       : engineMeta.defaultSensor;
@@ -452,7 +527,7 @@ export function InsarRemoteComputePanel({
       target_profile_id: selectedProfileId,
       project_id: effectiveProjectId,
       run_id: runId,
-      engine,
+      engine: effectiveEngine,
       sensor: resolvedSensor,
       aoi_bbox_snwe: aoiSnwe,
       zone_r_slc_dir: slcTrimmed,
@@ -464,8 +539,10 @@ export function InsarRemoteComputePanel({
           }
         : {}),
       zone_w_run_dir: zoneWRunDir.trim(),
-      slurm_partition: slurmPartition.trim(),
-      slurm_account: selectedProfile?.default_account ?? null,
+      slurm_partition: isSelectedLocalWsl2
+        ? (slurmPartition.trim() || DEFAULT_WSL2_SLURM_PARTITION_SENTINEL)
+        : slurmPartition.trim(),
+      slurm_account: isSelectedLocalWsl2 ? null : (selectedProfile?.default_account ?? null),
       cpus_per_task: Math.max(1, Math.trunc(cpusPerTask) || 1),
       mem_gb: Math.max(1, Math.trunc(memGb) || 1),
       gpus: Math.max(0, Math.trunc(gpus) || 0),
@@ -480,9 +557,10 @@ export function InsarRemoteComputePanel({
     cpusPerTask,
     dolphinBandwidthMode,
     dolphinPolarization,
+    effectiveEngine,
     effectiveProjectId,
-    engine,
     gpus,
+    isSelectedLocalWsl2,
     memGb,
     runId,
     selectedProfile?.default_account,
@@ -550,7 +628,7 @@ export function InsarRemoteComputePanel({
       !zoneRSlcDir.trim() ||
       !zoneRDemPath.trim() ||
       !zoneWRunDir.trim() ||
-      !slurmPartition.trim()
+      (!isSelectedLocalWsl2 && !slurmPartition.trim())
     ) {
       setErrorState({ kind: "validation", text: t("panels.insarRemote.validationPathsRequired") });
       return;
@@ -808,7 +886,11 @@ export function InsarRemoteComputePanel({
           remoteComputeBinding?.slurm_partition?.trim() ||
           baseSpec.slurm_partition ||
           jobProfile?.default_partition ||
-          "",
+          ((activeJob as RemoteJobRecord & { target_kind?: string }).target_kind === "local_wsl2" ||
+          jobProfile?.target_kind === "local_wsl2" ||
+          isSelectedLocalWsl2
+            ? DEFAULT_WSL2_SLURM_PARTITION_SENTINEL
+            : "compute"),
         zone_w_run_dir:
           activeJob.zone_w_run_dir ||
           savedSnap?.zone_w_run_dir ||
@@ -882,6 +964,55 @@ export function InsarRemoteComputePanel({
         </p>
       </div>
 
+      {/* Compute Target Switcher: Remote SSH/SLURM vs Local WSL2 */}
+      <div
+        role="tablist"
+        aria-label={t("panels.insarRemote.targetModeLabel")}
+        data-testid="remote-panel-target-switcher"
+        className="grid grid-cols-2 gap-1 rounded-sp-sm border border-sp-line bg-sp-card p-0.5"
+      >
+        <button
+          type="button"
+          role="tab"
+          data-testid="remote-panel-target-ssh"
+          aria-selected={targetMode === "remote_ssh_slurm"}
+          onClick={() => handleTargetModeChange("remote_ssh_slurm")}
+          className={cn(
+            "h-7 rounded-sp-sm px-2 text-xs font-medium transition-colors cursor-pointer truncate",
+            targetMode === "remote_ssh_slurm"
+              ? "bg-sp-surface text-sp-text shadow-xs"
+              : "text-sp-text-muted hover:text-sp-text",
+          )}
+        >
+          {t("panels.insarRemote.targetModeSshSlurm")}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          data-testid="remote-panel-target-wsl2"
+          aria-selected={targetMode === "local_wsl2"}
+          onClick={() => handleTargetModeChange("local_wsl2")}
+          className={cn(
+            "h-7 rounded-sp-sm px-2 text-xs font-medium transition-colors cursor-pointer truncate",
+            targetMode === "local_wsl2"
+              ? "bg-sp-surface text-sp-text shadow-xs"
+              : "text-sp-text-muted hover:text-sp-text",
+          )}
+        >
+          {t("panels.insarRemote.targetModeLocalWsl2")}
+        </button>
+      </div>
+
+      {isLocalWsl2Mode && (
+        <Wsl2SetupWizard
+          compact
+          onReadyChange={setWsl2Ready}
+          onProfileSynced={handleWsl2ProfileSynced}
+        />
+      )}
+
+      {(!isLocalWsl2Mode || wsl2Ready || modeProfiles.length > 0 || modeJobs.length > 0) && (
+        <>
       {/* Reconcile warnings banner */}
       {reconcileWarnings.length > 0 && (
         <div
@@ -902,14 +1033,14 @@ export function InsarRemoteComputePanel({
       )}
 
       {/* No profile notice */}
-      {!loadingProfiles && profiles.length === 0 && (
+      {!isLocalWsl2Mode && !loadingProfiles && modeProfiles.length === 0 && (
         <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed">
           {t("panels.insarRemote.noProfileHint")}
         </div>
       )}
 
-      {/* Cluster & Engine selectors */}
-      {profiles.length > 0 && (
+      {/* Cluster / Local WSL2 Target & Engine selectors */}
+      {modeProfiles.length > 0 && (!isLocalWsl2Mode || wsl2Ready || modeProfiles.some((p) => p.target_kind === "local_wsl2")) && (
         <div className="space-y-2">
           <div className="space-y-1">
             <span className="block text-xs font-medium text-sp-text-secondary">
@@ -918,9 +1049,12 @@ export function InsarRemoteComputePanel({
             <SpSelect
               data-testid="remote-panel-profile-select"
               value={selectedProfileId}
-              options={profiles.map((p) => ({
+              options={modeProfiles.map((p) => ({
                 value: p.profile_id,
-                label: `${p.display_name} (${p.user}@${p.host})`,
+                label:
+                  p.target_kind === "local_wsl2"
+                    ? `${p.display_name} (WSL2 · ${p.wsl2_target?.distro_name ?? "EOStage-ISCE3"})`
+                    : `${p.display_name} (${p.user}@${p.host})`,
               }))}
               onChange={handleProfileChange}
             />
@@ -932,8 +1066,12 @@ export function InsarRemoteComputePanel({
             </span>
             <SpSelect
               data-testid="remote-panel-engine-select"
-              value={engine}
-              options={REMOTE_ENGINE_OPTIONS.map((opt) => ({
+              value={effectiveEngine}
+              options={(
+                isLocalWsl2Mode
+                  ? REMOTE_ENGINE_OPTIONS.filter((opt) => opt.engine === "isce3_compass_nisar")
+                  : REMOTE_ENGINE_OPTIONS
+              ).map((opt) => ({
                 value: opt.engine,
                 label: t(`panels.insarRemote.engines.${opt.engine}` as MessageKey),
               }))}
@@ -941,7 +1079,7 @@ export function InsarRemoteComputePanel({
             />
           </div>
 
-          {engine === "opera_dolphin" && (
+          {!isLocalWsl2Mode && effectiveEngine === "opera_dolphin" && (
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1 min-w-0">
                 <span className="block text-xs text-sp-text-secondary">
@@ -1041,24 +1179,26 @@ export function InsarRemoteComputePanel({
             </label>
           </div>
 
-          {/* SLURM resource grid */}
+          {/* Resource grid (SLURM partition hidden in Local WSL2 mode) */}
           <div className="grid grid-cols-2 gap-2">
-            <label className="block space-y-1 col-span-2">
-              <span className="text-xs text-sp-text-secondary">
-                {t("panels.insarRemote.partitionLabel")}
-              </span>
-              <input
-                type="text"
-                data-testid="remote-panel-partition"
-                value={slurmPartition}
-                onChange={(e) => {
-                  setSlurmPartition(e.target.value);
-                  setPreflightResult(null);
-                }}
-                placeholder="compute"
-                className="eo-settings-input h-7 w-full font-mono text-xs"
-              />
-            </label>
+            {!isLocalWsl2Mode && (
+              <label className="block space-y-1 col-span-2">
+                <span className="text-xs text-sp-text-secondary">
+                  {t("panels.insarRemote.partitionLabel")}
+                </span>
+                <input
+                  type="text"
+                  data-testid="remote-panel-partition"
+                  value={slurmPartition}
+                  onChange={(e) => {
+                    setSlurmPartition(e.target.value);
+                    setPreflightResult(null);
+                  }}
+                  placeholder="compute"
+                  className="eo-settings-input h-7 w-full font-mono text-xs"
+                />
+              </label>
+            )}
 
             <label className="block space-y-1">
               <span className="text-xs text-sp-text-secondary">
@@ -1354,7 +1494,7 @@ export function InsarRemoteComputePanel({
             </div>
           </div>
 
-          {jobs.length > 1 && (
+          {modeJobs.length > 1 && (
             <div className="space-y-1">
               <span className="block text-xs text-sp-text-muted">
                 {t("panels.insarRemote.activeJobSelectLabel")}
@@ -1363,7 +1503,7 @@ export function InsarRemoteComputePanel({
                 data-testid="remote-job-select"
                 aria-label={t("panels.insarRemote.activeJobSelectLabel")}
                 value={activeJob.client_submission_token}
-                options={jobs.map((job) => {
+                options={modeJobs.map((job) => {
                   const stateLabel = t(`panels.insarRemote.states.${job.state}` as MessageKey);
                   const idPart = job.slurm_job_id ? `#${job.slurm_job_id}` : job.run_id;
                   return {
@@ -1500,6 +1640,8 @@ export function InsarRemoteComputePanel({
             </div>
           )}
         </div>
+      )}
+        </>
       )}
     </div>
   );
