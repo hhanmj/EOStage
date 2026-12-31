@@ -229,6 +229,7 @@ export const downloads = {
     auxiliaryData: "辅助数据",
     atmosphericCorrection: "大气校正数据",
     thematicProduct: "专题遥感产品",
+    basemapTiles: "瓦片底图",
     other: "其他数据",
   },
   datasetNames: {

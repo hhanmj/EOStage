@@ -322,6 +322,10 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     });
     const devCards = Array.from(devReportView.container.querySelectorAll('[data-testid^="runtime-card-"]'));
     assert.equal(devCards[0].getAttribute("data-testid"), "runtime-card-eostage-core", "核心可用组件应排在开发中组件之前");
+    assert.ok(
+      (devCards[0].textContent || "").includes("内置（随主程序）"),
+      "eostage-core install_root 为 '.' 时应显示友好的内置文案",
+    );
     for (const devId of ["whitebox-cli", "duckdb-cli", "rustgis-cli"]) {
       const devBadge = devReportView.getByTestId(`runtime-status-badge-${devId}`);
       assert.ok(devBadge.textContent?.includes("开发中"), `${devId} 应标注为开发中`);
@@ -332,6 +336,43 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
       );
     }
     devReportView.unmount();
+
+    // 字面量 ' . '（含前后空格）不得被 trim 后误判为内置占位符
+    const literalPathView = render(
+      <RuntimeToolsSettingsSection
+        getRuntimeComponentsOverride={async () => ({
+          ok: true,
+          install_root: "/tmp/runtime",
+          manifest_found: true,
+          app_version: "2.2.0",
+          host_platform: "macos-aarch64",
+          components: [
+            {
+              id: "eostage-core",
+              name: "EOStage 主程序与核心服务",
+              kind: "application",
+              version: "2.2.0",
+              install_root: " . ",
+              status: "ready",
+              file_count: 1,
+              total_bytes: 31457280,
+              verified: true,
+              detail: "核心服务",
+              capabilities: ["desktop-ui"],
+            },
+          ],
+        })}
+      />,
+    );
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const literalCardEl = literalPathView.container.querySelector('[data-testid="runtime-card-eostage-core"]');
+    assert.ok(literalCardEl !== null, "应渲染 literalPathView 的 eostage-core 卡片");
+    const literalCardText = literalCardEl.textContent || "";
+    assert.equal(literalCardText.includes("内置（随主程序）"), false, "install_root 为 ' . ' 时不应被改写为内置文案");
+    assert.ok(literalCardText.includes(" . "), "install_root 为 ' . ' 时应原样展示");
+    literalPathView.unmount();
 
     // 真实组件应明确告知「安装后可用功能：」，且不再显示历史遗留 compat-worker 或 (GDAL / PROJ)
     assert.ok(

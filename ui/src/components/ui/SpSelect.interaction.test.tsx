@@ -97,25 +97,66 @@ test("SpSelect supports keyboard navigation (ArrowDown, Enter, Escape)", () => {
   assert.strictEqual(trigger.getAttribute("aria-expanded"), "false");
 });
 
-test("SpSelect widens popover with min-w-full w-max max-w-[360px] and exposes full title tooltip", () => {
+test("SpSelect portals fixed-position popover with dynamic minWidth/maxWidth, z-[3000], .sp-modern scope, and full title tooltip", () => {
   render(
-    <SpSelect
-      data-testid="wide-select"
-      value="cog"
-      onChange={() => {}}
-      options={[
-        { value: "cog", label: "COG 云优化 GeoTIFF (.tif)", description: "Cloud Optimized GeoTIFF" },
-        { value: "mbtiles", label: "MBTiles 离线瓦片库 (.mbtiles)" },
-      ]}
-      aria-label="导出格式"
-    />
+    <div className="sp-modern">
+      <SpSelect
+        data-testid="wide-select"
+        value="cog"
+        onChange={() => {}}
+        options={[
+          { value: "cog", label: "COG 云优化 GeoTIFF (.tif)", description: "Cloud Optimized GeoTIFF" },
+          { value: "mbtiles", label: "MBTiles 离线瓦片库 (.mbtiles)" },
+        ]}
+        aria-label="导出格式"
+      />
+    </div>
   );
 
   fireEvent.click(screen.getByTestId("wide-select"));
   const listbox = screen.getByRole("listbox", { name: "导出格式" });
-  assert.equal(listbox.className.includes("min-w-full"), true);
+  assert.equal(listbox.parentElement, document.body);
+  assert.equal(listbox.style.position, "fixed");
+  assert.ok(listbox.style.minWidth.length > 0, "portal listbox must compute inline minWidth");
+  assert.ok(listbox.style.maxWidth.includes("460px"), `expected bounded maxWidth up to 460px, got: ${listbox.style.maxWidth}`);
   assert.equal(listbox.className.includes("w-max"), true);
-  assert.equal(listbox.className.includes("max-w-[360px]"), true);
+  assert.equal(listbox.className.includes("z-[3000]"), true);
+  assert.equal(listbox.className.includes("sp-modern"), true);
   const firstOpt = screen.getByRole("option", { name: /COG 云优化/ });
   assert.ok(firstOpt.getAttribute("title")?.includes("COG 云优化 GeoTIFF (.tif)"));
+});
+
+test("SpSelect closes portaled listbox when scrolled outside its clipping ancestor container", () => {
+  render(
+    <div data-testid="scroll-ancestor" style={{ overflowY: "auto", height: "120px" }}>
+      <SpSelect
+        data-testid="clipped-select"
+        value="sar"
+        onChange={() => {}}
+        options={OPTIONS}
+        aria-label="滚动裁剪测试"
+      />
+    </div>
+  );
+
+  const ancestor = screen.getByTestId("scroll-ancestor");
+  const trigger = screen.getByTestId("clipped-select");
+  const origAncestorRect = ancestor.getBoundingClientRect.bind(ancestor);
+  const origTriggerRect = trigger.getBoundingClientRect.bind(trigger);
+
+  ancestor.getBoundingClientRect = () =>
+    ({ ...origAncestorRect(), top: 100, bottom: 220, left: 0, right: 320, width: 320, height: 120, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+  let triggerTop = 120;
+  trigger.getBoundingClientRect = () =>
+    ({ ...origTriggerRect(), top: triggerTop, bottom: triggerTop + 28, left: 10, right: 200, width: 190, height: 28, x: 10, y: triggerTop, toJSON: () => ({}) }) as DOMRect;
+
+  fireEvent.click(trigger);
+  assert.strictEqual(trigger.getAttribute("aria-expanded"), "true");
+  assert.ok(screen.queryByRole("listbox", { name: "滚动裁剪测试" }) !== null);
+
+  // Scroll trigger above the clipping ancestor top edge
+  triggerTop = 50;
+  fireEvent.scroll(ancestor);
+  assert.strictEqual(trigger.getAttribute("aria-expanded"), "false");
+  assert.ok(screen.queryByRole("listbox", { name: "滚动裁剪测试" }) === null);
 });

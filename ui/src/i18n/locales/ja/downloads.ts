@@ -231,6 +231,7 @@ export const downloads: Messages["downloads"] = {
     auxiliaryData: "補助データ",
     atmosphericCorrection: "大気補正データ",
     thematicProduct: "主題リモートセンシング製品",
+    basemapTiles: "ベースマップタイル",
     other: "その他",
   },
   datasetNames: {

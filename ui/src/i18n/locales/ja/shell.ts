@@ -39,6 +39,7 @@ export const shell: Messages["shell"] = {
     statusPartial: "一部準備完了",
     statusMissing: "未インストール",
     installPath: "インストール先",
+    installPathBundled: "内蔵（本体同梱）",
     fileCount: "ファイル数",
     size: "ディスク使用量",
     capabilities: "対応機能",

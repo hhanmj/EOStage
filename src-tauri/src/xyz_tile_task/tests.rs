@@ -5294,3 +5294,290 @@ fn legacy_persisted_tile_cache_dir_preserved_on_repair_and_rearm() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resume_and_repair_seed_cumulative_cached_bytes_excluding_rectified_layers() {
+    use crate::xyz_tile_task::telemetry::TileProgressTracker;
+    use crate::xyz_tile_task::tile_cache::{
+        TileCacheDb, TILE_LAYER_BASE, TILE_LAYER_OVERLAY, TILE_LAYER_RECTIFIED_BASE,
+        TILE_LAYER_RECTIFIED_OVERLAY,
+    };
+    use crate::xyz_tile_task::writers::XyzTileWriterSession;
+
+    let dir = unique_temp_dir("cumulative_cached_bytes");
+    let cache_dir = dir.join("cache");
+    let mut cache =
+        TileCacheDb::open_or_resume(&cache_dir, "fp-cum-bytes", false).expect("open cache db");
+    cache
+        .put_ok(
+            12,
+            1,
+            1,
+            TILE_LAYER_BASE,
+            vec![1u8; 1200],
+            Some("jpg"),
+            Some(200),
+        )
+        .expect("put base tile");
+    cache
+        .put_ok(
+            12,
+            1,
+            1,
+            TILE_LAYER_OVERLAY,
+            vec![2u8; 300],
+            Some("png"),
+            Some(200),
+        )
+        .expect("put overlay tile");
+    // Synthetic rectified layers must NOT inflate network_bytes_received.
+    cache
+        .put_ok(
+            12,
+            1,
+            1,
+            TILE_LAYER_RECTIFIED_BASE,
+            vec![3u8; 5000],
+            Some("png"),
+            None,
+        )
+        .expect("put rectified base");
+    cache
+        .put_ok(
+            12,
+            1,
+            1,
+            TILE_LAYER_RECTIFIED_OVERLAY,
+            vec![4u8; 2500],
+            Some("png"),
+            None,
+        )
+        .expect("put rectified overlay");
+    assert_eq!(cache.cached_raw_bytes(), 1500);
+    cache.close_preserving_files();
+
+    // Seed tracker on simulated resume/repair and verify cumulative bytes are preserved.
+    let mut reopened =
+        TileCacheDb::open_or_resume(&cache_dir, "fp-cum-bytes", true).expect("reopen cache db");
+    let tracker = TileProgressTracker::new(
+        "task-cum-1".to_owned(),
+        "item-1".to_owned(),
+        4,
+        10_000,
+        None,
+        None,
+    );
+    tracker.seed_bytes_downloaded(reopened.cached_raw_bytes());
+    tracker.record_cached_batch(1);
+    assert_eq!(tracker.snapshot().bytes_downloaded, 1500);
+    tracker.record_repaired(450);
+    assert_eq!(tracker.snapshot().bytes_downloaded, 1950);
+    reopened.close_preserving_files();
+
+    // MBTiles direct-container session staging_bytes_written() reflects SQLite + pending bytes.
+    let mbtiles_path = dir.join("out.mbtiles");
+    let mut mbtiles = XyzTileWriterSession::open(
+        XyzExportFormat::Mbtiles,
+        &mbtiles_path,
+        "fp-mbtiles-bytes",
+        false,
+    )
+    .expect("open mbtiles");
+    mbtiles
+        .write_tile(12, 1, 1, &vec![7u8; 700], Some("png"))
+        .expect("write mbtile");
+    assert_eq!(mbtiles.staging_bytes_written(), 700);
+    let _ = mbtiles.pause_and_flush();
+    drop(mbtiles);
+    let reopened_mb = XyzTileWriterSession::open(
+        XyzExportFormat::Mbtiles,
+        &mbtiles_path,
+        "fp-mbtiles-bytes",
+        true,
+    )
+    .expect("reopen mbtiles");
+    assert_eq!(reopened_mb.staging_bytes_written(), 700);
+    drop(reopened_mb);
+
+    // RawFolder direct-container session staging_bytes_written() preserves initial_bytes on resume.
+    let raw_dir = dir.join("raw_tiles");
+    let mut raw =
+        XyzTileWriterSession::open(XyzExportFormat::RawFolder, &raw_dir, "fp-raw-bytes", false)
+            .expect("open raw folder");
+    raw.write_tile(12, 2, 3, &vec![9u8; 640], Some("jpg"))
+        .expect("write raw tile");
+    assert_eq!(raw.staging_bytes_written(), 640);
+    let _ = raw.pause_and_flush();
+    drop(raw);
+    let reopened_raw =
+        XyzTileWriterSession::open(XyzExportFormat::RawFolder, &raw_dir, "fp-raw-bytes", true)
+            .expect("reopen raw folder");
+    assert_eq!(reopened_raw.staging_bytes_written(), 640);
+    drop(reopened_raw);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overlay_network_bytes_tracked_without_changing_base_tile_counts() {
+    use crate::xyz_tile_task::telemetry::TileProgressTracker;
+    use crate::xyz_tile_task::worker::{run_tile_download_pipeline, WorkerRunOutcome};
+
+    // 1) Unit check: overlay downloads and overlay-only repairs increment bytes_downloaded
+    //    without altering base-tile completed_tiles or repaired_tiles counters.
+    let unit_tracker = TileProgressTracker::new(
+        "task-ov-bytes".to_owned(),
+        "item-ov-bytes".to_owned(),
+        2,
+        4096,
+        None,
+        None,
+    );
+    unit_tracker.record_completed(1000);
+    unit_tracker.record_overlay_network_bytes(250);
+    unit_tracker.record_overlay_network_bytes(150);
+    unit_tracker.record_overlay_network_bytes(0);
+    let unit_snap = unit_tracker.snapshot();
+    assert_eq!(
+        unit_snap.completed_tiles, 1,
+        "overlay fetches must not count as completed base tiles"
+    );
+    assert_eq!(
+        unit_snap.repaired_tiles, None,
+        "overlay fetches must not count as repaired base tiles"
+    );
+    assert_eq!(
+        unit_snap.bytes_downloaded, 1400,
+        "bytes_downloaded must include base + overlay + overlay repair bytes"
+    );
+
+    // 2) Loopback E2E check: fresh base + overlay download (plus an overlay-only 503->200 repair)
+    //    reports full base + overlay bytes in bytes_downloaded while completed_tiles counts base only.
+    let base_png = Arc::new(make_solid_256_png(255, 0, 0, 255));
+    let overlay_png = Arc::new(make_solid_256_png(0, 0, 255, 128));
+    let base_len = base_png.len() as u64;
+    let overlay_len = overlay_png.len() as u64;
+    let overlay_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind overlay bytes mock");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let addr = listener.local_addr().expect("addr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop);
+    let base_ref = Arc::clone(&base_png);
+    let ov_ref = Arc::clone(&overlay_png);
+    let ov_attempts_srv = Arc::clone(&overlay_attempts);
+
+    let srv = thread::spawn(move || {
+        while !stop_ref.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    if path.starts_with("/overlay/") {
+                        let attempt = ov_attempts_srv.fetch_add(1, Ordering::AcqRel);
+                        if attempt < 3 {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            continue;
+                        }
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            ov_ref.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&ov_ref);
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            base_ref.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&base_ref);
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let _ov_guard = lock_overlay_template_override(format!(
+        "http://{addr}/overlay/{{overlay}}/{{z}}/{{x}}/{{y}}.png"
+    ));
+
+    let dir = unique_temp_dir("overlay_network_bytes_e2e");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        custom_url_template: Some(format!("http://{addr}/base/{{z}}/{{x}}/{{y}}.png")),
+        bbox: [0.0, 0.0, 1.0, 1.0],
+        zoom_levels: vec![0],
+        export_format: XyzExportFormat::Png,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("overlay_bytes_check".to_owned()),
+        overlay_source: Some("esri_labels".to_owned()),
+        max_qps: Some(128.0),
+        concurrency: Some(1),
+        allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
+    };
+    let resolved = spec
+        .validate_and_resolve()
+        .expect("resolve overlay bytes spec");
+    let e2e_tracker = Arc::new(TileProgressTracker::new(
+        "t-ov-bytes".to_owned(),
+        "i-ov-bytes".to_owned(),
+        1,
+        4096,
+        None,
+        None,
+    ));
+    let outcome = run_tile_download_pipeline(
+        &resolved,
+        &app_dir,
+        Arc::new(crate::xyz_tile_task::registry::XyzTileControl::new()),
+        Arc::clone(&e2e_tracker),
+        0,
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        matches!(outcome, WorkerRunOutcome::Completed(_)),
+        "expected Completed after overlay-only repair, got {outcome:?}"
+    );
+    let e2e_snap = e2e_tracker.snapshot();
+    assert_eq!(
+        e2e_snap.completed_tiles, 1,
+        "completed_tiles must count base tile only even with overlay download/repair"
+    );
+    assert_eq!(
+        e2e_snap.repaired_tiles, None,
+        "overlay-only repair must not increment base repaired_tiles"
+    );
+    assert_eq!(
+        e2e_snap.bytes_downloaded,
+        base_len + overlay_len,
+        "bytes_downloaded must equal base + overlay payload bytes"
+    );
+    assert!(
+        overlay_attempts.load(Ordering::Acquire) >= 4,
+        "overlay tile should have succeeded via in-run repair pass"
+    );
+}
