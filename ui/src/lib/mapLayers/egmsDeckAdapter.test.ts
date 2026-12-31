@@ -252,6 +252,45 @@ describe("egmsDeckAdapter", () => {
     assert.equal(gridLayer.metadata?.provenance, OFFICIAL_EGMS_PROVENANCE);
     assert.ok(gridLayer.id.includes("-u-"));
 
+    // Default requireTemporalCoherence keeps L3 cells without coherence (incl. 0.0 velocity)
+    // while still rejecting invalid/low coherence when present and still dropping L2a missing coherence.
+    const l3NoCohColumn = buildEgmsDeckLayerInput({
+      kind: "grid",
+      id: "EGMS_L3_NO_COH",
+      level: "L3",
+      release: "2020-2025",
+      orthoComponent: "U",
+      sourceMode: "official",
+      cells: [
+        { cellId: "nc-zero", lon: 10.0, lat: 45.0, meanVelocityMmYr: 0.0 },
+        { cellId: "nc-neg", lon: 10.01, lat: 45.01, meanVelocityMmYr: -8.5 },
+        { cellId: "nc-bad-high", lon: 10.02, lat: 45.02, meanVelocityMmYr: 1.0, temporalCoherence: 1.5 },
+        { cellId: "nc-low", lon: 10.03, lat: 45.03, meanVelocityMmYr: 1.0, temporalCoherence: 0.4 },
+      ],
+    });
+    assert.equal(l3NoCohColumn.payload.renderKind, "deck_overlay");
+    assert.deepEqual(
+      (l3NoCohColumn.payload.deckProps.data as Array<{ id?: string }>).map((d) => d.id),
+      ["nc-zero", "nc-neg"],
+    );
+
+    const l2aMissingCoh = buildEgmsDeckLayerInput({
+      kind: "points",
+      id: "EGMS_L2A_MISSING_COH",
+      level: "L2a",
+      release: "2020-2025",
+      sourceMode: "official",
+      points: [
+        { pid: "l2a-no-coh", lon: 10.0, lat: 45.0, meanVelocityMmYr: -3.0 },
+        { pid: "l2a-ok", lon: 10.01, lat: 45.01, meanVelocityMmYr: -3.0, temporalCoherence: 0.85 },
+      ],
+    });
+    assert.equal(l2aMissingCoh.payload.renderKind, "deck_overlay");
+    assert.deepEqual(
+      (l2aMissingCoh.payload.deckProps.data as Array<{ id?: string }>).map((d) => d.id),
+      ["l2a-ok"],
+    );
+
     const bridge = new DeckOverlayBridge();
     const descriptors = bridge.reconcileUnified([pointLayer, mirrorLayer, gridLayer]);
     assert.equal(descriptors.length, 3);

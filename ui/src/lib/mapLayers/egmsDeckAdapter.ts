@@ -350,7 +350,7 @@ export function filterAndColorEgmsSamples(
       ? true
       : options?.requireTemporalCoherence === false
         ? false
-        : temporalCoherenceMin > 0;
+        : dataset.level !== "L3" && temporalCoherenceMin > 0;
 
   const data: EgmsDeckFeatureDatum[] = [];
   let west = Infinity;
