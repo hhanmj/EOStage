@@ -35,7 +35,11 @@ import {
   type InsarTsWorkspaceSummaryResponse,
 } from "@/lib/insarTsBridge";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
-import type { InsarAtmosphericEpochPoint } from "@/shell/api/weather";
+import {
+  extractCalendarYyyyMmDd,
+  parseStrictUtcTimestamp,
+  type InsarAtmosphericEpochPoint,
+} from "@/shell/api/weather";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
 import { InsarInvariantBadges } from "./InsarInvariantBadges";
 import {
@@ -520,19 +524,41 @@ export function InsarTimeSeriesDrawer({
     if (!geometry || !atmosphericSeries || atmosphericSeries.length === 0) {
       return null;
     }
-    const zwdByDate = new Map<string, number>();
-    const losByDate = new Map<string, number>();
+    const formatSource = (sources: readonly string[]) => {
+      const unique = Array.from(new Set(sources.map((s) => s.trim()).filter(Boolean)));
+      if (unique.length !== 1) return "Atmospheric";
+      const raw = unique[0];
+      if (raw === "arco_era5") return "ARCO-ERA5";
+      if (raw === "ecmwf_open_data") return "ECMWF Open Data";
+      if (raw === "cds_api_v2") return "CDS ERA5";
+      if (raw === "open_meteo_fallback") return "Open-Meteo";
+      return raw;
+    };
+
+    const zwdByExact = new Map<string, { val: number; source: string }>();
+    const zwdByDate = new Map<string, Array<{ val: number; source: string; exact: string | null }>>();
+    const losByExact = new Map<string, { val: number; source: string }>();
+    const losByDate = new Map<string, Array<{ val: number; source: string; exact: string | null }>>();
     for (const s of atmosphericSeries) {
-      const key = normalizeDateKey(s.epoch_utc);
+      const key = extractCalendarYyyyMmDd(s.epoch_utc) ?? normalizeDateKey(s.epoch_utc);
+      const exact = parseStrictUtcTimestamp(s.epoch_utc);
       if (isFiniteNumber(s.zwd_mm)) {
-        zwdByDate.set(key, s.zwd_mm);
+        if (exact) zwdByExact.set(exact, { val: s.zwd_mm, source: s.source });
+        const list = zwdByDate.get(key) ?? [];
+        list.push({ val: s.zwd_mm, source: s.source, exact });
+        zwdByDate.set(key, list);
       }
       if (isFiniteNumber(s.los_delay_est_mm)) {
-        losByDate.set(key, s.los_delay_est_mm);
+        if (exact) losByExact.set(exact, { val: s.los_delay_est_mm, source: s.source });
+        const list = losByDate.get(key) ?? [];
+        list.push({ val: s.los_delay_est_mm, source: s.source, exact });
+        losByDate.set(key, list);
       }
     }
-    const valueMap = zwdByDate.size > 0 ? zwdByDate : losByDate;
-    if (valueMap.size === 0) return null;
+    const useZwd = zwdByDate.size > 0;
+    const exactMap = useZwd ? zwdByExact : losByExact;
+    const dateMap = useZwd ? zwdByDate : losByDate;
+    if (dateMap.size === 0) return null;
 
     // Map plotted X positions by normalized date key, then walk the FULL original
     // epoch timeline (`pixelData.dates`) so gaps where displacement AND weather
@@ -541,7 +567,7 @@ export function InsarTimeSeriesDrawer({
     for (const pt of geometry.points) {
       pointByDate.set(normalizeDateKey(pt.date), pt);
     }
-    const fullTimelineKeys: string[] = [];
+    const fullTimeline: Array<{ raw: string; key: string; exact: string | null }> = [];
     const seenTimeline = new Set<string>();
     const sourceDates =
       pixelData?.dates && pixelData.dates.length > 0
@@ -551,17 +577,33 @@ export function InsarTimeSeriesDrawer({
       const k = normalizeDateKey(d);
       if (!seenTimeline.has(k)) {
         seenTimeline.add(k);
-        fullTimelineKeys.push(k);
+        fullTimeline.push({ raw: d, key: k, exact: parseStrictUtcTimestamp(d) });
       }
     }
 
-    const alignedEntries = fullTimelineKeys.map((key) => {
+    const usedSources: string[] = [];
+    let ambiguousDayCount = 0;
+    const alignedEntries = fullTimeline.map(({ key, exact }) => {
       const pt = pointByDate.get(key);
-      const val = valueMap.get(key);
-      if (!pt || val === undefined || !isFiniteNumber(val)) {
+      if (!pt) return null;
+      let resolved: { val: number; source: string } | null = null;
+      if (exact && exactMap.has(exact)) {
+        resolved = exactMap.get(exact)!;
+      } else {
+        const sameDay = dateMap.get(key) ?? [];
+        if (sameDay.length === 1) {
+          resolved = { val: sameDay[0].val, source: sameDay[0].source };
+        } else if (sameDay.length > 1) {
+          // Refuse silent collision overwrite when multiple timestamps exist on one day without an exact match.
+          ambiguousDayCount += 1;
+          return null;
+        }
+      }
+      if (!resolved || !isFiniteNumber(resolved.val)) {
         return null;
       }
-      return { pt, valueMm: val };
+      usedSources.push(resolved.source);
+      return { pt, valueMm: resolved.val };
     });
     const finiteVals = alignedEntries
       .filter((e): e is { pt: (typeof geometry.points)[number]; valueMm: number } => e !== null)
@@ -595,7 +637,9 @@ export function InsarTimeSeriesDrawer({
       points: pts,
       minMm: rawMin,
       maxMm: rawMax,
-      metric: zwdByDate.size > 0 ? "zwd" : "los",
+      metric: useZwd ? "zwd" : "los",
+      sourceLabel: formatSource(usedSources),
+      ambiguousDayCount,
     };
   }, [atmosphericSeries, geometry, pixelData?.dates]);
 
@@ -935,7 +979,11 @@ export function InsarTimeSeriesDrawer({
                     showEra5Overlay && "border-sp-warning-text/60 bg-sp-warning-bg text-sp-warning-text",
                   )}
                 >
-                  <span>{t("panels.hyp3.tsEra5OverlayToggle")}</span>
+                  <span>
+                    {t("panels.hyp3.tsEra5OverlayToggle", {
+                      source: era5Overlay.sourceLabel,
+                    })}
+                  </span>
                 </button>
               )}
             </>
@@ -1232,10 +1280,12 @@ export function InsarTimeSeriesDrawer({
                               <span>
                                 {era5Overlay.metric === "zwd"
                                   ? t("panels.hyp3.tsEra5OverlayLegendZwd", {
+                                      source: era5Overlay.sourceLabel,
                                       min: era5Overlay.minMm.toFixed(1),
                                       max: era5Overlay.maxMm.toFixed(1),
                                     })
                                   : t("panels.hyp3.tsEra5OverlayLegendLos", {
+                                      source: era5Overlay.sourceLabel,
                                       min: era5Overlay.minMm.toFixed(1),
                                       max: era5Overlay.maxMm.toFixed(1),
                                     })}

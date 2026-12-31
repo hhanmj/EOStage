@@ -4,7 +4,7 @@ import { afterEach, describe, it } from "node:test";
 import React from "react";
 import { waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
-import { I18nProvider, LOCALE_STORAGE_KEY } from "../../i18n";
+import { I18nProvider, LOCALE_STORAGE_KEY, useI18n } from "../../i18n";
 import {
   WEATHER_CREDENTIALS_CHANGED_EVENT,
   setWeatherInvokerForTest,
@@ -264,7 +264,7 @@ describe("CdsApiKeyCredentialCard", () => {
     });
   });
 
-  it("does not stick saving=true when locale changes mid-Save", async () => {
+  it("does not stick saving=true when real useI18n().setLocale switches to zh-CN mid-Save", async () => {
     let releaseSave: (() => void) | null = null;
     setWeatherInvokerForTest(async <T,>(command: string) => {
       if (command === "credential_status") return makeStatus("none") as T;
@@ -277,10 +277,26 @@ describe("CdsApiKeyCredentialCard", () => {
       throw new Error(`unexpected ${command}`);
     });
 
+    function LocaleHarness() {
+      const { setLocale } = useI18n();
+      return (
+        <>
+          <button
+            type="button"
+            data-testid="switch-zh-btn"
+            onClick={() => setLocale("zh-CN")}
+          >
+            zh
+          </button>
+          <CdsApiKeyCredentialCard />
+        </>
+      );
+    }
+
     window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
     const view = render(
-      <I18nProvider>
-        <CdsApiKeyCredentialCard />
+      <I18nProvider initialLocale="en">
+        <LocaleHarness />
       </I18nProvider>,
     );
     await waitFor(() => {
@@ -294,20 +310,22 @@ describe("CdsApiKeyCredentialCard", () => {
       assert.equal((view.getByTestId("cds-api-save-btn") as HTMLButtonElement).disabled, true);
     });
 
-    // Switch locale while Save is in flight, then resolve Save -> MUST transition cleanly to Keychain
-    view.rerender(
-      <I18nProvider initialLocale="zh-CN">
-        <CdsApiKeyCredentialCard />
-      </I18nProvider>,
-    );
+    // Real runtime locale switch via useI18n().setLocale("zh-CN") while Save is in flight
+    fireEvent.click(view.getByTestId("switch-zh-btn"));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("cds-api-save-btn").getAttribute("aria-busy"), "true");
+      assert.ok(view.getByTestId("cds-api-save-btn").textContent?.includes("正在保存…"));
+    });
+
     releaseSave?.();
     await waitFor(() => {
-      assert.equal(view.getByTestId("cds-api-status-badge").getAttribute("data-testid"), "cds-api-status-badge");
       assert.equal(
         view.getByTestId("cds-api-credential-card").getAttribute("data-cds-credential-status"),
         "keychain",
       );
+      assert.equal(view.getByTestId("cds-api-status-badge").textContent?.trim(), "系统钥匙串");
+      assert.equal(view.getByTestId("cds-api-save-btn").getAttribute("aria-busy"), null);
+      assert.equal((view.getByTestId("cds-api-clear-btn") as HTMLButtonElement).disabled, false);
     });
-    assert.equal((view.getByTestId("cds-api-clear-btn") as HTMLButtonElement).disabled, false);
   });
 });

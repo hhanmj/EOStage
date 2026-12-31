@@ -1274,11 +1274,13 @@ test("InsarTimeSeriesDrawer preserves explicit empty fitted_mm even during clien
 test("InsarTimeSeriesDrawer optional ERA5 Wet Delay overlay preserves 0.0, breaks joint missing epochs, and resets on workspace change", () => {
   window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
   // Epoch 2024-04-01 is missing in BOTH displacement (NaN) and atmosphericSeries,
-  // verifying the ERA5 overlay path strictly breaks instead of bridging t1->t3.
+  // verifying the overlay path strictly breaks instead of bridging t1->t3,
+  // and dynamic source labels reflect non-ERA5 sources honestly!
   const atmosphericSeries = [
-    { epoch_utc: "2024-01-01T12:00:00Z", source: "arco_era5", zwd_mm: 0 },
-    { epoch_utc: "2024-07-01T12:00:00Z", source: "arco_era5", zwd_mm: 180.5 },
-    { epoch_utc: "2024-10-01T12:00:00Z", source: "arco_era5", zwd_mm: 95.2 },
+    { epoch_utc: "2024-01-01T12:00:00Z", source: "ecmwf_open_data", zwd_mm: 0 },
+    { epoch_utc: "2024-07-01T12:00:00Z", source: "ecmwf_open_data", zwd_mm: 180.5 },
+    { epoch_utc: "2024-10-01T06:00:00Z", source: "ecmwf_open_data", zwd_mm: 95.2 },
+    { epoch_utc: "2024-10-01T18:00:00Z", source: "ecmwf_open_data", zwd_mm: 110.4 },
   ];
 
   const props = {
@@ -1305,15 +1307,18 @@ test("InsarTimeSeriesDrawer optional ERA5 Wet Delay overlay preserves 0.0, break
     </I18nProvider>,
   );
 
-  // Overlay is off by default.
+  // Overlay is off by default; button label reflects actual source ("ECMWF Open Data", never hardcoded "ERA5").
   assert.ok(view.queryByTestId("insar-ts-era5-overlay-path") === null);
+  assert.match(view.getByTestId("insar-ts-era5-overlay-toggle").textContent ?? "", /ECMWF Open Data Wet Delay/);
   fireEvent.click(view.getByTestId("insar-ts-era5-overlay-toggle"));
   const dAttr = view.getByTestId("insar-ts-era5-overlay-path").getAttribute("d") ?? "";
-  // Must have 2 disconnected M subpaths because 2024-04-01 is missing in full timeline, while 2024-01-01 preserves 0.0!
-  assert.equal((dAttr.match(/M/g) ?? []).length, 2, `Expected gap break in ERA5 overlay path, got: ${dAttr}`);
+  // Must have 2 disconnected M subpaths because 2024-04-01 is missing in full timeline,
+  // and 2024-10-01 same-day multi-timestamp collision is excluded instead of silently overwritten!
+  assert.equal((dAttr.match(/M/g) ?? []).length, 2, `Expected gap break in overlay path, got: ${dAttr}`);
   assert.ok(view.getByTestId("insar-ts-era5-point-0"));
-  assert.ok(view.queryByTestId("insar-ts-era5-point-3") === null);
-  assert.match(view.getByTestId("insar-ts-era5-legend").textContent ?? "", /0\.0-180\.5 mm/);
+  assert.ok(view.getByTestId("insar-ts-era5-point-1"));
+  assert.ok(view.queryByTestId("insar-ts-era5-point-2") === null);
+  assert.match(view.getByTestId("insar-ts-era5-legend").textContent ?? "", /ECMWF Open Data ZWD \(0\.0-180\.5 mm\)/);
 
   // Switching workspace resets the overlay toggle cleanly.
   view.rerender(

@@ -208,6 +208,9 @@ export interface InsarMintpyResultPanelProps {
   onApplyCorrections: () => void;
   onCheckWeather: () => void;
   onCrosscheckGacosEra5?: () => void;
+  onLoadStagedEra5Files?: () => void;
+  loadingStagedEra5?: boolean;
+  stagedEra5Count?: number;
   crosscheckingGacos?: boolean;
   gacosCrosscheckDisabled?: boolean;
   gacosCrosscheckDisabledHint?: string | null;
@@ -307,6 +310,9 @@ export function InsarMintpyResultPanel({
   onApplyCorrections,
   onCheckWeather,
   onCrosscheckGacosEra5,
+  onLoadStagedEra5Files,
+  loadingStagedEra5 = false,
+  stagedEra5Count = 0,
   crosscheckingGacos = false,
   gacosCrosscheckDisabled = false,
   gacosCrosscheckDisabledHint = null,
@@ -1922,6 +1928,27 @@ export function InsarMintpyResultPanel({
                   : t("panels.hyp3.inversionCheckWeatherBtn")}
               </span>
             </button>
+
+            {onLoadStagedEra5Files && (
+              <button
+                type="button"
+                data-testid="insar-load-staged-era5-btn"
+                disabled={loadingStagedEra5}
+                onClick={onLoadStagedEra5Files}
+                className="eo-settings-btn-secondary text-[13px] disabled:opacity-45"
+              >
+                {loadingStagedEra5 ? (
+                  <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.75} />
+                ) : (
+                  <FolderOpen className="h-4 w-4" strokeWidth={1.75} />
+                )}
+                <span>
+                  {stagedEra5Count > 0
+                    ? t("panels.hyp3.weatherLoadStagedEra5BtnCount", { count: stagedEra5Count })
+                    : t("panels.hyp3.weatherLoadStagedEra5Btn")}
+                </span>
+              </button>
+            )}
 
             {troposphere === "gacos" && onCrosscheckGacosEra5 && (
               <div className="inline-flex flex-col items-start gap-1">

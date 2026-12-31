@@ -4,15 +4,22 @@ import {
   CDS_API_KEYRING_SERVICE,
   MAX_CDS_KEY_UTF16_UNITS,
   WEATHER_CREDENTIALS_CHANGED_EVENT,
+  buildGacosCrosscheckPayload,
   credentialClearCdsKey,
   credentialReadCdsStatus,
   credentialSaveCdsKey,
+  extractCalendarYyyyMmDd,
+  extractGranuleUtcTimestamps,
   extractWeatherErrorCode,
   formatWeatherError,
   isEpochTimestampExact,
   isValidWgs84Bbox,
+  parseStagedEra5Json,
+  parseStrictUtcTimestamp,
+  resolveGacosRelDirFromCfg,
   scrubWeatherSecretText,
   setWeatherInvokerForTest,
+  utmBoundsToWgs84Bbox,
   validateCdsApiKey,
   weatherCatalogStatus,
   weatherCrosscheckGacosEra5,
@@ -262,54 +269,154 @@ describe("weather API & PR #332 IPC contracts", () => {
     assert.equal(WEATHER_CREDENTIALS_CHANGED_EVENT, "eostage:credentials-changed");
   });
 
-  it("supports antimeridian WGS84 bboxes, rejects projected meters, and distinguishes exact UTC timestamps", () => {
-    assert.equal(isValidWgs84Bbox([170, -10, -170, 10]), true);
+  it("supports antimeridian WGS84 bboxes, rejects zero-span and invalid dates, and converts UTM zones", () => {
+    assert.equal(isValidWgs84Bbox([179, 0, -179, 1]), true);
+    assert.equal(isValidWgs84Bbox([180, 0, -180, 1]), false);
     assert.equal(isValidWgs84Bbox([10, 20, 11, 21]), true);
     assert.equal(isValidWgs84Bbox([500000, 4000000, 510000, 4010000]), false);
     assert.equal(isValidWgs84Bbox([10, 25, 11, 20]), false);
     assert.equal(isValidWgs84Bbox([10, 20, 10, 21]), false);
 
-    assert.equal(isEpochTimestampExact("2025-07-14T13:21:42Z"), true);
-    assert.equal(isEpochTimestampExact("20250714T132142Z"), true);
+    assert.equal(parseStrictUtcTimestamp("2025-07-14T13:21:42Z"), "2025-07-14T13:21:42Z");
+    assert.equal(parseStrictUtcTimestamp("2025-07-14T15:21:42+02:00"), "2025-07-14T13:21:42Z");
+    assert.equal(parseStrictUtcTimestamp("20250714T132142Z"), "2025-07-14T13:21:42Z");
+    assert.equal(parseStrictUtcTimestamp("2025-02-31T12:00:00Z"), null);
+    assert.equal(parseStrictUtcTimestamp("2025-04-31T00:00:00Z"), null);
+    assert.equal(parseStrictUtcTimestamp("2025-13-01T00:00:00Z"), null);
     assert.equal(isEpochTimestampExact("20250714"), false);
-    assert.equal(isEpochTimestampExact("2025-07-14"), false);
+    assert.equal(isEpochTimestampExact("2025-02-31T12:00:00Z"), false);
+
+    assert.equal(extractCalendarYyyyMmDd("20250714"), "20250714");
+    assert.equal(extractCalendarYyyyMmDd("2025-07-14"), "20250714");
+    assert.equal(extractCalendarYyyyMmDd("2025-07-14T13:21:42Z"), "20250714");
+    assert.equal(extractCalendarYyyyMmDd("2025-07-14T00:30:00+02:00"), "20250713");
+    assert.equal(extractCalendarYyyyMmDd("2025-02-30"), null);
+
+    // UTM Zone 14N around Mexico City (lon ~ -99.1332, lat ~ 19.4326 -> E ~ 486016, N ~ 2148697)
+    const mxBbox = utmBoundsToWgs84Bbox([485000, 2147000, 487000, 2150000], 32614);
+    assert.ok(mxBbox);
+    const mxCenterLon = (mxBbox[0] + mxBbox[2]) / 2;
+    const mxCenterLat = (mxBbox[1] + mxBbox[3]) / 2;
+    assert.ok(Math.abs(mxCenterLon - -99.133) < 0.01, `mxLon=${mxCenterLon}`);
+    assert.ok(Math.abs(mxCenterLat - 19.431) < 0.01, `mxLat=${mxCenterLat}`);
+
+    // UTM Zone 45N around Dingri, Tibet (lon ~ 86.625, lat ~ 28.60 -> E ~ 463344, N ~ 3163700)
+    const dgBbox = utmBoundsToWgs84Bbox([462344, 3162700, 464344, 3164700], 32645);
+    assert.ok(dgBbox);
+    assert.ok(Math.abs((dgBbox[0] + dgBbox[2]) / 2 - 86.625) < 0.01);
+    assert.ok(Math.abs((dgBbox[1] + dgBbox[3]) / 2 - 28.6) < 0.01);
+    assert.equal(utmBoundsToWgs84Bbox([0, 0, 1000, 1000], 3857), null);
   });
 
-  it("serializes CDS save and clear mutations through a module-level FIFO queue", async () => {
-    const order: string[] = [];
-    let releaseSave: (() => void) | null = null;
-    setWeatherInvokerForTest(async <T,>(command: string) => {
-      order.push(`start:${command}`);
-      if (command === "credential_save_cds_key") {
-        await new Promise<void>((resolve) => {
-          releaseSave = resolve;
-        });
-        order.push("end:credential_save_cds_key");
-        return {
-          ok: true,
-          removed: false,
-          status: { ok: true, cdse: "none", usgs: "none", earthdata: "none", earthdata_input: {}, bhoonidhi: "none", opentopography: "none", gacos: "none", cds: "keychain" },
-        } as T;
-      }
-      order.push("end:credential_clear_cds_key");
-      return {
-        ok: true,
-        removed: true,
-        status: { ok: true, cdse: "none", usgs: "none", earthdata: "none", earthdata_input: {}, bhoonidhi: "none", opentopography: "none", gacos: "none", cds: "none" },
-      } as T;
+  it("extracts granule UTC timestamps, parses staged ERA5, resolves gacosDir safely, and builds matched crosscheck payloads", () => {
+    const granuleMap = extractGranuleUtcTimestamps([
+      { display_name: "S1A_IW_SLC__1SDV_20250714T132142_20250714T132209_059999.zip" },
+      { product_file_path: "/data/NISAR_L2_PR_GUNW_20250726T061015_20250726T061050.h5" },
+    ]);
+    assert.equal(granuleMap["20250714"], "2025-07-14T13:21:42Z");
+    assert.equal(granuleMap["20250726"], "2025-07-26T06:10:15Z");
+
+    assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.gacosDir = ../GACOS\n", "mintpy"), {
+      ok: true,
+      relDir: "GACOS",
+    });
+    assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.gacosDir = ./atm/gacos", "mintpy"), {
+      ok: true,
+      relDir: "mintpy/atm/gacos",
+    });
+    assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.gacosDir = ../../outside", "mintpy"), {
+      ok: false,
+      reason: "outside_workspace",
+    });
+    assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.gacosDir = /abs/gacos", "mintpy"), {
+      ok: false,
+      reason: "outside_workspace",
     });
 
-    const pSave = credentialSaveCdsKey("synthetic-fifo-key");
-    const pClear = credentialClearCdsKey();
-    await new Promise((r) => setTimeout(r, 15));
-    assert.deepEqual(order, ["start:credential_save_cds_key"]);
-    releaseSave?.();
-    await Promise.all([pSave, pClear]);
-    assert.deepEqual(order, [
-      "start:credential_save_cds_key",
-      "end:credential_save_cds_key",
-      "start:credential_clear_cds_key",
-      "end:credential_clear_cds_key",
-    ]);
+    const f1 = parseStagedEra5Json(
+      JSON.stringify({ epoch_utc: "2025-07-14T13:21:42Z", provider_id: "arco_era5", ztd_mm: 2410.5, zwd_mm: 115.2 }),
+      "weather/ERA5/ERA5_20250714_13.json",
+    );
+    const f2a = parseStagedEra5Json(
+      JSON.stringify({ epoch_utc: "2025-07-26T06:00:00Z", provider_id: "arco_era5", ztd_mm: 2400.0 }),
+      "weather/ERA5/ERA5_20250726_06.json",
+    );
+    const f2b = parseStagedEra5Json(
+      JSON.stringify({ epoch_utc: "2025-07-26T18:00:00Z", provider_id: "arco_era5", ztd_mm: 2405.0 }),
+      "weather/ERA5/ERA5_20250726_18.json",
+    );
+    assert.ok(f1 && f2a && f2b);
+    assert.equal(parseStagedEra5Json(JSON.stringify({ epoch_utc: "2025-07-14T13:21:42Z", ztd_mm: -10 }), "weather/ERA5/bad.json"), null);
+
+    // Date-only 20250726 with TWO staged files is ambiguous and excluded, while 20250714 matches unambiguously.
+    const built = buildGacosCrosscheckPayload({
+      workspaceDir: "/ws",
+      gacosRelDir: "GACOS",
+      rawDates: ["20250714", "20250726"],
+      stagedFiles: [f1, f2a, f2b],
+      sampleLat: 19.43,
+      sampleLon: -99.13,
+    });
+    assert.equal(built.ok, true);
+    if (built.ok) {
+      assert.equal(built.matchedCount, 1);
+      assert.deepEqual(built.request.era5_staged_rel_paths, ["weather/ERA5/ERA5_20250714_13.json"]);
+      assert.equal(built.request.gacos_samples[0].latitude, 19.43);
+      assert.equal(built.request.gacos_samples[0].longitude, -99.13);
+    }
+    assert.deepEqual(
+      buildGacosCrosscheckPayload({
+        workspaceDir: "/ws",
+        gacosRelDir: "GACOS",
+        rawDates: ["20250714"],
+        stagedFiles: [f1],
+        sampleLat: null,
+        sampleLon: null,
+      }),
+      { ok: false, reason: "no_sampling_point" },
+    );
+  });
+
+  it("serializes CDS save and clear mutations through a FIFO queue with zero unhandledRejection on failure", async () => {
+    const order: string[] = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let rejectSave: ((err: Error) => void) | null = null;
+      setWeatherInvokerForTest(async <T,>(command: string) => {
+        order.push(`start:${command}`);
+        if (command === "credential_save_cds_key") {
+          await new Promise<void>((_, reject) => {
+            rejectSave = reject;
+          });
+        }
+        order.push("end:credential_clear_cds_key");
+        return {
+          ok: true,
+          removed: true,
+          status: { ok: true, cdse: "none", usgs: "none", earthdata: "none", earthdata_input: {}, bhoonidhi: "none", opentopography: "none", gacos: "none", cds: "none" },
+        } as T;
+      });
+
+      const pSave = credentialSaveCdsKey("synthetic-fifo-key");
+      const pClear = credentialClearCdsKey();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(order, ["start:credential_save_cds_key"]);
+      rejectSave?.(new Error("CREDENTIAL_STORE_UNAVAILABLE"));
+      await assert.rejects(() => pSave, /CREDENTIAL_STORE_UNAVAILABLE/);
+      await pClear;
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(order, [
+        "start:credential_save_cds_key",
+        "start:credential_clear_cds_key",
+        "end:credential_clear_cds_key",
+      ]);
+      assert.equal(unhandled.length, 0, `unexpected unhandledRejection: ${String(unhandled[0])}`);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

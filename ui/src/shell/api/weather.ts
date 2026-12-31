@@ -64,7 +64,11 @@ export interface InsarAtmosphericEpochPoint {
   ztd_mm?: number | null;
 }
 
-/** Validates a WGS84 bounding box `[west, south, east, north]`, allowing antimeridian crossings (`west > east`). */
+/**
+ * Validates a WGS84 bounding box `[west, south, east, north]`, matching Rust
+ * `guardrails.rs` 1:1 (supports antimeridian crossings where `west > east`,
+ * rejects non-finite, out-of-range, `south >= north`, and zero-span `[180,*, -180,*]`).
+ */
 export function isValidWgs84Bbox(raw: readonly number[] | null | undefined): raw is [number, number, number, number] {
   if (!raw || raw.length < 4) return false;
   const west = Number(raw[0]);
@@ -72,18 +76,468 @@ export function isValidWgs84Bbox(raw: readonly number[] | null | undefined): raw
   const east = Number(raw[2]);
   const north = Number(raw[3]);
   if (![west, south, east, north].every(Number.isFinite)) return false;
-  if (south < -90 || north > 90 || west < -180 || east > 180) return false;
-  if (south >= north || west === east) return false;
+  if (west < -180 || west > 180 || east < -180 || east > 180) return false;
+  if (south < -90 || south > 90 || north < -90 || north > 90 || south >= north) return false;
+  const lonSpan = east >= west ? east - west : (180 - west) + (east + 180);
+  if (lonSpan <= 0) return false;
   return true;
 }
 
-/** Returns true only when a timestamp string includes an explicit UTC hour/minute (not calendar-date-only). */
-export function isEpochTimestampExact(raw: string): boolean {
+/**
+ * Strictly parses RFC3339 or compact `YYYYMMDDTHHMMSS[Z]` UTC timestamps with
+ * full Gregorian calendar roundtrip validation (rejects e.g. `2025-02-31T12:00:00Z`).
+ * Returns canonical RFC3339 UTC string or `null`.
+ */
+export function parseStrictUtcTimestamp(raw: string): string | null {
   const trimmed = raw.trim();
-  return (
-    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed) ||
-    /^\d{8}T\d{6}Z?$/i.test(trimmed)
+  if (!trimmed) return null;
+
+  let year: number;
+  let month: number;
+  let day: number;
+  let hour: number;
+  let minute: number;
+  let second: number;
+  let offsetMin = 0;
+
+  const compactMatch = trimmed.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/i);
+  const isoMatch = trimmed.match(
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))?$/i,
   );
+  if (compactMatch) {
+    year = Number(compactMatch[1]);
+    month = Number(compactMatch[2]);
+    day = Number(compactMatch[3]);
+    hour = Number(compactMatch[4]);
+    minute = Number(compactMatch[5]);
+    second = Number(compactMatch[6]);
+  } else if (isoMatch) {
+    year = Number(isoMatch[1]);
+    month = Number(isoMatch[2]);
+    day = Number(isoMatch[3]);
+    hour = Number(isoMatch[4]);
+    minute = Number(isoMatch[5]);
+    second = Number(isoMatch[6]);
+    const tz = isoMatch[8];
+    if (tz && tz.toUpperCase() !== "Z") {
+      const sign = isoMatch[9] === "-" ? -1 : 1;
+      const offH = Number(isoMatch[10]);
+      const offM = Number(isoMatch[11]);
+      if (offH > 23 || offM > 59) return null;
+      offsetMin = sign * (offH * 60 + offM);
+    }
+  } else {
+    return null;
+  }
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return null;
+
+  // Validate calendar date strictly BEFORE timezone offset shift.
+  const localCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    localCheck.getUTCFullYear() !== year ||
+    localCheck.getUTCMonth() !== month - 1 ||
+    localCheck.getUTCDate() !== day ||
+    localCheck.getUTCHours() !== hour ||
+    localCheck.getUTCMinutes() !== minute ||
+    localCheck.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+
+  const utcMs = localCheck.getTime() - offsetMin * 60_000;
+  const utc = new Date(utcMs);
+  if (!Number.isFinite(utc.getTime())) return null;
+  return utc.toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+/** Returns true only when a timestamp string parses strictly as a full UTC timestamp. */
+export function isEpochTimestampExact(raw: string): boolean {
+  return parseStrictUtcTimestamp(raw) !== null;
+}
+
+/**
+ * Extracts a strictly calendar-validated `YYYYMMDD` key from calendar dates
+ * (`YYYYMMDD`, `YYYY-MM-DD`) AND full timestamps (`YYYYMMDDTHHMMSSZ`, RFC3339).
+ */
+export function extractCalendarYyyyMmDd(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const exactUtc = parseStrictUtcTimestamp(trimmed);
+  if (exactUtc) {
+    return exactUtc.slice(0, 10).replace(/-/g, "");
+  }
+  const dateMatch = trimmed.match(/^(\d{4})-?(\d{2})-?(\d{2})$/);
+  if (!dateMatch) return null;
+  const y = Number(dateMatch[1]);
+  const m = Number(dateMatch[2]);
+  const d = Number(dateMatch[3]);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    return null;
+  }
+  return `${dateMatch[1]}${dateMatch[2]}${dateMatch[3]}`;
+}
+
+/**
+ * Pure-TS WGS84 UTM (`EPSG:32601..32660` / `EPSG:32701..32760`) inverse projection
+ * using standard Snyder Transverse Mercator series expansion (sub-millimeter precision).
+ */
+function utmPointToWgs84(
+  easting: number,
+  northing: number,
+  zone: number,
+  southern: boolean,
+): [number, number] | null {
+  if (!Number.isFinite(easting) || !Number.isFinite(northing)) return null;
+  const a = 6378137.0;
+  const f = 1 / 298.257223563;
+  const k0 = 0.9996;
+  const e2 = 2 * f - f * f;
+  const ePrime2 = e2 / (1 - e2);
+  const e1 = (1 - Math.sqrt(1 - e2)) / (1 + Math.sqrt(1 - e2));
+
+  const x = easting - 500000.0;
+  const y = southern ? northing - 10000000.0 : northing;
+  const M = y / k0;
+  const mu =
+    M /
+    (a *
+      (1 - e2 / 4 - (3 * e2 * e2) / 64 - (5 * e2 * e2 * e2) / 256));
+
+  const phi1 =
+    mu +
+    ((3 * e1) / 2 - (27 * e1 * e1 * e1) / 32) * Math.sin(2 * mu) +
+    ((21 * e1 * e1) / 16 - (55 * e1 * e1 * e1 * e1) / 32) * Math.sin(4 * mu) +
+    ((151 * e1 * e1 * e1) / 96) * Math.sin(6 * mu) +
+    ((1097 * e1 * e1 * e1 * e1) / 512) * Math.sin(8 * mu);
+
+  const sin1 = Math.sin(phi1);
+  const cos1 = Math.cos(phi1);
+  const tan1 = Math.tan(phi1);
+  const N1 = a / Math.sqrt(1 - e2 * sin1 * sin1);
+  const T1 = tan1 * tan1;
+  const C1 = ePrime2 * cos1 * cos1;
+  const R1 = (a * (1 - e2)) / Math.pow(1 - e2 * sin1 * sin1, 1.5);
+  const D = x / (N1 * k0);
+
+  const latRad =
+    phi1 -
+    ((N1 * tan1) / R1) *
+      ((D * D) / 2 -
+        ((5 + 3 * T1 + 10 * C1 - 4 * C1 * C1 - 9 * ePrime2) * Math.pow(D, 4)) / 24 +
+        ((61 + 90 * T1 + 298 * C1 + 45 * T1 * T1 - 252 * ePrime2 - 3 * C1 * C1) *
+          Math.pow(D, 6)) /
+          720);
+
+  const lon0Deg = (zone - 1) * 6 - 180 + 3;
+  const lonRad =
+    (D -
+      ((1 + 2 * T1 + C1) * Math.pow(D, 3)) / 6 +
+      ((5 - 2 * C1 + 28 * T1 - 3 * C1 * C1 + 8 * ePrime2 + 24 * T1 * T1) *
+        Math.pow(D, 5)) /
+        120) /
+    cos1;
+
+  const lat = (latRad * 180) / Math.PI;
+  let lon = lon0Deg + (lonRad * 180) / Math.PI;
+  while (lon > 180) lon -= 360;
+  while (lon < -180) lon += 360;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90) {
+    return null;
+  }
+  return [lon, lat];
+}
+
+/** Converts projected WGS84 UTM `common_bounds` `[minX, minY, maxX, maxY]` + EPSG code into a WGS84 bbox. */
+export function utmBoundsToWgs84Bbox(
+  bounds: readonly number[] | null | undefined,
+  epsg: number | null | undefined,
+): [number, number, number, number] | null {
+  if (!bounds || bounds.length < 4 || typeof epsg !== "number" || !Number.isInteger(epsg)) {
+    return null;
+  }
+  let zone = 0;
+  let southern = false;
+  if (epsg >= 32601 && epsg <= 32660) {
+    zone = epsg - 32600;
+    southern = false;
+  } else if (epsg >= 32701 && epsg <= 32760) {
+    zone = epsg - 32700;
+    southern = true;
+  } else {
+    return null;
+  }
+
+  const [minX, minY, maxX, maxY] = bounds.map(Number);
+  if (!(minX < maxX && minY < maxY)) return null;
+  const corners = [
+    utmPointToWgs84(minX, minY, zone, southern),
+    utmPointToWgs84(maxX, minY, zone, southern),
+    utmPointToWgs84(minX, maxY, zone, southern),
+    utmPointToWgs84(maxX, maxY, zone, southern),
+  ];
+  if (corners.some((c) => c === null)) return null;
+  const validCorners = corners as Array<[number, number]>;
+  const lats = validCorners.map((c) => c[1]);
+  const lons = validCorners.map((c) => c[0]);
+  const south = Math.min(...lats);
+  const north = Math.max(...lats);
+  const rawMinLon = Math.min(...lons);
+  const rawMaxLon = Math.max(...lons);
+  let west = rawMinLon;
+  let east = rawMaxLon;
+  // Detect antimeridian-crossing projected box (e.g. Zone 1 / Zone 60)
+  if (rawMaxLon - rawMinLon > 180) {
+    const wrapped = lons.map((l) => (l < 0 ? l + 360 : l));
+    const wMin = Math.min(...wrapped);
+    const wMax = Math.max(...wrapped);
+    west = wMin > 180 ? wMin - 360 : wMin;
+    east = wMax > 180 ? wMax - 360 : wMax;
+  }
+  const bbox: [number, number, number, number] = [west, south, east, north];
+  return isValidWgs84Bbox(bbox) ? bbox : null;
+}
+
+/**
+ * Extracts real SAR acquisition UTC timestamps from granule filenames / display names
+ * (e.g., `S1A_IW_SLC__1SDV_20250714T132142_...`, `NISAR_..._20250714T132142_...`),
+ * returning a map keyed by calendar `YYYYMMDD`.
+ */
+export function extractGranuleUtcTimestamps(
+  items: readonly { display_name?: string | null; product_file_path?: string | null; original_zip_path?: string | null }[] | null | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!items) return out;
+  const tokenRe = /(?:^|[^0-9A-Za-z])(\d{8}T\d{6}Z?)(?=$|[^0-9A-Za-z])/gi;
+  for (const item of items) {
+    const candidates = [item.display_name, item.product_file_path, item.original_zip_path];
+    for (const raw of candidates) {
+      if (!raw) continue;
+      let match: RegExpExecArray | null;
+      tokenRe.lastIndex = 0;
+      while ((match = tokenRe.exec(raw)) !== null) {
+        const iso = parseStrictUtcTimestamp(match[1]);
+        if (!iso) continue;
+        const dateKey = iso.slice(0, 10).replace(/-/g, "");
+        if (!out[dateKey]) {
+          out[dateKey] = iso;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export interface ParsedStagedEra5File {
+  relPath: string;
+  epochUtc: string;
+  dateKey: string;
+  providerId: string;
+  ztdMm: number;
+  zwdMm: number | null;
+  zhdMm: number | null;
+  losDelayEstMm: number | null;
+}
+
+function asFiniteNumber(val: unknown): number | null {
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+/**
+ * Parses a staged `weather/ERA5/ERA5_YYYYMMDD_HH.json` file matching Rust
+ * `read_staged_era5_entry` (`weather_commands.rs`) 1:1.
+ */
+export function parseStagedEra5Json(
+  rawText: string,
+  relPath: string,
+): ParsedStagedEra5File | null {
+  const normalizedRel = relPath.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalizedRel || normalizedRel.includes("..")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  const tropo =
+    rec.tropo && typeof rec.tropo === "object" && !Array.isArray(rec.tropo)
+      ? (rec.tropo as Record<string, unknown>)
+      : null;
+
+  let epochUtc: string | null = null;
+  if (typeof rec.epoch_utc === "string") {
+    epochUtc = parseStrictUtcTimestamp(rec.epoch_utc);
+  } else if (typeof rec.epoch_token_utc === "string") {
+    const tokMatch = rec.epoch_token_utc.trim().match(/^(\d{8})_(\d{2})$/);
+    if (tokMatch) {
+      epochUtc = parseStrictUtcTimestamp(`${tokMatch[1]}T${tokMatch[2]}0000Z`);
+    }
+  }
+  if (!epochUtc) return null;
+
+  const ztdMm = asFiniteNumber(rec.ztd_mm) ?? asFiniteNumber(tropo?.ztd_mm);
+  if (ztdMm === null || ztdMm <= 0 || ztdMm > 5000) return null;
+
+  const zwdMm = asFiniteNumber(rec.zwd_mm) ?? asFiniteNumber(tropo?.zwd_mm);
+  const zhdMm = asFiniteNumber(rec.zhd_mm) ?? asFiniteNumber(tropo?.zhd_mm);
+  const losDelayEstMm =
+    asFiniteNumber(rec.los_delay_est_mm) ?? asFiniteNumber(tropo?.los_delay_est_mm);
+  const rawProvider =
+    (typeof rec.provider_id === "string" && rec.provider_id.trim()) ||
+    (typeof rec.source === "string" && rec.source.trim()) ||
+    (typeof rec.provider === "string" && rec.provider.trim()) ||
+    "arco_era5";
+
+  return {
+    relPath: normalizedRel,
+    epochUtc,
+    dateKey: epochUtc.slice(0, 10).replace(/-/g, ""),
+    providerId: rawProvider,
+    ztdMm,
+    zwdMm,
+    zhdMm,
+    losDelayEstMm,
+  };
+}
+
+/**
+ * Resolves `mintpy.troposphericDelay.gacosDir` from `smallbaselineApp.cfg`
+ * strictly confined within the workspace root. Never silently falls back to
+ * `<workspace>/GACOS` when a custom config points outside the workspace.
+ */
+export function resolveGacosRelDirFromCfg(
+  cfgText: string | null | undefined,
+  mintpyRelDir = "mintpy",
+): { ok: true; relDir: string } | { ok: false; reason: "outside_workspace" } {
+  if (!cfgText) return { ok: true, relDir: "GACOS" };
+  let rawDir = "";
+  for (const line of cfgText.split(/\r?\n/)) {
+    const stripped = line.replace(/#.*$/, "").trim();
+    const match = stripped.match(/^mintpy\.troposphericDelay\.gacosDir\s*=\s*(.+)$/i);
+    if (match) {
+      rawDir = match[1].trim();
+      break;
+    }
+  }
+  if (!rawDir || rawDir.toLowerCase() === "auto" || rawDir.toLowerCase() === "none") {
+    return { ok: true, relDir: "GACOS" };
+  }
+  // Reject absolute paths (POSIX or Windows drive / UNC)
+  if (/^(?:\/|\\|[a-zA-Z]:)/.test(rawDir)) {
+    return { ok: false, reason: "outside_workspace" };
+  }
+  const baseSegs = mintpyRelDir
+    .trim()
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((s) => s && s !== ".");
+  const relSegs = rawDir.replace(/\\/g, "/").split("/");
+  const stack = [...baseSegs];
+  for (const seg of relSegs) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length === 0) {
+        return { ok: false, reason: "outside_workspace" };
+      }
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  if (stack.length === 0) {
+    return { ok: false, reason: "outside_workspace" };
+  }
+  return { ok: true, relDir: stack.join("/") };
+}
+
+/**
+ * Pure builder producing a valid `WeatherCrosscheckRequest` by matching GACOS
+ * epochs strictly to verified staged ERA5 entries on the same calendar date
+ * and verified `epoch_utc`. Refuses ambiguous same-day collisions and requires
+ * finite `(latitude, longitude)` point coordinates for windowed sampling.
+ */
+export function buildGacosCrosscheckPayload(params: {
+  workspaceDir: string;
+  gacosRelDir: string;
+  rawDates: readonly string[];
+  stagedFiles: readonly ParsedStagedEra5File[];
+  sampleLat: number | null;
+  sampleLon: number | null;
+}):
+  | { ok: true; request: WeatherCrosscheckRequest; matchedCount: number }
+  | { ok: false; reason: "no_workspace" | "no_sampling_point" | "no_matches" } {
+  const ws = params.workspaceDir.trim();
+  if (!ws) return { ok: false, reason: "no_workspace" };
+  if (
+    params.sampleLat === null ||
+    params.sampleLon === null ||
+    !Number.isFinite(params.sampleLat) ||
+    !Number.isFinite(params.sampleLon) ||
+    params.sampleLat < -90 ||
+    params.sampleLat > 90 ||
+    params.sampleLon < -180 ||
+    params.sampleLon > 180
+  ) {
+    return { ok: false, reason: "no_sampling_point" };
+  }
+  const byExactEpoch = new Map<string, ParsedStagedEra5File>();
+  const byDateKey = new Map<string, ParsedStagedEra5File[]>();
+  for (const f of params.stagedFiles) {
+    byExactEpoch.set(f.epochUtc, f);
+    const list = byDateKey.get(f.dateKey) ?? [];
+    list.push(f);
+    byDateKey.set(f.dateKey, list);
+  }
+
+  const gacosSamples: WeatherGacosSampleSpec[] = [];
+  const era5Paths: string[] = [];
+  const seenEpochs = new Set<string>();
+  const cleanDir = params.gacosRelDir.replace(/\\/g, "/").replace(/\/+$/, "");
+
+  for (const raw of params.rawDates) {
+    const exactUtc = parseStrictUtcTimestamp(raw);
+    const dateKey = extractCalendarYyyyMmDd(raw);
+    if (!dateKey) continue;
+
+    let match: ParsedStagedEra5File | undefined;
+    if (exactUtc) {
+      match = byExactEpoch.get(exactUtc);
+    } else {
+      const sameDay = byDateKey.get(dateKey) ?? [];
+      if (sameDay.length === 1) {
+        match = sameDay[0];
+      }
+    }
+    if (!match || seenEpochs.has(match.epochUtc)) continue;
+    seenEpochs.add(match.epochUtc);
+    gacosSamples.push({
+      epoch_utc: match.epochUtc,
+      gacos_ztd_rel_path: `${cleanDir}/${dateKey}.ztd`,
+      gacos_rsc_rel_path: `${cleanDir}/${dateKey}.ztd.rsc`,
+      latitude: params.sampleLat,
+      longitude: params.sampleLon,
+    });
+    era5Paths.push(match.relPath);
+  }
+
+  if (gacosSamples.length === 0) {
+    return { ok: false, reason: "no_matches" };
+  }
+
+  return {
+    ok: true,
+    matchedCount: gacosSamples.length,
+    request: {
+      workspace_dir: ws,
+      gacos_samples: gacosSamples,
+      era5_staged_rel_paths: era5Paths,
+    },
+  };
 }
 
 export interface WeatherCdsCredentialStatus {
@@ -390,10 +844,15 @@ const cdsMutationQueues = new Map<string, Promise<unknown>>();
 
 function enqueueCdsMutation<T>(fn: () => Promise<T>): Promise<T> {
   const prev = cdsMutationQueues.get(CDS_API_KEYRING_SERVICE) ?? Promise.resolve();
-  const next = prev.catch(() => undefined).then(fn);
-  cdsMutationQueues.set(CDS_API_KEYRING_SERVICE, next);
-  void next.finally(() => {
-    if (cdsMutationQueues.get(CDS_API_KEYRING_SERVICE) === next) {
+  const next = prev.then(fn);
+  // Always-fulfilled cleanup chain avoids Node unhandledRejection on rejected Save/Clear.
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  cdsMutationQueues.set(CDS_API_KEYRING_SERVICE, settled);
+  settled.then(() => {
+    if (cdsMutationQueues.get(CDS_API_KEYRING_SERVICE) === settled) {
       cdsMutationQueues.delete(CDS_API_KEYRING_SERVICE);
     }
   });
