@@ -304,8 +304,8 @@ def _resolve_base_url_internal(
     candidate_rc = rc_path
     if candidate_rc is None:
         env_rc = environ.get("CDSAPI_RC", "").strip()
-        candidate_rc = Path(env_rc) if env_rc else (Path.home() / ".cdsapirc")
-    rc_url = _parse_cdsapirc(candidate_rc).get("url")
+        candidate_rc = Path(env_rc) if env_rc else None
+    rc_url = _parse_cdsapirc(candidate_rc).get("url") if candidate_rc is not None else None
     return rc_url or DEFAULT_CDS_BASE_URL
 
 
@@ -322,8 +322,8 @@ def _resolve_credential_internal(
     candidate_rc = rc_path
     if candidate_rc is None:
         env_rc = environ.get("CDSAPI_RC", "").strip()
-        candidate_rc = Path(env_rc) if env_rc else (Path.home() / ".cdsapirc")
-    rc_key = _parse_cdsapirc_key(candidate_rc)
+        candidate_rc = Path(env_rc) if env_rc else None
+    rc_key = _parse_cdsapirc_key(candidate_rc) if candidate_rc is not None else None
     if rc_key:
         return rc_key, "rc_file"
     return None, "none"
@@ -534,7 +534,7 @@ def build_blocked_report(
         "blocked": f"CDS API v2 request blocked for {dataset_id}",
         "why": clean_why,
         "user_steps": [
-            "1. Verify CDS credentials are configured locally via CDSAPI_KEY or ~/.cdsapirc.",
+            "1. Verify CDS credentials are configured locally via CDSAPI_KEY, ECMWF_DATASTORES_KEY, or CDSAPI_RC.",
             "2. Check https://status.ecmwf.int for CDS incidents or maintenance.",
             "3. Consider zero-auth Tier 1A ARCO-ERA5 if full ERA5 archive fits your request.",
         ],
@@ -766,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "fetch":
         key_val, _ = _resolve_credential_internal()
         if not key_val:
-            report = build_blocked_report(args.dataset, "No CDS API key configured in env or ~/.cdsapirc")
+            report = build_blocked_report(args.dataset, "No CDS API key configured in env or CDSAPI_RC file")
             print(json.dumps(report, indent=2))
             return 2
         try:

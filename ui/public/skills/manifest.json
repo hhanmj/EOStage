@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "generatedAt": "2026-11-20T18:20:00Z",
-  "totalSkills": 39,
+  "totalSkills": 40,
   "skills": [
     {
       "id": "remote-sensing-analysis",
@@ -2349,7 +2349,64 @@
           "kind": "script"
         }
       ]
+    },
+    {
+      "id": "ecmwf-era5-atmospheric-analysis",
+      "nameZh": "ECMWF 与 ARCO-ERA5 大气剖面及对流层分析",
+      "nameEn": "ECMWF / ARCO-ERA5 Atmospheric & Tropospheric Analysis",
+      "discipline": "insar-sar",
+      "disciplineLabel": "遥感与雷达测量",
+      "badge": "内置",
+      "author": "EOStage",
+      "license": "Apache-2.0",
+      "version": "1.0.0",
+      "slashCommand": "/ecmwf-era5-atmospheric-analysis",
+      "shortDescriptionZh": "零认证直连 ARCO-ERA5（Zarr v3）、ECMWF Open Data 及可选 CDS API v2，计算 InSAR 成像时刻 ZHD/ZWD/LOS 延迟并与 GACOS 离线交叉核验。",
+      "overviewZh": "面向 InSAR 对流层延迟诊断与成像时刻大气廓线分析的分层技能包：默认零认证读取 Google Cloud Public ARCO-ERA5 与 ECMWF Open Data，仅在需要 ERA5-Land 或归档 GRIB 时按存在性检测升级至 Copernicus CDS API v2；附带离线 tropo_crosscheck.py（NetworkPolicy::Deny 安全）用于 GACOS 与 ERA5 交叉核验及层结风险分级。",
+      "sharedComponents": [
+        "eostage-core"
+      ],
+      "sharedComponentNote": "在线提取脚本需受限 HTTPS 白名单，交叉核验脚本 tropo_crosscheck.py 纯离线运行",
+      "workbenchTool": null,
+      "exampleTasks": [
+        "针对 Sentinel-1 成像时刻规划 ARCO-ERA5 时空插值方案并计算 ZHD/ZWD/LOS 延迟",
+        "离线交叉核验已暂存的 ARCO-ERA5 与 GACOS ZTD 时序残差及高程分层风险"
+      ],
+      "fileCount": 6,
+      "totalBytes": 128822,
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sizeBytes": 10978,
+          "kind": "skill_md"
+        },
+        {
+          "path": "scripts/arco_era5_profile.py",
+          "sizeBytes": 39127,
+          "kind": "script"
+        },
+        {
+          "path": "scripts/cds_v2_fetch.py",
+          "sizeBytes": 29953,
+          "kind": "script"
+        },
+        {
+          "path": "scripts/test_weather_skills.py",
+          "sizeBytes": 32829,
+          "kind": "script"
+        },
+        {
+          "path": "scripts/tropo_crosscheck.py",
+          "sizeBytes": 15689,
+          "kind": "script"
+        },
+        {
+          "path": "skill.json",
+          "sizeBytes": 246,
+          "kind": "doc"
+        }
+      ]
     }
   ],
-  "skillCount": 39
+  "skillCount": 40
 }

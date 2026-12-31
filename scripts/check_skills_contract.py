@@ -62,9 +62,9 @@ BLOCK_SCALAR_RE = re.compile(r"^([|>])([+-]?\d*|\d*[+-]?)$")
 CJK_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
 PYTHON_SHEBANG_RE = re.compile(r"^#!.*\bpython[0-9.]*\b")
 
-# Fail-closed baseline: the repository ships 39 bundled skills. A sparse checkout,
+# Fail-closed baseline: the repository ships 40 bundled skills. A sparse checkout,
 # path refactor or accidental deletion must never turn the gate green with fewer.
-MIN_BUILTIN_SKILL_COUNT = 39
+MIN_BUILTIN_SKILL_COUNT = 40
 
 PYTHON_SCRIPT_SUFFIXES = frozenset({".py", ".pyw"})
 IGNORED_SKILL_DIR_NAMES = frozenset({"__pycache__"})

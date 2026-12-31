@@ -295,6 +295,28 @@ NEW_SKILL_METADATA: list[dict] = [
             "核验 Sentinel-1 或 NISAR 升降轨二维分解条件数并将解缠相位弧度换算为毫米",
         ],
     },
+    {
+        "id": "ecmwf-era5-atmospheric-analysis",
+        "zip_name": "",
+        "nameZh": "ECMWF 与 ARCO-ERA5 大气剖面及对流层分析",
+        "nameEn": "ECMWF / ARCO-ERA5 Atmospheric & Tropospheric Analysis",
+        "discipline": "insar-sar",
+        "disciplineLabel": "遥感与雷达测量",
+        "badge": "内置",
+        "author": "EOStage",
+        "license": "Apache-2.0",
+        "version": "1.0.0",
+        "slashCommand": "/ecmwf-era5-atmospheric-analysis",
+        "shortDescriptionZh": "零认证直连 ARCO-ERA5（Zarr v3）、ECMWF Open Data 及可选 CDS API v2，计算 InSAR 成像时刻 ZHD/ZWD/LOS 延迟并与 GACOS 离线交叉核验。",
+        "overviewZh": "面向 InSAR 对流层延迟诊断与成像时刻大气廓线分析的分层技能包：默认零认证读取 Google Cloud Public ARCO-ERA5 与 ECMWF Open Data，仅在需要 ERA5-Land 或归档 GRIB 时按存在性检测升级至 Copernicus CDS API v2；附带离线 tropo_crosscheck.py（NetworkPolicy::Deny 安全）用于 GACOS 与 ERA5 交叉核验及层结风险分级。",
+        "sharedComponents": ["eostage-core"],
+        "sharedComponentNote": "在线提取脚本需受限 HTTPS 白名单，交叉核验脚本 tropo_crosscheck.py 纯离线运行",
+        "workbenchTool": None,
+        "exampleTasks": [
+            "针对 Sentinel-1 成像时刻规划 ARCO-ERA5 时空插值方案并计算 ZHD/ZWD/LOS 延迟",
+            "离线交叉核验已暂存的 ARCO-ERA5 与 GACOS ZTD 时序残差及高程分层风险",
+        ],
+    },
 ]
 
 URL_QUERY_OR_FRAG_RE = re.compile(r"https?://[^\s)\]>\"']+[?#][^\s)\]>\"']*")
@@ -318,6 +340,7 @@ BUNDLE_ALL_TEXT_IDS = {
     "eo-raster-change",
     "publication-cartography",
     "geodetic-qa-units",
+    "ecmwf-era5-atmospheric-analysis",
     "zarr-dask-datacube",
     "uncertainty-and-units",
 }

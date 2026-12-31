@@ -138,6 +138,7 @@ export const GEOSCIENCE_SKILL_JA_NAMES: Record<string, string> = {
   "eo-raster-change": "光学衛星スペクトル指数・変化検出",
   "publication-cartography": "論文品質の地図作成・科学プロット",
   "geodetic-qa-units": "測地基準系・物理単位・品質検証",
+  "ecmwf-era5-atmospheric-analysis": "ECMWF・ARCO-ERA5 大気解析・InSAR 対流圏遅延",
   "zarr-dask-datacube": "Zarr・Dask 地球観測データキューブ手順",
   "uncertainty-and-units": "物理単位・不確かさ伝播・論文図表スタイル",
   "core-insar-chain": "InSAR 時系列データ取得統合ワークフロー",

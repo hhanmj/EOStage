@@ -180,8 +180,8 @@ fn every_built_in_skill_declares_english_boundaries() {
         errors.extend(validate_skill(&rel, &text));
     }
     assert!(
-        checked >= 39,
-        "expected every built-in skill (39) to be checked, saw {checked}"
+        checked >= 40,
+        "expected every built-in skill (40) to be checked, saw {checked}"
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }

@@ -1,0 +1,9 @@
+{
+  "name": "ecmwf-era5-atmospheric-analysis",
+  "allow_network": true,
+  "out_of_scope": [
+    "Operational weather warnings and severe hazard forecasting",
+    "InSAR phase unwrapping",
+    "Bypassing upstream dataset licence acceptance"
+  ]
+}

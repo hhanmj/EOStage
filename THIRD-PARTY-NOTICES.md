@@ -17,7 +17,7 @@ This document records third-party source code, bundled skill packages, datasets,
 
 ## 2. Bundled Third-Party Geoscience & Utility Skills (`ui/public/skills/`)
 
-The following 12 third-party built-in skill packages retain their original `LICENSE` / `LICENSE.txt` files alongside their `SKILL.md` metadata (the remaining 27 built-in skills under `ui/public/skills/` are authored by EOStage):
+The following 12 third-party built-in skill packages retain their original `LICENSE` / `LICENSE.txt` files alongside their `SKILL.md` metadata (the remaining 28 built-in skills under `ui/public/skills/` are authored by EOStage):
 
 | Skill ID | Copyright Holder / Author | License | Upstream Repository / Notes | Directory |
 | --- | --- | --- | --- | --- |

@@ -10,26 +10,25 @@ from contextlib import redirect_stdout
 from datetime import datetime, timezone
 import hashlib
 import http.client
-import importlib.util
 import io
 import json
 import math
 from pathlib import Path
 import socket
 import struct
+import sys
 import tempfile
 import unittest
 from unittest import mock
 import urllib.error
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
-def _load_script(name: str, filename: str):
-    path = Path(__file__).resolve().parent / filename
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+import arco_era5_profile
+import cds_v2_fetch
+import tropo_crosscheck
 
 
 class _FakeResponse(io.BytesIO):
@@ -47,7 +46,7 @@ class _FakeResponse(io.BytesIO):
 
 class ArcoEra5ProfileTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.mod = _load_script("arco_era5_profile_mod", "arco_era5_profile.py")
+        self.mod = arco_era5_profile
 
     def test_longitude_normalization_and_antimeridian_split(self) -> None:
         self.assertAlmostEqual(self.mod.normalize_lon_360(-122.5), 237.5)
@@ -347,7 +346,7 @@ class ArcoEra5ProfileTests(unittest.TestCase):
 
 class TropoCrosscheckTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.mod = _load_script("tropo_crosscheck_mod", "tropo_crosscheck.py")
+        self.mod = tropo_crosscheck
 
     def test_offline_ast_has_zero_network_subprocess_or_dynamic_exec(self) -> None:
         script_path = Path(__file__).resolve().parent / "tropo_crosscheck.py"
@@ -444,7 +443,7 @@ class TropoCrosscheckTests(unittest.TestCase):
 
 class CdsV2FetchTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.mod = _load_script("cds_v2_fetch_mod", "cds_v2_fetch.py")
+        self.mod = cds_v2_fetch
         self.fake_secret = "synthetic-cds-token-0001-must-not-leak"
 
     def test_presence_only_credential_status(self) -> None:
@@ -543,7 +542,7 @@ class CdsV2FetchTests(unittest.TestCase):
 
     def test_host_allowlist_and_dataset_id_traversal_rejected(self) -> None:
         with self.assertRaises(ValueError):
-            self.mod.build_execute_url("../../etc/passwd")
+            self.mod.build_execute_url("../../other/path")
         with self.assertRaises(self.mod.SecurityError):
             self.mod.validate_https_url("https://evil.example.org/api/retrieve/v1/jobs/1")
         with self.assertRaises(self.mod.SecurityError):
@@ -654,9 +653,9 @@ class CdsV2FetchTests(unittest.TestCase):
             with self.assertRaises(self.mod.SecurityError):
                 self.mod._normalize_base_url(bad_base)
 
-        # Resolve CDSAPI_URL and ~/.cdsapirc url:
+        # Resolve CDSAPI_URL and explicit CDS rc file url:
         with tempfile.TemporaryDirectory() as tmp:
-            rc_file = Path(tmp) / ".cdsapirc"
+            rc_file = Path(tmp) / "cds_test_rc.ini"
             rc_file.write_text(
                 "url: https://ads.atmosphere.copernicus.eu/api\nkey: fixture-rc-key-01\n",
                 encoding="utf-8",
