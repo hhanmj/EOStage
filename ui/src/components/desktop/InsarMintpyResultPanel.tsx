@@ -216,6 +216,8 @@ export interface InsarMintpyResultPanelProps {
   gacosCrosscheckDisabledHint?: string | null;
   gacosCrosscheckResult?: WeatherCrosscheckResponse | null;
   gacosCrosscheckError?: string | null;
+  /** Persistent warnings or refresh errors from listing staged ERA5 files. */
+  stagedEra5Notice?: string | null;
   /** Optional verified stratified risk flag or AOI relief (m) for dimensionally valid threshold checks. */
   stratifiedRiskFlag?: string | null;
   aoiReliefM?: number | null;
@@ -318,6 +320,7 @@ export function InsarMintpyResultPanel({
   gacosCrosscheckDisabledHint = null,
   gacosCrosscheckResult = null,
   gacosCrosscheckError = null,
+  stagedEra5Notice = null,
   stratifiedRiskFlag = null,
   aoiReliefM = null,
   onExportFormat,
@@ -2166,6 +2169,17 @@ export function InsarMintpyResultPanel({
           );
         })()}
 
+        {stagedEra5Notice && (
+          <div
+            role="alert"
+            data-testid="insar-staged-era5-notice"
+            className="flex items-center gap-2 rounded-sp-sm bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>{stagedEra5Notice}</span>
+          </div>
+        )}
+
         {gacosCrosscheckError && (
           <div
             role="alert"
@@ -2183,9 +2197,22 @@ export function InsarMintpyResultPanel({
             className="flex flex-wrap items-center gap-2 rounded-sp-sm border border-sp-line bg-sp-card px-3 py-2 font-mono text-xs tabular-nums text-sp-text-secondary"
           >
             <span className="font-sans font-semibold text-sp-text">
-              {gacosCrosscheckResult.provider
-                ? `GACOS vs. ${gacosCrosscheckResult.provider}`
-                : t("panels.hyp3.weatherGacosCrosscheckTitle")}
+              {(() => {
+                const rawProv = (gacosCrosscheckResult.provider ?? "").trim();
+                const provLabel =
+                  rawProv === "arco_era5"
+                    ? "ARCO-ERA5"
+                    : rawProv === "ecmwf_cds" || rawProv === "cds" || rawProv === "cds_api_v2"
+                      ? "ECMWF CDS"
+                      : rawProv === "ecmwf_open_data"
+                        ? "ECMWF Open Data"
+                        : rawProv === "mixed"
+                          ? t("panels.hyp3.weatherProviderMixed")
+                          : rawProv
+                            ? rawProv
+                            : t("panels.hyp3.weatherProviderGenericEra5");
+                return `GACOS vs. ${provLabel}`;
+              })()}
             </span>
             <span>RMSE: {gacosCrosscheckResult.stats.rmse_mm.toFixed(1)} mm</span>
             <span>

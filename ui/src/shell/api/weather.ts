@@ -349,12 +349,15 @@ export function extractGranuleUtcTimestamps(
     if (d2) allowedDates.add(d2);
 
     const candidates = [item.display_name, item.product_file_path, item.original_zip_path];
-    // Per item, keep earliest timestamp (sensing start) for each calendar date
-    // so (start, end) pairs like 20261206T225743_20261206T225818 select 22:57:43Z.
-    const itemByDate = new Map<string, string>();
+    // Per alias string, keep earliest timestamp (sensing start) for each calendar date
+    // so intra-basename (start, stop) pairs like 20261206T225743_20261206T225818 select 22:57:43Z.
+    // Across DIFFERENT alias strings for the same product, keep a Set so conflicting
+    // timestamps on the same calendar day are rejected as ambiguous instead of picking earliest.
+    const itemDateSets = new Map<string, Set<string>>();
     for (const raw of candidates) {
       if (!raw) continue;
       const basename = raw.split(/[\\/]/).pop() ?? raw;
+      const aliasByDate = new Map<string, string>();
       let match: RegExpExecArray | null;
       tokenRe.lastIndex = 0;
       while ((match = tokenRe.exec(basename)) !== null) {
@@ -362,15 +365,22 @@ export function extractGranuleUtcTimestamps(
         if (!iso) continue;
         const dateKey = iso.slice(0, 10).replace(/-/g, "");
         if (allowedDates.size > 0 && !allowedDates.has(dateKey)) continue;
-        const prev = itemByDate.get(dateKey);
+        const prev = aliasByDate.get(dateKey);
         if (!prev || iso < prev) {
-          itemByDate.set(dateKey, iso);
+          aliasByDate.set(dateKey, iso);
         }
       }
+      for (const [dateKey, iso] of aliasByDate.entries()) {
+        const set = itemDateSets.get(dateKey) ?? new Set<string>();
+        set.add(iso);
+        itemDateSets.set(dateKey, set);
+      }
     }
-    for (const [dateKey, iso] of itemByDate.entries()) {
+    for (const [dateKey, aliasSet] of itemDateSets.entries()) {
       const set = byDate.get(dateKey) ?? new Set<string>();
-      set.add(iso);
+      for (const iso of aliasSet) {
+        set.add(iso);
+      }
       byDate.set(dateKey, set);
     }
   }
@@ -460,14 +470,22 @@ export function parseStagedEra5Json(
 
 /**
  * Resolves `mintpy.troposphericDelay.gacosDir` from `smallbaselineApp.cfg`
- * strictly confined within the workspace root. Never silently falls back to
- * `<workspace>/GACOS` when a custom config points outside the workspace.
+ * strictly confined within the workspace root, matching Rust/MintPy rules verbatim:
+ * - No config text -> `"GACOS"`
+ * - Non-empty config omitting `gacosDir` or setting `auto` -> `"<mintpyRelDir>/GACOS"`
+ * - Quotes stay literal (NOT stripped), matching `insar_mintpy.rs` / `insar_mintpy_worker.py`
+ * - Rejects `~`/`~/...`, absolute paths, and parent-escaping `..` paths
  */
 export function resolveGacosRelDirFromCfg(
   cfgText: string | null | undefined,
   mintpyRelDir = "mintpy",
 ): { ok: true; relDir: string } | { ok: false; reason: "outside_workspace" } {
-  if (!cfgText) return { ok: true, relDir: "GACOS" };
+  if (!cfgText || !cfgText.trim()) return { ok: true, relDir: "GACOS" };
+  const baseSegs = mintpyRelDir
+    .trim()
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((s) => s && s !== ".");
   let rawDir = "";
   for (const line of cfgText.split(/\r?\n/)) {
     const stripped = line.replace(/#.*$/, "").trim();
@@ -477,19 +495,20 @@ export function resolveGacosRelDirFromCfg(
       break;
     }
   }
-  if (!rawDir || rawDir.toLowerCase() === "auto" || rawDir.toLowerCase() === "none") {
-    return { ok: true, relDir: "GACOS" };
+  if (!rawDir || rawDir.toLowerCase() === "auto") {
+    return {
+      ok: true,
+      relDir: baseSegs.length > 0 ? `${baseSegs.join("/")}/GACOS` : "GACOS",
+    };
   }
-  // Reject absolute paths (POSIX or Windows drive / UNC)
+  // Reject home-directory prefix (~ / ~/...) and absolute paths (POSIX or Windows drive / UNC)
+  if (rawDir === "~" || rawDir.startsWith("~/") || rawDir.startsWith("~\\")) {
+    return { ok: false, reason: "outside_workspace" };
+  }
   if (/^(?:\/|\\|[a-zA-Z]:)/.test(rawDir)) {
     return { ok: false, reason: "outside_workspace" };
   }
-  const baseSegs = mintpyRelDir
-    .trim()
-    .replace(/\\/g, "/")
-    .split("/")
-    .filter((s) => s && s !== ".");
-  const relSegs = rawDir.replace(/\\/g, "/").split("/");
+  const relSegs = rawDir.split("/");
   const stack = [...baseSegs];
   for (const seg of relSegs) {
     if (!seg || seg === ".") continue;
@@ -512,7 +531,9 @@ export function resolveGacosRelDirFromCfg(
  * Pure builder producing a valid `WeatherCrosscheckRequest` by pairing exact
  * SAR acquisition UTC timestamps with exact hourly or 1-hour bracketed
  * `[floor_hour, floor_hour + 1h]` staged ERA5 entries. Never substitutes an
- * ERA5 hour for a date-only SAR acquisition.
+ * ERA5 hour for a date-only SAR acquisition, deduplicates `totalCount`, and
+ * excludes calendar days where multiple distinct exact UTC epochs collide on
+ * the same daily `YYYYMMDD.ztd` GACOS file.
  */
 export function buildGacosCrosscheckPayload(params: {
   workspaceDir: string;
@@ -522,8 +543,23 @@ export function buildGacosCrosscheckPayload(params: {
   sampleLat: number | null;
   sampleLon: number | null;
 }):
-  | { ok: true; request: WeatherCrosscheckRequest; matchedCount: number; totalCount: number }
-  | { ok: false; reason: "no_workspace" | "no_sampling_point" | "date_only_epochs" | "no_matches" } {
+  | {
+      ok: true;
+      request: WeatherCrosscheckRequest;
+      matchedCount: number;
+      totalCount: number;
+      ambiguousDayCount: number;
+    }
+  | {
+      ok: false;
+      reason:
+        | "no_workspace"
+        | "no_sampling_point"
+        | "date_only_epochs"
+        | "ambiguous_days"
+        | "no_matches";
+      ambiguousDayCount?: number;
+    } {
   const ws = params.workspaceDir.trim();
   if (!ws) return { ok: false, reason: "no_workspace" };
   if (
@@ -547,25 +583,48 @@ export function buildGacosCrosscheckPayload(params: {
     }
   }
 
-  const gacosSamples: WeatherGacosSampleSpec[] = [];
-  const era5PathSet = new Set<string>();
-  const seenEpochs = new Set<string>();
-  const cleanDir = params.gacosRelDir.replace(/\\/g, "/").replace(/\/+$/, "");
-  let exactCount = 0;
+  // Deduplicate normalized non-empty epochs for honest total_stack_epochs denominator,
+  // and detect same-day multi-epoch collisions on daily GACOS `YYYYMMDD.ztd` files.
+  const totalUniqueEpochs = new Set<string>();
+  const exactEpochsByDay = new Map<string, Set<string>>();
+  const uniqueExactEntries: Array<{ exactUtc: string; dateKey: string }> = [];
+  const seenExact = new Set<string>();
 
   for (const raw of params.rawDates) {
     const exactUtc = parseStrictUtcTimestamp(raw);
     const dateKey = extractCalendarYyyyMmDd(raw);
-    if (!dateKey || !exactUtc) continue;
-    exactCount += 1;
-    if (seenEpochs.has(exactUtc)) continue;
+    if (!dateKey) continue;
+    totalUniqueEpochs.add(exactUtc ?? dateKey);
+    if (!exactUtc) continue;
+    const daySet = exactEpochsByDay.get(dateKey) ?? new Set<string>();
+    daySet.add(exactUtc);
+    exactEpochsByDay.set(dateKey, daySet);
+    if (!seenExact.has(exactUtc)) {
+      seenExact.add(exactUtc);
+      uniqueExactEntries.push({ exactUtc, dateKey });
+    }
+  }
 
+  const ambiguousDays = new Set<string>();
+  for (const [dayKey, daySet] of exactEpochsByDay.entries()) {
+    if (daySet.size > 1) {
+      ambiguousDays.add(dayKey);
+    }
+  }
+  const ambiguousDayCount = ambiguousDays.size;
+  const totalCount = totalUniqueEpochs.size;
+
+  const gacosSamples: WeatherGacosSampleSpec[] = [];
+  const era5PathSet = new Set<string>();
+  const cleanDir = params.gacosRelDir.replace(/\\/g, "/").replace(/\/+$/, "");
+
+  for (const { exactUtc, dateKey } of uniqueExactEntries) {
+    if (ambiguousDays.has(dateKey)) continue;
     const targetMs = Date.parse(exactUtc);
     if (!Number.isFinite(targetMs)) continue;
 
     const exactHit = byEpochMs.get(targetMs);
     if (exactHit) {
-      seenEpochs.add(exactUtc);
       gacosSamples.push({
         epoch_utc: exactUtc,
         gacos_ztd_rel_path: `${cleanDir}/${dateKey}.ztd`,
@@ -583,7 +642,6 @@ export function buildGacosCrosscheckPayload(params: {
     const low = byEpochMs.get(floorMs);
     const high = byEpochMs.get(ceilMs);
     if (low && high) {
-      seenEpochs.add(exactUtc);
       gacosSamples.push({
         epoch_utc: exactUtc,
         gacos_ztd_rel_path: `${cleanDir}/${dateKey}.ztd`,
@@ -596,22 +654,26 @@ export function buildGacosCrosscheckPayload(params: {
     }
   }
 
-  if (exactCount === 0 && params.rawDates.length > 0) {
+  if (uniqueExactEntries.length === 0 && totalCount > 0) {
     return { ok: false, reason: "date_only_epochs" };
   }
   if (gacosSamples.length === 0) {
-    return { ok: false, reason: "no_matches" };
+    if (ambiguousDayCount > 0 && ambiguousDayCount === exactEpochsByDay.size) {
+      return { ok: false, reason: "ambiguous_days", ambiguousDayCount };
+    }
+    return { ok: false, reason: "no_matches", ambiguousDayCount };
   }
 
   return {
     ok: true,
     matchedCount: gacosSamples.length,
-    totalCount: params.rawDates.length,
+    totalCount,
+    ambiguousDayCount,
     request: {
       workspace_dir: ws,
       gacos_samples: gacosSamples,
       era5_staged_rel_paths: Array.from(era5PathSet),
-      total_stack_epochs: params.rawDates.length,
+      total_stack_epochs: totalCount,
     },
   };
 }

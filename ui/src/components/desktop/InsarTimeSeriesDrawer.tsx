@@ -603,7 +603,7 @@ export function InsarTimeSeriesDrawer({
     const usedSources: string[] = [];
     let ambiguousDayCount = 0;
     const alignedEntries = fullTimeline.map(({ key, exact }) => {
-      const pt = (exact ? pointByExact.get(exact) : undefined) ?? pointByDate.get(key);
+      const pt = exact ? (pointByExact.get(exact) ?? null) : (pointByDate.get(key) ?? null);
       if (!pt) return null;
       let resolved: { val: number; source: string } | null = null;
       if (exact) {
@@ -1298,7 +1298,7 @@ export function InsarTimeSeriesDrawer({
                               <span>{activeFitLegendLabel}</span>
                             </span>
                           )}
-                          {era5Overlay && era5Overlay.ambiguousDayCount > 0 && era5Overlay.points.length === 0 && (
+                          {era5Overlay && era5Overlay.ambiguousDayCount > 0 && (!showEra5Overlay || era5Overlay.points.length === 0) && (
                             <span
                               data-testid="insar-ts-era5-ambiguous-note"
                               className="text-xs text-sp-warning-text"

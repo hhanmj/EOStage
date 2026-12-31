@@ -605,31 +605,43 @@ export function InsarInversionTab({
     stackId: string;
     workspaceDir: string;
   } | null>(null);
+  const overviewMetaRef = useRef<{
+    data: MintpyOverviewData;
+    batchName: string | null;
+    stackId: string;
+    workspaceDir: string;
+  } | null>(null);
+  overviewMetaRef.current = overviewMeta;
+  const manifestStacksRef = useRef<IfgStackSummary[]>([]);
+  manifestStacksRef.current = manifestStacks;
   const activeBatchNameRef = useRef<string | null>(selectedBatchName);
   activeBatchNameRef.current = selectedBatchName;
   const activeStackIdRef = useRef<string>("");
+  const prevBatchKeyRef = useRef<string | null>(null);
+  const normalizeWsPath = (s: string | null | undefined): string =>
+    (s ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
   const setOverviewData = useCallback(
     (
       next: MintpyOverviewData | null,
-      owner?: { batchName?: string | null; stackId?: string; workspaceDir?: string },
+      owner?: { batchName: string | null; stackId: string; workspaceDir: string },
     ) => {
       if (!next) {
+        overviewMetaRef.current = null;
         setOverviewMeta(null);
         return;
       }
-      const normWs = (s: string) => s.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-      setOverviewMeta({
+      const nextMeta = {
         data: next,
-        batchName: owner?.batchName !== undefined ? owner.batchName : activeBatchNameRef.current,
-        stackId: owner?.stackId !== undefined ? owner.stackId : activeStackIdRef.current,
-        workspaceDir: normWs(
-          owner?.workspaceDir !== undefined ? owner.workspaceDir : activeWorkspaceRef.current,
-        ),
-      });
+        batchName: owner ? owner.batchName : null,
+        stackId: owner ? owner.stackId : "",
+        workspaceDir: normalizeWsPath(owner ? owner.workspaceDir : activeWorkspaceRef.current),
+      };
+      overviewMetaRef.current = nextMeta;
+      setOverviewMeta(nextMeta);
     },
     [],
   );
-  const activeWsNorm = activePipelineWs.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const activeWsNorm = normalizeWsPath(activePipelineWs);
   const [pixelData, setPixelData] = useState<MintpyPixelData | null>(null);
   const [correctionsReport, setCorrectionsReport] = useState<MintpyCorrectionsSummary | null>(null);
   const [weatherReport, setWeatherReport] = useState<InsarTransitWeatherReport | null>(null);
@@ -649,6 +661,7 @@ export function InsarInversionTab({
   const [gacosCrosscheckResult, setGacosCrosscheckResult] =
     useState<WeatherCrosscheckResponse | null>(null);
   const [gacosCrosscheckError, setGacosCrosscheckError] = useState<string | null>(null);
+  const [stagedEra5Notice, setStagedEra5Notice] = useState<string | null>(null);
 
   const atmosphericSeries = useMemo<readonly InsarAtmosphericEpochPoint[] | null>(() => {
     if (stagedEra5Files.length === 0) return null;
@@ -832,6 +845,20 @@ export function InsarInversionTab({
 
   useEffect(() => {
     setWorkspaceDir("");
+    const batchKey = `${deployment}|${selectedBatchName ?? ""}`;
+    if (prevBatchKeyRef.current !== null && prevBatchKeyRef.current !== batchKey) {
+      hydrateGenRef.current += 1;
+      pipelineRunOpRef.current += 1;
+      activePipelineRunRef.current = null;
+      unsubPipelineRef.current?.();
+      unsubPipelineRef.current = null;
+      if (fallbackPollTimerRef.current) {
+        clearInterval(fallbackPollTimerRef.current);
+        fallbackPollTimerRef.current = null;
+      }
+      setRunningPipeline(false);
+    }
+    prevBatchKeyRef.current = batchKey;
     setWorkspaceResult(null);
     setWorkspaceError(null);
     setWorkspaceErrorCode(null);
@@ -863,8 +890,10 @@ export function InsarInversionTab({
     setCrosscheckingGacos(false);
     setGacosCrosscheckResult(null);
     setGacosCrosscheckError(null);
+    setStagedEra5Notice(null);
     pixelQueryTrackerRef.current.resetOverlay();
     setOverviewData(null);
+    setCorrectionsReport(null);
     if (!runningPipeline) {
       setActivePipelineWs("");
     }
@@ -884,11 +913,18 @@ export function InsarInversionTab({
   }, [activeStack?.stack_id]);
 
   const activeStackId = activeStack?.stack_id ?? "";
+  const activeStackOwnsCurrentWs = Boolean(
+    activeStack &&
+      (!activeWsNorm ||
+        normalizeWsPath(activeStack.workspace_dir) === activeWsNorm ||
+        (workspaceResult?.stack_id && workspaceResult.stack_id === activeStack.stack_id)),
+  );
   const overviewData =
     overviewMeta &&
     overviewMeta.workspaceDir === activeWsNorm &&
-    (overviewMeta.batchName === selectedBatchName ||
-      (overviewMeta.stackId !== "" && overviewMeta.stackId === activeStackId))
+    (overviewMeta.stackId !== ""
+      ? overviewMeta.stackId === activeStackId
+      : overviewMeta.batchName === null || overviewMeta.batchName === selectedBatchName)
       ? overviewMeta.data
       : null;
 
@@ -1721,8 +1757,15 @@ export function InsarInversionTab({
     setCrosscheckingGacos(false);
     setGacosCrosscheckResult(null);
     setGacosCrosscheckError(null);
+    setStagedEra5Notice(null);
     setLastExportInfo(null);
     runStartedAtRef.current = Date.now();
+
+    const runOwner: { batchName: string | null; stackId: string; workspaceDir: string } = {
+      batchName: invokedFromWorkbench ? null : selectedBatchName,
+      stackId: resolvedStack?.stack_id ?? "",
+      workspaceDir: effectiveExistingWs,
+    };
 
     let targetInputDir = "";
     let targetWsDir = effectiveExistingWs;
@@ -1878,6 +1921,14 @@ export function InsarInversionTab({
       if (normTarget && normalizeWorkspacePath(activeWorkspaceRef.current) !== normTarget) {
         return false;
       }
+      if (!invokedFromWorkbench) {
+        if (runOwner.stackId !== "" && activeStackIdRef.current !== runOwner.stackId) {
+          return false;
+        }
+        if (activeBatchNameRef.current !== runOwner.batchName) {
+          return false;
+        }
+      }
       return true;
     };
 
@@ -1909,6 +1960,7 @@ export function InsarInversionTab({
         }
         targetInputDir = prep.effective_input_dir || prep.workspace_dir;
         targetWsDir = prep.workspace_dir;
+        runOwner.workspaceDir = targetWsDir;
         // Record self-binding run BEFORE notifying parent so the resulting
         // project-inspection refresh -> hydrateWorkspace(targetWsDir, projectId)
         // recognizes this in-flight run instead of treating it as a workspace switch.
@@ -2053,11 +2105,8 @@ export function InsarInversionTab({
         vmax_override_mm_yr: reqOpts.stretchMode === "asymmetric" ? reqOpts.vmaxOverrideMmYr : null,
       })) as MintpyOverviewData;
       if (!isCurrentPipelineContext()) return;
-      setOverviewData(ov, {
-        batchName: activeBatchNameRef.current,
-        stackId: resolvedStack?.stack_id ?? activeStackIdRef.current,
-        workspaceDir: targetWsDir,
-      });
+      runOwner.workspaceDir = targetWsDir;
+      setOverviewData(ov, { ...runOwner });
       void loadStagedEra5ForWorkspace(targetWsDir);
       const finalQuality = ov.mode_quality ?? corrRes.mode_quality ?? runStatus.mode_quality ?? null;
       setPipelineStatus((prev) =>
@@ -2284,7 +2333,14 @@ export function InsarInversionTab({
             ? (ov.stats.display_vmax_mm_yr ?? null)
             : nextVmaxOverride,
         );
-        setOverviewData(ov);
+        const capturedOwner = overviewMetaRef.current
+          ? {
+              batchName: overviewMetaRef.current.batchName,
+              stackId: overviewMetaRef.current.stackId,
+              workspaceDir: trimmed,
+            }
+          : { batchName: null, stackId: "", workspaceDir: trimmed };
+        setOverviewData(ov, capturedOwner);
       } catch {
         // Keep previous rendered preview & colorbar strictly in lockstep on error.
       }
@@ -2452,6 +2508,7 @@ export function InsarInversionTab({
         setEra5StageError(null);
         setGacosCrosscheckResult(null);
         setGacosCrosscheckError(null);
+        setStagedEra5Notice(null);
         setLastExportInfo(null);
         setPipelineStatus(null);
         setPipelineError(null);
@@ -2539,7 +2596,14 @@ export function InsarInversionTab({
                 setVelocityStretchMode(requestedVelocityDisplayRef.current.stretchMode);
                 setVelocityVminOverride(requestedVelocityDisplayRef.current.vminOverrideMmYr);
                 setVelocityVmaxOverride(requestedVelocityDisplayRef.current.vmaxOverrideMmYr);
-                setOverviewData(ov);
+                const matchedStack = manifestStacksRef.current.find(
+                  (st) => normalizeWsPath(st.workspace_dir) === normIncoming,
+                );
+                setOverviewData(ov, {
+                  batchName: matchedStack ? matchedStack.stack_id : null,
+                  stackId: matchedStack ? matchedStack.stack_id : "",
+                  workspaceDir: trimmed,
+                });
                 setPipelineStatus((prev) =>
                   prev
                     ? { ...prev, mode_quality: ov.mode_quality ?? prev.mode_quality ?? null }
@@ -2631,7 +2695,14 @@ export function InsarInversionTab({
             ) {
               return;
             }
-            setOverviewData(freshOverview);
+            const matchedStack = manifestStacksRef.current.find(
+              (st) => normalizeWsPath(st.workspace_dir) === normalizeWsPath(trimmed),
+            );
+            setOverviewData(freshOverview, {
+              batchName: matchedStack ? matchedStack.stack_id : null,
+              stackId: matchedStack ? matchedStack.stack_id : "",
+              workspaceDir: trimmed,
+            });
             setPipelineStatus((prev) =>
               prev
                 ? { ...prev, mode_quality: freshOverview?.mode_quality ?? prev.mode_quality ?? null }
@@ -2808,7 +2879,14 @@ export function InsarInversionTab({
       ) {
         return;
       }
-      setOverviewData(ov);
+      const capturedOwner = overviewMetaRef.current
+        ? {
+            batchName: overviewMetaRef.current.batchName,
+            stackId: overviewMetaRef.current.stackId,
+            workspaceDir: capturedWorkspace,
+          }
+        : { batchName: null, stackId: "", workspaceDir: capturedWorkspace };
+      setOverviewData(ov, capturedOwner);
       setPipelineStatus((prev) =>
         prev ? { ...prev, mode_quality: ov.mode_quality ?? corrRes.mode_quality ?? null } : prev,
       );
@@ -2907,7 +2985,7 @@ export function InsarInversionTab({
         bbox = candidate;
       }
     }
-    if (!bbox && activeStack?.common_bounds && activeStack.common_bounds.length >= 4) {
+    if (!bbox && activeStackOwnsCurrentWs && activeStack?.common_bounds && activeStack.common_bounds.length >= 4) {
       if (activeStack.crs_epsg === 4326) {
         const candidate: [number, number, number, number] = [
           Number(activeStack.common_bounds[0]),
@@ -2929,12 +3007,16 @@ export function InsarInversionTab({
     }
     if (!bbox) return { ok: false, reason: "missing_inputs" };
 
-    // Extract real SAR acquisition UTC timestamps from granule filenames before falling back to calendar dates.
-    const granuleUtcByDate = extractGranuleUtcTimestamps(activeStack?.products);
+    // Extract real SAR acquisition UTC timestamps from granule filenames only when activeStack owns this workspace.
+    const granuleUtcByDate = activeStackOwnsCurrentWs
+      ? extractGranuleUtcTimestamps(activeStack?.products)
+      : {};
     const rawDates =
       overviewData?.dates && overviewData.dates.length > 0
         ? overviewData.dates
-        : activeStack?.epoch_dates ?? [];
+        : activeStackOwnsCurrentWs
+          ? activeStack?.epoch_dates ?? []
+          : [];
     const epochsUtc: string[] = [];
     const seenDates = new Set<string>();
     let hasExactHours = true;
@@ -3033,7 +3115,7 @@ export function InsarInversionTab({
       const runGen = expectedHydrateGen ?? hydrateGenRef.current;
       const loadId = ++stagedLoadGenRef.current;
       setLoadingStagedEra5(true);
-      setGacosCrosscheckError(null);
+      setStagedEra5Notice(null);
       try {
         const resp = await weatherListStagedEra5({ workspace_dir: trimmed });
         if (
@@ -3062,7 +3144,7 @@ export function InsarInversionTab({
         }));
         setStagedEra5Files(parsed);
         if (resp.warnings.length > 0) {
-          setGacosCrosscheckError(resp.warnings.slice(0, 2).join(" · "));
+          setStagedEra5Notice(resp.warnings.slice(0, 2).join(" · "));
         }
       } catch (err) {
         if (
@@ -3074,7 +3156,7 @@ export function InsarInversionTab({
           // Clear previously loaded entries so stale data is never shown after refresh failure.
           setStagedEra5Files([]);
           setGacosCrosscheckResult(null);
-          setGacosCrosscheckError(
+          setStagedEra5Notice(
             formatWeatherError(err, t("panels.hyp3.weatherGacosCrosscheckError")),
           );
         }
@@ -3124,7 +3206,9 @@ export function InsarInversionTab({
     if (!gacosRelDirState.ok) {
       return { ok: false as const, reason: "outside_workspace" as const };
     }
-    const granuleUtcByDate = extractGranuleUtcTimestamps(activeStack?.products);
+    const granuleUtcByDate = activeStackOwnsCurrentWs
+      ? extractGranuleUtcTimestamps(activeStack?.products)
+      : {};
     const enrichedDates = (overviewData?.dates ?? []).map((raw) => {
       const exact = parseStrictUtcTimestamp(raw);
       if (exact) return exact;
@@ -3140,7 +3224,7 @@ export function InsarInversionTab({
       sampleLat: gacosSamplePoint.lat,
       sampleLon: gacosSamplePoint.lon,
     });
-  }, [activePipelineWs, activeStack?.products, gacosRelDirState, gacosSamplePoint, overviewData?.dates, stagedEra5Files]);
+  }, [activePipelineWs, activeStack?.products, activeStackOwnsCurrentWs, gacosRelDirState, gacosSamplePoint, overviewData?.dates, stagedEra5Files]);
 
   const gacosCrosscheckDisabled = !gacosCrosscheckPlan.ok;
   const gacosCrosscheckDisabledHint = gacosCrosscheckPlan.ok
@@ -3151,7 +3235,9 @@ export function InsarInversionTab({
         ? t("panels.hyp3.weatherGacosMissingPointHint")
         : gacosCrosscheckPlan.reason === "date_only_epochs"
           ? t("panels.hyp3.weatherGacosDateOnlyHint")
-          : t("panels.hyp3.weatherGacosCrosscheckNeedsStagedEra5");
+          : gacosCrosscheckPlan.reason === "ambiguous_days"
+            ? t("panels.hyp3.weatherGacosAmbiguousDaysHint")
+            : t("panels.hyp3.weatherGacosCrosscheckNeedsStagedEra5");
 
   const crosscheckFingerprint = gacosCrosscheckPlan.ok
     ? [
@@ -5275,6 +5361,7 @@ export function InsarInversionTab({
               gacosCrosscheckDisabledHint={gacosCrosscheckDisabledHint}
               gacosCrosscheckResult={gacosCrosscheckResult}
               gacosCrosscheckError={gacosCrosscheckError}
+              stagedEra5Notice={stagedEra5Notice}
               exportingFormat={exportingFormat}
               deramp={corrDeramp}
               troposphere={tropoMethod}

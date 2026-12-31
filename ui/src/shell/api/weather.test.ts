@@ -421,6 +421,81 @@ describe("weather API & PR #332 IPC contracts", () => {
       }),
       { ok: false, reason: "no_sampling_point" },
     );
+
+    // Deduplicates rawDates for totalCount / total_stack_epochs, and excludes ambiguous
+    // same-day multi-epoch collisions on daily GACOS YYYYMMDD.ztd files.
+    const f15: ParsedStagedEra5File = {
+      relPath: "weather/ERA5/ERA5_20250714_15.json",
+      epochUtc: "2025-07-14T15:00:00Z",
+      dateKey: "20250714",
+      providerId: "arco_era5",
+      ztdMm: 2440,
+      zwdMm: 145,
+      zhdMm: 2295,
+      losDelayEstMm: null,
+    };
+    const f26: ParsedStagedEra5File = {
+      relPath: "weather/ERA5/ERA5_20250726_13.json",
+      epochUtc: "2025-07-26T13:00:00Z",
+      dateKey: "20250726",
+      providerId: "arco_era5",
+      ztdMm: 2410,
+      zwdMm: 115,
+      zhdMm: 2295,
+      losDelayEstMm: null,
+    };
+    const dedup = buildGacosCrosscheckPayload({
+      workspaceDir: "/ws",
+      gacosRelDir: "GACOS",
+      rawDates: [
+        "2025-07-14T13:00:00Z",
+        "2025-07-14T15:00:00Z",
+        "2025-07-26T13:00:00Z",
+        "2025-07-26T13:00:00Z",
+      ],
+      stagedFiles: [f13, f15, f26],
+      sampleLat: 19.43,
+      sampleLon: -99.13,
+    });
+    assert.equal(dedup.ok, true);
+    if (dedup.ok) {
+      assert.equal(dedup.totalCount, 3);
+      assert.equal(dedup.ambiguousDayCount, 1);
+      assert.equal(dedup.matchedCount, 1);
+      assert.equal(dedup.request.total_stack_epochs, 3);
+      assert.deepEqual(
+        dedup.request.gacos_samples.map((s) => s.epoch_utc),
+        ["2025-07-26T13:00:00Z"],
+      );
+    }
+
+    // Cross-alias conflict on same calendar day rejects ambiguous day instead of picking earliest.
+    const crossAlias = extractGranuleUtcTimestamps([
+      {
+        display_name: "S1A_IW_SLC__1SDV_20250714T060000_20250714T060030.SAFE",
+        product_file_path: "/ws/S1A_IW_SLC__1SDV_20250714T180000_20250714T180030.SAFE",
+      },
+    ]);
+    assert.deepEqual(crossAlias, {});
+
+    // resolveGacosRelDirFromCfg aligns with MintPy/Rust rules:
+    // non-empty cfg without gacosDir / auto -> mintpy/GACOS, rejects ~, keeps quotes literal.
+    assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.method = gacos\n"), {
+      ok: true,
+      relDir: "mintpy/GACOS",
+    });
+    assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.gacosDir = auto\n"), {
+      ok: true,
+      relDir: "mintpy/GACOS",
+    });
+    assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.gacosDir = ~/outside\n"), {
+      ok: false,
+      reason: "outside_workspace",
+    });
+    assert.deepEqual(
+      resolveGacosRelDirFromCfg('mintpy.troposphericDelay.gacosDir = "../GACOS"\n'),
+      { ok: true, relDir: 'mintpy/"../GACOS"' },
+    );
   });
 
   it("serializes CDS save and clear mutations through a FIFO queue with zero unhandledRejection on failure", async () => {
