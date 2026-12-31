@@ -2244,12 +2244,12 @@ mod tests {
                 .as_nanos()
         ));
         let real_parent = base.join("real-parent");
-        let link_parent = base.join("link-parent");
         fs::create_dir_all(&real_parent).unwrap();
 
         // 2. Existing symlink ancestor rejected even when leaf workspace is uncreated
         #[cfg(unix)]
         {
+            let link_parent = base.join("link-parent");
             std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
             let err = preflight_workspace_root(&link_parent.join("uncreated-leaf")).unwrap_err();
             assert_eq!(err.code, "EGMS_SYMLINK_REJECTED");
