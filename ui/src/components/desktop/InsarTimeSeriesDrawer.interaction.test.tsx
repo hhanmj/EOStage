@@ -2231,3 +2231,143 @@ test("InsarInversionTab discards late prepareWorkspace completion for Stack A af
     setIfgManifestTestAdapterForTests(null);
   }
 });
+
+test("InsarInversionTab discards stale controller prepareWorkspace when Project B hydrates during initial refreshManifest()", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  let resolveManifests: ((val: unknown) => void) | null = null;
+  let prepareCalls = 0;
+  const boundCalls: Array<{ stackId?: string | null; workspaceDir?: string | null }> = [];
+  const controllerRef: {
+    current: {
+      prepareWorkspace: (stackId: string) => Promise<void>;
+      hydrateWorkspace: (ws: string | null) => Promise<void>;
+    } | null;
+  } = { current: null };
+
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () =>
+      new Promise((resolve) => {
+        resolveManifests = resolve;
+      }) as Promise<never>,
+    prepareWorkspace: async (req) => {
+      prepareCalls += 1;
+      return {
+        stack_id: req.stack_id,
+        effective_input_dir: "/ws/stack-a",
+        workspace_dir: "/ws/stack-a",
+        unpacked_pair_count: 2,
+        total_pair_count: 2,
+        valid_bperp_count: 2,
+        cfg_path: "/ws/stack-a/mintpy/smallbaselineApp.cfg",
+        prep_script_path: "/ws/stack-a/prepare_hyp3_for_mintpy.py",
+        bperp_file_path: "/ws/stack-a/bperp_file.txt",
+        plot_script_path: "/ws/stack-a/plot_baseline_network.py",
+        run_script_sh_path: "/ws/stack-a/run_mintpy.sh",
+        run_script_ps1_path: "/ws/stack-a/run_mintpy.ps1",
+        generated_files: ["smallbaselineApp.cfg"],
+      };
+    },
+  });
+
+  setInsarMintpyTestAdapterForTests({
+    getRunStatus: async () => {
+      throw new Error("no status");
+    },
+    runPipeline: async () => {
+      throw new Error("unused");
+    },
+    applyCorrections: async () => {
+      throw new Error("unused");
+    },
+    queryResult: async () => {
+      throw new Error("unused");
+    },
+    queryPixel: async () => ({ ok: true, status: "masked_nodata", row: 0, col: 0 }),
+    exportResult: async () => ({ ok: true, format: "csv", output_path: "/ws/b.csv", size_bytes: 1 }),
+  });
+
+  try {
+    render(
+      <I18nProvider initialLocale="en">
+        <InsarInversionTab
+          active
+          pageActive
+          controlledByParent
+          activeSubStep="04"
+          onSelectSubStep={() => {}}
+          deployment="basic"
+          jobs={[]}
+          selectedBatchName={null}
+          onSelectBatchName={() => {}}
+          onOpenRuntimeSettings={() => {}}
+          workbenchControllerRef={controllerRef as never}
+          onStackOrWorkspaceBound={(b) => {
+            boundCalls.push(b);
+          }}
+          inspectExternalGisOverride={async () => ({
+            installed: true,
+            conda_environments: [
+              { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
+            ],
+          })}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.ok(controllerRef.current !== null);
+      assert.ok(resolveManifests !== null);
+    });
+    // Start controller prepareWorkspace while manifest is NOT yet loaded.
+    let prepPromise: Promise<void> | null = null;
+    await act(async () => {
+      prepPromise = controllerRef.current!.prepareWorkspace("local:stack-a");
+    });
+    // User switches to Project B (hydrateWorkspace bumps hydrateGenRef + prepareOpRef) BEFORE refreshManifest resolves.
+    await act(async () => {
+      await controllerRef.current!.hydrateWorkspace("/ws/project-b");
+    });
+    // Now resolve the initial refreshManifest() with Stack A.
+    await act(async () => {
+      resolveManifests?.({
+        stacks: [
+          {
+            stack_id: "local:stack-a",
+            name: "stack-a",
+            source_kind: "local",
+            source_deployment: null,
+            root_dir: "/ws/stack-a",
+            workspace_dir: null,
+            product_count: 2,
+            ready_product_count: 2,
+            missing_path_count: 0,
+            incomplete_layer_count: 0,
+            corrupt_count: 0,
+            total_bytes: 1024,
+            has_conncomp_all: true,
+            has_lv_phi_any: true,
+            epoch_dates: ["20250714", "20250726"],
+            crs_epsg: 4326,
+            common_bounds: [116.0, 39.0, 117.0, 40.0],
+            duplicate_pair_warnings: [],
+            job_types: ["INSAR_ISCE_BURST"],
+            geometry_status: "ready",
+            geometry_detail: null,
+            mintpy_ready: true,
+            mintpy_blocker: null,
+            warnings: [],
+            products: [],
+          },
+        ],
+        manifest_path: "/tmp/ifg_product_manifest.v1.json",
+        reconciled_hyp3_count: 0,
+      });
+      await prepPromise;
+    });
+    // Must NEVER prepare or bind Stack A onto Project B!
+    assert.equal(prepareCalls, 0);
+    assert.deepEqual(boundCalls, []);
+  } finally {
+    setInsarMintpyTestAdapterForTests(null);
+    setIfgManifestTestAdapterForTests(null);
+  }
+});

@@ -1041,18 +1041,18 @@ export function InsarInversionTab({
   // WS2: derive true readiness from layer completeness, not from a stack name.
   // A named stack with missing/incomplete/corrupt layers is not ready; a valid
   // imported stack reports its real pair/epoch counts (never a hard-coded 0).
-  const activeStackEpochCount = activeStack?.epoch_dates.length ?? 0;
-  const activeStackPairCount = activeStack
-    ? Math.max(activeStack.products.length, activeStack.product_count)
+  const effectiveStackEpochCount = effectiveStack?.epoch_dates.length ?? 0;
+  const effectiveStackPairCount = effectiveStack
+    ? Math.max(effectiveStack.products.length, effectiveStack.product_count)
     : 0;
-  const activeStackReady = Boolean(
-    activeStack &&
-      activeStack.mintpy_ready &&
-      activeStack.incomplete_layer_count === 0 &&
-      activeStack.corrupt_count === 0 &&
-      activeStack.missing_path_count === 0 &&
-      activeStackEpochCount >= 2 &&
-      activeStackPairCount > 0,
+  const effectiveStackReady = Boolean(
+    effectiveStack &&
+      effectiveStack.mintpy_ready &&
+      effectiveStack.incomplete_layer_count === 0 &&
+      effectiveStack.corrupt_count === 0 &&
+      effectiveStack.missing_path_count === 0 &&
+      effectiveStackEpochCount >= 2 &&
+      effectiveStackPairCount > 0,
   );
 
   const runProbe = useCallback(async () => {
@@ -1180,9 +1180,9 @@ export function InsarInversionTab({
             : workspaceError
               ? workspaceErrorCode
               : null),
-      stackReady: activeStackReady,
-      epochCount: activeStackEpochCount,
-      pairCount: activeStackPairCount,
+      stackReady: effectiveStackReady,
+      epochCount: effectiveStackEpochCount,
+      pairCount: effectiveStackPairCount,
       currentStep: pipelineStatus?.current_step ?? null,
       stageRecords: (pipelineStatus?.stages ?? []).map((stage) => ({
         step: stage.step,
@@ -1239,10 +1239,10 @@ export function InsarInversionTab({
   }, [
     activeCondaEnvInfo?.name,
     activePipelineWs,
-    activeStack?.name,
-    activeStackEpochCount,
-    activeStackPairCount,
-    activeStackReady,
+    effectiveStack?.name,
+    effectiveStackEpochCount,
+    effectiveStackPairCount,
+    effectiveStackReady,
     correctionsReport?.mode_quality,
     hasMintpy,
     manifestError,
@@ -1459,25 +1459,44 @@ export function InsarInversionTab({
     return res;
   };
 
-  const handlePrepareWorkspace = async (explicitStack?: IfgStackSummary | null) => {
+  const capturePrepareToken = () => ({
+    opId: ++prepareOpRef.current,
+    prepareGen: hydrateGenRef.current,
+    prepareBatch: activeBatchNameRef.current,
+    prepareActiveStackId: activeStackIdRef.current,
+  });
+  const isPrepareTokenCurrent = (tok: {
+    opId: number;
+    prepareGen: number;
+    prepareBatch: string | null;
+    prepareActiveStackId: string;
+  }) =>
+    mountedRef.current &&
+    hydrateGenRef.current === tok.prepareGen &&
+    prepareOpRef.current === tok.opId &&
+    activeBatchNameRef.current === tok.prepareBatch &&
+    (tok.prepareActiveStackId === "" ||
+      activeStackIdRef.current === tok.prepareActiveStackId);
+
+  const handlePrepareWorkspace = async (
+    explicitStack?: IfgStackSummary | null,
+    capturedToken?: {
+      opId: number;
+      prepareGen: number;
+      prepareBatch: string | null;
+      prepareActiveStackId: string;
+    },
+  ) => {
     const targetStack = explicitStack ?? activeStack;
     if (!targetStack) return;
-    const opId = ++prepareOpRef.current;
-    const prepareGen = hydrateGenRef.current;
-    const prepareBatch = selectedBatchName;
-    const prepareActiveStackId = activeStackIdRef.current;
-    const isPrepareCurrent = () =>
-      mountedRef.current &&
-      hydrateGenRef.current === prepareGen &&
-      prepareOpRef.current === opId &&
-      activeBatchNameRef.current === prepareBatch &&
-      activeStackIdRef.current === prepareActiveStackId;
+    const token = capturedToken ?? capturePrepareToken();
+    if (!isPrepareTokenCurrent(token)) return;
     setPreparingWorkspace(true);
     setWorkspaceError(null);
     setWorkspaceErrorCode(null);
     try {
       const res = await prepareActiveStackWorkspace(targetStack);
-      if (!isPrepareCurrent()) return;
+      if (!isPrepareTokenCurrent(token)) return;
       setWorkspaceResult(res);
       setPipelinePrepDone(true);
       onStackOrWorkspaceBound?.({
@@ -1492,11 +1511,11 @@ export function InsarInversionTab({
         }),
       });
     } catch (err) {
-      if (!isPrepareCurrent()) return;
+      if (!isPrepareTokenCurrent(token)) return;
       setWorkspaceErrorCode(extractInsarErrorCode(err));
       setWorkspaceError(extractHyp3ErrorMessage(err));
     } finally {
-      if (mountedRef.current && prepareOpRef.current === opId) {
+      if (mountedRef.current && prepareOpRef.current === token.opId) {
         setPreparingWorkspace(false);
       }
     }
@@ -2829,13 +2848,15 @@ export function InsarInversionTab({
         }
       },
       prepareWorkspace: async (stackId: string) => {
+        const token = capturePrepareToken();
         let pool = manifestStacks;
         if (!hasLoadedManifestOnce) {
           pool = await refreshManifest();
+          if (!isPrepareTokenCurrent(token)) return;
         }
         const target = pool.find((st) => st.stack_id === stackId);
         if (!target) return;
-        await handlePrepareWorkspace(target);
+        await handlePrepareWorkspace(target, token);
       },
       syncEffectiveParams: (eff: Record<string, unknown>) => {
         if (typeof eff.network_coherence_based === "boolean") {
