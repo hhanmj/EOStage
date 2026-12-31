@@ -7714,18 +7714,20 @@ pub async fn application_wayback_inspect_point_dates(
     lat: f64,
     zoom: u8,
     release_ids: Vec<u32>,
-) -> Result<Vec<crate::geodata_tools::wayback::WaybackReleaseCaptureInfo>, ShellError> {
+    request_id: Option<String>,
+) -> Result<crate::geodata_tools::wayback::WaybackPointInspectResult, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     let state = app.state::<ApplicationServiceState>();
     let app_data_dir = crate::application::resolve_app_data_dir(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        crate::geodata_tools::wayback::inspect_point_dates(
+        crate::geodata_tools::wayback::inspect_point_dates_bounded(
             &app_data_dir,
             lon,
             lat,
             zoom,
             &release_ids,
+            request_id.as_deref(),
         )
         .map_err(|err| {
             ShellError::application_service_with_context("V3_WAYBACK_INSPECT_FAILED", err)
@@ -7733,6 +7735,17 @@ pub async fn application_wayback_inspect_point_dates(
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_wayback_cancel_point_dates(
+    window: tauri::WebviewWindow,
+    request_id: String,
+) -> Result<bool, ShellError> {
+    validate_application_window(&window)?;
+    Ok(crate::geodata_tools::wayback::cancel_point_dates_inspect(
+        &request_id,
+    ))
 }
 
 #[tauri::command]

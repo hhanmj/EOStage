@@ -87,6 +87,10 @@ import {
   getXyzSourceMaxZoom,
   normalizeXyzZooms,
 } from "@/lib/xyzTileEstimator";
+import {
+  XYZ_BUILTIN_SOURCE_COUNT,
+  XYZ_BUILTIN_SOURCE_IDS,
+} from "@/lib/xyzTileSubmitPlanner";
 import type { GeodataRasterOverlaySpec } from "@/components/WorkbenchMap";
 import {
   type WaybackPeriodSelection,
@@ -1115,6 +1119,7 @@ export function ManualConditionsPanel({
     kind: "ok" | "error";
     text: string;
   } | null>(null);
+  const [xyzEngineInfoOpen, setXyzEngineInfoOpen] = useState(false);
   const customHeadersValidation = useMemo(
     () => parseCustomTileHeadersText(toolOptions.xyzTileCustomHeadersText, locale),
     [toolOptions.xyzTileCustomHeadersText, locale],
@@ -2178,6 +2183,11 @@ export function ManualConditionsPanel({
           ? activeSourceDesc?.display_name_zh || canonicalSourceDisplayName(activeResourceId)
           : localizedSourceDisplayName(activeResourceId, locale));
 
+  const activeSourceHeaderTitle =
+    activeResourceId === "auxiliary.xyz-tiles.v1"
+      ? WORKBENCH_LOCALE_TEXT[locale].xyz.compactHeaderTitle
+      : activeSourceCardTitle;
+
   const activeSourceCardSubtitle =
     activeResourceId === "science.gee.catalog.v1"
       ? (!toolOptions.geeAssetId || toolOptions.geeAssetId === "ALL"
@@ -2190,8 +2200,13 @@ export function ManualConditionsPanel({
               localizedActiveMeta?.subtitle ||
               sourceSummary(activeSourceDesc)
             }`)
-      : (localizedActiveMeta?.subtitle ||
-          sourceSummary(activeSourceDesc));
+      : activeResourceId === "auxiliary.xyz-tiles.v1"
+        ? WORKBENCH_LOCALE_TEXT[locale].xyz.builtinSummarySubtitle.replace(
+            "{count}",
+            String(XYZ_BUILTIN_SOURCE_COUNT),
+          )
+        : (localizedActiveMeta?.subtitle ||
+            sourceSummary(activeSourceDesc));
 
   const renderDataSourceCard = () => (
     <div className="flex flex-col gap-1">
@@ -2504,7 +2519,7 @@ export function ManualConditionsPanel({
                   className="ml-auto text-xs font-normal text-sp-text-muted truncate min-w-0"
                   title={activeSourceCardTitle}
                 >
-                  {activeSourceCardTitle}
+                  {activeSourceHeaderTitle}
                 </span>
               </button>
               {groupState.source && (
@@ -2985,37 +3000,23 @@ export function ManualConditionsPanel({
                               onOpticalDraftChange(rest);
                             }
                           }}
+                          popupClassName="min-w-[340px] max-w-[min(440px,calc(100vw-24px))]"
                           options={[
-                            ...(
-                              [
-                                "arcgis_satellite",
-                                "esri_wayback",
-                                "eox_sentinel2_2024",
-                                "nasa_blue_marble",
-                                "nasa_modis_terra_true_color",
-                                "nasa_viirs_snpp_true_color",
-                                "google_satellite",
-                                "google_hybrid",
-                                "gaode_satellite",
-                                "tianditu_satellite",
-                                "arcgis_topo",
-                                "opentopomap",
-                                "tianditu_terrain",
-                                "arcgis_street",
-                                "google_map",
-                                "gaode_map",
-                                "tianditu_vector",
-                                "tianditu_satellite_label",
-                                "tianditu_vector_label",
-                                "tianditu_terrain_label",
-                                "osm",
-                                "carto_light",
-                                "carto_dark",
-                              ] as const
-                            ).map((id) => ({
-                              value: id,
-                              label: XYZ_PRESET_BASEMAPS_LOCALE[locale][id] ?? id,
-                            })),
+                            ...XYZ_BUILTIN_SOURCE_IDS.map((id) => {
+                              const rawLabel = XYZ_PRESET_BASEMAPS_LOCALE[locale][id] ?? id;
+                              const splitIdx = rawLabel.indexOf(" · ");
+                              if (splitIdx > 0) {
+                                return {
+                                  value: id,
+                                  label: rawLabel.slice(0, splitIdx),
+                                  description: rawLabel.slice(splitIdx + 3),
+                                };
+                              }
+                              return {
+                                value: id,
+                                label: rawLabel,
+                              };
+                            }),
                             { value: "custom", label: L.xyz.customLabel },
                           ]}
                           aria-label={L.xyz.sourcePickerAria}
@@ -3102,8 +3103,8 @@ export function ManualConditionsPanel({
                       {toolOptions.xyzTileSource === "custom" && (
                         <div className="flex flex-col gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2.5">
                           <div className="flex flex-col gap-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-medium text-sp-text">{L.xyz.customUrlLabel}</span>
+                            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                              <span className="text-xs font-medium text-sp-text whitespace-nowrap">{L.xyz.customUrlLabel}</span>
                               <button
                                 type="button"
                                 data-testid="xyz-ovital-import-toggle"
@@ -3111,7 +3112,7 @@ export function ManualConditionsPanel({
                                   setOvitalImportOpen((prev) => !prev);
                                   setOvitalImportFeedback(null);
                                 }}
-                                className="text-xs font-medium text-sp-accent hover:underline cursor-pointer whitespace-nowrap"
+                                className="text-xs font-medium text-sp-accent hover:underline cursor-pointer whitespace-nowrap shrink-0"
                               >
                                 {ovitalImportOpen ? L.xyz.ovitalImportClose : L.xyz.ovitalImportToggle}
                               </button>
@@ -3208,7 +3209,7 @@ export function ManualConditionsPanel({
                                     )}
                                   </div>
                                   {!detectedOvi.error && detectedOvi.convertedUrl && (
-                                    <code className="break-all font-mono text-xs text-sp-text-secondary">
+                                    <code className="block overflow-x-auto whitespace-nowrap rounded-sp-xs bg-sp-surface/70 px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary">
                                       {detectedOvi.convertedUrl}
                                     </code>
                                   )}
@@ -3271,7 +3272,7 @@ export function ManualConditionsPanel({
                           <span className="text-xs text-sp-text-secondary">
                             {L.xyz.zoomHeading.replace("{maxZoom}", String(xyzSourceMaxZoom))}
                           </span>
-                          <span className="font-mono text-xs text-sp-text-muted">
+                          <span className="font-mono text-xs text-sp-text-muted whitespace-nowrap shrink-0">
                             {selectedXyzZooms.length > 0
                               ? L.xyz.selectedPrefix.replace("{zooms}", selectedXyzZooms.map((z) => `Z${z}`).join(" / "))
                               : L.xyz.noneSelected}
@@ -3441,12 +3442,35 @@ export function ManualConditionsPanel({
                                         .replace("{pct}", String(xyzEstimate.savedPercentByClip))}
                                     </div>
                                   )}
-                                  <span className="text-xs text-sp-text-muted leading-snug">
-                                    {L.xyz.bigTiffNote.replace(
-                                      "{cog}",
-                                      xyzEstimate.needsCogStagingDisk ? L.xyz.cogStagingSuffix : "",
+                                  <div className="flex flex-col gap-1">
+                                    <div className="flex items-start justify-between gap-1.5">
+                                      <span className="text-xs text-sp-text-muted leading-snug min-w-0">
+                                        {L.xyz.bigTiffNote.replace(
+                                          "{cog}",
+                                          xyzEstimate.needsCogStagingDisk ? L.xyz.cogStagingSuffix : "",
+                                        )}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        data-testid="xyz-engine-limits-toggle"
+                                        aria-expanded={xyzEngineInfoOpen}
+                                        aria-label={L.xyz.bigTiffDetailAria}
+                                        title={L.xyz.bigTiffDetail}
+                                        onClick={() => setXyzEngineInfoOpen((prev) => !prev)}
+                                        className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+                                      >
+                                        <Info className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                    {xyzEngineInfoOpen && (
+                                      <p
+                                        data-testid="xyz-engine-limits-detail"
+                                        className="rounded-sp-xs border border-sp-line bg-sp-surface px-2 py-1.5 text-xs text-sp-text-secondary leading-snug"
+                                      >
+                                        {L.xyz.bigTiffDetail}
+                                      </p>
                                     )}
-                                  </span>
+                                  </div>
                                   {xyzEstimate.suggestsGridSplit && (
                                     <span
                                       data-testid="xyz-grid-split-suggest-notice"
@@ -6134,7 +6158,7 @@ export function ManualConditionsPanel({
                   )}
                   <span className="shrink-0">{t("mapWorkbench.conditions.sourceAndSatellite")}</span>
                   <span className="ml-auto text-xs font-normal text-sp-text-muted truncate min-w-0" title={activeSourceCardTitle}>
-                    {activeSourceCardTitle}
+                    {activeSourceHeaderTitle}
                   </span>
                 </button>
                 {groupState.source && (

@@ -4819,6 +4819,32 @@ impl TaskStore {
         bytes_written: u64,
         elapsed_millis: u64,
     ) -> Result<Option<RecordedExternalTaskTxResult>, StoreError> {
+        self.finalize_external_download_task_atomic_with_network_bytes(
+            provider_id,
+            output_root,
+            item_id,
+            saved_file_path,
+            task_request,
+            now_sec,
+            bytes_written,
+            elapsed_millis,
+            Some(bytes_written),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_external_download_task_atomic_with_network_bytes(
+        &mut self,
+        provider_id: &str,
+        output_root: &std::path::Path,
+        item_id: &str,
+        saved_file_path: &std::path::Path,
+        task_request: &StoreCreateTaskRequest,
+        now_sec: &str,
+        bytes_written: u64,
+        elapsed_millis: u64,
+        network_bytes_received: Option<u64>,
+    ) -> Result<Option<RecordedExternalTaskTxResult>, StoreError> {
         let canon_output_root = normalize_external_dedup_path(output_root);
         let _ = provider_id;
         let transaction = self
@@ -4865,7 +4891,7 @@ impl TaskStore {
                 transfer_active_millis: elapsed_millis.max(50),
                 updated_at: now_sec.to_owned(),
             },
-            Some(bytes_written),
+            network_bytes_received,
         )?;
         // The task is already queued from creation; mark completion against
         // its CURRENT runtime revision (not the download-result revision).

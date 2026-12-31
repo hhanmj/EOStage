@@ -114,6 +114,15 @@ export interface WaybackReleaseCaptureInfo {
   accuracy_m?: number | null;
 }
 
+export interface WaybackPointInspectResponse {
+  items: WaybackReleaseCaptureInfo[];
+  inspected_count: number;
+  total_count: number;
+  partial: boolean;
+  timed_out: boolean;
+  cancelled: boolean;
+}
+
 export interface AnnotatedWaybackReleaseCaptureInfo extends WaybackReleaseCaptureInfo {
   has_local_change: boolean;
 }
@@ -263,8 +272,8 @@ export function buildWaybackSceneRows(input: {
     const displayLabel = label || (effectiveDate ? `Wayback ${effectiveDate}` : `Wayback #${cleanId}`);
     const fileName =
       primaryCaptureDate && primaryCaptureDate !== effectiveDate
-        ? `Wayback ${effectiveDate || cleanId} (${primaryCaptureDate}) · #${cleanId}`
-        : `Wayback ${effectiveDate || displayLabel} · #${cleanId}`;
+        ? `${effectiveDate || cleanId} (${primaryCaptureDate}) · #${cleanId}`
+        : `${effectiveDate || displayLabel} · #${cleanId}`;
     const rowId = `wayback::${cleanId}`;
 
     rows.push({

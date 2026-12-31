@@ -882,6 +882,25 @@ impl ApplicationService {
         bytes_written: u64,
         elapsed_millis: u64,
     ) -> Result<Option<RecordedExternalDownloadTask>, ApplicationServiceError> {
+        self.finalize_pending_external_download_task_with_network_bytes(
+            request,
+            task_id,
+            saved_file_path,
+            bytes_written,
+            elapsed_millis,
+            Some(bytes_written),
+        )
+    }
+
+    pub fn finalize_pending_external_download_task_with_network_bytes(
+        &self,
+        request: &PendingExternalDownloadTaskRequest,
+        task_id: &str,
+        saved_file_path: &Path,
+        bytes_written: u64,
+        elapsed_millis: u64,
+        network_bytes_received: Option<u64>,
+    ) -> Result<Option<RecordedExternalDownloadTask>, ApplicationServiceError> {
         self.startup()?;
         let clean_dataset = sanitize_scalar(&request.dataset, "open_geodata", 48);
         let provider_id = format!("open_geodata.{clean_dataset}");
@@ -908,7 +927,7 @@ impl ApplicationService {
             let now_sec = Utc::now()
                 .to_rfc3339_opts(SecondsFormat::Secs, true)
                 .replace("+00:00", "Z");
-            let recorded = store.finalize_external_download_task_atomic(
+            let recorded = store.finalize_external_download_task_atomic_with_network_bytes(
                 &provider_id,
                 &request.output_root,
                 &item_id,
@@ -917,6 +936,7 @@ impl ApplicationService {
                 &now_sec,
                 bytes_written,
                 elapsed_millis,
+                network_bytes_received,
             )?;
             if recorded.is_some() {
                 // After DB acceptance, remove any temporary EOStage raw-folder

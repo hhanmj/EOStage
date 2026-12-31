@@ -632,7 +632,7 @@ export const settings: Messages["settings"] = {
         },
         admin_boundary_cache: {
           label: "Boundary cache",
-          description: "Resolved administrative boundary polygons for regions and countries (auto-evicted after 30d TTL or size cap)",
+          description: "Resolved administrative boundary polygons for regions and countries (auto-evicted after 90d TTL or size cap)",
         },
         catalog_and_preview_cache: {
           label: "Catalog & preview cache",

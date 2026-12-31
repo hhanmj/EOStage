@@ -402,3 +402,57 @@ test("TaskCard and DownloadTaskRow render extended XYZ phases, cached/repaired c
     assert.equal((view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement).disabled, false);
   });
 });
+
+test("XYZ task domain resolves to basemap_tiles and TaskDetailView hides raw open_geodata.xyz_tiles ID and keeps item counts non-breaking", async () => {
+  const { classifyTaskDomain } = await import("./taskTaxonomy.ts");
+  const { resolveTaskDetailProviderLabel } = await import("./taskDetailLogic.ts");
+
+  assert.equal(
+    classifyTaskDomain({ source_provider_id: "open_geodata.xyz_tiles", dataset: "xyz_tiles" }).domain,
+    "basemap_tiles",
+  );
+  assert.equal(
+    classifyTaskDomain({ source_provider_id: "auxiliary.xyz-tiles.v1", dataset: "auxiliary.xyz-tiles.v1" }).domain,
+    "basemap_tiles",
+  );
+  const providerLabel = resolveTaskDetailProviderLabel(
+    {
+      provider: "open_geodata.xyz_tiles",
+      source_provider_id: "open_geodata.xyz_tiles",
+      data_channel: null,
+      dataset: "xyz_tiles",
+      category: "download",
+      name: "Esri World Imagery · Z12",
+    },
+    "imagery",
+    "未知",
+    "未知渠道",
+  );
+  assert.equal(providerLabel, "Esri World Imagery");
+  assert.equal(providerLabel.includes("open_geodata"), false);
+
+  const view = render(
+    <TaskDetailView
+      task={makeXyzTask({
+        task_id: "geodata-xyz_tiles-detail-001",
+        status: "completed",
+        name: "Esri World Imagery · Z12",
+        provider: "open_geodata.xyz_tiles",
+        source_provider_id: "open_geodata.xyz_tiles",
+        dataset: "xyz_tiles",
+        done_bytes: 23_834_948,
+        network_bytes_received: 2_726_297,
+      })}
+    />,
+  );
+  const detailText = view.container.textContent || "";
+  assert.ok(detailText.includes("瓦片底图"), `expected 瓦片底图 domain label, got: ${detailText}`);
+  assert.equal(detailText.includes("其他数据"), false, "XYZ task must not show 其他数据");
+  assert.equal(detailText.includes("open_geodata.xyz_tiles"), false, "raw provider ID must never appear in TaskDetailView");
+  const countsEl = view.getByTestId("detail-item-counts");
+  const statSpans = Array.from(countsEl.querySelectorAll("span")).filter((el) => el.getAttribute("aria-hidden") !== "true");
+  assert.ok(statSpans.length >= 4, `expected 4 non-wrapping stat tokens, got ${statSpans.length}`);
+  for (const span of statSpans) {
+    assert.ok(span.className.includes("whitespace-nowrap"), `stat token must have whitespace-nowrap: ${span.textContent}`);
+  }
+});

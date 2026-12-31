@@ -19,6 +19,7 @@ import {
   ChevronUp,
   Scissors,
   ExternalLink,
+  CalendarDays,
 } from "lucide-react";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import {
@@ -337,14 +338,29 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
           </button>
         </div>
 
-        {/* 缩略图插槽 */}
+        {/* 缩略图插槽（Wayback 历史版本无独立快视图，改用紧凑日期图标以免重复空白框） */}
         <div className="self-center shrink-0">
-          <ThumbnailSlot
-            sceneId={scene.scene_id}
-            scene={scene}
-            batchId={batchId}
-            onClickChartPreview={hasSwotChartUrl ? () => setSwotChartOpen(true) : undefined}
-          />
+          {isWaybackRow ? (
+            <div
+              data-testid="wayback-row-date-icon"
+              className={cn(
+                "w-8 h-8 rounded-sp-sm flex items-center justify-center shrink-0 ring-1 select-none",
+                isWaybackChanged
+                  ? "bg-sp-accent/12 text-sp-accent ring-sp-accent/30"
+                  : "bg-sp-card text-sp-text-muted ring-sp-line",
+              )}
+              aria-hidden="true"
+            >
+              <CalendarDays className="w-4 h-4" />
+            </div>
+          ) : (
+            <ThumbnailSlot
+              sceneId={scene.scene_id}
+              scene={scene}
+              batchId={batchId}
+              onClickChartPreview={hasSwotChartUrl ? () => setSwotChartOpen(true) : undefined}
+            />
+          )}
         </div>
 
         {/* 主栏：完整名称、已有科学字段与操作 */}

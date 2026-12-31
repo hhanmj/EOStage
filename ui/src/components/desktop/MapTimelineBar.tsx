@@ -249,14 +249,15 @@ export function MapTimelineBar({
         <div className="relative h-4 w-full" aria-hidden="true">
           {yearMarkers.map((marker, idx) => {
             const isFirst = idx === 0;
-            const isLast = idx === yearMarkers.length - 1 && yearMarkers.length > 1;
+            const isLastRightAligned =
+              idx === yearMarkers.length - 1 && yearMarkers.length > 1 && marker.positionPct >= 96;
             return (
               <span
                 key={marker.year}
                 style={{ left: `${marker.positionPct}%` }}
                 className={cn(
                   "absolute top-0 font-mono text-xs leading-4 text-sp-text-muted tabular-nums whitespace-nowrap",
-                  isFirst ? "translate-x-0" : isLast ? "-translate-x-full" : "-translate-x-1/2",
+                  isFirst ? "translate-x-0" : isLastRightAligned ? "-translate-x-full" : "-translate-x-1/2",
                 )}
               >
                 {marker.year}

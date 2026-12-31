@@ -174,7 +174,7 @@ export function SpSelect({
           tabIndex={-1}
           aria-label={ariaLabel}
           className={cn(
-            "absolute left-0 min-w-full w-max max-w-[360px] z-50 mt-1 max-h-56 overflow-y-auto rounded-card border border-sp-line bg-sp-surface py-1 shadow-overlay animate-in fade-in-50 zoom-in-95 duration-fast outline-none",
+            "absolute left-0 min-w-full w-max max-w-[min(460px,calc(100vw-24px))] z-50 mt-1 max-h-64 overflow-y-auto rounded-card border border-sp-line bg-sp-surface py-1 shadow-overlay animate-in fade-in-50 zoom-in-95 duration-fast outline-none",
             popupClassName
           )}
         >

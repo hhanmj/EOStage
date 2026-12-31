@@ -768,7 +768,7 @@ export const settings = {
         },
         admin_boundary_cache: {
           label: "行政区边界缓存",
-          description: "已解析的中国省市县与全球行政区矢量边界缓存（按 30 天 TTL 与容量上限自动淘汰）",
+          description: "已解析的中国省市县与全球行政区矢量边界缓存（按 90 天 TTL 与容量上限自动淘汰）",
         },
         catalog_and_preview_cache: {
           label: "目录与缩略图缓存",

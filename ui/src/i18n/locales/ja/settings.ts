@@ -633,7 +633,7 @@ export const settings: Messages["settings"] = {
         },
         admin_boundary_cache: {
           label: "行政境界キャッシュ",
-          description: "解決済みの省・市・区および各国の行政界ポリゴンキャッシュ（30日 TTL・容量上限で自動削除）",
+          description: "解決済みの省・市・区および各国の行政界ポリゴンキャッシュ（90日 TTL・容量上限で自動削除）",
         },
         catalog_and_preview_cache: {
           label: "カタログ・プレビューキャッシュ",

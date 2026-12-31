@@ -2264,21 +2264,72 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           )}
 
           {/* 行 2：规范化 provider · 完成/总 景 · 已传/总量 字节 · 实时速度 */}
-          <div
-            data-testid="task-summary-line"
-            className="text-xs text-sp-text-muted truncate tabular-nums"
-          >
-            {line2Parts.map((part, idx) => (
-              <React.Fragment key={idx}>
-                {idx > 0 && " · "}
-                {part.isSpeed ? (
-                  <span className="inline-block min-w-[9ch] tabular-nums">{part.text}</span>
-                ) : (
-                  part.text
+          {tileProgressVm ? (() => {
+            const tileCounterPart = line2Parts.find((part) =>
+              /\d[\d,]*\s*\/\s*\d[\d,]*/.test(part.text),
+            );
+            const nonCounterParts = tileCounterPart
+              ? line2Parts.filter((part) => part !== tileCounterPart)
+              : line2Parts;
+            const leadingProvider =
+              providerLabel && nonCounterParts[0]?.text === providerLabel
+                ? nonCounterParts[0]
+                : null;
+            const trailingParts = leadingProvider
+              ? nonCounterParts.slice(1)
+              : nonCounterParts;
+            return (
+              <div
+                data-testid="task-summary-line"
+                className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-sp-text-muted tabular-nums min-w-0"
+              >
+                {leadingProvider && (
+                  <span className="truncate max-w-full">{leadingProvider.text}</span>
                 )}
-              </React.Fragment>
-            ))}
-          </div>
+                {leadingProvider && tileCounterPart && (
+                  <span aria-hidden="true" className="text-sp-text-muted">{" · "}</span>
+                )}
+                {tileCounterPart && (
+                  <span
+                    data-testid="task-summary-tile-progress"
+                    className="shrink-0 whitespace-nowrap font-mono font-medium text-sp-text-secondary tabular-nums"
+                  >
+                    {tileCounterPart.text}
+                  </span>
+                )}
+                {trailingParts.map((part, idx) => (
+                  <React.Fragment key={idx}>
+                    {(leadingProvider || tileCounterPart || idx > 0) && (
+                      <span aria-hidden="true" className="text-sp-text-muted">{" · "}</span>
+                    )}
+                    {part.isSpeed ? (
+                      <span className="shrink-0 whitespace-nowrap inline-block min-w-[9ch] tabular-nums">
+                        {part.text}
+                      </span>
+                    ) : (
+                      <span className="shrink-0 whitespace-nowrap">{part.text}</span>
+                    )}
+                  </React.Fragment>
+                ))}
+              </div>
+            );
+          })() : (
+            <div
+              data-testid="task-summary-line"
+              className="text-xs text-sp-text-muted truncate tabular-nums"
+            >
+              {line2Parts.map((part, idx) => (
+                <React.Fragment key={idx}>
+                  {idx > 0 && " · "}
+                  {part.isSpeed ? (
+                    <span className="inline-block min-w-[9ch] tabular-nums">{part.text}</span>
+                  ) : (
+                    part.text
+                  )}
+                </React.Fragment>
+              ))}
+            </div>
+          )}
 
           {/* 限流冷却提示行（如 ISRO Bhoonidhi HTTP 429 自动退避） */}
           {rateLimitCooldownLine && (

@@ -821,7 +821,7 @@ export function taskDataTypeKey(
     }
 
     if (dsLower.includes("xyz") || dsLower.includes("tile")) {
-      return "瓦片底图";
+      return t("downloads.domain.basemapTiles");
     }
 
     return dataset;
@@ -1555,10 +1555,13 @@ export function normalizeTaskProviderLabel(
       return (
         inferHumanXyzProviderFromTitle(sceneTitle) ??
         inferHumanXyzProviderFromTitle(task?.name) ??
-        "XYZ Tiles"
+        t("downloads.domain.basemapTiles")
       );
     }
     return humanXyzSourceLabel(raw);
+  }
+  if (raw.toLowerCase().startsWith("open_geodata.")) {
+    return "";
   }
   const mapped = CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toLowerCase()];
   if (mapped) return mapped;
