@@ -448,6 +448,53 @@ class ValidateAgentSkillsTests(unittest.TestCase):
         ):
             self.assertIn(expected, sensitive_msgs)
 
+    def test_ast_rmtree_rejects_fstring_and_absolute_right_operand(self) -> None:
+        script = self.tmp / "bad_rmtree_edge.py"
+        script.write_text(
+            "import shutil\n"
+            "from pathlib import Path\n"
+            "target = 'tmp_dir'\n"
+            "shutil.rmtree(f'{target}')\n"
+            "shutil.rmtree(f'safe/{target}')\n"
+            "shutil.rmtree(Path('safe') / '/')\n"
+            "shutil.rmtree(Path('safe') / '/etc')\n"
+            "shutil.rmtree(Path('safe').joinpath('/etc'))\n"
+            "shutil.rmtree(Path('safe') / 'C:\\\\Windows')\n",
+            encoding="utf-8",
+        )
+        errors, _ = validator.validate_python_script_ast(script, "bad_rmtree_edge.py")
+        rmtree_hits = [e for e in errors if e.code == "AST_UNSAFE_RMTREE"]
+        self.assertEqual(len(rmtree_hits), 6, errors)
+        # Constant literal f-string without interpolation remains safe relative path.
+        safe = self.tmp / "safe_rmtree.py"
+        safe.write_text(
+            "import shutil\n"
+            "from pathlib import Path\n"
+            "shutil.rmtree(f'build/cache')\n"
+            "shutil.rmtree(Path('build') / 'cache')\n",
+            encoding="utf-8",
+        )
+        safe_errors, _ = validator.validate_python_script_ast(safe, "safe_rmtree.py")
+        self.assertEqual(safe_errors, [])
+
+    def test_ast_blocks_asyncio_subprocess_submodule_imports_and_calls(self) -> None:
+        script = self.tmp / "bad_asyncio_sub.py"
+        script.write_text(
+            "import asyncio.subprocess as asp\n"
+            "from asyncio.subprocess import create_subprocess_shell, create_subprocess_exec as exec_sub\n"
+            "from asyncio import subprocess as asp2\n"
+            "asp.create_subprocess_shell('id')\n"
+            "create_subprocess_shell('id')\n"
+            "exec_sub('id')\n"
+            "asp2.create_subprocess_exec('id')\n",
+            encoding="utf-8",
+        )
+        errors, _ = validator.validate_python_script_ast(script, "bad_asyncio_sub.py")
+        import_hits = [e for e in errors if e.code == "AST_FORBIDDEN_SUBPROCESS_IMPORT"]
+        call_hits = [e for e in errors if e.code == "AST_FORBIDDEN_SUBPROCESS_CALL"]
+        self.assertGreaterEqual(len(import_hits), 3, errors)
+        self.assertGreaterEqual(len(call_hits), 4, errors)
+
     def test_ast_fails_closed_on_syntax_error_and_ignores_docstrings(self) -> None:
         broken = self.tmp / "syntax_err.py"
         broken.write_text("def broken(:\n    pass\n", encoding="utf-8")

@@ -930,14 +930,15 @@ def _reconstruct_path_literal(node: ast.AST) -> str | None:
         left = _reconstruct_path_literal(node.left)
         right = _reconstruct_path_literal(node.right)
         if left is not None and right is not None:
-            return f"{left.rstrip('/')}/{right.lstrip('/')}"
+            return _join_folded_segments([left, right])
     if isinstance(node, ast.JoinedStr):
         parts: list[str] = []
         for value in node.values:
             if isinstance(value, ast.Constant) and isinstance(value.value, str):
                 parts.append(value.value)
             else:
-                parts.append("{x}")
+                # Interpolated expressions are dynamic/unknown; fail closed.
+                return None
         return "".join(parts)
     if isinstance(node, ast.Call):
         fn = node.func
@@ -1246,6 +1247,18 @@ def validate_python_script_ast(
                     )
                 )
             return
+        if full_name == "asyncio.subprocess" or full_name.startswith("asyncio.subprocess."):
+            errors.append(
+                Finding(
+                    "AST_FORBIDDEN_SUBPROCESS_IMPORT",
+                    "ast_security",
+                    display_path,
+                    lineno,
+                    f"forbidden asyncio subprocess import '{full_name}'",
+                )
+            )
+            module_aliases["asyncio"].add(bound)
+            return
         if top == "subprocess":
             if allow_safe_subprocess:
                 allowlisted.append(
@@ -1370,6 +1383,16 @@ def validate_python_script_ast(
                             f"subprocess import 'from {module} import ...' permitted under shell=False legacy allowlist",
                         )
                     )
+            if module == "asyncio.subprocess" or module.startswith("asyncio.subprocess."):
+                errors.append(
+                    Finding(
+                        "AST_FORBIDDEN_SUBPROCESS_IMPORT",
+                        "ast_security",
+                        display_path,
+                        node.lineno,
+                        f"forbidden asyncio subprocess import 'from {module} import ...'",
+                    )
+                )
             if top == "pty":
                 errors.append(
                     Finding(
@@ -1399,8 +1422,20 @@ def validate_python_script_ast(
                     direct_aliases[bound] = f"subprocess.{alias.name}"
                 elif module == "pty" and alias.name in PTY_ATTRS:
                     direct_aliases[bound] = f"pty.{alias.name}"
-                elif module == "asyncio" and alias.name in ASYNCIO_SUBPROCESS_ATTRS:
-                    direct_aliases[bound] = f"asyncio.{alias.name}"
+                elif module in {"asyncio", "asyncio.subprocess"}:
+                    if alias.name in ASYNCIO_SUBPROCESS_ATTRS:
+                        direct_aliases[bound] = f"asyncio.{alias.name}"
+                    elif module == "asyncio" and alias.name == "subprocess":
+                        errors.append(
+                            Finding(
+                                "AST_FORBIDDEN_SUBPROCESS_IMPORT",
+                                "ast_security",
+                                display_path,
+                                node.lineno,
+                                "forbidden asyncio subprocess import 'from asyncio import subprocess'",
+                            )
+                        )
+                        module_aliases["asyncio"].add(bound)
                 elif module == "importlib":
                     if alias.name in {"import_module", "__import__"}:
                         direct_aliases[bound] = f"importlib.{alias.name}"
