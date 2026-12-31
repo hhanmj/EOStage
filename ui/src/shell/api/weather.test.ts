@@ -24,6 +24,7 @@ import {
   weatherCatalogStatus,
   weatherCrosscheckGacosEra5,
   weatherFetchInSarSounding,
+  weatherListStagedEra5,
   weatherPlanAtmosphericQuery,
   weatherStageMintpyEra5,
 } from "./weather.ts";
@@ -117,6 +118,16 @@ describe("weather API & PR #332 IPC contracts", () => {
           pairs: [],
           outlier_epochs: [],
           attribution: "ERA5",
+        } as T;
+      }
+      if (command === "weather_list_staged_era5") {
+        return {
+          ok: true,
+          workspace_id: "ws-1",
+          entries: [],
+          gacos_rel_dir: "GACOS",
+          gacos_dir_outside_workspace: false,
+          warnings: [],
         } as T;
       }
       if (command === "weather_stage_mintpy_era5") {
@@ -214,6 +225,7 @@ describe("weather API & PR #332 IPC contracts", () => {
       ],
       era5_staged_rel_paths: ["weather/ERA5/ERA5_20250714_12.json"],
     });
+    await weatherListStagedEra5({ workspace_dir: "/ws" });
     await weatherStageMintpyEra5({
       workspace_dir: "/ws",
       epoch_token_utc: "20250714_12",
@@ -232,6 +244,7 @@ describe("weather API & PR #332 IPC contracts", () => {
         "weather_plan_atmospheric_query",
         "weather_fetch_insar_sounding",
         "weather_crosscheck_gacos_era5",
+        "weather_list_staged_era5",
         "weather_stage_mintpy_era5",
         "credential_status",
         "credential_save_cds_key",
@@ -243,7 +256,7 @@ describe("weather API & PR #332 IPC contracts", () => {
     assert.ok(calls[2].args && "request" in calls[2].args);
     assert.ok(calls[3].args && "request" in calls[3].args);
     assert.ok(calls[4].args && "request" in calls[4].args);
-    assert.deepEqual(calls[6].args, { apiKey: "synthetic-key-value" });
+    assert.deepEqual(calls[7].args, { apiKey: "synthetic-key-value" });
   });
 
   it("quietly falls back outside Tauri for status probes and never formats [object Object]", async () => {
@@ -272,12 +285,15 @@ describe("weather API & PR #332 IPC contracts", () => {
   it("supports antimeridian WGS84 bboxes, rejects zero-span and invalid dates, and converts UTM zones", () => {
     assert.equal(isValidWgs84Bbox([179, 0, -179, 1]), true);
     assert.equal(isValidWgs84Bbox([180, 0, -180, 1]), false);
+    assert.equal(isValidWgs84Bbox([0, 0, 20, 1]), false);
+    assert.equal(isValidWgs84Bbox([10, 20, 11, 21, 99] as unknown as number[]), false);
     assert.equal(isValidWgs84Bbox([10, 20, 11, 21]), true);
     assert.equal(isValidWgs84Bbox([500000, 4000000, 510000, 4010000]), false);
     assert.equal(isValidWgs84Bbox([10, 25, 11, 20]), false);
     assert.equal(isValidWgs84Bbox([10, 20, 10, 21]), false);
 
     assert.equal(parseStrictUtcTimestamp("2025-07-14T13:21:42Z"), "2025-07-14T13:21:42Z");
+    assert.equal(parseStrictUtcTimestamp("2025-07-14T13:21:42.900Z"), "2025-07-14T13:21:42.900Z");
     assert.equal(parseStrictUtcTimestamp("2025-07-14T15:21:42+02:00"), "2025-07-14T13:21:42Z");
     assert.equal(parseStrictUtcTimestamp("20250714T132142Z"), "2025-07-14T13:21:42Z");
     assert.equal(parseStrictUtcTimestamp("2025-02-31T12:00:00Z"), null);
@@ -291,6 +307,10 @@ describe("weather API & PR #332 IPC contracts", () => {
     assert.equal(extractCalendarYyyyMmDd("2025-07-14T13:21:42Z"), "20250714");
     assert.equal(extractCalendarYyyyMmDd("2025-07-14T00:30:00+02:00"), "20250713");
     assert.equal(extractCalendarYyyyMmDd("2025-02-30"), null);
+
+    // Non-physical huge eastings MUST return null immediately (zero infinite loop!).
+    assert.equal(utmBoundsToWgs84Bbox([1e10, 2147000, 1e10 + 1000, 2150000], 32614), null);
+    assert.equal(utmBoundsToWgs84Bbox([1e100, 2147000, 1e100 + 1000, 2150000], 32614), null);
 
     // UTM Zone 14N around Mexico City (lon ~ -99.1332, lat ~ 19.4326 -> E ~ 486016, N ~ 2148697)
     const mxBbox = utmBoundsToWgs84Bbox([485000, 2147000, 487000, 2150000], 32614);
@@ -308,21 +328,22 @@ describe("weather API & PR #332 IPC contracts", () => {
     assert.equal(utmBoundsToWgs84Bbox([0, 0, 1000, 1000], 3857), null);
   });
 
-  it("extracts granule UTC timestamps, parses staged ERA5, resolves gacosDir safely, and builds matched crosscheck payloads", () => {
+  it("extracts granule UTC timestamps from basenames only, brackets sub-hour epochs, and rejects date-only SAR", () => {
     const granuleMap = extractGranuleUtcTimestamps([
       { display_name: "S1A_IW_SLC__1SDV_20250714T132142_20250714T132209_059999.zip" },
-      { product_file_path: "/data/NISAR_L2_PR_GUNW_20250726T061015_20250726T061050.h5" },
+      // Parent dir contains decoy 00:00:00 -> MUST extract basename 13:05:00Z!
+      { product_file_path: "/data/20250726T000000/NISAR_L2_PR_GUNW_20250726T130500_20250726T130530.h5" },
+      // Same-day conflict -> excluded
+      { display_name: "S1A_20250801T060000.zip" },
+      { display_name: "S1B_20250801T180000.zip" },
     ]);
     assert.equal(granuleMap["20250714"], "2025-07-14T13:21:42Z");
-    assert.equal(granuleMap["20250726"], "2025-07-26T06:10:15Z");
+    assert.equal(granuleMap["20250726"], "2025-07-26T13:05:00Z");
+    assert.equal(granuleMap["20250801"], undefined);
 
     assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.gacosDir = ../GACOS\n", "mintpy"), {
       ok: true,
       relDir: "GACOS",
-    });
-    assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.gacosDir = ./atm/gacos", "mintpy"), {
-      ok: true,
-      relDir: "mintpy/atm/gacos",
     });
     assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.gacosDir = ../../outside", "mintpy"), {
       ok: false,
@@ -333,34 +354,47 @@ describe("weather API & PR #332 IPC contracts", () => {
       reason: "outside_workspace",
     });
 
-    const f1 = parseStagedEra5Json(
-      JSON.stringify({ epoch_utc: "2025-07-14T13:21:42Z", provider_id: "arco_era5", ztd_mm: 2410.5, zwd_mm: 115.2 }),
+    const f13 = parseStagedEra5Json(
+      JSON.stringify({ epoch_utc: "2025-07-14T13:00:00Z", provider_id: "arco_era5", ztd_mm: 2400.0, zwd_mm: 115.2 }),
       "weather/ERA5/ERA5_20250714_13.json",
     );
-    const f2a = parseStagedEra5Json(
-      JSON.stringify({ epoch_utc: "2025-07-26T06:00:00Z", provider_id: "arco_era5", ztd_mm: 2400.0 }),
-      "weather/ERA5/ERA5_20250726_06.json",
+    const f14 = parseStagedEra5Json(
+      JSON.stringify({ epoch_utc: "2025-07-14T14:00:00Z", provider_id: "arco_era5", ztd_mm: 2436.0, zwd_mm: 120.0 }),
+      "weather/ERA5/ERA5_20250714_14.json",
     );
-    const f2b = parseStagedEra5Json(
-      JSON.stringify({ epoch_utc: "2025-07-26T18:00:00Z", provider_id: "arco_era5", ztd_mm: 2405.0 }),
-      "weather/ERA5/ERA5_20250726_18.json",
-    );
-    assert.ok(f1 && f2a && f2b);
-    assert.equal(parseStagedEra5Json(JSON.stringify({ epoch_utc: "2025-07-14T13:21:42Z", ztd_mm: -10 }), "weather/ERA5/bad.json"), null);
+    assert.ok(f13 && f14);
+    assert.equal(parseStagedEra5Json(JSON.stringify({ epoch_utc: "2025-07-14T13:00:00Z", ztd_mm: -10 }), "weather/ERA5/bad.json"), null);
 
-    // Date-only 20250726 with TWO staged files is ambiguous and excluded, while 20250714 matches unambiguously.
+    // Date-only SAR epoch MUST be rejected (never substitute ERA5 hour).
+    assert.deepEqual(
+      buildGacosCrosscheckPayload({
+        workspaceDir: "/ws",
+        gacosRelDir: "GACOS",
+        rawDates: ["20250714"],
+        stagedFiles: [f13, f14],
+        sampleLat: 19.43,
+        sampleLon: -99.13,
+      }),
+      { ok: false, reason: "date_only_epochs" },
+    );
+
+    // Sub-hour exact SAR UTC timestamp brackets [13:00Z, 14:00Z] cleanly!
     const built = buildGacosCrosscheckPayload({
       workspaceDir: "/ws",
       gacosRelDir: "GACOS",
-      rawDates: ["20250714", "20250726"],
-      stagedFiles: [f1, f2a, f2b],
+      rawDates: ["2025-07-14T13:21:42Z"],
+      stagedFiles: [f13, f14],
       sampleLat: 19.43,
       sampleLon: -99.13,
     });
     assert.equal(built.ok, true);
     if (built.ok) {
       assert.equal(built.matchedCount, 1);
-      assert.deepEqual(built.request.era5_staged_rel_paths, ["weather/ERA5/ERA5_20250714_13.json"]);
+      assert.equal(built.totalCount, 1);
+      assert.deepEqual(built.request.era5_staged_rel_paths, [
+        "weather/ERA5/ERA5_20250714_13.json",
+        "weather/ERA5/ERA5_20250714_14.json",
+      ]);
       assert.equal(built.request.gacos_samples[0].latitude, 19.43);
       assert.equal(built.request.gacos_samples[0].longitude, -99.13);
     }
@@ -368,8 +402,8 @@ describe("weather API & PR #332 IPC contracts", () => {
       buildGacosCrosscheckPayload({
         workspaceDir: "/ws",
         gacosRelDir: "GACOS",
-        rawDates: ["20250714"],
-        stagedFiles: [f1],
+        rawDates: ["2025-07-14T13:21:42Z"],
+        stagedFiles: [f13, f14],
         sampleLat: null,
         sampleLon: null,
       }),

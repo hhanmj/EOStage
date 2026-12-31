@@ -2185,6 +2185,14 @@ export function InsarMintpyResultPanel({
             <span className="font-sans font-semibold text-sp-text">
               {t("panels.hyp3.weatherGacosCrosscheckTitle")}
             </span>
+            {gacosCrosscheckResult.provider && (
+              <span
+                data-testid="insar-gacos-crosscheck-provider"
+                className="rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 py-0.5 text-sp-text"
+              >
+                {gacosCrosscheckResult.provider}
+              </span>
+            )}
             <span>RMSE: {gacosCrosscheckResult.stats.rmse_mm.toFixed(1)} mm</span>
             <span>
               r:{" "}
@@ -2193,6 +2201,18 @@ export function InsarMintpyResultPanel({
                 ? gacosCrosscheckResult.stats.pearson_r.toFixed(3)
                 : "--"}
             </span>
+            {typeof gacosCrosscheckResult.matched_epochs === "number" &&
+              typeof gacosCrosscheckResult.total_requested_epochs === "number" && (
+                <span data-testid="insar-gacos-crosscheck-coverage">
+                  {gacosCrosscheckResult.matched_epochs}/{gacosCrosscheckResult.total_requested_epochs}
+                </span>
+              )}
+            {typeof gacosCrosscheckResult.sampling_lat === "number" &&
+              typeof gacosCrosscheckResult.sampling_lon === "number" && (
+                <span data-testid="insar-gacos-crosscheck-coord">
+                  ({gacosCrosscheckResult.sampling_lat.toFixed(3)}, {gacosCrosscheckResult.sampling_lon.toFixed(3)})
+                </span>
+              )}
             <span>
               {t("panels.hyp3.weatherGacosOutliersLabel", {
                 count: gacosCrosscheckResult.outlier_epochs.length,

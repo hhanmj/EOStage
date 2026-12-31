@@ -1428,6 +1428,7 @@ fn weather_and_cds_commands_are_registered_and_guarded() {
         "weather_fetch_insar_sounding",
         "weather_crosscheck_gacos_era5",
         "weather_stage_mintpy_era5",
+        "weather_list_staged_era5",
     ] {
         assert!(
             shell.contains(&format!("weather_commands::{command},")),

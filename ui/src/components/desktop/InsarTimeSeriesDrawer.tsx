@@ -587,8 +587,8 @@ export function InsarTimeSeriesDrawer({
       const pt = pointByDate.get(key);
       if (!pt) return null;
       let resolved: { val: number; source: string } | null = null;
-      if (exact && exactMap.has(exact)) {
-        resolved = exactMap.get(exact)!;
+      if (exact) {
+        resolved = exactMap.has(exact) ? exactMap.get(exact)! : null;
       } else {
         const sameDay = dateMap.get(key) ?? [];
         if (sameDay.length === 1) {
@@ -1290,6 +1290,16 @@ export function InsarTimeSeriesDrawer({
                                       max: era5Overlay.maxMm.toFixed(1),
                                     })}
                               </span>
+                              {era5Overlay.ambiguousDayCount > 0 && (
+                                <span
+                                  data-testid="insar-ts-era5-ambiguous-note"
+                                  className="text-xs text-sp-warning-text"
+                                >
+                                  ({t("panels.hyp3.tsEra5AmbiguousSkipped", {
+                                    count: era5Overlay.ambiguousDayCount,
+                                  })})
+                                </span>
+                              )}
                             </span>
                           )}
                         </div>

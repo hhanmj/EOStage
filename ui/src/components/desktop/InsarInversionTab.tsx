@@ -26,8 +26,6 @@ import {
   isTauriDesktopHost,
   pickDirectory,
   pickOpenFile,
-  pickOpenFiles,
-  previewFileArtifact,
   type ExternalGisInspectReport,
 } from "@/lib/bridge";
 import { formatBytes } from "@/shell/api/rowProjection";
@@ -80,11 +78,10 @@ import {
   extractGranuleUtcTimestamps,
   formatWeatherError,
   isValidWgs84Bbox,
-  parseStagedEra5Json,
   parseStrictUtcTimestamp,
-  resolveGacosRelDirFromCfg,
   utmBoundsToWgs84Bbox,
   weatherCrosscheckGacosEra5,
+  weatherListStagedEra5,
   weatherPlanAtmosphericQuery,
   type InsarAtmosphericEpochPoint,
   type ParsedStagedEra5File,
@@ -715,7 +712,9 @@ export function InsarInversionTab({
   } | null>(null);
   const weatherOpRef = useRef<number>(0);
   const era5StageOpRef = useRef<number>(0);
+  const stagedLoadGenRef = useRef<number>(0);
   const gacosCrosscheckOpRef = useRef<number>(0);
+  const activeStackIdRef = useRef<string>("");
   const exportOpRef = useRef<number>(0);
 
   useEffect(() => {
@@ -824,6 +823,7 @@ export function InsarInversionTab({
     setAppliedPixelSig(null);
     setQueryingPixel(false);
     era5StageOpRef.current += 1;
+    stagedLoadGenRef.current += 1;
     gacosCrosscheckOpRef.current += 1;
     setStagingEra5(false);
     setEra5PlanState(null);
@@ -834,9 +834,9 @@ export function InsarInversionTab({
     setCrosscheckingGacos(false);
     setGacosCrosscheckResult(null);
     setGacosCrosscheckError(null);
+    pixelQueryTrackerRef.current.resetOverlay();
+    setOverviewData(null);
     if (!runningPipeline) {
-      pixelQueryTrackerRef.current.resetOverlay();
-      setOverviewData(null);
       setActivePipelineWs("");
     }
   }, [selectedBatchName, deployment]);
@@ -850,6 +850,9 @@ export function InsarInversionTab({
       null,
     [manifestStacks, selectedBatchName],
   );
+  useEffect(() => {
+    activeStackIdRef.current = activeStack?.stack_id ?? "";
+  }, [activeStack?.stack_id]);
 
   const activeSourceKind = activeStack?.source_kind ?? null;
   const handleChangeRadarBand = useCallback(
@@ -1669,6 +1672,7 @@ export function InsarInversionTab({
     pixelQueryTrackerRef.current.resetOverlay();
     setWeatherReport(null);
     era5StageOpRef.current += 1;
+    stagedLoadGenRef.current += 1;
     gacosCrosscheckOpRef.current += 1;
     setStagingEra5(false);
     setEra5PlanState(null);
@@ -2012,6 +2016,7 @@ export function InsarInversionTab({
       })) as MintpyOverviewData;
       if (!isCurrentPipelineContext()) return;
       setOverviewData(ov);
+      void loadStagedEra5ForWorkspace(targetWsDir);
       const finalQuality = ov.mode_quality ?? corrRes.mode_quality ?? runStatus.mode_quality ?? null;
       setPipelineStatus((prev) =>
         prev ? { ...prev, mode_quality: finalQuality } : prev,
@@ -2348,6 +2353,7 @@ export function InsarInversionTab({
         pipelineRunOpRef.current += 1;
         weatherOpRef.current += 1;
         era5StageOpRef.current += 1;
+        stagedLoadGenRef.current += 1;
         gacosCrosscheckOpRef.current += 1;
         exportOpRef.current += 1;
         unsubPipelineRef.current?.();
@@ -2429,27 +2435,8 @@ export function InsarInversionTab({
         }
         setActivePipelineWs(trimmed);
         setWorkspaceDir(trimmed);
-        // Best-effort read of MintPy config to resolve custom relative gacosDir inside workspace.
-        if (isTauriDesktopHost()) {
-          const sep = trimmed.includes("\\") ? "\\" : "/";
-          const cfgPath = `${trimmed.replace(/[\\/]+$/, "")}${sep}mintpy${sep}smallbaselineApp.cfg`;
-          void previewFileArtifact(cfgPath)
-            .then((res) => {
-              if (
-                !mountedRef.current ||
-                gen !== hydrateGenRef.current ||
-                activeWorkspaceRef.current !== trimmed
-              ) {
-                return;
-              }
-              if (res.ok && res.kind === "text" && typeof res.content === "string") {
-                setGacosRelDirState(resolveGacosRelDirFromCfg(res.content, "mintpy"));
-              }
-            })
-            .catch(() => {
-              // Keep default GACOS relative directory when cfg is absent or unreadable.
-            });
-        }
+        // Auto-discover verified staged ERA5 files and Rust-resolved MintPy gacosDir.
+        void loadStagedEra5ForWorkspace(trimmed, gen);
         try {
           const snap = await insarMintpyGetRunStatus(trimmed);
           if (
@@ -2964,7 +2951,7 @@ export function InsarInversionTab({
         !mountedRef.current ||
         hydrateGenRef.current !== runGen ||
         era5StageOpRef.current !== opId ||
-        (activeStack?.stack_id ?? "") !== snapshotStackId ||
+        activeStackIdRef.current !== snapshotStackId ||
         (snapshotWsDir &&
           activeWorkspaceRef.current &&
           activeWorkspaceRef.current !== snapshotWsDir)
@@ -2992,62 +2979,72 @@ export function InsarInversionTab({
     }
   };
 
-  // Discovers and parses verified user-selected staged ERA5 JSON files inside `<workspace>/weather/ERA5/`.
+  const loadStagedEra5ForWorkspace = useCallback(
+    async (wsDir: string, expectedHydrateGen?: number) => {
+      const trimmed = wsDir.trim();
+      if (!trimmed) {
+        setStagedEra5Files([]);
+        setGacosRelDirState({ ok: true, relDir: "GACOS" });
+        return;
+      }
+      const runGen = expectedHydrateGen ?? hydrateGenRef.current;
+      const loadId = ++stagedLoadGenRef.current;
+      setLoadingStagedEra5(true);
+      setGacosCrosscheckError(null);
+      try {
+        const resp = await weatherListStagedEra5({ workspace_dir: trimmed });
+        if (
+          !mountedRef.current ||
+          hydrateGenRef.current !== runGen ||
+          stagedLoadGenRef.current !== loadId ||
+          (activeWorkspaceRef.current && activeWorkspaceRef.current !== trimmed)
+        ) {
+          return;
+        }
+        if (resp.gacos_dir_outside_workspace || !resp.gacos_rel_dir) {
+          setGacosRelDirState({ ok: false, reason: "outside_workspace" });
+        } else {
+          setGacosRelDirState({ ok: true, relDir: resp.gacos_rel_dir });
+        }
+        const parsed: ParsedStagedEra5File[] = resp.entries.map((e) => ({
+          relPath: e.rel_path,
+          epochUtc: e.epoch_utc,
+          dateKey: extractCalendarYyyyMmDd(e.epoch_utc) ?? "",
+          providerId: e.provider,
+          ztdMm: e.ztd_mm,
+          zwdMm: e.zwd_mm ?? null,
+          zhdMm: null,
+          losDelayEstMm: e.los_delay_est_mm ?? null,
+        }));
+        setStagedEra5Files(parsed);
+      } catch (err) {
+        if (
+          mountedRef.current &&
+          hydrateGenRef.current === runGen &&
+          stagedLoadGenRef.current === loadId &&
+          activeWorkspaceRef.current === trimmed
+        ) {
+          setGacosCrosscheckError(
+            formatWeatherError(err, t("panels.hyp3.weatherGacosCrosscheckError")),
+          );
+        }
+      } finally {
+        if (mountedRef.current && stagedLoadGenRef.current === loadId) {
+          setLoadingStagedEra5(false);
+        }
+      }
+    },
+    [t],
+  );
+
+  // Refreshes verified staged ERA5 entries via Rust `weather_list_staged_era5`.
   const handleLoadStagedEra5Files = async () => {
     const wsDir = activePipelineWs.trim();
     if (!wsDir) {
       setGacosCrosscheckError(t("panels.hyp3.weatherGacosCrosscheckMissingInputs"));
       return;
     }
-    const runGen = hydrateGenRef.current;
-    setLoadingStagedEra5(true);
-    setGacosCrosscheckError(null);
-    try {
-      const picked = await pickOpenFiles(
-        t("panels.hyp3.weatherLoadStagedEra5Btn"),
-        ["json"],
-      );
-      const rawPaths =
-        picked && picked.ok && Array.isArray(picked.paths) ? picked.paths : [];
-      if (rawPaths.length === 0) return;
-
-      const normWs = wsDir.replace(/\\/g, "/").replace(/\/+$/, "");
-      const parsed: ParsedStagedEra5File[] = [];
-      for (const absPath of rawPaths) {
-        const normAbs = absPath.replace(/\\/g, "/");
-        if (!normAbs.startsWith(`${normWs}/`)) continue;
-        const relPath = normAbs.slice(normWs.length + 1);
-        const preview = await previewFileArtifact(absPath);
-        if (!preview.ok || preview.kind !== "text" || typeof preview.content !== "string") continue;
-        const entry = parseStagedEra5Json(preview.content, relPath);
-        if (entry) parsed.push(entry);
-      }
-      if (
-        !mountedRef.current ||
-        hydrateGenRef.current !== runGen ||
-        activeWorkspaceRef.current !== wsDir
-      ) {
-        return;
-      }
-      setStagedEra5Files(parsed);
-      if (parsed.length === 0) {
-        setGacosCrosscheckError(t("panels.hyp3.weatherGacosCrosscheckNeedsStagedEra5"));
-      }
-    } catch (err) {
-      if (
-        mountedRef.current &&
-        hydrateGenRef.current === runGen &&
-        activeWorkspaceRef.current === wsDir
-      ) {
-        setGacosCrosscheckError(
-          formatWeatherError(err, t("panels.hyp3.weatherGacosCrosscheckError")),
-        );
-      }
-    } finally {
-      if (mountedRef.current && hydrateGenRef.current === runGen) {
-        setLoadingStagedEra5(false);
-      }
-    }
+    await loadStagedEra5ForWorkspace(wsDir);
   };
 
   const gacosSamplePoint = useMemo<{ lat: number | null; lon: number | null }>(() => {
@@ -3102,7 +3099,18 @@ export function InsarInversionTab({
       ? t("panels.hyp3.weatherGacosOutsideWorkspaceError")
       : gacosCrosscheckPlan.reason === "no_sampling_point"
         ? t("panels.hyp3.weatherGacosMissingPointHint")
-        : t("panels.hyp3.weatherGacosCrosscheckNeedsStagedEra5");
+        : gacosCrosscheckPlan.reason === "date_only_epochs"
+          ? t("panels.hyp3.weatherGacosDateOnlyHint")
+          : t("panels.hyp3.weatherGacosCrosscheckNeedsStagedEra5");
+
+  const crosscheckFingerprint = gacosCrosscheckPlan.ok
+    ? `${activePipelineWs.trim()}|${gacosSamplePoint.lat}|${gacosSamplePoint.lon}|${gacosCrosscheckPlan.request.era5_staged_rel_paths?.join(",") ?? ""}|${gacosCrosscheckPlan.request.gacos_samples.map((s) => s.epoch_utc).join(",")}`
+    : "";
+  useEffect(() => {
+    gacosCrosscheckOpRef.current += 1;
+    setGacosCrosscheckResult(null);
+    setGacosCrosscheckError(null);
+  }, [crosscheckFingerprint]);
 
   const handleCrosscheckGacosEra5 = async () => {
     if (!gacosCrosscheckPlan.ok) {
@@ -4610,31 +4618,41 @@ export function InsarInversionTab({
                         {era5StageError}
                       </div>
                     )}
-                    {era5PlanState && (
-                      <div
-                        data-testid="insar-era5-stage-summary"
-                        className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 space-y-1 text-xs text-sp-text-secondary"
-                      >
-                        <div className="font-mono tabular-nums text-sp-text">
-                          {t("panels.hyp3.weatherEra5PlanStats", {
-                            arco: era5PlanState.plan.arco_epoch_count,
-                            ecmwf: era5PlanState.plan.ecmwf_epoch_count,
-                            cds: era5PlanState.plan.cds_epoch_count,
-                            size: formatBytes(era5PlanState.plan.estimated_total_bytes),
-                          })}
-                        </div>
-                        {era5PlanState.isDateEstimate && (
-                          <div
-                            data-testid="insar-era5-date-estimate-warning"
-                            className="flex items-start gap-1 rounded-sp-sm bg-sp-warning-bg px-1.5 py-1 text-xs text-sp-warning-text"
-                          >
-                            <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
-                            <span>{t("panels.hyp3.weatherEra5DateEstimateWarning")}</span>
+                    {(() => {
+                      const liveResolved = resolveWeatherQueryInputs();
+                      const activePlan =
+                        era5PlanState &&
+                        liveResolved.ok &&
+                        era5PlanState.snapshotKey === liveResolved.snapshotKey
+                          ? era5PlanState
+                          : null;
+                      if (!activePlan) return null;
+                      return (
+                        <div
+                          data-testid="insar-era5-stage-summary"
+                          className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 space-y-1 text-xs text-sp-text-secondary"
+                        >
+                          <div className="font-mono tabular-nums text-sp-text">
+                            {t("panels.hyp3.weatherEra5PlanStats", {
+                              arco: activePlan.plan.arco_epoch_count,
+                              ecmwf: activePlan.plan.ecmwf_epoch_count,
+                              cds: activePlan.plan.cds_epoch_count,
+                              size: formatBytes(activePlan.plan.estimated_total_bytes),
+                            })}
                           </div>
-                        )}
-                        <div className="text-xs text-sp-text-muted">{era5PlanState.plan.attribution}</div>
-                      </div>
-                    )}
+                          {activePlan.isDateEstimate && (
+                            <div
+                              data-testid="insar-era5-date-estimate-warning"
+                              className="flex items-start gap-1 rounded-sp-sm bg-sp-warning-bg px-1.5 py-1 text-xs text-sp-warning-text"
+                            >
+                              <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                              <span>{t("panels.hyp3.weatherEra5DateEstimateWarning")}</span>
+                            </div>
+                          )}
+                          <div className="text-xs text-sp-text-muted">{activePlan.plan.attribution}</div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
                 {tropoMethod === "gacos" && (() => {

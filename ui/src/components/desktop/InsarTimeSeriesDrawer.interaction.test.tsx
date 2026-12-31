@@ -1319,6 +1319,7 @@ test("InsarTimeSeriesDrawer optional ERA5 Wet Delay overlay preserves 0.0, break
   assert.ok(view.getByTestId("insar-ts-era5-point-1"));
   assert.ok(view.queryByTestId("insar-ts-era5-point-2") === null);
   assert.match(view.getByTestId("insar-ts-era5-legend").textContent ?? "", /ECMWF Open Data ZWD \(0\.0-180\.5 mm\)/);
+  assert.match(view.getByTestId("insar-ts-era5-ambiguous-note").textContent ?? "", /1 ambiguous day skipped/);
 
   // Switching workspace resets the overlay toggle cleanly.
   view.rerender(
@@ -1424,6 +1425,11 @@ test("InsarMintpyResultPanel displays honest weather provider, dimensional strat
           ok: true,
           workspace_id: "ws-a",
           era5_source: "staged_verified",
+          provider: "arco_era5",
+          matched_epochs: 2,
+          total_requested_epochs: 2,
+          sampling_lat: 39.5,
+          sampling_lon: 116.5,
           stats: {
             sample_count: 2,
             pearson_r: 0.962,
@@ -1446,4 +1452,7 @@ test("InsarMintpyResultPanel displays honest weather provider, dimensional strat
   assert.equal(crosscheckClicks, 1);
   assert.match(view.getByTestId("insar-gacos-crosscheck-card").textContent ?? "", /RMSE: 4\.3 mm/);
   assert.match(view.getByTestId("insar-gacos-crosscheck-card").textContent ?? "", /r: 0\.962/);
+  assert.equal(view.getByTestId("insar-gacos-crosscheck-provider").textContent?.trim(), "arco_era5");
+  assert.equal(view.getByTestId("insar-gacos-crosscheck-coverage").textContent?.trim(), "2/2");
+  assert.match(view.getByTestId("insar-gacos-crosscheck-coord").textContent ?? "", /39\.500, 116\.500/);
 });

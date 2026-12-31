@@ -64,13 +64,15 @@ export interface InsarAtmosphericEpochPoint {
   ztd_mm?: number | null;
 }
 
+export const MAX_AOI_SPAN_DEG = 15.0;
+
 /**
  * Validates a WGS84 bounding box `[west, south, east, north]`, matching Rust
- * `guardrails.rs` 1:1 (supports antimeridian crossings where `west > east`,
- * rejects non-finite, out-of-range, `south >= north`, and zero-span `[180,*, -180,*]`).
+ * `guardrails.rs` 1:1 (exact length 4, antimeridian `west > east`, rejects
+ * non-finite, out-of-range, `south >= north`, zero-span, and spans > 15°).
  */
 export function isValidWgs84Bbox(raw: readonly number[] | null | undefined): raw is [number, number, number, number] {
-  if (!raw || raw.length < 4) return false;
+  if (!raw || raw.length !== 4) return false;
   const west = Number(raw[0]);
   const south = Number(raw[1]);
   const east = Number(raw[2]);
@@ -78,15 +80,16 @@ export function isValidWgs84Bbox(raw: readonly number[] | null | undefined): raw
   if (![west, south, east, north].every(Number.isFinite)) return false;
   if (west < -180 || west > 180 || east < -180 || east > 180) return false;
   if (south < -90 || south > 90 || north < -90 || north > 90 || south >= north) return false;
+  const latSpan = north - south;
   const lonSpan = east >= west ? east - west : (180 - west) + (east + 180);
-  if (lonSpan <= 0) return false;
+  if (lonSpan <= 0 || latSpan > MAX_AOI_SPAN_DEG || lonSpan > MAX_AOI_SPAN_DEG) return false;
   return true;
 }
 
 /**
  * Strictly parses RFC3339 or compact `YYYYMMDDTHHMMSS[Z]` UTC timestamps with
- * full Gregorian calendar roundtrip validation (rejects e.g. `2025-02-31T12:00:00Z`).
- * Returns canonical RFC3339 UTC string or `null`.
+ * full Gregorian calendar roundtrip validation (rejects e.g. `2025-02-31T12:00:00Z`)
+ * and preserves non-zero fractional seconds instead of silently truncating `.900Z`.
  */
 export function parseStrictUtcTimestamp(raw: string): string | null {
   const trimmed = raw.trim();
@@ -98,11 +101,12 @@ export function parseStrictUtcTimestamp(raw: string): string | null {
   let hour: number;
   let minute: number;
   let second: number;
+  let fracMs = 0;
   let offsetMin = 0;
 
   const compactMatch = trimmed.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/i);
   const isoMatch = trimmed.match(
-    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))?$/i,
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))?$/i,
   );
   if (compactMatch) {
     year = Number(compactMatch[1]);
@@ -118,6 +122,9 @@ export function parseStrictUtcTimestamp(raw: string): string | null {
     hour = Number(isoMatch[4]);
     minute = Number(isoMatch[5]);
     second = Number(isoMatch[6]);
+    if (isoMatch[7]) {
+      fracMs = Number(isoMatch[7].slice(0, 3).padEnd(3, "0"));
+    }
     const tz = isoMatch[8];
     if (tz && tz.toUpperCase() !== "Z") {
       const sign = isoMatch[9] === "-" ? -1 : 1;
@@ -134,7 +141,7 @@ export function parseStrictUtcTimestamp(raw: string): string | null {
   if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return null;
 
   // Validate calendar date strictly BEFORE timezone offset shift.
-  const localCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  const localCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second, fracMs));
   if (
     localCheck.getUTCFullYear() !== year ||
     localCheck.getUTCMonth() !== month - 1 ||
@@ -149,7 +156,8 @@ export function parseStrictUtcTimestamp(raw: string): string | null {
   const utcMs = localCheck.getTime() - offsetMin * 60_000;
   const utc = new Date(utcMs);
   if (!Number.isFinite(utc.getTime())) return null;
-  return utc.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const iso = utc.toISOString();
+  return fracMs === 0 ? iso.replace(/\.000Z$/, "Z") : iso;
 }
 
 /** Returns true only when a timestamp string parses strictly as a full UTC timestamp. */
@@ -192,6 +200,10 @@ function utmPointToWgs84(
   southern: boolean,
 ): [number, number] | null {
   if (!Number.isFinite(easting) || !Number.isFinite(northing)) return null;
+  // Reject non-physical UTM coordinates before series expansion (prevents runaway values).
+  if (easting < 100_000 || easting > 900_000 || northing < 0 || northing > 10_000_000) {
+    return null;
+  }
   const a = 6378137.0;
   const f = 1 / 298.257223563;
   const k0 = 0.9996;
@@ -216,12 +228,16 @@ function utmPointToWgs84(
 
   const sin1 = Math.sin(phi1);
   const cos1 = Math.cos(phi1);
+  if (!Number.isFinite(sin1) || !Number.isFinite(cos1) || Math.abs(cos1) < 1e-12) {
+    return null;
+  }
   const tan1 = Math.tan(phi1);
   const N1 = a / Math.sqrt(1 - e2 * sin1 * sin1);
   const T1 = tan1 * tan1;
   const C1 = ePrime2 * cos1 * cos1;
   const R1 = (a * (1 - e2)) / Math.pow(1 - e2 * sin1 * sin1, 1.5);
   const D = x / (N1 * k0);
+  if (!Number.isFinite(D)) return null;
 
   const latRad =
     phi1 -
@@ -242,12 +258,12 @@ function utmPointToWgs84(
     cos1;
 
   const lat = (latRad * 180) / Math.PI;
-  let lon = lon0Deg + (lonRad * 180) / Math.PI;
-  while (lon > 180) lon -= 360;
-  while (lon < -180) lon += 360;
-  if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90) {
+  const rawLon = lon0Deg + (lonRad * 180) / Math.PI;
+  if (!Number.isFinite(lat) || !Number.isFinite(rawLon) || lat < -90 || lat > 90) {
     return null;
   }
+  // O(1) modular wrap guarantees termination for any finite input.
+  const lon = ((((rawLon + 180) % 360) + 360) % 360) - 180;
   return [lon, lat];
 }
 
@@ -302,30 +318,39 @@ export function utmBoundsToWgs84Bbox(
 }
 
 /**
- * Extracts real SAR acquisition UTC timestamps from granule filenames / display names
- * (e.g., `S1A_IW_SLC__1SDV_20250714T132142_...`, `NISAR_..._20250714T132142_...`),
- * returning a map keyed by calendar `YYYYMMDD`.
+ * Extracts real SAR acquisition UTC timestamps strictly from granule filename
+ * basenames (strips directory prefixes so `/20250714T000000/NISAR_20250714T130500.h5`
+ * extracts `13:05:00Z`), refusing silent selection when a calendar date has
+ * conflicting timestamps.
  */
 export function extractGranuleUtcTimestamps(
   items: readonly { display_name?: string | null; product_file_path?: string | null; original_zip_path?: string | null }[] | null | undefined,
 ): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!items) return out;
+  const byDate = new Map<string, Set<string>>();
+  if (!items) return {};
   const tokenRe = /(?:^|[^0-9A-Za-z])(\d{8}T\d{6}Z?)(?=$|[^0-9A-Za-z])/gi;
   for (const item of items) {
     const candidates = [item.display_name, item.product_file_path, item.original_zip_path];
     for (const raw of candidates) {
       if (!raw) continue;
+      // Strip parent directory segments before matching acquisition timestamp.
+      const basename = raw.split(/[\\/]/).pop() ?? raw;
       let match: RegExpExecArray | null;
       tokenRe.lastIndex = 0;
-      while ((match = tokenRe.exec(raw)) !== null) {
+      if ((match = tokenRe.exec(basename)) !== null) {
         const iso = parseStrictUtcTimestamp(match[1]);
         if (!iso) continue;
         const dateKey = iso.slice(0, 10).replace(/-/g, "");
-        if (!out[dateKey]) {
-          out[dateKey] = iso;
-        }
+        const set = byDate.get(dateKey) ?? new Set<string>();
+        set.add(iso);
+        byDate.set(dateKey, set);
       }
+    }
+  }
+  const out: Record<string, string> = {};
+  for (const [dateKey, tsSet] of byDate.entries()) {
+    if (tsSet.size === 1) {
+      out[dateKey] = Array.from(tsSet)[0];
     }
   }
   return out;
@@ -456,10 +481,10 @@ export function resolveGacosRelDirFromCfg(
 }
 
 /**
- * Pure builder producing a valid `WeatherCrosscheckRequest` by matching GACOS
- * epochs strictly to verified staged ERA5 entries on the same calendar date
- * and verified `epoch_utc`. Refuses ambiguous same-day collisions and requires
- * finite `(latitude, longitude)` point coordinates for windowed sampling.
+ * Pure builder producing a valid `WeatherCrosscheckRequest` by pairing exact
+ * SAR acquisition UTC timestamps with exact hourly or 1-hour bracketed
+ * `[floor_hour, floor_hour + 1h]` staged ERA5 entries. Never substitutes an
+ * ERA5 hour for a date-only SAR acquisition.
  */
 export function buildGacosCrosscheckPayload(params: {
   workspaceDir: string;
@@ -469,8 +494,8 @@ export function buildGacosCrosscheckPayload(params: {
   sampleLat: number | null;
   sampleLon: number | null;
 }):
-  | { ok: true; request: WeatherCrosscheckRequest; matchedCount: number }
-  | { ok: false; reason: "no_workspace" | "no_sampling_point" | "no_matches" } {
+  | { ok: true; request: WeatherCrosscheckRequest; matchedCount: number; totalCount: number }
+  | { ok: false; reason: "no_workspace" | "no_sampling_point" | "date_only_epochs" | "no_matches" } {
   const ws = params.workspaceDir.trim();
   if (!ws) return { ok: false, reason: "no_workspace" };
   if (
@@ -485,46 +510,67 @@ export function buildGacosCrosscheckPayload(params: {
   ) {
     return { ok: false, reason: "no_sampling_point" };
   }
-  const byExactEpoch = new Map<string, ParsedStagedEra5File>();
-  const byDateKey = new Map<string, ParsedStagedEra5File[]>();
+
+  const byEpochMs = new Map<number, ParsedStagedEra5File>();
   for (const f of params.stagedFiles) {
-    byExactEpoch.set(f.epochUtc, f);
-    const list = byDateKey.get(f.dateKey) ?? [];
-    list.push(f);
-    byDateKey.set(f.dateKey, list);
+    const ms = Date.parse(f.epochUtc);
+    if (Number.isFinite(ms)) {
+      byEpochMs.set(ms, f);
+    }
   }
 
   const gacosSamples: WeatherGacosSampleSpec[] = [];
-  const era5Paths: string[] = [];
+  const era5PathSet = new Set<string>();
   const seenEpochs = new Set<string>();
   const cleanDir = params.gacosRelDir.replace(/\\/g, "/").replace(/\/+$/, "");
+  let exactCount = 0;
 
   for (const raw of params.rawDates) {
     const exactUtc = parseStrictUtcTimestamp(raw);
     const dateKey = extractCalendarYyyyMmDd(raw);
-    if (!dateKey) continue;
+    if (!dateKey || !exactUtc) continue;
+    exactCount += 1;
+    if (seenEpochs.has(exactUtc)) continue;
 
-    let match: ParsedStagedEra5File | undefined;
-    if (exactUtc) {
-      match = byExactEpoch.get(exactUtc);
-    } else {
-      const sameDay = byDateKey.get(dateKey) ?? [];
-      if (sameDay.length === 1) {
-        match = sameDay[0];
-      }
+    const targetMs = Date.parse(exactUtc);
+    if (!Number.isFinite(targetMs)) continue;
+
+    const exactHit = byEpochMs.get(targetMs);
+    if (exactHit) {
+      seenEpochs.add(exactUtc);
+      gacosSamples.push({
+        epoch_utc: exactUtc,
+        gacos_ztd_rel_path: `${cleanDir}/${dateKey}.ztd`,
+        gacos_rsc_rel_path: `${cleanDir}/${dateKey}.ztd.rsc`,
+        latitude: params.sampleLat,
+        longitude: params.sampleLon,
+      });
+      era5PathSet.add(exactHit.relPath);
+      continue;
     }
-    if (!match || seenEpochs.has(match.epochUtc)) continue;
-    seenEpochs.add(match.epochUtc);
-    gacosSamples.push({
-      epoch_utc: match.epochUtc,
-      gacos_ztd_rel_path: `${cleanDir}/${dateKey}.ztd`,
-      gacos_rsc_rel_path: `${cleanDir}/${dateKey}.ztd.rsc`,
-      latitude: params.sampleLat,
-      longitude: params.sampleLon,
-    });
-    era5Paths.push(match.relPath);
+
+    // Check 1-hour bracket `[floorHour, floorHour + 1h]` for sub-hour SAR overpass interpolation.
+    const floorMs = Math.floor(targetMs / 3_600_000) * 3_600_000;
+    const ceilMs = floorMs + 3_600_000;
+    const low = byEpochMs.get(floorMs);
+    const high = byEpochMs.get(ceilMs);
+    if (low && high) {
+      seenEpochs.add(exactUtc);
+      gacosSamples.push({
+        epoch_utc: exactUtc,
+        gacos_ztd_rel_path: `${cleanDir}/${dateKey}.ztd`,
+        gacos_rsc_rel_path: `${cleanDir}/${dateKey}.ztd.rsc`,
+        latitude: params.sampleLat,
+        longitude: params.sampleLon,
+      });
+      era5PathSet.add(low.relPath);
+      era5PathSet.add(high.relPath);
+    }
   }
 
+  if (exactCount === 0 && params.rawDates.length > 0) {
+    return { ok: false, reason: "date_only_epochs" };
+  }
   if (gacosSamples.length === 0) {
     return { ok: false, reason: "no_matches" };
   }
@@ -532,10 +578,11 @@ export function buildGacosCrosscheckPayload(params: {
   return {
     ok: true,
     matchedCount: gacosSamples.length,
+    totalCount: params.rawDates.length,
     request: {
       workspace_dir: ws,
       gacos_samples: gacosSamples,
-      era5_staged_rel_paths: era5Paths,
+      era5_staged_rel_paths: Array.from(era5PathSet),
     },
   };
 }
@@ -774,6 +821,38 @@ export interface WeatherCrosscheckResponse {
   pairs: WeatherCrosscheckEpochPair[];
   outlier_epochs: string[];
   attribution: string;
+  provider?: string | null;
+  matched_epochs?: number | null;
+  total_requested_epochs?: number | null;
+  sampling_lat?: number | null;
+  sampling_lon?: number | null;
+}
+
+export interface WeatherListStagedEra5Request {
+  workspace_id?: string | null;
+  workspace_dir?: string | null;
+}
+
+export interface StagedEra5Summary {
+  rel_path: string;
+  epoch_utc: string;
+  provider: string;
+  ztd_mm: number;
+  zwd_mm?: number | null;
+  los_delay_est_mm?: number | null;
+  lat?: number | null;
+  lon?: number | null;
+  bbox?: [number, number, number, number] | null;
+  sha256: string;
+}
+
+export interface WeatherListStagedEra5Response {
+  ok: boolean;
+  workspace_id: string;
+  entries: StagedEra5Summary[];
+  gacos_rel_dir?: string | null;
+  gacos_dir_outside_workspace: boolean;
+  warnings: string[];
 }
 
 export interface WeatherStageMintpyEra5Request {
@@ -1085,6 +1164,23 @@ export async function weatherCrosscheckGacosEra5(
   request: WeatherCrosscheckRequest,
 ): Promise<WeatherCrosscheckResponse> {
   return invokeWeather<WeatherCrosscheckResponse>("weather_crosscheck_gacos_era5", { request });
+}
+
+/** Lists verified staged ERA5 files and resolves MintPy GACOS relative directory safely. */
+export async function weatherListStagedEra5(
+  request: WeatherListStagedEra5Request,
+): Promise<WeatherListStagedEra5Response> {
+  if (!testOverrideInvoker && !hasTauriDesktopInvoker()) {
+    return {
+      ok: true,
+      workspace_id: request.workspace_id ?? "",
+      entries: [],
+      gacos_rel_dir: "GACOS",
+      gacos_dir_outside_workspace: false,
+      warnings: [],
+    };
+  }
+  return invokeWeather<WeatherListStagedEra5Response>("weather_list_staged_era5", { request });
 }
 
 /** Stages a verified ERA5 payload and attribution sidecar inside `<workspace>/weather/ERA5/`. */
