@@ -1270,3 +1270,161 @@ test("InsarTimeSeriesDrawer preserves explicit empty fitted_mm even during clien
   assert.ok(view.queryByTestId("insar-ts-drawer-trend") === null);
   assert.match(view.getByTestId("insar-ts-drawer-rms").textContent ?? "", /^--$/);
 });
+
+test("InsarTimeSeriesDrawer optional ERA5 Wet Delay overlay preserves 0.0, breaks missing epochs, and resets on workspace change", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  const weatherReport = {
+    ok: true,
+    latitude: 39.9,
+    longitude: 116.4,
+    provider: "arco_era5",
+    flagged_dates: [],
+    summary_note: "ok",
+    samples: [
+      { date: "2024-01-01", precipitation_mm: 0, temperature_mean_c: 5, wind_speed_max_kmh: 10, atmospheric_risk: "clear_or_low_risk", zwd_mm: 0 },
+      { date: "2024-04-01", precipitation_mm: null, temperature_mean_c: null, wind_speed_max_kmh: null, atmospheric_risk: "unknown", zwd_mm: null },
+      { date: "2024-07-01", precipitation_mm: 2, temperature_mean_c: 25, wind_speed_max_kmh: 12, atmospheric_risk: "clear_or_low_risk", zwd_mm: 180.5 },
+      { date: "2024-10-01", precipitation_mm: 0, temperature_mean_c: 15, wind_speed_max_kmh: 8, atmospheric_risk: "clear_or_low_risk", zwd_mm: 95.2 },
+    ],
+  };
+
+  const props = {
+    pixelData: {
+      status: "ok",
+      row: 1,
+      col: 2,
+      lat: 39.9,
+      lon: 116.4,
+      los_sign: "positive_toward_satellite",
+      dates: ["20240101", "20240401", "20240701", "20241001"],
+      corrected_mm: [0, -3, -6, -9],
+      fitted_mm: [0, -3, -6, -9],
+    },
+    referencePixel: null,
+    onSetReferencePixel: () => {},
+    onResetReferencePixel: () => {},
+    weatherReport,
+  };
+
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <InsarTimeSeriesDrawer {...props} workspaceDir="/ws/a" />
+    </I18nProvider>,
+  );
+
+  // Overlay is off by default.
+  assert.ok(view.queryByTestId("insar-ts-era5-overlay-path") === null);
+  fireEvent.click(view.getByTestId("insar-ts-era5-overlay-toggle"));
+  const dAttr = view.getByTestId("insar-ts-era5-overlay-path").getAttribute("d") ?? "";
+  // Must have 2 disconnected M subpaths because 2024-04-01 has zwd_mm: null, while 2024-01-01 preserves 0.0!
+  assert.equal((dAttr.match(/M/g) ?? []).length, 2, `Expected gap break in ERA5 overlay path, got: ${dAttr}`);
+  assert.ok(view.getByTestId("insar-ts-era5-point-0"));
+  assert.ok(view.queryByTestId("insar-ts-era5-point-3") === null);
+  assert.match(view.getByTestId("insar-ts-era5-legend").textContent ?? "", /0\.0-180\.5 mm/);
+
+  // Switching workspace resets the overlay toggle cleanly.
+  view.rerender(
+    <I18nProvider initialLocale="en">
+      <InsarTimeSeriesDrawer {...props} workspaceDir="/ws/b" />
+    </I18nProvider>,
+  );
+  assert.ok(view.queryByTestId("insar-ts-era5-overlay-path") === null);
+});
+
+test("InsarMintpyResultPanel displays honest weather provider, missing LOS as --, STRATIFIED_TROPO_HIGH, unknown date, and GACOS cross-check", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  let crosscheckClicks = 0;
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <InsarMintpyResultPanel
+        workspaceDir="/ws/a"
+        overview={{
+          shape: [10, 10],
+          dates: ["20240101", "20240401"],
+          bounds_latlon: [39.0, 116.0, 40.0, 117.0],
+        }}
+        pixelData={null}
+        correctionsReport={null}
+        weatherReport={{
+          ok: true,
+          latitude: 39.5,
+          longitude: 116.5,
+          provider: "open_meteo_fallback",
+          native_catalog_tier_available: "arco_era5",
+          tcwv_kg_m2: 0,
+          zhd_mm: 2295.4,
+          zwd_mm: 120.2,
+          ztd_mm: 2415.6,
+          los_delay_est_mm: null,
+          stratified_gradient_mm_km: 18.5,
+          flagged_dates: [],
+          summary_note: "Checked 2 epochs",
+          samples: [
+            { date: "2024-01-01", precipitation_mm: 0, temperature_mean_c: 4, wind_speed_max_kmh: 5, atmospheric_risk: "clear_or_low_risk" },
+            { date: "2024-04-01", precipitation_mm: null, temperature_mean_c: null, wind_speed_max_kmh: null, atmospheric_risk: "unknown" },
+          ],
+        }}
+        queryingPixel={false}
+        applyingCorrections={false}
+        checkingWeather={false}
+        exportingFormat={null}
+        deramp="linear"
+        troposphere="gacos"
+        topographicResidual={true}
+        tempCohThreshold="0.6"
+        referenceLalo="auto"
+        referenceDate="auto"
+        fitModel="linear"
+        onChangeDeramp={() => {}}
+        onChangeTroposphere={() => {}}
+        onChangeTopographicResidual={() => {}}
+        onChangeTempCohThreshold={() => {}}
+        onChangeReferenceLalo={() => {}}
+        onChangeReferenceDate={() => {}}
+        onChangeFitModel={() => {}}
+        onPickPixel={() => {}}
+        onApplyCorrections={() => {}}
+        onCheckWeather={() => {}}
+        onCrosscheckGacosEra5={() => {
+          crosscheckClicks += 1;
+        }}
+        gacosCrosscheckResult={{
+          ok: true,
+          workspace_id: "ws-a",
+          era5_source: "staged_verified",
+          stats: {
+            sample_count: 2,
+            pearson_r: 0.962,
+            rmse_mm: 4.3,
+            mean_bias_mm: -0.5,
+            max_abs_diff_mm: 5.1,
+            outlier_epoch_indices: [],
+            outlier_threshold_mm: 25,
+          },
+          pairs: [],
+          outlier_epochs: [],
+          attribution: "ERA5",
+        }}
+        onExportFormat={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  // Truthful Open-Meteo fallback badge (never falsely labeled ARCO-ERA5)
+  assert.equal(view.getByTestId("insar-weather-provider-badge").textContent?.trim(), "Open-Meteo");
+  assert.ok(view.getByTestId("insar-weather-native-tier").textContent?.includes("arco_era5"));
+  // Finite 0.0 TCWV preserved, missing LOS rendered as -- (never fabricated!)
+  assert.match(view.getByTestId("insar-weather-tropo-metrics").textContent ?? "", /TCWV: 0\.0 kg\/m²/);
+  assert.match(view.getByTestId("insar-weather-los-delay").textContent ?? "", /-- mm/);
+  // STRATIFIED_TROPO_HIGH badge
+  assert.equal(view.getByTestId("insar-weather-stratified-badge").textContent?.trim(), "STRATIFIED_TROPO_HIGH");
+  // Unknown date chip MUST NOT print "0 mm / 0 km/h"
+  const unknownChip = view.getByTestId("insar-weather-unknown-2024-04-01");
+  assert.match(unknownChip.textContent ?? "", /unknown/);
+  assert.ok(!(unknownChip.textContent ?? "").includes("0 mm"));
+  // GACOS cross-check button & stats card
+  fireEvent.click(view.getByTestId("insar-gacos-crosscheck-btn"));
+  assert.equal(crosscheckClicks, 1);
+  assert.match(view.getByTestId("insar-gacos-crosscheck-card").textContent ?? "", /RMSE: 4\.3 mm/);
+  assert.match(view.getByTestId("insar-gacos-crosscheck-card").textContent ?? "", /r: 0\.962/);
+});

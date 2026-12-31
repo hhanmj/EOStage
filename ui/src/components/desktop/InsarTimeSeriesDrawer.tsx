@@ -35,6 +35,7 @@ import {
   type InsarTsWorkspaceSummaryResponse,
 } from "@/lib/insarTsBridge";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
+import type { InsarTransitWeatherReport } from "@/shell/api/insarMintpy";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
 import { InsarInvariantBadges } from "./InsarInvariantBadges";
 import {
@@ -175,6 +176,7 @@ export interface InsarTimeSeriesDrawerProps {
   pickingTransectEndpoint?: "start" | "end" | null;
   onRequestPickTransectEndpoint?: (target: "start" | "end" | null) => void;
   onExportProfileCsvOverride?: (csv: string, filename: string) => void;
+  weatherReport?: InsarTransitWeatherReport | null;
   svgTestId?: string;
   onClose?: () => void;
   className?: string;
@@ -231,6 +233,7 @@ export function InsarTimeSeriesDrawer({
   pickingTransectEndpoint = null,
   onRequestPickTransectEndpoint,
   onExportProfileCsvOverride,
+  weatherReport = null,
   svgTestId = "insar-pixel-timeseries-svg",
   onClose,
   className,
@@ -239,6 +242,7 @@ export function InsarTimeSeriesDrawer({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [chartWidth, setChartWidth] = useState<number>(DEFAULT_CHART_W);
   const [showDataTable, setShowDataTable] = useState(false);
+  const [showEra5Overlay, setShowEra5Overlay] = useState(false);
   const [internalPinnedPoints, setInternalPinnedPoints] = useState<PinnedPixelSeriesInput[]>([]);
   const [internalTab, setInternalTab] = useState<"point" | "profile">("point");
   const [internalStepDate, setInternalStepDate] = useState("");
@@ -324,6 +328,7 @@ export function InsarTimeSeriesDrawer({
     setAuditError(null);
     setProfileFlags([]);
     setActiveProfileResult(null);
+    setShowEra5Overlay(false);
   }, [condaEnvPath, workspaceDir, resolvedMintpyRelDir]);
 
   const series = useMemo(
@@ -509,6 +514,64 @@ export function InsarTimeSeriesDrawer({
       zeroY: mapY(0),
     };
   }, [chartWidth, fittedSeries, pinnedPoints, rawByDate, series]);
+
+  const era5Overlay = useMemo(() => {
+    if (!geometry || !weatherReport?.samples || weatherReport.samples.length === 0) {
+      return null;
+    }
+    const zwdByDate = new Map<string, number>();
+    const losByDate = new Map<string, number>();
+    for (const s of weatherReport.samples) {
+      const key = normalizeDateKey(s.date);
+      if (isFiniteNumber(s.zwd_mm)) {
+        zwdByDate.set(key, s.zwd_mm);
+      }
+      if (isFiniteNumber(s.los_delay_est_mm)) {
+        losByDate.set(key, s.los_delay_est_mm);
+      }
+    }
+    const valueMap = zwdByDate.size > 0 ? zwdByDate : losByDate;
+    if (valueMap.size === 0) return null;
+
+    const alignedVals: Array<number | null> = geometry.points.map((pt) => {
+      const v = valueMap.get(normalizeDateKey(pt.date));
+      return v !== undefined && isFiniteNumber(v) ? v : null;
+    });
+    const finiteVals = alignedVals.filter((v): v is number => v !== null);
+    if (finiteVals.length === 0) return null;
+
+    const rawMin = Math.min(...finiteVals);
+    const rawMax = Math.max(...finiteVals);
+    const span = rawMax - rawMin;
+    const minV = span > 1e-9 ? rawMin : rawMin - 1;
+    const maxV = span > 1e-9 ? rawMax : rawMax + 1;
+    const innerH = CHART_H - PAD_T - PAD_B;
+    const mapEra5Y = (v: number) => PAD_T + ((maxV - v) / (maxV - minV)) * innerH;
+
+    // Break path segments strictly across missing / non-finite epochs.
+    let segOpen = false;
+    const dParts: string[] = [];
+    const pts: Array<{ x: number; y: number; valueMm: number; date: string }> = [];
+    for (let i = 0; i < geometry.points.length; i += 1) {
+      const v = alignedVals[i];
+      if (v === null) {
+        segOpen = false;
+        continue;
+      }
+      const x = geometry.points[i].x;
+      const y = mapEra5Y(v);
+      dParts.push(`${segOpen ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`);
+      pts.push({ x, y, valueMm: v, date: geometry.points[i].date });
+      segOpen = true;
+    }
+    return {
+      path: dParts.join(" "),
+      points: pts,
+      minMm: rawMin,
+      maxMm: rawMax,
+      metric: zwdByDate.size > 0 ? "zwd" : "los",
+    };
+  }, [geometry, weatherReport?.samples]);
 
   const combinedFlags = useMemo(
     () =>
@@ -834,6 +897,21 @@ export function InsarTimeSeriesDrawer({
               >
                 <Table2 className="h-3.5 w-3.5" strokeWidth={1.75} />
               </button>
+
+              {era5Overlay && (
+                <button
+                  type="button"
+                  data-testid="insar-ts-era5-overlay-toggle"
+                  aria-pressed={showEra5Overlay}
+                  onClick={() => setShowEra5Overlay((prev) => !prev)}
+                  className={cn(
+                    "eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap",
+                    showEra5Overlay && "border-sp-warning-text/60 bg-sp-warning-bg text-sp-warning-text",
+                  )}
+                >
+                  <span>{t("panels.hyp3.tsEra5OverlayToggle")}</span>
+                </button>
+              )}
             </>
           )}
 
@@ -1109,6 +1187,35 @@ export function InsarTimeSeriesDrawer({
                               <span>{activeFitLegendLabel}</span>
                             </span>
                           )}
+                          {showEra5Overlay && era5Overlay && (
+                            <span
+                              data-testid="insar-ts-era5-legend"
+                              className="inline-flex items-center gap-1.5 text-sp-warning-text"
+                            >
+                              <svg className="h-3 w-5 shrink-0" viewBox="0 0 20 12" aria-hidden="true">
+                                <line
+                                  x1={1}
+                                  y1={6}
+                                  x2={19}
+                                  y2={6}
+                                  stroke="var(--sp-warning-text)"
+                                  strokeDasharray="3,2"
+                                  strokeWidth={1.6}
+                                />
+                              </svg>
+                              <span>
+                                {era5Overlay.metric === "zwd"
+                                  ? t("panels.hyp3.tsEra5OverlayLegendZwd", {
+                                      min: era5Overlay.minMm.toFixed(1),
+                                      max: era5Overlay.maxMm.toFixed(1),
+                                    })
+                                  : t("panels.hyp3.tsEra5OverlayLegendLos", {
+                                      min: era5Overlay.minMm.toFixed(1),
+                                      max: era5Overlay.maxMm.toFixed(1),
+                                    })}
+                              </span>
+                            </span>
+                          )}
                         </div>
                         {pinnedPoints.length > 0 && (
                           <div className="flex flex-wrap items-center gap-1">
@@ -1198,6 +1305,28 @@ export function InsarTimeSeriesDrawer({
                             strokeDasharray="4,3"
                             strokeWidth={1.75}
                           />
+                        )}
+                        {showEra5Overlay && era5Overlay && era5Overlay.path && (
+                          <g data-testid="insar-ts-era5-overlay-group">
+                            <path
+                              data-testid="insar-ts-era5-overlay-path"
+                              d={era5Overlay.path}
+                              fill="none"
+                              stroke="var(--sp-warning-text)"
+                              strokeDasharray="3,3"
+                              strokeWidth={1.6}
+                            />
+                            {era5Overlay.points.map((ep, eIdx) => (
+                              <circle
+                                key={`era5-${ep.date}-${eIdx}`}
+                                data-testid={`insar-ts-era5-point-${eIdx}`}
+                                cx={ep.x}
+                                cy={ep.y}
+                                r={2.4}
+                                fill="var(--sp-warning-text)"
+                              />
+                            ))}
+                          </g>
                         )}
                         <path
                           data-testid="insar-ts-drawer-line"

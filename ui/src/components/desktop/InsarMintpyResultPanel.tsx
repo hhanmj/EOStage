@@ -11,6 +11,7 @@ import {
   Loader2,
   Pin,
   RotateCcw,
+  Scale,
   SlidersHorizontal,
   Table2,
   X,
@@ -30,6 +31,11 @@ import {
   type InsarModeQualityVerdict,
   type InsarTransitWeatherReport,
 } from "@/shell/api/insarMintpy";
+import {
+  STRATIFIED_TROPO_HIGH_FLAG,
+  STRATIFIED_TROPO_HIGH_THRESHOLD_MM,
+  type WeatherCrosscheckResponse,
+} from "@/shell/api/weather";
 import {
   PINNED_SERIES_COLORS,
   buildMintpyTimeSeriesGeometry,
@@ -201,6 +207,10 @@ export interface InsarMintpyResultPanelProps {
   onPickLatLon?: (lat: number, lon: number) => void;
   onApplyCorrections: () => void;
   onCheckWeather: () => void;
+  onCrosscheckGacosEra5?: () => void;
+  crosscheckingGacos?: boolean;
+  gacosCrosscheckResult?: WeatherCrosscheckResponse | null;
+  gacosCrosscheckError?: string | null;
   onExportFormat: (fmt: "geotiff" | "gpkg" | "shp" | "csv" | "qc_brief") => void;
   lastExportInfo?: { format: string; output_path: string; size_bytes: number } | null;
   onPushToMap?: () => void;
@@ -291,6 +301,10 @@ export function InsarMintpyResultPanel({
   onPickLatLon,
   onApplyCorrections,
   onCheckWeather,
+  onCrosscheckGacosEra5,
+  crosscheckingGacos = false,
+  gacosCrosscheckResult = null,
+  gacosCrosscheckError = null,
   onExportFormat,
   lastExportInfo,
   onPushToMap,
@@ -1900,6 +1914,27 @@ export function InsarMintpyResultPanel({
               </span>
             </button>
 
+            {troposphere === "gacos" && onCrosscheckGacosEra5 && (
+              <button
+                type="button"
+                data-testid="insar-gacos-crosscheck-btn"
+                disabled={crosscheckingGacos || epochCount === 0}
+                onClick={onCrosscheckGacosEra5}
+                className="eo-settings-btn-secondary text-[13px] disabled:opacity-45"
+              >
+                {crosscheckingGacos ? (
+                  <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.75} />
+                ) : (
+                  <Scale className="h-4 w-4" strokeWidth={1.75} />
+                )}
+                <span>
+                  {crosscheckingGacos
+                    ? t("panels.hyp3.weatherGacosCrosscheckingBtn")
+                    : t("panels.hyp3.weatherGacosCrosscheckBtn")}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               data-testid="insar-apply-corrections-btn"
@@ -1935,33 +1970,177 @@ export function InsarMintpyResultPanel({
           </div>
         )}
 
-        {weatherReport && (
-          <div
-            data-testid="insar-weather-report-card"
-            className="rounded-sp-sm border border-sp-line bg-sp-card px-3 py-2 text-xs space-y-2"
-          >
-            <div className="font-semibold text-sp-text">{weatherReport.summary_note}</div>
-            <div className="flex flex-wrap gap-2 text-sp-text-secondary tabular-nums">
-              {weatherReport.samples.slice(0, 12).map((s) => {
-                const dateDigits = s.date.replace(/[^0-9]/g, "").slice(0, 8);
-                const isRisk =
-                  flaggedSet.has(dateDigits) ||
-                  (s.atmospheric_risk && s.atmospheric_risk !== "clear_or_low_risk");
-                return (
+        {weatherReport && (() => {
+          const providerRaw = (weatherReport.provider ?? "").trim();
+          const providerLabel =
+            providerRaw === "arco_era5"
+              ? "ARCO-ERA5"
+              : providerRaw === "ecmwf_open_data"
+                ? "ECMWF Open Data"
+                : providerRaw === "cds_api_v2"
+                  ? "CDS API v2"
+                  : "Open-Meteo";
+          const isNativeProvider =
+            providerRaw === "arco_era5" || providerRaw === "ecmwf_open_data";
+          const fmtNum = (val: number | null | undefined, digits: number) =>
+            typeof val === "number" && Number.isFinite(val) ? val.toFixed(digits) : "--";
+          const gradVal = weatherReport.stratified_gradient_mm_km;
+          const isStratifiedHigh =
+            typeof gradVal === "number" &&
+            Number.isFinite(gradVal) &&
+            Math.abs(gradVal) >= STRATIFIED_TROPO_HIGH_THRESHOLD_MM;
+          const hasTropoMetrics =
+            (typeof weatherReport.tcwv_kg_m2 === "number" && Number.isFinite(weatherReport.tcwv_kg_m2)) ||
+            (typeof weatherReport.zhd_mm === "number" && Number.isFinite(weatherReport.zhd_mm)) ||
+            (typeof weatherReport.zwd_mm === "number" && Number.isFinite(weatherReport.zwd_mm)) ||
+            (typeof weatherReport.los_delay_est_mm === "number" && Number.isFinite(weatherReport.los_delay_est_mm)) ||
+            (typeof gradVal === "number" && Number.isFinite(gradVal));
+
+          return (
+            <div
+              data-testid="insar-weather-report-card"
+              className="rounded-sp-sm border border-sp-line bg-sp-card px-3 py-2 text-xs space-y-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-sp-text">{weatherReport.summary_note}</div>
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span
-                    key={s.date}
+                    data-testid="insar-weather-provider-badge"
                     className={cn(
-                      "rounded-sp-sm border border-sp-line px-2 py-1 font-mono",
-                      isRisk
-                        ? "bg-sp-warning-bg text-sp-warning-text font-semibold"
-                        : "bg-sp-surface text-sp-text-secondary"
+                      "rounded-sp-sm border px-2 py-0.5 font-mono text-xs font-medium",
+                      isNativeProvider
+                        ? "border-transparent bg-sp-success-bg text-sp-success-text"
+                        : "border-sp-line bg-sp-surface text-sp-text-secondary",
                     )}
                   >
-                    {s.date}: {s.precipitation_mm ?? 0} mm / {s.wind_speed_max_kmh ?? 0} km/h
+                    {providerLabel}
                   </span>
-                );
-              })}
+                  {weatherReport.native_catalog_tier_available && (
+                    <span
+                      data-testid="insar-weather-native-tier"
+                      className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 font-mono text-xs text-sp-text-muted"
+                    >
+                      {t("panels.hyp3.weatherNativeTierAvailable", {
+                        tier: weatherReport.native_catalog_tier_available,
+                      })}
+                    </span>
+                  )}
+                  {isStratifiedHigh && (
+                    <span
+                      data-testid="insar-weather-stratified-badge"
+                      className="inline-flex items-center gap-1 rounded-sp-sm bg-sp-warning-bg px-2 py-0.5 font-mono text-xs font-semibold text-sp-warning-text"
+                    >
+                      <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>{STRATIFIED_TROPO_HIGH_FLAG}</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {hasTropoMetrics && (
+                <div
+                  data-testid="insar-weather-tropo-metrics"
+                  className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-sp-text-secondary"
+                >
+                  <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5">
+                    TCWV: {fmtNum(weatherReport.tcwv_kg_m2, 1)} kg/m²
+                  </span>
+                  <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5">
+                    ZHD: {fmtNum(weatherReport.zhd_mm, 1)} mm
+                  </span>
+                  <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5">
+                    ZWD: {fmtNum(weatherReport.zwd_mm, 1)} mm
+                  </span>
+                  <span
+                    data-testid="insar-weather-los-delay"
+                    className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5"
+                  >
+                    {t("panels.hyp3.weatherLosDelayLabel")}: {fmtNum(weatherReport.los_delay_est_mm, 1)} mm
+                  </span>
+                  {typeof gradVal === "number" && Number.isFinite(gradVal) && (
+                    <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5">
+                      {t("panels.hyp3.weatherStratifiedGradientLabel")}: {gradVal.toFixed(1)} mm/km
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2 text-sp-text-secondary tabular-nums">
+                {weatherReport.samples.slice(0, 12).map((s) => {
+                  const dateDigits = s.date.replace(/[^0-9]/g, "").slice(0, 8);
+                  const isUnknown =
+                    s.atmospheric_risk === "unknown" ||
+                    (s.precipitation_mm == null &&
+                      s.temperature_mean_c == null &&
+                      s.wind_speed_max_kmh == null);
+                  const isRisk =
+                    !isUnknown &&
+                    (flaggedSet.has(dateDigits) ||
+                      (s.atmospheric_risk && s.atmospheric_risk !== "clear_or_low_risk"));
+                  const precipText =
+                    typeof s.precipitation_mm === "number" && Number.isFinite(s.precipitation_mm)
+                      ? `${s.precipitation_mm} mm`
+                      : "--";
+                  const windText =
+                    typeof s.wind_speed_max_kmh === "number" && Number.isFinite(s.wind_speed_max_kmh)
+                      ? `${s.wind_speed_max_kmh} km/h`
+                      : "--";
+                  return (
+                    <span
+                      key={s.date}
+                      data-testid={isUnknown ? `insar-weather-unknown-${s.date}` : undefined}
+                      className={cn(
+                        "rounded-sp-sm border border-sp-line px-2 py-1 font-mono",
+                        isUnknown
+                          ? "bg-sp-surface text-sp-text-muted"
+                          : isRisk
+                            ? "bg-sp-warning-bg text-sp-warning-text font-semibold"
+                            : "bg-sp-surface text-sp-text-secondary",
+                      )}
+                    >
+                      {isUnknown
+                        ? `${s.date}: ${t("panels.hyp3.weatherUnknownStatus")}`
+                        : `${s.date}: ${precipText} / ${windText}`}
+                    </span>
+                  );
+                })}
+              </div>
             </div>
+          );
+        })()}
+
+        {gacosCrosscheckError && (
+          <div
+            role="alert"
+            data-testid="insar-gacos-crosscheck-error"
+            className="flex items-center gap-2 rounded-sp-sm bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>{gacosCrosscheckError}</span>
+          </div>
+        )}
+
+        {gacosCrosscheckResult && (
+          <div
+            data-testid="insar-gacos-crosscheck-card"
+            className="flex flex-wrap items-center gap-2 rounded-sp-sm border border-sp-line bg-sp-card px-3 py-2 font-mono text-xs tabular-nums text-sp-text-secondary"
+          >
+            <span className="font-sans font-semibold text-sp-text">
+              {t("panels.hyp3.weatherGacosCrosscheckTitle")}
+            </span>
+            <span>RMSE: {gacosCrosscheckResult.stats.rmse_mm.toFixed(1)} mm</span>
+            <span>
+              r:{" "}
+              {typeof gacosCrosscheckResult.stats.pearson_r === "number" &&
+              Number.isFinite(gacosCrosscheckResult.stats.pearson_r)
+                ? gacosCrosscheckResult.stats.pearson_r.toFixed(3)
+                : "--"}
+            </span>
+            <span>
+              {t("panels.hyp3.weatherGacosOutliersLabel", {
+                count: gacosCrosscheckResult.outlier_epochs.length,
+              })}
+            </span>
           </div>
         )}
       </div>

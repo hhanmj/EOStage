@@ -73,6 +73,15 @@ import {
   type InsarTransitWeatherReport,
 } from "@/shell/api/insarMintpy";
 import {
+  formatWeatherError,
+  weatherCrosscheckGacosEra5,
+  weatherPlanAtmosphericQuery,
+  weatherStageMintpyEra5,
+  type WeatherCrosscheckResponse,
+  type WeatherPlanQueryResponse,
+  type WeatherStageMintpyEra5Response,
+} from "@/shell/api/weather";
+import {
   generateMintpyPrepBundle,
   groupMintpyReadyBatches,
   triggerTextFileDownload,
@@ -587,6 +596,14 @@ export function InsarInversionTab({
   const [pixelData, setPixelData] = useState<MintpyPixelData | null>(null);
   const [correctionsReport, setCorrectionsReport] = useState<MintpyCorrectionsSummary | null>(null);
   const [weatherReport, setWeatherReport] = useState<InsarTransitWeatherReport | null>(null);
+  const [stagingEra5, setStagingEra5] = useState<boolean>(false);
+  const [era5Plan, setEra5Plan] = useState<WeatherPlanQueryResponse | null>(null);
+  const [era5Staged, setEra5Staged] = useState<WeatherStageMintpyEra5Response | null>(null);
+  const [era5StageError, setEra5StageError] = useState<string | null>(null);
+  const [crosscheckingGacos, setCrosscheckingGacos] = useState<boolean>(false);
+  const [gacosCrosscheckResult, setGacosCrosscheckResult] =
+    useState<WeatherCrosscheckResponse | null>(null);
+  const [gacosCrosscheckError, setGacosCrosscheckError] = useState<string | null>(null);
 
   const [studyAreaPresets, setStudyAreaPresets] = useState<readonly InsarEmpiricalPresetSpec[]>(
     INSAR_STUDY_AREA_PRESETS_FALLBACK,
@@ -667,6 +684,8 @@ export function InsarInversionTab({
     projectId: string | null;
   } | null>(null);
   const weatherOpRef = useRef<number>(0);
+  const era5StageOpRef = useRef<number>(0);
+  const gacosCrosscheckOpRef = useRef<number>(0);
   const exportOpRef = useRef<number>(0);
 
   useEffect(() => {
@@ -774,6 +793,15 @@ export function InsarInversionTab({
     setDrawerStepDate("");
     setAppliedPixelSig(null);
     setQueryingPixel(false);
+    era5StageOpRef.current += 1;
+    gacosCrosscheckOpRef.current += 1;
+    setStagingEra5(false);
+    setEra5Plan(null);
+    setEra5Staged(null);
+    setEra5StageError(null);
+    setCrosscheckingGacos(false);
+    setGacosCrosscheckResult(null);
+    setGacosCrosscheckError(null);
     if (!runningPipeline) {
       pixelQueryTrackerRef.current.resetOverlay();
       setActivePipelineWs("");
@@ -1607,6 +1635,15 @@ export function InsarInversionTab({
     setDrawerStepDate("");
     pixelQueryTrackerRef.current.resetOverlay();
     setWeatherReport(null);
+    era5StageOpRef.current += 1;
+    gacosCrosscheckOpRef.current += 1;
+    setStagingEra5(false);
+    setEra5Plan(null);
+    setEra5Staged(null);
+    setEra5StageError(null);
+    setCrosscheckingGacos(false);
+    setGacosCrosscheckResult(null);
+    setGacosCrosscheckError(null);
     setLastExportInfo(null);
     runStartedAtRef.current = Date.now();
 
@@ -2275,6 +2312,8 @@ export function InsarInversionTab({
         applyingCorrectionsOpRef.current += 1;
         pipelineRunOpRef.current += 1;
         weatherOpRef.current += 1;
+        era5StageOpRef.current += 1;
+        gacosCrosscheckOpRef.current += 1;
         exportOpRef.current += 1;
         unsubPipelineRef.current?.();
         unsubPipelineRef.current = null;
@@ -2285,6 +2324,8 @@ export function InsarInversionTab({
         setApplyingCorrections(false);
         setRunningPipeline(false);
         setCheckingWeather(false);
+        setStagingEra5(false);
+        setCrosscheckingGacos(false);
         setExportingFormat(null);
         activeWorkspaceRef.current = trimmed;
         const resetDisplay = {
@@ -2320,6 +2361,11 @@ export function InsarInversionTab({
         setPickingTransectEndpoint(null);
         setDrawerStepDate("");
         setWeatherReport(null);
+        setEra5Plan(null);
+        setEra5Staged(null);
+        setEra5StageError(null);
+        setGacosCrosscheckResult(null);
+        setGacosCrosscheckError(null);
         setLastExportInfo(null);
         setPipelineStatus(null);
         setPipelineError(null);
@@ -2747,6 +2793,188 @@ export function InsarInversionTab({
     } finally {
       if (mountedRef.current && weatherOpRef.current === opId) {
         setCheckingWeather(false);
+      }
+    }
+  };
+
+  const resolveWeatherQueryInputs = (): {
+    bbox: [number, number, number, number];
+    epochsUtc: string[];
+  } | null => {
+    let bbox: [number, number, number, number] | null = null;
+    const ovBounds = overviewData?.bounds_latlon;
+    if (ovBounds && ovBounds.length >= 4) {
+      const south = Number(ovBounds[0]);
+      const west = Number(ovBounds[1]);
+      const north = Number(ovBounds[2]);
+      const east = Number(ovBounds[3]);
+      if (
+        [south, west, north, east].every(Number.isFinite) &&
+        south >= -90 &&
+        north <= 90 &&
+        west >= -180 &&
+        east <= 180 &&
+        south < north &&
+        west < east
+      ) {
+        bbox = [west, south, east, north];
+      }
+    }
+    if (!bbox && activeStack?.common_bounds && activeStack.common_bounds.length >= 4) {
+      const [west, south, east, north] = activeStack.common_bounds.map(Number);
+      if (
+        [west, south, east, north].every(Number.isFinite) &&
+        south >= -90 &&
+        north <= 90 &&
+        west >= -180 &&
+        east <= 180 &&
+        south < north &&
+        west < east
+      ) {
+        bbox = [west, south, east, north];
+      }
+    }
+    if (!bbox) return null;
+
+    const rawDates =
+      overviewData?.dates && overviewData.dates.length > 0
+        ? overviewData.dates
+        : activeStack?.epoch_dates ?? [];
+    const epochsUtc: string[] = [];
+    for (const d of rawDates) {
+      const norm = normalizeYyyyMmDd(d);
+      if (!norm) continue;
+      epochsUtc.push(`${norm.slice(0, 4)}-${norm.slice(4, 6)}-${norm.slice(6, 8)}T12:00:00Z`);
+    }
+    if (epochsUtc.length === 0) return null;
+    return { bbox, epochsUtc };
+  };
+
+  const handleStageEra5ViaArco = async () => {
+    const inputs = resolveWeatherQueryInputs();
+    if (!inputs) {
+      setEra5StageError(t("panels.hyp3.weatherEra5MissingInputs"));
+      return;
+    }
+    const targetWsDir = (
+      workspaceResult?.workspace_dir ||
+      activePipelineWs ||
+      workspaceDir
+    ).trim();
+    const runGen = hydrateGenRef.current;
+    const opId = ++era5StageOpRef.current;
+    setStagingEra5(true);
+    setEra5StageError(null);
+    setEra5Staged(null);
+    try {
+      const plan = await weatherPlanAtmosphericQuery({
+        bbox: inputs.bbox,
+        acquisition_epochs_utc: inputs.epochsUtc,
+        variables: ["tcwv", "sp", "t2m", "z_sfc"],
+        preferred_tier: "arco_era5",
+      });
+      if (
+        !mountedRef.current ||
+        hydrateGenRef.current !== runGen ||
+        era5StageOpRef.current !== opId
+      ) {
+        return;
+      }
+      setEra5Plan(plan);
+
+      if (targetWsDir && plan.arco_epoch_count > 0) {
+        const firstEpochDigits = inputs.epochsUtc[0].replace(/[^0-9]/g, "");
+        const epochToken = `${firstEpochDigits.slice(0, 8)}_${firstEpochDigits.slice(8, 10) || "12"}`;
+        const staged = await weatherStageMintpyEra5({
+          workspace_dir: targetWsDir,
+          epoch_token_utc: epochToken,
+          payload_format: "json",
+          payload_json: {
+            kind: "arco_era5_fetch_plan",
+            observations_decoded: false,
+            epoch_count: inputs.epochsUtc.length,
+            arco_epoch_count: plan.arco_epoch_count,
+            ecmwf_epoch_count: plan.ecmwf_epoch_count,
+            cds_epoch_count: plan.cds_epoch_count,
+            estimated_total_bytes: plan.estimated_total_bytes,
+            bbox: plan.bbox,
+          },
+          bbox: plan.bbox,
+          variables: ["tcwv", "sp", "t2m", "z_sfc"],
+          provider_id: "arco_era5",
+        });
+        if (
+          !mountedRef.current ||
+          hydrateGenRef.current !== runGen ||
+          era5StageOpRef.current !== opId
+        ) {
+          return;
+        }
+        setEra5Staged(staged);
+      }
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        hydrateGenRef.current === runGen &&
+        era5StageOpRef.current === opId
+      ) {
+        setEra5StageError(formatWeatherError(err, t("panels.hyp3.weatherEra5StageError")));
+      }
+    } finally {
+      if (mountedRef.current && era5StageOpRef.current === opId) {
+        setStagingEra5(false);
+      }
+    }
+  };
+
+  const handleCrosscheckGacosEra5 = async () => {
+    const targetWsDir = activePipelineWs.trim();
+    const dates = overviewData?.dates ?? [];
+    if (!targetWsDir || dates.length === 0) {
+      setGacosCrosscheckError(t("panels.hyp3.weatherGacosCrosscheckMissingInputs"));
+      return;
+    }
+    const runGen = hydrateGenRef.current;
+    const opId = ++gacosCrosscheckOpRef.current;
+    setCrosscheckingGacos(true);
+    setGacosCrosscheckError(null);
+    setGacosCrosscheckResult(null);
+    try {
+      const gacosSamples = dates
+        .map((d) => normalizeYyyyMmDd(d))
+        .filter((d): d is string => Boolean(d))
+        .map((d) => ({
+          epoch_utc: `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}T12:00:00Z`,
+          gacos_ztd_rel_path: `GACOS/${d}.ztd`,
+          gacos_rsc_rel_path: `GACOS/${d}.ztd.rsc`,
+        }));
+      const res = await weatherCrosscheckGacosEra5({
+        workspace_dir: targetWsDir,
+        gacos_samples: gacosSamples,
+      });
+      if (
+        !mountedRef.current ||
+        hydrateGenRef.current !== runGen ||
+        activeWorkspaceRef.current !== targetWsDir ||
+        gacosCrosscheckOpRef.current !== opId
+      ) {
+        return;
+      }
+      setGacosCrosscheckResult(res);
+    } catch (err) {
+      if (
+        mountedRef.current &&
+        hydrateGenRef.current === runGen &&
+        activeWorkspaceRef.current === targetWsDir &&
+        gacosCrosscheckOpRef.current === opId
+      ) {
+        setGacosCrosscheckError(
+          formatWeatherError(err, t("panels.hyp3.weatherGacosCrosscheckError")),
+        );
+      }
+    } finally {
+      if (mountedRef.current && gacosCrosscheckOpRef.current === opId) {
+        setCrosscheckingGacos(false);
       }
     }
   };
@@ -4186,6 +4414,64 @@ export function InsarInversionTab({
                   {tropoMethod === "height_correlation" && t("panels.hyp3.inversionTropoHeightHint")}
                   {tropoMethod === "no" && t("panels.hyp3.inversionTropoNoHint")}
                 </p>
+                {tropoMethod === "pyaps" && (
+                  <div className="space-y-1.5" data-testid="insar-era5-stage-panel">
+                    <button
+                      type="button"
+                      data-testid="insar-stage-era5-btn"
+                      disabled={stagingEra5}
+                      onClick={() => void handleStageEra5ViaArco()}
+                      className="eo-settings-btn-secondary h-7 w-full px-2 text-xs whitespace-nowrap disabled:opacity-45"
+                    >
+                      {stagingEra5 ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" strokeWidth={1.75} />
+                      ) : (
+                        <Download className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                      )}
+                      <span className="truncate">
+                        {stagingEra5
+                          ? t("panels.hyp3.weatherEra5StagingBtn")
+                          : t("panels.hyp3.weatherEra5StageBtn")}
+                      </span>
+                    </button>
+                    {era5StageError && (
+                      <div
+                        role="alert"
+                        data-testid="insar-era5-stage-error"
+                        className="rounded-sp-sm bg-sp-danger-bg px-2 py-1.5 text-xs text-sp-danger-text"
+                      >
+                        {era5StageError}
+                      </div>
+                    )}
+                    {era5Plan && (
+                      <div
+                        data-testid="insar-era5-stage-summary"
+                        className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 space-y-1 text-xs text-sp-text-secondary"
+                      >
+                        <div className="font-mono tabular-nums text-sp-text">
+                          {t("panels.hyp3.weatherEra5PlanStats", {
+                            arco: era5Plan.arco_epoch_count,
+                            ecmwf: era5Plan.ecmwf_epoch_count,
+                            cds: era5Plan.cds_epoch_count,
+                            size: formatBytes(era5Plan.estimated_total_bytes),
+                          })}
+                        </div>
+                        {era5Staged && (
+                          <div
+                            data-testid="insar-era5-staged-path"
+                            title={era5Staged.saved_path}
+                            className="font-mono text-sp-success-text truncate"
+                          >
+                            {t("panels.hyp3.weatherEra5StagedPath", {
+                              path: era5Staged.relative_path,
+                            })}
+                          </div>
+                        )}
+                        <div className="text-xs text-sp-text-muted">{era5Plan.attribution}</div>
+                      </div>
+                    )}
+                  </div>
+                )}
                 {tropoMethod === "gacos" && (() => {
                   const baseDir = (
                     workspaceResult?.workspace_dir ||
@@ -4718,6 +5004,7 @@ export function InsarInversionTab({
                   onRequestPickTransectEndpoint={setPickingTransectEndpoint}
                   pinnedPoints={pinnedPixels}
                   onChangePinnedPoints={setPinnedPixels}
+                  weatherReport={weatherReport}
                 />
               }
               pinnedPoints={pinnedPixels}
@@ -4737,6 +5024,10 @@ export function InsarInversionTab({
               applyingCorrections={applyingCorrections}
               applyCorrectionsDisabled={hasBlockingRedline}
               checkingWeather={checkingWeather}
+              onCrosscheckGacosEra5={() => void handleCrosscheckGacosEra5()}
+              crosscheckingGacos={crosscheckingGacos}
+              gacosCrosscheckResult={gacosCrosscheckResult}
+              gacosCrosscheckError={gacosCrosscheckError}
               exportingFormat={exportingFormat}
               deramp={corrDeramp}
               troposphere={tropoMethod}

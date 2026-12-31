@@ -46,6 +46,7 @@ import { useDelayedFlag, useFullTurnSpin } from "@/hooks/useLoadingPrimitives";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import { setAccountVerificationFailed } from "@/lib/dataSourceCatalogLogic";
 import { ClmsEgmsCredentialCard } from "@/components/settings/ClmsEgmsCredentialCard";
+import { CdsApiKeyCredentialCard } from "@/components/settings/CdsApiKeyCredentialCard";
 
 function formatQuotaHours(hours: number): string {
   if (!Number.isFinite(hours)) return "0";
@@ -2563,6 +2564,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
         </div>
 
         <ClmsEgmsCredentialCard id="clms-egms-settings-card" className="mt-3" />
+        <CdsApiKeyCredentialCard id="cds-api-settings-card" className="mt-3" />
       </div>
 
       {/* Section 2: 免登录开放数据源（统一展示 MPC 与 13 个国际开放科学公共直连渠道，并附官网链接） */}
