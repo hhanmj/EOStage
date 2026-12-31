@@ -48,7 +48,8 @@ use insar_agent::geo_compute::{
     write_run_manifest, GeoComputeArtifact, GeoComputeHealthCheck, GeoComputeInput, GeoComputeLogs,
     GeoComputeOutput, GeoComputeScriptInfo, GeoComputeStatus, GeoComputeTerminationMeta,
     LineageEntry, LineageInput, LineageOutput, DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB,
-    DEFAULT_MAX_SCRATCH_BYTES, DEFAULT_MAX_SCRATCH_FILES, WORKER_LINEAGE_SIDECAR_FILENAME,
+    DEFAULT_MAX_SCRATCH_BYTES, DEFAULT_MAX_SCRATCH_FILES, MAX_WORKER_LINEAGE_SIDECAR_BYTES,
+    WORKER_LINEAGE_SIDECAR_FILENAME,
 };
 use insar_agent::lineage_fingerprint::fingerprint_artifact_cancellable;
 use insar_agent::local_files::{
@@ -60,8 +61,10 @@ use serde_json::{json, Value};
 
 const MAX_LOG_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_INSPECTED_ARTIFACTS: usize = 16;
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const POLL_INTERVAL: Duration = Duration::from_millis(40);
 const RASTER_INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DISCOVERED_SIDECARS: usize = 4;
+const MAX_SIDECAR_SCAN_DEPTH: usize = 6;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -897,8 +900,9 @@ fn select_python_env<'a>(
 }
 
 /// Resolves the host-owned read-only `runtime/geo_python` helper directory
-/// when present. Rejects symlinks and returns `None` cleanly if absent so
-/// minimal test environments continue to run without error.
+/// when present. Rejects symlinks on the parent `runtime` dir, the leaf
+/// `geo_python` dir, and immediate entries, and returns `None` cleanly if
+/// absent so minimal test environments continue to run without error.
 fn resolve_runtime_geo_python_dir(app_data_dir: &Path) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -911,15 +915,34 @@ fn resolve_runtime_geo_python_dir(app_data_dir: &Path) -> Option<PathBuf> {
         }
     }
     candidates.push(app_data_dir.join("runtime").join("geo_python"));
+    #[cfg(any(debug_assertions, test))]
     if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
         candidates.push(repo_root.join("runtime").join("geo_python"));
     }
 
     for cand in candidates {
+        let Some(runtime_parent) = cand.parent() else {
+            continue;
+        };
+        let Ok(parent_meta) = fs::symlink_metadata(runtime_parent) else {
+            continue;
+        };
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            continue;
+        }
         let Ok(meta) = fs::symlink_metadata(&cand) else {
             continue;
         };
         if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&cand) else {
+            continue;
+        };
+        let has_symlink_entry = entries.flatten().any(|entry| {
+            fs::symlink_metadata(entry.path()).is_ok_and(|m| m.file_type().is_symlink())
+        });
+        if has_symlink_entry {
             continue;
         }
         return Some(canonicalize_path_lossy(&cand));
@@ -937,28 +960,25 @@ struct ChildMemoryGuard {
 
 #[cfg(windows)]
 impl ChildMemoryGuard {
-    fn attach(child: &Child, max_bytes: u64) -> Option<Self> {
+    fn attach(child: &Child, _max_bytes: u64) -> Option<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
             SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
 
-        let limit_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        // Configure kill-on-close only (no JOB_OBJECT_LIMIT_PROCESS_MEMORY /
+        // JOB_OBJECT_LIMIT_JOB_MEMORY) so Windows does not reject VirtualAlloc
+        // upfront before PeakJobMemoryUsed crosses the watchdog threshold.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
                 return None;
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                | JOB_OBJECT_LIMIT_PROCESS_MEMORY
-                | JOB_OBJECT_LIMIT_JOB_MEMORY;
-            info.ProcessMemoryLimit = limit_usize;
-            info.JobMemoryLimit = limit_usize;
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             let set_ok = SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -995,6 +1015,13 @@ impl ChildMemoryGuard {
             Some(peak as u64)
         }
     }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            TerminateJobObject(self.job_handle, 137);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1016,33 +1043,8 @@ impl ChildMemoryGuard {
     fn query_peak_memory_bytes(&self) -> Option<u64> {
         None
     }
-}
 
-#[cfg(target_os = "linux")]
-fn apply_linux_rlimit_as(cmd: &mut Command, max_bytes: u64) {
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        cmd.pre_exec(move || {
-            let mut cur = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            if libc::getrlimit(libc::RLIMIT_AS, &mut cur) == 0 {
-                let target = max_bytes as libc::rlim_t;
-                let clamped = if cur.rlim_max != libc::RLIM_INFINITY {
-                    target.min(cur.rlim_max)
-                } else {
-                    target
-                };
-                let next = libc::rlimit {
-                    rlim_cur: clamped,
-                    rlim_max: clamped,
-                };
-                let _ = libc::setrlimit(libc::RLIMIT_AS, &next);
-            }
-            Ok(())
-        });
-    }
+    fn terminate(&self) {}
 }
 
 #[cfg(target_os = "macos")]
@@ -1070,9 +1072,8 @@ fn query_process_rss_bytes(child: &Child) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn query_process_rss_bytes(child: &Child) -> Option<u64> {
-    let status_path = format!("/proc/{}/status", child.id());
-    let text = fs::read_to_string(status_path).ok()?;
+fn read_proc_vm_rss_bytes(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
             let kb_str = rest.split_whitespace().next()?;
@@ -1081,6 +1082,43 @@ fn query_process_rss_bytes(child: &Child) -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn query_process_rss_bytes(child: &Child) -> Option<u64> {
+    use std::collections::HashSet;
+    let root_pid = child.id();
+    let mut visited = HashSet::new();
+    let mut stack = vec![(root_pid, 0usize)];
+    let mut total: u64 = 0;
+    let mut saw_any = false;
+    while let Some((pid, depth)) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        if let Some(rss) = read_proc_vm_rss_bytes(pid) {
+            total = total.saturating_add(rss);
+            saw_any = true;
+        }
+        if depth >= 16 {
+            continue;
+        }
+        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+            for task in tasks.flatten() {
+                let children_path = task.path().join("children");
+                if let Ok(text) = fs::read_to_string(children_path) {
+                    for tok in text.split_whitespace() {
+                        if let Ok(child_pid) = tok.parse::<u32>() {
+                            if !visited.contains(&child_pid) {
+                                stack.push((child_pid, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    saw_any.then_some(total)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -2192,10 +2230,11 @@ impl LocalHostTarget {
                 authorized_mount_paths.push(canonicalize_path_lossy(&ws_outputs));
             }
         }
+        let canon_ws = canonicalize_path_lossy(&self.workspace_policy.workspace_root);
         let working_dir_canon = canonicalize_path_lossy(&working_dir);
         let outputs_dir_canon = canonicalize_path_lossy(&outputs_dir);
         let runtime_geo_python_dir = resolve_runtime_geo_python_dir(&self.app_data_dir)
-            .filter(|dir| !dir.starts_with(&working_dir_canon));
+            .filter(|dir| !dir.starts_with(&canon_ws));
         if let Some(ref geo_py_dir) = runtime_geo_python_dir {
             authorized_mount_paths.push(geo_py_dir.clone());
         }
@@ -2287,8 +2326,6 @@ impl LocalHostTarget {
             cmd.process_group(0);
         }
         let max_memory_bytes = max_memory_mb.saturating_mul(1024 * 1024);
-        #[cfg(target_os = "linux")]
-        apply_linux_rlimit_as(&mut cmd, max_memory_bytes);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -2319,6 +2356,9 @@ impl LocalHostTarget {
                 peak_rss_bytes = peak_rss_bytes.max(rss);
                 if rss > max_memory_bytes {
                     memory_limit_exceeded = true;
+                    if let Some(ref guard) = memory_guard {
+                        guard.terminate();
+                    }
                     terminate_child_with_grace(&mut child, self.cancel_grace);
                     exit_code = 137;
                     break;
@@ -2353,9 +2393,7 @@ impl LocalHostTarget {
             peak_rss_bytes = peak_rss_bytes.max(rss);
         }
         #[cfg(windows)]
-        if !cancelled && !timed_out && peak_rss_bytes >= max_memory_bytes && exit_code != 0 {
-            memory_limit_exceeded = true;
-        }
+        drop(memory_guard);
         let observed_peak_rss = (peak_rss_bytes > 0).then_some(peak_rss_bytes);
         let termination_meta = if !cancelled && !timed_out {
             classify_memory_limit_exceeded(memory_limit_exceeded, max_memory_mb, observed_peak_rss)
@@ -2503,6 +2541,72 @@ impl Drop for EphemeralDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Discovers `.eostage_lineage_sidecar.json` files inside `working_dir`
+/// (skipping `.runs` and never recursing through symlinked directories).
+/// Includes symlink entries named `.eostage_lineage_sidecar.json` so callers
+/// can reject and unlink them safely.
+fn discover_run_sidecars(working_dir: &Path, outputs_dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![(working_dir.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == ".runs" {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if name == WORKER_LINEAGE_SIDECAR_FILENAME {
+                found.push(path);
+                continue;
+            }
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() && depth < MAX_SIDECAR_SCAN_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    let root_sidecar = outputs_dir.join(WORKER_LINEAGE_SIDECAR_FILENAME);
+    found.sort_by(|a, b| {
+        let a_root = a == &root_sidecar;
+        let b_root = b == &root_sidecar;
+        b_root.cmp(&a_root).then_with(|| a.cmp(b))
+    });
+    found
+}
+
+/// Removes any pre-existing `.eostage_lineage_sidecar.json` files from Zone-W
+/// using `symlink_metadata` + `fs::remove_file` only (never following symlinks).
+fn remove_stale_sidecars(working_dir: &Path, outputs_dir: &Path) {
+    for sc in discover_run_sidecars(working_dir, outputs_dir) {
+        if let Ok(meta) = fs::symlink_metadata(&sc) {
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&sc);
+            }
+        }
+    }
+}
+
+fn archive_sidecar_if_regular(sidecar_path: &Path, archive_dest: &Path) {
+    let Ok(meta) = fs::symlink_metadata(sidecar_path) else {
+        return;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() > MAX_WORKER_LINEAGE_SIDECAR_BYTES
+    {
+        return;
+    }
+    let _ = fs::copy(sidecar_path, archive_dest);
 }
 
 fn finalize_postflight_guard(
@@ -2822,6 +2926,8 @@ pub fn execute_geo_compute_request_with_stream(
     fs::create_dir_all(&run_dir).map_err(|e| format!("GEO_COMPUTE_RUN_DIR_FAILED: {e}"))?;
     let outputs_dir = workspace_policy.scratch_dir.join("outputs");
     fs::create_dir_all(&outputs_dir).map_err(|e| format!("GEO_COMPUTE_OUTPUTS_DIR_FAILED: {e}"))?;
+    // Remove any stale sidecar files from prior runs before spawning the worker.
+    remove_stale_sidecars(&workspace_policy.scratch_dir, &outputs_dir);
 
     let req = ComputeExecutionRequest {
         run_id: run_id.clone(),
@@ -2979,70 +3085,123 @@ pub fn execute_geo_compute_request_with_stream(
         })
         .collect();
 
-    // Host-side two-stage provenance merge: validate `.eostage_lineage_sidecar.json`
-    // inside Zone-W only, reject symlinks/traversal/oversized files, and ALWAYS
-    // enforce host-recomputed SHA-256 digests and sizes in `.eostage/lineage.jsonl`.
-    let sidecar_path = outputs_dir.join(WORKER_LINEAGE_SIDECAR_FILENAME);
-    let sidecar_manifest_json =
-        if !res.cancelled && !res.timed_out && fs::symlink_metadata(&sidecar_path).is_ok() {
+    // Host-side two-stage provenance merge: discover `.eostage_lineage_sidecar.json`
+    // across Zone-W (`scratch/` and `scratch/outputs/` subdirectories), archive into
+    // `scratch/.runs/<run_id>/`, unlink from Zone-W so subsequent runs never re-ingest
+    // stale sidecars, and ONLY merge verified host-rehashed outputs into
+    // `.eostage/lineage.jsonl` on clean zero exit.
+    let discovered_sidecars = discover_run_sidecars(&workspace_policy.scratch_dir, &outputs_dir);
+    let can_merge_into_lineage =
+        res.exit_code == 0 && !res.cancelled && !res.timed_out && termination_meta.is_none();
+    let sidecar_manifest_json = if !res.cancelled
+        && !res.timed_out
+        && !discovered_sidecars.is_empty()
+    {
+        let mut parsed_entries = Vec::new();
+        for (idx, sc_path) in discovered_sidecars
+            .iter()
+            .take(MAX_DISCOVERED_SIDECARS)
+            .enumerate()
+        {
+            let archive_name = if idx == 0 && discovered_sidecars.len() == 1 {
+                "worker_lineage_sidecar.json".to_owned()
+            } else {
+                format!("worker_lineage_sidecar_{idx}.json")
+            };
+            archive_sidecar_if_regular(sc_path, &run_dir.join(archive_name));
+            let zone_w_dir = if sc_path.starts_with(&outputs_dir) {
+                &outputs_dir
+            } else {
+                &workspace_policy.scratch_dir
+            };
             match parse_and_verify_worker_lineage_sidecar(
-                &sidecar_path,
-                &outputs_dir,
+                sc_path,
+                zone_w_dir,
                 &workspace_policy.workspace_root,
                 Some(cancel_flag),
             ) {
                 Ok(report) => {
-                    for vo in &report.verified_outputs {
-                        if let Some(existing) = lineage_outputs
-                            .iter_mut()
-                            .find(|lo| lo.rel_path == vo.rel_path)
-                        {
-                            existing.sha256 = vo.host_sha256.clone();
-                            existing.size_bytes = vo.size_bytes;
-                            if existing.crs.is_none() {
-                                existing.crs = vo.crs.clone();
+                    if can_merge_into_lineage {
+                        for vo in &report.verified_outputs {
+                            if let Some(existing) = lineage_outputs
+                                .iter_mut()
+                                .find(|lo| lo.rel_path == vo.rel_path)
+                            {
+                                existing.sha256 = vo.host_sha256.clone();
+                                existing.size_bytes = vo.size_bytes;
+                                if existing.crs.is_none() {
+                                    existing.crs = vo.crs.clone();
+                                }
+                                if existing.valid_fraction.is_none() {
+                                    existing.valid_fraction = vo.valid_fraction;
+                                }
+                            } else {
+                                lineage_outputs.push(LineageOutput {
+                                    rel_path: vo.rel_path.clone(),
+                                    sha256: vo.host_sha256.clone(),
+                                    size_bytes: vo.size_bytes,
+                                    fingerprint_strategy: Some(
+                                        insar_agent::lineage_fingerprint::FingerprintStrategy::Sha256Full,
+                                    ),
+                                    valid_fraction: vo.valid_fraction,
+                                    crs: vo.crs.clone(),
+                                });
                             }
-                            if existing.valid_fraction.is_none() {
-                                existing.valid_fraction = vo.valid_fraction;
-                            }
-                        } else {
-                            lineage_outputs.push(LineageOutput {
-                            rel_path: vo.rel_path.clone(),
-                            sha256: vo.host_sha256.clone(),
-                            size_bytes: vo.size_bytes,
-                            fingerprint_strategy: Some(
-                                insar_agent::lineage_fingerprint::FingerprintStrategy::Sha256Full,
-                            ),
-                            valid_fraction: vo.valid_fraction,
-                            crs: vo.crs.clone(),
-                        });
                         }
                     }
-                    json!({
+                    parsed_entries.push(json!({
                         "present": true,
                         "valid": true,
+                        "merged_into_lineage": can_merge_into_lineage,
                         "schema_version": report.schema_version,
+                        "generated_at_utc": report.generated_at_utc,
                         "skill_id": report.skill_id,
                         "skill_version": report.skill_version,
                         "seed": report.seed,
                         "parameters": report.parameters,
+                        "inputs": report.inputs,
+                        "runtime": report.runtime,
                         "qa_checks": report.qa_checks,
                         "units": report.units,
                         "warnings": report.warnings,
                         "verified_output_count": report.verified_outputs.len(),
                         "rejected_outputs": report.rejected_outputs,
                         "hash_mismatches": report.hash_mismatches,
-                    })
+                    }));
                 }
-                Err(err) => json!({
+                Err(err) => parsed_entries.push(json!({
                     "present": true,
                     "valid": false,
+                    "merged_into_lineage": false,
                     "error": err.to_string(),
-                }),
+                })),
             }
+        }
+        if parsed_entries.len() == 1 {
+            parsed_entries
+                .pop()
+                .unwrap_or_else(|| json!({ "present": false }))
         } else {
-            json!({ "present": false })
-        };
+            json!({
+                "present": true,
+                "valid": parsed_entries.iter().any(|e| e["valid"] == json!(true)),
+                "merged_into_lineage": can_merge_into_lineage,
+                "count": parsed_entries.len(),
+                "truncated": discovered_sidecars.len() > MAX_DISCOVERED_SIDECARS,
+                "sidecars": parsed_entries,
+            })
+        }
+    } else {
+        json!({ "present": false })
+    };
+    // Always unlink discovered sidecars from Zone-W so subsequent runs never re-ingest them.
+    for sc_path in &discovered_sidecars {
+        if let Ok(meta) = fs::symlink_metadata(sc_path) {
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                let _ = fs::remove_file(sc_path);
+            }
+        }
+    }
 
     let lineage_entry = LineageEntry {
         schema_version: 1,
@@ -4732,10 +4891,29 @@ print(json.dumps({
         .unwrap();
         #[cfg(unix)]
         {
+            // Symlinked `runtime/` parent directory must be rejected.
+            let real_runtime = root.join("real_runtime");
+            fs::create_dir_all(real_runtime.join("geo_python")).unwrap();
+            std::os::unix::fs::symlink(&real_runtime, app_data.join("runtime")).unwrap();
+            assert_eq!(resolve_runtime_geo_python_dir(&app_data), None);
+            fs::remove_file(app_data.join("runtime")).unwrap();
+
+            // Symlinked `runtime/geo_python` leaf directory must be rejected.
             fs::create_dir_all(app_data.join("runtime")).unwrap();
             std::os::unix::fs::symlink(&real_geo_py, app_data.join("runtime/geo_python")).unwrap();
             assert_eq!(resolve_runtime_geo_python_dir(&app_data), None);
             fs::remove_file(app_data.join("runtime/geo_python")).unwrap();
+
+            // Symlinked `.py` entry inside `runtime/geo_python` must be rejected.
+            let entry_sym_dir = app_data.join("runtime/geo_python");
+            fs::create_dir_all(&entry_sym_dir).unwrap();
+            std::os::unix::fs::symlink(
+                real_geo_py.join("_eostage_common_probe.py"),
+                entry_sym_dir.join("_eostage_common_probe.py"),
+            )
+            .unwrap();
+            assert_eq!(resolve_runtime_geo_python_dir(&app_data), None);
+            fs::remove_dir_all(&entry_sym_dir).unwrap();
         }
 
         // Real directory is resolved and injected read-only even under `python -I -s`.
@@ -4953,6 +5131,192 @@ with open(os.path.join(out_dir, ".eostage_lineage_sidecar.json"), "w", encoding=
                 .len(),
             1
         );
+        // Sidecar was archived into .runs/<run_id>/ and unlinked from Zone-W.
+        assert!(policy
+            .scratch_dir
+            .join(".runs")
+            .join(&out_sc.run_id)
+            .join("worker_lineage_sidecar.json")
+            .is_file());
+        assert!(!policy
+            .scratch_dir
+            .join("outputs")
+            .join(WORKER_LINEAGE_SIDECAR_FILENAME)
+            .exists());
+
+        // 3. Sequential plain run AFTER sidecar run must NOT re-ingest stale provenance.
+        let out_after = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-sidecar".into(),
+                script_rel_path: "scripts/after.py".into(),
+                script_content: Some("print('clean-after')\n".into()),
+                timeout_sec: 30,
+                auto_inspect: false,
+                ..Default::default()
+            },
+            Some("sess-sc"),
+            &cancel,
+        )
+        .expect("post-sidecar run succeeds");
+        assert_eq!(out_after.status, GeoComputeStatus::Succeeded);
+        let after_manifest: Value = serde_json::from_str(
+            &fs::read_to_string(
+                policy
+                    .scratch_dir
+                    .join(".runs")
+                    .join(&out_after.run_id)
+                    .join("run_manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            after_manifest["worker_lineage_sidecar"]["present"],
+            json!(false)
+        );
+        let after_lineage_text = fs::read_to_string(&policy.lineage_log).unwrap();
+        let after_entry: LineageEntry =
+            serde_json::from_str(after_lineage_text.lines().last().unwrap()).unwrap();
+        assert!(after_entry.outputs.is_empty());
+
+        // 4. Failing run emitting a sidecar must NOT merge outputs into lineage.jsonl,
+        //    and must still unlink the sidecar from Zone-W.
+        let fail_sc_script = r#"import json, os, sys
+out_dir = os.environ["EOSTAGE_OUTPUTS_DIR"]
+sc = {
+    "schema_version": "eostage.worker-lineage-sidecar.v1",
+    "skill_id": "geodetector-opgd",
+    "outputs": [{"rel_path": "opgd_results.json", "role": "results"}]
+}
+with open(os.path.join(out_dir, ".eostage_lineage_sidecar.json"), "w", encoding="utf-8") as fh:
+    json.dump(sc, fh)
+sys.exit(1)
+"#;
+        let out_fail = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-sidecar".into(),
+                script_rel_path: "scripts/fail_sc.py".into(),
+                script_content: Some(fail_sc_script.into()),
+                timeout_sec: 30,
+                auto_inspect: false,
+                ..Default::default()
+            },
+            Some("sess-sc"),
+            &cancel,
+        )
+        .expect("fail sidecar run returns output");
+        assert_eq!(out_fail.status, GeoComputeStatus::Failed);
+        let fail_manifest: Value = serde_json::from_str(
+            &fs::read_to_string(
+                policy
+                    .scratch_dir
+                    .join(".runs")
+                    .join(&out_fail.run_id)
+                    .join("run_manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fail_manifest["worker_lineage_sidecar"]["merged_into_lineage"],
+            json!(false)
+        );
+        assert!(!policy
+            .scratch_dir
+            .join("outputs")
+            .join(WORKER_LINEAGE_SIDECAR_FILENAME)
+            .exists());
+        let fail_lineage_text = fs::read_to_string(&policy.lineage_log).unwrap();
+        let fail_entry: LineageEntry =
+            serde_json::from_str(fail_lineage_text.lines().last().unwrap()).unwrap();
+        assert!(fail_entry.outputs.is_empty());
+
+        // 5. Subdirectory `--out-dir` sidecar with S2 parity fields (`generated_at_utc`,
+        //    negative `seed`, `inputs`, `runtime`, output `stats`) is discovered & merged.
+        let sub_sc_script = r#"import hashlib, json, os
+sub_dir = os.path.join(os.environ["EOSTAGE_OUTPUTS_DIR"], "opgd_run")
+os.makedirs(sub_dir, exist_ok=True)
+data = b'{"q":0.81}'
+p = os.path.join(sub_dir, "sub_results.json")
+with open(p, "wb") as fh:
+    fh.write(data)
+h = hashlib.sha256(data).hexdigest()
+sc = {
+    "schema_version": "eostage.worker-lineage-sidecar.v1",
+    "generated_at_utc": "2026-12-31T01:02:03Z",
+    "skill_id": "geodetector-opgd",
+    "skill_version": "0.2.0",
+    "seed": -7,
+    "parameters": {"method": "geometric"},
+    "inputs": [{"rel_path": "raw/input.tif", "crs": "EPSG:32650"}],
+    "outputs": [{"rel_path": "sub_results.json", "role": "results", "sha256": h, "stats": {"min": 0.0, "max": 1.0}}],
+    "qa_checks": [{"rule_id": "PHY-CRS-001", "status": "passed", "detail": "ok"}],
+    "runtime": {"python": "3.11.9", "platform": "Darwin"}
+}
+with open(os.path.join(sub_dir, ".eostage_lineage_sidecar.json"), "w", encoding="utf-8") as fh:
+    json.dump(sc, fh)
+"#;
+        let out_sub = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-sidecar".into(),
+                script_rel_path: "scripts/sub_sc.py".into(),
+                script_content: Some(sub_sc_script.into()),
+                timeout_sec: 30,
+                auto_inspect: false,
+                ..Default::default()
+            },
+            Some("sess-sc"),
+            &cancel,
+        )
+        .expect("subdir sidecar run succeeds");
+        assert_eq!(
+            out_sub.status,
+            GeoComputeStatus::Succeeded,
+            "stderr={}",
+            out_sub.logs.stderr
+        );
+        let sub_manifest: Value = serde_json::from_str(
+            &fs::read_to_string(
+                policy
+                    .scratch_dir
+                    .join(".runs")
+                    .join(&out_sub.run_id)
+                    .join("run_manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sub_manifest["worker_lineage_sidecar"]["generated_at_utc"],
+            json!("2026-12-31T01:02:03Z")
+        );
+        assert_eq!(sub_manifest["worker_lineage_sidecar"]["seed"], json!(-7));
+        assert_eq!(
+            sub_manifest["worker_lineage_sidecar"]["inputs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            sub_manifest["worker_lineage_sidecar"]["runtime"]["python"],
+            json!("3.11.9")
+        );
+        assert!(!policy
+            .scratch_dir
+            .join("outputs/opgd_run")
+            .join(WORKER_LINEAGE_SIDECAR_FILENAME)
+            .exists());
+        assert_eq!(verify_lineage_chain(&policy.lineage_log).unwrap(), 5);
 
         let _ = fs::remove_dir_all(&root);
     }

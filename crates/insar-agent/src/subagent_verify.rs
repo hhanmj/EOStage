@@ -1450,6 +1450,8 @@ pub struct VerifierReadonlyComputeRequest {
     pub timeout_sec: u64,
     pub readonly_verify: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
 }
 
@@ -1468,7 +1470,7 @@ impl VerifierReadonlyComputeRequest {
             auto_inspect: false,
             allow_constant_mask: false,
             readonly_verify: true,
-            max_memory_mb: None,
+            max_memory_mb: self.max_memory_mb,
             target: self.target.or_else(|| Some("local".to_owned())),
         }
     }
@@ -2878,6 +2880,63 @@ mod tests {
             validate_geo_compute_input(&host_input).expect("host input must validate"),
             "scripts/verify_coh.py"
         );
+
+        // Valid max_memory_mb is accepted and forwarded into host GeoComputeInput.
+        let valid_with_mem = json!({
+            "workspace_id": "ws_1",
+            "script_rel_path": "scripts/verify_coh.py",
+            "readonly_verify": true,
+            "max_memory_mb": 2048,
+            "target": "local"
+        });
+        assert_eq!(
+            SubagentToolPolicy::authorize_tool_call(
+                SubagentRole::Verifier,
+                1,
+                6,
+                "geo_compute",
+                &valid_with_mem,
+                None,
+                false
+            ),
+            ToolAuthorizationDecision::Allow
+        );
+        let parsed_mem = VerifierReadonlyComputeRequest::parse_and_validate(&valid_with_mem)
+            .expect("valid max_memory_mb must pass verifier validation");
+        assert_eq!(parsed_mem.max_memory_mb, Some(2048));
+        assert_eq!(
+            parsed_mem.into_geo_compute_input().max_memory_mb,
+            Some(2048)
+        );
+
+        // Out-of-bounds max_memory_mb must be rejected fail-closed.
+        for bad_mem in [0u64, 64, 32_768] {
+            let bad_payload = json!({
+                "workspace_id": "ws_1",
+                "script_rel_path": "scripts/verify_coh.py",
+                "readonly_verify": true,
+                "max_memory_mb": bad_mem,
+                "target": "local"
+            });
+            assert!(
+                matches!(
+                    SubagentToolPolicy::authorize_tool_call(
+                        SubagentRole::Verifier,
+                        1,
+                        6,
+                        "geo_compute",
+                        &bad_payload,
+                        None,
+                        false
+                    ),
+                    ToolAuthorizationDecision::Deny {
+                        reason: ToolDenialReason::WriteOrRemoteComputeForbidden,
+                        ..
+                    }
+                ),
+                "expected out-of-bounds max_memory_mb={bad_mem} to be denied"
+            );
+        }
 
         // Web-tainted turn MUST deny headless geo_compute with TaintedComputeRequiresApproval!
         assert!(matches!(
