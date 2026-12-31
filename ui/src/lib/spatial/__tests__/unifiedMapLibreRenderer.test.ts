@@ -1,0 +1,698 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { createUnifiedMapLayerStore } from "../../mapLayers/unifiedMapLayerStore.ts";
+import {
+  ANCHOR_AOI_TOP,
+  ANCHOR_BASEMAP,
+  ANCHOR_CATALOG_FOOTPRINTS,
+  ANCHOR_DECK_TOP,
+  ANCHOR_ORDER_BOTTOM_UP,
+  ANCHOR_PLACE_LABELS,
+  ANCHOR_RASTER_BOTTOM,
+  ANCHOR_RASTER_TOP,
+  ANCHOR_SWIPE_CLIP,
+  ANCHOR_VECTOR_TOP,
+  assertAnchorOrder,
+  ensureMapLayerAnchors,
+  MAP_LAYER_ANCHOR_IDS,
+} from "../mapLayerAnchors.ts";
+import { DeckOverlayBridge, type DeckOverlayDescriptor } from "../deckOverlayBridge.ts";
+import {
+  computeUnifiedBaseLayerId,
+  computeUnifiedSourceId,
+  ensureUnifiedAoiOnTop,
+  UnifiedMapLibreRenderer,
+  type UnifiedMapLibreTarget,
+  type UnifiedRasterStyleMeta,
+  type UnifiedSwipeRouting,
+} from "../unifiedMapLibreRenderer.ts";
+
+class MockMapLibre implements UnifiedMapLibreTarget {
+  sources = new Map<string, Record<string, unknown>>();
+  layers: Array<{ id: string; spec: Record<string, unknown> }> = [];
+  addSourceCalls: string[] = [];
+  addLayerCalls: string[] = [];
+  removeSourceCalls: string[] = [];
+  removeLayerCalls: string[] = [];
+  moveCalls: Array<{ id: string; beforeId?: string }> = [];
+  projectionCalls: Array<{ type: "mercator" | "globe" }> = [];
+  terrainCalls: Array<{ source: string; exaggeration: number } | null> = [];
+  repaintCount = 0;
+
+  getStyle(): { layers: Array<{ id: string; type?: string }> } {
+    return {
+      layers: this.layers.map((entry) => ({
+        id: entry.id,
+        type: String(entry.spec.type ?? "background"),
+      })),
+    };
+  }
+
+  layerIndex(id: string): number {
+    return this.layers.findIndex((entry) => entry.id === id);
+  }
+
+  layerSpec(id: string): Record<string, unknown> | undefined {
+    return this.layers.find((entry) => entry.id === id)?.spec;
+  }
+
+  paintProp(id: string, prop: string): unknown {
+    const paint = this.layerSpec(id)?.paint as Record<string, unknown> | undefined;
+    return paint?.[prop];
+  }
+
+  getSource(id: string): unknown {
+    return this.sources.get(id);
+  }
+
+  addSource(id: string, source: Record<string, unknown>): void {
+    if (this.sources.has(id)) {
+      throw new Error(`Duplicate source ID: ${id}`);
+    }
+    this.addSourceCalls.push(id);
+    const stored: Record<string, unknown> = {
+      ...source,
+      setData: (nextData: unknown) => {
+        stored.data = nextData;
+      },
+      setCoordinates: (coords: unknown) => {
+        stored.coordinates = coords;
+      },
+      updateImage: (update: Record<string, unknown>) => {
+        stored.lastImageUpdate = update;
+      },
+    };
+    this.sources.set(id, stored);
+  }
+
+  removeSource(id: string): void {
+    this.removeSourceCalls.push(id);
+    this.sources.delete(id);
+  }
+
+  getLayer(id: string): unknown {
+    return this.layers.find((entry) => entry.id === id)?.spec;
+  }
+
+  addLayer(layer: Record<string, unknown>, beforeId?: string): void {
+    const id = String(layer.id);
+    if (this.layers.some((entry) => entry.id === id)) {
+      throw new Error(`Duplicate layer ID: ${id}`);
+    }
+    this.addLayerCalls.push(id);
+    const entry = { id, spec: structuredClone(layer) };
+    if (beforeId) {
+      const idx = this.layers.findIndex((l) => l.id === beforeId);
+      if (idx >= 0) {
+        this.layers.splice(idx, 0, entry);
+        return;
+      }
+    }
+    this.layers.push(entry);
+  }
+
+  removeLayer(id: string): void {
+    this.removeLayerCalls.push(id);
+    const idx = this.layers.findIndex((entry) => entry.id === id);
+    if (idx >= 0) this.layers.splice(idx, 1);
+  }
+
+  moveLayer(id: string, beforeId?: string): void {
+    this.moveCalls.push({ id, beforeId });
+    const idx = this.layers.findIndex((entry) => entry.id === id);
+    if (idx < 0) return;
+    const [entry] = this.layers.splice(idx, 1);
+    if (beforeId) {
+      const targetIdx = this.layers.findIndex((l) => l.id === beforeId);
+      if (targetIdx >= 0) {
+        this.layers.splice(targetIdx, 0, entry);
+        return;
+      }
+    }
+    this.layers.push(entry);
+  }
+
+  setPaintProperty(layerId: string, name: string, value: unknown): void {
+    const entry = this.layers.find((l) => l.id === layerId);
+    if (!entry) return;
+    const paint = { ...((entry.spec.paint ?? {}) as Record<string, unknown>), [name]: value };
+    entry.spec.paint = paint;
+  }
+
+  setLayoutProperty(layerId: string, name: string, value: unknown): void {
+    const entry = this.layers.find((l) => l.id === layerId);
+    if (!entry) return;
+    const layout = { ...((entry.spec.layout ?? {}) as Record<string, unknown>), [name]: value };
+    entry.spec.layout = layout;
+  }
+
+  setProjection(projection: { type: "mercator" | "globe" }): void {
+    this.projectionCalls.push(projection);
+  }
+
+  setTerrain(terrain: { source: string; exaggeration: number } | null): void {
+    this.terrainCalls.push(terrain);
+  }
+
+  triggerRepaint(): void {
+    this.repaintCount += 1;
+  }
+
+  resetCounters(): void {
+    this.addSourceCalls = [];
+    this.addLayerCalls = [];
+    this.removeSourceCalls = [];
+    this.removeLayerCalls = [];
+    this.moveCalls = [];
+  }
+
+  simulateStyleReload(): void {
+    this.sources.clear();
+    this.layers = [];
+    this.resetCounters();
+  }
+}
+
+describe("mapLayerAnchors 9-anchor contract", () => {
+  it("exports ANCHOR_ORDER_BOTTOM_UP matching all 9 canonical anchors", () => {
+    assert.equal(ANCHOR_ORDER_BOTTOM_UP.length, 9);
+    assert.deepEqual(ANCHOR_ORDER_BOTTOM_UP, [
+      ANCHOR_BASEMAP,
+      ANCHOR_RASTER_BOTTOM,
+      ANCHOR_RASTER_TOP,
+      ANCHOR_SWIPE_CLIP,
+      ANCHOR_PLACE_LABELS,
+      ANCHOR_CATALOG_FOOTPRINTS,
+      ANCHOR_VECTOR_TOP,
+      ANCHOR_DECK_TOP,
+      ANCHOR_AOI_TOP,
+    ]);
+    assert.equal(ANCHOR_ORDER_BOTTOM_UP, MAP_LAYER_ANCHOR_IDS);
+  });
+
+  it("assertAnchorOrder validates complete ordered stack and throws on missing or inverted anchors", () => {
+    const map = new MockMapLibre();
+    assert.throws(() => assertAnchorOrder(map), /Missing MapLibre anchor layer/);
+
+    ensureMapLayerAnchors(map);
+    assert.doesNotThrow(() => assertAnchorOrder(map));
+
+    // Invert two anchors and ensure assertion catches it.
+    map.moveLayer(ANCHOR_AOI_TOP, ANCHOR_BASEMAP);
+    assert.throws(() => assertAnchorOrder(map), /anchor order violation/i);
+  });
+});
+
+describe("DeckOverlayBridge unified compatibility", () => {
+  it("reconciles UnifiedMapLayer deck_overlay entries strictly at eostage-anchor-deck-top", () => {
+    const received: DeckOverlayDescriptor[][] = [];
+    const bridge = new DeckOverlayBridge({
+      setLayers: (layers) => received.push(layers),
+    });
+
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "insar-ps-1",
+      origin: "insar_product",
+      renderKind: "deck_overlay",
+      title: "PS Points",
+      style: { visible: true, opacity: 0.75 },
+      payload: {
+        renderKind: "deck_overlay",
+        deckLayerId: "deck-ps-1",
+        deckLayerType: "ScatterplotLayer",
+        deckProps: { data: [1, 2, 3], radiusMinPixels: 2 },
+      },
+    });
+    const layer = store.getWorkspaceSnapshot("manual").layersById["insar-ps-1"]!;
+    const out = bridge.reconcileUnified([layer]);
+
+    assert.equal(out.length, 1);
+    assert.equal(out[0]!.beforeId, ANCHOR_DECK_TOP);
+    assert.equal(out[0]!.deckLayerId, "deck-ps-1");
+    assert.equal(out[0]!.opacity, 0.75);
+    assert.equal(out[0]!.props.beforeId, ANCHOR_DECK_TOP);
+    assert.equal(received.length, 1);
+  });
+});
+
+describe("UnifiedMapLibreRenderer", () => {
+  it("orders all 8 LayerOrigin / LayerRenderKind types strictly bottom-to-top across all 9 anchors", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    const deckCaptured: DeckOverlayDescriptor[][] = [];
+
+    store.upsertLayer("manual", {
+      id: "base-xyz",
+      origin: "xyz_basemap",
+      renderKind: "xyz_tile",
+      title: "Satellite Base",
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://tiles.example.com/base/{z}/{x}/{y}.png",
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "terrain-aws",
+      origin: "xyz_basemap",
+      renderKind: "terrain_dem",
+      title: "Terrain DEM",
+      payload: {
+        renderKind: "terrain_dem",
+        demUrlTemplate: "https://tiles.example.com/dem/{z}/{x}/{y}.png",
+        encoding: "terrarium",
+        exaggeration: 1.5,
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "mdow-relief",
+      origin: "xyz_basemap",
+      renderKind: "hillshade_mdow",
+      title: "MDOW Hillshade",
+      payload: {
+        renderKind: "hillshade_mdow",
+        imageUrl: "https://tiles.example.com/mdow.png",
+        bounds: [10, 20, 12, 22],
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "insar-velocity",
+      origin: "insar_product",
+      renderKind: "cog_image",
+      title: "LOS Velocity",
+      style: {
+        opacity: 0.85,
+        colormapId: "vik",
+        stretchMode: "symmetric_zero",
+        stretchVmin: -30,
+        stretchVmax: 30,
+      },
+      payload: {
+        renderKind: "cog_image",
+        imageUrl: "https://tiles.example.com/vel.png",
+        bounds: [10, 20, 12, 22],
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "local-geotiff",
+      origin: "local_file",
+      renderKind: "xyz_tile",
+      title: "Local Ortho",
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://tiles.example.com/local/{z}/{x}/{y}.png",
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "place-labels",
+      origin: "xyz_basemap",
+      renderKind: "xyz_tile",
+      title: "Reference Labels",
+      zSlot: ANCHOR_PLACE_LABELS,
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://tiles.example.com/labels/{z}/{x}/{y}.png",
+        isPlaceLabels: true,
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "scene-fp-1",
+      origin: "search_footprint",
+      renderKind: "geojson_vector",
+      title: "Scene Bounds",
+      payload: {
+        renderKind: "geojson_vector",
+        data: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              geometry: {
+                type: "Polygon",
+                coordinates: [[[10, 20], [11, 20], [11, 21], [10, 21], [10, 20]]],
+              },
+              properties: { sceneId: "s1" },
+            },
+          ],
+        },
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "local-vec",
+      origin: "local_file",
+      renderKind: "geojson_vector",
+      title: "Faults",
+      payload: {
+        renderKind: "geojson_vector",
+        data: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              geometry: { type: "LineString", coordinates: [[10, 20], [11, 21]] },
+              properties: { name: "f1" },
+            },
+          ],
+        },
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "open-pmtiles",
+      origin: "open_science",
+      renderKind: "pmtiles_vector",
+      title: "Transport Network",
+      payload: {
+        renderKind: "pmtiles_vector",
+        pmtilesUrl: "pmtiles://https://tiles.example.com/roads.pmtiles",
+        sourceLayer: "roads",
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "insar-ps-deck",
+      origin: "insar_product",
+      renderKind: "deck_overlay",
+      title: "PS Scatter",
+      payload: {
+        renderKind: "deck_overlay",
+        deckLayerId: "ps-scatter-deck",
+        deckLayerType: "ScatterplotLayer",
+        deckProps: { data: [] },
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "primary-aoi",
+      origin: "aoi_boundary",
+      renderKind: "aoi_outline",
+      title: "Study Area",
+      style: { fillOpacity: 0.85, strokeWidth: 3 },
+      payload: {
+        renderKind: "aoi_outline",
+        bbox: [10, 20, 12, 22],
+      },
+    });
+
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer({
+      deckSink: { setLayers: (layers) => deckCaptured.push(layers) },
+    });
+
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"), { projection: "globe" });
+    assertAnchorOrder(map);
+
+    const baseId = (id: string) => computeUnifiedBaseLayerId(id);
+    const idx = (id: string) => map.layerIndex(id);
+
+    // Basemap < anchor-basemap < MDOW < anchor-raster-bottom < rasters < anchor-raster-top
+    // < anchor-swipe-clip < labels < anchor-place-labels < footprints < anchor-catalog-footprints
+    // < vector_top < anchor-vector-top < anchor-deck-top < AOI (fill < casing < outline) < anchor-aoi-top
+    assert.ok(idx(baseId("base-xyz")) < idx(ANCHOR_BASEMAP));
+    assert.ok(idx(ANCHOR_BASEMAP) < idx(baseId("mdow-relief")));
+    assert.ok(idx(baseId("mdow-relief")) < idx(ANCHOR_RASTER_BOTTOM));
+    assert.ok(idx(ANCHOR_RASTER_BOTTOM) < idx(baseId("insar-velocity")));
+    assert.ok(idx(baseId("insar-velocity")) < idx(baseId("local-geotiff")));
+    assert.ok(idx(baseId("local-geotiff")) < idx(ANCHOR_RASTER_TOP));
+    assert.ok(idx(ANCHOR_RASTER_TOP) < idx(ANCHOR_SWIPE_CLIP));
+    assert.ok(idx(ANCHOR_SWIPE_CLIP) < idx(baseId("place-labels")));
+    assert.ok(idx(baseId("place-labels")) < idx(ANCHOR_PLACE_LABELS));
+    assert.ok(idx(ANCHOR_PLACE_LABELS) < idx(`${baseId("scene-fp-1")}-line`));
+    assert.ok(idx(`${baseId("scene-fp-1")}-line`) < idx(ANCHOR_CATALOG_FOOTPRINTS));
+    assert.ok(idx(ANCHOR_CATALOG_FOOTPRINTS) < idx(`${baseId("local-vec")}-line`));
+    assert.ok(idx(`${baseId("local-vec")}-line`) < idx(`${baseId("open-pmtiles")}-line`));
+    assert.ok(idx(`${baseId("open-pmtiles")}-line`) < idx(ANCHOR_VECTOR_TOP));
+    assert.ok(idx(ANCHOR_VECTOR_TOP) < idx(ANCHOR_DECK_TOP));
+    assert.ok(idx(ANCHOR_DECK_TOP) < idx(`${baseId("primary-aoi")}-aoi-fill`));
+    assert.ok(idx(`${baseId("primary-aoi")}-aoi-fill`) < idx(`${baseId("primary-aoi")}-aoi-casing`));
+    assert.ok(idx(`${baseId("primary-aoi")}-aoi-casing`) < idx(`${baseId("primary-aoi")}-aoi-outline`));
+    assert.ok(idx(`${baseId("primary-aoi")}-aoi-outline`) < idx(ANCHOR_AOI_TOP));
+
+    // Hollow AOI invariance: fill-opacity MUST stay 0 despite caller requesting 0.85!
+    assert.equal(map.paintProp(`${baseId("primary-aoi")}-aoi-fill`, "fill-opacity"), 0);
+    // Search footprint defaults to hollow fill-opacity 0.
+    assert.equal(map.paintProp(`${baseId("scene-fp-1")}-fill`, "fill-opacity"), 0);
+
+    // Deck overlay isolated on DeckOverlayBridge (zero native MapLibre source/layer collision).
+    assert.equal(deckCaptured.at(-1)?.length, 1);
+    assert.equal(deckCaptured.at(-1)?.[0]?.beforeId, ANCHOR_DECK_TOP);
+    assert.equal(map.getSource(computeUnifiedSourceId("insar-ps-deck")), undefined);
+
+    // 3D terrain active on globe projection.
+    assert.deepEqual(map.terrainCalls.at(-1), {
+      source: computeUnifiedSourceId("terrain-aws"),
+      exaggeration: 1.5,
+    });
+
+    // Crameri metadata captured.
+    const velMeta = renderer.getActiveRasterStyleMeta("insar-velocity");
+    assert.equal(velMeta?.crameriMeta?.base, "vik");
+    assert.equal(velMeta?.stretchVmin, -30);
+    assert.equal(velMeta?.stretchVmax, 30);
+
+    // Corrupt AOI fill-opacity and move AOI beneath basemap, then verify ensureUnifiedAoiOnTop repairs it.
+    map.setPaintProperty(`${baseId("primary-aoi")}-aoi-fill`, "fill-opacity", 0.9);
+    map.moveLayer(`${baseId("primary-aoi")}-aoi-outline`, ANCHOR_BASEMAP);
+    ensureUnifiedAoiOnTop(map);
+    assert.equal(map.paintProp(`${baseId("primary-aoi")}-aoi-fill`, "fill-opacity"), 0);
+    assert.ok(idx(ANCHOR_DECK_TOP) < idx(`${baseId("primary-aoi")}-aoi-outline`));
+    assert.ok(idx(`${baseId("primary-aoi")}-aoi-outline`) < idx(ANCHOR_AOI_TOP));
+  });
+
+  it("handles 2D <-> 3D projection toggles and style.load re-hydration via forceFullSync", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "dem-1",
+      origin: "xyz_basemap",
+      renderKind: "terrain_dem",
+      title: "DEM",
+      payload: {
+        renderKind: "terrain_dem",
+        demUrlTemplate: "https://tiles.example.com/dem/{z}/{x}/{y}.png",
+        exaggeration: 1.3,
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "aoi-1",
+      origin: "aoi_boundary",
+      renderKind: "aoi_outline",
+      title: "AOI",
+      payload: {
+        renderKind: "aoi_outline",
+        bbox: [100, 30, 102, 32],
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "cog-1",
+      origin: "gee_cloud",
+      renderKind: "cog_image",
+      title: "COG",
+      payload: {
+        renderKind: "cog_image",
+        imageUrl: "https://tiles.example.com/cog.png",
+        bounds: [100, 30, 102, 32],
+      },
+    });
+
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer({ initialProjection: "mercator" });
+    const snapshot = store.getWorkspaceSnapshot("manual");
+
+    renderer.reconcile(map, snapshot, { projection: "mercator", applyProjection: true });
+    assert.equal(map.terrainCalls.length, 0);
+
+    // Switch 2D -> 3D globe
+    renderer.reconcile(map, snapshot, { projection: "globe", applyProjection: true });
+    assert.deepEqual(map.projectionCalls.at(-1), { type: "globe" });
+    assert.deepEqual(map.terrainCalls.at(-1), {
+      source: computeUnifiedSourceId("dem-1"),
+      exaggeration: 1.3,
+    });
+    assertAnchorOrder(map);
+
+    // Simulate basemap style reload wiping MapLibre sources/layers
+    map.simulateStyleReload();
+    renderer.onBeforeStyleReload();
+    renderer.reconcile(map, snapshot, { forceFullSync: true, projection: "globe" });
+    assertAnchorOrder(map);
+    assert.ok(map.getLayer(computeUnifiedBaseLayerId("cog-1")));
+    assert.ok(map.getLayer(`${computeUnifiedBaseLayerId("aoi-1")}-aoi-outline`));
+    assert.equal(map.paintProp(`${computeUnifiedBaseLayerId("aoi-1")}-aoi-fill`, "fill-opacity"), 0);
+
+    // Switch 3D -> 2D mercator releases terrain cleanly
+    renderer.reconcile(map, snapshot, { projection: "mercator", applyProjection: true });
+    assert.deepEqual(map.projectionCalls.at(-1), { type: "mercator" });
+    assert.equal(map.terrainCalls.at(-1), null);
+  });
+
+  it("routes active swipe right-side layer strictly between raster-top and swipe-clip", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "left-local",
+      origin: "local_file",
+      renderKind: "xyz_tile",
+      title: "Local Left",
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://tiles.example.com/left/{z}/{x}/{y}.png",
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "right-gee",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "GEE Right",
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://tiles.example.com/right/{z}/{x}/{y}.png",
+      },
+    });
+
+    const swipeEvents: Array<{ kind: "sync"; routing: UnifiedSwipeRouting } | { kind: "clear" }> = [];
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer({
+      swipeSink: {
+        sync: (routing) => swipeEvents.push({ kind: "sync", routing }),
+        clear: () => swipeEvents.push({ kind: "clear" }),
+      },
+    });
+
+    // Without swipe, both stay under raster-top
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    assert.ok(map.layerIndex(computeUnifiedBaseLayerId("right-gee")) < map.layerIndex(ANCHOR_RASTER_TOP));
+    assert.equal(swipeEvents.at(-1)?.kind, "clear");
+
+    // Enable swipe across origins
+    store.setSwipeState("manual", {
+      active: true,
+      leftLayerId: "left-local",
+      rightLayerId: "right-gee",
+      splitRatio: 0.42,
+    });
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    const rightIdx = map.layerIndex(computeUnifiedBaseLayerId("right-gee"));
+    assert.ok(rightIdx > map.layerIndex(ANCHOR_RASTER_TOP));
+    assert.ok(rightIdx < map.layerIndex(ANCHOR_SWIPE_CLIP));
+    const lastSwipe = swipeEvents.at(-1);
+    assert.equal(lastSwipe?.kind, "sync");
+    if (lastSwipe?.kind === "sync") {
+      assert.equal(lastSwipe.routing.rightLayerId, "right-gee");
+      assert.equal(lastSwipe.routing.splitRatio, 0.42);
+    }
+
+    // Disable swipe restores right layer beneath raster-top
+    store.setSwipeState("manual", { active: false });
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    assert.ok(map.layerIndex(computeUnifiedBaseLayerId("right-gee")) < map.layerIndex(ANCHOR_RASTER_TOP));
+    assert.equal(swipeEvents.at(-1)?.kind, "clear");
+  });
+
+  it("is idempotent, prevents Unicode ID collisions, updates Crameri metadata smoothly, and cleans up on removal & workspace switch", async () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    const styleChanges: UnifiedRasterStyleMeta[] = [];
+    let compositeCalls = 0;
+
+    store.upsertLayer("manual", {
+      id: "图层:α",
+      origin: "local_file",
+      renderKind: "xyz_tile",
+      title: "Alpha",
+      style: { colormapId: "batlow" },
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://tiles.example.com/a/{z}/{x}/{y}.png",
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "图层:β",
+      origin: "geo_compute",
+      renderKind: "xyz_tile",
+      title: "Beta",
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://tiles.example.com/b/{z}/{x}/{y}.png",
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "mdow-1",
+      origin: "xyz_basemap",
+      renderKind: "hillshade_mdow",
+      title: "Hillshade",
+      payload: {
+        renderKind: "hillshade_mdow",
+        imageUrl: "https://tiles.example.com/hs.png",
+        bounds: [0, 0, 1, 1],
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "cog-blend",
+      origin: "insar_product",
+      renderKind: "cog_image",
+      title: "Blended",
+      style: { blendMode: "multiply" },
+      payload: {
+        renderKind: "cog_image",
+        imageUrl: "https://tiles.example.com/fg.png",
+        bounds: [0, 0, 1, 1],
+      },
+    });
+
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer({
+      onRasterStyleChange: (meta) => styleChanges.push(meta),
+      compositeMultiplyImage: async () => {
+        compositeCalls += 1;
+        return { url: "data:image/png;base64,AAAA" };
+      },
+    });
+
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(compositeCalls, 1);
+    assert.notEqual(computeUnifiedSourceId("图层:α"), computeUnifiedSourceId("图层:β"));
+    assert.notEqual(computeUnifiedBaseLayerId("图层:α"), computeUnifiedBaseLayerId("图层:β"));
+
+    // Idempotent second reconcile emits zero adds/removes/moves.
+    map.resetCounters();
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    assert.equal(map.addSourceCalls.length, 0);
+    assert.equal(map.addLayerCalls.length, 0);
+    assert.equal(map.removeSourceCalls.length, 0);
+    assert.equal(map.removeLayerCalls.length, 0);
+    assert.equal(map.moveCalls.length, 0);
+
+    // Updating Crameri colormap metadata notifies listener without rebuilding source.
+    map.resetCounters();
+    store.setLayerColormap("manual", "图层:α", { colormapId: "roma_r", stretchVmin: -10, stretchVmax: 10 });
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    assert.equal(map.addSourceCalls.length, 0);
+    assert.equal(map.removeSourceCalls.length, 0);
+    assert.equal(styleChanges.at(-1)?.colormapId, "roma_r");
+    assert.equal(styleChanges.at(-1)?.crameriMeta?.reversed, true);
+
+    // Removing a layer tears down its MapLibre layer and source cleanly.
+    store.removeLayer("manual", "图层:β");
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    assert.equal(map.getLayer(computeUnifiedBaseLayerId("图层:β")), undefined);
+    assert.equal(map.getSource(computeUnifiedSourceId("图层:β")), undefined);
+
+    // Switching to another workspace removes all manual-only layers cleanly.
+    store.upsertLayer("agent:session-1", {
+      id: "agent-vec",
+      origin: "geo_compute",
+      renderKind: "pmtiles_vector",
+      title: "Agent PMTiles",
+      payload: {
+        renderKind: "pmtiles_vector",
+        pmtilesUrl: "eostage-pmtiles://tile?archiveId=abc&z={z}&x={x}&y={y}",
+      },
+    });
+    renderer.reconcile(map, store.getWorkspaceSnapshot("agent:session-1"));
+    assert.equal(map.getSource(computeUnifiedSourceId("图层:α")), undefined);
+    assert.equal(map.getSource(computeUnifiedSourceId("cog-blend")), undefined);
+    assert.ok(map.getLayer(computeUnifiedBaseLayerId("agent-vec")));
+    assert.equal(renderer.getOwnedSourceIds().length, 1);
+
+    // Dispose clears remaining layers and sources.
+    renderer.dispose(map);
+    assert.equal(renderer.getOwnedSourceIds().length, 0);
+    assert.equal(renderer.getOwnedLayerIds().length, 0);
+    assert.equal(map.getLayer(computeUnifiedBaseLayerId("agent-vec")), undefined);
+  });
+});

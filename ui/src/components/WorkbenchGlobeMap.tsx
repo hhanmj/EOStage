@@ -55,6 +55,7 @@ import {
 } from "@/lib/spatial/maplibreRuntime";
 import { SharedMapLibreView } from "@/components/map/SharedMapLibreView";
 import type { MapLayerRecord } from "@/lib/mapLayers";
+import type { UnifiedWorkspaceSnapshot } from "@/lib/mapLayers/unifiedTypes";
 import { AOI_BOUNDARY_SSOT } from "@/lib/spatial/aoiStyle";
 import {
   ANCHOR_AOI_TOP,
@@ -69,6 +70,12 @@ import {
   makeReconcilerBaseLayerId,
   MapLayerReconciler,
 } from "@/lib/spatial/mapLayerReconciler";
+import {
+  computeUnifiedBaseLayerId,
+  ensureUnifiedAoiOnTop,
+  isUnifiedMapLayerId,
+  UnifiedMapLibreRenderer,
+} from "@/lib/spatial/unifiedMapLibreRenderer";
 import {
   findMatchingVectorLayerSource,
   normalizeVectorFeatureProps,
@@ -1129,6 +1136,7 @@ export function ensureAoiOnTop(map: MapLibreMap): void {
   }
 
   const aoiBeforeId = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
+  ensureUnifiedAoiOnTop(map as never);
   const aoiEditOrder = [
     AOI_FILL_LAYER_ID,
     AOI_LINE_CASING_LAYER_ID,
@@ -1173,6 +1181,7 @@ export function WorkbenchGlobeMap({
   fitResetEpoch = 0,
   layers,
   registryLayers,
+  unifiedWorkspace = null,
   selectedSceneId = null,
   hoveredSceneId = null,
   hoverStore = null,
@@ -1222,6 +1231,7 @@ export function WorkbenchGlobeMap({
   fitResetEpoch?: number;
   layers: GlobeLayers;
   registryLayers?: readonly MapLayerRecord[];
+  unifiedWorkspace?: UnifiedWorkspaceSnapshot | null;
   selectedSceneId?: string | null;
   hoveredSceneId?: string | null;
   hoverStore?: SceneHoverStore | null;
@@ -1356,6 +1366,7 @@ export function WorkbenchGlobeMap({
   const isVisibleRef = useRef(isVisible);
   const layersRef = useRef(layers);
   const registryLayersRef = useRef<readonly MapLayerRecord[] | undefined>(registryLayers);
+  const unifiedWorkspaceRef = useRef<UnifiedWorkspaceSnapshot | null>(unifiedWorkspace);
   const drawModeRef = useRef(drawMode);
   const drawActiveRef = useRef(drawActive);
   const pointerRef = useRef<[number, number] | null | undefined>(undefined);
@@ -1383,6 +1394,10 @@ export function WorkbenchGlobeMap({
   const swipeControllerRef = useRef<MapLibreSwipeController | null>(null);
   const reconcilerRef = useRef<MapLayerReconciler>(new MapLayerReconciler({ loadImage }));
   reconcilerRef.current.setImageLoader(loadImage);
+  const unifiedRendererRef = useRef<UnifiedMapLibreRenderer>(
+    new UnifiedMapLibreRenderer({ loadImage, initialProjection: projection }),
+  );
+  unifiedRendererRef.current.setImageLoader(loadImage);
 
   const activeImageIdsRef = useRef<Map<string, string>>(new Map());
   const activeImageCoordsRef = useRef<Map<string, string>>(new Map());
@@ -1408,6 +1423,7 @@ export function WorkbenchGlobeMap({
   isVisibleRef.current = isVisible;
   layersRef.current = layers;
   registryLayersRef.current = registryLayers;
+  unifiedWorkspaceRef.current = unifiedWorkspace;
   drawModeRef.current = drawMode;
   drawActiveRef.current = drawActive;
   onSceneSelectRef.current = onSceneSelect;
@@ -1729,6 +1745,33 @@ export function WorkbenchGlobeMap({
       const scenesVisible = cur.scenesVisible !== false;
       const scenesOpacity = cur.scenesOpacity ?? 1;
 
+      const activeUnifiedWorkspace = unifiedWorkspaceRef.current;
+      if (activeUnifiedWorkspace) {
+        // Consolidated single-pipeline path: render strictly through
+        // `UnifiedMapLibreRenderer` without dual legacy dedupe.
+        if (reconcilerRef.current.getOwnedSourceIds().length > 0) {
+          reconcilerRef.current.dispose(map as never);
+        }
+        unifiedRendererRef.current.reconcile(map as never, activeUnifiedWorkspace, {
+          projection: projectionRef.current,
+        });
+        if (drawActiveRef.current) {
+          aoiControllerRef.current?.syncVisuals();
+        }
+        ensureAoiOnTop(map);
+        markUiSmoke(
+          "aoi_overlay_rendered",
+          Object.values(activeUnifiedWorkspace.layersById).some(
+            (layer) => layer.origin === "aoi_boundary" && layer.style.visible,
+          ),
+        );
+        return;
+      }
+
+      if (unifiedRendererRef.current.getOwnedSourceIds().length > 0) {
+        unifiedRendererRef.current.dispose(map as never);
+      }
+
       const aoiForProjection: FeatureCollection =
         projectionRef.current === "globe"
           ? {
@@ -2016,7 +2059,7 @@ export function WorkbenchGlobeMap({
           const id = lyr?.id;
           if (!id) continue;
           if (
-            id.startsWith("eostage-reg-lyr-") &&
+            (id.startsWith("eostage-reg-lyr-") || isUnifiedMapLayerId(id)) &&
             (id.endsWith("-fill") ||
               id.endsWith("-line") ||
               id.endsWith("-outline") ||
@@ -2037,6 +2080,27 @@ export function WorkbenchGlobeMap({
       const resolveVectorLayerMatch = (
         mapLayerId: string,
       ): { layerId: string; title: string; rawGeoJson?: unknown } => {
+        const unifiedWs = unifiedWorkspaceRef.current;
+        if (unifiedWs && isUnifiedMapLayerId(mapLayerId)) {
+          for (const layer of Object.values(unifiedWs.layersById)) {
+            const base = computeUnifiedBaseLayerId(layer.id);
+            if (
+              mapLayerId === `${base}-fill` ||
+              mapLayerId === `${base}-line` ||
+              mapLayerId === `${base}-outline` ||
+              mapLayerId === `${base}-point` ||
+              mapLayerId === `${base}-circle` ||
+              mapLayerId === base
+            ) {
+              return {
+                layerId: layer.id,
+                title: layer.title || "",
+                rawGeoJson:
+                  layer.payload.renderKind === "geojson_vector" ? layer.payload.data : undefined,
+              };
+            }
+          }
+        }
         const regs = registryLayersRef.current ?? [];
         for (const rec of regs) {
           const base = makeReconcilerBaseLayerId(rec.id);
@@ -2425,6 +2489,7 @@ export function WorkbenchGlobeMap({
   const handleBeforeStyleReload = useCallback(() => {
     styleReadyRef.current = false;
     reconcilerRef.current.onBeforeStyleReload();
+    unifiedRendererRef.current.onBeforeStyleReload();
   }, []);
 
   const handleStyleReady = useCallback(
@@ -2441,7 +2506,16 @@ export function WorkbenchGlobeMap({
       activeGeeRasterIdsRef.current.clear();
       activePmTilesSigRef.current = "";
       reconcilerRef.current.onBeforeStyleReload();
-      syncAllLayers(map);
+      unifiedRendererRef.current.onBeforeStyleReload();
+      if (unifiedWorkspaceRef.current) {
+        unifiedRendererRef.current.reconcile(map as never, unifiedWorkspaceRef.current, {
+          forceFullSync: true,
+          projection: projectionRef.current,
+        });
+        ensureAoiOnTop(map);
+      } else {
+        syncAllLayers(map);
+      }
       emitStatus(map);
       setStyleVersion(nextStyleVersion);
     },
@@ -2459,6 +2533,7 @@ export function WorkbenchGlobeMap({
     inflightImageLoadsRef.current.clear();
     imageLoadTokenRef.current.clear();
     reconcilerRef.current.dispose(mapRef.current as never);
+    unifiedRendererRef.current.dispose(mapRef.current as never);
     cleanupListenersRef.current?.();
     cleanupListenersRef.current = null;
     aoiControllerRef.current?.detach();
@@ -2478,12 +2553,12 @@ export function WorkbenchGlobeMap({
     }
   }, []);
 
-  // Re-sync layers whenever `layers`, `registryLayers`, or `styleVersion` changes.
+  // Re-sync layers whenever `layers`, `registryLayers`, `unifiedWorkspace`, or `styleVersion` changes.
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !styleReadyRef.current) return;
     syncAllLayers(map);
-  }, [layers, registryLayers, styleVersion, syncAllLayers]);
+  }, [layers, registryLayers, unifiedWorkspace, styleVersion, syncAllLayers]);
 
   // O(1) selected scene highlight via feature-state + tiny 1-feature overlay (zero setData on globe-scenes).
   useEffect(() => {
@@ -2579,11 +2654,19 @@ export function WorkbenchGlobeMap({
   useEffect(() => {
     aoiControllerRef.current?.setProjection(projection);
     if (mapRef.current && styleReadyRef.current) {
-      syncAllLayers(mapRef.current);
+      if (unifiedWorkspaceRef.current) {
+        unifiedRendererRef.current.reconcile(mapRef.current as never, unifiedWorkspaceRef.current, {
+          forceFullSync: true,
+          projection,
+        });
+        ensureAoiOnTop(mapRef.current);
+      } else {
+        syncAllLayers(mapRef.current);
+      }
     }
     pendingZoomTargetRef.current = null;
     const map = mapRef.current;
-    if (map && styleReadyRef.current) {
+    if (map && styleReadyRef.current && !unifiedWorkspaceRef.current) {
       for (const img of layersRef.current.images) {
         if (img.tileUrlTemplate || !img.url) continue;
         const sourceId = rasterSourceId(img);

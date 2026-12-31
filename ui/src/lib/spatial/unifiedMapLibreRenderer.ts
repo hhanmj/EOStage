@@ -1,0 +1,1783 @@
+/**
+ * Unified MapLibre Renderer Adapter (2D & 3D) for EOStage v0.2.0.
+ *
+ * Single deterministic reconciler consuming `UnifiedWorkspaceSnapshot` and
+ * `buildRenderPlanBottomUp()` from `ui/src/lib/mapLayers/`. Handles all 8
+ * `LayerOrigin` and all 8 `LayerRenderKind` types on a single 9-anchor
+ * MapLibre GL JS stack across `mercator` (2D) and `globe` (3D) projections:
+ * - Hollow AOI dual-casing (`fill-opacity: 0` invariant, always crisp above
+ *   rasters, place labels, catalog footprints, vectors, and deck overlays).
+ * - MDOW hillshade anchored at `eostage-anchor-raster-bottom` with pixel-level
+ *   Multiply compositing for analytical `cog_image` rasters.
+ * - Crameri colormap metadata tracking without flickering tile sources.
+ * - Active swipe-clip routing onto `eostage-anchor-swipe-clip`.
+ * - Full `style.load` & 2D <-> 3D projection re-hydration (`forceFullSync`).
+ * - Idempotent diffing & clean teardown on layer removal / workspace switch.
+ */
+
+import type { Geometry } from "geojson";
+import { getCrameriPresetMeta, type CrameriPresetMeta } from "../crameriColormaps.ts";
+import {
+  type AoiOutlinePayload,
+  type BboxTuple,
+  type CogImagePayload,
+  type GeoJsonVectorPayload,
+  type HillshadeMdowPayload,
+  type LayerRenderKind,
+  type PmTilesVectorPayload,
+  type SwipeState,
+  type TerrainDemPayload,
+  type UnifiedMapLayer,
+  type UnifiedWorkspaceSnapshot,
+  type XyzTilePayload,
+} from "../mapLayers/unifiedTypes.ts";
+import {
+  buildRenderPlanBottomUp,
+  isLayerEffectivelyVisible,
+  type RenderPlanEntry,
+} from "../mapLayers/unifiedZOrder.ts";
+import { prepareAoiGeometryForProjection } from "./aoiDrawController.ts";
+import { AOI_BOUNDARY_SSOT } from "./aoiStyle.ts";
+import { DeckOverlayBridge, type DeckOverlaySink } from "./deckOverlayBridge.ts";
+import { unwrapDatelineGeometry } from "./globeLayers.ts";
+import type { MapLibreProjectionType } from "./globeProtocol.ts";
+import {
+  ANCHOR_AOI_TOP,
+  ANCHOR_ORDER_BOTTOM_UP,
+  ANCHOR_SWIPE_CLIP,
+  ensureMapLayerAnchors,
+  type MapLayerAnchorId,
+} from "./mapLayerAnchors.ts";
+import {
+  encodeReconcilerId,
+  multiplyPixelBuffers,
+  type MultiplyCompositeResult,
+  type MultiplyImageCompositor,
+} from "./mapLayerReconciler.ts";
+import { VECTOR_FEATURE_INDEX_PROP } from "./vectorHitResolver.ts";
+
+export const UNIFIED_SOURCE_PREFIX = "eostage-uni-src-" as const;
+export const UNIFIED_LAYER_PREFIX = "eostage-uni-lyr-" as const;
+
+const DEFAULT_VECTOR_FILL_COLOR = "#38bdf8";
+const DEFAULT_VECTOR_STROKE_COLOR = "#0284c7";
+const DEFAULT_VECTOR_STROKE_WIDTH = 2;
+const DEFAULT_VECTOR_FILL_OPACITY = 0.28;
+const DEFAULT_VECTOR_POINT_RADIUS = 5;
+const DEFAULT_FOOTPRINT_STROKE_COLOR = "#0ea5e9";
+const DEFAULT_FOOTPRINT_STROKE_WIDTH = 1.8;
+const DEFAULT_TERRAIN_EXAGGERATION = 1.2;
+
+export interface UnifiedMapLibreTarget {
+  getSource(id: string): unknown;
+  addSource(id: string, source: Record<string, unknown>): void;
+  removeSource(id: string): void;
+  getLayer(id: string): unknown;
+  addLayer(layer: Record<string, unknown>, beforeId?: string): void;
+  removeLayer(id: string): void;
+  moveLayer(id: string, beforeId?: string): void;
+  setPaintProperty(layerId: string, name: string, value: unknown): void;
+  setLayoutProperty(layerId: string, name: string, value: unknown): void;
+  getStyle?: () => { layers?: Array<{ id: string; type?: string }> } | undefined;
+  setProjection?: (projection: { type: MapLibreProjectionType }) => void;
+  setTerrain?: (terrain: { source: string; exaggeration: number } | null) => void;
+  triggerRepaint?: () => void;
+}
+
+export interface UnifiedRasterStyleMeta {
+  layerId: string;
+  colormapId: string | null;
+  crameriMeta: CrameriPresetMeta | null;
+  stretchMode: string | null;
+  stretchVmin: number | null;
+  stretchVmax: number | null;
+  nodataValue: number | null;
+  referenceLatLon: [number, number] | null;
+}
+
+export interface UnifiedSwipeRouting {
+  active: boolean;
+  leftLayerId: string | null;
+  rightLayerId: string | null;
+  rightMapLayerIds: string[];
+  splitRatio: number;
+  beforeAnchorId: MapLayerAnchorId;
+}
+
+export interface UnifiedSwipeSink {
+  sync(routing: UnifiedSwipeRouting, swipe: SwipeState): void;
+  clear?(): void;
+}
+
+export interface UnifiedReconcileOptions {
+  /** Force full teardown/re-mount & re-ordering (e.g. after `style.load`). */
+  forceFullSync?: boolean;
+  /** Active MapLibre projection (`"mercator"` or `"globe"`). */
+  projection?: MapLibreProjectionType;
+  /** When true and `projection` changes, calls `map.setProjection({ type })`. */
+  applyProjection?: boolean;
+}
+
+interface OwnedUnifiedEntry {
+  layerId: string;
+  renderKind: LayerRenderKind;
+  origin: UnifiedMapLayer["origin"];
+  sourceId: string;
+  mapLayerIds: string[];
+  beforeAnchorId: MapLayerAnchorId;
+  sourceSignature: string;
+  projection?: MapLibreProjectionType;
+  geojsonDataRef?: unknown;
+  blendKey?: string;
+  rasterStyleKey?: string;
+  terrainExaggeration?: number;
+  lastVisibility?: "visible" | "none";
+  lastOpacity?: number;
+  lastStyleSignature?: string;
+}
+
+export function computeUnifiedSourceId(layerId: string): string {
+  return `${UNIFIED_SOURCE_PREFIX}${encodeReconcilerId(layerId)}`;
+}
+
+export function computeUnifiedBaseLayerId(layerId: string): string {
+  return `${UNIFIED_LAYER_PREFIX}${encodeReconcilerId(layerId)}`;
+}
+
+export function isUnifiedMapLayerId(mapLayerId: string): boolean {
+  return mapLayerId.startsWith(UNIFIED_LAYER_PREFIX);
+}
+
+/**
+ * Ensures any unified AOI outline layers stay strictly crisp and hollow
+ * (`fill-opacity: 0`) immediately beneath `eostage-anchor-aoi-top`, and
+ * optionally ensures additional AOI/edit handle layers stay ordered above them
+ * beneath the same anchor ceiling.
+ */
+export function ensureUnifiedAoiOnTop(
+  map: Pick<UnifiedMapLibreTarget, "getLayer" | "moveLayer" | "setPaintProperty" | "getStyle">,
+  options?: {
+    aoiLayerIds?: readonly string[];
+    editHandleLayerIds?: readonly string[];
+  },
+): void {
+  const beforeId = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
+  const collectedAoiIds: string[] = [];
+
+  if (options?.aoiLayerIds && options.aoiLayerIds.length > 0) {
+    collectedAoiIds.push(...options.aoiLayerIds);
+  } else {
+    const styleLayers = typeof map.getStyle === "function" ? map.getStyle()?.layers : undefined;
+    if (Array.isArray(styleLayers)) {
+      for (const lyr of styleLayers) {
+        if (
+          lyr?.id &&
+          lyr.id.startsWith(UNIFIED_LAYER_PREFIX) &&
+          (lyr.id.endsWith("-aoi-fill") ||
+            lyr.id.endsWith("-aoi-casing") ||
+            lyr.id.endsWith("-aoi-outline"))
+        ) {
+          collectedAoiIds.push(lyr.id);
+        }
+      }
+    }
+  }
+
+  for (const id of collectedAoiIds) {
+    if (!map.getLayer(id)) continue;
+    if (id.endsWith("-aoi-fill")) {
+      try {
+        map.setPaintProperty(id, "fill-opacity", 0);
+      } catch {
+        // Ignore paint errors during style teardown.
+      }
+    }
+    try {
+      map.moveLayer(id, beforeId);
+    } catch {
+      // Ignore ordering errors during style teardown.
+    }
+  }
+
+  if (options?.editHandleLayerIds) {
+    for (const id of options.editHandleLayerIds) {
+      if (!map.getLayer(id)) continue;
+      try {
+        map.moveLayer(id, beforeId);
+      } catch {
+        // Ignore ordering errors during style teardown.
+      }
+    }
+  }
+}
+
+function clampOpacity(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.max(0, Math.min(1, value));
+}
+
+function bboxToImageCoordinates(
+  bbox: BboxTuple,
+): [[number, number], [number, number], [number, number], [number, number]] {
+  const [west, south, east, north] = bbox;
+  return [
+    [west, north],
+    [east, north],
+    [east, south],
+    [west, south],
+  ];
+}
+
+function bboxToPolygonGeometry(bbox: BboxTuple): Geometry {
+  const [west, south, east, north] = bbox;
+  return {
+    type: "Polygon",
+    coordinates: [
+      [
+        [west, south],
+        [east, south],
+        [east, north],
+        [west, north],
+        [west, south],
+      ],
+    ],
+  };
+}
+
+function withFeatureIndex(feature: Record<string, unknown>, idx: number): Record<string, unknown> {
+  const rawProps = feature.properties;
+  const baseProps =
+    rawProps && typeof rawProps === "object" && !Array.isArray(rawProps)
+      ? (rawProps as Record<string, unknown>)
+      : {};
+  return {
+    ...feature,
+    properties: {
+      ...baseProps,
+      [VECTOR_FEATURE_INDEX_PROP]: idx,
+    },
+  };
+}
+
+function normalizeVectorGeoJson(
+  raw: unknown,
+  options?: { projection?: MapLibreProjectionType; isAoi?: boolean },
+): Record<string, unknown> {
+  if (!raw || typeof raw !== "object") {
+    return { type: "FeatureCollection", features: [] };
+  }
+  const transform = (geom: Geometry): Geometry =>
+    options?.isAoi && options?.projection
+      ? prepareAoiGeometryForProjection(geom, options.projection)
+      : unwrapDatelineGeometry(geom);
+
+  const obj = raw as Record<string, unknown>;
+  if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
+    return {
+      ...obj,
+      type: "FeatureCollection",
+      features: obj.features.map((item, idx) => {
+        if (!item || typeof item !== "object") return item;
+        const feat = item as Record<string, unknown>;
+        const geom = feat.geometry as Geometry | undefined;
+        const nextFeat = geom ? { ...feat, geometry: transform(geom) } : feat;
+        return options?.isAoi ? nextFeat : withFeatureIndex(nextFeat, idx);
+      }),
+    };
+  }
+  if (obj.type === "Feature" && obj.geometry && typeof obj.geometry === "object") {
+    const nextFeat = { ...obj, geometry: transform(obj.geometry as Geometry) };
+    return {
+      type: "FeatureCollection",
+      features: [options?.isAoi ? nextFeat : withFeatureIndex(nextFeat, 0)],
+    };
+  }
+  if (typeof obj.type === "string" && ("coordinates" in obj || "geometries" in obj)) {
+    return {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: options?.isAoi ? {} : { [VECTOR_FEATURE_INDEX_PROP]: 0 },
+          geometry: transform(obj as unknown as Geometry),
+        },
+      ],
+    };
+  }
+  return { type: "FeatureCollection", features: [] };
+}
+
+function buildAoiGeoJson(
+  payload: AoiOutlinePayload,
+  fallbackBbox: BboxTuple | undefined,
+  projection: MapLibreProjectionType,
+): Record<string, unknown> {
+  if (payload.geojson && typeof payload.geojson === "object") {
+    return normalizeVectorGeoJson(payload.geojson, { projection, isAoi: true });
+  }
+  const bbox = payload.bbox ?? fallbackBbox;
+  if (bbox && bbox.length === 4 && bbox.every(Number.isFinite)) {
+    return normalizeVectorGeoJson(bboxToPolygonGeometry(bbox), { projection, isAoi: true });
+  }
+  return { type: "FeatureCollection", features: [] };
+}
+
+function isRasterPmTilesTemplate(payload: PmTilesVectorPayload): boolean {
+  return (
+    !payload.sourceLayer &&
+    payload.pmtilesUrl.startsWith("eostage-pmtiles://") &&
+    payload.pmtilesUrl.includes("{z}") &&
+    payload.pmtilesUrl.includes("{x}") &&
+    payload.pmtilesUrl.includes("{y}")
+  );
+}
+
+function computeSourceSignature(layer: UnifiedMapLayer, projection: MapLibreProjectionType): string {
+  const payload = layer.payload;
+  switch (payload.renderKind) {
+    case "xyz_tile":
+      return `xyz:${payload.tileUrlTemplate}|${payload.tileSize ?? 256}|${payload.minZoom ?? 0}|${payload.maxZoom ?? 22}|${(payload.bounds ?? []).join(",")}`;
+    case "cog_image":
+      if (payload.tileUrlTemplate) {
+        return `cog-tiles:${payload.tileUrlTemplate}|${payload.bounds.join(",")}`;
+      }
+      return `cog-img:${payload.imageUrl ?? ""}|${(payload.coordinates ?? bboxToImageCoordinates(payload.bounds)).flat().join(",")}`;
+    case "hillshade_mdow":
+      if (payload.tileUrlTemplate) {
+        return `mdow-tiles:${payload.tileUrlTemplate}|${(payload.bounds ?? []).join(",")}`;
+      }
+      return `mdow-img:${payload.imageUrl ?? ""}|${(payload.coordinates ?? (payload.bounds ? bboxToImageCoordinates(payload.bounds) : [])).flat().join(",")}`;
+    case "geojson_vector":
+      return `geojson:${layer.origin}`;
+    case "pmtiles_vector":
+      return `pmtiles:${payload.pmtilesUrl}|${payload.sourceLayer ?? ""}|${payload.minZoom ?? 0}|${payload.maxZoom ?? 22}|${(payload.bounds ?? []).join(",")}`;
+    case "deck_overlay":
+      return `deck:${payload.deckLayerId}|${payload.deckLayerType}`;
+    case "aoi_outline":
+      return `aoi:${projection}|${(payload.bbox ?? layer.bbox ?? []).join(",")}`;
+    case "terrain_dem":
+      return `terrain:${payload.demUrlTemplate}|${payload.encoding ?? "terrarium"}|${payload.tileSize ?? 256}|${payload.maxZoom ?? 12}`;
+  }
+}
+
+function buildRasterStyleMeta(layer: UnifiedMapLayer): UnifiedRasterStyleMeta {
+  const colormapId = layer.style.colormapId ?? null;
+  let crameriMeta: CrameriPresetMeta | null = null;
+  if (colormapId) {
+    try {
+      const baseMeta = getCrameriPresetMeta(colormapId);
+      const wantsReversed = colormapId.trim().toLowerCase().endsWith("_r");
+      crameriMeta = wantsReversed && !baseMeta.reversed
+        ? { ...baseMeta, id: `${baseMeta.base}_r`, reversed: true }
+        : baseMeta;
+    } catch {
+      crameriMeta = null;
+    }
+  }
+  return {
+    layerId: layer.id,
+    colormapId,
+    crameriMeta,
+    stretchMode: layer.style.stretchMode ?? null,
+    stretchVmin:
+      typeof layer.style.stretchVmin === "number" && Number.isFinite(layer.style.stretchVmin)
+        ? layer.style.stretchVmin
+        : null,
+    stretchVmax:
+      typeof layer.style.stretchVmax === "number" && Number.isFinite(layer.style.stretchVmax)
+        ? layer.style.stretchVmax
+        : null,
+    nodataValue:
+      typeof layer.style.nodataValue === "number" && Number.isFinite(layer.style.nodataValue)
+        ? layer.style.nodataValue
+        : null,
+    referenceLatLon: layer.style.referenceLatLon ? [...layer.style.referenceLatLon] : null,
+  };
+}
+
+function serializeRasterStyleKey(meta: UnifiedRasterStyleMeta): string {
+  return JSON.stringify([
+    meta.colormapId,
+    meta.crameriMeta?.id ?? null,
+    meta.stretchMode,
+    meta.stretchVmin,
+    meta.stretchVmax,
+    meta.nodataValue,
+    meta.referenceLatLon,
+  ]);
+}
+
+function loadBrowserImage(url: string): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    if (typeof Image === "undefined") {
+      resolve(null);
+      return;
+    }
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`Failed to load image: ${url}`));
+    img.src = url;
+  });
+}
+
+function extractLayerImageCoords(
+  payload: CogImagePayload | HillshadeMdowPayload,
+): [[number, number], [number, number], [number, number], [number, number]] | null {
+  if (payload.coordinates) return payload.coordinates;
+  if (payload.bounds) return bboxToImageCoordinates(payload.bounds);
+  return null;
+}
+
+export class UnifiedMapLibreRenderer {
+  private owned = new Map<string, OwnedUnifiedEntry>();
+  private deckBridge: DeckOverlayBridge;
+  private swipeSink: UnifiedSwipeSink | null;
+  private imageLoader: ((url: string) => Promise<unknown>) | null;
+  private multiplyCompositor: MultiplyImageCompositor | null;
+  private onRasterStyleChange: ((meta: UnifiedRasterStyleMeta) => void) | null;
+  private rasterStyleMetas = new Map<string, UnifiedRasterStyleMeta>();
+  private activeWorkspaceId: string | null = null;
+  private lastProjection: MapLibreProjectionType = "mercator";
+  private ownedTerrainSourceId: string | null = null;
+  private styleEpoch = 0;
+  private nextImageToken = 0;
+  private imageLoadTokens = new Map<string, number>();
+
+  constructor(options?: {
+    deckSink?: DeckOverlaySink | null;
+    swipeSink?: UnifiedSwipeSink | null;
+    loadImage?: ((url: string) => Promise<unknown>) | null;
+    compositeMultiplyImage?: MultiplyImageCompositor | null;
+    onRasterStyleChange?: ((meta: UnifiedRasterStyleMeta) => void) | null;
+    initialProjection?: MapLibreProjectionType;
+  }) {
+    this.deckBridge = new DeckOverlayBridge(options?.deckSink ?? null);
+    this.swipeSink = options?.swipeSink ?? null;
+    this.imageLoader = options?.loadImage ?? null;
+    this.multiplyCompositor = options?.compositeMultiplyImage ?? null;
+    this.onRasterStyleChange = options?.onRasterStyleChange ?? null;
+    this.lastProjection = options?.initialProjection ?? "mercator";
+  }
+
+  setDeckSink(sink: DeckOverlaySink | null): void {
+    this.deckBridge.setSink(sink);
+  }
+
+  setSwipeSink(sink: UnifiedSwipeSink | null): void {
+    this.swipeSink = sink;
+  }
+
+  setImageLoader(loader: ((url: string) => Promise<unknown>) | null): void {
+    this.imageLoader = loader;
+  }
+
+  setMultiplyCompositor(compositor: MultiplyImageCompositor | null): void {
+    this.multiplyCompositor = compositor;
+  }
+
+  getDeckBridge(): DeckOverlayBridge {
+    return this.deckBridge;
+  }
+
+  getActiveWorkspaceId(): string | null {
+    return this.activeWorkspaceId;
+  }
+
+  getActiveProjection(): MapLibreProjectionType {
+    return this.lastProjection;
+  }
+
+  getOwnedSourceIds(): string[] {
+    return Array.from(this.owned.values()).map((entry) => entry.sourceId);
+  }
+
+  getOwnedLayerIds(): string[] {
+    const ids: string[] = [];
+    for (const entry of this.owned.values()) {
+      ids.push(...entry.mapLayerIds);
+    }
+    return ids;
+  }
+
+  getOwnedMapLayerIdsForLayer(layerId: string): string[] {
+    const entry = this.owned.get(layerId);
+    return entry ? [...entry.mapLayerIds] : [];
+  }
+
+  getActiveRasterStyleMeta(layerId: string): UnifiedRasterStyleMeta | null {
+    return this.rasterStyleMetas.get(layerId) ?? null;
+  }
+
+  getActiveSwipeRouting(snapshot: UnifiedWorkspaceSnapshot): UnifiedSwipeRouting {
+    const plan = buildRenderPlanBottomUp(snapshot);
+    const rightEntry = plan.find((entry) => entry.beforeAnchorId === ANCHOR_SWIPE_CLIP);
+    if (!rightEntry || !snapshot.swipe.active || !snapshot.swipe.leftLayerId) {
+      return {
+        active: false,
+        leftLayerId: null,
+        rightLayerId: null,
+        rightMapLayerIds: [],
+        splitRatio: snapshot.swipe.splitRatio,
+        beforeAnchorId: ANCHOR_SWIPE_CLIP,
+      };
+    }
+    const ownedRight = this.owned.get(rightEntry.layer.id);
+    return {
+      active: true,
+      leftLayerId: snapshot.swipe.leftLayerId,
+      rightLayerId: rightEntry.layer.id,
+      rightMapLayerIds: ownedRight ? [...ownedRight.mapLayerIds] : [],
+      splitRatio: snapshot.swipe.splitRatio,
+      beforeAnchorId: ANCHOR_SWIPE_CLIP,
+    };
+  }
+
+  /**
+   * Call immediately before `map.setStyle(...)` so internal state resets cleanly
+   * and the next `reconcile(map, snapshot, { forceFullSync: true })` rebuilds
+   * every source, layer, terrain, and deck overlay from scratch.
+   */
+  onBeforeStyleReload(): void {
+    this.styleEpoch += 1;
+    this.imageLoadTokens.clear();
+    this.owned.clear();
+    this.ownedTerrainSourceId = null;
+    this.deckBridge.reset();
+    this.swipeSink?.clear?.();
+  }
+
+  /**
+   * Removes all owned MapLibre layers, sources, terrain, and overlays from `map`.
+   */
+  dispose(map: UnifiedMapLibreTarget | null | undefined): void {
+    this.styleEpoch += 1;
+    this.imageLoadTokens.clear();
+    if (map) {
+      this.releaseOwnedTerrain(map);
+      for (const entry of this.owned.values()) {
+        this.teardownEntry(map, entry);
+      }
+    }
+    this.owned.clear();
+    this.rasterStyleMetas.clear();
+    this.activeWorkspaceId = null;
+    this.ownedTerrainSourceId = null;
+    this.deckBridge.reset();
+    this.swipeSink?.clear?.();
+  }
+
+  /**
+   * Idempotently reconciles a `UnifiedWorkspaceSnapshot` onto `map` using the
+   * deterministic 9-anchor stack produced by `buildRenderPlanBottomUp()`.
+   */
+  reconcile(
+    map: UnifiedMapLibreTarget,
+    snapshot: UnifiedWorkspaceSnapshot,
+    options?: UnifiedReconcileOptions,
+  ): RenderPlanEntry[] {
+    const forceFullSync = Boolean(options?.forceFullSync);
+    const nextProjection = options?.projection ?? this.lastProjection;
+    const projectionChanged = nextProjection !== this.lastProjection;
+    const workspaceChanged =
+      this.activeWorkspaceId !== null && this.activeWorkspaceId !== snapshot.workspaceId;
+
+    if (options?.applyProjection && projectionChanged && typeof map.setProjection === "function") {
+      try {
+        map.setProjection({ type: nextProjection });
+      } catch {
+        // Projection switch may be unsupported on degraded renderers.
+      }
+    }
+
+    this.lastProjection = nextProjection;
+    this.activeWorkspaceId = snapshot.workspaceId;
+
+    if (forceFullSync) {
+      this.styleEpoch += 1;
+      this.imageLoadTokens.clear();
+      this.releaseOwnedTerrain(map);
+      for (const entry of this.owned.values()) {
+        this.teardownEntry(map, entry);
+      }
+      this.owned.clear();
+    }
+
+    ensureMapLayerAnchors(map as never);
+
+    const plan = buildRenderPlanBottomUp(snapshot);
+
+    // Separate Deck overlays, Terrain DEM, and native MapLibre layers.
+    const nativePlan: RenderPlanEntry[] = [];
+    const deckLayers: UnifiedMapLayer[] = [];
+    let activeTerrainEntry: RenderPlanEntry | null = null;
+
+    for (const entry of plan) {
+      if (entry.layer.renderKind === "deck_overlay") {
+        deckLayers.push(entry.layer);
+      } else if (entry.layer.renderKind === "terrain_dem") {
+        activeTerrainEntry = entry;
+        nativePlan.push(entry);
+      } else {
+        nativePlan.push(entry);
+      }
+    }
+
+    // Reconcile deck.gl overlays anchored strictly at `eostage-anchor-deck-top`.
+    this.deckBridge.reconcileUnified(deckLayers);
+
+    // Resolve topmost visible MDOW hillshade URL for Multiply compositing.
+    let activeHillshadeUrl: string | null = null;
+    for (let i = nativePlan.length - 1; i >= 0; i -= 1) {
+      const layer = nativePlan[i]!.layer;
+      if (
+        layer.payload.renderKind === "hillshade_mdow" &&
+        layer.payload.imageUrl &&
+        isLayerEffectivelyVisible(snapshot, layer)
+      ) {
+        activeHillshadeUrl = layer.payload.imageUrl;
+        break;
+      }
+    }
+
+    const desiredIds = new Set(nativePlan.map((entry) => entry.layer.id));
+
+    // 1. Remove stale layers (removed layers or workspace switch leftovers).
+    for (const [layerId, entry] of Array.from(this.owned.entries())) {
+      if (!desiredIds.has(layerId)) {
+        if (entry.sourceId === this.ownedTerrainSourceId) {
+          this.releaseOwnedTerrain(map);
+        }
+        this.teardownEntry(map, entry);
+        this.owned.delete(layerId);
+        this.rasterStyleMetas.delete(layerId);
+      }
+    }
+
+    // 2. Mount or update each planned native MapLibre layer.
+    const aoiLayerIds: string[] = [];
+    for (const item of nativePlan) {
+      const { layer, beforeAnchorId } = item;
+      const existing = this.owned.get(layer.id);
+      const nextSig = computeSourceSignature(layer, nextProjection);
+
+      const mapStillHasEntry =
+        existing !== undefined &&
+        Boolean(map.getSource(existing.sourceId)) &&
+        existing.mapLayerIds.every((id) => Boolean(map.getLayer(id)));
+
+      const needsRemount =
+        !existing ||
+        !mapStillHasEntry ||
+        workspaceChanged ||
+        existing.renderKind !== layer.renderKind ||
+        existing.sourceSignature !== nextSig ||
+        (layer.renderKind === "aoi_outline" && existing.projection !== nextProjection);
+
+      if (needsRemount) {
+        if (existing) {
+          if (existing.sourceId === this.ownedTerrainSourceId) {
+            this.releaseOwnedTerrain(map);
+          }
+          this.teardownEntry(map, existing);
+          this.owned.delete(layer.id);
+        }
+        const mounted = this.mountEntry(
+          map,
+          layer,
+          beforeAnchorId,
+          nextSig,
+          nextProjection,
+          activeHillshadeUrl,
+        );
+        if (mounted) {
+          this.owned.set(layer.id, mounted);
+          if (layer.renderKind === "aoi_outline") {
+            aoiLayerIds.push(...mounted.mapLayerIds);
+          }
+        }
+      } else {
+        existing.beforeAnchorId = beforeAnchorId;
+        this.updateExistingEntry(
+          map,
+          existing,
+          layer,
+          nextProjection,
+          activeHillshadeUrl,
+          projectionChanged,
+        );
+        if (layer.renderKind === "aoi_outline") {
+          aoiLayerIds.push(...existing.mapLayerIds);
+        }
+      }
+    }
+
+    // 3. Apply or release 3D terrain DEM strictly on globe projection.
+    this.syncTerrain(map, activeTerrainEntry, nextProjection);
+
+    // 4. Enforce exact deterministic bottom-to-top stacking across all 9 anchors.
+    this.syncStackOrder(map, nativePlan, forceFullSync || projectionChanged);
+
+    // 5. Guarantee hollow AOI invariant on top of all managed layers.
+    if (aoiLayerIds.length > 0) {
+      ensureUnifiedAoiOnTop(map, { aoiLayerIds });
+    }
+
+    // 6. Sync swipe sink with resolved swipe-clip routing.
+    if (this.swipeSink) {
+      const routing = this.getActiveSwipeRouting(snapshot);
+      if (routing.active) {
+        this.swipeSink.sync(routing, snapshot.swipe);
+      } else {
+        this.swipeSink.clear?.();
+      }
+    }
+
+    if ((forceFullSync || projectionChanged) && typeof map.triggerRepaint === "function") {
+      map.triggerRepaint();
+    }
+
+    return plan;
+  }
+
+  private teardownEntry(map: UnifiedMapLibreTarget, entry: OwnedUnifiedEntry): void {
+    this.imageLoadTokens.delete(entry.layerId);
+    for (const id of entry.mapLayerIds) {
+      try {
+        if (map.getLayer(id)) {
+          map.removeLayer(id);
+        }
+      } catch {
+        // Ignore teardown errors during style reload.
+      }
+    }
+    try {
+      if (map.getSource(entry.sourceId)) {
+        map.removeSource(entry.sourceId);
+      }
+    } catch {
+      // Ignore teardown errors during style reload.
+    }
+  }
+
+  private releaseOwnedTerrain(map: UnifiedMapLibreTarget): void {
+    if (!this.ownedTerrainSourceId) return;
+    this.ownedTerrainSourceId = null;
+    if (typeof map.setTerrain === "function") {
+      try {
+        map.setTerrain(null);
+      } catch {
+        // Ignore terrain reset errors on disposed styles.
+      }
+    }
+  }
+
+  private syncTerrain(
+    map: UnifiedMapLibreTarget,
+    activeTerrainEntry: RenderPlanEntry | null,
+    projection: MapLibreProjectionType,
+  ): void {
+    if (projection !== "globe" || !activeTerrainEntry) {
+      this.releaseOwnedTerrain(map);
+      return;
+    }
+    const owned = this.owned.get(activeTerrainEntry.layer.id);
+    if (!owned || !map.getSource(owned.sourceId)) {
+      this.releaseOwnedTerrain(map);
+      return;
+    }
+    const payload = activeTerrainEntry.layer.payload as TerrainDemPayload;
+    const exaggeration =
+      typeof payload.exaggeration === "number" && Number.isFinite(payload.exaggeration)
+        ? Math.max(0, payload.exaggeration)
+        : DEFAULT_TERRAIN_EXAGGERATION;
+    owned.terrainExaggeration = exaggeration;
+    if (typeof map.setTerrain === "function") {
+      try {
+        map.setTerrain({ source: owned.sourceId, exaggeration });
+        this.ownedTerrainSourceId = owned.sourceId;
+      } catch {
+        // Ignore terrain failures in degraded WebGL environments.
+      }
+    }
+  }
+
+  private trackRasterStyleMeta(layer: UnifiedMapLayer, prevKey?: string): string {
+    const meta = buildRasterStyleMeta(layer);
+    const key = serializeRasterStyleKey(meta);
+    this.rasterStyleMetas.set(layer.id, meta);
+    if (prevKey !== key && this.onRasterStyleChange) {
+      this.onRasterStyleChange(meta);
+    }
+    return key;
+  }
+
+  private mountEntry(
+    map: UnifiedMapLibreTarget,
+    layer: UnifiedMapLayer,
+    beforeAnchorId: MapLayerAnchorId,
+    sourceSignature: string,
+    projection: MapLibreProjectionType,
+    activeHillshadeUrl: string | null,
+  ): OwnedUnifiedEntry | null {
+    const sourceId = computeUnifiedSourceId(layer.id);
+    const baseLayerId = computeUnifiedBaseLayerId(layer.id);
+    const opacity = clampOpacity(layer.style.opacity);
+    const beforeId = map.getLayer(beforeAnchorId) ? beforeAnchorId : undefined;
+    const payload = layer.payload;
+
+    if (payload.renderKind === "terrain_dem") {
+      if (!payload.demUrlTemplate) return null;
+      if (!map.getSource(sourceId)) {
+        map.addSource(sourceId, {
+          type: "raster-dem",
+          tiles: [payload.demUrlTemplate],
+          tileSize: payload.tileSize ?? 256,
+          maxzoom: payload.maxZoom ?? 12,
+          encoding: payload.encoding ?? "terrarium",
+        });
+      }
+      return {
+        layerId: layer.id,
+        renderKind: layer.renderKind,
+        origin: layer.origin,
+        sourceId,
+        mapLayerIds: [],
+        beforeAnchorId,
+        sourceSignature,
+        projection,
+      };
+    }
+
+    if (payload.renderKind === "xyz_tile") {
+      return this.mountRasterTileEntry(
+        map,
+        layer,
+        payload,
+        sourceId,
+        baseLayerId,
+        beforeAnchorId,
+        beforeId,
+        sourceSignature,
+        projection,
+        opacity,
+      );
+    }
+
+    if (payload.renderKind === "cog_image" || payload.renderKind === "hillshade_mdow") {
+      if (payload.tileUrlTemplate) {
+        return this.mountRasterTileEntry(
+          map,
+          layer,
+          {
+            renderKind: "xyz_tile",
+            tileUrlTemplate: payload.tileUrlTemplate,
+            bounds: payload.bounds,
+            tileSize: 256,
+          },
+          sourceId,
+          baseLayerId,
+          beforeAnchorId,
+          beforeId,
+          sourceSignature,
+          projection,
+          opacity,
+        );
+      }
+      const imageUrl = payload.imageUrl;
+      const coordinates = extractLayerImageCoords(payload);
+      if (!imageUrl || !coordinates) return null;
+      const shouldMultiply =
+        payload.renderKind === "cog_image" &&
+        layer.style.blendMode === "multiply" &&
+        activeHillshadeUrl !== null;
+      const blendKey = shouldMultiply ? `multiply:${activeHillshadeUrl}` : "normal";
+      const rasterStyleKey = this.trackRasterStyleMeta(layer);
+
+      if (!map.getSource(sourceId)) {
+        if (this.imageLoader && !shouldMultiply) {
+          map.addSource(sourceId, {
+            type: "image",
+            coordinates,
+          });
+          this.scheduleImageDecode(map, layer.id, sourceId, imageUrl, coordinates);
+        } else {
+          map.addSource(sourceId, {
+            type: "image",
+            url: imageUrl,
+            coordinates,
+          });
+        }
+      }
+      if (!map.getLayer(baseLayerId)) {
+        map.addLayer(
+          {
+            id: baseLayerId,
+            type: "raster",
+            source: sourceId,
+            layout: { visibility: "visible" },
+            paint: {
+              "raster-opacity": opacity,
+              "raster-fade-duration": 0,
+            },
+          },
+          beforeId,
+        );
+      }
+      const entry: OwnedUnifiedEntry = {
+        layerId: layer.id,
+        renderKind: layer.renderKind,
+        origin: layer.origin,
+        sourceId,
+        mapLayerIds: [baseLayerId],
+        beforeAnchorId,
+        sourceSignature,
+        projection,
+        blendKey,
+        rasterStyleKey,
+        lastVisibility: "visible",
+        lastOpacity: opacity,
+      };
+      if (shouldMultiply && activeHillshadeUrl) {
+        this.applyMultiplyComposite(map, entry, imageUrl, coordinates, activeHillshadeUrl, opacity);
+      }
+      return entry;
+    }
+
+    if (payload.renderKind === "aoi_outline") {
+      const fillId = `${baseLayerId}-aoi-fill`;
+      const casingId = `${baseLayerId}-aoi-casing`;
+      const outlineId = `${baseLayerId}-aoi-outline`;
+      const strokeColor = layer.style.strokeColor ?? AOI_BOUNDARY_SSOT.outlineColor;
+      const strokeWidth = layer.style.strokeWidth ?? AOI_BOUNDARY_SSOT.outlineWidth;
+      const geojson = buildAoiGeoJson(payload, layer.bbox, projection);
+
+      if (!map.getSource(sourceId)) {
+        map.addSource(sourceId, {
+          type: "geojson",
+          data: geojson,
+        });
+      }
+      // Hollow AOI invariant: fill-opacity MUST stay 0 regardless of style overrides.
+      if (!map.getLayer(fillId)) {
+        map.addLayer(
+          {
+            id: fillId,
+            type: "fill",
+            source: sourceId,
+            layout: { visibility: "visible" },
+            paint: {
+              "fill-color": AOI_BOUNDARY_SSOT.fillColor,
+              "fill-opacity": 0,
+            },
+          },
+          beforeId,
+        );
+      }
+      if (!map.getLayer(casingId)) {
+        map.addLayer(
+          {
+            id: casingId,
+            type: "line",
+            source: sourceId,
+            layout: {
+              visibility: "visible",
+              "line-join": AOI_BOUNDARY_SSOT.lineJoin,
+              "line-cap": AOI_BOUNDARY_SSOT.lineCap,
+            },
+            paint: {
+              "line-color": AOI_BOUNDARY_SSOT.casingColor,
+              "line-width": AOI_BOUNDARY_SSOT.casingWidth,
+              "line-opacity": AOI_BOUNDARY_SSOT.casingOpacity * opacity,
+            },
+          },
+          beforeId,
+        );
+      }
+      if (!map.getLayer(outlineId)) {
+        map.addLayer(
+          {
+            id: outlineId,
+            type: "line",
+            source: sourceId,
+            layout: {
+              visibility: "visible",
+              "line-join": AOI_BOUNDARY_SSOT.lineJoin,
+              "line-cap": AOI_BOUNDARY_SSOT.lineCap,
+            },
+            paint: {
+              "line-color": strokeColor,
+              "line-width": strokeWidth,
+              "line-opacity": opacity,
+            },
+          },
+          beforeId,
+        );
+      }
+      return {
+        layerId: layer.id,
+        renderKind: layer.renderKind,
+        origin: layer.origin,
+        sourceId,
+        mapLayerIds: [fillId, casingId, outlineId],
+        beforeAnchorId,
+        sourceSignature,
+        projection,
+        geojsonDataRef: payload.geojson,
+        lastVisibility: "visible",
+        lastOpacity: opacity,
+        lastStyleSignature: `${strokeColor}|${strokeWidth}|${opacity}`,
+      };
+    }
+
+    if (payload.renderKind === "geojson_vector") {
+      return this.mountGeoJsonVectorEntry(
+        map,
+        layer,
+        payload,
+        sourceId,
+        baseLayerId,
+        beforeAnchorId,
+        beforeId,
+        sourceSignature,
+        projection,
+        opacity,
+      );
+    }
+
+    if (payload.renderKind === "pmtiles_vector") {
+      return this.mountPmTilesEntry(
+        map,
+        layer,
+        payload,
+        sourceId,
+        baseLayerId,
+        beforeAnchorId,
+        beforeId,
+        sourceSignature,
+        projection,
+        opacity,
+      );
+    }
+
+    return null;
+  }
+
+  private mountRasterTileEntry(
+    map: UnifiedMapLibreTarget,
+    layer: UnifiedMapLayer,
+    payload: XyzTilePayload,
+    sourceId: string,
+    baseLayerId: string,
+    beforeAnchorId: MapLayerAnchorId,
+    beforeId: string | undefined,
+    sourceSignature: string,
+    projection: MapLibreProjectionType,
+    opacity: number,
+  ): OwnedUnifiedEntry | null {
+    if (!payload.tileUrlTemplate) return null;
+    const sourceDef: Record<string, unknown> = {
+      type: "raster",
+      tiles: [payload.tileUrlTemplate],
+      tileSize: payload.tileSize ?? 256,
+      minzoom: payload.minZoom ?? 0,
+      maxzoom: payload.maxZoom ?? 22,
+    };
+    if (payload.bounds) sourceDef.bounds = payload.bounds;
+    if (payload.attribution) sourceDef.attribution = payload.attribution;
+    if (!map.getSource(sourceId)) {
+      map.addSource(sourceId, sourceDef);
+    }
+    if (!map.getLayer(baseLayerId)) {
+      map.addLayer(
+        {
+          id: baseLayerId,
+          type: "raster",
+          source: sourceId,
+          layout: { visibility: "visible" },
+          paint: {
+            "raster-opacity": opacity,
+            "raster-fade-duration": 0,
+          },
+        },
+        beforeId,
+      );
+    }
+    const rasterStyleKey = this.trackRasterStyleMeta(layer);
+    return {
+      layerId: layer.id,
+      renderKind: layer.renderKind,
+      origin: layer.origin,
+      sourceId,
+      mapLayerIds: [baseLayerId],
+      beforeAnchorId,
+      sourceSignature,
+      projection,
+      rasterStyleKey,
+      lastVisibility: "visible",
+      lastOpacity: opacity,
+    };
+  }
+
+  private mountGeoJsonVectorEntry(
+    map: UnifiedMapLibreTarget,
+    layer: UnifiedMapLayer,
+    payload: GeoJsonVectorPayload,
+    sourceId: string,
+    baseLayerId: string,
+    beforeAnchorId: MapLayerAnchorId,
+    beforeId: string | undefined,
+    sourceSignature: string,
+    projection: MapLibreProjectionType,
+    opacity: number,
+  ): OwnedUnifiedEntry {
+    const isFootprint = layer.origin === "search_footprint";
+    const fillId = `${baseLayerId}-fill`;
+    const lineId = `${baseLayerId}-line`;
+    const pointId = `${baseLayerId}-point`;
+    const fillColor = layer.style.fillColor ?? DEFAULT_VECTOR_FILL_COLOR;
+    const strokeColor =
+      layer.style.strokeColor ??
+      (isFootprint ? DEFAULT_FOOTPRINT_STROKE_COLOR : DEFAULT_VECTOR_STROKE_COLOR);
+    const strokeWidth =
+      layer.style.strokeWidth ??
+      (isFootprint ? DEFAULT_FOOTPRINT_STROKE_WIDTH : DEFAULT_VECTOR_STROKE_WIDTH);
+    const rawFillOpacity = layer.style.fillOpacity ?? (isFootprint ? 0 : DEFAULT_VECTOR_FILL_OPACITY);
+    const fillOpacity = clampOpacity(rawFillOpacity * opacity);
+    const pointRadius = layer.style.pointRadius ?? DEFAULT_VECTOR_POINT_RADIUS;
+
+    if (!map.getSource(sourceId)) {
+      map.addSource(sourceId, {
+        type: "geojson",
+        data: normalizeVectorGeoJson(payload.data),
+      });
+    }
+    if (!map.getLayer(fillId)) {
+      map.addLayer(
+        {
+          id: fillId,
+          type: "fill",
+          source: sourceId,
+          filter: ["in", ["geometry-type"], ["literal", ["Polygon", "MultiPolygon"]]],
+          layout: { visibility: "visible" },
+          paint: {
+            "fill-color": fillColor,
+            "fill-opacity": fillOpacity,
+          },
+        },
+        beforeId,
+      );
+    }
+    if (!map.getLayer(lineId)) {
+      map.addLayer(
+        {
+          id: lineId,
+          type: "line",
+          source: sourceId,
+          layout: { visibility: "visible" },
+          paint: {
+            "line-color": strokeColor,
+            "line-width": strokeWidth,
+            "line-opacity": opacity,
+          },
+        },
+        beforeId,
+      );
+    }
+    if (!map.getLayer(pointId)) {
+      map.addLayer(
+        {
+          id: pointId,
+          type: "circle",
+          source: sourceId,
+          filter: ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]],
+          layout: { visibility: "visible" },
+          paint: {
+            "circle-radius": pointRadius,
+            "circle-color": fillColor,
+            "circle-stroke-color": strokeColor,
+            "circle-stroke-width": 1.5,
+            "circle-opacity": opacity,
+            "circle-stroke-opacity": opacity,
+          },
+        },
+        beforeId,
+      );
+    }
+    return {
+      layerId: layer.id,
+      renderKind: layer.renderKind,
+      origin: layer.origin,
+      sourceId,
+      mapLayerIds: [fillId, lineId, pointId],
+      beforeAnchorId,
+      sourceSignature,
+      projection,
+      geojsonDataRef: payload.data,
+      lastVisibility: "visible",
+      lastOpacity: opacity,
+      lastStyleSignature: `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}`,
+    };
+  }
+
+  private mountPmTilesEntry(
+    map: UnifiedMapLibreTarget,
+    layer: UnifiedMapLayer,
+    payload: PmTilesVectorPayload,
+    sourceId: string,
+    baseLayerId: string,
+    beforeAnchorId: MapLayerAnchorId,
+    beforeId: string | undefined,
+    sourceSignature: string,
+    projection: MapLibreProjectionType,
+    opacity: number,
+  ): OwnedUnifiedEntry | null {
+    if (!payload.pmtilesUrl) return null;
+
+    if (isRasterPmTilesTemplate(payload)) {
+      const sourceDef: Record<string, unknown> = {
+        type: "raster",
+        tiles: [payload.pmtilesUrl],
+        tileSize: 256,
+        minzoom: payload.minZoom ?? 0,
+        maxzoom: payload.maxZoom ?? 22,
+      };
+      if (payload.bounds) sourceDef.bounds = payload.bounds;
+      if (!map.getSource(sourceId)) {
+        map.addSource(sourceId, sourceDef);
+      }
+      if (!map.getLayer(baseLayerId)) {
+        map.addLayer(
+          {
+            id: baseLayerId,
+            type: "raster",
+            source: sourceId,
+            layout: { visibility: "visible" },
+            paint: {
+              "raster-opacity": opacity,
+              "raster-fade-duration": 0,
+            },
+          },
+          beforeId,
+        );
+      }
+      return {
+        layerId: layer.id,
+        renderKind: layer.renderKind,
+        origin: layer.origin,
+        sourceId,
+        mapLayerIds: [baseLayerId],
+        beforeAnchorId,
+        sourceSignature,
+        projection,
+        lastVisibility: "visible",
+        lastOpacity: opacity,
+      };
+    }
+
+    const sourceDef: Record<string, unknown> = {
+      type: "vector",
+      url: payload.pmtilesUrl,
+    };
+    if (payload.bounds) sourceDef.bounds = payload.bounds;
+    if (typeof payload.minZoom === "number") sourceDef.minzoom = payload.minZoom;
+    if (typeof payload.maxZoom === "number") sourceDef.maxzoom = payload.maxZoom;
+    if (!map.getSource(sourceId)) {
+      map.addSource(sourceId, sourceDef);
+    }
+
+    const fillId = `${baseLayerId}-fill`;
+    const lineId = `${baseLayerId}-line`;
+    const pointId = `${baseLayerId}-point`;
+    const fillColor = layer.style.fillColor ?? DEFAULT_VECTOR_FILL_COLOR;
+    const strokeColor = layer.style.strokeColor ?? DEFAULT_VECTOR_STROKE_COLOR;
+    const strokeWidth = layer.style.strokeWidth ?? DEFAULT_VECTOR_STROKE_WIDTH;
+    const fillOpacity = clampOpacity((layer.style.fillOpacity ?? DEFAULT_VECTOR_FILL_OPACITY) * opacity);
+    const pointRadius = layer.style.pointRadius ?? DEFAULT_VECTOR_POINT_RADIUS;
+    const sourceLayerProp = payload.sourceLayer ? { "source-layer": payload.sourceLayer } : {};
+
+    if (!map.getLayer(fillId)) {
+      map.addLayer(
+        {
+          id: fillId,
+          type: "fill",
+          source: sourceId,
+          ...sourceLayerProp,
+          filter: ["in", ["geometry-type"], ["literal", ["Polygon", "MultiPolygon"]]],
+          layout: { visibility: "visible" },
+          paint: {
+            "fill-color": fillColor,
+            "fill-opacity": fillOpacity,
+          },
+        },
+        beforeId,
+      );
+    }
+    if (!map.getLayer(lineId)) {
+      map.addLayer(
+        {
+          id: lineId,
+          type: "line",
+          source: sourceId,
+          ...sourceLayerProp,
+          layout: { visibility: "visible" },
+          paint: {
+            "line-color": strokeColor,
+            "line-width": strokeWidth,
+            "line-opacity": opacity,
+          },
+        },
+        beforeId,
+      );
+    }
+    if (!map.getLayer(pointId)) {
+      map.addLayer(
+        {
+          id: pointId,
+          type: "circle",
+          source: sourceId,
+          ...sourceLayerProp,
+          filter: ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]],
+          layout: { visibility: "visible" },
+          paint: {
+            "circle-radius": pointRadius,
+            "circle-color": fillColor,
+            "circle-stroke-color": strokeColor,
+            "circle-stroke-width": 1.5,
+            "circle-opacity": opacity,
+            "circle-stroke-opacity": opacity,
+          },
+        },
+        beforeId,
+      );
+    }
+    return {
+      layerId: layer.id,
+      renderKind: layer.renderKind,
+      origin: layer.origin,
+      sourceId,
+      mapLayerIds: [fillId, lineId, pointId],
+      beforeAnchorId,
+      sourceSignature,
+      projection,
+      lastVisibility: "visible",
+      lastOpacity: opacity,
+      lastStyleSignature: `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}`,
+    };
+  }
+
+  private updateExistingEntry(
+    map: UnifiedMapLibreTarget,
+    entry: OwnedUnifiedEntry,
+    layer: UnifiedMapLayer,
+    projection: MapLibreProjectionType,
+    activeHillshadeUrl: string | null,
+    projectionChanged: boolean,
+  ): void {
+    const opacity = clampOpacity(layer.style.opacity);
+    const payload = layer.payload;
+
+    if (payload.renderKind === "terrain_dem") {
+      entry.projection = projection;
+      return;
+    }
+
+    if (
+      payload.renderKind === "xyz_tile" ||
+      payload.renderKind === "cog_image" ||
+      payload.renderKind === "hillshade_mdow" ||
+      (payload.renderKind === "pmtiles_vector" && entry.mapLayerIds.length === 1)
+    ) {
+      const mapLayerId = entry.mapLayerIds[0];
+      if (mapLayerId && entry.lastOpacity !== opacity) {
+        map.setPaintProperty(mapLayerId, "raster-opacity", opacity);
+        entry.lastOpacity = opacity;
+      }
+      if (mapLayerId && entry.lastVisibility !== "visible") {
+        map.setLayoutProperty(mapLayerId, "visibility", "visible");
+        entry.lastVisibility = "visible";
+      }
+      if (payload.renderKind !== "pmtiles_vector") {
+        entry.rasterStyleKey = this.trackRasterStyleMeta(layer, entry.rasterStyleKey);
+      }
+      if (
+        (payload.renderKind === "cog_image" || payload.renderKind === "hillshade_mdow") &&
+        !payload.tileUrlTemplate &&
+        projectionChanged
+      ) {
+        const coords = extractLayerImageCoords(payload);
+        const src = map.getSource(entry.sourceId) as
+          | { setCoordinates?: (c: unknown) => void }
+          | undefined;
+        if (coords && src?.setCoordinates) {
+          src.setCoordinates(coords);
+        }
+      }
+      if (payload.renderKind === "cog_image" && !payload.tileUrlTemplate && payload.imageUrl) {
+        const shouldMultiply =
+          layer.style.blendMode === "multiply" && activeHillshadeUrl !== null;
+        const nextBlendKey = shouldMultiply ? `multiply:${activeHillshadeUrl}` : "normal";
+        if ((entry.blendKey ?? "normal") !== nextBlendKey) {
+          entry.blendKey = nextBlendKey;
+          const coords = extractLayerImageCoords(payload);
+          if (coords) {
+            if (shouldMultiply && activeHillshadeUrl) {
+              this.applyMultiplyComposite(
+                map,
+                entry,
+                payload.imageUrl,
+                coords,
+                activeHillshadeUrl,
+                opacity,
+              );
+            } else {
+              this.restoreOriginalImage(map, entry, payload.imageUrl, coords, opacity);
+            }
+          }
+        }
+      }
+      entry.projection = projection;
+      return;
+    }
+
+    if (payload.renderKind === "aoi_outline") {
+      const [fillId, casingId, outlineId] = entry.mapLayerIds;
+      const strokeColor = layer.style.strokeColor ?? AOI_BOUNDARY_SSOT.outlineColor;
+      const strokeWidth = layer.style.strokeWidth ?? AOI_BOUNDARY_SSOT.outlineWidth;
+      const sig = `${strokeColor}|${strokeWidth}|${opacity}`;
+      if (entry.geojsonDataRef !== payload.geojson || entry.projection !== projection) {
+        const src = map.getSource(entry.sourceId) as { setData?: (d: unknown) => void } | undefined;
+        src?.setData?.(buildAoiGeoJson(payload, layer.bbox, projection));
+        entry.geojsonDataRef = payload.geojson;
+      }
+      if (entry.lastStyleSignature !== sig) {
+        if (fillId) map.setPaintProperty(fillId, "fill-opacity", 0);
+        if (casingId) {
+          map.setPaintProperty(
+            casingId,
+            "line-opacity",
+            AOI_BOUNDARY_SSOT.casingOpacity * opacity,
+          );
+        }
+        if (outlineId) {
+          map.setPaintProperty(outlineId, "line-color", strokeColor);
+          map.setPaintProperty(outlineId, "line-width", strokeWidth);
+          map.setPaintProperty(outlineId, "line-opacity", opacity);
+        }
+        entry.lastStyleSignature = sig;
+        entry.lastOpacity = opacity;
+      }
+      entry.projection = projection;
+      return;
+    }
+
+    if (payload.renderKind === "geojson_vector" || payload.renderKind === "pmtiles_vector") {
+      if (payload.renderKind === "geojson_vector" && entry.geojsonDataRef !== payload.data) {
+        const src = map.getSource(entry.sourceId) as { setData?: (d: unknown) => void } | undefined;
+        src?.setData?.(normalizeVectorGeoJson(payload.data));
+        entry.geojsonDataRef = payload.data;
+      }
+      const isFootprint = layer.origin === "search_footprint";
+      const fillColor = layer.style.fillColor ?? DEFAULT_VECTOR_FILL_COLOR;
+      const strokeColor =
+        layer.style.strokeColor ??
+        (isFootprint ? DEFAULT_FOOTPRINT_STROKE_COLOR : DEFAULT_VECTOR_STROKE_COLOR);
+      const strokeWidth =
+        layer.style.strokeWidth ??
+        (isFootprint ? DEFAULT_FOOTPRINT_STROKE_WIDTH : DEFAULT_VECTOR_STROKE_WIDTH);
+      const rawFillOpacity =
+        layer.style.fillOpacity ?? (isFootprint ? 0 : DEFAULT_VECTOR_FILL_OPACITY);
+      const fillOpacity = clampOpacity(rawFillOpacity * opacity);
+      const pointRadius = layer.style.pointRadius ?? DEFAULT_VECTOR_POINT_RADIUS;
+      const sig = `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}`;
+      if (entry.lastStyleSignature !== sig) {
+        const [fillId, lineId, pointId] = entry.mapLayerIds;
+        if (fillId) {
+          map.setPaintProperty(fillId, "fill-color", fillColor);
+          map.setPaintProperty(fillId, "fill-opacity", fillOpacity);
+        }
+        if (lineId) {
+          map.setPaintProperty(lineId, "line-color", strokeColor);
+          map.setPaintProperty(lineId, "line-width", strokeWidth);
+          map.setPaintProperty(lineId, "line-opacity", opacity);
+        }
+        if (pointId) {
+          map.setPaintProperty(pointId, "circle-radius", pointRadius);
+          map.setPaintProperty(pointId, "circle-color", fillColor);
+          map.setPaintProperty(pointId, "circle-stroke-color", strokeColor);
+          map.setPaintProperty(pointId, "circle-opacity", opacity);
+          map.setPaintProperty(pointId, "circle-stroke-opacity", opacity);
+        }
+        entry.lastStyleSignature = sig;
+        entry.lastOpacity = opacity;
+      }
+      entry.projection = projection;
+    }
+  }
+
+  private scheduleImageDecode(
+    map: UnifiedMapLibreTarget,
+    layerId: string,
+    sourceId: string,
+    imageUrl: string,
+    coordinates: [[number, number], [number, number], [number, number], [number, number]],
+  ): void {
+    if (!this.imageLoader) return;
+    const epoch = this.styleEpoch;
+    this.nextImageToken += 1;
+    const token = this.nextImageToken;
+    this.imageLoadTokens.set(layerId, token);
+    void this.imageLoader(imageUrl)
+      .then((loaded) => {
+        if (
+          epoch !== this.styleEpoch ||
+          this.imageLoadTokens.get(layerId) !== token ||
+          !this.owned.has(layerId)
+        ) {
+          return;
+        }
+        const liveSource = map.getSource(sourceId) as
+          | { updateImage?: (update: { image: unknown; coordinates?: unknown }) => void }
+          | undefined;
+        liveSource?.updateImage?.({ image: loaded, coordinates });
+      })
+      .catch(() => {
+        // Non-fatal decode failure leaves source safely mounted.
+      });
+  }
+
+  private applyImageUpdate(
+    map: UnifiedMapLibreTarget,
+    entry: OwnedUnifiedEntry,
+    coordinates: [[number, number], [number, number], [number, number], [number, number]],
+    update: MultiplyCompositeResult,
+    opacity: number,
+  ): void {
+    const liveSource = map.getSource(entry.sourceId) as
+      | { updateImage?: (opts: { url?: string; image?: unknown; coordinates?: unknown }) => void }
+      | undefined;
+    if (liveSource?.updateImage) {
+      liveSource.updateImage({
+        ...(update.url !== undefined ? { url: update.url } : {}),
+        ...(update.image !== undefined ? { image: update.image } : {}),
+        coordinates,
+      });
+      return;
+    }
+    if (update.url === undefined) return;
+    const baseLayerId = entry.mapLayerIds[0];
+    const beforeId = map.getLayer(entry.beforeAnchorId) ? entry.beforeAnchorId : undefined;
+    try {
+      if (baseLayerId && map.getLayer(baseLayerId)) map.removeLayer(baseLayerId);
+      if (map.getSource(entry.sourceId)) map.removeSource(entry.sourceId);
+      map.addSource(entry.sourceId, {
+        type: "image",
+        url: update.url,
+        coordinates,
+      });
+      if (baseLayerId) {
+        map.addLayer(
+          {
+            id: baseLayerId,
+            type: "raster",
+            source: entry.sourceId,
+            layout: { visibility: "visible" },
+            paint: { "raster-opacity": opacity, "raster-fade-duration": 0 },
+          },
+          beforeId,
+        );
+      }
+    } catch {
+      // Ignore teardown races.
+    }
+  }
+
+  private restoreOriginalImage(
+    map: UnifiedMapLibreTarget,
+    entry: OwnedUnifiedEntry,
+    imageUrl: string,
+    coordinates: [[number, number], [number, number], [number, number], [number, number]],
+    opacity: number,
+  ): void {
+    const epoch = this.styleEpoch;
+    this.nextImageToken += 1;
+    const token = this.nextImageToken;
+    this.imageLoadTokens.set(entry.layerId, token);
+    if (this.imageLoader) {
+      void this.imageLoader(imageUrl)
+        .then((loaded) => {
+          if (
+            epoch !== this.styleEpoch ||
+            this.imageLoadTokens.get(entry.layerId) !== token ||
+            !this.owned.has(entry.layerId)
+          ) {
+            return;
+          }
+          this.applyImageUpdate(map, entry, coordinates, { image: loaded }, opacity);
+        })
+        .catch(() => {
+          // Non-fatal restore error.
+        });
+      return;
+    }
+    this.applyImageUpdate(map, entry, coordinates, { url: imageUrl }, opacity);
+  }
+
+  private applyMultiplyComposite(
+    map: UnifiedMapLibreTarget,
+    entry: OwnedUnifiedEntry,
+    foregroundUrl: string,
+    coordinates: [[number, number], [number, number], [number, number], [number, number]],
+    hillshadeUrl: string,
+    opacity: number,
+  ): void {
+    const epoch = this.styleEpoch;
+    this.nextImageToken += 1;
+    const token = this.nextImageToken;
+    this.imageLoadTokens.set(entry.layerId, token);
+    const compositor =
+      this.multiplyCompositor ?? ((params) => this.defaultCompositeMultiply(params));
+    void compositor({ foregroundUrl, hillshadeUrl })
+      .then((result) => {
+        if (
+          !result ||
+          epoch !== this.styleEpoch ||
+          this.imageLoadTokens.get(entry.layerId) !== token ||
+          !this.owned.has(entry.layerId)
+        ) {
+          return;
+        }
+        this.applyImageUpdate(map, entry, coordinates, result, opacity);
+      })
+      .catch(() => {
+        // Leave original image source intact on blend failure.
+      });
+  }
+
+  private async defaultCompositeMultiply(params: {
+    foregroundUrl: string;
+    hillshadeUrl: string;
+  }): Promise<MultiplyCompositeResult | null> {
+    try {
+      const load = this.imageLoader ?? loadBrowserImage;
+      const [fgImg, hsImg] = await Promise.all([
+        load(params.foregroundUrl),
+        load(params.hillshadeUrl),
+      ]);
+      if (!fgImg || !hsImg) return null;
+      const fg = fgImg as {
+        naturalWidth?: number;
+        naturalHeight?: number;
+        width?: number;
+        height?: number;
+      };
+      const width = fg.naturalWidth || fg.width || 0;
+      const height = fg.naturalHeight || fg.height || 0;
+      if (width <= 0 || height <= 0) return null;
+
+      let canvas: any = null;
+      let isHtmlCanvas = false;
+      if (typeof document !== "undefined" && typeof document.createElement === "function") {
+        canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        isHtmlCanvas = true;
+      } else if (typeof OffscreenCanvas !== "undefined") {
+        canvas = new OffscreenCanvas(width, height);
+      } else {
+        return null;
+      }
+      const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+      if (!ctx || typeof ctx.getImageData !== "function" || typeof ctx.putImageData !== "function") {
+        return null;
+      }
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(fgImg, 0, 0, width, height);
+      const fgData = ctx.getImageData(0, 0, width, height);
+      ctx.clearRect(0, 0, width, height);
+      ctx.drawImage(hsImg, 0, 0, width, height);
+      const hsData = ctx.getImageData(0, 0, width, height);
+
+      const blended = multiplyPixelBuffers(fgData.data, hsData.data);
+      const outData =
+        typeof ctx.createImageData === "function"
+          ? ctx.createImageData(width, height)
+          : { data: blended, width, height };
+      if (outData.data && outData.data !== blended) {
+        outData.data.set(blended);
+      }
+      ctx.putImageData(outData, 0, 0);
+
+      if (isHtmlCanvas && typeof canvas.toDataURL === "function") {
+        return { url: canvas.toDataURL("image/png") };
+      }
+      if (typeof canvas.transferToImageBitmap === "function") {
+        return { image: canvas.transferToImageBitmap() };
+      }
+      return { image: canvas };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Moves owned layers bottom-to-top strictly beneath their planned anchor.
+   * Skips redundant `moveLayer` calls when `map.getStyle().layers` already
+   * satisfies the exact sequence and `force` is false.
+   */
+  private syncStackOrder(
+    map: UnifiedMapLibreTarget,
+    nativePlan: readonly RenderPlanEntry[],
+    force: boolean,
+  ): void {
+    const byAnchor = new Map<MapLayerAnchorId, OwnedUnifiedEntry[]>();
+    for (const item of nativePlan) {
+      const entry = this.owned.get(item.layer.id);
+      if (!entry || entry.mapLayerIds.length === 0) continue;
+      const list = byAnchor.get(item.beforeAnchorId) ?? [];
+      list.push(entry);
+      byAnchor.set(item.beforeAnchorId, list);
+    }
+
+    const styleLayers =
+      !force && typeof map.getStyle === "function" ? map.getStyle()?.layers : undefined;
+    const indexOfLayer = Array.isArray(styleLayers)
+      ? new Map(styleLayers.map((l, idx) => [l.id, idx]))
+      : null;
+
+    for (const [anchorId, entries] of byAnchor.entries()) {
+      if (!map.getLayer(anchorId)) continue;
+      const orderedIds: string[] = [];
+      for (const entry of entries) {
+        for (const mapLayerId of entry.mapLayerIds) {
+          if (map.getLayer(mapLayerId)) orderedIds.push(mapLayerId);
+        }
+      }
+      if (orderedIds.length === 0) continue;
+
+      if (indexOfLayer) {
+        const anchorIdx = indexOfLayer.get(anchorId);
+        const anchorPos = ANCHOR_ORDER_BOTTOM_UP.indexOf(anchorId);
+        const prevAnchorId = anchorPos > 0 ? ANCHOR_ORDER_BOTTOM_UP[anchorPos - 1] : null;
+        const lowerBoundIdx = prevAnchorId ? (indexOfLayer.get(prevAnchorId) ?? -1) : -1;
+        if (anchorIdx !== undefined) {
+          let prevIdx = lowerBoundIdx;
+          let inOrder = true;
+          for (const id of orderedIds) {
+            const idx = indexOfLayer.get(id);
+            if (idx === undefined || idx <= prevIdx || idx >= anchorIdx) {
+              inOrder = false;
+              break;
+            }
+            prevIdx = idx;
+          }
+          if (inOrder) continue;
+        }
+      }
+
+      for (const id of orderedIds) {
+        map.moveLayer(id, anchorId);
+      }
+    }
+  }
+}
