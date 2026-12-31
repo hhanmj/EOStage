@@ -69,6 +69,7 @@ pub mod terrain_shading;
 mod transfer_engine_commands;
 pub mod ui_smoke;
 pub(crate) mod vp8_keyframe;
+pub mod weather_commands;
 pub mod web_tools;
 pub mod workspace_commands;
 pub mod wsl2_bootstrap;
@@ -2803,6 +2804,8 @@ fn run_desktop_with_application_service(
             commands::credential_clear_opentopography_key,
             commands::credential_save_gacos_email,
             commands::credential_clear_gacos_email,
+            commands::credential_save_cds_key,
+            commands::credential_clear_cds_key,
             commands::application_bind_region_aoi,
             commands::application_clear_region_aoi,
             commands::application_set_working_aoi,
@@ -3156,6 +3159,11 @@ fn run_desktop_with_application_service(
             egms_commands::egms_credential_clear,
             egms_commands::egms_search_tiles,
             egms_commands::egms_download_tile,
+            weather_commands::weather_catalog_status,
+            weather_commands::weather_plan_atmospheric_query,
+            weather_commands::weather_fetch_insar_sounding,
+            weather_commands::weather_crosscheck_gacos_era5,
+            weather_commands::weather_stage_mintpy_era5,
             terrain_shading::generate_mdow_hillshade,
             qgis_interop::export_insar_qgis_project,
             commands::ui_smoke_status,

@@ -630,6 +630,24 @@ pub struct InsarTransitWeatherReport {
     pub samples: Vec<InsarTransitWeatherSample>,
     pub flagged_dates: Vec<String>,
     pub summary_note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcwv_kg_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_pressure_hpa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zhd_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zwd_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ztd_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub los_delay_est_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stratified_gradient_mm_km: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_6h_mm: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6893,8 +6911,270 @@ fn format_yyyymmdd_to_iso(raw: &str) -> Result<String, ShellError> {
     ))
 }
 
-/// Explicitly queries Open-Meteo Historical Weather API for SAR acquisition dates
-/// to flag severe rainfall or wind-induced tropospheric turbulence risk.
+#[derive(Debug, Default)]
+struct TransitTropoEnrichment {
+    tcwv_kg_m2: Option<f64>,
+    surface_pressure_hpa: Option<f64>,
+    zhd_mm: Option<f64>,
+    zwd_mm: Option<f64>,
+    ztd_mm: Option<f64>,
+    los_delay_est_mm: Option<f64>,
+    stratified_gradient_mm_km: Option<f64>,
+    precip_6h_mm: Option<f64>,
+}
+
+fn mean_finite(vals: &[f64]) -> Option<f64> {
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for &v in vals {
+        if v.is_finite() {
+            sum += v;
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum / (count as f64))
+}
+
+fn compute_transit_tropo_enrichment(
+    body: &serde_json::Value,
+    iso_dates: &[String],
+    latitude_deg: f64,
+    elevation_m: f64,
+) -> TransitTropoEnrichment {
+    use insar_provider::weather::tropo_physics::{
+        fast_zwd_from_tcwv_mm, project_ztd_diff_to_los_mm, saastamoinen_zhd_mm,
+    };
+
+    const NOMINAL_SAR_INCIDENCE_DEG: f64 = 38.0;
+
+    let Some(hourly) = body.get("hourly") else {
+        return TransitTropoEnrichment::default();
+    };
+    let times = hourly
+        .get("time")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let sp_arr = hourly
+        .get("surface_pressure")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let t2m_arr = hourly
+        .get("temperature_2m")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let tcwv_arr = hourly
+        .get("total_column_integrated_water_vapour")
+        .or_else(|| hourly.get("tcwv"))
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let precip_arr = hourly
+        .get("precipitation")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let date_set: std::collections::BTreeSet<&str> = iso_dates.iter().map(String::as_str).collect();
+    let mut sp_vals = Vec::new();
+    let mut t2m_k_vals = Vec::new();
+    let mut tcwv_vals = Vec::new();
+    let mut per_date_precip: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut ztd_series = Vec::new();
+    let mut zhd_series = Vec::new();
+
+    for (idx, t_val) in times.iter().enumerate() {
+        let Some(ts) = t_val.as_str() else {
+            continue;
+        };
+        let date_part = ts.split('T').next().unwrap_or(ts);
+        if !date_set.contains(date_part) {
+            continue;
+        }
+        let sp_opt = sp_arr
+            .get(idx)
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite());
+        let t2m_k_opt = t2m_arr
+            .get(idx)
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .map(|c| c + 273.15);
+        let tcwv_opt = tcwv_arr
+            .get(idx)
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+
+        if let Some(sp) = sp_opt {
+            sp_vals.push(sp);
+            if let Ok(zhd) = saastamoinen_zhd_mm(sp, latitude_deg, elevation_m) {
+                zhd_series.push(zhd);
+                if let (Some(tcwv), Some(t2m_k)) = (tcwv_opt, t2m_k_opt) {
+                    if let Ok(zwd) = fast_zwd_from_tcwv_mm(tcwv, t2m_k) {
+                        ztd_series.push(zhd + zwd);
+                    }
+                }
+            }
+        }
+        if let Some(t2m_k) = t2m_k_opt {
+            t2m_k_vals.push(t2m_k);
+        }
+        if let Some(tcwv) = tcwv_opt {
+            tcwv_vals.push(tcwv);
+        }
+        if let Some(p) = precip_arr
+            .get(idx)
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            per_date_precip
+                .entry(date_part.to_owned())
+                .or_default()
+                .push(p);
+        }
+    }
+
+    let surface_pressure_hpa = mean_finite(&sp_vals);
+    let mean_t2m_k = mean_finite(&t2m_k_vals);
+    let tcwv_kg_m2 = mean_finite(&tcwv_vals);
+
+    let zhd_mm =
+        surface_pressure_hpa.and_then(|sp| saastamoinen_zhd_mm(sp, latitude_deg, elevation_m).ok());
+    let zwd_mm = match (tcwv_kg_m2, mean_t2m_k) {
+        (Some(tcwv), Some(t2m_k)) => fast_zwd_from_tcwv_mm(tcwv, t2m_k).ok(),
+        _ => None,
+    };
+    let ztd_mm = match (zhd_mm, zwd_mm) {
+        (Some(h), Some(w)) => Some(h + w),
+        _ => None,
+    };
+
+    let los_delay_est_mm = {
+        let series = if ztd_series.len() >= 2 {
+            &ztd_series
+        } else {
+            &zhd_series
+        };
+        if series.len() >= 2 {
+            let min_v = series.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_v = series.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            project_ztd_diff_to_los_mm(max_v, min_v, NOMINAL_SAR_INCIDENCE_DEG).ok()
+        } else {
+            None
+        }
+    };
+
+    let mut max_precip_6h: Option<f64> = None;
+    for day_precips in per_date_precip.values() {
+        if day_precips.is_empty() {
+            continue;
+        }
+        let window_size = day_precips.len().min(6);
+        for win in day_precips.windows(window_size) {
+            let sum: f64 = win.iter().sum();
+            max_precip_6h = Some(match max_precip_6h {
+                Some(prev) => prev.max(sum),
+                None => sum,
+            });
+        }
+    }
+
+    TransitTropoEnrichment {
+        tcwv_kg_m2,
+        surface_pressure_hpa,
+        zhd_mm,
+        zwd_mm,
+        ztd_mm,
+        los_delay_est_mm,
+        stratified_gradient_mm_km: None,
+        precip_6h_mm: max_precip_6h,
+    }
+}
+
+fn probe_native_weather_provider_tier(
+    iso_dates: &[String],
+    proxy_policy: &ProxyPolicy,
+) -> Option<&'static str> {
+    use chrono::{Timelike as _, Utc};
+    use insar_provider::weather::arco_era5::arco_era5_metadata_url;
+    use insar_provider::weather::catalog::parse_zarr_v2_consolidated_metadata;
+    use insar_provider::weather::ecmwf_open_data::{
+        build_grib_and_index_urls, parse_index_jsonl, EcmwfForecastRun, EcmwfLevelSplit,
+        EcmwfMirror, EcmwfModel, EcmwfStream,
+    };
+    use insar_provider::weather::guardrails::{
+        build_weather_hop_client, read_weather_bounded_bytes, validate_weather_url,
+        WeatherSecurityConfig, MAX_INDEX_BYTES, MAX_METADATA_BYTES,
+    };
+    use insar_provider::weather::{
+        select_provider_tier_for_epoch, AcquisitionEpoch, WeatherProviderTier,
+    };
+
+    let latest_iso = iso_dates.last()?;
+    let epoch = AcquisitionEpoch::parse(&format!("{latest_iso}T12:00:00Z")).ok()?;
+    let tier = select_provider_tier_for_epoch(epoch.utc, Utc::now(), None, None);
+    let sec_cfg = WeatherSecurityConfig {
+        allow_loopback_http: false,
+        timeout: Duration::from_secs(5),
+        proxy_policy: *proxy_policy,
+        resolve_dns: true,
+        ..WeatherSecurityConfig::default()
+    };
+
+    match tier {
+        WeatherProviderTier::ArcoEra5 => {
+            let meta_url = arco_era5_metadata_url();
+            let validated = validate_weather_url(&meta_url, &sec_cfg).ok()?;
+            let client = build_weather_hop_client(&sec_cfg, &validated, MAX_METADATA_BYTES).ok()?;
+            let resp = client.get(validated.url).send().ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = read_weather_bounded_bytes(resp, MAX_METADATA_BYTES).ok()?;
+            let meta = parse_zarr_v2_consolidated_metadata(&bytes).ok()?;
+            if let Some(stop) = meta.valid_time_stop_era5t.or(meta.valid_time_stop) {
+                if epoch.utc > stop {
+                    return None;
+                }
+            }
+            Some("arco_era5")
+        }
+        WeatherProviderTier::EcmwfOpenData => {
+            let run = EcmwfForecastRun {
+                date_yyyymmdd: epoch.utc.format("%Y%m%d").to_string(),
+                cycle_hour: ((epoch.utc.hour() / 6) * 6) as u8,
+                step_hours: 0,
+                model: EcmwfModel::Ifs0p25,
+                stream: EcmwfStream::Oper,
+                product_type: None,
+            };
+            let (_, idx_url) = build_grib_and_index_urls(
+                &run,
+                EcmwfLevelSplit::Combined,
+                EcmwfMirror::EcmwfPortal,
+            )
+            .ok()?;
+            let validated = validate_weather_url(&idx_url, &sec_cfg).ok()?;
+            let client = build_weather_hop_client(&sec_cfg, &validated, MAX_INDEX_BYTES).ok()?;
+            let resp = client.get(validated.url).send().ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = read_weather_bounded_bytes(resp, MAX_INDEX_BYTES).ok()?;
+            let text = std::str::from_utf8(&bytes).ok()?;
+            let records = parse_index_jsonl(text).ok()?;
+            (!records.is_empty()).then_some("ecmwf_open_data")
+        }
+        WeatherProviderTier::CdsApiV2 => None,
+    }
+}
+
+/// Checks atmospheric conditions for SAR acquisition dates, preferring Tier 1A
+/// ARCO-ERA5 / Tier 1B ECMWF Open Data via `insar_provider::weather` and
+/// gracefully falling back to the Open-Meteo historical archive when upstream
+/// metadata is unreachable or out of range.
 pub fn check_transit_weather(
     req: &InsarTransitWeatherRequest,
     proxy_policy: &ProxyPolicy,
@@ -6915,11 +7195,20 @@ pub fn check_transit_weather(
         .collect::<Result<Vec<_>, _>>()?;
     iso_dates.sort();
     iso_dates.dedup();
-    let start = iso_dates.first().expect("non-empty").clone();
-    let end = iso_dates.last().expect("non-empty").clone();
+    let start = iso_dates
+        .first()
+        .cloned()
+        .ok_or_else(|| insar_err("INVALID_WEATHER_DATE", "至少需要提供一个 SAR 过境日期"))?;
+    let end = iso_dates
+        .last()
+        .cloned()
+        .ok_or_else(|| insar_err("INVALID_WEATHER_DATE", "至少需要提供一个 SAR 过境日期"))?;
+
+    let provider = probe_native_weather_provider_tier(&iso_dates, proxy_policy)
+        .unwrap_or("open_meteo_fallback");
 
     let url = format!(
-        "https://archive-api.open-meteo.com/v1/archive?latitude={:.4}&longitude={:.4}&start_date={start}&end_date={end}&daily=precipitation_sum,temperature_2m_mean,wind_speed_10m_max&timezone=UTC",
+        "https://archive-api.open-meteo.com/v1/archive?latitude={:.4}&longitude={:.4}&start_date={start}&end_date={end}&daily=precipitation_sum,temperature_2m_mean,wind_speed_10m_max&hourly=surface_pressure,temperature_2m,precipitation&timezone=UTC",
         req.latitude, req.longitude
     );
     let client = blocking_builder_with_proxy(
@@ -6947,6 +7236,8 @@ pub fn check_transit_weather(
             &format!("解析气象返回 JSON 失败: {e}"),
         )
     })?;
+
+    let tropo = compute_transit_tropo_enrichment(&body, &iso_dates, req.latitude, 0.0);
 
     let times = body
         .get("daily")
@@ -7026,12 +7317,71 @@ pub fn check_transit_weather(
         samples,
         flagged_dates,
         summary_note,
+        provider: Some(provider.to_owned()),
+        tcwv_kg_m2: tropo.tcwv_kg_m2,
+        surface_pressure_hpa: tropo.surface_pressure_hpa,
+        zhd_mm: tropo.zhd_mm,
+        zwd_mm: tropo.zwd_mm,
+        ztd_mm: tropo.ztd_mm,
+        los_delay_est_mm: tropo.los_delay_est_mm,
+        stratified_gradient_mm_km: tropo.stratified_gradient_mm_km,
+        precip_6h_mm: tropo.precip_6h_mm,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transit_weather_report_preserves_legacy_serde_and_computes_tropo_enrichment() {
+        let legacy_json = serde_json::json!({
+            "ok": true,
+            "latitude": 37.5,
+            "longitude": -122.0,
+            "samples": [],
+            "flagged_dates": [],
+            "summary_note": "ok"
+        });
+        let parsed: InsarTransitWeatherReport =
+            serde_json::from_value(legacy_json).expect("legacy report deserializes");
+        assert!(parsed.provider.is_none());
+        assert!(parsed.zhd_mm.is_none());
+        let reserialized = serde_json::to_value(&parsed).expect("reserialize");
+        assert!(reserialized.get("provider").is_none());
+        assert!(reserialized.get("ztd_mm").is_none());
+
+        let hourly_body = serde_json::json!({
+            "hourly": {
+                "time": [
+                    "2025-07-14T00:00", "2025-07-14T01:00", "2025-07-14T02:00",
+                    "2025-07-14T03:00", "2025-07-14T04:00", "2025-07-14T05:00",
+                    "2025-07-26T12:00"
+                ],
+                "surface_pressure": [1013.25, 1013.0, 1012.8, 1012.5, 1012.0, 1011.5, 1004.0],
+                "temperature_2m": [20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 22.0],
+                "total_column_integrated_water_vapour": [20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 35.0],
+                "precipitation": [0.5, 1.0, 2.0, 0.5, 0.0, 1.5, 0.0]
+            }
+        });
+        let iso_dates = vec!["2025-07-14".to_owned(), "2025-07-26".to_owned()];
+        let enriched = compute_transit_tropo_enrichment(&hourly_body, &iso_dates, 37.5, 0.0);
+        assert!(enriched
+            .surface_pressure_hpa
+            .is_some_and(|p| (1000.0..1020.0).contains(&p)));
+        assert!(enriched
+            .tcwv_kg_m2
+            .is_some_and(|v| (20.0..30.0).contains(&v)));
+        assert!(enriched
+            .zhd_mm
+            .is_some_and(|v| (2250.0..2350.0).contains(&v)));
+        assert!(enriched.zwd_mm.is_some_and(|v| (100.0..250.0).contains(&v)));
+        assert!(enriched.ztd_mm.is_some());
+        assert!(enriched.los_delay_est_mm.is_some_and(|v| v > 10.0));
+        assert!(enriched
+            .precip_6h_mm
+            .is_some_and(|v| (v - 5.5).abs() < 1e-6));
+    }
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()

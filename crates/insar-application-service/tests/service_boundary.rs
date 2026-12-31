@@ -159,7 +159,7 @@ fn readiness_exposes_cached_presence_and_upstream_status_without_reprobing() {
         .credential_presence
         .clone()
         .expect("credential presence is exposed on readiness");
-    assert_eq!(presence.len(), 6);
+    assert_eq!(presence.len(), 7);
     let providers: Vec<&str> = presence
         .iter()
         .map(|report| report.provider_id.as_str())
@@ -172,7 +172,8 @@ fn readiness_exposes_cached_presence_and_upstream_status_without_reprobing() {
             "usgs_m2m",
             "bhoonidhi",
             "gacos",
-            "clms_egms"
+            "clms_egms",
+            "cds_api_v2",
         ]
     );
     for _ in 0..3 {

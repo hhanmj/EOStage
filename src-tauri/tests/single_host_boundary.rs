@@ -400,6 +400,8 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "credential_clear_opentopography_key",
         "credential_save_gacos_email",
         "credential_clear_gacos_email",
+        "credential_save_cds_key",
+        "credential_clear_cds_key",
         "application_bind_region_aoi",
         "application_clear_region_aoi",
         "application_set_working_aoi",
@@ -1410,6 +1412,68 @@ fn egms_commands_are_registered_and_guarded() {
                 "{command} must respect app network proxy policy"
             );
         }
+    }
+}
+
+#[test]
+fn weather_and_cds_commands_are_registered_and_guarded() {
+    let shell = include_str!("../src/lib.rs");
+    let weather_cmds = include_str!("../src/weather_commands.rs");
+    let cmds = include_str!("../src/commands.rs");
+
+    for command in [
+        "weather_catalog_status",
+        "weather_plan_atmospheric_query",
+        "weather_fetch_insar_sounding",
+        "weather_crosscheck_gacos_era5",
+        "weather_stage_mintpy_era5",
+    ] {
+        assert!(
+            shell.contains(&format!("weather_commands::{command},")),
+            "{command} must be registered in generate_handler!"
+        );
+        let body = command_block(weather_cmds, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must be async"
+        );
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{command} must validate application window"
+        );
+        assert!(
+            body.contains("tauri::async_runtime::spawn_blocking("),
+            "{command} must run off the window thread"
+        );
+        if matches!(
+            command,
+            "weather_catalog_status" | "weather_fetch_insar_sounding"
+        ) {
+            assert!(
+                body.contains("state.ordinary_proxy_policy()"),
+                "{command} must respect app network proxy policy"
+            );
+        }
+    }
+
+    for command in ["credential_save_cds_key", "credential_clear_cds_key"] {
+        assert!(
+            shell.contains(&format!("commands::{command},")),
+            "{command} must be registered in generate_handler!"
+        );
+        let body = command_block(cmds, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must be async"
+        );
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{command} must validate application window"
+        );
+        assert!(
+            body.contains("tauri::async_runtime::spawn_blocking("),
+            "{command} must run off the window thread"
+        );
     }
 }
 

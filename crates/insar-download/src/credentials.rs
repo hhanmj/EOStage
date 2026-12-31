@@ -36,6 +36,8 @@ pub const OPENTOPOGRAPHY_KEYRING_SERVICE: &str = "eostage:opentopography";
 pub const GACOS_KEYRING_SERVICE: &str = "eostage:gacos";
 /// Stable OS credential store service for the Copernicus CLMS EGMS service key JSON.
 pub const CLMS_EGMS_KEYRING_SERVICE: &str = "eostage:clms-egms";
+/// Stable OS credential store service for the Copernicus CDS API v2 key.
+pub const CDS_API_KEYRING_SERVICE: &str = "eostage:cds-api-key";
 /// Agent model API keys: each channel's key lives on its own target
 /// `eostage:agent-model:<channel id>`; the bare value is the legacy shared
 /// target that `credentials::agent_model` migrates away from.
@@ -66,6 +68,12 @@ const BHOONIDHI_PASSWORD_KEY: &str = "password";
 const OPENTOPOGRAPHY_KEY: &str = "api_key";
 const GACOS_EMAIL_KEY: &str = "email";
 const CLMS_EGMS_SERVICE_KEY: &str = "service_key";
+const CDS_API_KEY_FIELD: &str = "api_key";
+const CDS_API_KEY_ENV_PRIMARY: &str = "CDSAPI_KEY";
+const CDS_API_KEY_ENV_FALLBACK: &str = "ECMWF_DATASTORES_KEY";
+const CDS_API_RC_ENV: &str = "CDSAPI_RC";
+const MAX_CDS_RC_BYTES: u64 = 64 * 1024;
+const MAX_CDS_KEY_UTF16_UNITS: usize = 1280;
 const TOKEN_ENV: &str = "EARTHDATA_TOKEN";
 const USERNAME_ENV: &str = "INSAR_EARTHDATA_USERNAME";
 const PASSWORD_ENV: &str = "INSAR_EARTHDATA_PASSWORD";
@@ -179,6 +187,7 @@ pub enum DesktopCredentialField {
     OpentopographyKey,
     GacosEmail,
     ClmsEgmsServiceKey,
+    CdsApiKey,
 }
 
 impl DesktopCredentialField {
@@ -212,6 +221,7 @@ impl DesktopCredentialField {
             DesktopCredentialField::ClmsEgmsServiceKey => {
                 (CLMS_EGMS_KEYRING_SERVICE, CLMS_EGMS_SERVICE_KEY)
             }
+            DesktopCredentialField::CdsApiKey => (CDS_API_KEYRING_SERVICE, CDS_API_KEY_FIELD),
         }
     }
 }
@@ -223,7 +233,10 @@ pub use editor::{read_desktop_credential_for_edit, update_desktop_credential_fie
 pub fn reveal_desktop_credential_field(
     field: DesktopCredentialField,
 ) -> Result<Option<zeroize::Zeroizing<String>>, DesktopCredentialError> {
-    if matches!(field, DesktopCredentialField::ClmsEgmsServiceKey) {
+    if matches!(
+        field,
+        DesktopCredentialField::ClmsEgmsServiceKey | DesktopCredentialField::CdsApiKey
+    ) {
         return Err(DesktopCredentialError::InvalidInput);
     }
     let (service, key) = field.target();
@@ -3363,6 +3376,200 @@ pub fn with_desktop_clms_egms_service_key<T>(
     Ok(Some(action(raw.as_str())))
 }
 
+fn validate_cds_api_key(
+    raw_key: &str,
+) -> Result<zeroize::Zeroizing<String>, DesktopCredentialError> {
+    let key = zeroize::Zeroizing::new(raw_key.trim().to_owned());
+    if key.is_empty()
+        || key.encode_utf16().count() > MAX_CDS_KEY_UTF16_UNITS
+        || key.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(DesktopCredentialError::InvalidInput);
+    }
+    Ok(key)
+}
+
+fn parse_cdsapirc_key_from_path(rc_path: &Path) -> Option<zeroize::Zeroizing<String>> {
+    use std::io::Read as _;
+
+    let meta = fs::symlink_metadata(rc_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CDS_RC_BYTES {
+        return None;
+    }
+    let file = fs::File::open(rc_path).ok()?;
+    let mut raw_bytes = zeroize::Zeroizing::new(Vec::new());
+    let mut limited = file.take(MAX_CDS_RC_BYTES.saturating_add(1));
+    if limited.read_to_end(&mut raw_bytes).is_err() || (raw_bytes.len() as u64) > MAX_CDS_RC_BYTES {
+        return None;
+    }
+    let content = zeroize::Zeroizing::new(std::str::from_utf8(&raw_bytes).ok()?.to_owned());
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if !lhs.trim().eq_ignore_ascii_case("key") {
+            continue;
+        }
+        let candidate = rhs.trim();
+        let unquoted = candidate
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                candidate
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(candidate);
+        if let Ok(validated) = validate_cds_api_key(unquoted) {
+            return Some(validated);
+        }
+    }
+    None
+}
+
+fn resolve_cds_rc_candidate_path(
+    env_lookup: &impl Fn(&str) -> Option<String>,
+    home_dir: Option<&Path>,
+    rc_override: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = rc_override {
+        return Some(explicit.to_path_buf());
+    }
+    if let Some(from_env) = env_lookup(CDS_API_RC_ENV)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(from_env));
+    }
+    home_dir.map(|h| h.join(".cdsapirc"))
+}
+
+fn current_cds_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// Validates and stores a Copernicus CDS API v2 key in the current-user OS
+/// credential store, zeroizing temporary buffers and invalidating status caches.
+pub fn store_desktop_cds_key(raw_key: &str) -> Result<(), DesktopCredentialError> {
+    let key = validate_cds_api_key(raw_key)?;
+    keyring_set(CDS_API_KEYRING_SERVICE, CDS_API_KEY_FIELD, key.as_str())?;
+    invalidate_credential_presence_cache();
+    Ok(())
+}
+
+/// Clears the stored Copernicus CDS API v2 key from the OS credential store and
+/// invalidates the credential presence cache.
+pub fn clear_desktop_cds_key() -> Result<bool, DesktopCredentialError> {
+    let removed = keyring_delete(CDS_API_KEYRING_SERVICE, CDS_API_KEY_FIELD)?;
+    invalidate_credential_presence_cache();
+    Ok(removed)
+}
+
+fn desktop_cds_status_with(
+    env_lookup: impl Fn(&str) -> Option<String>,
+    home_dir: Option<&Path>,
+    rc_override: Option<&Path>,
+) -> String {
+    let keyring_unavailable = match keyring_get(CDS_API_KEYRING_SERVICE, CDS_API_KEY_FIELD) {
+        Ok(Some(raw)) => {
+            let _zeroized = zeroize::Zeroizing::new(raw);
+            return "keychain".to_owned();
+        }
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    for name in [CDS_API_KEY_ENV_PRIMARY, CDS_API_KEY_ENV_FALLBACK] {
+        if let Some(raw) = env_lookup(name) {
+            let raw = zeroize::Zeroizing::new(raw);
+            if validate_cds_api_key(raw.as_str()).is_ok() {
+                return "env".to_owned();
+            }
+        }
+    }
+    if let Some(rc_path) = resolve_cds_rc_candidate_path(&env_lookup, home_dir, rc_override) {
+        if let Some(_zeroized) = parse_cdsapirc_key_from_path(&rc_path) {
+            return "rc_file".to_owned();
+        }
+    }
+    if keyring_unavailable {
+        "unavailable".to_owned()
+    } else {
+        "none".to_owned()
+    }
+}
+
+/// Presence-only status for the Copernicus CDS API v2 key: `"keychain"`, `"env"`,
+/// `"rc_file"`, `"none"`, or `"unavailable"`. Never returns secret material.
+pub fn desktop_cds_status() -> String {
+    if is_isolated_empty_keychain_mode() {
+        return "none".to_owned();
+    }
+    let home = current_cds_home_dir();
+    desktop_cds_status_with(|name| std::env::var(name).ok(), home.as_deref(), None)
+}
+
+fn with_desktop_cds_key_with<T>(
+    env_lookup: impl Fn(&str) -> Option<String>,
+    home_dir: Option<&Path>,
+    rc_override: Option<&Path>,
+    action: impl FnOnce(&str) -> T,
+) -> Result<Option<T>, DesktopCredentialError> {
+    let mut keyring_err: Option<DesktopCredentialError> = None;
+    match keyring_get(CDS_API_KEYRING_SERVICE, CDS_API_KEY_FIELD) {
+        Ok(Some(raw)) => {
+            let raw = zeroize::Zeroizing::new(raw);
+            if let Ok(validated) = validate_cds_api_key(raw.as_str()) {
+                return Ok(Some(action(validated.as_str())));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            keyring_err = Some(err);
+        }
+    }
+    for name in [CDS_API_KEY_ENV_PRIMARY, CDS_API_KEY_ENV_FALLBACK] {
+        if let Some(raw) = env_lookup(name) {
+            let raw = zeroize::Zeroizing::new(raw);
+            if let Ok(validated) = validate_cds_api_key(raw.as_str()) {
+                return Ok(Some(action(validated.as_str())));
+            }
+        }
+    }
+    if let Some(rc_path) = resolve_cds_rc_candidate_path(&env_lookup, home_dir, rc_override) {
+        if let Some(validated) = parse_cdsapirc_key_from_path(&rc_path) {
+            return Ok(Some(action(validated.as_str())));
+        }
+    }
+    if let Some(err) = keyring_err {
+        return Err(err);
+    }
+    Ok(None)
+}
+
+/// Loads the Copernicus CDS API v2 key (OS keyring -> env -> `.cdsapirc`) into a
+/// `Zeroizing<String>` solely for the duration of `action`. Zeroized on return.
+pub fn with_desktop_cds_key<T>(
+    action: impl FnOnce(&str) -> T,
+) -> Result<Option<T>, DesktopCredentialError> {
+    if is_isolated_empty_keychain_mode() {
+        return Ok(None);
+    }
+    let home = current_cds_home_dir();
+    with_desktop_cds_key_with(
+        |name| std::env::var(name).ok(),
+        home.as_deref(),
+        None,
+        action,
+    )
+}
+
 pub fn store_desktop_earthdata_token(token: &str) -> Result<(), DesktopCredentialError> {
     let _guard = desktop_login_pair_write_guard()?;
     let token = token.trim();
@@ -4105,6 +4312,58 @@ fn credential_presence_cache_revision() -> u64 {
     CREDENTIAL_PRESENCE_REVISION.load(Ordering::SeqCst)
 }
 
+/// Presence-only credential probe for Copernicus CDS API v2 (`PRIVATE-TOKEN`).
+pub fn probe_cds_credential_presence() -> insar_core::CredentialPresenceReport {
+    const PROVIDER_ID: &str = "cds_api_v2";
+    const AUTH_MODE: &str = "private_token";
+    if is_isolated_empty_keychain_mode() {
+        return insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::None,
+            missing_fields: vec!["api_key"],
+        };
+    }
+    match desktop_cds_status().as_str() {
+        "keychain" => insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: true,
+            source: insar_core::CredentialSource::Keyring,
+            missing_fields: Vec::new(),
+        },
+        "env" => insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: true,
+            source: insar_core::CredentialSource::Environment,
+            missing_fields: Vec::new(),
+        },
+        "rc_file" => insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: true,
+            source: insar_core::CredentialSource::RcFile,
+            missing_fields: Vec::new(),
+        },
+        "unavailable" => insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::Unavailable,
+            missing_fields: Vec::new(),
+        },
+        _ => insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::None,
+            missing_fields: vec!["api_key"],
+        },
+    }
+}
+
 fn probe_all_credential_presence_uncached() -> Vec<insar_core::CredentialPresenceReport> {
     vec![
         probe_earthdata_credential_presence(),
@@ -4113,11 +4372,12 @@ fn probe_all_credential_presence_uncached() -> Vec<insar_core::CredentialPresenc
         probe_bhoonidhi_credential_presence(),
         probe_gacos_credential_presence(),
         probe_clms_egms_credential_presence(),
+        probe_cds_credential_presence(),
     ]
 }
 
 /// Presence-only credential probe across all credentialed EOStage providers
-/// (ASF/Earthdata, CDSE, USGS M2M, Bhoonidhi, GACOS, and CLMS EGMS). The result is cached
+/// (ASF/Earthdata, CDSE, USGS M2M, Bhoonidhi, GACOS, CLMS EGMS, and CDS API v2). The result is cached
 /// for the process (300s TTL, invalidated by credential mutations) so repeated
 /// readiness polls do not hit the platform credential store again.
 pub fn probe_all_credential_presence() -> Vec<insar_core::CredentialPresenceReport> {
@@ -6027,6 +6287,7 @@ mod credential_presence_tests {
             "egms-user-marker-9",
             insar_provider::egms::CLMS_OAUTH_TOKEN_URL,
         );
+        let cds_key = "cds-presence-synthetic-key-7744";
 
         store_desktop_earthdata_token(earthdata_tok).expect("store earthdata token");
         store_desktop_cdse_login(cdse_user, cdse_pass).expect("store cdse login");
@@ -6034,6 +6295,7 @@ mod credential_presence_tests {
         store_desktop_bhoonidhi_login(bhoo_user, bhoo_pass).expect("store bhoonidhi login");
         store_desktop_gacos_email(gacos_mail).expect("store gacos email");
         store_desktop_clms_egms_service_key(&egms_key).expect("store clms egms key");
+        store_desktop_cds_key(cds_key).expect("store cds api key");
 
         let reports = probe_all_credential_presence();
         let serialized = serde_json::to_string(&reports).expect("serialize presence reports");
@@ -6044,6 +6306,7 @@ mod credential_presence_tests {
         let _ = clear_desktop_bhoonidhi();
         let _ = clear_desktop_gacos_email();
         let _ = clear_desktop_clms_egms();
+        let _ = clear_desktop_cds_key();
 
         let provider_ids: Vec<&str> = reports.iter().map(|r| r.provider_id.as_str()).collect();
         assert_eq!(
@@ -6054,7 +6317,8 @@ mod credential_presence_tests {
                 "usgs_m2m",
                 "bhoonidhi",
                 "gacos",
-                "clms_egms"
+                "clms_egms",
+                "cds_api_v2",
             ]
         );
         for report in &reports {
@@ -6078,6 +6342,7 @@ mod credential_presence_tests {
             "egms-client-marker-8",
             "egms-user-marker-9",
             "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSk",
+            cds_key,
         ] {
             assert!(
                 !serialized.contains(secret),
@@ -6562,6 +6827,159 @@ mod credential_presence_tests {
             store.0.borrow().is_empty(),
             "delete must remove manifest and all chunk targets"
         );
+    }
+
+    #[test]
+    fn cds_api_key_validation_roundtrip_presence_only_and_isolated_fallbacks() {
+        let _guard = PRESENCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _test_keyring = ScopedTestKeyring::install();
+        invalidate_credential_presence_cache();
+
+        let oversized = "a".repeat(MAX_CDS_KEY_UTF16_UNITS + 1);
+        for bad in [
+            "",
+            "   ",
+            "abc\ndef",
+            "abc\rdef",
+            "abc\tdef",
+            "has space",
+            "null\0byte",
+            oversized.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    store_desktop_cds_key(bad),
+                    Err(DesktopCredentialError::InvalidInput)
+                ),
+                "expected InvalidInput for invalid CDS key"
+            );
+        }
+
+        let tmp_home = std::env::temp_dir().join(format!(
+            "eostage-cds-cred-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&tmp_home).expect("create temp home");
+
+        let no_env = |_: &str| None::<String>;
+        assert_eq!(
+            desktop_cds_status_with(no_env, Some(&tmp_home), None),
+            "none"
+        );
+        assert!(
+            with_desktop_cds_key_with(no_env, Some(&tmp_home), None, |s| s.to_owned())
+                .expect("empty lookup ok")
+                .is_none()
+        );
+
+        // rc_file fallback via temp HOME/.cdsapirc (presence-only, zero secret echo)
+        let rc_secret = "cds-rc-secret-112233";
+        let rc_path = tmp_home.join(".cdsapirc");
+        fs::write(
+            &rc_path,
+            format!("# comment\nurl: https://cds.climate.copernicus.eu/api\nkey: {rc_secret}\n"),
+        )
+        .expect("write temp cdsapirc");
+        let rc_status = desktop_cds_status_with(no_env, Some(&tmp_home), None);
+        assert_eq!(rc_status, "rc_file");
+        assert!(!rc_status.contains(rc_secret));
+        let loaded_rc = with_desktop_cds_key_with(no_env, Some(&tmp_home), None, |s| s.to_owned())
+            .expect("load rc key")
+            .expect("rc key present");
+        assert_eq!(loaded_rc, rc_secret);
+
+        // Symlink .cdsapirc is rejected
+        #[cfg(unix)]
+        {
+            let link_rc = tmp_home.join("link.cdsapirc");
+            let _ = std::os::unix::fs::symlink(&rc_path, &link_rc);
+            assert_eq!(
+                desktop_cds_status_with(no_env, Some(&tmp_home), Some(&link_rc)),
+                "none"
+            );
+            let _ = fs::remove_file(&link_rc);
+        }
+
+        // env precedence over rc_file (CDSAPI_KEY and ECMWF_DATASTORES_KEY)
+        let env_secret = "cds-env-secret-445566";
+        let env_lookup = |name: &str| {
+            if name == CDS_API_KEY_ENV_PRIMARY {
+                Some(env_secret.to_owned())
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            desktop_cds_status_with(env_lookup, Some(&tmp_home), None),
+            "env"
+        );
+        let loaded_env =
+            with_desktop_cds_key_with(env_lookup, Some(&tmp_home), None, |s| s.to_owned())
+                .expect("load env key")
+                .expect("env key present");
+        assert_eq!(loaded_env, env_secret);
+
+        let fallback_env = |name: &str| {
+            if name == CDS_API_KEY_ENV_FALLBACK {
+                Some("cds-fallback-env-7788".to_owned())
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            desktop_cds_status_with(fallback_env, Some(&tmp_home), None),
+            "env"
+        );
+
+        // Keychain precedence over env and rc_file; reveal/edit/update denied
+        let keychain_secret = "cds-keychain-secret-990011";
+        store_desktop_cds_key(keychain_secret).expect("store valid CDS key");
+        let kc_status = desktop_cds_status_with(env_lookup, Some(&tmp_home), None);
+        assert_eq!(kc_status, "keychain");
+        assert!(!kc_status.contains(keychain_secret));
+        let loaded_kc =
+            with_desktop_cds_key_with(env_lookup, Some(&tmp_home), None, |s| s.to_owned())
+                .expect("load keychain key")
+                .expect("keychain key present");
+        assert_eq!(loaded_kc, keychain_secret);
+
+        let report = probe_cds_credential_presence();
+        let report_json = serde_json::to_string(&report).expect("serialize CDS report");
+        assert_eq!(report.provider_id, "cds_api_v2");
+        assert!(report.configured);
+        assert_eq!(report.source, insar_core::CredentialSource::Keyring);
+        assert!(!report_json.contains(keychain_secret));
+
+        assert!(matches!(
+            reveal_desktop_credential_field(DesktopCredentialField::CdsApiKey),
+            Err(DesktopCredentialError::InvalidInput)
+        ));
+        assert!(matches!(
+            read_desktop_credential_for_edit(DesktopCredentialField::CdsApiKey),
+            Err(DesktopCredentialError::InvalidInput)
+        ));
+        assert!(matches!(
+            update_desktop_credential_field(
+                DesktopCredentialField::CdsApiKey,
+                "overwrite".to_owned(),
+            ),
+            Err(DesktopCredentialError::InvalidInput)
+        ));
+
+        let removed = clear_desktop_cds_key().expect("clear CDS key");
+        assert!(removed);
+        assert_eq!(
+            desktop_cds_status_with(no_env, Some(&tmp_home), Some(&tmp_home.join("missing.rc"))),
+            "none"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_home);
     }
 }
 

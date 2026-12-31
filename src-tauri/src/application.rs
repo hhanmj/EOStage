@@ -193,6 +193,45 @@ pub(crate) fn current_netrc_metadata_fingerprint() -> Vec<NetrcFingerprintEntry>
     netrc_metadata_fingerprint_for_paths(insar_download::default_netrc_paths())
 }
 
+pub(crate) fn current_cds_env_digest() -> [u8; 32] {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    for var in ["CDSAPI_KEY", "ECMWF_DATASTORES_KEY"] {
+        let present = std::env::var(var).is_ok_and(|v| !v.trim().is_empty());
+        hasher.update([u8::from(present)]);
+    }
+    let rc_path = std::env::var("CDSAPI_RC")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+                .map(|h| PathBuf::from(h).join(".cdsapirc"))
+        });
+    if let Some(path) = rc_path {
+        let raw = path.to_string_lossy();
+        hasher.update((raw.len() as u64).to_le_bytes());
+        hasher.update(raw.as_bytes());
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                hasher.update([1_u8]);
+                hasher.update(meta.len().to_le_bytes());
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0_u128, |d| d.as_nanos());
+                hasher.update(mtime.to_le_bytes());
+            }
+            Err(_) => hasher.update([0_u8]),
+        }
+    }
+    hasher.finalize().into()
+}
+
 #[cfg(test)]
 pub(crate) fn netrc_metadata_fingerprint_from_env(
     is_windows: bool,
