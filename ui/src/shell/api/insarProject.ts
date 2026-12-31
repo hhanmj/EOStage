@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { isNisarGslcH5Path } from "../../lib/nisarGslcClient.ts";
 
 export const INSAR_PROJECT_SCHEMA_VERSION = 1 as const;
 
@@ -190,6 +191,50 @@ export function isCompleteLocalSbasEpoch(ep: LocalSbasEpochInput): boolean {
     );
   }
   return ep.tiff_path.trim().length > 0 && ep.xml_path.trim().length > 0;
+}
+
+export function isCompleteSbasEpochOrNisarH5(ep: LocalSbasEpochInput): boolean {
+  return (
+    isCompleteLocalSbasEpoch(ep) ||
+    ((ep.subswaths?.length ?? 0) === 0 && isNisarGslcH5Path(ep.tiff_path))
+  );
+}
+
+export function normalizeSbasInputsForBackend(
+  inputs: LocalSbasStackInputs,
+): LocalSbasStackInputs {
+  return {
+    ...inputs,
+    epochs: inputs.epochs.map((ep) => {
+      if ((ep.subswaths?.length ?? 0) === 0 && isNisarGslcH5Path(ep.tiff_path)) {
+        const trimmedH5 = ep.tiff_path.trim();
+        return {
+          ...ep,
+          tiff_path: trimmedH5,
+          xml_path: ep.xml_path.trim() || trimmedH5,
+        };
+      }
+      return ep;
+    }),
+  };
+}
+
+export type LocalSbasInputFamily = "empty" | "nisar_h5" | "sentinel1" | "mixed";
+
+export function classifyLocalSbasInputFamily(
+  epochs: readonly LocalSbasEpochInput[],
+): LocalSbasInputFamily {
+  const nonBlank = epochs.filter((ep) => !isBlankLocalSbasEpoch(ep));
+  if (nonBlank.length === 0) return "empty";
+  let nisarCount = 0;
+  for (const ep of nonBlank) {
+    if ((ep.subswaths?.length ?? 0) === 0 && isNisarGslcH5Path(ep.tiff_path)) {
+      nisarCount += 1;
+    }
+  }
+  if (nisarCount === 0) return "sentinel1";
+  if (nisarCount === nonBlank.length) return "nisar_h5";
+  return "mixed";
 }
 
 export function isBlankLocalSbasEpoch(ep: LocalSbasEpochInput): boolean {
