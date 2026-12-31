@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { MESSAGES } from "../i18n/locales.ts";
+import { formatPixelSeriesTsv } from "./insarMintpyPlot.ts";
 import {
   INSAR_TS_INVARIANT_CODES,
   buildAuditInvariantsPayload,
@@ -82,6 +83,25 @@ test("resolveMintpyRelDir and resolveAuthorizedTsTarget fail closed without subs
       mintpy_rel_dir: "04_Inversion_Runs/run1/mintpy",
     },
   );
+  assert.deepEqual(
+    resolveAuthorizedTsTarget(
+      "/project/r",
+      "mintpy",
+      ["/project"],
+    ),
+    {
+      workspace_dir: "/project",
+      mintpy_rel_dir: "r/mintpy",
+    },
+  );
+  assert.equal(
+    resolveAuthorizedTsTarget(
+      "/project/r",
+      "../escape",
+      ["/project"],
+    ),
+    null,
+  );
   assert.equal(
     resolveAuthorizedTsTarget(
       "/v2/proj/04_Inversion_Runs/run1",
@@ -159,27 +179,36 @@ test("payload builders match Rust deny_unknown_fields contract, enforce coord ex
   assert.equal("lat" in rowColZero, false);
   assert.equal("lon" in rowColZero, false);
 
-  // Mutual exclusivity + drop incomplete half-pairs
-  const bothSupplied = buildQueryPointPayload({
-    workspace_dir: "/tmp/ws",
-    mintpy_rel_dir: "mintpy",
-    lat: 39.9,
-    lon: 116.4,
-    row: 10,
-    col: 20,
-  });
-  assert.equal(bothSupplied.lat, 39.9);
-  assert.equal(bothSupplied.lon, 116.4);
-  assert.equal("row" in bothSupplied, false);
-  assert.equal("col" in bothSupplied, false);
-
-  const halfPair = buildQueryPointPayload({
-    workspace_dir: "/tmp/ws",
-    mintpy_rel_dir: "mintpy",
-    lat: 39.9,
-  });
-  assert.equal("lat" in halfPair, false);
-  assert.equal("lon" in halfPair, false);
+  // Strict XOR: reject BOTH (lat,lon)+(row,col) and incomplete/missing pairs.
+  assert.throws(
+    () =>
+      buildQueryPointPayload({
+        workspace_dir: "/tmp/ws",
+        mintpy_rel_dir: "mintpy",
+        lat: 39.9,
+        lon: 116.4,
+        row: 10,
+        col: 20,
+      }),
+    /INVALID_COORDS/,
+  );
+  assert.throws(
+    () =>
+      buildQueryPointPayload({
+        workspace_dir: "/tmp/ws",
+        mintpy_rel_dir: "mintpy",
+        lat: 39.9,
+      }),
+    /INVALID_COORDS/,
+  );
+  assert.throws(
+    () =>
+      buildQueryPointPayload({
+        workspace_dir: "/tmp/ws",
+        mintpy_rel_dir: "mintpy",
+      }),
+    /INVALID_COORDS/,
+  );
 
   const profPayload = buildQueryProfilePayload({
     workspace_dir: "/tmp/ws",
@@ -353,19 +382,34 @@ test("formatProfileSamplesCsv preserves 0.0 and emits empty cells for masked sam
   });
   const csv = formatProfileSamplesCsv(profile);
   const lines = csv.split("\n");
-  assert.equal(lines.length, 4);
+  assert.equal(lines.length, 5);
+  assert.match(lines[0], /# EOStage Profile Transect/);
+  assert.match(lines[0], /requested_swath_width_m=0/);
   assert.equal(
-    lines[1],
+    lines[2],
     "0,0.0000,39.900000,116.400000,10,20,true,0.0000,0.5000,0.000,0.9100,0.00,0.000,none",
   );
   assert.equal(
-    lines[2],
+    lines[3],
     "1,0.7500,39.910000,116.410000,11,21,false,,,,,,,none",
   );
   assert.equal(
-    lines[3],
+    lines[4],
     "2,1.5000,39.920000,116.420000,12,22,true,-18.5000,1.2000,-22.500,0.8200,120.50,15.200,exceeded",
   );
+
+  // Empty fittedMm in TSV clipboard helper must emit empty fit/residual cells (never fit=corr, res=0).
+  const emptyFitTsv = formatPixelSeriesTsv({
+    row: 1,
+    col: 2,
+    dates: ["20240101", "20240701"],
+    rawMm: [0, -5],
+    correctedMm: [0, -6],
+    fittedMm: [],
+  });
+  const tsvLines = emptyFitTsv.split("\n");
+  assert.equal(tsvLines[2], "20240101\t0.00\t0.00\t\t\tnormal");
+  assert.equal(tsvLines[3], "20240701\t-5.00\t-6.00\t\t\tnormal");
 
   assert.equal(escapeCsvStringCell("=SUM(1,2)"), `"'=SUM(1,2)"`);
   assert.equal(escapeCsvStringCell("safe,value"), `"safe,value"`);

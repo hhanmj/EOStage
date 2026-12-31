@@ -593,12 +593,20 @@ export function formatPixelSeriesTsv(params: {
       : `row=${params.row} col=${params.col}`;
   const header = `# EOStage MintPy Time Series (${loc}, row=${params.row}, col=${params.col})\ndate\traw_mm\tcorrected_mm\tfitted_mm\tresidual_mm\tweather_risk`;
   const rows = params.dates.map((d, i) => {
-    const corr = params.correctedMm[i] ?? 0;
-    const raw = params.rawMm[i] ?? corr;
-    const fit = params.fittedMm[i] ?? corr;
-    const res = params.residualMm?.[i] ?? corr - fit;
+    const corr = params.correctedMm[i];
+    const raw = params.rawMm[i];
+    const hasFit = params.fittedMm.length === params.dates.length;
+    const fit = hasFit ? params.fittedMm[i] : undefined;
+    const res =
+      params.residualMm && params.residualMm.length === params.dates.length
+        ? params.residualMm[i]
+        : hasFit && typeof corr === "number" && Number.isFinite(corr) && typeof fit === "number" && Number.isFinite(fit)
+          ? corr - fit
+          : undefined;
+    const fmtNum = (v: number | undefined): string =>
+      typeof v === "number" && Number.isFinite(v) ? v.toFixed(2) : "";
     const risk = flaggedSet.has(normalizeDateKey(d)) ? "high_rain_or_wind" : "normal";
-    return `${d}\t${raw.toFixed(2)}\t${corr.toFixed(2)}\t${fit.toFixed(2)}\t${res.toFixed(2)}\t${risk}`;
+    return `${d}\t${fmtNum(raw)}\t${fmtNum(corr)}\t${fmtNum(fit)}\t${fmtNum(res)}\t${risk}`;
   });
   return [header, ...rows].join("\n");
 }

@@ -31,6 +31,7 @@ import {
   type InsarTsAuditInvariantsResponse,
   type InsarTsFitModel,
   type InsarTsInvariantFlag,
+  type InsarTsQueryProfileResponse,
   type InsarTsWorkspaceSummaryResponse,
 } from "@/lib/insarTsBridge";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
@@ -158,6 +159,8 @@ export interface InsarTimeSeriesDrawerProps {
   onChangeFitModel?: (model: InsarTsFitModel) => void;
   stepDate?: string;
   onChangeStepDate?: (date: string) => void;
+  /** Step date actually applied to `pixelData` by the backend; used to invalidate stale step fits on edit. */
+  appliedStepDate?: string | null;
   pinnedPoints?: PinnedPixelSeriesInput[];
   onChangePinnedPoints?: Dispatch<SetStateAction<PinnedPixelSeriesInput[]>>;
   workspaceDir?: string | null;
@@ -213,6 +216,7 @@ export function InsarTimeSeriesDrawer({
   onChangeFitModel,
   stepDate: controlledStepDate,
   onChangeStepDate,
+  appliedStepDate,
   pinnedPoints: controlledPinnedPoints,
   onChangePinnedPoints,
   workspaceDir = null,
@@ -239,6 +243,8 @@ export function InsarTimeSeriesDrawer({
   const [internalTab, setInternalTab] = useState<"point" | "profile">("point");
   const [internalStepDate, setInternalStepDate] = useState("");
   const [profileFlags, setProfileFlags] = useState<InsarTsInvariantFlag[]>([]);
+  const [activeProfileResult, setActiveProfileResult] =
+    useState<InsarTsQueryProfileResponse | null>(null);
   const [auditResult, setAuditResult] = useState<InsarTsAuditInvariantsResponse | null>(null);
   const [workspaceSummary, setWorkspaceSummary] =
     useState<InsarTsWorkspaceSummaryResponse | null>(null);
@@ -250,8 +256,14 @@ export function InsarTimeSeriesDrawer({
 
   const pinnedPoints = controlledPinnedPoints ?? internalPinnedPoints;
   const setPinnedPoints = onChangePinnedPoints ?? setInternalPinnedPoints;
-  const activeTab = controlledTab ?? internalTab;
-  const setActiveTab = onChangeActiveTab ?? setInternalTab;
+  const isTabControlled = controlledTab !== undefined;
+  const activeTab = isTabControlled ? controlledTab : internalTab;
+  const setActiveTab = (tab: "point" | "profile") => {
+    if (!isTabControlled) {
+      setInternalTab(tab);
+    }
+    onChangeActiveTab?.(tab);
+  };
   const stepDateValue = controlledStepDate ?? internalStepDate;
   const setStepDateValue = onChangeStepDate ?? setInternalStepDate;
 
@@ -303,7 +315,7 @@ export function InsarTimeSeriesDrawer({
     };
   }, []);
 
-  // Reset audit output and discard in-flight audit requests whenever workspace switches.
+  // Reset audit output, active profile result, and discard in-flight audit requests whenever workspace or env switches.
   useEffect(() => {
     auditGenRef.current += 1;
     setAuditLoading(false);
@@ -311,7 +323,8 @@ export function InsarTimeSeriesDrawer({
     setWorkspaceSummary(null);
     setAuditError(null);
     setProfileFlags([]);
-  }, [workspaceDir, resolvedMintpyRelDir]);
+    setActiveProfileResult(null);
+  }, [condaEnvPath, workspaceDir, resolvedMintpyRelDir]);
 
   const series = useMemo(
     () =>
@@ -335,8 +348,13 @@ export function InsarTimeSeriesDrawer({
 
   const normalizedStepDate = stepDateValue.trim() ? normalizeYyyyMmDd(stepDateValue) : null;
   const awaitingValidStepDate = fitModel === "linear_step" && !normalizedStepDate;
+  const stepDateMismatch =
+    fitModel === "linear_step" &&
+    normalizedStepDate !== null &&
+    appliedStepDate !== undefined &&
+    appliedStepDate !== normalizedStepDate;
   const modelMatchesResponse =
-    !pixelData?.fit_model || pixelData.fit_model === fitModel;
+    (!pixelData?.fit_model || pixelData.fit_model === fitModel) && !stepDateMismatch;
 
   const fittedSeries = useMemo(() => {
     if (!series) return [];
@@ -590,14 +608,21 @@ export function InsarTimeSeriesDrawer({
     setAuditLoading(true);
     setAuditError(null);
     try {
-      const req = {
+      const maxGrad = activeProfileResult?.max_adjacent_gradient_mm_per_px;
+      const baseReq = {
         workspace_dir: workspaceDir.trim(),
         conda_env_path: condaEnvPath,
         mintpy_rel_dir: resolvedMintpyRelDir,
       };
+      const auditReq = {
+        ...baseReq,
+        ...(isFiniteNumber(maxGrad) && maxGrad >= 0
+          ? { max_adjacent_gradient_mm_per_px: maxGrad }
+          : {}),
+      };
       const [auditResp, summaryResp] = await Promise.all([
-        insarTsAuditInvariants(req),
-        insarTsWorkspaceSummary(req),
+        insarTsAuditInvariants(auditReq),
+        insarTsWorkspaceSummary(baseReq),
       ]);
       if (!mountedRef.current || auditGenRef.current !== gen) return;
       setAuditResult(auditResp);
@@ -1131,7 +1156,7 @@ export function InsarTimeSeriesDrawer({
                                 x2={chartWidth - PAD_R}
                                 y1={tick.y}
                                 y2={tick.y}
-                                stroke={isZero ? MINTPY_PLOT_COLORS.zeroLine : MINTPY_PLOT_COLORS.grid}
+                                stroke={isZero ? "var(--sp-text-muted)" : "var(--sp-line)"}
                                 strokeDasharray={isZero ? "3,3" : isEdge ? undefined : "2,4"}
                                 strokeWidth={1}
                               />
@@ -1141,7 +1166,7 @@ export function InsarTimeSeriesDrawer({
                                 y={tick.y + 4}
                                 textAnchor="end"
                                 fontSize={11}
-                                fill={MINTPY_PLOT_COLORS.axis}
+                                fill="var(--sp-text-muted)"
                               >
                                 {tick.label}
                               </text>
@@ -1183,7 +1208,7 @@ export function InsarTimeSeriesDrawer({
                             x2={activeHover.x}
                             y1={PAD_T}
                             y2={CHART_H - PAD_B}
-                            stroke={MINTPY_PLOT_COLORS.hoverLine}
+                            stroke="var(--sp-text-muted)"
                             strokeDasharray="2,2"
                             strokeWidth={1}
                           />
@@ -1202,7 +1227,7 @@ export function InsarTimeSeriesDrawer({
                                       : "middle"
                                 }
                                 fontSize={10}
-                                fill={MINTPY_PLOT_COLORS.axis}
+                                fill="var(--sp-text-muted)"
                               >
                                 {pt.axisLabel}
                               </text>
@@ -1311,6 +1336,7 @@ export function InsarTimeSeriesDrawer({
           pickingEndpoint={pickingTransectEndpoint}
           onRequestPickEndpoint={onRequestPickTransectEndpoint}
           onInvariantFlagsChange={setProfileFlags}
+          onProfileResult={setActiveProfileResult}
           onExportCsvOverride={onExportProfileCsvOverride}
         />
       )}

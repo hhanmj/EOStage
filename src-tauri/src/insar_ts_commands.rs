@@ -16,7 +16,9 @@ use crate::application::ApplicationServiceState;
 use crate::external_gis_bridge::redact_sensitive_text;
 use crate::hyp3::{load_store_unlocked as load_hyp3_store_unlocked, Hyp3RuntimeState};
 use crate::ifg_manifest::IfgManifestRuntimeState;
-use crate::insar_mintpy::InsarMintpyRuntimeState;
+use crate::insar_project::{
+    InsarProjectRuntimeState, INSAR_PROJECTS_INDEX_FILENAME, INSAR_PROJECT_MANIFEST_FILENAME,
+};
 use crate::insar_ts_engine::{
     default_engine_with_trusted_env, AuditInvariantsRequest, AuditInvariantsResponse,
     QueryPointRequest, QueryPointResponse, QueryProfileRequest, QueryProfileResponse,
@@ -32,12 +34,32 @@ const IFG_MANIFEST_FILE: &str = "ifg_product_manifest.v1.json";
 struct IfgManifestAuthView {
     #[serde(default)]
     materialized_workspaces: Vec<String>,
-    #[serde(default)]
-    stacks: Vec<IfgManifestStackAuthView>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct IfgManifestStackAuthView {
+struct ProjectIndexAuthView {
+    #[serde(default)]
+    entries: Vec<ProjectIndexEntryAuthView>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectIndexEntryAuthView {
+    #[serde(default)]
+    root_dir: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectManifestAuthView {
+    #[serde(default)]
+    root_dir: String,
+    #[serde(default)]
+    linked_mintpy_workspace_dir: Option<String>,
+    #[serde(default)]
+    runs: Vec<ProjectRunAuthView>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectRunAuthView {
     #[serde(default)]
     workspace_dir: Option<String>,
 }
@@ -90,12 +112,33 @@ fn map_join_error(err: impl std::fmt::Display) -> ShellError {
     shell_err
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_root_alias(path: &Path) -> bool {
+    let expected = match path.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    std::fs::read_link(path)
+        .map(|target| {
+            let s = target.to_string_lossy();
+            s == expected || s == format!("/{expected}")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_root_alias(_path: &Path) -> bool {
+    false
+}
+
 fn reject_symlink_ancestors(path: &Path) -> Result<(), TsEngineError> {
     let mut cur = PathBuf::new();
     for comp in path.components() {
         cur.push(comp);
         if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() && !is_macos_root_alias(&cur) {
                 return Err(TsEngineError::new(
                     "INV-BOUNDS-007",
                     "workspace root path must not contain symlinks",
@@ -104,6 +147,15 @@ fn reject_symlink_ancestors(path: &Path) -> Result<(), TsEngineError> {
         }
     }
     Ok(())
+}
+
+fn read_non_symlink_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 fn canonicalize_authorized_entry(path: &Path) -> Option<PathBuf> {
@@ -120,28 +172,21 @@ fn canonicalize_authorized_entry(path: &Path) -> Option<PathBuf> {
 
 fn collect_manifest_authorized_workspaces(data_dir: &Path) -> Vec<PathBuf> {
     let path = data_dir.join(IFG_MANIFEST_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(parsed) = read_non_symlink_json_file::<IfgManifestAuthView>(&path) else {
         return Vec::new();
     };
-    let Ok(parsed) = serde_json::from_str::<IfgManifestAuthView>(&text) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for ws in parsed.materialized_workspaces {
-        let trimmed = ws.trim();
-        if !trimmed.is_empty() {
-            out.push(PathBuf::from(trimmed));
-        }
-    }
-    for stack in parsed.stacks {
-        if let Some(ws) = stack.workspace_dir {
+    parsed
+        .materialized_workspaces
+        .into_iter()
+        .filter_map(|ws| {
             let trimmed = ws.trim();
-            if !trimmed.is_empty() {
-                out.push(PathBuf::from(trimmed));
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
             }
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 fn collect_hyp3_authorized_workspaces(data_dir: &Path) -> Vec<PathBuf> {
@@ -162,9 +207,52 @@ fn collect_hyp3_authorized_workspaces(data_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+fn collect_project_authorized_workspaces(data_dir: &Path) -> Vec<PathBuf> {
+    let index_path = data_dir.join(INSAR_PROJECTS_INDEX_FILENAME);
+    let Some(index) = read_non_symlink_json_file::<ProjectIndexAuthView>(&index_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in index.entries {
+        let root_trimmed = entry.root_dir.trim();
+        if root_trimmed.is_empty() {
+            continue;
+        }
+        let root_path = PathBuf::from(root_trimmed);
+        if canonicalize_authorized_entry(&root_path).is_none() {
+            continue;
+        }
+        out.push(root_path.clone());
+        let manifest_path = root_path.join(INSAR_PROJECT_MANIFEST_FILENAME);
+        let Some(manifest) = read_non_symlink_json_file::<ProjectManifestAuthView>(&manifest_path)
+        else {
+            continue;
+        };
+        let manifest_root = manifest.root_dir.trim();
+        if !manifest_root.is_empty() {
+            out.push(PathBuf::from(manifest_root));
+        }
+        if let Some(linked) = manifest.linked_mintpy_workspace_dir {
+            let trimmed = linked.trim();
+            if !trimmed.is_empty() {
+                out.push(PathBuf::from(trimmed));
+            }
+        }
+        for run in manifest.runs {
+            if let Some(ws) = run.workspace_dir {
+                let trimmed = ws.trim();
+                if !trimmed.is_empty() {
+                    out.push(PathBuf::from(trimmed));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Pure fail-closed workspace authorization check accepting exact canonical
-/// matches against registered V2 workspace roots or authorized materialized
-/// InSAR workspace directories.
+/// matches against registered V2 workspace roots, registered InSAR project
+/// roots/runs, or authorized materialized InSAR workspace directories.
 fn authorize_workspace_root_from_sources(
     raw_workspace_dir: &str,
     v2_roots: &[PathBuf],
@@ -214,10 +302,11 @@ fn authorize_workspace_root_from_sources(
     Ok(cand_canon)
 }
 
-/// Validates that the requested `workspace_dir` matches a host-registered V2
-/// workspace root or an already-authorized materialized InSAR workspace tracked
-/// by `IfgManifestRuntimeState`, `Hyp3RuntimeState`, or `InsarMintpyRuntimeState`
-/// (rejecting ancestor symlinks and unregistered paths).
+/// Validates that the requested `workspace_dir` matches a trusted host-registered
+/// authority: V2 `AgentHostState` workspaces, `IfgManifestRuntimeState`
+/// materialized workspaces, `Hyp3RuntimeState` materialized workspaces, or
+/// `InsarProjectRuntimeState` project roots/linked/run workspaces.
+/// Status caches are never treated as authorization authorities.
 fn authorize_workspace_root(
     app: &tauri::AppHandle,
     raw_workspace_dir: &str,
@@ -252,18 +341,8 @@ fn authorize_workspace_root(
     }
 
     if let Some(data_dir_path) = data_dir.as_deref() {
-        if let Some(ifg_state) = app.try_state::<IfgManifestRuntimeState>() {
+        if app.try_state::<IfgManifestRuntimeState>().is_some() {
             any_registry = true;
-            if let Ok(resp) = ifg_state.list_manifests_readonly(data_dir_path) {
-                for stack in resp.stacks {
-                    if let Some(ws) = stack.workspace_dir {
-                        let trimmed = ws.trim();
-                        if !trimmed.is_empty() {
-                            materialized.push(PathBuf::from(trimmed));
-                        }
-                    }
-                }
-            }
             materialized.extend(collect_manifest_authorized_workspaces(data_dir_path));
         }
 
@@ -271,15 +350,10 @@ fn authorize_workspace_root(
             any_registry = true;
             materialized.extend(collect_hyp3_authorized_workspaces(data_dir_path));
         }
-    }
 
-    if let Some(mintpy_state) = app.try_state::<InsarMintpyRuntimeState>() {
-        any_registry = true;
-        if let Some(status) = mintpy_state.latest_status() {
-            let trimmed = status.workspace_dir.trim();
-            if !trimmed.is_empty() {
-                materialized.push(PathBuf::from(trimmed));
-            }
+        if app.try_state::<InsarProjectRuntimeState>().is_some() {
+            any_registry = true;
+            materialized.extend(collect_project_authorized_workspaces(data_dir_path));
         }
     }
 
@@ -399,10 +473,10 @@ mod tests {
         let root = make_temp_dir("auth");
         let v2_ws = root.join("v2_project");
         let mat_ws = root.join("materialized_insar_ws");
-        let rogue_ws = root.join("unregistered_dir");
+        let rogue_status_ws = root.join("untrusted_status_cache_dir");
         fs::create_dir_all(&v2_ws).expect("create v2_ws");
         fs::create_dir_all(&mat_ws).expect("create mat_ws");
-        fs::create_dir_all(&rogue_ws).expect("create rogue_ws");
+        fs::create_dir_all(&rogue_status_ws).expect("create rogue_status_ws");
 
         let v2_canon = fs::canonicalize(&v2_ws).expect("canon v2");
         let mat_canon = fs::canonicalize(&mat_ws).expect("canon mat");
@@ -431,9 +505,9 @@ mod tests {
             crate::acp_host::strip_windows_verbatim_prefix(&mat_canon)
         );
 
-        // Unregistered directory strictly rejected with INV-BOUNDS-007.
+        // Unregistered/status-cache-only directory strictly rejected with INV-BOUNDS-007.
         let err_rogue = authorize_workspace_root_from_sources(
-            rogue_ws.to_str().expect("utf8 path"),
+            rogue_status_ws.to_str().expect("utf8 path"),
             std::slice::from_ref(&v2_ws),
             std::slice::from_ref(&mat_ws),
         )
@@ -479,19 +553,18 @@ mod tests {
     }
 
     #[test]
-    fn collect_manifest_authorized_workspaces_reads_materialized_and_stack_entries() {
+    fn collect_manifest_authorized_workspaces_reads_only_materialized_entries() {
         let data_dir = make_temp_dir("manifest_auth");
         let mat_a = data_dir.join("ws_a");
-        let mat_b = data_dir.join("ws_b");
+        let stack_only = data_dir.join("stack_only_unmaterialized");
         fs::create_dir_all(&mat_a).expect("create ws_a");
-        fs::create_dir_all(&mat_b).expect("create ws_b");
+        fs::create_dir_all(&stack_only).expect("create stack_only");
 
         let manifest = serde_json::json!({
             "schema_version": 1,
             "materialized_workspaces": [mat_a],
             "stacks": [
-                { "workspace_dir": mat_b },
-                { "workspace_dir": null }
+                { "workspace_dir": stack_only }
             ]
         });
         fs::write(
@@ -501,7 +574,7 @@ mod tests {
         .expect("write manifest");
 
         let collected = collect_manifest_authorized_workspaces(&data_dir);
-        assert_eq!(collected.len(), 2);
+        assert_eq!(collected.len(), 1);
         assert!(authorize_workspace_root_from_sources(
             mat_a.to_str().expect("utf8"),
             &[],
@@ -509,12 +582,106 @@ mod tests {
         )
         .is_ok());
         assert!(authorize_workspace_root_from_sources(
-            mat_b.to_str().expect("utf8"),
+            stack_only.to_str().expect("utf8"),
+            &[],
+            &collected,
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn collect_project_authorized_workspaces_reads_root_linked_and_run_dirs() {
+        let data_dir = make_temp_dir("project_auth");
+        let proj_root = data_dir.join("proj_a");
+        let linked_ws = data_dir.join("linked_ws");
+        let run_ws = proj_root.join("04_Inversion_Runs").join("run_1");
+        let rogue_ws = data_dir.join("rogue_ws");
+        fs::create_dir_all(&proj_root).expect("create proj_root");
+        fs::create_dir_all(&linked_ws).expect("create linked_ws");
+        fs::create_dir_all(&run_ws).expect("create run_ws");
+        fs::create_dir_all(&rogue_ws).expect("create rogue_ws");
+
+        let index = serde_json::json!({
+            "schema_version": 1,
+            "entries": [
+                {
+                    "project_id": "proj-1",
+                    "name": "Proj A",
+                    "root_dir": proj_root,
+                    "updated_at": "2026-12-31T00:00:00Z"
+                }
+            ]
+        });
+        fs::write(
+            data_dir.join(INSAR_PROJECTS_INDEX_FILENAME),
+            serde_json::to_string(&index).expect("serialize index"),
+        )
+        .expect("write index");
+
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "project_id": "proj-1",
+            "name": "Proj A",
+            "root_dir": proj_root,
+            "linked_mintpy_workspace_dir": linked_ws,
+            "runs": [
+                { "workspace_dir": run_ws },
+                { "workspace_dir": null }
+            ]
+        });
+        fs::write(
+            proj_root.join(INSAR_PROJECT_MANIFEST_FILENAME),
+            serde_json::to_string(&manifest).expect("serialize manifest"),
+        )
+        .expect("write manifest");
+
+        let collected = collect_project_authorized_workspaces(&data_dir);
+        assert!(authorize_workspace_root_from_sources(
+            proj_root.to_str().expect("utf8"),
             &[],
             &collected,
         )
         .is_ok());
+        assert!(authorize_workspace_root_from_sources(
+            linked_ws.to_str().expect("utf8"),
+            &[],
+            &collected,
+        )
+        .is_ok());
+        assert!(authorize_workspace_root_from_sources(
+            run_ws.to_str().expect("utf8"),
+            &[],
+            &collected,
+        )
+        .is_ok());
+        assert_eq!(
+            authorize_workspace_root_from_sources(
+                rogue_ws.to_str().expect("utf8"),
+                &[],
+                &collected,
+            )
+            .expect_err("rogue dir must fail")
+            .code,
+            "INV-BOUNDS-007"
+        );
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_root_alias_allows_var_alias_and_rejects_arbitrary_symlink() {
+        let root = make_temp_dir("macos_alias");
+        let real = root.join("real");
+        let fake = root.join("fake_link");
+        fs::create_dir_all(&real).expect("create real");
+        std::os::unix::fs::symlink(&real, &fake).expect("create fake link");
+
+        assert!(is_macos_root_alias(Path::new("/var")));
+        assert!(!is_macos_root_alias(&fake));
+        assert!(reject_symlink_ancestors(&fake).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

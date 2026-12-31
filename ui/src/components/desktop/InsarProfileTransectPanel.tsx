@@ -125,6 +125,7 @@ export function InsarProfileTransectPanel({
       [
         workspaceDir ?? "",
         mintpyRelDir || "mintpy",
+        condaEnvPath ?? "",
         startLatText.trim(),
         startLonText.trim(),
         endLatText.trim(),
@@ -134,6 +135,7 @@ export function InsarProfileTransectPanel({
         epochDateText.trim(),
       ].join("|"),
     [
+      condaEnvPath,
       endLatText,
       endLonText,
       epochDateText,
@@ -158,7 +160,7 @@ export function InsarProfileTransectPanel({
     };
   }, []);
 
-  // Reset in-flight state, loading flag, and stale profile whenever workspace changes.
+  // Reset in-flight state, loading flag, and stale profile whenever workspace or runtime env changes.
   useEffect(() => {
     requestGenRef.current += 1;
     setLoading(false);
@@ -167,7 +169,7 @@ export function InsarProfileTransectPanel({
     setHoverIdx(null);
     onInvariantFlagsChange?.([]);
     onProfileResult?.(null);
-  }, [mintpyRelDir, onInvariantFlagsChange, onProfileResult, workspaceDir]);
+  }, [condaEnvPath, mintpyRelDir, onInvariantFlagsChange, onProfileResult, workspaceDir]);
 
   // Clear parent invariant flags whenever inputs diverge from the stored profile key.
   useEffect(() => {

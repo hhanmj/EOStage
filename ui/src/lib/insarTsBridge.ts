@@ -351,7 +351,17 @@ export function resolveAuthorizedTsTarget(
   const cleanPipeline = pipelineWs.trim().replace(/\\/g, "/").replace(/\/+$/, "");
   if (!cleanPipeline) return null;
 
-  const effectiveMintpy = (mintpyDir ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "") || `${cleanPipeline}/mintpy`;
+  // Resolve relative mintpyDir (e.g. "mintpy") against pipelineWs FIRST, then relativize to registered root.
+  const rawMintpy = (mintpyDir ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  let effectiveMintpy: string;
+  if (!rawMintpy) {
+    effectiveMintpy = `${cleanPipeline}/mintpy`;
+  } else if (rawMintpy.startsWith("/") || /^[A-Za-z]:\//.test(rawMintpy)) {
+    effectiveMintpy = rawMintpy;
+  } else {
+    if (rawMintpy.split("/").some((seg) => seg === "..")) return null;
+    effectiveMintpy = `${cleanPipeline}/${rawMintpy}`;
+  }
 
   if (registeredWorkspaceRoots && registeredWorkspaceRoots.length > 0) {
     let bestRoot: string | null = null;
@@ -371,7 +381,7 @@ export function resolveAuthorizedTsTarget(
     }
   }
 
-  const rel = resolveMintpyRelDir(cleanPipeline, mintpyDir);
+  const rel = resolveMintpyRelDir(cleanPipeline, effectiveMintpy);
   if (!rel) return null;
   return { workspace_dir: pipelineWs.trim(), mintpy_rel_dir: rel };
 }
@@ -436,12 +446,19 @@ export function buildQueryPointPayload(
   }
   const hasLatLon = isFiniteNumber(request.lat) && isFiniteNumber(request.lon);
   const hasRowCol = isFiniteNumber(request.row) && isFiniteNumber(request.col);
+  const hasAnyLatLon = request.lat !== undefined || request.lon !== undefined;
+  const hasAnyRowCol = request.row !== undefined || request.col !== undefined;
+  if (hasAnyLatLon && hasAnyRowCol) {
+    throw new Error("INVALID_COORDS: specify either (lat, lon) or (row, col), not both.");
+  }
   if (hasLatLon) {
     payload.lat = request.lat;
     payload.lon = request.lon;
   } else if (hasRowCol) {
     payload.row = Math.trunc(request.row as number);
     payload.col = Math.trunc(request.col as number);
+  } else {
+    throw new Error("INVALID_COORDS: provide a complete (lat, lon) or (row, col) coordinate pair.");
   }
   if (request.fit_model) payload.fit_model = request.fit_model;
   if (request.step_date !== undefined) {
@@ -662,6 +679,16 @@ export function sanitizeProfileCsvFilename(epochDate?: string | null): string {
  * non-finite values, and neutralizes spreadsheet formula prefixes on text cells.
  */
 export function formatProfileSamplesCsv(profile: InsarTsQueryProfileResponse): string {
+  const metaParts = [
+    `los_sign=${profile.los_sign}`,
+    `epoch_date=${normalizeYyyyMmDd(profile.epoch_date) ?? "latest"}`,
+    `requested_swath_width_m=${isFiniteNumber(profile.swath_width_m) ? profile.swath_width_m : 0}`,
+    isFiniteNumber(profile.effective_swath_width_m)
+      ? `effective_swath_width_m=${profile.effective_swath_width_m}`
+      : null,
+    isFiniteNumber(profile.wavelength_m) ? `wavelength_m=${profile.wavelength_m}` : null,
+  ].filter((x): x is string => x !== null);
+  const metaLine = escapeCsvStringCell(`# EOStage Profile Transect (${metaParts.join(", ")})`);
   const header = [
     "index",
     "distance_km",
@@ -703,7 +730,7 @@ export function formatProfileSamplesCsv(profile: InsarTsQueryProfileResponse): s
     ].join(","),
   );
 
-  return [header, ...rows].join("\n");
+  return [metaLine, header, ...rows].join("\n");
 }
 
 /**
@@ -740,7 +767,9 @@ export function formatPointSeriesCsv(params: {
     isFiniteNumber(params.lat) ? `lat=${params.lat.toFixed(6)}` : null,
     isFiniteNumber(params.lon) ? `lon=${params.lon.toFixed(6)}` : null,
   ].filter((x): x is string => x !== null);
-  const metaLine = `# EOStage InSAR Point Time Series (${metaParts.join(", ")})`;
+  const metaLine = escapeCsvStringCell(
+    `# EOStage InSAR Point Time Series (${metaParts.join(", ")})`,
+  );
   const header = "date,raw_mm,corrected_mm,fitted_mm,residual_mm";
   const fmtOpt = (v: number | undefined): string => (isFiniteNumber(v) ? v.toFixed(3) : "");
   const rows = params.dates.map((d, i) => {

@@ -630,6 +630,11 @@ export function InsarInversionTab({
   const [pickingTransectEndpoint, setPickingTransectEndpoint] = useState<"start" | "end" | null>(
     null,
   );
+  const [appliedPixelSig, setAppliedPixelSig] = useState<{
+    fitModel: InsarTsFitModel;
+    stepDate: string | null;
+    compareRefKey: string | null;
+  } | null>(null);
   const [lastPickedCoords, setLastPickedCoords] = useState<{ row: number; col: number } | null>(null);
   const pixelQueryTrackerRef = useRef(createInsarMapGenerationTracker());
 
@@ -764,6 +769,8 @@ export function InsarInversionTab({
     setTransectEnd(null);
     setPickingTransectEndpoint(null);
     setDrawerStepDate("");
+    setAppliedPixelSig(null);
+    setQueryingPixel(false);
     if (!runningPipeline) {
       pixelQueryTrackerRef.current.resetOverlay();
       setActivePipelineWs("");
@@ -1314,12 +1321,18 @@ export function InsarInversionTab({
     }
   }, [drawerStepDate, stepFuncDate]);
 
-  // Cancel active transect endpoint pick whenever leaving Step 05.
+  // Cancel active transect endpoint pick whenever leaving Step 05 or unmounting.
   useEffect(() => {
     if (currentStep !== "05" && pickingTransectEndpoint !== null) {
       setPickingTransectEndpoint(null);
     }
   }, [currentStep, pickingTransectEndpoint]);
+
+  useEffect(() => {
+    return () => {
+      setPickingTransectEndpoint(null);
+    };
+  }, []);
 
   const queryPreferredPoint = useCallback(
     async (
@@ -1399,13 +1412,23 @@ export function InsarInversionTab({
       stepDateOverride?: string,
       refOverride?: InsarTimeSeriesReferencePixel | null,
     ) => {
+      const requestedModel = modelOverride ?? fitModel;
+      const requestedStep =
+        requestedModel === "linear_step"
+          ? normalizeYyyyMmDd(stepDateOverride ?? drawerStepDate)
+          : null;
+      const effRef = refOverride === undefined ? drawerReferencePixel : refOverride;
+      const compareRefKey =
+        effRef && isFiniteNumber(effRef.lat) && isFiniteNumber(effRef.lon)
+          ? `${effRef.lat.toFixed(6)},${effRef.lon.toFixed(6)}`
+          : null;
       const token = pixelQueryTrackerRef.current.beginPixelQuery();
       setQueryingPixel(true);
       try {
         const px = await queryPreferredPoint(
           wsPath,
           { row, col },
-          modelOverride ?? fitModel,
+          requestedModel,
           stepDateOverride,
           refOverride,
         );
@@ -1420,9 +1443,24 @@ export function InsarInversionTab({
         } else {
           setLastPickedCoords(null);
         }
+        const appliedModel: InsarTsFitModel =
+          px.fit_model === "linear_step"
+            ? "linear_step"
+            : px.fit_model === "linear_seasonal"
+              ? "linear_seasonal"
+              : requestedModel === "linear_step" && !requestedStep
+                ? "linear"
+                : requestedModel;
+        setAppliedPixelSig({
+          fitModel: appliedModel,
+          stepDate: appliedModel === "linear_step" ? requestedStep : null,
+          compareRefKey: px.compare_reference_applied === true ? compareRefKey : null,
+        });
         setPixelData(px);
       } catch (err) {
         if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
+        setAppliedPixelSig(null);
+        setPixelData(null);
         setPipelineErrorCode(extractInsarErrorCode(err));
         setPipelineError(extractHyp3ErrorMessage(err));
       } finally {
@@ -1431,11 +1469,19 @@ export function InsarInversionTab({
         }
       }
     },
-    [fitModel, queryPreferredPoint]
+    [drawerReferencePixel, drawerStepDate, fitModel, queryPreferredPoint]
   );
 
   const loadPixelByLatLon = useCallback(
     async (wsPath: string, lat: number, lon: number) => {
+      const requestedStep =
+        fitModel === "linear_step" ? normalizeYyyyMmDd(drawerStepDate) : null;
+      const compareRefKey =
+        drawerReferencePixel &&
+        isFiniteNumber(drawerReferencePixel.lat) &&
+        isFiniteNumber(drawerReferencePixel.lon)
+          ? `${drawerReferencePixel.lat.toFixed(6)},${drawerReferencePixel.lon.toFixed(6)}`
+          : null;
       const token = pixelQueryTrackerRef.current.beginPixelQuery();
       setQueryingPixel(true);
       try {
@@ -1446,9 +1492,24 @@ export function InsarInversionTab({
         } else {
           setLastPickedCoords(null);
         }
+        const appliedModel: InsarTsFitModel =
+          px.fit_model === "linear_step"
+            ? "linear_step"
+            : px.fit_model === "linear_seasonal"
+              ? "linear_seasonal"
+              : fitModel === "linear_step" && !requestedStep
+                ? "linear"
+                : fitModel;
+        setAppliedPixelSig({
+          fitModel: appliedModel,
+          stepDate: appliedModel === "linear_step" ? requestedStep : null,
+          compareRefKey: px.compare_reference_applied === true ? compareRefKey : null,
+        });
         setPixelData(px);
       } catch (err) {
         if (!pixelQueryTrackerRef.current.isPixelQueryCurrent(token)) return;
+        setAppliedPixelSig(null);
+        setPixelData(null);
         setPipelineErrorCode(extractInsarErrorCode(err));
         setPipelineError(extractHyp3ErrorMessage(err));
       } finally {
@@ -1457,7 +1518,7 @@ export function InsarInversionTab({
         }
       }
     },
-    [fitModel, queryPreferredPoint]
+    [drawerReferencePixel, drawerStepDate, fitModel, queryPreferredPoint]
   );
 
   const handleRunMintpyPipeline = async (
@@ -1523,6 +1584,8 @@ export function InsarInversionTab({
     setWorkspaceErrorCode(null);
     setOverviewData(null);
     setPixelData(null);
+    setAppliedPixelSig(null);
+    setQueryingPixel(false);
     setLastPickedCoords(null);
     setDrawerReferencePixel(null);
     setPinnedPixels([]);
@@ -2235,6 +2298,8 @@ export function InsarInversionTab({
         setOverviewData(null);
         setCorrectionsReport(null);
         setPixelData(null);
+        setAppliedPixelSig(null);
+        setQueryingPixel(false);
         setLastPickedCoords(null);
         setDrawerReferencePixel(null);
         setPinnedPixels([]);
@@ -2696,18 +2761,28 @@ export function InsarInversionTab({
     try {
       if (
         fmt === "csv" &&
-        (fitModel === "linear_step" || effectiveStep05PixelData?.fit_model === "linear_step") &&
-        effectiveStep05PixelData?.status === "ok" &&
-        Array.isArray(effectiveStep05PixelData.dates) &&
-        Array.isArray(effectiveStep05PixelData.corrected_mm)
+        (fitModel === "linear_step" || effectiveStep05PixelData?.fit_model === "linear_step")
       ) {
         const cleanStep = normalizeYyyyMmDd(drawerStepDate);
+        const hasValidStepExport =
+          effectiveStep05PixelData?.status === "ok" &&
+          effectiveStep05PixelData.fit_model === "linear_step" &&
+          cleanStep !== null &&
+          appliedPixelSig?.stepDate === cleanStep &&
+          Array.isArray(effectiveStep05PixelData.dates) &&
+          Array.isArray(effectiveStep05PixelData.corrected_mm) &&
+          Array.isArray(effectiveStep05PixelData.fitted_mm) &&
+          effectiveStep05PixelData.fitted_mm.length === effectiveStep05PixelData.dates.length;
+        if (!hasValidStepExport || !effectiveStep05PixelData?.dates || !effectiveStep05PixelData.corrected_mm) {
+          setPipelineError(t("panels.hyp3.tsStepDatePrompt"));
+          return;
+        }
         const csv = formatPointSeriesCsv({
           row: effectiveStep05PixelData.row,
           col: effectiveStep05PixelData.col,
           lat: effectiveStep05PixelData.lat,
           lon: effectiveStep05PixelData.lon,
-          fitModel: effectiveStep05PixelData.fit_model ?? fitModel,
+          fitModel: "linear_step",
           stepDate: cleanStep,
           losSign: effectiveStep05PixelData.los_sign,
           wavelengthM: effectiveStep05PixelData.wavelength_m,
@@ -2719,7 +2794,7 @@ export function InsarInversionTab({
           fittedMm: effectiveStep05PixelData.fitted_mm,
           residualMm: effectiveStep05PixelData.residual_mm,
         });
-        const filename = `eostage_point_linear_step_${cleanStep ?? "custom"}.csv`;
+        const filename = `eostage_point_linear_step_${cleanStep}.csv`;
         try {
           const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
           const url = URL.createObjectURL(blob);
@@ -2731,10 +2806,10 @@ export function InsarInversionTab({
           a.click();
           document.body.removeChild(a);
           URL.revokeObjectURL(url);
-        } catch {
-          // ignore download errors in headless environment
+          emitTopToast({ tone: "success", text: t("panels.hyp3.tsPointStepCsvDone") });
+        } catch (downloadErr) {
+          setPipelineError(extractHyp3ErrorMessage(downloadErr));
         }
-        emitTopToast({ tone: "success", text: t("panels.hyp3.tsPointStepCsvDone") });
         return;
       }
       const csvRefParams =
@@ -2949,11 +3024,21 @@ export function InsarInversionTab({
       drawerReferencePixel,
     );
     if (reRef.dates.length === 0) return pixelData;
+    const residuals = reRef.valuesMm.map((v, i) => v - (reRef.trendMm[i] ?? v));
+    const rms =
+      residuals.length >= 2
+        ? Math.sqrt(residuals.reduce((acc, r) => acc + r * r, 0) / residuals.length)
+        : null;
     return {
       ...pixelData,
+      fit_model: "linear",
+      step_offset_mm: null,
+      seasonal_amplitude_mm: null,
+      fit_rms_mm: rms !== null && Number.isFinite(rms) ? rms : null,
       dates: reRef.dates,
       corrected_mm: reRef.valuesMm,
       fitted_mm: reRef.trendMm,
+      residual_mm: residuals,
       velocity_mm_yr: reRef.velocityMmYr,
       fitted_velocity_mm_yr: reRef.velocityMmYr,
       reference_lat: drawerReferencePixel.lat ?? pixelData.reference_lat,
@@ -4559,6 +4644,7 @@ export function InsarInversionTab({
                     }
                   }}
                   stepDate={drawerStepDate}
+                  appliedStepDate={appliedPixelSig?.stepDate ?? null}
                   onChangeStepDate={(d) => {
                     setDrawerStepDate(d);
                     if (

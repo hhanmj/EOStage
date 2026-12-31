@@ -310,6 +310,11 @@ export function InsarProcessingPage({
   }, [clearPendingVelocityDisplay]);
   const activeProjectRef = useRef<InsarProjectInspection | null>(null);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [activeProjectRootDir, setActiveProjectRootDir] = useState<string | null>(null);
+  const registeredWorkspaceRoots = useMemo(
+    () => (activeProjectRootDir ? [activeProjectRootDir] : []),
+    [activeProjectRootDir],
+  );
 
   const refreshEntryStackCount = useCallback(async () => {
     if (!(isTauriDesktopHost() || hasIfgManifestTestAdapterForTests())) return;
@@ -2357,6 +2362,8 @@ export function InsarProcessingPage({
             }
             activeProjectRef.current = insp;
             setActiveProjectId((prev) => (prev === nextProjId ? prev : nextProjId));
+            const nextRoot = insp?.manifest.root_dir?.trim() || null;
+            setActiveProjectRootDir((prev) => (prev === nextRoot ? prev : nextRoot));
           }}
           onRequestRunPipeline={(eff, linkedWs, linkedMid) => {
             const proj = activeProjectRef.current;
@@ -2718,6 +2725,7 @@ export function InsarProcessingPage({
             onOpenLocalHyp3DinsarPair={(inputPath) => void handleOpenHyp3DinsarPair(inputPath)}
             openingLocalHyp3Pair={openingLocalHyp3Pair}
             activeDinsarPair={activeDinsarPair}
+            registeredWorkspaceRoots={registeredWorkspaceRoots}
             onReopenActiveDinsarMap={
               activeDinsarPair && onPushToMap ? handleReopenActiveDinsarMap : undefined
             }

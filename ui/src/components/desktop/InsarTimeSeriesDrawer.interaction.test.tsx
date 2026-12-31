@@ -847,12 +847,13 @@ test("InsarTimeSeriesDrawer Profile Transect tab queries backend, breaks NaN SVG
   assert.equal((dAttr.match(/M/g) ?? []).length, 2, `Expected gap break in path, got: ${dAttr}`);
   assert.equal(view.getByTestId("insar-profile-point-3").getAttribute("data-aliasing-risk"), "exceeded");
 
-  // Export CSV preserves 0.000 and leaves masked sample empty
+  // Export CSV preserves 0.000 and leaves masked sample empty (line 0 = metadata header, line 1 = column header)
   fireEvent.click(view.getByTestId("insar-profile-export-csv-btn"));
   assert.equal(capturedFilename, "eostage_profile_20250101.csv");
   const csvLines = capturedCsv.split("\n");
-  assert.match(csvLines[1], /,true,0\.0000,0\.5000,0\.000,/);
-  assert.match(csvLines[2], /,false,,,,,,,none$/);
+  assert.match(csvLines[0], /# EOStage Profile Transect/);
+  assert.match(csvLines[2], /,true,0\.0000,0\.5000,0\.000,/);
+  assert.match(csvLines[3], /,false,,,,,,,none$/);
 
   // Run Physical Audit & verify workspace summary + checklist
   fireEvent.click(view.getByTestId("insar-ts-run-audit-btn"));
@@ -1079,4 +1080,158 @@ test("InsarProfileTransectPanel invalidates stale profile on edit, clears loadin
   });
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(view.queryByTestId("insar-profile-svg") === null);
+});
+
+test("InsarTimeSeriesDrawer Profile tab works uncontrolled when only onChangeActiveTab is passed, and forwards max gradient to audit", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  const tabEvents: string[] = [];
+  let auditedMaxGrad: number | undefined;
+
+  setInsarTsTestAdapterForTests({
+    queryProfile: async () => ({
+      status: "ok",
+      unit: "mm",
+      los_sign: "positive_toward_satellite",
+      swath_width_m: 0,
+      total_distance_km: 1.0,
+      nyquist_gradient_mm_per_px: 13.866,
+      max_adjacent_gradient_mm_per_px: 19.25,
+      aliasing_warning_count: 1,
+      samples: [
+        {
+          index: 0,
+          distance_km: 0,
+          lat: 39.9,
+          lon: 116.4,
+          row: 1,
+          col: 1,
+          valid: true,
+          velocity_mm_yr: 0,
+          velocity_std_mm_yr: 0.5,
+          cumulative_disp_mm: 0,
+          temporal_coherence: 0.9,
+          dem_height_m: 50,
+          adjacent_gradient_mm_per_px: 0,
+          aliasing_risk: "none",
+        },
+        {
+          index: 1,
+          distance_km: 1.0,
+          lat: 39.91,
+          lon: 116.41,
+          row: 2,
+          col: 2,
+          valid: true,
+          velocity_mm_yr: -20,
+          velocity_std_mm_yr: 0.5,
+          cumulative_disp_mm: -19.25,
+          temporal_coherence: 0.88,
+          dem_height_m: 55,
+          adjacent_gradient_mm_per_px: 19.25,
+          aliasing_risk: "exceeded",
+        },
+      ],
+      invariant_flags: [],
+    }),
+    auditInvariants: async (req) => {
+      auditedMaxGrad = req.max_adjacent_gradient_mm_per_px;
+      return {
+        overall_status: "fail",
+        pass_count: 6,
+        info_count: 0,
+        warn_count: 0,
+        fail_count: 1,
+        checks: [
+          {
+            code: "INV-ALIAS-002",
+            name: "Aliasing",
+            status: "fail",
+            message: "Gradient exceeds lambda/4 proxy.",
+          },
+        ],
+        invariant_flags: [],
+      };
+    },
+    workspaceSummary: async () => ({
+      files_present: {
+        velocity_h5: true,
+        timeseries_h5: true,
+        timeseries_base_h5: false,
+        temporal_coherence_h5: true,
+        mask_h5: true,
+        geometry_h5: true,
+      },
+      grid: { n_rows: 10, n_cols: 10 },
+      sensor: { los_sign: "positive_toward_satellite" },
+      temporal: { epoch_count: 2 },
+      reference_pixel: { valid: true },
+      velocity_stats_mm_yr: { valid_pixels: 80, total_pixels: 100, valid_ratio: 0.8 },
+      temporal_coherence_stats: { p50: 0.9 },
+      invariant_flags: [],
+    }),
+  });
+
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <InsarTimeSeriesDrawer
+        pixelData={null}
+        referencePixel={null}
+        onSetReferencePixel={() => {}}
+        onResetReferencePixel={() => {}}
+        workspaceDir="/tmp/ws"
+        onChangeActiveTab={(tab) => tabEvents.push(tab)}
+      />
+    </I18nProvider>,
+  );
+
+  fireEvent.click(view.getByTestId("insar-ts-tab-profile"));
+  assert.ok(view.getByTestId("insar-profile-transect-panel"));
+  assert.deepEqual(tabEvents, ["profile"]);
+
+  fireEvent.change(view.getByTestId("insar-profile-start-lat"), { target: { value: "39.90" } });
+  fireEvent.change(view.getByTestId("insar-profile-start-lon"), { target: { value: "116.40" } });
+  fireEvent.change(view.getByTestId("insar-profile-end-lat"), { target: { value: "39.91" } });
+  fireEvent.change(view.getByTestId("insar-profile-end-lon"), { target: { value: "116.41" } });
+  fireEvent.click(view.getByTestId("insar-profile-run-btn"));
+  await waitFor(() => {
+    assert.ok(view.getByTestId("insar-profile-svg"));
+  });
+
+  fireEvent.click(view.getByTestId("insar-ts-run-audit-btn"));
+  await waitFor(() => {
+    assert.equal(auditedMaxGrad, 19.25);
+  });
+});
+
+test("InsarTimeSeriesDrawer invalidates stale step curve when stepDate diverges from appliedStepDate", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <InsarTimeSeriesDrawer
+        pixelData={{
+          status: "ok",
+          row: 1,
+          col: 2,
+          lat: 39.9,
+          lon: 116.4,
+          fit_model: "linear_step",
+          step_offset_mm: -12.5,
+          fit_rms_mm: 0.75,
+          dates: ["20240101", "20240701", "20250101"],
+          corrected_mm: [0, -10, -20],
+          fitted_mm: [0, -10, -20],
+        }}
+        referencePixel={null}
+        onSetReferencePixel={() => {}}
+        onResetReferencePixel={() => {}}
+        fitModel="linear_step"
+        stepDate="20240801"
+        appliedStepDate="20240601"
+      />
+    </I18nProvider>,
+  );
+
+  assert.ok(view.queryByTestId("insar-ts-drawer-step-offset") === null);
+  assert.ok(view.queryByTestId("insar-ts-drawer-trend") === null);
+  assert.match(view.getByTestId("insar-ts-drawer-rms").textContent ?? "", /^--$/);
 });
