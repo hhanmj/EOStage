@@ -899,27 +899,7 @@ fn select_python_env<'a>(
     select_python_env_with_workspace_default(envs, requested, None)
 }
 
-/// Resolves the host-owned read-only `runtime/geo_python` helper directory
-/// when present. Rejects symlinks on the parent `runtime` dir, the leaf
-/// `geo_python` dir, and immediate entries, and returns `None` cleanly if
-/// absent so minimal test environments continue to run without error.
-fn resolve_runtime_geo_python_dir(app_data_dir: &Path) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("runtime").join("geo_python"));
-            #[cfg(target_os = "macos")]
-            if let Some(contents_dir) = exe_dir.parent() {
-                candidates.push(contents_dir.join("Resources/runtime/geo_python"));
-            }
-        }
-    }
-    candidates.push(app_data_dir.join("runtime").join("geo_python"));
-    #[cfg(any(debug_assertions, test))]
-    if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-        candidates.push(repo_root.join("runtime").join("geo_python"));
-    }
-
+fn resolve_runtime_geo_python_dir_from_candidates(candidates: Vec<PathBuf>) -> Option<PathBuf> {
     for cand in candidates {
         let Some(runtime_parent) = cand.parent() else {
             continue;
@@ -948,6 +928,30 @@ fn resolve_runtime_geo_python_dir(app_data_dir: &Path) -> Option<PathBuf> {
         return Some(canonicalize_path_lossy(&cand));
     }
     None
+}
+
+/// Resolves the host-owned read-only `runtime/geo_python` helper directory
+/// when present. Rejects symlinks on the parent `runtime` dir, the leaf
+/// `geo_python` dir, and immediate entries, and returns `None` cleanly if
+/// absent so minimal test environments continue to run without error.
+fn resolve_runtime_geo_python_dir(app_data_dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("runtime").join("geo_python"));
+            #[cfg(target_os = "macos")]
+            if let Some(contents_dir) = exe_dir.parent() {
+                candidates.push(contents_dir.join("Resources/runtime/geo_python"));
+            }
+        }
+    }
+    candidates.push(app_data_dir.join("runtime").join("geo_python"));
+    #[cfg(any(debug_assertions, test))]
+    if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        candidates.push(repo_root.join("runtime").join("geo_python"));
+    }
+
+    resolve_runtime_geo_python_dir_from_candidates(candidates)
 }
 
 /// Optional platform-specific memory limit handle attached to a spawned worker.
@@ -4885,8 +4889,27 @@ print(json.dumps({
     #[test]
     fn resolves_and_mounts_runtime_geo_python_read_only_and_ignores_user_pythonpath() {
         let (root, app_data, policy) = temp_workspace("geo-python-ro");
-        // Missing dir returns None cleanly.
-        assert_eq!(resolve_runtime_geo_python_dir(&app_data), None);
+        let app_candidate = app_data.join("runtime/geo_python");
+        let empty_base = root.join("empty_base");
+        fs::create_dir_all(&empty_base).unwrap();
+
+        // Missing dir returns None cleanly when evaluated without repo fallback.
+        assert_eq!(
+            resolve_runtime_geo_python_dir_from_candidates(vec![
+                empty_base.join("runtime/geo_python")
+            ]),
+            None
+        );
+
+        // When the repo ships runtime/geo_python, default resolution finds it cleanly.
+        if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+            let repo_geo_py = repo_root.join("runtime/geo_python");
+            if repo_geo_py.is_dir() {
+                let resolved_repo = resolve_runtime_geo_python_dir(&empty_base)
+                    .expect("repo runtime/geo_python should resolve");
+                assert_eq!(resolved_repo, canonicalize_path_lossy(&repo_geo_py));
+            }
+        }
 
         // Symlinked runtime/geo_python must be rejected.
         let real_geo_py = root.join("real_geo_python");
@@ -4902,36 +4925,48 @@ print(json.dumps({
             let real_runtime = root.join("real_runtime");
             fs::create_dir_all(real_runtime.join("geo_python")).unwrap();
             std::os::unix::fs::symlink(&real_runtime, app_data.join("runtime")).unwrap();
-            assert_eq!(resolve_runtime_geo_python_dir(&app_data), None);
+            assert_eq!(
+                resolve_runtime_geo_python_dir_from_candidates(vec![app_candidate.clone()]),
+                None
+            );
             fs::remove_file(app_data.join("runtime")).unwrap();
 
             // Symlinked `runtime/geo_python` leaf directory must be rejected.
             fs::create_dir_all(app_data.join("runtime")).unwrap();
-            std::os::unix::fs::symlink(&real_geo_py, app_data.join("runtime/geo_python")).unwrap();
-            assert_eq!(resolve_runtime_geo_python_dir(&app_data), None);
-            fs::remove_file(app_data.join("runtime/geo_python")).unwrap();
+            std::os::unix::fs::symlink(&real_geo_py, &app_candidate).unwrap();
+            assert_eq!(
+                resolve_runtime_geo_python_dir_from_candidates(vec![app_candidate.clone()]),
+                None
+            );
+            fs::remove_file(&app_candidate).unwrap();
 
             // Symlinked `.py` entry inside `runtime/geo_python` must be rejected.
-            let entry_sym_dir = app_data.join("runtime/geo_python");
-            fs::create_dir_all(&entry_sym_dir).unwrap();
+            fs::create_dir_all(&app_candidate).unwrap();
             std::os::unix::fs::symlink(
                 real_geo_py.join("_eostage_common_probe.py"),
-                entry_sym_dir.join("_eostage_common_probe.py"),
+                app_candidate.join("_eostage_common_probe.py"),
             )
             .unwrap();
-            assert_eq!(resolve_runtime_geo_python_dir(&app_data), None);
-            fs::remove_dir_all(&entry_sym_dir).unwrap();
+            assert_eq!(
+                resolve_runtime_geo_python_dir_from_candidates(vec![app_candidate.clone()]),
+                None
+            );
+            fs::remove_dir_all(&app_candidate).unwrap();
         }
 
-        // Real directory is resolved and injected read-only even under `python -I -s`.
-        let geo_py_dir = app_data.join("runtime/geo_python");
+        // Real directory is resolved (ahead of any repo fallback) and injected read-only
+        // even under `python -I -s`.
+        let geo_py_dir = app_candidate;
         fs::create_dir_all(&geo_py_dir).unwrap();
         fs::write(
             geo_py_dir.join("_eostage_common_probe.py"),
             "PROBE_OK = True\n",
         )
         .unwrap();
-        assert!(resolve_runtime_geo_python_dir(&app_data).is_some());
+        assert_eq!(
+            resolve_runtime_geo_python_dir(&app_data),
+            Some(canonicalize_path_lossy(&geo_py_dir))
+        );
 
         // User-supplied PYTHONPATH is blocked by filter_extra_env.
         let mut user_env = BTreeMap::new();
