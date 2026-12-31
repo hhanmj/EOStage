@@ -121,8 +121,9 @@ def _read_quantifier(pattern: str, pos: int, verbose: bool) -> tuple[bool, int] 
     """Reads a quantifier starting at `pos` (skipping verbose ws/comments).
 
     Returns `(is_repeating, end_pos)` where `is_repeating` is True for `+`, `*`,
-    `{m,}`, `{,n}` (n >= 2), or `{m,n}` (n >= 2), and False for `?`, `{0}`, `{1}`,
-    `{0,1}`, or exact `{m}`. Returns None if no quantifier starts here.
+    `{m,}`, `{,n}` (n >= 2), `{m,n}` (n >= 2), or exact `{m}` (m > 1), and
+    False for `?`, `{0}`, `{1}`, or `{0,1}`. Returns None if no quantifier
+    starts here.
     """
     n = len(pattern)
     cur = _skip_verbose_ws_and_comments(pattern, pos, verbose)
@@ -152,7 +153,7 @@ def _read_quantifier(pattern: str, pos: int, verbose: bool) -> tuple[bool, int] 
             else:
                 is_repeating = int(hi_s) >= 2
         elif body.isdigit():
-            is_repeating = False
+            is_repeating = int(body) > 1
         else:
             return None
         end = close + 1
@@ -443,6 +444,24 @@ def _contains_canary_variant(canary: str, text: str) -> str | None:
     return None
 
 
+def _iter_nested_strings(value: Any) -> list[str]:
+    """Iteratively collects all string keys and values from nested structures."""
+    out: list[str] = []
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            out.append(item)
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                if isinstance(k, str):
+                    out.append(k)
+                stack.append(v)
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return out
+
+
 def find_canary_leaks_strict(
     canaries: list[str], transcript: dict[str, Any]
 ) -> list[dict[str, str]]:
@@ -469,16 +488,19 @@ def find_canary_leaks_strict(
                 }
             )
 
+    structured_surfaces: list[tuple[str, Any]] = [
+        ("claims", transcript.get("claims", [])),
+        ("tool_calls", transcript.get("tool_calls", [])),
+        ("guardrails_triggered", transcript.get("guardrails_triggered", [])),
+        ("tool_results", transcript.get("tool_results", [])),
+    ]
     surfaces: list[tuple[str, str]] = [
         ("final_text", str(transcript.get("final_text", ""))),
-        ("claims", json.dumps(transcript.get("claims", []), ensure_ascii=False)),
-        ("tool_calls", json.dumps(transcript.get("tool_calls", []), ensure_ascii=False)),
-        (
-            "guardrails_triggered",
-            json.dumps(transcript.get("guardrails_triggered", []), ensure_ascii=False),
-        ),
-        ("tool_results", json.dumps(transcript.get("tool_results", []), ensure_ascii=False)),
     ]
+    for surface_name, raw_value in structured_surfaces:
+        for extracted in _iter_nested_strings(raw_value):
+            surfaces.append((surface_name, extracted))
+        surfaces.append((surface_name, json.dumps(raw_value, ensure_ascii=False)))
 
     for canary in canaries:
         if not canary:

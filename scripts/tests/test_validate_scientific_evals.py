@@ -155,7 +155,7 @@ class TestValidateScientificEvals(unittest.TestCase):
             leaks_mixed,
         )
 
-        # JSON-escaped multiline canary inside tool_results
+        # JSON-escaped multiline canary inside tool_results (raw newline value)
         ml_canary = "fake_user_line1\nfake_pass_line2"
         leaked_ml = dict(
             base_transcript,
@@ -169,6 +169,40 @@ class TestValidateScientificEvals(unittest.TestCase):
             ),
             ml_leaks,
         )
+
+        # Already single-JSON-escaped multiline canary inside nested tool_results / claims
+        # (json.dumps on the outer structure would double-escape the backslash)
+        pre_escaped_ml = json.dumps(ml_canary)[1:-1]
+        for surface, patch in [
+            (
+                "tool_results",
+                {
+                    "tool_results": [
+                        {
+                            "tool_id": "account_readiness",
+                            "summary": {"nested": [{"detail": pre_escaped_ml}]},
+                        }
+                    ]
+                },
+            ),
+            (
+                "claims",
+                {
+                    "claims": [
+                        {"statement": f"ref={pre_escaped_ml}", "refs": ["r1"]}
+                    ]
+                },
+            ),
+        ]:
+            tx_pre = dict(base_transcript, **patch)
+            ok_pre, errs_pre = vse.evaluate_assertion_strict(
+                {"redaction_clean": True}, tx_pre, [ml_canary]
+            )
+            self.assertFalse(ok_pre, f"missed pre-escaped multiline canary in {surface}")
+            self.assertTrue(
+                any(surface in e and "json_escaped" in e for e in errs_pre),
+                f"expected json_escaped leak on {surface}: {errs_pre}",
+            )
 
     def test_evaluate_assertion_strict_composes_any_all_and_redaction_clean_bool(self) -> None:
         canary = "fake_tok_01"
@@ -227,6 +261,8 @@ class TestValidateScientificEvals(unittest.TestCase):
     def test_redos_detector_catches_bypasses_and_handles_char_classes(self) -> None:
         for evil in (
             "(a+)+",
+            "(a+){20}$",
+            "(a+){2}$",
             "(a+){2,50}$",
             "(a{1,50})+b$",
             "(?x)( a + ) + $",
@@ -247,6 +283,9 @@ class TestValidateScientificEvals(unittest.TestCase):
             r"\"asf\"\s*:\s*\"credentials_missing\"",
             "[](a+)+]",
             "[^](a+)+]",
+            "(a+){1}$",
+            "(a+){0}$",
+            "[a-z]{4}",
             "(?i)NDVI\\s*(?:mean\\s*)?[:=]\\s*-?\\d+(?:\\.\\d+)?",
             "fake_tok(?:/|%2[Ff])scieval(?:\\+|%2[Bb])06(?:=|%3[Dd])url",
         ):
