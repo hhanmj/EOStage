@@ -50,6 +50,8 @@ export interface InsarMapPreviewProps {
   activePixelLat?: number | null;
   activePixelLon?: number | null;
   pinnedPoints?: readonly InsarPinnedMapMarker[];
+  transectStart?: { lat: number; lon: number } | null;
+  transectEnd?: { lat: number; lon: number } | null;
   onClickLatLon?: (lat: number, lon: number) => void;
   testId?: string;
 }
@@ -203,8 +205,45 @@ function buildMarkerCollection(
   pxLat: number | null | undefined,
   pxLon: number | null | undefined,
   pinnedPoints: readonly InsarPinnedMapMarker[] | undefined,
+  transectStart?: { lat: number; lon: number } | null,
+  transectEnd?: { lat: number; lon: number } | null,
 ): Record<string, unknown> {
   const features: Array<Record<string, unknown>> = [];
+  const hasStart =
+    transectStart != null &&
+    Number.isFinite(transectStart.lat) &&
+    Number.isFinite(transectStart.lon);
+  const hasEnd =
+    transectEnd != null &&
+    Number.isFinite(transectEnd.lat) &&
+    Number.isFinite(transectEnd.lon);
+  if (hasStart && hasEnd) {
+    features.push({
+      type: "Feature",
+      geometry: {
+        type: "LineString",
+        coordinates: [
+          [transectStart.lon, transectStart.lat],
+          [transectEnd.lon, transectEnd.lat],
+        ],
+      },
+      properties: { kind: "insar_transect_line" },
+    });
+  }
+  if (hasStart) {
+    features.push({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [transectStart.lon, transectStart.lat] },
+      properties: { kind: "insar_transect_endpoint", endpoint: "start" },
+    });
+  }
+  if (hasEnd) {
+    features.push({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [transectEnd.lon, transectEnd.lat] },
+      properties: { kind: "insar_transect_endpoint", endpoint: "end" },
+    });
+  }
   if (refLat != null && refLon != null && Number.isFinite(refLat) && Number.isFinite(refLon)) {
     features.push({
       type: "Feature",
@@ -255,6 +294,8 @@ export interface InsarPreviewSyncData {
   activePixelLat: number | null | undefined;
   activePixelLon: number | null | undefined;
   pinnedPoints: readonly InsarPinnedMapMarker[] | undefined;
+  transectStart?: { lat: number; lon: number } | null;
+  transectEnd?: { lat: number; lon: number } | null;
   targetBounds: BoundsTuple | null;
   isDark: boolean;
 }
@@ -445,6 +486,8 @@ export function syncInsarPreviewMap(
     data.activePixelLat,
     data.activePixelLon,
     data.pinnedPoints,
+    data.transectStart,
+    data.transectEnd,
   );
   const markerSource = map.getSource("insar-preview-markers") as GeoJSONSource | undefined;
   if (markerSource) {
@@ -480,6 +523,35 @@ export function syncInsarPreviewMap(
           "circle-radius": 5,
           "circle-stroke-color": INSAR_PREVIEW_PALETTE.pinnedStroke,
           "circle-stroke-width": 1.8,
+        },
+      },
+      markerBeforeId,
+    );
+    map.addLayer(
+      {
+        id: "insar-preview-transect-line",
+        type: "line",
+        source: "insar-preview-markers",
+        filter: ["==", ["get", "kind"], "insar_transect_line"],
+        paint: {
+          "line-color": MINTPY_PLOT_COLORS.correctedStroke,
+          "line-width": 2.2,
+          "line-dasharray": [3, 2],
+        },
+      },
+      markerBeforeId,
+    );
+    map.addLayer(
+      {
+        id: "insar-preview-transect-endpoints",
+        type: "circle",
+        source: "insar-preview-markers",
+        filter: ["==", ["get", "kind"], "insar_transect_endpoint"],
+        paint: {
+          "circle-color": MINTPY_PLOT_COLORS.correctedFill,
+          "circle-radius": 5.5,
+          "circle-stroke-color": MINTPY_PLOT_COLORS.crosshairRing,
+          "circle-stroke-width": 2,
         },
       },
       markerBeforeId,
@@ -575,7 +647,13 @@ export function syncInsarPreviewMap(
     moveBefore(["insar-preview-overlay-layer"], ANCHOR_RASTER_TOP);
     moveBefore(["insar-preview-footprints-fill", "insar-preview-footprints-line"], ANCHOR_CATALOG_FOOTPRINTS);
     moveBefore(
-      ["insar-preview-markers-ref", "insar-preview-markers-pinned", "insar-preview-markers-pixel"],
+      [
+        "insar-preview-transect-line",
+        "insar-preview-transect-endpoints",
+        "insar-preview-markers-ref",
+        "insar-preview-markers-pinned",
+        "insar-preview-markers-pixel",
+      ],
       ANCHOR_VECTOR_TOP,
     );
     moveBefore(["insar-preview-aoi-casing", "insar-preview-aoi-line"], ANCHOR_AOI_TOP);
@@ -625,6 +703,8 @@ export function InsarMapPreview({
   activePixelLat = null,
   activePixelLon = null,
   pinnedPoints,
+  transectStart = null,
+  transectEnd = null,
   onClickLatLon,
   testId = "insar-map-preview",
 }: InsarMapPreviewProps) {
@@ -728,6 +808,8 @@ export function InsarMapPreview({
     activePixelLat,
     activePixelLon,
     pinnedPoints,
+    transectStart,
+    transectEnd,
     targetBounds,
     isDark,
   });
@@ -743,6 +825,8 @@ export function InsarMapPreview({
     activePixelLat,
     activePixelLon,
     pinnedPoints,
+    transectStart,
+    transectEnd,
     targetBounds,
     isDark,
   };
@@ -921,6 +1005,8 @@ export function InsarMapPreview({
     activePixelLat,
     activePixelLon,
     pinnedPoints,
+    transectStart,
+    transectEnd,
     targetBounds,
     isDark,
   ]);

@@ -1,5 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { Copy, Crosshair, Pin, RotateCcw, Table2, TrendingDown, TrendingUp, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Copy,
+  Crosshair,
+  MapPinOff,
+  Pin,
+  RotateCcw,
+  Table2,
+  TrendingDown,
+  TrendingUp,
+  X,
+} from "lucide-react";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import {
@@ -11,8 +22,25 @@ import {
   selectTimeSeriesXAxisLabelIndexes,
   type PinnedPixelSeriesInput,
 } from "@/lib/insarMintpyPlot";
+import {
+  extractShellErrorText,
+  insarTsAuditInvariants,
+  insarTsWorkspaceSummary,
+  isFiniteNumber,
+  normalizeYyyyMmDd,
+  type InsarTsAuditInvariantsResponse,
+  type InsarTsFitModel,
+  type InsarTsInvariantFlag,
+  type InsarTsQueryProfileResponse,
+  type InsarTsWorkspaceSummaryResponse,
+} from "@/lib/insarTsBridge";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
+import { InsarInvariantBadges } from "./InsarInvariantBadges";
+import {
+  InsarProfileTransectPanel,
+  type TransectEndpoint,
+} from "./InsarProfileTransectPanel";
 
 export interface InsarTimeSeriesReferencePixel {
   row?: number | null;
@@ -60,7 +88,7 @@ export function computeReReferencedSeries(
   if (referencePixel) {
     const rLen = Math.min(referencePixel.dates.length, referencePixel.correctedMm.length);
     for (let i = 0; i < rLen; i += 1) {
-      if (Number.isFinite(referencePixel.correctedMm[i])) {
+      if (isFiniteNumber(referencePixel.correctedMm[i])) {
         refByDate.set(normalizeDateKey(referencePixel.dates[i]), referencePixel.correctedMm[i]);
       }
     }
@@ -70,7 +98,7 @@ export function computeReReferencedSeries(
   for (let i = 0; i < len; i += 1) {
     const d = dates[i];
     const v = correctedMm[i];
-    if (!Number.isFinite(v)) continue;
+    if (!isFiniteNumber(v)) continue;
     if (referencePixel) {
       const refVal = refByDate.get(normalizeDateKey(d));
       if (refVal === undefined) continue;
@@ -108,7 +136,7 @@ export function computeReReferencedSeries(
 }
 
 const formatCoord = (lat?: number | null, lon?: number | null) =>
-  lat != null && lon != null && Number.isFinite(lat) && Number.isFinite(lon)
+  isFiniteNumber(lat) && isFiniteNumber(lon)
     ? `${lat.toFixed(4)}, ${lon.toFixed(4)}`
     : "--";
 
@@ -127,10 +155,26 @@ export interface InsarTimeSeriesDrawerProps {
   referencePixel: InsarTimeSeriesReferencePixel | null;
   onSetReferencePixel: (ref: InsarTimeSeriesReferencePixel) => void;
   onResetReferencePixel: () => void;
-  fitModel?: "linear" | "linear_seasonal";
-  onChangeFitModel?: (model: "linear" | "linear_seasonal") => void;
+  fitModel?: InsarTsFitModel;
+  onChangeFitModel?: (model: InsarTsFitModel) => void;
+  stepDate?: string;
+  onChangeStepDate?: (date: string) => void;
+  /** Step date actually applied to `pixelData` by the backend; used to invalidate stale step fits on edit. */
+  appliedStepDate?: string | null;
   pinnedPoints?: PinnedPixelSeriesInput[];
   onChangePinnedPoints?: Dispatch<SetStateAction<PinnedPixelSeriesInput[]>>;
+  workspaceDir?: string | null;
+  mintpyRelDir?: string | null;
+  condaEnvPath?: string | null;
+  activeTab?: "point" | "profile";
+  onChangeActiveTab?: (tab: "point" | "profile") => void;
+  transectStart?: TransectEndpoint | null;
+  transectEnd?: TransectEndpoint | null;
+  onChangeTransectStart?: (pt: TransectEndpoint | null) => void;
+  onChangeTransectEnd?: (pt: TransectEndpoint | null) => void;
+  pickingTransectEndpoint?: "start" | "end" | null;
+  onRequestPickTransectEndpoint?: (target: "start" | "end" | null) => void;
+  onExportProfileCsvOverride?: (csv: string, filename: string) => void;
   svgTestId?: string;
   onClose?: () => void;
   className?: string;
@@ -146,6 +190,23 @@ function clampChartWidth(rawWidth: number): number {
   return Math.max(MIN_CHART_W, Math.min(MAX_CHART_W, Math.round(rawWidth)));
 }
 
+function mergeInvariantFlags(
+  ...groups: Array<readonly InsarTsInvariantFlag[] | undefined>
+): InsarTsInvariantFlag[] {
+  const seen = new Set<string>();
+  const merged: InsarTsInvariantFlag[] = [];
+  for (const group of groups) {
+    if (!group) continue;
+    for (const flag of group) {
+      const key = `${flag.code}|${flag.severity}|${flag.message}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(flag);
+    }
+  }
+  return merged;
+}
+
 export function InsarTimeSeriesDrawer({
   pixelData,
   referencePixel,
@@ -153,8 +214,23 @@ export function InsarTimeSeriesDrawer({
   onResetReferencePixel,
   fitModel = "linear",
   onChangeFitModel,
+  stepDate: controlledStepDate,
+  onChangeStepDate,
+  appliedStepDate,
   pinnedPoints: controlledPinnedPoints,
   onChangePinnedPoints,
+  workspaceDir = null,
+  mintpyRelDir = "mintpy",
+  condaEnvPath = null,
+  activeTab: controlledTab,
+  onChangeActiveTab,
+  transectStart = null,
+  transectEnd = null,
+  onChangeTransectStart,
+  onChangeTransectEnd,
+  pickingTransectEndpoint = null,
+  onRequestPickTransectEndpoint,
+  onExportProfileCsvOverride,
   svgTestId = "insar-pixel-timeseries-svg",
   onClose,
   className,
@@ -164,19 +240,49 @@ export function InsarTimeSeriesDrawer({
   const [chartWidth, setChartWidth] = useState<number>(DEFAULT_CHART_W);
   const [showDataTable, setShowDataTable] = useState(false);
   const [internalPinnedPoints, setInternalPinnedPoints] = useState<PinnedPixelSeriesInput[]>([]);
+  const [internalTab, setInternalTab] = useState<"point" | "profile">("point");
+  const [internalStepDate, setInternalStepDate] = useState("");
+  const [profileFlags, setProfileFlags] = useState<InsarTsInvariantFlag[]>([]);
+  const [activeProfileResult, setActiveProfileResult] =
+    useState<InsarTsQueryProfileResponse | null>(null);
+  const [auditResult, setAuditResult] = useState<InsarTsAuditInvariantsResponse | null>(null);
+  const [workspaceSummary, setWorkspaceSummary] =
+    useState<InsarTsWorkspaceSummaryResponse | null>(null);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
+  const auditGenRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const pinnedPoints = controlledPinnedPoints ?? internalPinnedPoints;
   const setPinnedPoints = onChangePinnedPoints ?? setInternalPinnedPoints;
+  const isTabControlled = controlledTab !== undefined;
+  const activeTab = isTabControlled ? controlledTab : internalTab;
+  const setActiveTab = (tab: "point" | "profile") => {
+    if (!isTabControlled) {
+      setInternalTab(tab);
+    }
+    onChangeActiveTab?.(tab);
+  };
+  const stepDateValue = controlledStepDate ?? internalStepDate;
+  const setStepDateValue = onChangeStepDate ?? setInternalStepDate;
 
+  const isMasked = pixelData?.status === "masked_nodata";
+  const isOutOfBounds = pixelData?.status === "out_of_bounds";
   const isValidPixel =
     pixelData?.status === "ok" &&
     Array.isArray(pixelData.dates) &&
     Array.isArray(pixelData.corrected_mm) &&
     pixelData.dates.length > 0;
 
+  const resolvedMintpyRelDir = (mintpyRelDir ?? "").trim() || "mintpy";
+
+  // Never double-subtract when the backend already applied compare_reference.
+  const effectiveLocalRef =
+    pixelData?.compare_reference_applied === true ? null : referencePixel;
+
   useEffect(() => {
-    if (!isValidPixel) return;
+    if (!isValidPixel || activeTab !== "point") return;
     const el = chartContainerRef.current;
     if (!el) return;
 
@@ -199,14 +305,33 @@ export function InsarTimeSeriesDrawer({
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [isValidPixel]);
+  }, [activeTab, isValidPixel]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      auditGenRef.current += 1;
+    };
+  }, []);
+
+  // Reset audit output, active profile result, and discard in-flight audit requests whenever workspace or env switches.
+  useEffect(() => {
+    auditGenRef.current += 1;
+    setAuditLoading(false);
+    setAuditResult(null);
+    setWorkspaceSummary(null);
+    setAuditError(null);
+    setProfileFlags([]);
+    setActiveProfileResult(null);
+  }, [condaEnvPath, workspaceDir, resolvedMintpyRelDir]);
 
   const series = useMemo(
     () =>
       isValidPixel && pixelData?.dates && pixelData.corrected_mm
-        ? computeReReferencedSeries(pixelData.dates, pixelData.corrected_mm, referencePixel)
+        ? computeReReferencedSeries(pixelData.dates, pixelData.corrected_mm, effectiveLocalRef)
         : null,
-    [isValidPixel, pixelData, referencePixel],
+    [effectiveLocalRef, isValidPixel, pixelData],
   );
 
   const rawByDate = useMemo(() => {
@@ -214,59 +339,88 @@ export function InsarTimeSeriesDrawer({
     if (!pixelData?.dates || !pixelData.raw_mm) return map;
     const len = Math.min(pixelData.dates.length, pixelData.raw_mm.length);
     for (let i = 0; i < len; i += 1) {
-      if (Number.isFinite(pixelData.raw_mm[i])) {
+      if (isFiniteNumber(pixelData.raw_mm[i])) {
         map.set(normalizeDateKey(pixelData.dates[i]), pixelData.raw_mm[i]);
       }
     }
     return map;
   }, [pixelData?.dates, pixelData?.raw_mm]);
 
+  const normalizedStepDate = stepDateValue.trim() ? normalizeYyyyMmDd(stepDateValue) : null;
+  const awaitingValidStepDate = fitModel === "linear_step" && !normalizedStepDate;
+  const stepDateMismatch =
+    fitModel === "linear_step" &&
+    normalizedStepDate !== null &&
+    appliedStepDate !== undefined &&
+    appliedStepDate !== normalizedStepDate;
+  const modelMatchesResponse =
+    (!pixelData?.fit_model || pixelData.fit_model === fitModel) && !stepDateMismatch;
+
+  const explicitEmptyBackendFit =
+    Array.isArray(pixelData?.fitted_mm) && pixelData.fitted_mm.length === 0;
+
   const fittedSeries = useMemo(() => {
     if (!series) return [];
-    if (
-      !series.reReferenced &&
-      pixelData?.fitted_mm &&
-      pixelData.fitted_mm.length === series.valuesMm.length
-    ) {
+    if (awaitingValidStepDate || !modelMatchesResponse) return [];
+    if (explicitEmptyBackendFit) return [];
+    if (series.reReferenced) return series.trendMm;
+    if (Array.isArray(pixelData?.fitted_mm)) {
+      // Honor explicit empty or mismatched backend fitted_mm instead of fabricating a local OLS trend.
+      if (pixelData.fitted_mm.length !== series.valuesMm.length) return [];
       return pixelData.fitted_mm;
     }
     return series.trendMm;
-  }, [pixelData?.fitted_mm, series]);
+  }, [awaitingValidStepDate, explicitEmptyBackendFit, modelMatchesResponse, pixelData?.fitted_mm, series]);
+
+  const hasFittedCurve =
+    fittedSeries.length > 0 &&
+    fittedSeries.length === (series?.valuesMm.length ?? 0) &&
+    fittedSeries.every((v) => isFiniteNumber(v));
 
   const effectiveVelocity = useMemo(() => {
     if (!series) return null;
     if (series.reReferenced) return series.velocityMmYr;
-    return pixelData?.velocity_mm_yr != null && Number.isFinite(pixelData.velocity_mm_yr)
-      ? pixelData.velocity_mm_yr
-      : series.velocityMmYr;
-  }, [pixelData?.velocity_mm_yr, series]);
+    if (awaitingValidStepDate || !modelMatchesResponse) return null;
+    if (isFiniteNumber(pixelData?.fitted_velocity_mm_yr)) {
+      return pixelData.fitted_velocity_mm_yr;
+    }
+    if (isFiniteNumber(pixelData?.velocity_mm_yr)) {
+      return pixelData.velocity_mm_yr;
+    }
+    return hasFittedCurve ? series.velocityMmYr : null;
+  }, [
+    awaitingValidStepDate,
+    hasFittedCurve,
+    modelMatchesResponse,
+    pixelData?.fitted_velocity_mm_yr,
+    pixelData?.velocity_mm_yr,
+    series,
+  ]);
 
   const effectiveFitRms = useMemo(() => {
     if (!series) return null;
-    if (
-      !series.reReferenced &&
-      pixelData?.fit_rms_mm != null &&
-      Number.isFinite(pixelData.fit_rms_mm)
-    ) {
+    if (awaitingValidStepDate || !modelMatchesResponse) return null;
+    if (!series.reReferenced && isFiniteNumber(pixelData?.fit_rms_mm)) {
       return pixelData.fit_rms_mm;
     }
+    if (!hasFittedCurve) return null;
     const n = series.valuesMm.length;
     if (n < 2) return null;
     let sumSq = 0;
     for (let i = 0; i < n; i += 1) {
-      const diff = series.valuesMm[i] - (fittedSeries[i] ?? series.valuesMm[i]);
+      const diff = series.valuesMm[i] - fittedSeries[i];
       sumSq += diff * diff;
     }
     const rms = Math.sqrt(sumSq / n);
     return Number.isFinite(rms) ? rms : null;
-  }, [fittedSeries, pixelData?.fit_rms_mm, series]);
+  }, [awaitingValidStepDate, fittedSeries, hasFittedCurve, modelMatchesResponse, pixelData?.fit_rms_mm, series]);
 
   const geometry = useMemo(() => {
     if (!series || series.valuesMm.length === 0) return null;
     const pinnedYValues: number[] = [];
     for (const pin of pinnedPoints) {
       for (const v of pin.correctedMm) {
-        if (Number.isFinite(v)) pinnedYValues.push(v);
+        if (isFiniteNumber(v)) pinnedYValues.push(v);
       }
     }
     const allY = [...series.valuesMm, ...fittedSeries, ...pinnedYValues, 0];
@@ -292,20 +446,20 @@ export function InsarTimeSeriesDrawer({
       label: formatNiceTickLabel(val, niceAxis.step),
     }));
     const points = series.valuesMm.map((v, i) => {
-      const fitV = fittedSeries[i] ?? v;
+      const fitV = hasFittedCurve && isFiniteNumber(fittedSeries[i]) ? fittedSeries[i] : null;
       const rawV = series.reReferenced
         ? v
         : (rawByDate.get(normalizeDateKey(series.dates[i])) ?? v);
       return {
         x: mapX(i),
         y: mapY(v),
-        trendY: mapY(fitV),
+        trendY: fitV !== null ? mapY(fitV) : null,
         date: series.dates[i],
         axisLabel: formatAxisDate(series.dates[i]),
         rawMm: rawV,
         valueMm: v,
         fittedMm: fitV,
-        residualMm: v - fitV,
+        residualMm: fitV !== null ? v - fitV : null,
       };
     });
     const xByDateKey = new Map<string, number>();
@@ -319,7 +473,7 @@ export function InsarTimeSeriesDrawer({
         for (let i = 0; i < len; i += 1) {
           const x = xByDateKey.get(normalizeDateKey(pin.dates[i]));
           const v = pin.correctedMm[i];
-          if (x !== undefined && Number.isFinite(v)) {
+          if (x !== undefined && isFiniteNumber(v)) {
             coords.push(`${x.toFixed(1)},${mapY(v).toFixed(1)}`);
           }
         }
@@ -332,7 +486,12 @@ export function InsarTimeSeriesDrawer({
       .filter((p) => p.pointsStr.length > 0);
 
     const polyPath = points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
-    const trendPath = points.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.trendY.toFixed(1)}`).join(" ");
+    const trendPath = hasFittedCurve
+      ? points
+          .filter((p) => p.trendY !== null)
+          .map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${(p.trendY as number).toFixed(1)}`)
+          .join(" ")
+      : "";
     const xLabelIndexes = new Set(
       selectTimeSeriesXAxisLabelIndexes(points, { minGapPx: 76, maxLabels: 6 }),
     );
@@ -351,7 +510,21 @@ export function InsarTimeSeriesDrawer({
     };
   }, [chartWidth, fittedSeries, pinnedPoints, rawByDate, series]);
 
-  if (!isValidPixel || !pixelData || !series) return null;
+  const combinedFlags = useMemo(
+    () =>
+      mergeInvariantFlags(
+        activeTab === "point" ? pixelData?.invariant_flags : undefined,
+        activeTab === "profile" ? profileFlags : undefined,
+        auditResult?.invariant_flags,
+        workspaceSummary?.invariant_flags,
+      ),
+    [activeTab, auditResult?.invariant_flags, pixelData?.invariant_flags, profileFlags, workspaceSummary?.invariant_flags],
+  );
+
+  // Stay unmounted only when nothing is selected, no workspace is provided, and no explicit status exists.
+  if (!isValidPixel && !isMasked && !isOutOfBounds && !workspaceDir && activeTab === "point") {
+    return null;
+  }
 
   const activeHover =
     geometry && hoverIdx !== null && hoverIdx >= 0 && hoverIdx < geometry.points.length
@@ -360,17 +533,17 @@ export function InsarTimeSeriesDrawer({
 
   const isCurrentPixelReference =
     referencePixel?.row != null &&
-    pixelData.row != null &&
+    pixelData?.row != null &&
     referencePixel.row === pixelData.row &&
     referencePixel.col === pixelData.col;
 
   const isAlreadyPinned =
-    pixelData.row != null &&
-    pixelData.col != null &&
+    pixelData?.row != null &&
+    pixelData?.col != null &&
     pinnedPoints.some((p) => p.row === pixelData.row && p.col === pixelData.col);
 
   const handleSetAsReference = () => {
-    if (!pixelData.dates || !pixelData.corrected_mm) return;
+    if (!pixelData?.dates || !pixelData.corrected_mm) return;
     onSetReferencePixel({
       row: pixelData.row ?? null,
       col: pixelData.col ?? null,
@@ -382,7 +555,9 @@ export function InsarTimeSeriesDrawer({
   };
 
   const handlePinCurrentPixel = () => {
-    if (pixelData.row == null || pixelData.col == null || series.dates.length === 0) return;
+    if (!pixelData || pixelData.row == null || pixelData.col == null || !series || series.dates.length === 0) {
+      return;
+    }
     if (isAlreadyPinned) {
       setPinnedPoints((prev) =>
         prev.filter((p) => !(p.row === pixelData.row && p.col === pixelData.col)),
@@ -411,15 +586,15 @@ export function InsarTimeSeriesDrawer({
   };
 
   const handleCopyTsv = async () => {
-    if (!geometry) return;
+    if (!geometry || !pixelData) return;
     const tsv = formatPixelSeriesTsv({
       row: pixelData.row ?? 0,
       col: pixelData.col ?? 0,
       dates: geometry.points.map((p) => p.date),
       rawMm: geometry.points.map((p) => p.rawMm),
       correctedMm: geometry.points.map((p) => p.valueMm),
-      fittedMm: geometry.points.map((p) => p.fittedMm),
-      residualMm: geometry.points.map((p) => p.residualMm),
+      fittedMm: hasFittedCurve ? geometry.points.map((p) => p.fittedMm ?? Number.NaN) : [],
+      residualMm: hasFittedCurve ? geometry.points.map((p) => p.residualMm ?? Number.NaN) : [],
       lat: pixelData.lat,
       lon: pixelData.lon,
     });
@@ -431,39 +606,145 @@ export function InsarTimeSeriesDrawer({
     }
   };
 
+  const handleRunAudit = async () => {
+    if (!workspaceDir || !workspaceDir.trim()) return;
+    const gen = ++auditGenRef.current;
+    setAuditLoading(true);
+    setAuditError(null);
+    try {
+      const maxGrad = activeProfileResult?.max_adjacent_gradient_mm_per_px;
+      const baseReq = {
+        workspace_dir: workspaceDir.trim(),
+        conda_env_path: condaEnvPath,
+        mintpy_rel_dir: resolvedMintpyRelDir,
+      };
+      const auditReq = {
+        ...baseReq,
+        ...(isFiniteNumber(maxGrad) && maxGrad >= 0
+          ? { max_adjacent_gradient_mm_per_px: maxGrad }
+          : {}),
+      };
+      const [auditResp, summaryResp] = await Promise.all([
+        insarTsAuditInvariants(auditReq),
+        insarTsWorkspaceSummary(baseReq),
+      ]);
+      if (!mountedRef.current || auditGenRef.current !== gen) return;
+      setAuditResult(auditResp);
+      setWorkspaceSummary(summaryResp);
+    } catch (err) {
+      if (!mountedRef.current || auditGenRef.current !== gen) return;
+      setAuditResult(null);
+      setWorkspaceSummary(null);
+      setAuditError(extractShellErrorText(err));
+    } finally {
+      if (mountedRef.current && auditGenRef.current === gen) {
+        setAuditLoading(false);
+      }
+    }
+  };
+
+  const stepDateInvalid =
+    fitModel === "linear_step" && stepDateValue.trim().length > 0 && !normalizedStepDate;
+
+  const rawLosSign = typeof pixelData?.los_sign === "string" ? pixelData.los_sign.trim() : "";
+  const isKnownLosSign =
+    rawLosSign === "positive_toward_satellite" || rawLosSign === "positive_away_from_satellite";
+  const losSignLabel =
+    rawLosSign === "positive_toward_satellite"
+      ? t("panels.hyp3.tsLosSignToward")
+      : rawLosSign === "positive_away_from_satellite"
+        ? t("panels.hyp3.tsLosSignAway")
+        : rawLosSign.length > 0
+          ? t("panels.hyp3.tsLosSignUnknown", { value: rawLosSign })
+          : t("panels.hyp3.tsLosSignMissing");
+
+  const activeFitLegendLabel = series?.reReferenced
+    ? t("panels.hyp3.tsFitLegendLinear")
+    : fitModel === "linear_seasonal"
+      ? t("panels.hyp3.tsFitLegendSeasonal")
+      : fitModel === "linear_step"
+        ? t("panels.hyp3.tsFitLegendStep")
+        : t("panels.hyp3.tsFitLegendLinear");
+
   return (
     <section
       data-testid="insar-timeseries-drawer"
       aria-label={t("panels.hyp3.tsDrawerTitle")}
       className={cn("rounded-sp-md border border-sp-line bg-sp-card p-3.5 space-y-2.5", className)}
     >
+      {/* Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <h3 className="text-xs font-semibold text-sp-text">{t("panels.hyp3.tsDrawerTitle")}</h3>
-          <span
-            data-testid="insar-ts-drawer-coord"
-            className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 font-mono text-xs tabular-nums text-sp-text-secondary"
-          >
-            ({formatCoord(pixelData.lat, pixelData.lon)})
-          </span>
-          {pixelData.row != null && pixelData.col != null && (
-            <span
-              data-testid="insar-ts-drawer-pixel-index"
-              className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 font-mono text-xs tabular-nums text-sp-text-secondary"
+
+          {/* Top-level Point vs Profile tabs */}
+          <div role="tablist" aria-label={t("panels.hyp3.tsDrawerTitle")} className="eo-segmented-track">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "point"}
+              data-active={activeTab === "point"}
+              data-testid="insar-ts-tab-point"
+              onClick={() => setActiveTab("point")}
+              className="eo-segmented-pill whitespace-nowrap"
             >
-              {t("panels.hyp3.kpiPixelIndex")}: {pixelData.row}, {pixelData.col}
-            </span>
+              {t("panels.hyp3.tsTabPoint")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "profile"}
+              data-active={activeTab === "profile"}
+              data-testid="insar-ts-tab-profile"
+              onClick={() => setActiveTab("profile")}
+              className="eo-segmented-pill whitespace-nowrap"
+            >
+              {t("panels.hyp3.tsTabProfile")}
+            </button>
+          </div>
+
+          {activeTab === "point" && pixelData && (
+            <>
+              <span
+                data-testid="insar-ts-drawer-coord"
+                className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 font-mono text-xs tabular-nums text-sp-text-secondary"
+              >
+                ({formatCoord(pixelData.lat, pixelData.lon)})
+              </span>
+              {pixelData.row != null && pixelData.col != null && (
+                <span
+                  data-testid="insar-ts-drawer-pixel-index"
+                  className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 font-mono text-xs tabular-nums text-sp-text-secondary"
+                >
+                  {t("panels.hyp3.kpiPixelIndex")}: {pixelData.row}, {pixelData.col}
+                </span>
+              )}
+              {series && (
+                <span
+                  data-testid="insar-ts-drawer-epochs"
+                  className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 font-mono text-xs tabular-nums text-sp-text-secondary"
+                >
+                  {t("panels.hyp3.tsDrawerEpochsLabel")}: {series.dates.length}
+                </span>
+              )}
+              <span
+                data-testid="insar-ts-los-sign"
+                data-los-sign-known={isKnownLosSign ? "true" : "false"}
+                className={cn(
+                  "rounded-sp-sm border px-2 py-0.5 text-xs font-medium",
+                  isKnownLosSign
+                    ? "border-sp-line bg-sp-surface text-sp-text-secondary"
+                    : "border-sp-danger-strong/40 bg-sp-danger-bg text-sp-danger-text",
+                )}
+              >
+                {losSignLabel}
+              </span>
+            </>
           )}
-          <span
-            data-testid="insar-ts-drawer-epochs"
-            className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 font-mono text-xs tabular-nums text-sp-text-secondary"
-          >
-            {t("panels.hyp3.tsDrawerEpochsLabel")}: {series.dates.length}
-          </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {onChangeFitModel && (
+          {activeTab === "point" && isValidPixel && onChangeFitModel && (
             <div
               role="tablist"
               aria-label={t("panels.hyp3.inversionPixelTitle")}
@@ -491,55 +772,70 @@ export function InsarTimeSeriesDrawer({
               >
                 {t("panels.hyp3.inversionFitSeasonal")}
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={fitModel === "linear_step"}
+                data-active={fitModel === "linear_step"}
+                data-testid="insar-fit-step-btn"
+                onClick={() => onChangeFitModel("linear_step")}
+                className="eo-segmented-pill whitespace-nowrap"
+              >
+                {t("panels.hyp3.inversionFitStep")}
+              </button>
             </div>
           )}
 
-          <button
-            type="button"
-            data-testid="insar-pin-pixel-btn"
-            disabled={pixelData.row == null || pixelData.col == null || !geometry}
-            onClick={handlePinCurrentPixel}
-            title={t("panels.hyp3.inversionPinPixelBtn")}
-            className={cn(
-              "eo-settings-btn-secondary h-7 px-2 text-xs disabled:opacity-45",
-              isAlreadyPinned && "border-sp-accent text-sp-accent",
-            )}
-          >
-            <Pin className="h-3.5 w-3.5" strokeWidth={1.75} />
-            <span>
-              {isAlreadyPinned
-                ? t("panels.hyp3.inversionUnpinPixelBtn")
-                : t("panels.hyp3.inversionPinPixelBtn")}
-            </span>
-          </button>
+          {activeTab === "point" && isValidPixel && (
+            <>
+              <button
+                type="button"
+                data-testid="insar-pin-pixel-btn"
+                disabled={pixelData?.row == null || pixelData?.col == null || !geometry}
+                onClick={handlePinCurrentPixel}
+                title={t("panels.hyp3.inversionPinPixelBtn")}
+                className={cn(
+                  "eo-settings-btn-secondary h-7 px-2 text-xs disabled:opacity-45",
+                  isAlreadyPinned && "border-sp-accent text-sp-accent",
+                )}
+              >
+                <Pin className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>
+                  {isAlreadyPinned
+                    ? t("panels.hyp3.inversionUnpinPixelBtn")
+                    : t("panels.hyp3.inversionPinPixelBtn")}
+                </span>
+              </button>
 
-          <button
-            type="button"
-            data-testid="insar-copy-ts-btn"
-            disabled={!geometry}
-            onClick={() => void handleCopyTsv()}
-            title={t("panels.hyp3.inversionCopySeriesBtn")}
-            aria-label={t("panels.hyp3.inversionCopySeriesBtn")}
-            className="eo-settings-btn-secondary h-7 px-2 disabled:opacity-45"
-          >
-            <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
-          </button>
+              <button
+                type="button"
+                data-testid="insar-copy-ts-btn"
+                disabled={!geometry}
+                onClick={() => void handleCopyTsv()}
+                title={t("panels.hyp3.inversionCopySeriesBtn")}
+                aria-label={t("panels.hyp3.inversionCopySeriesBtn")}
+                className="eo-settings-btn-secondary h-7 px-2 disabled:opacity-45"
+              >
+                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </button>
 
-          <button
-            type="button"
-            data-testid="insar-toggle-ts-table-btn"
-            disabled={!geometry}
-            aria-expanded={showDataTable}
-            onClick={() => setShowDataTable((prev) => !prev)}
-            title={t("panels.hyp3.inversionToggleDataTableBtn")}
-            aria-label={t("panels.hyp3.inversionToggleDataTableBtn")}
-            className={cn(
-              "eo-settings-btn-secondary h-7 px-2 disabled:opacity-45",
-              showDataTable && "bg-sp-selected",
-            )}
-          >
-            <Table2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-          </button>
+              <button
+                type="button"
+                data-testid="insar-toggle-ts-table-btn"
+                disabled={!geometry}
+                aria-expanded={showDataTable}
+                onClick={() => setShowDataTable((prev) => !prev)}
+                title={t("panels.hyp3.inversionToggleDataTableBtn")}
+                aria-label={t("panels.hyp3.inversionToggleDataTableBtn")}
+                className={cn(
+                  "eo-settings-btn-secondary h-7 px-2 disabled:opacity-45",
+                  showDataTable && "bg-sp-selected",
+                )}
+              >
+                <Table2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </button>
+            </>
+          )}
 
           {onClose && (
             <button
@@ -555,344 +851,511 @@ export function InsarTimeSeriesDrawer({
         </div>
       </div>
 
-      <div
-        data-testid="insar-ts-drawer-layout"
-        className="grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] gap-4 items-stretch"
-      >
-        <div className="flex flex-col justify-between gap-2.5">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
-              <span className="text-xs text-sp-text-muted whitespace-nowrap">{t("panels.hyp3.kpiLosVelocity")}</span>
-              <span
-                data-testid="insar-ts-drawer-velocity"
-                className="flex items-center gap-1 font-mono text-xs font-semibold tabular-nums text-sp-text whitespace-nowrap shrink-0"
-              >
-                {effectiveVelocity != null ? (
-                  <>
-                    {effectiveVelocity < 0 ? (
-                      <TrendingDown className="h-3.5 w-3.5 shrink-0 text-sp-danger-text" />
-                    ) : (
-                      <TrendingUp className="h-3.5 w-3.5 shrink-0 text-sp-accent-fill" />
-                    )}
-                    <span>{effectiveVelocity.toFixed(2)} mm/yr</span>
-                  </>
-                ) : (
-                  <span>--</span>
-                )}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
-              <span className="text-xs text-sp-text-muted">{t("panels.hyp3.kpiTemporalCoherence")}</span>
-              <span
-                data-testid="insar-ts-drawer-coh"
-                className="font-mono text-xs font-semibold tabular-nums text-sp-text"
-              >
-                {pixelData.temporal_coherence != null && Number.isFinite(pixelData.temporal_coherence)
-                  ? pixelData.temporal_coherence.toFixed(3)
-                  : "--"}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
-              <span className="text-xs text-sp-text-muted">{t("panels.hyp3.kpiFitRms")}</span>
-              <span
-                data-testid="insar-ts-drawer-rms"
-                className="font-mono text-xs font-semibold tabular-nums text-sp-text"
-              >
-                {effectiveFitRms != null ? `${effectiveFitRms.toFixed(2)} mm` : "--"}
-              </span>
-            </div>
-          </div>
-
-          <div className="space-y-1.5 rounded-sp-sm border border-sp-line bg-sp-surface p-2">
-            {referencePixel && (
-              <div
-                data-testid="insar-ts-active-ref-pill"
-                className="inline-flex w-full items-center gap-1 rounded-sp-sm border border-sp-accent-fill/40 bg-sp-selected/50 px-2 py-1 font-mono text-xs tabular-nums text-sp-text"
-              >
-                <Crosshair className="h-3 w-3 shrink-0" strokeWidth={1.75} />
-                <span className="truncate">
-                  {t("panels.hyp3.tsDrawerActiveRefPill", {
-                    coord: formatCoord(referencePixel.lat, referencePixel.lon),
-                  })}
-                </span>
-              </div>
-            )}
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                data-testid="insar-ts-set-ref-btn"
-                disabled={isCurrentPixelReference}
-                onClick={handleSetAsReference}
-                className="eo-settings-btn-primary h-7 flex-1 px-2.5 text-xs disabled:opacity-45"
-              >
-                <Crosshair className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                <span className="truncate">{t("panels.hyp3.tsDrawerSetRefBtn")}</span>
-              </button>
-              {referencePixel && (
-                <button
-                  type="button"
-                  data-testid="insar-ts-reset-ref-btn"
-                  onClick={onResetReferencePixel}
-                  className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
-                >
-                  <RotateCcw className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{t("panels.hyp3.tsDrawerResetRefBtn")}</span>
-                </button>
-              )}
-            </div>
-          </div>
+      {/* Optional step date input when linear_step fit model is selected */}
+      {activeTab === "point" && fitModel === "linear_step" && (
+        <div className="flex flex-wrap items-center gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs">
+          <label className="inline-flex items-center gap-2">
+            <span className="font-medium text-sp-text-secondary">
+              {t("panels.hyp3.tsStepDateLabel")}
+            </span>
+            <input
+              type="text"
+              data-testid="insar-fit-step-date-input"
+              placeholder={t("panels.hyp3.tsStepDatePlaceholder")}
+              value={stepDateValue}
+              onChange={(e) => setStepDateValue(e.target.value)}
+              className="eo-settings-input h-7 w-32 px-2 font-mono text-xs tabular-nums"
+            />
+          </label>
+          {stepDateInvalid ? (
+            <span data-testid="insar-fit-step-date-error" className="text-sp-danger-text">
+              {t("panels.hyp3.tsStepDateInvalid")}
+            </span>
+          ) : awaitingValidStepDate ? (
+            <span data-testid="insar-fit-step-date-prompt" className="text-sp-text-muted">
+              {t("panels.hyp3.tsStepDatePrompt")}
+            </span>
+          ) : null}
         </div>
+      )}
 
-        <div className="min-w-0 flex flex-col justify-between rounded-sp-sm border border-sp-line bg-sp-surface p-2.5">
-          {geometry ? (
-            <>
-              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span
-                  data-testid="insar-ts-drawer-yaxis-unit"
-                  className="font-mono font-medium text-sp-text-secondary"
-                >
-                  {t("panels.hyp3.tsDrawerYAxisUnit")}
-                </span>
-                <div className="flex flex-wrap items-center gap-3">
-                  <div
-                    data-testid="insar-ts-drawer-legend"
-                    className="flex flex-wrap items-center gap-3 text-sp-text-secondary"
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <svg className="h-3 w-5 shrink-0" viewBox="0 0 20 12" aria-hidden="true">
-                        <line
-                          x1={1}
-                          y1={6}
-                          x2={19}
-                          y2={6}
-                          stroke={MINTPY_PLOT_COLORS.correctedStroke}
-                          strokeWidth={2}
-                        />
-                        <circle cx={10} cy={6} r={3} fill={MINTPY_PLOT_COLORS.correctedFill} />
-                      </svg>
-                      <span>{t("panels.hyp3.tsDrawerLegendObserved")}</span>
+      {/* TAB 1: Point Time-Series */}
+      {activeTab === "point" && (
+        <>
+          {isMasked ? (
+            <div
+              data-testid="insar-ts-status-masked"
+              className="flex items-start gap-2.5 rounded-sp-sm border border-sp-warning-text/40 bg-sp-warning-bg px-3 py-3 text-xs text-sp-warning-text"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">{t("panels.hyp3.tsStatusMaskedTitle")}</div>
+                <div>{t("panels.hyp3.tsStatusMaskedDesc")}</div>
+              </div>
+            </div>
+          ) : isOutOfBounds ? (
+            <div
+              data-testid="insar-ts-status-oob"
+              className="flex items-start gap-2.5 rounded-sp-sm border border-sp-danger-strong/40 bg-sp-danger-bg px-3 py-3 text-xs text-sp-danger-text"
+            >
+              <MapPinOff className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">{t("panels.hyp3.tsStatusOobTitle")}</div>
+                <div>{t("panels.hyp3.tsStatusOobDesc")}</div>
+              </div>
+            </div>
+          ) : isValidPixel && pixelData && series ? (
+            <div
+              data-testid="insar-ts-drawer-layout"
+              className="grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] gap-4 items-stretch"
+            >
+              <div className="flex flex-col justify-between gap-2.5">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
+                    <span className="text-xs text-sp-text-muted whitespace-nowrap">
+                      {t("panels.hyp3.kpiLosVelocity")}
                     </span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <svg className="h-3 w-5 shrink-0" viewBox="0 0 20 12" aria-hidden="true">
-                        <line
-                          x1={1}
-                          y1={6}
-                          x2={19}
-                          y2={6}
-                          stroke={MINTPY_PLOT_COLORS.fittedStroke}
-                          strokeDasharray="4,3"
-                          strokeWidth={1.75}
-                        />
-                      </svg>
-                      <span>{t("panels.hyp3.tsDrawerLegendTrend")}</span>
+                    <span
+                      data-testid="insar-ts-drawer-velocity"
+                      className="flex items-center gap-1 font-mono text-xs font-semibold tabular-nums text-sp-text whitespace-nowrap shrink-0"
+                    >
+                      {effectiveVelocity != null ? (
+                        <>
+                          {effectiveVelocity < 0 ? (
+                            <TrendingDown className="h-3.5 w-3.5 shrink-0 text-sp-danger-text" />
+                          ) : (
+                            <TrendingUp className="h-3.5 w-3.5 shrink-0 text-sp-accent-fill" />
+                          )}
+                          <span>{effectiveVelocity.toFixed(2)} mm/yr</span>
+                        </>
+                      ) : (
+                        <span>--</span>
+                      )}
                     </span>
                   </div>
-                  {pinnedPoints.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1">
-                      {pinnedPoints.map((pin, idx) => (
-                        <span
-                          key={pin.id}
-                          data-testid={`insar-pinned-chip-${idx + 1}`}
-                          className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text"
-                        >
-                          <span
-                            className="inline-block h-2 w-2 rounded-full"
-                            style={{ backgroundColor: pin.color }}
-                          />
-                          <span>{pin.label}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setPinnedPoints((prev) => prev.filter((p) => p.id !== pin.id))
-                            }
-                            aria-label={pin.label}
-                            className="text-sp-text-muted hover:text-sp-danger-text cursor-pointer"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
+
+                  {!series.reReferenced &&
+                    !awaitingValidStepDate &&
+                    modelMatchesResponse &&
+                    isFiniteNumber(pixelData.seasonal_amplitude_mm) && (
+                    <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
+                      <span className="text-xs text-sp-text-muted">
+                        {t("panels.hyp3.tsSeasonalAmpLabel")}
+                      </span>
+                      <span
+                        data-testid="insar-ts-drawer-seasonal-amp"
+                        className="font-mono text-xs font-semibold tabular-nums text-sp-text"
+                      >
+                        {pixelData.seasonal_amplitude_mm.toFixed(2)} mm
+                      </span>
+                    </div>
+                  )}
+
+                  {!series.reReferenced &&
+                    !awaitingValidStepDate &&
+                    modelMatchesResponse &&
+                    isFiniteNumber(pixelData.step_offset_mm) && (
+                    <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
+                      <span className="text-xs text-sp-text-muted">
+                        {t("panels.hyp3.tsStepOffsetLabel")}
+                      </span>
+                      <span
+                        data-testid="insar-ts-drawer-step-offset"
+                        className="font-mono text-xs font-semibold tabular-nums text-sp-text"
+                      >
+                        {pixelData.step_offset_mm.toFixed(2)} mm
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
+                    <span className="text-xs text-sp-text-muted">
+                      {t("panels.hyp3.kpiTemporalCoherence")}
+                    </span>
+                    <span
+                      data-testid="insar-ts-drawer-coh"
+                      className="font-mono text-xs font-semibold tabular-nums text-sp-text"
+                    >
+                      {isFiniteNumber(pixelData.temporal_coherence)
+                        ? pixelData.temporal_coherence.toFixed(3)
+                        : "--"}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
+                    <span className="text-xs text-sp-text-muted">
+                      {t("panels.hyp3.kpiFitRms")}
+                    </span>
+                    <span
+                      data-testid="insar-ts-drawer-rms"
+                      className="font-mono text-xs font-semibold tabular-nums text-sp-text"
+                    >
+                      {effectiveFitRms != null ? `${effectiveFitRms.toFixed(2)} mm` : "--"}
+                    </span>
+                  </div>
+
+                  {isFiniteNumber(pixelData.dem_height_m) && (
+                    <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
+                      <span className="text-xs text-sp-text-muted">
+                        {t("panels.hyp3.tsDemHeightLabel")}
+                      </span>
+                      <span
+                        data-testid="insar-ts-drawer-dem"
+                        className="font-mono text-xs font-semibold tabular-nums text-sp-text"
+                      >
+                        {pixelData.dem_height_m.toFixed(1)} m
+                      </span>
+                    </div>
+                  )}
+
+                  {(isFiniteNumber(pixelData.wavelength_m) || pixelData.orbit_direction) && (
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-sp-text-secondary">
+                      {isFiniteNumber(pixelData.wavelength_m) && (
+                        <span data-testid="insar-ts-drawer-wavelength">
+                          λ {(pixelData.wavelength_m * 100).toFixed(2)} cm
                         </span>
-                      ))}
+                      )}
+                      {pixelData.orbit_direction && (
+                        <span data-testid="insar-ts-drawer-orbit" className="uppercase">
+                          {pixelData.orbit_direction}
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>
-              </div>
 
-              <div ref={chartContainerRef} className="w-full min-w-0">
-                <svg
-                  data-testid={svgTestId}
-                  viewBox={`0 0 ${chartWidth} ${CHART_H}`}
-                  className="block w-full h-[220px] select-none"
-                  role="img"
-                  aria-label={t("panels.hyp3.tsDrawerChartAria")}
-                  onMouseLeave={() => setHoverIdx(null)}
-                >
-                  {geometry.yTicks.map((tick) => {
-                    const isZero = Math.abs(tick.valueMm) < 1e-9;
-                    const isEdge =
-                      Math.abs(tick.y - PAD_T) < 1 || Math.abs(tick.y - (CHART_H - PAD_B)) < 1;
-                    return (
-                      <g key={`ytick-${tick.valueMm}`}>
-                        <line
-                          x1={PAD_L}
-                          x2={chartWidth - PAD_R}
-                          y1={tick.y}
-                          y2={tick.y}
-                          stroke={isZero ? MINTPY_PLOT_COLORS.zeroLine : MINTPY_PLOT_COLORS.grid}
-                          strokeDasharray={isZero ? "3,3" : isEdge ? undefined : "2,4"}
-                          strokeWidth={1}
-                        />
-                        <text
-                          data-testid="insar-ts-drawer-ytick"
-                          x={PAD_L - 6}
-                          y={tick.y + 4}
-                          textAnchor="end"
-                          fontSize={11}
-                          fill={MINTPY_PLOT_COLORS.axis}
-                        >
-                          {tick.label}
-                        </text>
-                      </g>
-                    );
-                  })}
-
-                  {geometry.pinnedPolylines.map((pin) => (
-                    <polyline
-                      key={pin.id}
-                      fill="none"
-                      stroke={pin.color}
-                      strokeWidth={1.6}
-                      strokeOpacity={0.85}
-                      points={pin.pointsStr}
-                    />
-                  ))}
-
-                  <path
-                    data-testid="insar-ts-drawer-trend"
-                    d={geometry.trendPath}
-                    fill="none"
-                    stroke={MINTPY_PLOT_COLORS.fittedStroke}
-                    strokeDasharray="4,3"
-                    strokeWidth={1.75}
-                  />
-                  <path
-                    data-testid="insar-ts-drawer-line"
-                    d={geometry.polyPath}
-                    fill="none"
-                    stroke={MINTPY_PLOT_COLORS.correctedStroke}
-                    strokeWidth={2}
-                  />
-                  {activeHover && (
-                    <line
-                      x1={activeHover.x}
-                      x2={activeHover.x}
-                      y1={PAD_T}
-                      y2={CHART_H - PAD_B}
-                      stroke={MINTPY_PLOT_COLORS.hoverLine}
-                      strokeDasharray="2,2"
-                      strokeWidth={1}
-                    />
+                <div className="space-y-1.5 rounded-sp-sm border border-sp-line bg-sp-surface p-2">
+                  {referencePixel && (
+                    <div
+                      data-testid="insar-ts-active-ref-pill"
+                      className="inline-flex w-full items-center gap-1 rounded-sp-sm border border-sp-accent-fill/40 bg-sp-selected/50 px-2 py-1 font-mono text-xs tabular-nums text-sp-text"
+                    >
+                      <Crosshair className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                      <span className="truncate">
+                        {t("panels.hyp3.tsDrawerActiveRefPill", {
+                          coord: formatCoord(referencePixel.lat, referencePixel.lon),
+                        })}
+                      </span>
+                    </div>
                   )}
-                  {geometry.points.map((pt, idx) => (
-                    <g key={pt.date}>
-                      {geometry.xLabelIndexes.has(idx) && (
-                        <text
-                          x={pt.x}
-                          y={CHART_H - 10}
-                          textAnchor={
-                            idx === 0
-                              ? "start"
-                              : idx === geometry.points.length - 1
-                                ? "end"
-                                : "middle"
-                          }
-                          fontSize={10}
-                          fill={MINTPY_PLOT_COLORS.axis}
-                        >
-                          {pt.axisLabel}
-                        </text>
-                      )}
-                      <circle
-                        data-testid={`insar-ts-point-${idx}`}
-                        cx={pt.x}
-                        cy={pt.y}
-                        r={hoverIdx === idx ? 4.5 : 3}
-                        fill={MINTPY_PLOT_COLORS.correctedFill}
-                        className="cursor-pointer"
-                        onMouseEnter={() => setHoverIdx(idx)}
-                        onFocus={() => setHoverIdx(idx)}
-                      />
-                    </g>
-                  ))}
-                </svg>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="insar-ts-set-ref-btn"
+                      disabled={isCurrentPixelReference}
+                      onClick={handleSetAsReference}
+                      className="eo-settings-btn-primary h-7 flex-1 px-2.5 text-xs disabled:opacity-45"
+                    >
+                      <Crosshair className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                      <span className="truncate">{t("panels.hyp3.tsDrawerSetRefBtn")}</span>
+                    </button>
+                    {referencePixel && (
+                      <button
+                        type="button"
+                        data-testid="insar-ts-reset-ref-btn"
+                        onClick={onResetReferencePixel}
+                        className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                        <span>{t("panels.hyp3.tsDrawerResetRefBtn")}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
 
-              <div
-                data-testid={activeHover ? "insar-ts-drawer-tooltip" : "insar-ts-drawer-tooltip-slot"}
-                className="mt-1 flex h-5 items-center justify-between text-xs font-mono tabular-nums text-sp-text-secondary"
-              >
-                {activeHover ? (
+              <div className="min-w-0 flex flex-col justify-between rounded-sp-sm border border-sp-line bg-sp-surface p-2.5">
+                {geometry ? (
                   <>
-                    <span>{formatShortDate(activeHover.date)}</span>
-                    <span className="font-semibold text-sp-text">
-                      {activeHover.valueMm >= 0 ? "+" : ""}
-                      {activeHover.valueMm.toFixed(2)} mm
-                    </span>
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span
+                        data-testid="insar-ts-drawer-yaxis-unit"
+                        className="font-mono font-medium text-sp-text-secondary"
+                      >
+                        {t("panels.hyp3.tsDrawerYAxisUnit")}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div
+                          data-testid="insar-ts-drawer-legend"
+                          className="flex flex-wrap items-center gap-3 text-sp-text-secondary"
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            <svg className="h-3 w-5 shrink-0" viewBox="0 0 20 12" aria-hidden="true">
+                              <line
+                                x1={1}
+                                y1={6}
+                                x2={19}
+                                y2={6}
+                                stroke={MINTPY_PLOT_COLORS.correctedStroke}
+                                strokeWidth={2}
+                              />
+                              <circle cx={10} cy={6} r={3} fill={MINTPY_PLOT_COLORS.correctedFill} />
+                            </svg>
+                            <span>{t("panels.hyp3.tsDrawerLegendObserved")}</span>
+                          </span>
+                          {hasFittedCurve && (
+                            <span className="inline-flex items-center gap-1.5">
+                              <svg className="h-3 w-5 shrink-0" viewBox="0 0 20 12" aria-hidden="true">
+                                <line
+                                  x1={1}
+                                  y1={6}
+                                  x2={19}
+                                  y2={6}
+                                  stroke={MINTPY_PLOT_COLORS.fittedStroke}
+                                  strokeDasharray="4,3"
+                                  strokeWidth={1.75}
+                                />
+                              </svg>
+                              <span>{activeFitLegendLabel}</span>
+                            </span>
+                          )}
+                        </div>
+                        {pinnedPoints.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {pinnedPoints.map((pin, idx) => (
+                              <span
+                                key={pin.id}
+                                data-testid={`insar-pinned-chip-${idx + 1}`}
+                                className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text"
+                              >
+                                <span
+                                  className="inline-block h-2 w-2 rounded-full"
+                                  style={{ backgroundColor: pin.color }}
+                                />
+                                <span>{pin.label}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPinnedPoints((prev) => prev.filter((p) => p.id !== pin.id))
+                                  }
+                                  aria-label={pin.label}
+                                  className="text-sp-text-muted hover:text-sp-danger-text cursor-pointer"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div ref={chartContainerRef} className="w-full min-w-0">
+                      <svg
+                        data-testid={svgTestId}
+                        viewBox={`0 0 ${chartWidth} ${CHART_H}`}
+                        className="block w-full h-[220px] select-none"
+                        role="img"
+                        aria-label={t("panels.hyp3.tsDrawerChartAria")}
+                        onMouseLeave={() => setHoverIdx(null)}
+                      >
+                        {geometry.yTicks.map((tick) => {
+                          const isZero = Math.abs(tick.valueMm) < 1e-9;
+                          const isEdge =
+                            Math.abs(tick.y - PAD_T) < 1 || Math.abs(tick.y - (CHART_H - PAD_B)) < 1;
+                          return (
+                            <g key={`ytick-${tick.valueMm}`}>
+                              <line
+                                x1={PAD_L}
+                                x2={chartWidth - PAD_R}
+                                y1={tick.y}
+                                y2={tick.y}
+                                stroke={isZero ? "var(--sp-text-muted)" : "var(--sp-line)"}
+                                strokeDasharray={isZero ? "3,3" : isEdge ? undefined : "2,4"}
+                                strokeWidth={1}
+                              />
+                              <text
+                                data-testid="insar-ts-drawer-ytick"
+                                x={PAD_L - 6}
+                                y={tick.y + 4}
+                                textAnchor="end"
+                                fontSize={11}
+                                fill="var(--sp-text-muted)"
+                              >
+                                {tick.label}
+                              </text>
+                            </g>
+                          );
+                        })}
+
+                        {geometry.pinnedPolylines.map((pin) => (
+                          <polyline
+                            key={pin.id}
+                            fill="none"
+                            stroke={pin.color}
+                            strokeWidth={1.6}
+                            strokeOpacity={0.85}
+                            points={pin.pointsStr}
+                          />
+                        ))}
+
+                        {geometry.trendPath && (
+                          <path
+                            data-testid="insar-ts-drawer-trend"
+                            d={geometry.trendPath}
+                            fill="none"
+                            stroke={MINTPY_PLOT_COLORS.fittedStroke}
+                            strokeDasharray="4,3"
+                            strokeWidth={1.75}
+                          />
+                        )}
+                        <path
+                          data-testid="insar-ts-drawer-line"
+                          d={geometry.polyPath}
+                          fill="none"
+                          stroke={MINTPY_PLOT_COLORS.correctedStroke}
+                          strokeWidth={2}
+                        />
+                        {activeHover && (
+                          <line
+                            x1={activeHover.x}
+                            x2={activeHover.x}
+                            y1={PAD_T}
+                            y2={CHART_H - PAD_B}
+                            stroke="var(--sp-text-muted)"
+                            strokeDasharray="2,2"
+                            strokeWidth={1}
+                          />
+                        )}
+                        {geometry.points.map((pt, idx) => (
+                          <g key={pt.date}>
+                            {geometry.xLabelIndexes.has(idx) && (
+                              <text
+                                x={pt.x}
+                                y={CHART_H - 10}
+                                textAnchor={
+                                  idx === 0
+                                    ? "start"
+                                    : idx === geometry.points.length - 1
+                                      ? "end"
+                                      : "middle"
+                                }
+                                fontSize={10}
+                                fill="var(--sp-text-muted)"
+                              >
+                                {pt.axisLabel}
+                              </text>
+                            )}
+                            <circle
+                              data-testid={`insar-ts-point-${idx}`}
+                              cx={pt.x}
+                              cy={pt.y}
+                              r={hoverIdx === idx ? 4.5 : 3}
+                              fill={MINTPY_PLOT_COLORS.correctedFill}
+                              className="cursor-pointer"
+                              onMouseEnter={() => setHoverIdx(idx)}
+                              onFocus={() => setHoverIdx(idx)}
+                            />
+                          </g>
+                        ))}
+                      </svg>
+                    </div>
+
+                    <div
+                      data-testid={activeHover ? "insar-ts-drawer-tooltip" : "insar-ts-drawer-tooltip-slot"}
+                      className="mt-1 flex h-5 items-center justify-between text-xs font-mono tabular-nums text-sp-text-secondary"
+                    >
+                      {activeHover ? (
+                        <>
+                          <span>{formatShortDate(activeHover.date)}</span>
+                          <span className="font-semibold text-sp-text">
+                            {activeHover.valueMm >= 0 ? "+" : ""}
+                            {activeHover.valueMm.toFixed(2)} mm
+                          </span>
+                        </>
+                      ) : (
+                        <span aria-hidden="true" />
+                      )}
+                    </div>
+
+                    {showDataTable && (
+                      <div
+                        data-testid="insar-pixel-data-table"
+                        className="mt-2 max-h-40 overflow-y-auto rounded-sp-sm border border-sp-line bg-sp-card"
+                      >
+                        <table className="w-full text-left font-mono text-xs tabular-nums">
+                          <thead className="border-b border-sp-line bg-sp-surface text-sp-text-secondary">
+                            <tr>
+                              <th className="px-3 py-1.5">{t("panels.hyp3.tableColDate")}</th>
+                              <th className="px-3 py-1.5 text-right">{t("panels.hyp3.tableColRaw")}</th>
+                              <th className="px-3 py-1.5 text-right">{t("panels.hyp3.tableColCorr")}</th>
+                              <th className="px-3 py-1.5 text-right">{t("panels.hyp3.tableColFit")}</th>
+                              <th className="px-3 py-1.5 text-right">{t("panels.hyp3.tableColRes")}</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-sp-line">
+                            {geometry.points.map((pt) => (
+                              <tr key={pt.date} className="hover:bg-sp-hover">
+                                <td className="px-3 py-1 text-sp-text">{pt.date}</td>
+                                <td className="px-3 py-1 text-right text-sp-text-muted">
+                                  {pt.rawMm.toFixed(2)}
+                                </td>
+                                <td className="px-3 py-1 text-right font-semibold text-sp-text">
+                                  {pt.valueMm.toFixed(2)}
+                                </td>
+                                <td className="px-3 py-1 text-right text-sp-text-muted">
+                                  {pt.fittedMm !== null ? pt.fittedMm.toFixed(2) : "--"}
+                                </td>
+                                <td className="px-3 py-1 text-right text-sp-text-secondary">
+                                  {pt.residualMm !== null ? pt.residualMm.toFixed(2) : "--"}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
                   </>
                 ) : (
-                  <span aria-hidden="true" />
+                  <div
+                    data-testid="insar-ts-drawer-empty-overlap"
+                    className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text"
+                  >
+                    {t("panels.hyp3.tsDrawerEmptyOverlap")}
+                  </div>
                 )}
               </div>
-
-              {showDataTable && (
-                <div
-                  data-testid="insar-pixel-data-table"
-                  className="mt-2 max-h-40 overflow-y-auto rounded-sp-sm border border-sp-line bg-sp-card"
-                >
-                  <table className="w-full text-left font-mono text-xs tabular-nums">
-                    <thead className="border-b border-sp-line bg-sp-surface text-sp-text-secondary">
-                      <tr>
-                        <th className="px-3 py-1.5">{t("panels.hyp3.tableColDate")}</th>
-                        <th className="px-3 py-1.5 text-right">{t("panels.hyp3.tableColRaw")}</th>
-                        <th className="px-3 py-1.5 text-right">{t("panels.hyp3.tableColCorr")}</th>
-                        <th className="px-3 py-1.5 text-right">{t("panels.hyp3.tableColFit")}</th>
-                        <th className="px-3 py-1.5 text-right">{t("panels.hyp3.tableColRes")}</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-sp-line">
-                      {geometry.points.map((pt) => (
-                        <tr key={pt.date} className="hover:bg-sp-hover">
-                          <td className="px-3 py-1 text-sp-text">{pt.date}</td>
-                          <td className="px-3 py-1 text-right text-sp-text-muted">
-                            {pt.rawMm.toFixed(2)}
-                          </td>
-                          <td className="px-3 py-1 text-right font-semibold text-sp-text">
-                            {pt.valueMm.toFixed(2)}
-                          </td>
-                          <td className="px-3 py-1 text-right text-sp-text-muted">
-                            {pt.fittedMm.toFixed(2)}
-                          </td>
-                          <td className="px-3 py-1 text-right text-sp-text-secondary">
-                            {pt.residualMm.toFixed(2)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </>
+            </div>
           ) : (
             <div
-              data-testid="insar-ts-drawer-empty-overlap"
-              className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text"
+              data-testid="insar-ts-drawer-empty-prompt"
+              className="rounded-sp-sm border border-dashed border-sp-line bg-sp-surface/50 px-3 py-4 text-center text-xs text-sp-text-muted"
             >
-              {t("panels.hyp3.tsDrawerEmptyOverlap")}
+              {t("panels.hyp3.inversionPixelSelectPrompt")}
             </div>
           )}
-        </div>
-      </div>
+        </>
+      )}
+
+      {/* TAB 2: Spatial Profile / Transect */}
+      {activeTab === "profile" && (
+        <InsarProfileTransectPanel
+          workspaceDir={workspaceDir}
+          mintpyRelDir={resolvedMintpyRelDir}
+          condaEnvPath={condaEnvPath}
+          startPoint={transectStart}
+          endPoint={transectEnd}
+          onChangeStartPoint={onChangeTransectStart}
+          onChangeEndPoint={onChangeTransectEnd}
+          pickingEndpoint={pickingTransectEndpoint}
+          onRequestPickEndpoint={onRequestPickTransectEndpoint}
+          onInvariantFlagsChange={setProfileFlags}
+          onProfileResult={setActiveProfileResult}
+          onExportCsvOverride={onExportProfileCsvOverride}
+        />
+      )}
+
+      {/* Physical-Invariant Badge Strip & On-Demand Audit */}
+      {(combinedFlags.length > 0 || workspaceDir || auditResult) && (
+        <InsarInvariantBadges
+          flags={combinedFlags}
+          auditResult={auditResult}
+          workspaceSummary={workspaceSummary}
+          auditLoading={auditLoading}
+          auditError={auditError}
+          onRunAudit={workspaceDir ? () => void handleRunAudit() : undefined}
+        />
+      )}
     </section>
   );
 }

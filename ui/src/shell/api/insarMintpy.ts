@@ -510,7 +510,8 @@ export interface InsarExportRequest {
   ref_row?: number;
   ref_col?: number;
   compare_reference_lalo?: string;
-  fit_model?: "linear" | "linear_seasonal";
+  fit_model?: "linear" | "linear_seasonal" | "linear_step";
+  step_date?: string;
 }
 
 export interface InsarTransitWeatherRequest {
