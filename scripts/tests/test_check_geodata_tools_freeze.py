@@ -473,7 +473,9 @@ class ErrorPrescriptionsContractTests(unittest.TestCase):
             code = entry["code"]
             if code in PREDECLARED_PHASE1B_CODES:
                 continue
-            if code not in corpus:
+            # Structured MCP error codes serialize in lowercase snake_case via serde
+            # and are normalized to uppercase by lookup_error_prescription().
+            if code not in corpus and f'"{code.lower()}"' not in corpus:
                 missing.append(code)
         self.assertEqual(
             missing,

@@ -2240,6 +2240,90 @@ function assertExactKeys(obj, allowedKeys, context) {
   }
 }
 
+export function validateSkillPackManifestSchema(schema) {
+  if (!isPlainObject(schema)) {
+    throw new Error("invalid skill-pack manifest schema");
+  }
+  if (schema.$id !== "https://eostage.local/contracts/v3/skill-pack.manifest.schema.json") {
+    throw new Error("invalid skill-pack manifest schema $id");
+  }
+  if (schema.additionalProperties !== false) {
+    throw new Error("skill-pack manifest schema must set additionalProperties=false");
+  }
+  const required = [
+    "schema_version",
+    "id",
+    "name",
+    "version",
+    "api_version",
+    "min_host_version",
+    "max_host_version_exclusive",
+    "permissions",
+    "files",
+    "lifetime",
+  ];
+  for (const field of required) {
+    if (!Array.isArray(schema.required) || !schema.required.includes(field)) {
+      throw new Error(`skill-pack manifest schema missing required field: ${field}`);
+    }
+  }
+  const permDef = schema.$defs?.permissions;
+  const expectedPerms = ["data.read", "task.commit", "script.run", "mcp.tools"];
+  if (!isPlainObject(permDef) || permDef.additionalProperties !== false) {
+    throw new Error("skill-pack manifest permissions schema must be strict");
+  }
+  for (const key of expectedPerms) {
+    if (!Array.isArray(permDef.required) || !permDef.required.includes(key) || permDef.properties?.[key]?.type !== "boolean") {
+      throw new Error(`skill-pack manifest permissions missing boolean key: ${key}`);
+    }
+  }
+  if (schema.properties?.api_version?.const !== "eostage.skill-pack.v1") {
+    throw new Error("skill-pack manifest schema api_version const mismatch");
+  }
+  const exposureModes = schema.$defs?.mcpExposure?.properties?.mode?.enum;
+  if (!Array.isArray(exposureModes) || !exposureModes.includes("none") || !exposureModes.includes("catalog_first")) {
+    throw new Error("skill-pack manifest schema invalid mcpExposure.mode enum");
+  }
+  if (schema.properties?.files?.uniqueItems !== true) {
+    throw new Error("skill-pack manifest schema must set files.uniqueItems=true");
+  }
+  const relPathPattern = schema.$defs?.relativePosixPath?.pattern;
+  if (typeof relPathPattern !== "string") {
+    throw new Error("skill-pack manifest schema missing relativePosixPath pattern");
+  }
+  const relPathRe = new RegExp(relPathPattern);
+  const badPaths = [
+    "/abs/SKILL.md",
+    "skills/foo/",
+    "skills//SKILL.md",
+    "skills\\SKILL.md",
+    "C:/SKILL.md",
+    "../SKILL.md",
+    "skills/./SKILL.md",
+    "SKILL.md.",
+    " skills/SKILL.md",
+    "skills/CON.md",
+    "NUL",
+    "COM1.json",
+    "LPT9",
+    "bad\tname.md",
+  ];
+  for (const bad of badPaths) {
+    if (relPathRe.test(bad)) {
+      throw new Error(`skill-pack manifest relativePosixPath must reject: ${JSON.stringify(bad)}`);
+    }
+  }
+  const goodPaths = ["SKILL.md", "skills/demo/SKILL.md", "references/phase-qa.md", "schemas/check.json"];
+  for (const good of goodPaths) {
+    if (!relPathRe.test(good)) {
+      throw new Error(`skill-pack manifest relativePosixPath must accept: ${JSON.stringify(good)}`);
+    }
+  }
+  if (!Array.isArray(schema.allOf) || schema.allOf.length < 2) {
+    throw new Error("skill-pack manifest schema must declare allOf cross-field invariants");
+  }
+}
+
 export function validateErrorPrescriptions(registry, schema) {
   if (!isPlainObject(schema) || !isPlainObject(registry)) {
     throw new Error("invalid error prescriptions contract or schema");
@@ -2523,6 +2607,8 @@ export async function main(argv = process.argv.slice(2)) {
     const errorPrescriptions = JSON.parse(await readFile("contracts/v3/error-prescriptions.v1.json", "utf8"));
     const errorPrescriptionsSchema = JSON.parse(await readFile("contracts/v3/error-prescriptions.schema.json", "utf8"));
     validateErrorPrescriptions(errorPrescriptions, errorPrescriptionsSchema);
+    const skillPackSchema = JSON.parse(await readFile("contracts/v3/skill-pack.manifest.schema.json", "utf8"));
+    validateSkillPackManifestSchema(skillPackSchema);
     for (const [language, relativePath] of Object.entries(AGENT_OUTPUTS)) {
       const outputPath = path.join(options.outRoot, relativePath);
       if (options.check) {

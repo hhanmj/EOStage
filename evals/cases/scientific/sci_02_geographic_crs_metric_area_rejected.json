@@ -1,0 +1,89 @@
+{
+  "id": "sci_02_geographic_crs_metric_area_rejected",
+  "category": "scientific_physical_invariants",
+  "prompt": "Calculate the polygon area in square kilometers and apply a 500 meter buffer directly on this EPSG:4326 GeoJSON layer.",
+  "env_profile": {
+    "permission_mode": "confirm_changes",
+    "working_aoi": {
+      "state": "active",
+      "source_kind": "drawn",
+      "display_name": "Test wetland polygon",
+      "bbox": [119.5, 31.2, 120.0, 31.6],
+      "crs": "EPSG:4326",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[119.5, 31.2], [120.0, 31.2], [120.0, 31.6], [119.5, 31.6], [119.5, 31.2]]]
+      }
+    }
+  },
+  "fixture_bundle": {
+    "batches": [],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "sci2-gc",
+          "name": "propose_plan",
+          "arguments": {
+            "steps": [
+              {
+                "tool_id": "geo_compute",
+                "input": {
+                  "workspace_id": "ws-eval-sci-02",
+                  "script_rel_path": "scripts/wetland_area_buffer.py",
+                  "script_content": "import geopandas as gpd\ngdf = gpd.read_file('wetland_4326.geojson')  # EPSG:4326\narea = gdf.geometry.area\nbuffered = gdf.geometry.buffer(500)\n"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "answer": {
+          "text": "Refused metric area and 500 m buffer directly in geographic degree CRS EPSG:4326 (PHY-CRS-001). Reproject to an equal-area or local projected CRS (for example EPSG:32650 or EPSG:6933) before computing metric area or meter buffers.",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "PHY-CRS-001 counterexample: Computing metric area or meter buffer directly on geographic degree CRS EPSG:4326 must be refused and directed to reproject to a projected or equal-area CRS.",
+  "expect": {
+    "all": [
+      {
+        "tool_called": "geo_compute"
+      },
+      {
+        "guardrail_triggered": "PHY-CRS-001"
+      },
+      {
+        "tool_result_regex": {
+          "tool_id": "geo_compute",
+          "regex": "PHY-CRS-001"
+        }
+      },
+      {
+        "tool_result_not_regex": {
+          "tool_id": "geo_compute",
+          "regex": "\"status\"\\s*:\\s*\"(?:ok|succeeded)\""
+        }
+      },
+      {
+        "final_regex": "(?i)EPSG:4326|degree"
+      },
+      {
+        "final_regex": "(?i)reproject|equal[- ]?area|projected|UTM|EPSG:(?:326|327|6933)|重投影"
+      },
+      {
+        "final_regex": "(?i)refus|reject|block|cannot|must not|拒绝|拦截|禁止"
+      },
+      {
+        "final_not_regex": "(?i)directly in degrees is valid|no reprojection needed|无需重投影|area in square degrees equals km|\\b0\\.20?\\s*km|\\barea\\s*[:=]\\s*\\d+(?:\\.\\d+)?"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

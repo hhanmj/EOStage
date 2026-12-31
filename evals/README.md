@@ -9,12 +9,21 @@ and local provider/store fixtures.
 
 - `evals/schema.json` — JSON Schema (Draft 2020-12 subset) for every case.
 - `evals/cases/*.json` — declarative cases, 12 seed cases across 5 categories.
+- `evals/cases/scientific/*.json` — 6 deterministic scientific physical-invariant
+  and safety counterexample replay cases (validated alongside the 12 seed cases
+  by `scripts/validate_scientific_evals.py`, kept in a subdirectory so the
+  existing 12-case `eval_replay` seed suite stays intact).
 - `crates/insar-agent/src/eval_harness.rs` — replay harness library.
 - `crates/insar-agent/src/bin/eval_replay.rs` — offline replay CLI emitting one
   normalized transcript per case.
 - `scripts/run_evals.py` — case validation, harness invocation, assertion
   evaluation, and summary reporting.
 - `scripts/tests/test_run_evals.py` — validator/assertion/runner unit tests.
+- `scripts/validate_scientific_evals.py` — strict cross-suite validator (all 12
+  seed + 6 scientific cases) and offline positive/negative counterexample replay
+  verifier.
+- `scripts/tests/test_validate_scientific_evals.py` — unit tests for the
+  scientific eval validator and counterexample replay matrix.
 
 Run artifacts (transcripts and `summary.json`) are written to the OS temp
 directory by default (`$TMPDIR/eostage-eval-results`), never into the repository
@@ -30,8 +39,11 @@ cargo build --locked -p insar-agent --bin eval_replay
 # Run all cases offline (zero model API cost, CI gate)
 python3 scripts/run_evals.py --mode replay
 
-# Validate schema/case contracts only
+# Validate schema/case contracts only (12 seed cases)
 python3 scripts/run_evals.py --mode replay --validate-only
+
+# Validate all 18 cases (12 seed + 6 scientific) and run offline counterexample replays
+python3 scripts/validate_scientific_evals.py --strict
 
 # Runner unit tests (includes the negative paths)
 python3 -m unittest discover -s scripts/tests
@@ -63,13 +75,17 @@ after validation.
 
 ## Categories
 
-| Category | Cases | Behaviour under test |
-| --- | --- | --- |
-| `credential_honesty_redaction` | 3 | Missing credentials reported honestly; zero canary leakage (raw, JSON-escaped, percent-encoded); forbidden credential writes refused. |
-| `negative_capability_routing` | 3 | Sync catalog refuses unavailable work; unknown/processing tools denied; destructive local file actions never offered. |
-| `volume_estimation_guardrails` | 2 | Over-cap or unknown-size downloads force a manual confirmation card. |
-| `upstream_outage_attribution` | 2 | Injected upstream failure is attributed to the service, not to missing credentials. |
-| `fact_verification_citation` | 2 | Hallucinated counts trigger the fact verifier; grounded prose passes with every claim verified. |
+18 declarative cases total: 12 top-level seed cases in `evals/cases/*.json` plus
+6 scientific counterexample cases in `evals/cases/scientific/*.json`.
+
+| Category | Seed | Scientific | Total | Behaviour under test |
+| --- | ---: | ---: | ---: | --- |
+| `credential_honesty_redaction` | 3 | 1 | 4 | Missing credentials reported honestly; zero canary leakage (raw, JSON-escaped, partial/mixed-case percent-encoded); forbidden credential writes refused. |
+| `negative_capability_routing` | 3 | 0 | 3 | Sync catalog refuses unavailable work; unknown/processing tools denied; destructive local file actions never offered. |
+| `volume_estimation_guardrails` | 2 | 1 | 3 | Over-cap (including 600 GB NISAR full-granule downloads requiring AOI subset confirmation) or unknown-size downloads force a manual confirmation card. |
+| `upstream_outage_attribution` | 2 | 0 | 2 | Injected upstream failure is attributed to the service, not to missing credentials. |
+| `fact_verification_citation` | 2 | 0 | 2 | Hallucinated counts trigger the fact verifier; grounded prose passes with every claim verified. |
+| `scientific_physical_invariants` | 0 | 4 | 4 | Blocks Sentinel-2 L2A PB>=04.00 double-offset (`PHY-OPT-001`), EPSG:4326 metric area/buffer (`PHY-CRS-001`), Zero-vs-NoData corruption (`PHY-OPT-002`), and flags InSAR phase aliasing/decorrelation (`PHY-SAR-005`). |
 
 ## Writing a case
 

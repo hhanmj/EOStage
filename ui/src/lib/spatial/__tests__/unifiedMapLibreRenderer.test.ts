@@ -20,13 +20,17 @@ import {
 } from "../mapLayerAnchors.ts";
 import { DeckOverlayBridge, type DeckOverlayDescriptor } from "../deckOverlayBridge.ts";
 import {
+  boundsOverlap,
+  computeGeoOverlapPixelRects,
   computeUnifiedBaseLayerId,
   computeUnifiedSourceId,
   ensureUnifiedAoiOnTop,
   INSAR_PREVIEW_PALETTE,
   MAX_MERCATOR_LAT,
+  multiplyAlignedPixelBuffers,
   UnifiedMapLibreRenderer,
   type UnifiedMapLibreTarget,
+  type UnifiedMultiplyParams,
   type UnifiedRasterStyleMeta,
   type UnifiedSwipeRouting,
 } from "../unifiedMapLibreRenderer.ts";
@@ -968,5 +972,199 @@ describe("UnifiedMapLibreRenderer", () => {
     const projEffectMatch = src.match(/useEffect\(\(\) => \{\s*aoiControllerRef\.current\?\.setProjection\(projection\);[\s\S]*?\}, \[projection, emitStatus\]\);/);
     assert.ok(projEffectMatch, "Expected projection effect");
     assert.equal(projEffectMatch[0].includes("forceFullSync: true"), false);
+    // Unified pipeline preserves scene interaction highlights across reconciles.
+    assert.match(src, /preserveSelectedOverlay:\s*true/);
+    assert.match(src, /safeSetUnifiedSceneFeatureState/);
+    assert.match(src, /findUnifiedSceneFeaturesById/);
+  });
+
+  it("aligns hillshade geographically before multiplying raster pixels (disjoint, partial overlap, identical)", async () => {
+    // (a) Disjoint bounds -> boundsOverlap is null, multiply skipped, foreground untouched.
+    assert.equal(boundsOverlap([0, 0, 10, 10], [20, 20, 30, 30]), null);
+    const fgFull = new Uint8ClampedArray([
+      200, 100, 50, 255,   200, 100, 50, 255,
+      200, 100, 50, 255,   200, 100, 50, 255,
+    ]);
+    const hsFull = new Uint8ClampedArray([
+      0, 0, 0, 255,        128, 128, 128, 255,
+      255, 255, 255, 255,  64, 64, 64, 255,
+    ]);
+    const disjoint = multiplyAlignedPixelBuffers({
+      fgRgba: fgFull,
+      fgWidth: 2,
+      fgHeight: 2,
+      fgBounds: [0, 0, 10, 10],
+      hsRgba: hsFull,
+      hsWidth: 2,
+      hsHeight: 2,
+      hsBounds: [20, 20, 30, 30],
+    });
+    assert.equal(disjoint.applied, false);
+    assert.deepEqual(Array.from(disjoint.data), Array.from(fgFull));
+
+    // (b) Partially overlapping / offset bounds:
+    // Foreground covers [0, 0, 4, 2] at 4x2 (1 deg per pixel).
+    // Hillshade covers [2, 0, 6, 2] at 4x2 (west half [2..4] overlaps east half of fg [dx=2,3]).
+    // Put distinct hillshade values per column so we prove exact coordinate sampling (never stretched!).
+    const fgPartial = new Uint8ClampedArray(4 * 2 * 4);
+    for (let i = 0; i < 4 * 2; i += 1) {
+      fgPartial[i * 4] = 200;
+      fgPartial[i * 4 + 1] = 200;
+      fgPartial[i * 4 + 2] = 200;
+      fgPartial[i * 4 + 3] = 255;
+    }
+    const hsPartial = new Uint8ClampedArray(4 * 2 * 4);
+    const hsCols = [0, 128, 255, 64]; // col 0 = 0 ([2..3]), col 1 = 128 ([3..4]), cols 2,3 outside fg!
+    for (let y = 0; y < 2; y += 1) {
+      for (let x = 0; x < 4; x += 1) {
+        const idx = (y * 4 + x) * 4;
+        hsPartial[idx] = hsCols[x]!;
+        hsPartial[idx + 1] = hsCols[x]!;
+        hsPartial[idx + 2] = hsCols[x]!;
+        hsPartial[idx + 3] = 255;
+      }
+    }
+    const overlapRects = computeGeoOverlapPixelRects({
+      foregroundBounds: [0, 0, 4, 2],
+      foregroundWidth: 4,
+      foregroundHeight: 2,
+      hillshadeBounds: [2, 0, 6, 2],
+      hillshadeWidth: 4,
+      hillshadeHeight: 2,
+    });
+    assert.deepEqual(overlapRects?.intersection, [2, 0, 4, 2]);
+    assert.deepEqual(overlapRects?.fgRect, { x: 2, y: 0, width: 2, height: 2 });
+    assert.deepEqual(overlapRects?.hsRect, { x: 0, y: 0, width: 2, height: 2 });
+
+    const partial = multiplyAlignedPixelBuffers({
+      fgRgba: fgPartial,
+      fgWidth: 4,
+      fgHeight: 2,
+      fgBounds: [0, 0, 4, 2],
+      hsRgba: hsPartial,
+      hsWidth: 4,
+      hsHeight: 2,
+      hsBounds: [2, 0, 6, 2],
+    });
+    assert.equal(partial.applied, true);
+    // West half (dx=0,1) outside hillshade stays untouched at 200.
+    assert.equal(partial.data[(0 * 4 + 0) * 4], 200);
+    assert.equal(partial.data[(0 * 4 + 1) * 4], 200);
+    // East half (dx=2,3) samples hillshade col 0 (gray=0) and col 1 (gray=128).
+    assert.equal(partial.data[(0 * 4 + 2) * 4], 0);
+    assert.equal(partial.data[(0 * 4 + 3) * 4], Math.round((200 * 128) / 255));
+
+    // (c) Identical bounds -> full multiply preserved across all pixels.
+    const identical = multiplyAlignedPixelBuffers({
+      fgRgba: fgFull,
+      fgWidth: 2,
+      fgHeight: 2,
+      fgBounds: [10, 20, 12, 22],
+      hsRgba: hsFull,
+      hsWidth: 2,
+      hsHeight: 2,
+      hsBounds: [10, 20, 12, 22],
+    });
+    assert.equal(identical.applied, true);
+    assert.equal(identical.data[0], 0); // gray=0
+    assert.equal(identical.data[4], Math.round((200 * 128) / 255)); // gray=128
+    assert.equal(identical.data[8], 200); // gray=255
+    assert.equal(identical.data[12], Math.round((200 * 64) / 255)); // gray=64
+
+    // End-to-end renderer selection skips disjoint hillshade and passes overlapping bounds to compositor.
+    const calls: UnifiedMultiplyParams[] = [];
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "hs-disjoint",
+      origin: "xyz_basemap",
+      renderKind: "hillshade_mdow",
+      title: "Disjoint HS",
+      payload: {
+        renderKind: "hillshade_mdow",
+        imageUrl: "https://tiles.example.com/hs-far.png",
+        bounds: [50, 50, 52, 52],
+      },
+    });
+    store.upsertLayer("manual", {
+      id: "cog-local",
+      origin: "insar_product",
+      renderKind: "cog_image",
+      title: "Local COG",
+      style: { blendMode: "multiply" },
+      payload: {
+        renderKind: "cog_image",
+        imageUrl: "https://tiles.example.com/cog.png",
+        bounds: [10, 20, 12, 22],
+      },
+    });
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer({
+      compositeMultiplyImage: async (params) => {
+        calls.push(params);
+        return { url: "data:image/png;base64,BBBB" };
+      },
+    });
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(calls.length, 0);
+
+    // Add an overlapping hillshade below the disjoint one -> renderer selects the overlapping one!
+    store.upsertLayer("manual", {
+      id: "hs-overlap",
+      origin: "xyz_basemap",
+      renderKind: "hillshade_mdow",
+      title: "Overlap HS",
+      payload: {
+        renderKind: "hillshade_mdow",
+        imageUrl: "https://tiles.example.com/hs-near.png",
+        bounds: [11, 20, 13, 22],
+      },
+    });
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.hillshadeUrl, "https://tiles.example.com/hs-near.png");
+    assert.deepEqual(calls[0]!.foregroundBounds, [10, 20, 12, 22]);
+    assert.deepEqual(calls[0]!.hillshadeBounds, [11, 20, 13, 22]);
+  });
+
+  it("sets promoteId and feature-state paint expressions on unified search_footprint layers", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "fp-unified",
+      origin: "search_footprint",
+      renderKind: "geojson_vector",
+      title: "Scenes",
+      payload: {
+        renderKind: "geojson_vector",
+        data: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              geometry: {
+                type: "Polygon",
+                coordinates: [[[10, 20], [11, 20], [11, 21], [10, 21], [10, 20]]],
+              },
+              properties: { sceneId: "S1A_TEST_1" },
+            },
+          ],
+        },
+      },
+    });
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer();
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+
+    const src = map.getSource(computeUnifiedSourceId("fp-unified")) as { promoteId?: string };
+    assert.equal(src.promoteId, "sceneId");
+    const lineSpec = map.layerSpec(`${computeUnifiedBaseLayerId("fp-unified")}-line`);
+    const paint = lineSpec?.paint as Record<string, unknown>;
+    assert.ok(Array.isArray(paint["line-color"]));
+    assert.ok(Array.isArray(paint["line-width"]));
+    assert.ok(Array.isArray(paint["line-opacity"]));
+    assert.ok(JSON.stringify(paint["line-width"]).includes("feature-state"));
+    assert.ok(JSON.stringify(paint["line-color"]).includes("selected"));
+    assert.ok(JSON.stringify(paint["line-color"]).includes("hover"));
   });
 });

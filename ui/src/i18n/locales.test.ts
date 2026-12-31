@@ -38,8 +38,10 @@ test("ja locale has no Simplified-Chinese-only characters or untranslated Englis
   const zh = flatten(MESSAGES["zh-CN"]);
 
   for (const [key, value] of ja) {
+    // 「陥没」 is a standard Japanese geoscience kanji compound sharing U+6CA1.
+    const sanitized = value.replaceAll("陥没", "");
     assert.equal(
-      simplifiedOnly.test(value),
+      simplifiedOnly.test(sanitized),
       false,
       `ja.${key} contains Simplified-Chinese-only character: ${JSON.stringify(value)}`,
     );
