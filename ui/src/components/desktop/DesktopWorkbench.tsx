@@ -18562,6 +18562,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     }
                   }}
                   workingBbox={useAgentTopbarAoi ? agentEffectiveAoi : workingAoi}
+                  workingGeometry={
+                    (useAgentTopbarAoi ? agentEffectiveGeometry : workingGeometry) as
+                      | Record<string, unknown>
+                      | null
+                  }
                   mapWorkspaceId={
                     effectivePageRoute === "agent" && agentIsIsolated && activeAgentSessionId
                       ? `agent:${activeAgentSessionId}`

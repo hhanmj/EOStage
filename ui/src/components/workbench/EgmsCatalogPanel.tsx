@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -12,7 +12,7 @@ import {
   Search,
   ShieldCheck,
 } from "lucide-react";
-import { useI18n } from "@/i18n";
+import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -24,8 +24,9 @@ import {
   OFFICIAL_EGMS_PROVENANCE,
   egmsDownloadTile,
   egmsSearchTiles,
-  formatEgmsIpcError,
+  extractEgmsErrorCode,
   type EgmsBbox,
+  type EgmsDownloadTileRequest,
   type EgmsDownloadTileResult,
   type EgmsLevel,
   type EgmsOrthoComponent,
@@ -48,34 +49,93 @@ const ARCHIVED_RELEASES: readonly EgmsRelease[] = ["2019-2023", "2018-2022", "20
 const ALL_RELEASES: readonly EgmsRelease[] = [...ACTIVE_RELEASES, ...ARCHIVED_RELEASES];
 const EGMS_LEVELS: readonly EgmsLevel[] = ["L2a", "L2b", "L3"];
 
+const KNOWN_PANEL_ERROR_CODES = new Set([
+  "EGMS_CREDENTIAL_REQUIRED",
+  "EGMS_CREDENTIAL_INVALID",
+  "EGMS_CREDENTIAL_UNAVAILABLE",
+  "EGMS_AUTH_FAILED",
+  "EGMS_INVALID_REQUEST",
+  "EGMS_BLOCKED_URL",
+  "EGMS_FILE_TOO_LARGE",
+  "EGMS_UPSTREAM_ERROR",
+  "EGMS_WORKSPACE_UNAVAILABLE",
+  "EGMS_SYMLINK_REJECTED",
+  "EGMS_INVALID_ARCHIVE",
+  "EGMS_UNSAFE_ZIP_ENTRY",
+  "EGMS_ZIP_BOMB_REJECTED",
+  "EGMS_INVALID_FILENAME",
+  "EGMS_IO_ERROR",
+  "CREDENTIAL_STORE_UNAVAILABLE",
+  "DL004",
+]);
+
 export interface EgmsCatalogPanelProps {
-  workspaceId?: MapWorkspaceId;
-  defaultBbox?: EgmsBbox;
+  /** Frontend `unifiedMapLayerStore` workspace key (e.g. `"manual"` or `"agent:<session>"`). */
+  mapWorkspaceId?: MapWorkspaceId;
+  /**
+   * Optional backend SQLite V2 workspace ID (`ws-*`).
+   * When omitted/empty, `workspace_id` is NOT sent to `egms_download_tile` so
+   * Rust resolves the active workspace via `resolve_active_workspace_id_for_aoi`.
+   */
+  downloadWorkspaceId?: string | null;
+  /** Optional live WGS84 bbox synced from the active workbench AOI. */
+  defaultBbox?: EgmsBbox | null;
+  /** Optional exact GeoJSON AOI (Polygon / MultiPolygon with holes). */
+  aoiGeojson?: Record<string, unknown> | null;
   store?: UnifiedMapLayerStore;
   className?: string;
   onTileDownloaded?: (result: EgmsDownloadTileResult, tile: EgmsTileHit) => void;
   onAddToMap?: (tile: EgmsTileHit, layer?: UnifiedMapLayer) => void;
+  /**
+   * Optional callback for swipe-comparing a swipe-eligible raster counterpart.
+   * Because Deck.gl point/grid overlays have `swipeEligible: false`, the button
+   * stays disabled unless `swipeEligible` is explicitly `true`.
+   */
   onSwipeCompare?: (tile: EgmsTileHit) => void;
+  swipeEligible?: boolean;
   /** Optional parser hook producing point/grid samples to add directly to `unifiedMapLayerStore`. */
   resolveTileDataset?: (tile: EgmsTileHit) => EgmsDatasetPayload | null;
 }
+
+type ParsedBboxState =
+  | { kind: "empty" }
+  | { kind: "invalid" }
+  | { kind: "valid"; bbox: EgmsBbox };
 
 function parseBboxInputs(
   west: string,
   south: string,
   east: string,
   north: string,
-): EgmsBbox | null {
-  const vals = [west, south, east, north].map((s) => Number(s.trim()));
-  if (vals.some((n) => !Number.isFinite(n))) return null;
+): ParsedBboxState {
+  const parts = [west, south, east, north].map((s) => s.trim());
+  if (parts.every((s) => s.length === 0)) {
+    return { kind: "empty" };
+  }
+  if (parts.some((s) => s.length === 0)) {
+    return { kind: "invalid" };
+  }
+  const vals = parts.map((s) => Number(s));
+  if (vals.some((n) => !Number.isFinite(n))) {
+    return { kind: "invalid" };
+  }
   const [w, s, e, n] = vals;
-  if (w < -180 || e > 180 || s < -90 || n > 90) return null;
-  if (w >= e || s >= n) return null;
-  return [w, s, e, n];
+  if (w < -180 || e > 180 || s < -90 || n > 90) {
+    return { kind: "invalid" };
+  }
+  if (w >= e || s >= n) {
+    return { kind: "invalid" };
+  }
+  return { kind: "valid", bbox: [w, s, e, n] };
 }
 
 function isArchivedRelease(release: EgmsRelease): boolean {
   return ARCHIVED_RELEASES.includes(release);
+}
+
+function bboxKey(bbox?: EgmsBbox | null): string {
+  if (!bbox || bbox.length !== 4 || bbox.some((n) => !Number.isFinite(n))) return "";
+  return `${bbox[0]},${bbox[1]},${bbox[2]},${bbox[3]}`;
 }
 
 /**
@@ -83,23 +143,26 @@ function isArchivedRelease(release: EgmsRelease): boolean {
  * Ground Motion Service (EGMS) burst (L2a/L2b) and 100 m Ortho grid (L3) tiles.
  */
 export function EgmsCatalogPanel({
-  workspaceId = "manual",
-  defaultBbox = [11.0, 43.0, 11.5, 43.5],
+  mapWorkspaceId = "manual",
+  downloadWorkspaceId = null,
+  defaultBbox = null,
+  aoiGeojson = null,
   store = unifiedMapLayerStore,
   className,
   onTileDownloaded,
   onAddToMap,
   onSwipeCompare,
+  swipeEligible = false,
   resolveTileDataset,
 }: EgmsCatalogPanelProps) {
   const { t } = useI18n();
   const [level, setLevel] = useState<EgmsLevel>("L3");
   const [orthoComponent, setOrthoComponent] = useState<EgmsOrthoComponent>("U");
   const [release, setRelease] = useState<EgmsRelease>("2020-2025");
-  const [west, setWest] = useState(String(defaultBbox[0]));
-  const [south, setSouth] = useState(String(defaultBbox[1]));
-  const [east, setEast] = useState(String(defaultBbox[2]));
-  const [north, setNorth] = useState(String(defaultBbox[3]));
+  const [west, setWest] = useState(defaultBbox ? String(defaultBbox[0]) : "");
+  const [south, setSouth] = useState(defaultBbox ? String(defaultBbox[1]) : "");
+  const [east, setEast] = useState(defaultBbox ? String(defaultBbox[2]) : "");
+  const [north, setNorth] = useState(defaultBbox ? String(defaultBbox[3]) : "");
   const [includeMirror, setIncludeMirror] = useState(false);
   const [countryCode, setCountryCode] = useState("");
 
@@ -107,78 +170,196 @@ export function EgmsCatalogPanel({
   const [searchError, setSearchError] = useState<string | null>(null);
   const [response, setResponse] = useState<EgmsSearchTilesResponse | null>(null);
 
-  const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
+  const [downloadingKeys, setDownloadingKeys] = useState<Record<string, boolean>>({});
   const [downloadedPaths, setDownloadedPaths] = useState<Record<string, string>>({});
   const [downloadErrors, setDownloadErrors] = useState<Record<string, string>>({});
+
+  const mountedRef = useRef(true);
+  const searchSeqRef = useRef(0);
+  const lastPropBboxKeyRef = useRef(bboxKey(defaultBbox));
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      searchSeqRef.current += 1;
+    };
+  }, []);
+
+  // Keep editable bbox inputs synchronized whenever parent AOI bbox changes.
+  const incomingBboxKey = bboxKey(defaultBbox);
+  useEffect(() => {
+    if (incomingBboxKey === lastPropBboxKeyRef.current) return;
+    lastPropBboxKeyRef.current = incomingBboxKey;
+    if (defaultBbox) {
+      setWest(String(defaultBbox[0]));
+      setSouth(String(defaultBbox[1]));
+      setEast(String(defaultBbox[2]));
+      setNorth(String(defaultBbox[3]));
+    } else {
+      setWest("");
+      setSouth("");
+      setEast("");
+      setNorth("");
+    }
+  }, [defaultBbox, incomingBboxKey]);
+
+  const aoiFingerprint = useMemo(() => {
+    if (!aoiGeojson) return "";
+    try {
+      return JSON.stringify(aoiGeojson);
+    } catch {
+      return "geojson";
+    }
+  }, [aoiGeojson]);
+
+  const scopeKey = useMemo(
+    () =>
+      [
+        mapWorkspaceId,
+        downloadWorkspaceId ?? "",
+        level,
+        level === "L3" ? orthoComponent : "",
+        release,
+        west.trim(),
+        south.trim(),
+        east.trim(),
+        north.trim(),
+        includeMirror ? "mirror" : "official",
+        includeMirror ? countryCode.trim().toUpperCase() : "",
+        aoiFingerprint,
+      ].join("|"),
+    [
+      aoiFingerprint,
+      countryCode,
+      downloadWorkspaceId,
+      east,
+      includeMirror,
+      level,
+      mapWorkspaceId,
+      north,
+      orthoComponent,
+      release,
+      south,
+      west,
+    ],
+  );
+
+  // Invalidate stale search results and bump sequence on any query scope change.
+  const prevScopeRef = useRef(scopeKey);
+  useEffect(() => {
+    if (prevScopeRef.current === scopeKey) return;
+    prevScopeRef.current = scopeKey;
+    searchSeqRef.current += 1;
+    setSearching(false);
+    setResponse(null);
+    setSearchError(null);
+  }, [scopeKey]);
+
+  const resolveErrorMessage = useCallback(
+    (err: unknown): string => {
+      const code = extractEgmsErrorCode(err);
+      if (code && KNOWN_PANEL_ERROR_CODES.has(code)) {
+        return t(`panels.egms.errors.${code}` as MessageKey);
+      }
+      return t("panels.egms.errors.EGMS_UPSTREAM_ERROR");
+    },
+    [t],
+  );
 
   const archived = isArchivedRelease(release);
 
   const handleSearch = useCallback(async () => {
     setSearchError(null);
-    const bbox = parseBboxInputs(west, south, east, north);
-    if (!bbox) {
+    const parsed = parseBboxInputs(west, south, east, north);
+    if (parsed.kind === "invalid") {
       setSearchError(t("panels.egms.bboxInvalid"));
       return;
     }
+    if (parsed.kind === "empty" && !aoiGeojson) {
+      setSearchError(t("panels.egms.bboxRequired"));
+      return;
+    }
 
+    const seq = ++searchSeqRef.current;
     setSearching(true);
     try {
       const cleanCc = countryCode.trim().toUpperCase();
       const res = await egmsSearchTiles({
-        bbox,
+        ...(parsed.kind === "valid" ? { bbox: parsed.bbox } : {}),
+        ...(aoiGeojson ? { aoi_geojson: aoiGeojson } : {}),
         level,
         release,
         ...(level === "L3" ? { ortho_component: orthoComponent } : {}),
         include_community_preview: includeMirror,
         ...(includeMirror && cleanCc.length === 2 ? { community_country_code: cleanCc } : {}),
       });
+      if (!mountedRef.current || seq !== searchSeqRef.current) return;
       setResponse(res);
     } catch (err) {
-      const code = formatEgmsIpcError(err, "EGMS_UPSTREAM_ERROR");
-      const detail =
-        code === "EGMS_CREDENTIAL_REQUIRED"
-          ? t("panels.egms.credentialRequiredHint")
-          : code;
-      setSearchError(t("panels.egms.errorSearch", { error: detail }));
+      if (!mountedRef.current || seq !== searchSeqRef.current) return;
+      setSearchError(t("panels.egms.errorSearch", { error: resolveErrorMessage(err) }));
       setResponse(null);
     } finally {
-      setSearching(false);
+      if (mountedRef.current && seq === searchSeqRef.current) {
+        setSearching(false);
+      }
     }
-  }, [countryCode, east, includeMirror, level, north, orthoComponent, release, south, t, west]);
+  }, [
+    aoiGeojson,
+    countryCode,
+    east,
+    includeMirror,
+    level,
+    north,
+    orthoComponent,
+    release,
+    resolveErrorMessage,
+    south,
+    t,
+    west,
+  ]);
 
   const handleDownload = useCallback(
     async (tile: EgmsTileHit) => {
+      const dlKey = `${scopeKey}::${tile.id}`;
       const fallbackName = `${tile.id}.zip`;
       const filename = tile.filename?.trim() || fallbackName;
-      setDownloadingIds((prev) => ({ ...prev, [tile.id]: true }));
+      const cleanDownloadWs = downloadWorkspaceId?.trim() || "";
+
+      setDownloadingKeys((prev) => ({ ...prev, [dlKey]: true }));
       setDownloadErrors((prev) => {
         const next = { ...prev };
-        delete next[tile.id];
+        delete next[dlKey];
         return next;
       });
       try {
-        const result = await egmsDownloadTile({
+        const request: EgmsDownloadTileRequest = {
           download_url: tile.download_url ?? null,
           filename,
-          workspace_id: workspaceId,
           tile_id: tile.id,
           level: tile.level,
           release: tile.release,
           query_id: tile.query_id ?? null,
-        });
-        setDownloadedPaths((prev) => ({ ...prev, [tile.id]: result.relative_path }));
+          ...(cleanDownloadWs ? { workspace_id: cleanDownloadWs } : {}),
+        };
+        const result = await egmsDownloadTile(request);
+        if (!mountedRef.current) return;
+        setDownloadedPaths((prev) => ({ ...prev, [dlKey]: result.relative_path }));
         onTileDownloaded?.(result, tile);
       } catch (err) {
-        const code = formatEgmsIpcError(err, "EGMS_UPSTREAM_ERROR");
+        if (!mountedRef.current) return;
         setDownloadErrors((prev) => ({
           ...prev,
-          [tile.id]: t("panels.egms.errorDownload", { error: code }),
+          [dlKey]: t("panels.egms.errorDownload", { error: resolveErrorMessage(err) }),
         }));
       } finally {
-        setDownloadingIds((prev) => ({ ...prev, [tile.id]: false }));
+        if (mountedRef.current) {
+          setDownloadingKeys((prev) => ({ ...prev, [dlKey]: false }));
+        }
       }
     },
-    [onTileDownloaded, t, workspaceId],
+    [downloadWorkspaceId, onTileDownloaded, resolveErrorMessage, scopeKey, t],
   );
 
   const handleAddToMap = useCallback(
@@ -186,13 +367,13 @@ export function EgmsCatalogPanel({
       const dataset = resolveTileDataset?.(tile) ?? null;
       let addedLayer: UnifiedMapLayer | undefined;
       if (dataset) {
-        addedLayer = upsertEgmsDeckLayer(store, workspaceId, dataset, {
+        addedLayer = upsertEgmsDeckLayer(store, mapWorkspaceId, dataset, {
           title: tile.filename ?? tile.id,
         });
       }
       onAddToMap?.(tile, addedLayer);
     },
-    [onAddToMap, resolveTileDataset, store, workspaceId],
+    [mapWorkspaceId, onAddToMap, resolveTileDataset, store],
   );
 
   const levelLabel = (lvl: EgmsLevel): string => {
@@ -200,6 +381,11 @@ export function EgmsCatalogPanel({
     if (lvl === "L2b") return t("panels.egms.levelL2b");
     return t("panels.egms.levelL3");
   };
+
+  const hasOfficialTiles = Boolean(response && response.tiles.length > 0);
+  const resultIsOfficial = response
+    ? hasOfficialTiles || response.provenance !== COMMUNITY_MIRROR_PROVENANCE
+    : !includeMirror;
 
   return (
     <section
@@ -220,9 +406,14 @@ export function EgmsCatalogPanel({
         </div>
 
         <Badge
-          variant={includeMirror ? "warning" : "default"}
+          variant="neutral"
           data-testid="egms-provenance-badge"
-          className="shrink-0"
+          className={cn(
+            "shrink-0 border-transparent",
+            includeMirror
+              ? "bg-sp-warning-bg text-sp-warning-text"
+              : "bg-primary/12 text-primary",
+          )}
         >
           {includeMirror ? (
             <AlertTriangle className="h-3 w-3" aria-hidden="true" />
@@ -311,7 +502,7 @@ export function EgmsCatalogPanel({
         <div
           role="note"
           data-testid="egms-archived-release-notice"
-          className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning"
+          className="flex items-start gap-2 rounded-lg border border-sp-line bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text"
         >
           <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>{t("panels.egms.releaseArchivedNotice")}</span>
@@ -320,10 +511,21 @@ export function EgmsCatalogPanel({
 
       {/* AOI BBox Inputs */}
       <div className="space-y-1.5">
-        <span className="flex items-center gap-1.5 text-xs font-medium text-sp-text-secondary">
-          <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>{t("panels.egms.bboxLabel")}</span>
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="flex items-center gap-1.5 text-xs font-medium text-sp-text-secondary">
+            <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t("panels.egms.bboxLabel")}</span>
+          </span>
+          {aoiGeojson && (
+            <Badge
+              variant="neutral"
+              data-testid="egms-aoi-polygon-badge"
+              className="border-transparent bg-sp-success-bg text-sp-success-text"
+            >
+              {t("panels.egms.aoiPolygonActiveBadge")}
+            </Badge>
+          )}
+        </div>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <Input
             aria-label={t("panels.egms.bboxWest")}
@@ -365,7 +567,7 @@ export function EgmsCatalogPanel({
         className={cn(
           "space-y-2 rounded-lg border px-3 py-2.5 transition-colors",
           includeMirror
-            ? "border-warning/50 bg-warning/10"
+            ? "border-sp-line bg-sp-warning-bg"
             : "border-sp-line bg-muted/20",
         )}
       >
@@ -426,16 +628,16 @@ export function EgmsCatalogPanel({
         <div
           role="alert"
           data-testid="egms-search-error"
-          className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          className="flex items-start gap-2 rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
         >
           <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>{searchError}</span>
         </div>
       )}
 
-      {/* Search Results */}
+      {/* Search Results: Official API Tiles strictly separated from Community Mirror Hints */}
       {response && (
-        <div className="space-y-2.5" data-testid="egms-search-results">
+        <div className="space-y-3" data-testid="egms-search-results">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-sp-text-muted">
             <span>
               {t("panels.egms.tileCountSummary", {
@@ -444,33 +646,20 @@ export function EgmsCatalogPanel({
               })}
             </span>
             <Badge
-              variant={
-                response.provenance === COMMUNITY_MIRROR_PROVENANCE ? "warning" : "default"
-              }
+              variant="neutral"
               data-testid="egms-result-provenance"
+              className={cn(
+                "border-transparent",
+                resultIsOfficial
+                  ? "bg-primary/12 text-primary"
+                  : "bg-sp-warning-bg text-sp-warning-text",
+              )}
             >
-              {response.provenance || OFFICIAL_EGMS_PROVENANCE}
+              {resultIsOfficial
+                ? OFFICIAL_EGMS_PROVENANCE
+                : COMMUNITY_MIRROR_PROVENANCE}
             </Badge>
           </div>
-
-          {response.community_preview_hints && response.community_preview_hints.length > 0 && (
-            <div
-              data-testid="egms-mirror-hints"
-              className="space-y-1.5 rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs"
-            >
-              <div className="flex items-center gap-1.5 font-medium text-warning">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{t("panels.egms.mirrorHintTitle")}</span>
-              </div>
-              {response.community_preview_hints.map((hint, idx) => (
-                <div key={`${hint.provenance}-${idx}`} className="text-sp-text-secondary">
-                  <span className="font-medium">{hint.provenance}</span>
-                  {" - "}
-                  <span>{hint.notice}</span>
-                </div>
-              ))}
-            </div>
-          )}
 
           {response.tiles.length === 0 ? (
             <p
@@ -480,11 +669,12 @@ export function EgmsCatalogPanel({
               {t("panels.egms.emptyState")}
             </p>
           ) : (
-            <ul className="space-y-2">
+            <ul className="space-y-2" data-testid="egms-official-tile-list">
               {response.tiles.map((tile) => {
-                const isDownloading = Boolean(downloadingIds[tile.id]);
-                const savedRel = downloadedPaths[tile.id];
-                const dlErr = downloadErrors[tile.id];
+                const dlKey = `${scopeKey}::${tile.id}`;
+                const isDownloading = Boolean(downloadingKeys[dlKey]);
+                const savedRel = downloadedPaths[dlKey];
+                const dlErr = downloadErrors[dlKey];
                 const overlapPct = Number.isFinite(tile.overlap_ratio)
                   ? Math.round(tile.overlap_ratio * 100)
                   : 0;
@@ -512,7 +702,10 @@ export function EgmsCatalogPanel({
                               {t("panels.egms.trackLabel")} {tile.relative_orbit}
                             </Badge>
                           )}
-                          <Badge variant="success">
+                          <Badge
+                            variant="neutral"
+                            className="border-transparent bg-sp-success-bg text-sp-success-text"
+                          >
                             {t("panels.egms.overlapLabel")} {overlapPct}%
                           </Badge>
                         </div>
@@ -557,7 +750,17 @@ export function EgmsCatalogPanel({
                             size="sm"
                             variant="outline"
                             data-testid={`egms-swipe-btn-${tile.id}`}
-                            onClick={() => onSwipeCompare(tile)}
+                            disabled={!swipeEligible}
+                            title={
+                              swipeEligible
+                                ? undefined
+                                : t("panels.egms.swipeUnavailableTooltip")
+                            }
+                            onClick={() => {
+                              if (swipeEligible) {
+                                onSwipeCompare(tile);
+                              }
+                            }}
                           >
                             <Columns2 className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>{t("panels.egms.swipeCompareBtn")}</span>
@@ -570,7 +773,7 @@ export function EgmsCatalogPanel({
                       <p
                         role="status"
                         data-testid={`egms-downloaded-notice-${tile.id}`}
-                        className="flex items-center gap-1.5 text-xs text-success"
+                        className="flex items-center gap-1.5 rounded-md bg-sp-success-bg px-2.5 py-1.5 text-xs text-sp-success-text"
                       >
                         <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                         <span>{t("panels.egms.downloadedNotice", { path: savedRel })}</span>
@@ -581,7 +784,7 @@ export function EgmsCatalogPanel({
                       <p
                         role="alert"
                         data-testid={`egms-download-error-${tile.id}`}
-                        className="flex items-center gap-1.5 text-xs text-destructive"
+                        className="flex items-center gap-1.5 rounded-md bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text"
                       >
                         <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                         <span>{dlErr}</span>
@@ -591,6 +794,30 @@ export function EgmsCatalogPanel({
                 );
               })}
             </ul>
+          )}
+
+          {response.community_preview_hints && response.community_preview_hints.length > 0 && (
+            <div
+              data-testid="egms-mirror-hints"
+              className="space-y-1.5 rounded-lg border border-sp-line bg-sp-warning-bg p-3 text-xs text-sp-warning-text"
+            >
+              <div className="flex items-center gap-1.5 font-medium">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{t("panels.egms.mirrorHintTitle")}</span>
+              </div>
+              <p className="text-sp-text-secondary">
+                {t("panels.egms.mirrorHintSeparatorNote")}
+              </p>
+              {response.community_preview_hints.map((hint, idx) => (
+                <div key={`${hint.provenance}-${idx}`} className="text-sp-text-secondary">
+                  <span className="font-medium text-sp-warning-text">
+                    {COMMUNITY_MIRROR_PROVENANCE}
+                  </span>
+                  {" - "}
+                  <span>{hint.notice}</span>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       )}

@@ -16,11 +16,11 @@ import {
 import {
   UNIFIED_ANCHOR_DECK_TOP,
   type BboxTuple,
+  type MapWorkspaceId,
   type UnifiedMapLayer,
   type UnifiedMapLayerInput,
 } from "./unifiedTypes.ts";
 import type { UnifiedMapLayerStore, UpsertLayerOptions } from "./unifiedMapLayerStore.ts";
-import type { MapWorkspaceId } from "./unifiedTypes.ts";
 
 export const EGMS_ATTRIBUTION =
   "Generated using European Union's Copernicus Land Monitoring Service information: European Ground Motion Service (EGMS)";
@@ -86,6 +86,7 @@ export interface EgmsPointDatasetPayload {
   relativeOrbit?: number;
   sourceMode?: EgmsSourceMode;
   sourceUrl?: string;
+  filePath?: string;
   tileId?: string;
   points: readonly EgmsPointSample[];
 }
@@ -100,6 +101,7 @@ export interface EgmsGridDatasetPayload {
   cellSizeMeters?: number;
   sourceMode?: EgmsSourceMode;
   sourceUrl?: string;
+  filePath?: string;
   tileId?: string;
   cells: readonly EgmsGridCellSample[];
 }
@@ -142,6 +144,7 @@ export interface EgmsDeckLayerOptions {
   opacity?: number;
   visible?: boolean;
   pinned?: boolean;
+  ephemeral?: boolean;
   pointRadiusMeters?: number;
   alpha?: number;
   createdAt?: number;
@@ -180,6 +183,17 @@ function parseHexRgb(hex: string): [number, number, number] {
 }
 
 /**
+ * Validates that Community Preview Mirror provenance is restricted strictly
+ * to `L2a` + `2019-2023`, preventing L3 or active-release mirror mislabeling.
+ */
+export function isValidCommunityMirrorDataset(
+  dataset: Pick<EgmsDatasetPayload, "level" | "release" | "sourceMode">,
+): boolean {
+  if (dataset.sourceMode !== "community_preview") return true;
+  return dataset.level === "L2a" && dataset.release === "2019-2023";
+}
+
+/**
  * Resolves supported EGMS diverging velocity colormaps (`roma`, `roma_r`, `vik`, `vik_r`).
  * Defaults safely to `roma` for unknown IDs.
  */
@@ -215,6 +229,27 @@ export function normalizeTemporalCoherenceMin(raw?: number | null): number {
     return clamp(raw, 0, 1);
   }
   return DEFAULT_EGMS_TEMPORAL_COHERENCE_MIN;
+}
+
+/**
+ * Materializes JSON-serializable Deck.gl accessor expressions (`"@@=position"`,
+ * `"@@=color"`, etc.) into real accessor functions for runtime Deck.gl rendering.
+ */
+export function materializeEgmsDeckProps(
+  deckProps: Record<string, unknown>,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(deckProps)) {
+    if (typeof value === "string" && value.startsWith("@@=")) {
+      const expr = value.slice(3).trim();
+      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(expr)) {
+        next[key] = (datum: Record<string, unknown>) => datum?.[expr];
+        continue;
+      }
+    }
+    next[key] = value;
+  }
+  return next;
 }
 
 /**
@@ -282,8 +317,9 @@ function isValidLonLat(lon: unknown, lat: unknown): lon is number {
 
 /**
  * Filters EGMS point or grid cell records by coordinate validity, finite
- * non-NoData velocity (strictly preserving `0.0`), and `temporalCoherenceMin`,
- * then computes symmetric zero-anchored Crameri RGBA colors and tight WGS84 bbox.
+ * non-NoData velocity (strictly preserving `0.0`), and strict `[0, 1]`
+ * temporal coherence validation, then computes symmetric zero-anchored Crameri
+ * RGBA colors and tight WGS84 bbox.
  */
 export function filterAndColorEgmsSamples(
   dataset: EgmsDatasetPayload,
@@ -300,7 +336,8 @@ export function filterAndColorEgmsSamples(
   const colormapId = resolveEgmsVelocityColormapId(options?.colormapId);
   const maxAbsVelocityMmYr = normalizeMaxAbsVelocity(options?.maxAbsVelocityMmYr);
   const temporalCoherenceMin = normalizeTemporalCoherenceMin(options?.temporalCoherenceMin);
-  const requireCoherence = options?.requireTemporalCoherence ?? false;
+  const coherenceFilterActive =
+    (options?.requireTemporalCoherence ?? false) || temporalCoherenceMin > 0;
 
   const data: EgmsDeckFeatureDatum[] = [];
   let west = Infinity;
@@ -331,11 +368,17 @@ export function filterAndColorEgmsSamples(
 
     const coh = rec.temporalCoherence;
     if (coh === null || coh === undefined) {
-      if (requireCoherence) {
+      if (coherenceFilterActive) {
         filteredOutLowCoherence += 1;
         continue;
       }
-    } else if (typeof coh !== "number" || !Number.isFinite(coh) || coh < temporalCoherenceMin) {
+    } else if (
+      typeof coh !== "number" ||
+      !Number.isFinite(coh) ||
+      coh < 0 ||
+      coh > 1 ||
+      coh < temporalCoherenceMin
+    ) {
       filteredOutLowCoherence += 1;
       continue;
     }
@@ -401,6 +444,31 @@ export function filterAndColorEgmsSamples(
 }
 
 /**
+ * Generates an unambiguous canonical layer ID encoding level, provenance source
+ * (`official` vs `mirror`), release, optional ortho component, and base ID.
+ * Guarantees official `2020-2025` and community mirror `2019-2023` tiles for
+ * the same area coexist safely in `unifiedMapLayerStore`.
+ */
+export function buildEgmsLayerId(
+  dataset: Pick<EgmsDatasetPayload, "id" | "level" | "release" | "sourceMode"> & {
+    orthoComponent?: EgmsOrthoComponent;
+  },
+  explicitLayerId?: string,
+): string {
+  if (explicitLayerId && explicitLayerId.trim()) {
+    return sanitizeLayerIdSegment(explicitLayerId);
+  }
+  const sourceTag = dataset.sourceMode === "community_preview" ? "mirror" : "official";
+  const releaseTag = sanitizeLayerIdSegment(dataset.release);
+  const compTag =
+    dataset.level === "L3" && dataset.orthoComponent
+      ? `-${dataset.orthoComponent.toLowerCase()}`
+      : "";
+  const baseId = sanitizeLayerIdSegment(dataset.id);
+  return `egms-${dataset.level.toLowerCase()}-${sourceTag}-${releaseTag}${compTag}-${baseId}`;
+}
+
+/**
  * Converts a parsed EGMS L2a/L2b point cloud or L3 100 m grid payload into a
  * canonical `unifiedMapLayerStore` `UnifiedMapLayerInput` anchored at
  * `eostage-anchor-deck-top` with `origin: "insar_product"` and
@@ -410,8 +478,14 @@ export function buildEgmsDeckLayerInput(
   dataset: EgmsDatasetPayload,
   options?: EgmsDeckLayerOptions,
 ): UnifiedMapLayerInput {
+  if (!isValidCommunityMirrorDataset(dataset)) {
+    throw new Error("EGMS_MIRROR_PROVENANCE_INVALID");
+  }
+
   const sourceMode: EgmsSourceMode =
     dataset.sourceMode === "community_preview" ? "community_preview" : "official";
+  const provenanceSource: "official" | "mirror" =
+    sourceMode === "community_preview" ? "mirror" : "official";
   const provenanceLabel = resolveEgmsProvenanceLabel(sourceMode);
 
   const filtered = filterAndColorEgmsSamples(dataset, options);
@@ -426,10 +500,16 @@ export function buildEgmsDeckLayerInput(
     bbox,
   } = filtered;
 
-  const baseId = sanitizeLayerIdSegment(options?.layerId ?? dataset.id);
-  const layerId = baseId.startsWith("egms-")
-    ? baseId
-    : `egms-${dataset.level.toLowerCase()}-${baseId}`;
+  const layerId = buildEgmsLayerId(
+    {
+      id: dataset.id,
+      level: dataset.level,
+      release: dataset.release,
+      sourceMode,
+      orthoComponent: dataset.kind === "grid" ? dataset.orthoComponent : undefined,
+    },
+    options?.layerId,
+  );
   const deckLayerId = `deck-${layerId}`;
   const palette = [...getOrderedCrameriStops(colormapId)];
 
@@ -452,6 +532,9 @@ export function buildEgmsDeckLayerInput(
   const deckProps: Record<string, unknown> = isGrid
     ? {
         data: filtered.data,
+        getPosition: "@@=position",
+        getFillColor: "@@=color",
+        getColor: "@@=color",
         cellSize: cellSizeMeters,
         extruded: false,
         pickable: true,
@@ -462,6 +545,9 @@ export function buildEgmsDeckLayerInput(
       }
     : {
         data: filtered.data,
+        getPosition: "@@=position",
+        getFillColor: "@@=color",
+        getColor: "@@=color",
         radiusMinPixels: 2,
         radiusMaxPixels: 10,
         radiusUnits: "meters",
@@ -477,6 +563,9 @@ export function buildEgmsDeckLayerInput(
         attribution: EGMS_ATTRIBUTION,
         provenance: provenanceLabel,
       };
+
+  const cleanFilePath = dataset.filePath?.trim() || undefined;
+  const ephemeral = options?.ephemeral ?? !cleanFilePath;
 
   const now = options?.updatedAt ?? options?.createdAt ?? Date.now();
   return {
@@ -522,6 +611,7 @@ export function buildEgmsDeckLayerInput(
     provenance: {
       datasetId: sourceMode === "community_preview" ? "egms-community-preview" : "clms-egms",
       sceneId: dataset.tileId ?? dataset.id,
+      ...(cleanFilePath ? { filePath: cleanFilePath } : {}),
       ...(dataset.sourceUrl ? { sourceUrl: dataset.sourceUrl } : {}),
       fileFormat: "insar",
       operation: `egms_${dataset.level.toLowerCase()}_deck`,
@@ -534,7 +624,9 @@ export function buildEgmsDeckLayerInput(
     },
     metadata: {
       egms: true,
+      ephemeral,
       sourceMode,
+      provenanceSource,
       isCommunityPreview: sourceMode === "community_preview",
       provenance: provenanceLabel,
       attribution: EGMS_ATTRIBUTION,

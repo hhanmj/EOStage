@@ -4,6 +4,8 @@
  *
  * Security invariants:
  * - Presence-only credential status (`"set" | "none" | "unavailable"`).
+ * - Client-side byte cap (`MAX_CLMS_SERVICE_KEY_BYTES = 131_072`) and JSON
+ *   schema validation run strictly before IPC.
  * - Never logs, persists, or echoes raw CLMS `token.jwt` JSON or private keys.
  */
 
@@ -29,6 +31,10 @@ export {
   type EgmsRelease,
   type EgmsSwath,
 };
+
+export const CLMS_EGMS_KEYRING_SERVICE = "eostage:clms-egms";
+export const MAX_CLMS_SERVICE_KEY_BYTES = 131_072;
+export const EGMS_CREDENTIALS_CHANGED_EVENT = "eostage:credentials-changed";
 
 export const CLMS_PORTAL_URL = "https://land.copernicus.eu/";
 export const CLMS_TOKEN_DOCS_URL =
@@ -141,6 +147,13 @@ export type EgmsInvoker = <T = unknown>(
   args?: Record<string, unknown>,
 ) => Promise<T>;
 
+export type ClmsServiceKeyValidationResult =
+  | { ok: true; byteLength: number }
+  | {
+      ok: false;
+      code: "EGMS_CREDENTIAL_EMPTY" | "EGMS_CREDENTIAL_TOO_LARGE" | "EGMS_CREDENTIAL_INVALID";
+    };
+
 let testOverrideInvoker: EgmsInvoker | null = null;
 
 /** Overrides the Tauri IPC invoker strictly for unit and interaction tests. */
@@ -148,11 +161,64 @@ export function setEgmsInvokerForTest(invoker: EgmsInvoker | null): void {
   testOverrideInvoker = invoker;
 }
 
+function hasTauriDesktopInvoker(): boolean {
+  if (typeof window === "undefined") return false;
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+    .__TAURI_INTERNALS__;
+  return Boolean(internals && typeof internals.invoke === "function");
+}
+
+function dispatchCredentialsChangedEvent(): void {
+  if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") return;
+  const EventCtor = window.CustomEvent ?? globalThis.CustomEvent;
+  if (typeof EventCtor !== "function") return;
+  try {
+    window.dispatchEvent(
+      new EventCtor(EGMS_CREDENTIALS_CHANGED_EVENT, {
+        detail: { accountId: "clms_egms" },
+      }),
+    );
+  } catch {
+    // Ignore event dispatch errors in restricted environments.
+  }
+}
+
 function invokeEgms<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (testOverrideInvoker) {
     return testOverrideInvoker<T>(command, args);
   }
   return args === undefined ? tauriInvoke<T>(command) : tauriInvoke<T>(command, args);
+}
+
+/**
+ * Validates CLMS `token.jwt` JSON size and required string fields client-side
+ * before crossing Tauri IPC. Never returns or echoes credential values.
+ */
+export function validateClmsServiceKeyJson(rawJson: string): ClmsServiceKeyValidationResult {
+  if (typeof rawJson !== "string" || !rawJson.trim()) {
+    return { ok: false, code: "EGMS_CREDENTIAL_EMPTY" };
+  }
+  const byteLength = new TextEncoder().encode(rawJson).byteLength;
+  if (byteLength > MAX_CLMS_SERVICE_KEY_BYTES) {
+    return { ok: false, code: "EGMS_CREDENTIAL_TOO_LARGE" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return { ok: false, code: "EGMS_CREDENTIAL_INVALID" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, code: "EGMS_CREDENTIAL_INVALID" };
+  }
+  const rec = parsed as Record<string, unknown>;
+  for (const field of ["client_id", "user_id", "token_uri", "private_key"] as const) {
+    const val = rec[field];
+    if (typeof val !== "string" || !val.trim()) {
+      return { ok: false, code: "EGMS_CREDENTIAL_INVALID" };
+    }
+  }
+  return { ok: true, byteLength };
 }
 
 /**
@@ -168,8 +234,33 @@ export function normalizeEgmsCredentialStatus(
   return {
     status,
     configured: status === "set",
-    keyring_service: typeof raw?.keyring_service === "string" ? raw.keyring_service : "",
+    keyring_service:
+      typeof raw?.keyring_service === "string" && raw.keyring_service.trim()
+        ? raw.keyring_service
+        : CLMS_EGMS_KEYRING_SERVICE,
   };
+}
+
+const KNOWN_ERROR_CODE_PATTERN = /^(?:EGMS_[A-Z0-9_]+|CREDENTIAL_STORE_UNAVAILABLE|DL\d{3})$/;
+
+/** Extracts a safe normalized EGMS / credential error code when present. */
+export function extractEgmsErrorCode(error: unknown): string | null {
+  if (typeof error === "string") {
+    const trimmed = error.trim();
+    if (KNOWN_ERROR_CODE_PATTERN.test(trimmed)) return trimmed;
+    const match = trimmed.match(/\b(EGMS_[A-Z0-9_]+|CREDENTIAL_STORE_UNAVAILABLE|DL\d{3})\b/);
+    return match ? match[1] : null;
+  }
+  if (error && typeof error === "object") {
+    const rec = error as { code?: unknown; message?: unknown; context?: unknown };
+    if (typeof rec.code === "string" && KNOWN_ERROR_CODE_PATTERN.test(rec.code.trim())) {
+      return rec.code.trim();
+    }
+    if (typeof rec.message === "string") {
+      return extractEgmsErrorCode(rec.message);
+    }
+  }
+  return null;
 }
 
 /**
@@ -177,14 +268,14 @@ export function normalizeEgmsCredentialStatus(
  * credential fields are never surfaced in UI feedback.
  */
 export function formatEgmsIpcError(error: unknown, fallbackMessage: string): string {
+  const knownCode = extractEgmsErrorCode(error);
+  if (knownCode) return knownCode;
+
   let raw = "";
   if (typeof error === "string") {
     raw = error;
   } else if (error && typeof error === "object") {
-    const rec = error as { message?: unknown; context?: unknown; code?: unknown };
-    if (typeof rec.code === "string" && rec.code.trim()) {
-      return rec.code.trim();
-    }
+    const rec = error as { message?: unknown; context?: unknown };
     if (typeof rec.context === "string" && rec.context.trim()) {
       raw = rec.context.trim();
     } else if (typeof rec.message === "string" && rec.message.trim()) {
@@ -195,39 +286,58 @@ export function formatEgmsIpcError(error: unknown, fallbackMessage: string): str
   if (
     /BEGIN [A-Z ]*PRIVATE KEY/i.test(raw) ||
     /"private_key"\s*:/i.test(raw) ||
-    /"client_id"\s*:/i.test(raw)
+    /"client_id"\s*:/i.test(raw) ||
+    /"user_id"\s*:/i.test(raw)
   ) {
     return fallbackMessage;
   }
   return raw;
 }
 
-/** Queries presence-only status for the stored CLMS EGMS service key. */
+/**
+ * Queries presence-only status for the stored CLMS EGMS service key.
+ * Returns a quiet `"none"` fallback when running outside Tauri without a test
+ * invoker so browser/jsdom renders never emit unsolicited alert errors.
+ */
 export async function egmsCredentialStatus(): Promise<EgmsCredentialStatusResponse> {
+  if (!testOverrideInvoker && !hasTauriDesktopInvoker()) {
+    return {
+      status: "none",
+      configured: false,
+      keyring_service: CLMS_EGMS_KEYRING_SERVICE,
+    };
+  }
   const raw = await invokeEgms<EgmsCredentialStatusResponse>("egms_credential_status");
   return normalizeEgmsCredentialStatus(raw);
 }
 
 /**
- * Validates and saves CLMS `token.jwt` JSON in the native OS keyring.
- * Rejects blank input locally without echoing `rawJson`.
+ * Validates size/schema locally and saves CLMS `token.jwt` JSON in the native
+ * OS keyring. Dispatches `eostage:credentials-changed` on success.
  */
 export async function egmsCredentialSave(
   rawJson: string,
 ): Promise<EgmsCredentialStatusResponse> {
-  if (!rawJson || !rawJson.trim()) {
-    throw new Error("EGMS_CREDENTIAL_INVALID");
+  const check = validateClmsServiceKeyJson(rawJson);
+  if (!check.ok) {
+    throw new Error(check.code);
   }
   const raw = await invokeEgms<EgmsCredentialStatusResponse>("egms_credential_save", {
     rawJson,
   });
-  return normalizeEgmsCredentialStatus(raw);
+  const normalized = normalizeEgmsCredentialStatus(raw);
+  if (normalized.status === "set") {
+    dispatchCredentialsChangedEvent();
+  }
+  return normalized;
 }
 
 /** Clears the stored CLMS EGMS service key from the native OS keyring. */
 export async function egmsCredentialClear(): Promise<EgmsCredentialStatusResponse> {
   const raw = await invokeEgms<EgmsCredentialStatusResponse>("egms_credential_clear");
-  return normalizeEgmsCredentialStatus(raw);
+  const normalized = normalizeEgmsCredentialStatus(raw);
+  dispatchCredentialsChangedEvent();
+  return normalized;
 }
 
 /** Searches EGMS Archive API tiles/bursts matching the supplied request. */
