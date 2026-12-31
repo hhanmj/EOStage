@@ -21,6 +21,7 @@ from typing import Any
 
 STRATIFIED_RISK_MM = 15.0
 OUTLIER_THRESHOLD_MM = 25.0
+MAX_GACOS_ZTD_BYTES = 256 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
@@ -39,10 +40,16 @@ def pearson_r(xs: list[float], ys: list[float]) -> float | None:
     _validate_paired(xs, ys, "pearson_r")
     if len(xs) < 2:
         return None
+    if max(xs) == min(xs) or max(ys) == min(ys):
+        return None
     mx = sum(xs) / len(xs)
     my = sum(ys) / len(ys)
     dx2 = sum((x - mx) ** 2 for x in xs)
     dy2 = sum((y - my) ** 2 for y in ys)
+    floor_x = (1e-12 * max(1.0, abs(mx))) ** 2 * len(xs)
+    floor_y = (1e-12 * max(1.0, abs(my))) ** 2 * len(ys)
+    if dx2 <= floor_x or dy2 <= floor_y:
+        return None
     denom = math.sqrt(dx2 * dy2)
     if denom <= 0.0:
         return None
@@ -83,7 +90,8 @@ def stratified_gradient_mm_km(
     mx = sum(elev_km) / len(elev_km)
     my = sum(ztd_mm) / len(ztd_mm)
     var_x = sum((x - mx) ** 2 for x in elev_km)
-    if var_x <= 0.0:
+    floor_x = (1e-12 * max(1.0, abs(mx))) ** 2 * len(elev_km)
+    if max(elev_km) == min(elev_km) or var_x <= floor_x:
         return {
             "gradient_mm_km": 0.0,
             "intercept_mm": round(my, 4),
@@ -130,16 +138,35 @@ def parse_gacos_rsc(rsc_text: str) -> dict[str, Any]:
             raise ValueError(f"GACOS .ztd.rsc missing required key {required!r}")
     if meta["WIDTH"] <= 0 or meta["FILE_LENGTH"] <= 0:
         raise ValueError("GACOS raster dimensions must be positive")
+    for key in ("X_FIRST", "Y_FIRST", "X_STEP", "Y_STEP"):
+        if not math.isfinite(meta[key]):
+            raise ValueError(f"GACOS .ztd.rsc key {key!r} must be finite")
+    if meta["X_STEP"] == 0.0 or meta["Y_STEP"] == 0.0:
+        raise ValueError("GACOS .ztd.rsc X_STEP and Y_STEP must be non-zero")
     return meta
 
 
-def read_gacos_ztd_grid(ztd_path: Path, rsc_path: Path | None = None) -> tuple[list[list[float]], dict[str, Any]]:
+def read_gacos_ztd_grid(
+    ztd_path: Path,
+    rsc_path: Path | None = None,
+    *,
+    max_bytes: int = MAX_GACOS_ZTD_BYTES,
+) -> tuple[list[list[float]], dict[str, Any]]:
     """Read a GACOS little-endian float32 .ztd binary grid (values in meters)."""
     actual_rsc = rsc_path if rsc_path is not None else ztd_path.with_suffix(ztd_path.suffix + ".rsc")
     meta = parse_gacos_rsc(actual_rsc.read_text(encoding="utf-8"))
     width = int(meta["WIDTH"])
     height = int(meta["FILE_LENGTH"])
     expected_bytes = width * height * 4
+    if expected_bytes > max_bytes:
+        raise ValueError(
+            f"GACOS .ztd expected size {expected_bytes} exceeds limit of {max_bytes} bytes"
+        )
+    actual_size = ztd_path.stat().st_size
+    if actual_size != expected_bytes:
+        raise ValueError(
+            f"GACOS .ztd byte size mismatch: expected {expected_bytes} bytes ({width}x{height}x4), got {actual_size}"
+        )
     raw = ztd_path.read_bytes()
     if len(raw) != expected_bytes:
         raise ValueError(
@@ -185,6 +212,7 @@ def crosscheck_series(
     *,
     epochs: list[str] | None = None,
     elevations_m: list[float] | None = None,
+    spatial_profile: dict[str, Any] | None = None,
     mintpy_residuals_mm: list[float] | None = None,
     incidence_angle_deg: float | None = None,
     outlier_threshold_mm: float = OUTLIER_THRESHOLD_MM,
@@ -225,6 +253,22 @@ def crosscheck_series(
     if elevations_m is not None:
         report["era5_stratification"] = stratified_gradient_mm_km(elevations_m, era5_ztd_mm)
         report["gacos_stratification"] = stratified_gradient_mm_km(elevations_m, gacos_ztd_mm)
+
+    if spatial_profile is not None:
+        if not isinstance(spatial_profile, dict):
+            raise ValueError("spatial_profile must be a dict with elevations_m and era5_ztd_mm")
+        sp_elev = [float(v) for v in spatial_profile["elevations_m"]]
+        sp_era5 = [float(v) for v in spatial_profile["era5_ztd_mm"]]
+        if len(sp_elev) < 2:
+            raise ValueError("spatial_profile must contain at least 2 spatial samples")
+        sp_block: dict[str, Any] = {
+            "point_count": len(sp_elev),
+            "era5": stratified_gradient_mm_km(sp_elev, sp_era5),
+        }
+        if "gacos_ztd_mm" in spatial_profile:
+            sp_gacos = [float(v) for v in spatial_profile["gacos_ztd_mm"]]
+            sp_block["gacos"] = stratified_gradient_mm_km(sp_elev, sp_gacos)
+        report["spatial_stratification"] = sp_block
 
     if mintpy_residuals_mm is not None:
         _validate_paired(era5_ztd_mm, mintpy_residuals_mm, "mintpy_residuals_mm")
@@ -309,6 +353,7 @@ def main(argv: list[str] | None = None) -> int:
         gacos = [float(v) for v in payload["gacos_ztd_mm"]]
         epochs = payload.get("epochs")
         elevations = [float(v) for v in payload["elevations_m"]] if "elevations_m" in payload else None
+        spatial_profile = payload.get("spatial_profile")
         residuals = [float(v) for v in payload["mintpy_residuals_mm"]] if "mintpy_residuals_mm" in payload else None
 
         report = crosscheck_series(
@@ -316,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
             gacos,
             epochs=epochs,
             elevations_m=elevations,
+            spatial_profile=spatial_profile,
             mintpy_residuals_mm=residuals,
             incidence_angle_deg=args.incidence_deg,
             outlier_threshold_mm=args.outlier_mm,

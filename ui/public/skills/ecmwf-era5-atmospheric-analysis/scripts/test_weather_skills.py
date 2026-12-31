@@ -6,16 +6,20 @@
 from __future__ import annotations
 
 import ast
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
 import math
 from pathlib import Path
+import socket
 import struct
 import tempfile
 import unittest
+from unittest import mock
 import urllib.error
 
 
@@ -180,6 +184,144 @@ class ArcoEra5ProfileTests(unittest.TestCase):
         los = self.mod.project_los_delay_mm(2400.0, 2350.0, incidence_angle_deg=60.0)
         self.assertLess(abs(los - 100.0), 0.01)
 
+    def test_p1_1_era5_37_level_exp_quadrature_and_surface_bounds(self) -> None:
+        # Exact isothermal moist hydrostatic atmosphere on all 37 ERA5 pressure levels
+        # T0 = 270 K, 1000 -> 1 hPa, e0 = 15 hPa, H_w = 2200 m
+        t0 = 270.0
+        p0 = 1000.0
+        e0 = 15.0
+        h_w = 2200.0
+        g0 = self.mod.G0
+        r_d = 287.058
+        h_p = (r_d * t0) / g0
+        eps = self.mod.EPSILON
+
+        pressures = [float(p) for p in self.mod.ERA5_PRESSURE_LEVELS_HPA]
+        zs = [-h_p * math.log(p / p0) for p in pressures]
+        temps = [t0] * len(pressures)
+        es = [e0 * math.exp(-z / h_w) for z in zs]
+        qs = [(eps * e) / (p - (1.0 - eps) * e) for e, p in zip(es, pressures)]
+        phis = [z * g0 for z in zs]
+
+        integ = self.mod.integrate_profile_ztd_mm(
+            pressures,
+            temps,
+            qs,
+            phis,
+            lat_deg=45.0,
+            surface_height_m=0.0,
+            include_top_residual=False,
+        )
+        # Analytic column integrals between z=0 (1000 hPa) and z_top (1 hPa)
+        z_top = zs[-1]
+        exact_zhd_mm = 1e-3 * (self.mod.K1_HYD * p0 / t0) * h_p * (1.0 - math.exp(-z_top / h_p))
+        exact_zwd_mm = (
+            1e-3
+            * (self.mod.K2_PRIME * (e0 / t0) + self.mod.K3_WET * (e0 / (t0 * t0)))
+            * h_w
+            * (1.0 - math.exp(-z_top / h_w))
+        )
+        self.assertLess(abs(integ["zhd_mm"] - exact_zhd_mm), 0.5)
+        self.assertLess(abs(integ["zwd_mm"] - exact_zwd_mm), 0.5)
+
+        # surface_height_m >= top_height_m must fail closed with ValueError
+        with self.assertRaises(ValueError):
+            self.mod.integrate_profile_ztd_mm(
+                pressures, temps, qs, phis, surface_height_m=z_top
+            )
+        with self.assertRaises(ValueError):
+            self.mod.integrate_profile_ztd_mm(
+                pressures, temps, qs, phis, surface_height_m=z_top + 100.0
+            )
+
+        # High-pressure coastal boundary: Ps = 1018 hPa (> 1000 hPa), z_1000 ~ +142 m
+        shifted_phis = [(z + 142.0) * g0 for z in zs]
+        without_sfc = self.mod.evaluate_sounding_payload(
+            {
+                "lat_deg": 45.0,
+                "lon_deg": -122.0,
+                "height_m": 0.0,
+                "pressure_levels_hpa": pressures,
+                "temperature_k": temps,
+                "specific_humidity_kg_kg": qs,
+                "geopotential_m2_s2": shifted_phis,
+            }
+        )
+        with_sfc = self.mod.evaluate_sounding_payload(
+            {
+                "lat_deg": 45.0,
+                "lon_deg": -122.0,
+                "height_m": 0.0,
+                "surface_pressure_hpa": 1018.0,
+                "t2m_k": t0,
+                "q_surface_kg_kg": qs[0],
+                "pressure_levels_hpa": pressures,
+                "temperature_k": temps,
+                "specific_humidity_kg_kg": qs,
+                "geopotential_m2_s2": shifted_phis,
+            }
+        )
+        self.assertEqual(with_sfc["bottom_height_m"], 0.0)
+        self.assertGreater(with_sfc["ztd_mm"] - without_sfc["ztd_mm"], 35.0)
+
+    def test_p2_2_tun_fake_ip_dns_timeout_http_exception_and_cli_errors(self) -> None:
+        # Literal 198.18.0.1 stays rejected
+        with self.assertRaises(self.mod.SecurityError):
+            self.mod.validate_https_url("https://198.18.0.1/gcp-public-data-arco-era5/zarr.json")
+
+        # DNS Fake-IP 198.18.0.1 allowed for validated allowlisted domain
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.1", 443))]
+        with mock.patch.object(self.mod.socket, "getaddrinfo", return_value=fake_infos):
+            self.assertEqual(
+                self.mod.validate_https_url(
+                    "https://storage.googleapis.com/gcp-public-data-arco-era5/ar/zarr.json",
+                    resolve_dns=True,
+                ),
+                "https://storage.googleapis.com/gcp-public-data-arco-era5/ar/zarr.json",
+            )
+
+        # Non-finite / non-positive timeout_s and max_bytes rejected
+        for bad_timeout in (float("nan"), float("inf"), 0.0, -5.0):
+            with self.assertRaises(ValueError):
+                self.mod.fetch_https_bytes(
+                    self.mod.build_zarr_metadata_url("v3"),
+                    timeout_s=bad_timeout,
+                    opener=lambda req, timeout=None: _FakeResponse(b"{}"),
+                )
+        with self.assertRaises(ValueError):
+            self.mod.fetch_https_bytes(
+                self.mod.build_zarr_metadata_url("v3"),
+                max_bytes=0,
+                opener=lambda req, timeout=None: _FakeResponse(b"{}"),
+            )
+
+        # HTTPException caught cleanly in CLI
+        with mock.patch.object(
+            self.mod,
+            "fetch_zarr_metadata",
+            side_effect=http.client.BadStatusLine("HTTP/1.1 bad"),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = self.mod.main(["metadata"])
+            self.assertEqual(rc, 1)
+            self.assertIn("blocked", json.loads(buf.getvalue()))
+
+        # Missing required key in delay JSON emits structured JSON blocked report
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_json = Path(tmp) / "missing_key.json"
+            bad_json.write_text('{"lat_deg": 37.5}', encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = self.mod.main(["delay", "--input", str(bad_json)])
+            self.assertEqual(rc, 1)
+            self.assertIn("blocked", json.loads(buf.getvalue()))
+
+        # zarr_var path traversal check rejects ".."
+        with mock.patch.dict(self.mod.VARIABLE_MAP, {"tcwv": {"name": "../secret"}}):
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod.build_zarr_chunk_url("tcwv", (0, 0, 0))
+
     def test_host_allowlist_ssrf_and_bounded_size_rejection(self) -> None:
         bad_urls = [
             "http://storage.googleapis.com/gcp-public-data-arco-era5/ar/zarr.json",
@@ -257,6 +399,47 @@ class TropoCrosscheckTests(unittest.TestCase):
             grid, meta = self.mod.read_gacos_ztd_grid(ztd_path)
             sampled = self.mod.sample_gacos_ztd_mm(grid, meta, lat_deg=37.5, lon_deg=-121.5)
             self.assertAlmostEqual(sampled, 2330.0, places=1)
+
+    def test_p2_1_spatial_profile_ulp_constant_and_rsc_guards(self) -> None:
+        # Constant IEEE-754 arrays must return None (never 1.0 or 0.0 ULP noise)
+        self.assertIsNone(self.mod.pearson_r([0.1, 0.1, 0.1], [0.1, 0.1, 0.1]))
+        self.assertIsNone(self.mod.pearson_r([0.1, 0.1, 0.1], [1.0, 2.0, 3.0]))
+
+        # spatial_profile length M=3 independent of temporal epoch_count N=5
+        report = self.mod.crosscheck_series(
+            [2300.0, 2305.0, 2310.0, 2315.0, 2320.0],
+            [2301.0, 2304.0, 2312.0, 2314.0, 2321.0],
+            spatial_profile={
+                "elevations_m": [0.0, 1000.0, 2000.0],
+                "era5_ztd_mm": [2350.0, 2330.0, 2310.0],
+                "gacos_ztd_mm": [2352.0, 2331.0, 2309.0],
+            },
+        )
+        self.assertEqual(report["epoch_count"], 5)
+        self.assertEqual(report["spatial_stratification"]["point_count"], 3)
+        self.assertAlmostEqual(report["spatial_stratification"]["era5"]["gradient_mm_km"], -20.0, places=3)
+        self.assertEqual(report["spatial_stratification"]["era5"]["risk_flag"], "STRATIFIED_TROPO_HIGH")
+        self.assertIn("gacos", report["spatial_stratification"])
+
+        # Reject zero/non-finite steps in .ztd.rsc
+        for bad_step in ("0", "nan", "inf"):
+            with self.assertRaises(ValueError):
+                self.mod.parse_gacos_rsc(
+                    f"WIDTH 2\nFILE_LENGTH 2\nX_FIRST -122.0\nY_FIRST 38.0\nX_STEP {bad_step}\nY_STEP -0.5\n"
+                )
+
+        # Reject mismatched stat size before calling read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            ztd_path = Path(tmp) / "bad.ztd"
+            rsc_path = Path(tmp) / "bad.ztd.rsc"
+            rsc_path.write_text(
+                "WIDTH 2\nFILE_LENGTH 2\nX_FIRST -122.0\nY_FIRST 38.0\nX_STEP 0.5\nY_STEP -0.5\n",
+                encoding="utf-8",
+            )
+            ztd_path.write_bytes(b"short")
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("should not read")):
+                with self.assertRaises(ValueError):
+                    self.mod.read_gacos_ztd_grid(ztd_path)
 
 
 class CdsV2FetchTests(unittest.TestCase):
@@ -374,6 +557,170 @@ class CdsV2FetchTests(unittest.TestCase):
         )
         self.assertNotIn("fixture-header-val", scrubbed)
         self.assertNotIn(self.fake_secret, scrubbed)
+
+    def test_p1_2_secret_scrubbing_control_chars_job_id_and_http_exception(self) -> None:
+        # Quoted / JSON PRIVATE-TOKEN forms must be redacted
+        for sample in (
+            '{"PRIVATE-TOKEN": "fixture-json-tok-123"}',
+            "{'Private-token': 'fixture-sq-tok-456'}",
+            'PRIVATE-TOKEN="fixture-eq-tok-789"',
+        ):
+            out = self.mod.scrub_secrets(sample)
+            self.assertNotIn("fixture-", out)
+            self.assertIn("<redacted>", out)
+
+        # Control chars rejected before header build without echoing secret or repr
+        bad_key = "synthetic-ctrl\r\nInjected-Header:1"
+        report_ctrl = self.mod.submit_and_poll(
+            "reanalysis-era5-single-levels",
+            {"inputs": {}},
+            api_key=bad_key,
+            opener=lambda req, timeout=None: _FakeResponse(b"{}"),
+        )
+        self.assertIn("blocked", report_ctrl)
+        self.assertNotIn("synthetic-ctrl", json.dumps(report_ctrl))
+        self.assertNotIn(repr(bad_key), json.dumps(report_ctrl))
+
+        # Legacy <uid>:<token> suffix and repr() variants are scrubbed
+        legacy = "12345:fixture-legacy-suffix-xyz"
+        out_legacy = self.mod.scrub_secrets(
+            f"err suffix=fixture-legacy-suffix-xyz repr={legacy!r}",
+            (legacy,),
+        )
+        self.assertNotIn("fixture-legacy-suffix-xyz", out_legacy)
+        self.assertNotIn("12345", out_legacy)
+
+        # Path traversal job IDs rejected
+        for bad_job in (".", "..", "job..1", "../escape"):
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod._validate_job_id(bad_job)
+
+        # http.client.HTTPException caught and scrubbed
+        def opener_bad_status(req, timeout=None):
+            raise http.client.BadStatusLine(f"broken {self.fake_secret}")
+
+        report_http = self.mod.submit_and_poll(
+            "reanalysis-era5-single-levels",
+            {"inputs": {}},
+            api_key=self.fake_secret,
+            opener=opener_bad_status,
+        )
+        self.assertIn("blocked", report_http)
+        self.assertNotIn(self.fake_secret, json.dumps(report_http))
+
+    def test_p1_3_base_url_normalization_and_rfc7807_403_licence_url(self) -> None:
+        # Both bare origin and /api-suffixed base URLs normalize cleanly without /api/api or /api/datasets
+        for base in (
+            "https://cds.climate.copernicus.eu",
+            "https://cds.climate.copernicus.eu/",
+            "https://cds.climate.copernicus.eu/api",
+            "https://cds.climate.copernicus.eu/api/",
+        ):
+            exec_url = self.mod.build_execute_url("reanalysis-era5-pressure-levels", base_url=base)
+            self.assertEqual(
+                exec_url,
+                "https://cds.climate.copernicus.eu/api/retrieve/v1/processes/reanalysis-era5-pressure-levels/execute",
+            )
+            lic_url = self.mod.extract_licence_url(
+                "reanalysis-era5-pressure-levels",
+                403,
+                json.dumps(
+                    {
+                        "type": "https://cds.climate.copernicus.eu/api/retrieve/v1/problems/licence-not-accepted",
+                        "title": "Required licences not accepted",
+                        "detail": "Please accept the required licence on the dataset download page.",
+                    }
+                ),
+                base_url=base,
+            )
+            self.assertEqual(
+                lic_url,
+                "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-pressure-levels?tab=download#manage-licences",
+            )
+
+        # Unquoted trailing ] and } stripped
+        text_url = "Required licence [https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=download#manage-licences]}"
+        self.assertEqual(
+            self.mod.extract_licence_url("reanalysis-era5-single-levels", 403, text_url),
+            "https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels?tab=download#manage-licences",
+        )
+
+        # Reject query, fragment, and unexpected path segments on base URL
+        for bad_base in (
+            "https://cds.climate.copernicus.eu/api?foo=bar",
+            "https://cds.climate.copernicus.eu/api#frag",
+            "https://cds.climate.copernicus.eu/other",
+        ):
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod._normalize_base_url(bad_base)
+
+        # Resolve CDSAPI_URL and ~/.cdsapirc url:
+        with tempfile.TemporaryDirectory() as tmp:
+            rc_file = Path(tmp) / ".cdsapirc"
+            rc_file.write_text(
+                "url: https://ads.atmosphere.copernicus.eu/api\nkey: fixture-rc-key-01\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self.mod._resolve_base_url_internal(env={}, rc_path=rc_file),
+                "https://ads.atmosphere.copernicus.eu/api",
+            )
+            self.assertEqual(
+                self.mod._resolve_base_url_internal(
+                    env={"CDSAPI_URL": "https://cds.climate.copernicus.eu/api"},
+                    rc_path=rc_file,
+                ),
+                "https://cds.climate.copernicus.eu/api",
+            )
+
+    def test_p2_2_cds_fake_ip_limits_and_cli_json_error(self) -> None:
+        # Literal 198.18.0.1 blocked; DNS Fake-IP for allowlisted domain allowed
+        with self.assertRaises(self.mod.SecurityError):
+            self.mod.validate_https_url("https://198.18.0.1/api")
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.1", 443))]
+        with mock.patch.object(self.mod.socket, "getaddrinfo", return_value=fake_infos):
+            self.assertEqual(
+                self.mod.validate_https_url(
+                    "https://cds.climate.copernicus.eu/api/retrieve/v1/processes/x",
+                    resolve_dns=True,
+                ),
+                "https://cds.climate.copernicus.eu/api/retrieve/v1/processes/x",
+            )
+
+        # max_bytes <= 0 and NaN timeout rejected
+        with self.assertRaises(ValueError):
+            self.mod.read_bounded_bytes(io.BytesIO(b"x"), 0)
+        with self.assertRaises(ValueError):
+            self.mod._validate_timeout(float("nan"))
+
+        # Content-Length pre-check rejects oversized response before reading body
+        oversized = _FakeResponse(
+            b"small",
+            headers={"Content-Length": str(self.mod.MAX_JSON_BYTES + 1)},
+        )
+        with mock.patch.object(oversized, "read", side_effect=AssertionError("must pre-reject")):
+            report_cl = self.mod.submit_and_poll(
+                "reanalysis-era5-single-levels",
+                {"inputs": {}},
+                api_key=self.fake_secret,
+                opener=lambda req, timeout=None: oversized,
+            )
+        self.assertIn("Content-Length", report_cl["why"])
+
+        # Malformed request JSON in CLI emits structured JSON blocked report
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_req = Path(tmp) / "bad.json"
+            bad_req.write_text("{not valid json", encoding="utf-8")
+            with mock.patch.dict("os.environ", {"CDSAPI_KEY": self.fake_secret}, clear=False):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = self.mod.main(
+                        ["fetch", "--dataset", "reanalysis-era5-single-levels", "--request", str(bad_req)]
+                    )
+            self.assertEqual(rc, 1)
+            parsed = json.loads(buf.getvalue())
+            self.assertIn("blocked", parsed)
+            self.assertNotIn(self.fake_secret, buf.getvalue())
 
 
 if __name__ == "__main__":

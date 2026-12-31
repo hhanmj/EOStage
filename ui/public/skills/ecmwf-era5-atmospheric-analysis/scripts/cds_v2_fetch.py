@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -62,9 +64,12 @@ DEFAULT_MAX_POLLS = 20
 
 USER_AGENT = "eostage-cds-v2-skill/1.0"
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _DATASET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,127}$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-_HEADER_SECRET_RE = re.compile(r"(?i)(PRIVATE-TOKEN\s*[:=]\s*)([^\s,;'\"]+)")
+_HEADER_SECRET_RE = re.compile(
+    r"""(?i)(["']?PRIVATE-TOKEN["']?\s*[:=]\s*)(?:"([^"]*)"|'([^']*)'|([^\s,;'"}\]]+))"""
+)
 _URL_RE = re.compile(r"https://[^\s\"'<>)]+")
 _LICENCE_HINT_RE = re.compile(r"(?i)licen[cs]e|manage-licences|required\s+licen[cs]es")
 
@@ -77,9 +82,19 @@ class SecurityError(ValueError):
     """Raised when URL, host, IP, redirect, or payload rules are violated."""
 
 
-def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+def _is_forbidden_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_tun_fake_ip: bool = False,
+) -> bool:
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         ip_obj = ip_obj.ipv4_mapped
+    if (
+        allow_tun_fake_ip
+        and isinstance(ip_obj, ipaddress.IPv4Address)
+        and ip_obj in _TUN_FAKE_IP_NET
+    ):
+        return False
     if (
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -92,6 +107,21 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
         return True
     return False
+
+
+def _validate_timeout(timeout_s: float) -> float:
+    val = float(timeout_s)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"timeout_s must be finite and positive (got {timeout_s!r})")
+    return min(max(val, 1.0), MAX_TIMEOUT_S)
+
+
+def _validate_api_key(api_key: str) -> str:
+    if not isinstance(api_key, str) or not api_key:
+        raise ValueError("CDS API key must be a non-empty string")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in api_key):
+        raise ValueError("CDS API key contains forbidden ASCII control characters")
+    return api_key
 
 
 def validate_https_url(
@@ -142,22 +172,57 @@ def validate_https_url(
                 ip_obj = ipaddress.ip_address(info[4][0])
             except ValueError as exc:
                 raise SecurityError(f"Invalid resolved address for {host!r}") from exc
-            if _is_forbidden_ip(ip_obj):
+            if _is_forbidden_ip(ip_obj, allow_tun_fake_ip=True):
                 raise SecurityError(f"Host {host!r} resolved to forbidden IP address")
 
     return raw_url
 
 
-def scrub_secrets(text: str, secrets: Iterable[str] = ()) -> str:
-    """Scrub secret values and PRIVATE-TOKEN header contents from error/log text."""
-    out = str(text)
+def _redact_header_match(match: re.Match[str]) -> str:
+    prefix = match.group(1)
+    if match.group(2) is not None:
+        return f'{prefix}"<redacted>"'
+    if match.group(3) is not None:
+        return f"{prefix}'<redacted>'"
+    return f"{prefix}<redacted>"
+
+
+def _expand_secret_variants(secrets: Iterable[str]) -> list[str]:
+    variants: set[str] = set()
     for secret in secrets:
-        if secret:
-            out = out.replace(secret, "<redacted>")
-            encoded = urllib.parse.quote(secret, safe="")
-            if encoded and encoded != secret:
-                out = out.replace(encoded, "<redacted>")
-    out = _HEADER_SECRET_RE.sub(r"\1<redacted>", out)
+        if not secret:
+            continue
+        candidates = [secret]
+        if ":" in secret:
+            suffix = secret.split(":", 1)[1].strip()
+            if suffix:
+                candidates.append(suffix)
+        for cand in candidates:
+            variants.add(cand)
+            encoded = urllib.parse.quote(cand, safe="")
+            if encoded:
+                variants.add(encoded)
+            str_repr = repr(cand)
+            variants.add(str_repr)
+            if len(str_repr) >= 2:
+                inner = str_repr[1:-1]
+                if inner:
+                    variants.add(inner)
+            bytes_repr = repr(cand.encode("latin-1", errors="replace"))
+            variants.add(bytes_repr)
+            if len(bytes_repr) >= 3:
+                inner_b = bytes_repr[2:-1]
+                if inner_b:
+                    variants.add(inner_b)
+    return sorted(variants, key=len, reverse=True)
+
+
+def scrub_secrets(text: str, secrets: Iterable[str] = ()) -> str:
+    """Scrub secret values, repr/encoded variants, suffixes, and PRIVATE-TOKEN headers."""
+    out = str(text)
+    for variant in _expand_secret_variants(secrets):
+        out = out.replace(variant, "<redacted>")
+    out = _HEADER_SECRET_RE.sub(_redact_header_match, out)
     return out
 
 
@@ -186,6 +251,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def read_bounded_bytes(stream: Any, max_bytes: int) -> bytes:
     """Read at most max_bytes from stream; fail closed if exceeded."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -203,20 +270,43 @@ def read_bounded_bytes(stream: Any, max_bytes: int) -> bytes:
 # Presence-Only Credential Resolution
 # ---------------------------------------------------------------------------
 
-def _parse_cdsapirc_key(rc_path: Path) -> str | None:
+def _parse_cdsapirc(rc_path: Path) -> dict[str, str]:
+    parsed: dict[str, str] = {}
     if not rc_path.is_file():
-        return None
+        return parsed
     if rc_path.stat().st_size > MAX_RC_BYTES:
-        return None
+        return parsed
     for line in rc_path.read_text(encoding="utf-8", errors="ignore").splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or ":" not in stripped:
             continue
         k, v = stripped.split(":", 1)
-        if k.strip().lower() == "key":
-            cleaned = v.strip()
-            return cleaned if cleaned else None
-    return None
+        lk = k.strip().lower()
+        cleaned = v.strip()
+        if lk in ("key", "url") and cleaned:
+            parsed[lk] = cleaned
+    return parsed
+
+
+def _parse_cdsapirc_key(rc_path: Path) -> str | None:
+    return _parse_cdsapirc(rc_path).get("key")
+
+
+def _resolve_base_url_internal(
+    env: dict[str, str] | None = None,
+    rc_path: Path | None = None,
+) -> str:
+    environ = env if env is not None else dict(os.environ)
+    for var_name in ("CDSAPI_URL", "ECMWF_DATASTORES_URL"):
+        val = environ.get(var_name, "").strip()
+        if val:
+            return val
+    candidate_rc = rc_path
+    if candidate_rc is None:
+        env_rc = environ.get("CDSAPI_RC", "").strip()
+        candidate_rc = Path(env_rc) if env_rc else (Path.home() / ".cdsapirc")
+    rc_url = _parse_cdsapirc(candidate_rc).get("url")
+    return rc_url or DEFAULT_CDS_BASE_URL
 
 
 def _resolve_credential_internal(
@@ -259,21 +349,45 @@ def _validate_dataset_id(dataset_id: str) -> str:
 
 
 def _validate_job_id(job_id: str) -> str:
-    if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
-        raise SecurityError(f"Invalid CDS job_id {job_id!r}")
+    if (
+        not isinstance(job_id, str)
+        or not _JOB_ID_RE.match(job_id)
+        or job_id in {".", ".."}
+        or ".." in job_id
+    ):
+        raise SecurityError("Invalid CDS job_id")
     return job_id
 
 
-def _validate_base_url(base_url: str) -> str:
-    cleaned = base_url.rstrip("/")
+def _normalize_base_url(base_url: str) -> tuple[str, str]:
+    """Validate and normalize base URL into (portal_origin, api_root).
+
+    Accepts only '' or '/api' path (after stripping trailing '/') with no query or fragment.
+    """
+    cleaned = base_url.strip()
     validate_https_url(cleaned, allowed_hosts=CDS_API_HOSTS)
-    return cleaned
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.query or parsed.fragment:
+        raise SecurityError("CDS base URL must not contain query or fragment")
+    norm_path = parsed.path.rstrip("/")
+    if norm_path not in ("", "/api"):
+        raise SecurityError(
+            f"Unsupported CDS base URL path {parsed.path!r}; expected '' or '/api'"
+        )
+    host = (parsed.hostname or "").rstrip(".").lower()
+    portal_origin = f"https://{host}"
+    return portal_origin, f"{portal_origin}/api"
+
+
+def _validate_base_url(base_url: str) -> str:
+    portal_origin, _ = _normalize_base_url(base_url)
+    return portal_origin
 
 
 def build_process_url(dataset_id: str, base_url: str = DEFAULT_CDS_BASE_URL) -> str:
     ds = _validate_dataset_id(dataset_id)
-    base = _validate_base_url(base_url)
-    return f"{base}/api/retrieve/v1/processes/{ds}"
+    _, api_root = _normalize_base_url(base_url)
+    return f"{api_root}/retrieve/v1/processes/{ds}"
 
 
 def build_execute_url(dataset_id: str, base_url: str = DEFAULT_CDS_BASE_URL) -> str:
@@ -282,8 +396,8 @@ def build_execute_url(dataset_id: str, base_url: str = DEFAULT_CDS_BASE_URL) -> 
 
 def build_job_url(job_id: str, base_url: str = DEFAULT_CDS_BASE_URL) -> str:
     jid = _validate_job_id(job_id)
-    base = _validate_base_url(base_url)
-    return f"{base}/api/retrieve/v1/jobs/{jid}"
+    _, api_root = _normalize_base_url(base_url)
+    return f"{api_root}/retrieve/v1/jobs/{jid}"
 
 
 def build_execute_payload(
@@ -323,6 +437,31 @@ def build_execute_payload(
     return {"inputs": inputs}
 
 
+def _clean_licence_candidate(raw_url: str) -> str | None:
+    candidate = raw_url.rstrip(".,;)]}")
+    try:
+        validate_https_url(candidate, allowed_hosts=CDS_API_HOSTS)
+    except SecurityError:
+        return None
+    path = urllib.parse.urlsplit(candidate).path
+    if path == "/api" or path.startswith("/api/"):
+        return None
+    return candidate
+
+
+def _pick_preferred_licence_url(candidates: Iterable[str]) -> str | None:
+    fallback: str | None = None
+    for raw in candidates:
+        cleaned = _clean_licence_candidate(raw)
+        if not cleaned:
+            continue
+        if "/datasets/" in cleaned or "#manage-licences" in cleaned:
+            return cleaned
+        if fallback is None:
+            fallback = cleaned
+    return fallback
+
+
 def extract_licence_url(
     dataset_id: str,
     status_code: int,
@@ -330,21 +469,44 @@ def extract_licence_url(
     *,
     base_url: str = DEFAULT_CDS_BASE_URL,
 ) -> str | None:
-    """Detect HTTP 403 licence-not-accepted responses and return a validated URL."""
+    """Detect HTTP 403 licence-not-accepted responses and return a validated portal URL."""
     if status_code != 403:
         return None
-    if not _LICENCE_HINT_RE.search(body_text or ""):
+    text = body_text or ""
+    if not _LICENCE_HINT_RE.search(text):
         return None
-    for match in _URL_RE.findall(body_text or ""):
-        candidate = match.rstrip(".,;)")
-        try:
-            validate_https_url(candidate, allowed_hosts=CDS_API_HOSTS)
-            return candidate
-        except SecurityError:
-            continue
+
+    candidates: list[str] = []
+    parsed_json: Any = None
+    try:
+        parsed_json = json.loads(text)
+    except ValueError:
+        parsed_json = None
+
+    if isinstance(parsed_json, dict):
+        for key in ("licence_url", "license_url"):
+            val = parsed_json.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
+        links = parsed_json.get("links")
+        if isinstance(links, list):
+            for entry in links:
+                if isinstance(entry, dict) and isinstance(entry.get("href"), str):
+                    candidates.append(entry["href"].strip())
+        # Intentionally skip RFC 7807 "type" problem URI; inspect human-readable fields.
+        for field in ("detail", "message"):
+            val = parsed_json.get(field)
+            if isinstance(val, str):
+                candidates.extend(_URL_RE.findall(val))
+    else:
+        candidates.extend(_URL_RE.findall(text))
+
+    picked = _pick_preferred_licence_url(candidates)
+    if picked is not None:
+        return picked
     ds = _validate_dataset_id(dataset_id)
-    base = _validate_base_url(base_url)
-    return f"{base}/datasets/{ds}?tab=download#manage-licences"
+    portal_origin, _ = _normalize_base_url(base_url)
+    return f"{portal_origin}/datasets/{ds}?tab=download#manage-licences"
 
 
 def build_blocked_report(
@@ -384,6 +546,28 @@ def build_blocked_report(
 # HTTP Client & Async Job Poller
 # ---------------------------------------------------------------------------
 
+def _check_content_length(resp: Any, max_bytes: int) -> None:
+    resp_headers = getattr(resp, "headers", None)
+    if resp_headers is None:
+        return
+    content_len = resp_headers.get("Content-Length")
+    if content_len is None and isinstance(resp_headers, dict):
+        content_len = next(
+            (v for k, v in resp_headers.items() if str(k).lower() == "content-length"),
+            None,
+        )
+    if content_len is None:
+        return
+    try:
+        parsed_len = int(content_len)
+    except ValueError:
+        return
+    if parsed_len > max_bytes:
+        raise SecurityError(
+            f"Content-Length {parsed_len} exceeds limit of {max_bytes} bytes"
+        )
+
+
 def _open_https(
     req: urllib.request.Request,
     *,
@@ -391,7 +575,7 @@ def _open_https(
     timeout_s: float,
     opener: Callable[..., Any] | None,
 ):
-    safe_timeout = min(max(float(timeout_s), 1.0), MAX_TIMEOUT_S)
+    safe_timeout = _validate_timeout(timeout_s)
     validate_https_url(req.full_url, allowed_hosts=allowed_hosts, resolve_dns=(opener is None))
     if opener is not None:
         return opener(req, timeout=safe_timeout)
@@ -411,10 +595,11 @@ def _request_json(
     timeout_s: float = DEFAULT_TIMEOUT_S,
     opener: Callable[..., Any] | None = None,
 ) -> tuple[int, dict[str, Any], dict[str, str]]:
+    clean_key = _validate_api_key(api_key)
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
-        "PRIVATE-TOKEN": api_key,
+        "PRIVATE-TOKEN": clean_key,
     }
     data_bytes: bytes | None = None
     if body_obj is not None:
@@ -424,6 +609,7 @@ def _request_json(
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
     with _open_https(req, allowed_hosts=allowed_hosts, timeout_s=timeout_s, opener=opener) as resp:
         status = int(getattr(resp, "status", 200))
+        _check_content_length(resp, MAX_JSON_BYTES)
         raw = read_bounded_bytes(resp, MAX_JSON_BYTES)
         raw_headers = getattr(resp, "headers", None) or {}
         hdr_dict = {str(k).lower(): str(v) for k, v in raw_headers.items()}
@@ -528,6 +714,7 @@ def submit_and_poll(
         if output_path is not None:
             dl_req = urllib.request.Request(download_url, headers={"User-Agent": USER_AGENT}, method="GET")
             with _open_https(dl_req, allowed_hosts=ALLOWED_DOWNLOAD_HOSTS, timeout_s=timeout_s, opener=opener) as dl_resp:
+                _check_content_length(dl_resp, MAX_RESULT_BYTES)
                 data = read_bounded_bytes(dl_resp, MAX_RESULT_BYTES)
             output_path.parent.mkdir(parents=True, exist_ok=True)
             output_path.write_bytes(data)
@@ -549,7 +736,7 @@ def submit_and_poll(
         licence_url = extract_licence_url(dataset_id, exc.code, err_body, base_url=base_url)
         clean_reason = scrub_secrets(f"HTTP {exc.code}: {exc.reason} {err_body[:400]}".strip(), secrets)
         return build_blocked_report(dataset_id, clean_reason, licence_url=licence_url, secrets=secrets)
-    except (SecurityError, ValueError, OSError, urllib.error.URLError) as exc:
+    except (SecurityError, ValueError, OSError, http.client.HTTPException, urllib.error.URLError) as exc:
         return build_blocked_report(dataset_id, scrub_secrets(str(exc), secrets), secrets=secrets)
 
 
@@ -566,7 +753,7 @@ def _build_parser() -> argparse.ArgumentParser:
     fetch_p.add_argument("--dataset", required=True, help="CDS dataset slug (e.g. reanalysis-era5-single-levels)")
     fetch_p.add_argument("--request", required=True, type=Path, help="JSON file containing OGC Processes payload")
     fetch_p.add_argument("--output", type=Path, default=None, help="Optional destination path for downloaded artifact")
-    fetch_p.add_argument("--base-url", default=DEFAULT_CDS_BASE_URL)
+    fetch_p.add_argument("--base-url", default=None, help="Optional CDS API v2 base URL override")
     return parser
 
 
@@ -582,12 +769,20 @@ def main(argv: list[str] | None = None) -> int:
             report = build_blocked_report(args.dataset, "No CDS API key configured in env or ~/.cdsapirc")
             print(json.dumps(report, indent=2))
             return 2
-        payload = json.loads(args.request.read_text(encoding="utf-8"))
+        try:
+            payload = json.loads(args.request.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("CDS request JSON payload must be an object")
+            base_url = args.base_url if args.base_url is not None else _resolve_base_url_internal()
+        except (SecurityError, ValueError, KeyError, OSError) as exc:
+            report = build_blocked_report(args.dataset, scrub_secrets(str(exc), (key_val,)), secrets=(key_val,))
+            print(json.dumps(report, indent=2))
+            return 1
         report = submit_and_poll(
             args.dataset,
             payload,
             api_key=key_val,
-            base_url=args.base_url,
+            base_url=base_url,
             output_path=args.output,
         )
         print(json.dumps(report, indent=2))

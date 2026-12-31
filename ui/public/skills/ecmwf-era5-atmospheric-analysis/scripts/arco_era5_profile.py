@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import http.client
 import ipaddress
 import json
 import math
@@ -93,6 +94,7 @@ MAX_REDIRECTS = 3
 
 USER_AGENT = "eostage-arco-era5-skill/1.0"
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _COMPACT_UTC_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z|\+00:00)?$")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -105,9 +107,19 @@ class SecurityError(ValueError):
     """Raised when a URL, host, IP, redirect, or payload violates safety rules."""
 
 
-def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+def _is_forbidden_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_tun_fake_ip: bool = False,
+) -> bool:
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         ip_obj = ip_obj.ipv4_mapped
+    if (
+        allow_tun_fake_ip
+        and isinstance(ip_obj, ipaddress.IPv4Address)
+        and ip_obj in _TUN_FAKE_IP_NET
+    ):
+        return False
     if (
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -120,6 +132,13 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
     if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET:
         return True
     return False
+
+
+def _validate_timeout(timeout_s: float) -> float:
+    val = float(timeout_s)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"timeout_s must be finite and positive (got {timeout_s!r})")
+    return min(max(val, 1.0), MAX_TIMEOUT_S)
 
 
 def validate_https_url(
@@ -172,7 +191,7 @@ def validate_https_url(
                 ip_obj = ipaddress.ip_address(addr_str)
             except ValueError as exc:
                 raise SecurityError(f"Invalid resolved address for {host!r}") from exc
-            if _is_forbidden_ip(ip_obj):
+            if _is_forbidden_ip(ip_obj, allow_tun_fake_ip=True):
                 raise SecurityError(f"Host {host!r} resolved to forbidden IP address")
 
     return raw_url
@@ -228,7 +247,9 @@ def fetch_https_bytes(
     resolve_dns: bool = True,
 ) -> bytes:
     """Issue a bounded, allowlist-validated HTTPS GET request."""
-    safe_timeout = min(max(float(timeout_s), 1.0), MAX_TIMEOUT_S)
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    safe_timeout = _validate_timeout(timeout_s)
     validate_https_url(url, allowed_hosts=allowed_hosts, resolve_dns=resolve_dns and opener is None)
 
     req_headers = {"User-Agent": USER_AGENT}
@@ -248,14 +269,21 @@ def fetch_https_bytes(
         resp_headers = getattr(resp, "headers", None)
         if resp_headers is not None:
             content_len = resp_headers.get("Content-Length")
+            if content_len is None and isinstance(resp_headers, dict):
+                content_len = next(
+                    (v for k, v in resp_headers.items() if str(k).lower() == "content-length"),
+                    None,
+                )
             if content_len is not None:
+                parsed_len: int | None = None
                 try:
-                    if int(content_len) > max_bytes:
-                        raise SecurityError(
-                            f"Content-Length {content_len} exceeds limit of {max_bytes} bytes"
-                        )
+                    parsed_len = int(content_len)
                 except ValueError:
-                    pass
+                    parsed_len = None
+                if parsed_len is not None and parsed_len > max_bytes:
+                    raise SecurityError(
+                        f"Content-Length {parsed_len} exceeds limit of {max_bytes} bytes"
+                    )
         return read_bounded_bytes(resp, max_bytes)
 
 
@@ -405,7 +433,7 @@ def build_zarr_chunk_url(
     if variable not in VARIABLE_MAP:
         raise ValueError(f"Unknown canonical variable {variable!r}")
     zarr_var = VARIABLE_MAP[variable]["name"]
-    if not _SAFE_SEGMENT_RE.match(zarr_var):
+    if not _SAFE_SEGMENT_RE.match(zarr_var) or zarr_var in {".", ".."} or ".." in zarr_var:
         raise SecurityError(f"Unsafe variable name segment: {zarr_var!r}")
     if not chunk_coords or any((not isinstance(c, int) or c < 0) for c in chunk_coords):
         raise ValueError("chunk_coords must be non-empty non-negative integers")
@@ -560,6 +588,15 @@ def _lerp(a: float, b: float, frac: float) -> float:
     return a + (b - a) * frac
 
 
+def _integrate_layer_exp(n0: float, n1: float, dz: float) -> float:
+    """Integrate exponentially varying refractivity across layer thickness dz."""
+    if n0 > 0.0 and n1 > 0.0:
+        ratio = n1 / n0
+        if abs(ratio - 1.0) > 1e-6:
+            return ((n1 - n0) / math.log(ratio)) * dz
+    return 0.5 * (n0 + n1) * dz
+
+
 def integrate_profile_ztd_mm(
     pressure_hpa: list[float],
     temperature_k: list[float],
@@ -568,6 +605,9 @@ def integrate_profile_ztd_mm(
     *,
     lat_deg: float = 0.0,
     surface_height_m: float | None = None,
+    surface_pressure_hpa: float | None = None,
+    surface_temperature_k: float | None = None,
+    surface_specific_humidity_kg_kg: float | None = None,
     include_top_residual: bool = True,
 ) -> dict[str, float]:
     """Integrate hydrostatic and wet refractivity vertically across pressure levels."""
@@ -591,6 +631,10 @@ def integrate_profile_ztd_mm(
     if surface_height_m is not None:
         if not math.isfinite(surface_height_m):
             raise ValueError("surface_height_m must be finite")
+        if surface_height_m >= rows[-1][0]:
+            raise ValueError(
+                f"surface_height_m ({surface_height_m}) must be below profile top_height_m ({rows[-1][0]:.2f})"
+            )
         if rows[0][0] < surface_height_m < rows[-1][0]:
             trimmed: list[tuple[float, float, float, float]] = []
             for idx in range(len(rows) - 1):
@@ -598,13 +642,34 @@ def integrate_profile_ztd_mm(
                 z1, p1, t1, q1 = rows[idx + 1]
                 if z0 <= surface_height_m <= z1 and z1 > z0:
                     frac = (surface_height_m - z0) / (z1 - z0)
-                    # Log-linear pressure interpolation; linear T and q
+                    # Log-linear interpolation for pressure and positive humidity; linear T
                     p_s = math.exp(_lerp(math.log(max(p0, 1e-6)), math.log(max(p1, 1e-6)), frac))
-                    trimmed.append((surface_height_m, p_s, _lerp(t0, t1, frac), _lerp(q0, q1, frac)))
+                    t_s = _lerp(t0, t1, frac)
+                    if q0 > 0.0 and q1 > 0.0:
+                        q_s = math.exp(_lerp(math.log(q0), math.log(q1), frac))
+                    else:
+                        q_s = _lerp(q0, q1, frac)
+                    trimmed.append((surface_height_m, p_s, t_s, q_s))
                     trimmed.extend(rows[idx + 1 :])
                     break
             if trimmed:
                 rows = trimmed
+        elif surface_height_m < rows[0][0] and surface_pressure_hpa is not None:
+            p_sfc = float(surface_pressure_hpa)
+            if not math.isfinite(p_sfc) or p_sfc <= 0.0:
+                raise ValueError("surface_pressure_hpa must be finite and positive")
+            if p_sfc > rows[0][1]:
+                t_sfc = float(surface_temperature_k) if surface_temperature_k is not None else rows[0][2]
+                q_sfc = (
+                    max(0.0, float(surface_specific_humidity_kg_kg))
+                    if surface_specific_humidity_kg_kg is not None
+                    else rows[0][3]
+                )
+                if not math.isfinite(t_sfc) or t_sfc <= 0.0:
+                    raise ValueError("surface_temperature_k must be finite and positive")
+                if not math.isfinite(q_sfc):
+                    raise ValueError("surface_specific_humidity_kg_kg must be finite")
+                rows = [(surface_height_m, p_sfc, t_sfc, q_sfc)] + rows
 
     zhd_m = 0.0
     zwd_m = 0.0
@@ -620,8 +685,8 @@ def integrate_profile_ztd_mm(
         n_hyd_1 = K1_HYD * (p1 / t1)
         n_wet_0 = K2_PRIME * (e0 / t0) + K3_WET * (e0 / (t0 * t0))
         n_wet_1 = K2_PRIME * (e1 / t1) + K3_WET * (e1 / (t1 * t1))
-        zhd_m += 1e-6 * 0.5 * (n_hyd_0 + n_hyd_1) * dz
-        zwd_m += 1e-6 * 0.5 * (n_wet_0 + n_wet_1) * dz
+        zhd_m += 1e-6 * _integrate_layer_exp(n_hyd_0, n_hyd_1, dz)
+        zwd_m += 1e-6 * _integrate_layer_exp(n_wet_0, n_wet_1, dz)
 
     zhd_top_residual_mm = 0.0
     if include_top_residual and rows[-1][1] > 0.0:
@@ -705,6 +770,9 @@ def evaluate_sounding_payload(payload: dict[str, Any]) -> dict[str, Any]:
             payload["geopotential_m2_s2"],
             lat_deg=lat,
             surface_height_m=height_m,
+            surface_pressure_hpa=payload.get("surface_pressure_hpa"),
+            surface_temperature_k=payload.get("t2m_k"),
+            surface_specific_humidity_kg_kg=payload.get("q_surface_kg_kg"),
         )
         result["method"] = "vertical_integration_37l"
         result.update(integ)
@@ -846,7 +914,7 @@ def main(argv: list[str] | None = None) -> int:
     except SecurityError as exc:
         print(json.dumps({"blocked": "security policy rejected request", "why": str(exc)}, indent=2))
         return 2
-    except (ValueError, OSError, urllib.error.URLError) as exc:
+    except (ValueError, KeyError, OSError, http.client.HTTPException, urllib.error.URLError) as exc:
         print(json.dumps({"blocked": "ARCO-ERA5 request failed", "why": str(exc)}, indent=2))
         return 1
     return 1
