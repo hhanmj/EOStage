@@ -3,17 +3,19 @@
 
 Uses Python standard library math by default (so tabular CSV/GeoJSON OPGD and
 unit tests run cleanly without third-party dependencies) and optionally uses
-NumPy/SciPy/rasterio when installed for accelerated CDFs and GeoTIFF sampling.
+NumPy/SciPy/rasterio/matplotlib when installed for accelerated CDFs, GeoTIFF
+sampling, and publication-grade 3-panel summary figures.
 
 Implements Wang et al. (2010, 2016) & Song et al. (2020) OPGD:
 - Optimal continuous discretization across equal, quantile, natural breaks (1D
-  Fisher-Jenks DP), and standard-deviation schemes with a strict single-sample
-  stratum guard (n_h >= min_stratum_size).
+  Fisher-Jenks DP), geometric interval, and standard-deviation schemes with a
+  strict single-sample stratum guard (n_h >= min_stratum_size).
 - Factor detector (q statistic + non-central F p-value).
 - Interaction detector (all 5 canonical interaction classes + singleton warning).
-- Risk detector (per-stratum stats + pairwise Welch's t-test).
+- Risk detector (per-stratum stats + pairwise Welch's t-test + optional BH FDR).
 - Ecological detector (explicit method: wang_ssw_ratio or gd_q_ratio).
-- Deterministic JSON result + provenance manifest (SHA-256, seed, row counts).
+- Deterministic JSON result, manifest, optional 3-panel figure, and optional
+  _eostage_common SHA-256 lineage sidecar.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import datetime
 import hashlib
 import json
 import math
+import os
 import platform
 import random
 import sys
@@ -41,9 +44,67 @@ try:
 except ImportError:
     _SCIPY_STATS = None
 
-SUPPORTED_DISCRETIZATION_METHODS = ("equal", "quantile", "natural", "sd")
+
+def _load_eostage_common() -> Any:
+    try:
+        import _eostage_common as common_mod  # type: ignore[import-not-found]
+
+        return common_mod
+    except ImportError:
+        pass
+    script_path = Path(__file__).resolve()
+    for parent in script_path.parents:
+        candidate_dir = parent / "runtime" / "geo_python"
+        if (candidate_dir / "_eostage_common.py").is_file():
+            candidate_str = str(candidate_dir)
+            if candidate_str not in sys.path:
+                sys.path.insert(0, candidate_str)
+            try:
+                import _eostage_common as common_mod  # type: ignore[import-not-found]
+
+                return common_mod
+            except ImportError:
+                return None
+    return None
+
+
+_COMMON = _load_eostage_common()
+
+SKILL_VERSION = "2.0.0"
+SUPPORTED_DISCRETIZATION_METHODS = ("equal", "quantile", "natural", "geometric", "sd")
 SUPPORTED_ECOLOGICAL_METHODS = ("wang_ssw_ratio", "gd_q_ratio")
 DEFAULT_TRANSFORM_TOL = 1e-9
+
+
+def _configure_utf8_io() -> None:
+    if _COMMON is not None:
+        _COMMON.configure_utf8_io()
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            try:
+                reconfig(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> Path:
+    if _COMMON is not None:
+        return _COMMON.atomic_write_json(path, payload)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def _to_float_list(values: Any) -> list[float]:
@@ -357,12 +418,45 @@ def _weighted_fisher_jenks_edges(
     return edges
 
 
-def discretize_series(
+def _geometric_edges(
+    vmin: float,
+    vmax: float,
+    k: int,
+    *,
+    allow_shift: bool = True,
+) -> tuple[list[float], float] | None:
+    """Compute geometric-progression break edges with deterministic non-positive shift."""
+    if vmin <= 0.0:
+        if not allow_shift:
+            return None
+        shift = 1.0 - vmin
+    else:
+        shift = 0.0
+
+    lo = vmin + shift
+    hi = vmax + shift
+    if not (math.isfinite(lo) and math.isfinite(hi)) or lo <= 0.0 or hi <= lo:
+        return None
+
+    ratio = (hi / lo) ** (1.0 / k)
+    if not math.isfinite(ratio) or ratio <= 1.0:
+        return None
+
+    internal = [lo * (ratio ** i) - shift for i in range(1, k)]
+    edges = [float(vmin), *[float(e) for e in internal], float(vmax)]
+    if _has_non_increasing_step(edges):
+        return None
+    return edges, float(shift)
+
+
+def discretize_series_with_meta(
     values: Sequence[float],
     method: str,
     k: int,
-) -> tuple[list[int], list[float]] | None:
-    """Discretize a 1D continuous vector into k strata using the named method."""
+    *,
+    allow_geometric_shift: bool = True,
+) -> tuple[list[int], list[float], dict[str, Any]] | None:
+    """Discretize a 1D continuous vector into k strata, returning labels, edges, and metadata."""
     arr = _to_float_list(values)
     if not arr or k < 2:
         return None
@@ -371,6 +465,7 @@ def discretize_series(
     if not (math.isfinite(vmin) and math.isfinite(vmax)) or vmin == vmax:
         return None
 
+    meta: dict[str, Any] = {}
     if method == "equal":
         edges = _linspace(vmin, vmax, k + 1)
     elif method == "quantile":
@@ -382,6 +477,12 @@ def discretize_series(
         if fj is None:
             return None
         edges = fj
+    elif method == "geometric":
+        geo = _geometric_edges(vmin, vmax, k, allow_shift=allow_geometric_shift)
+        if geo is None:
+            return None
+        edges, shift_applied = geo
+        meta["shift_applied"] = shift_applied
     elif method == "sd":
         mu = _mean(arr)
         sd = math.sqrt(_variance(arr, ddof=0))
@@ -403,7 +504,24 @@ def discretize_series(
 
     internal_edges = edges[1:-1]
     labels = [bisect.bisect_right(internal_edges, v) for v in arr]
-    return labels, [float(e) for e in edges]
+    return labels, [float(e) for e in edges], meta
+
+
+def discretize_series(
+    values: Sequence[float],
+    method: str,
+    k: int,
+    *,
+    allow_geometric_shift: bool = True,
+) -> tuple[list[int], list[float]] | None:
+    """Discretize a 1D continuous vector into k strata using the named method."""
+    out = discretize_series_with_meta(
+        values, method, k, allow_geometric_shift=allow_geometric_shift
+    )
+    if out is None:
+        return None
+    labels, edges, _ = out
+    return labels, edges
 
 
 def factor_detector(
@@ -501,6 +619,7 @@ def optimize_discretization(
     k_min: int = 3,
     k_max: int = 8,
     min_stratum_size: int = 2,
+    allow_geometric_shift: bool = True,
 ) -> dict[str, Any]:
     """Search (method, k) grid maximizing valid Factor Detector q with singleton guard."""
     candidates: list[dict[str, Any]] = []
@@ -509,15 +628,17 @@ def optimize_discretization(
 
     for method in methods:
         for k in range(k_min, k_max + 1):
-            disc = discretize_series(x, method, k)
+            disc = discretize_series_with_meta(
+                x, method, k, allow_geometric_shift=allow_geometric_shift
+            )
             if disc is None:
                 candidates.append(
                     {"method": method, "k": k, "valid": False, "reason": "DEGENERATE_BREAKS"}
                 )
                 continue
-            labels, edges = disc
+            labels, edges, meta = disc
             fd = factor_detector(y, labels, min_stratum_size=min_stratum_size)
-            rec = {
+            rec: dict[str, Any] = {
                 "method": method,
                 "k": k,
                 "valid": fd["valid"],
@@ -527,6 +648,8 @@ def optimize_discretization(
                 "reason": fd.get("reason"),
                 "edges": [round(e, 6) for e in edges],
             }
+            if "shift_applied" in meta:
+                rec["shift_applied"] = round(float(meta["shift_applied"]), 6)
             candidates.append(rec)
             if fd["valid"]:
                 if best is None or fd["_q_raw"] > best["factor"]["_q_raw"]:
@@ -534,6 +657,7 @@ def optimize_discretization(
                         "method": method,
                         "k": k,
                         "edges": [round(e, 6) for e in edges],
+                        "shift_applied": rec.get("shift_applied"),
                         "factor": fd,
                     }
                     best_labels = labels
@@ -608,12 +732,31 @@ def interaction_detector(
     return results
 
 
+def _benjamini_hochberg(p_values: Sequence[float]) -> list[float]:
+    """Compute Benjamini-Hochberg FDR-adjusted p-values preserving original order."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda idx: p_values[idx])
+    adjusted = [0.0] * m
+    running_min = 1.0
+    for rank_idx in range(m - 1, -1, -1):
+        orig_idx = order[rank_idx]
+        rank = rank_idx + 1
+        cand = min(1.0, p_values[orig_idx] * m / rank)
+        if cand < running_min:
+            running_min = cand
+        adjusted[orig_idx] = running_min
+    return adjusted
+
+
 def risk_detector(
     y: Sequence[float],
     strata: Sequence[Any],
     alpha: float = 0.05,
+    fdr: bool = False,
 ) -> dict[str, Any]:
-    """Per-stratum summary stats and pairwise Welch's t-test matrix."""
+    """Per-stratum summary stats and pairwise Welch's t-test matrix with optional BH FDR."""
     y_arr = _to_float_list(y)
     s_arr = _to_label_list(strata)
     grouped: dict[str, list[float]] = {}
@@ -643,6 +786,7 @@ def risk_detector(
         )
 
     pairwise: list[dict[str, Any]] = []
+    raw_p_values: list[float] = []
     for i in range(len(ordered_keys)):
         for j in range(i + 1, len(ordered_keys)):
             g1, g2 = groups[i], groups[j]
@@ -660,6 +804,7 @@ def risk_detector(
                 denom = ((v1 / n1) ** 2) / max(n1 - 1, 1) + ((v2 / n2) ** 2) / max(n2 - 1, 1)
                 df = (se2 ** 2) / denom if denom > 0.0 else float(max(n1 + n2 - 2, 1))
                 p_val = t_two_sided_p(t_val, df)
+            raw_p_values.append(p_val)
             pairwise.append(
                 {
                     "stratum_1": ordered_keys[i],
@@ -672,9 +817,16 @@ def risk_detector(
                 }
             )
 
+    if fdr and pairwise:
+        adj_ps = _benjamini_hochberg(raw_p_values)
+        for pair, p_adj in zip(pairwise, adj_ps):
+            pair["p_adjusted"] = round(p_adj, 8)
+            pair["significant"] = bool(p_adj < alpha)
+
     return {
         "alpha": alpha,
         "test": "welch_t_two_sided",
+        "fdr_method": "benjamini_hochberg" if fdr else None,
         "strata": stratum_stats,
         "pairwise": pairwise,
     }
@@ -961,6 +1113,8 @@ def run_opgd_from_records(
     max_rows: int = 10000,
     seed: int = 42,
     confirm_clean: bool = False,
+    allow_geometric_shift: bool = True,
+    fdr: bool = False,
 ) -> dict[str, Any]:
     """Run full OPGD pipeline on in-memory records with preflight confirmation gate."""
     all_factors = [*continuous_factors, *discrete_factors]
@@ -1061,12 +1215,30 @@ def run_opgd_from_records(
             k_min=k_min,
             k_max=k_max,
             min_stratum_size=min_stratum_size,
+            allow_geometric_shift=allow_geometric_shift,
         )
+        compact_grid = [
+            {
+                "method": c["method"],
+                "k": c["k"],
+                "valid": c["valid"],
+                "q": c.get("q"),
+                "p_value": c.get("p_value"),
+                "min_stratum_count": c.get("min_stratum_count"),
+                "reason": c.get("reason"),
+                **( {"shift_applied": c["shift_applied"]} if "shift_applied" in c else {} ),
+            }
+            for c in opt["candidates"]
+        ]
         discretization_outputs[col] = {
             "candidates_evaluated": opt["candidates_evaluated"],
             "selected_method": opt["selected"]["method"] if opt["selected"] else None,
             "selected_k": opt["selected"]["k"] if opt["selected"] else None,
             "selected_edges": opt["selected"]["edges"] if opt["selected"] else None,
+            "selected_shift_applied": (
+                opt["selected"].get("shift_applied") if opt["selected"] else None
+            ),
+            "search_grid": compact_grid,
         }
         if opt["selected"] is None or opt["labels"] is None:
             warnings.append(f"{col}: no valid discretization met min_stratum_size={min_stratum_size}")
@@ -1091,7 +1263,8 @@ def run_opgd_from_records(
 
     interactions = interaction_detector(y, selected_strata, selected_q)
     risks = {
-        col: risk_detector(y, strata, alpha=alpha) for col, strata in sorted(selected_strata.items())
+        col: risk_detector(y, strata, alpha=alpha, fdr=fdr)
+        for col, strata in sorted(selected_strata.items())
     }
     ecological = ecological_detector(
         factor_outputs,
@@ -1121,6 +1294,8 @@ def run_opgd_from_records(
             "min_stratum_size": min_stratum_size,
             "ecological_method": ecological_method,
             "alpha": alpha,
+            "fdr": fdr,
+            "allow_geometric_shift": allow_geometric_shift,
             "seed": seed,
         },
         "warnings": warnings,
@@ -1132,7 +1307,22 @@ def run_opgd_from_records(
     }
 
 
+def _try_render_plot(result: dict[str, Any], out_dir: Path) -> tuple[dict[str, Any] | None, str | None]:
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    try:
+        import opgd_plot  # type: ignore[import-not-found]
+    except ImportError as exc:
+        return None, f"Plotting skipped: opgd_plot module unavailable ({exc})"
+    try:
+        return opgd_plot.render_opgd_summary(result, out_dir), None
+    except opgd_plot.PlotDependencyError as exc:
+        return None, f"Plotting skipped: {exc}"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_utf8_io()
     parser = argparse.ArgumentParser(description="Clean-room Optimal Parameter Geodetector (OPGD).")
     parser.add_argument("--input", type=Path, default=None, help="Input CSV or GeoJSON path")
     parser.add_argument("--raster-target", type=Path, default=None, help="Target GeoTIFF path")
@@ -1148,6 +1338,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--discrete-factors", type=str, default="", help="Comma-separated categorical factors"
     )
+    parser.add_argument(
+        "--methods",
+        type=str,
+        default=",".join(SUPPORTED_DISCRETIZATION_METHODS),
+        help="Comma-separated discretization methods (equal,quantile,natural,geometric,sd)",
+    )
     parser.add_argument("--k-min", type=int, default=3)
     parser.add_argument("--k-max", type=int, default=8)
     parser.add_argument("--min-stratum-size", type=int, default=2)
@@ -1158,16 +1354,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=SUPPORTED_ECOLOGICAL_METHODS,
     )
     parser.add_argument("--alpha", type=float, default=0.05)
+    parser.add_argument("--fdr", action="store_true", default=False, help="Apply Benjamini-Hochberg FDR to risk detector")
+    parser.add_argument(
+        "--no-geometric-shift",
+        action="store_true",
+        default=False,
+        help="Fail closed on non-positive values in geometric discretization instead of shifting",
+    )
     parser.add_argument("--min-rows", type=int, default=30)
     parser.add_argument("--max-rows", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--confirm-clean", action="store_true", default=False)
+    parser.add_argument("--plot", dest="plot", action="store_true", default=True, help="Emit 3-panel PNG/SVG summary figure when --out-dir is set")
+    parser.add_argument("--no-plot", dest="plot", action="store_false", help="Disable 3-panel summary figure generation")
     parser.add_argument("--out-dir", type=Path, default=None)
     args = parser.parse_args(argv)
+
+    methods_list = [m.strip() for m in args.methods.split(",") if m.strip()]
+    if not methods_list:
+        parser.error("--methods must specify at least one discretization method")
+    for m in methods_list:
+        if m not in SUPPORTED_DISCRETIZATION_METHODS:
+            parser.error(
+                f"Unsupported method {m!r}; choose from {SUPPORTED_DISCRETIZATION_METHODS}"
+            )
 
     cont = [c.strip() for c in args.factors.split(",") if c.strip()]
     disc = [c.strip() for c in args.discrete_factors.split(",") if c.strip()]
     raster_meta: dict[str, Any] | None = None
+    input_paths_for_lineage: list[Path] = []
     if args.raster_target is not None:
         factor_paths: dict[str, Path] = {}
         for pair in args.raster_factors.split(","):
@@ -1189,9 +1404,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not cont and not disc:
             cont = sorted(factor_paths.keys())
         input_path_for_hash = args.raster_target
+        input_paths_for_lineage = [args.raster_target, *[factor_paths[k] for k in sorted(factor_paths)]]
     elif args.input is not None:
         records = load_tabular_rows(args.input)
         input_path_for_hash = args.input
+        input_paths_for_lineage = [args.input]
     else:
         parser.error("Provide either --input PATH or --raster-target PATH")
 
@@ -1200,6 +1417,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         target_col=args.target,
         continuous_factors=cont,
         discrete_factors=disc,
+        methods=methods_list,
         k_min=args.k_min,
         k_max=args.k_max,
         min_stratum_size=args.min_stratum_size,
@@ -1209,12 +1427,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_rows=args.max_rows,
         seed=args.seed,
         confirm_clean=args.confirm_clean,
+        allow_geometric_shift=not args.no_geometric_shift,
+        fdr=args.fdr,
     )
 
     if args.out_dir is not None and result.get("ok"):
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        res_path = args.out_dir / "opgd_results.json"
-        res_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        plot_outputs: dict[str, Any] | None = None
+        if args.plot:
+            plot_outputs, plot_warning = _try_render_plot(result, args.out_dir)
+            if plot_warning:
+                result["warnings"].append(plot_warning)
+
+        res_path = _write_json_atomic(args.out_dir / "opgd_results.json", result)
         manifest = {
             "schema_version": "eostage.opgd-manifest.v1",
             "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime(
@@ -1224,6 +1449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "input_sha256": _file_sha256(input_path_for_hash),
             "output_results_file": res_path.name,
             "output_results_sha256": _file_sha256(res_path),
+            "plot_outputs": plot_outputs,
             "row_counts": result["row_counts"],
             "parameters": result["parameters"],
             "raster_sampling": raster_meta,
@@ -1232,13 +1458,40 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "numpy": np.__version__ if np is not None else None,
                 "numpy_available": np is not None,
                 "scipy_available": _SCIPY_STATS is not None,
+                "eostage_common_available": _COMMON is not None,
             },
         }
-        (args.out_dir / "opgd_manifest.json").write_text(
-            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-        )
+        manifest_path = _write_json_atomic(args.out_dir / "opgd_manifest.json", manifest)
 
-    print(json.dumps(result, indent=2))
+        if _COMMON is not None:
+            recorder = _COMMON.LineageRecorder(
+                skill_id="geodetector-opgd",
+                skill_version=SKILL_VERSION,
+                parameters=result["parameters"],
+                seed=args.seed,
+            )
+            for in_path in input_paths_for_lineage:
+                recorder.record_input(
+                    in_path,
+                    crs=raster_meta.get("crs") if raster_meta else None,
+                )
+            recorder.record_output(res_path, role="opgd_results_json", out_dir=args.out_dir)
+            recorder.record_output(manifest_path, role="opgd_manifest_json", out_dir=args.out_dir)
+            if plot_outputs:
+                png_p = Path(plot_outputs["png"])
+                svg_p = Path(plot_outputs["svg"])
+                if png_p.is_file():
+                    recorder.record_output(png_p, role="opgd_summary_png", out_dir=args.out_dir)
+                if svg_p.is_file():
+                    recorder.record_output(svg_p, role="opgd_summary_svg", out_dir=args.out_dir)
+            recorder.record_check(
+                "OPGD-FACTOR-001",
+                "pass",
+                f"Evaluated {len(result['factor_detector'])} valid factors over {result['row_counts']['analyzed']} rows",
+            )
+            recorder.flush_sidecar(out_dir=args.out_dir)
+
+    print(json.dumps(result, indent=2, allow_nan=False))
     return 0 if result.get("ok") else 2
 
 
