@@ -112,9 +112,11 @@ import {
 import {
   INSAR_STUDY_AREA_PRESETS_FALLBACK,
   evaluateInsarPresetRedlines,
+  getEffectivePresetMintPyForBand,
   listInsarStudyAreaPresets,
   normalizeStepFuncDateForMintpy,
   type InsarEmpiricalPresetSpec,
+  type InsarRadarBand,
   type InsarStudyAreaPresetId,
 } from "@/lib/insarEmpiricalPresets";
 import type { InsarParamPatch } from "@/lib/insarParamSuggestions";
@@ -575,6 +577,8 @@ export function InsarInversionTab({
     INSAR_STUDY_AREA_PRESETS_FALLBACK,
   );
   const [selectedPresetId, setSelectedPresetId] = useState<InsarStudyAreaPresetId | null>(null);
+  const [selectedRadarBand, setSelectedRadarBand] = useState<InsarRadarBand>("c_band");
+  const prevSourceKindRef = useRef<string | null>(null);
   const [solidEarthTides, setSolidEarthTides] = useState<boolean>(false);
   const [stepFuncDate, setStepFuncDate] = useState<string>("");
   const [unwrapErrorRamp, setUnwrapErrorRamp] = useState<"no" | "linear" | "quadratic">("no");
@@ -602,39 +606,6 @@ export function InsarInversionTab({
     };
   }, []);
 
-  const handleSelectStudyAreaPreset = useCallback(
-    (preset: InsarEmpiricalPresetSpec, isNisar: boolean) => {
-      const toRamp = (raw: string): "no" | "linear" | "quadratic" =>
-        raw === "linear" || raw === "quadratic" ? raw : "no";
-      setSelectedPresetId(preset.id);
-      setCoherenceThresholdText(String(preset.mintpy.networkMinCoherence));
-      setUnwrapErrorMethod(preset.mintpy.unwrapErrorMethod as Hyp3MintpyUnwrapErrorMethod);
-      setTropoMethod(preset.mintpy.tropoMethod as Hyp3MintpyTropoMethod);
-      setInversionWeightFunc(preset.mintpy.inversionWeightFunc);
-      setInversionMaskDataset(isNisar ? "avgSpatialCoh" : preset.mintpy.inversionMaskDataset);
-      setInversionMaskThreshold(preset.mintpy.inversionMaskThreshold);
-      setSolidEarthTides(preset.mintpy.solidEarthTides);
-      setCorrDeramp(toRamp(preset.mintpy.deramp));
-      setCorrTopoRes(preset.mintpy.topographicResidual);
-      setStepFuncDate("");
-      setUnwrapErrorRamp(
-        toRamp(isNisar ? preset.lBandAdaptation.unwrapErrorRamp : preset.mintpy.unwrapErrorRamp),
-      );
-      setUnwrapBridgePtsRadius(preset.mintpy.unwrapErrorBridgePtsRadius);
-      setUnwrapConnCompMinArea(
-        isNisar
-          ? preset.lBandAdaptation.unwrapConnCompMinArea80m
-          : preset.mintpy.unwrapConnCompMinArea,
-      );
-      setTempCohText(
-        String(isNisar ? preset.lBandAdaptation.minTempCoh : preset.mintpy.minTempCoh),
-      );
-      if (isNisar) {
-        setNisarApplyIono(preset.lBandAdaptation.ionosphericDelayMethod !== "no");
-      }
-    },
-    [],
-  );
   const [corrRefLalo, setCorrRefLalo] = useState<string>("auto");
   const [corrRefDate, setCorrRefDate] = useState<string>("auto");
   const [fitModel, setFitModel] = useState<"linear" | "linear_seasonal">("linear");
@@ -784,27 +755,56 @@ export function InsarInversionTab({
   );
 
   const activeSourceKind = activeStack?.source_kind ?? null;
+  const handleSelectStudyAreaPreset = useCallback(
+    (preset: InsarEmpiricalPresetSpec, band?: InsarRadarBand) => {
+      const effectiveBand: InsarRadarBand =
+        band ?? (activeSourceKind === "nisar_gunw" ? "l_band" : "c_band");
+      const effective = getEffectivePresetMintPyForBand(preset, effectiveBand);
+      const toRamp = (raw: string): "no" | "linear" | "quadratic" =>
+        raw === "linear" || raw === "quadratic" ? raw : "no";
+      setSelectedRadarBand(effectiveBand);
+      setSelectedPresetId(preset.id);
+      setCoherenceThresholdText(String(effective.networkMinCoherence));
+      setUnwrapErrorMethod(effective.unwrapErrorMethod as Hyp3MintpyUnwrapErrorMethod);
+      setTropoMethod(effective.tropoMethod as Hyp3MintpyTropoMethod);
+      setInversionWeightFunc(effective.inversionWeightFunc);
+      setInversionMaskDataset(effective.inversionMaskDataset);
+      setInversionMaskThreshold(effective.inversionMaskThreshold);
+      setSolidEarthTides(effective.solidEarthTides);
+      setCorrDeramp(toRamp(effective.deramp));
+      setCorrTopoRes(effective.topographicResidual);
+      setStepFuncDate("");
+      setUnwrapErrorRamp(toRamp(effective.unwrapErrorRamp));
+      setUnwrapBridgePtsRadius(effective.unwrapErrorBridgePtsRadius);
+      setUnwrapConnCompMinArea(effective.unwrapConnCompMinArea);
+      setTempCohText(String(effective.minTempCoh));
+      if (activeSourceKind === "nisar_gunw") {
+        setNisarApplyIono(effective.ionosphericDelayMethod !== "no");
+      }
+    },
+    [activeSourceKind],
+  );
+
   useEffect(() => {
+    if (prevSourceKindRef.current === activeSourceKind) {
+      return;
+    }
+    prevSourceKindRef.current = activeSourceKind;
+    const nextBand: InsarRadarBand =
+      activeSourceKind === "nisar_gunw" ? "l_band" : "c_band";
+    setSelectedRadarBand(nextBand);
     if (!selectedPresetId) return;
     const preset = studyAreaPresets.find((p) => p.id === selectedPresetId);
     if (!preset) return;
-    const isNisar = activeSourceKind === "nisar_gunw";
+    const effective = getEffectivePresetMintPyForBand(preset, nextBand);
     const toRamp = (raw: string): "no" | "linear" | "quadratic" =>
       raw === "linear" || raw === "quadratic" ? raw : "no";
-    setInversionMaskDataset(isNisar ? "avgSpatialCoh" : preset.mintpy.inversionMaskDataset);
-    setUnwrapConnCompMinArea(
-      isNisar
-        ? preset.lBandAdaptation.unwrapConnCompMinArea80m
-        : preset.mintpy.unwrapConnCompMinArea,
-    );
-    setTempCohText(
-      String(isNisar ? preset.lBandAdaptation.minTempCoh : preset.mintpy.minTempCoh),
-    );
-    setUnwrapErrorRamp(
-      toRamp(isNisar ? preset.lBandAdaptation.unwrapErrorRamp : preset.mintpy.unwrapErrorRamp),
-    );
-    if (isNisar) {
-      setNisarApplyIono(preset.lBandAdaptation.ionosphericDelayMethod !== "no");
+    setInversionMaskDataset(effective.inversionMaskDataset);
+    setUnwrapConnCompMinArea(effective.unwrapConnCompMinArea);
+    setTempCohText(String(effective.minTempCoh));
+    setUnwrapErrorRamp(toRamp(effective.unwrapErrorRamp));
+    if (activeSourceKind === "nisar_gunw") {
+      setNisarApplyIono(effective.ionosphericDelayMethod !== "no");
     }
   }, [activeSourceKind, selectedPresetId, studyAreaPresets]);
 
@@ -3681,9 +3681,9 @@ export function InsarInversionTab({
               <InsarStudyAreaPresetSelector
                 presets={studyAreaPresets}
                 selectedPresetId={selectedPresetId}
-                onSelectPreset={(preset) =>
-                  handleSelectStudyAreaPreset(preset, activeStack?.source_kind === "nisar_gunw")
-                }
+                band={selectedRadarBand}
+                onChangeBand={setSelectedRadarBand}
+                onSelectPreset={handleSelectStudyAreaPreset}
                 solidEarthTides={solidEarthTides}
                 onChangeSolidEarthTides={setSolidEarthTides}
                 deramp={corrDeramp}
@@ -3696,8 +3696,12 @@ export function InsarInversionTab({
                 unwrapErrorMethod={unwrapErrorMethod}
                 coherenceThreshold={Number.parseFloat(coherenceThresholdText)}
                 inversionWeightFunc={inversionWeightFunc}
-                inversionMaskDataset={inversionMaskDataset || null}
+                inversionMaskDataset={inversionMaskDataset}
                 inversionMaskThreshold={inversionMaskThreshold ?? null}
+                minTempCoh={Number.parseFloat(tempCohText)}
+                unwrapErrorRamp={unwrapErrorRamp}
+                unwrapConnCompMinArea={unwrapConnCompMinArea ?? null}
+                unwrapErrorBridgePtsRadius={unwrapBridgePtsRadius ?? null}
                 sourceKind={activeStack?.source_kind ?? null}
                 nisarApplyIonosphere={nisarApplyIono}
               />

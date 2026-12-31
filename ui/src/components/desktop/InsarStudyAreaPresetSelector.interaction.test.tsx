@@ -1,10 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import React, { useState } from "react";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import "../../test-utils/setup-dom.ts";
 import { I18nProvider, LOCALE_STORAGE_KEY } from "@/i18n";
 import { InsarStudyAreaPresetSelector } from "./InsarStudyAreaPresetSelector";
+import { InsarInversionTab } from "./InsarInversionTab";
+import {
+  setIfgManifestTestAdapterForTests,
+  type IfgStackSummary,
+} from "@/shell/api/ifgManifest";
+import { setInsarMintpyTestAdapterForTests } from "@/shell/api/insarMintpy";
 import {
   INSAR_STUDY_AREA_PRESETS_FALLBACK,
   getEffectivePresetMintPyForBand,
@@ -432,6 +438,191 @@ test("R1 regressions: legacy payload safety, sourceKind band sync, onSelectPrese
   fireEvent.click(miningView.getByTestId("insar-preset-diff-toggle"));
   assert.ok(miningView.getByTestId("insar-preset-diff-row-networkTempBaseMax"));
   } finally {
+    if (prevLocale === null) {
+      window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, prevLocale);
+    }
+  }
+});
+
+test("InsarInversionTab honors selected radar band on preset apply, syncs on stack switch, and passes live correction props to diff preview", async () => {
+  const prevLocale = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+
+  const makeStack = (
+    stackId: string,
+    name: string,
+    sourceKind: "hyp3" | "nisar_gunw",
+  ): IfgStackSummary => ({
+    stack_id: stackId,
+    name,
+    source_kind: sourceKind,
+    source_deployment: "basic",
+    root_dir: `/data/${name}`,
+    workspace_dir: null,
+    product_count: 1,
+    ready_product_count: 1,
+    missing_path_count: 0,
+    incomplete_layer_count: 0,
+    corrupt_count: 0,
+    total_bytes: 1024,
+    has_conncomp_all: true,
+    has_lv_phi_any: true,
+    epoch_dates: ["20260913", "20260925"],
+    duplicate_pair_warnings: [],
+    job_types: [sourceKind === "nisar_gunw" ? "NISAR_GUNW" : "INSAR_ISCE_BURST"],
+    geometry_status: "ready",
+    geometry_detail: null,
+    crs_epsg: 32650,
+    common_bounds: [500000, 3500000, 560000, 3560000],
+    needs_clip_align: false,
+    mintpy_ready: true,
+    warnings: [],
+    products: [],
+    created_at: "2026-11-24T00:00:00Z",
+    updated_at: "2026-11-24T00:00:00Z",
+  });
+
+  const hyp3Stack = makeStack("hyp3:basic:s1-stack", "s1-stack", "hyp3");
+  const nisarStack = makeStack("nisar:basic:l-stack", "l-stack", "nisar_gunw");
+
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () => ({
+      stacks: [hyp3Stack, nisarStack],
+      manifest_path: "/data/manifest.json",
+      reconciled_hyp3_count: 1,
+    }),
+    importLocalDir: async () => hyp3Stack,
+    verifyStack: async () => hyp3Stack,
+    removeStack: async () => true,
+    prepareWorkspace: async () => {
+      throw new Error("not used");
+    },
+  });
+  setInsarMintpyTestAdapterForTests({
+    runPipeline: async () => {
+      throw new Error("not used");
+    },
+    applyCorrections: async () => ({ ok: true, temporal_coherence_threshold: 0.6 }),
+    queryResult: async () => {
+      throw new Error("not used");
+    },
+    queryPixel: async () => {
+      throw new Error("not used");
+    },
+  });
+
+  function TabHarness() {
+    const [batch, setBatch] = useState<string | null>(hyp3Stack.stack_id);
+    return (
+      <I18nProvider>
+        <InsarInversionTab
+          active
+          pageActive
+          controlledByParent
+          activeSubStep="04"
+          onSelectSubStep={() => {}}
+          deployment="basic"
+          jobs={[]}
+          selectedBatchName={batch}
+          onSelectBatchName={setBatch}
+          onOpenRuntimeSettings={() => {}}
+          inspectExternalGisOverride={async () => ({
+            installed: true,
+            conda_environments: [
+              { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
+            ],
+          })}
+        />
+        <button
+          type="button"
+          data-testid="test-switch-to-nisar"
+          onClick={() => setBatch(nisarStack.stack_id)}
+        >
+          NISAR
+        </button>
+        <button
+          type="button"
+          data-testid="test-switch-to-hyp3"
+          onClick={() => setBatch(hyp3Stack.stack_id)}
+        >
+          HyP3
+        </button>
+      </I18nProvider>
+    );
+  }
+
+  try {
+    const view = render(<TabHarness />);
+    await waitFor(() => {
+      assert.ok(view.getByTestId("insar-study-area-preset-section"));
+      assert.match(view.container.textContent ?? "", /s1-stack/);
+      assert.equal(view.getByTestId("insar-band-btn-c_band").getAttribute("aria-pressed"), "true");
+    });
+
+    // PR #313 finding 1: select L-band on a HyP3 stack and apply urban_subsidence -> MUST keep L-band adaptation
+    fireEvent.click(view.getByTestId("insar-band-btn-l_band"));
+    assert.equal(view.getByTestId("insar-band-btn-l_band").getAttribute("aria-pressed"), "true");
+    fireEvent.click(view.getByTestId("insar-preset-btn-urban_subsidence"));
+    assert.equal(view.getByTestId("insar-band-btn-l_band").getAttribute("aria-pressed"), "true");
+
+    // PR #313 finding 2: toggle back to C-band without reapplying and inspect diff ->
+    // live props (minTempCoh, unwrapErrorRamp, unwrapConnCompMinArea, unwrapErrorBridgePtsRadius, inversionMaskDataset)
+    // must reflect the applied L-band state vs C-band preset targets.
+    fireEvent.click(view.getByTestId("insar-band-btn-c_band"));
+    if (!view.queryByTestId("insar-preset-diff-table")) {
+      fireEvent.click(view.getByTestId("insar-preset-diff-toggle"));
+    }
+    const rampRow = view.getByTestId("insar-preset-diff-row-unwrapErrorRamp");
+    assert.equal(rampRow.getAttribute("data-changed"), "true");
+    assert.match(rampRow.textContent ?? "", /linear/);
+
+    const minAreaRow = view.getByTestId("insar-preset-diff-row-unwrapConnCompMinArea");
+    assert.equal(minAreaRow.getAttribute("data-changed"), "true");
+    assert.match(minAreaRow.textContent ?? "", /400 px/);
+    assert.match(minAreaRow.textContent ?? "", /2500 px/);
+
+    const maskRow = view.getByTestId("insar-preset-diff-row-inversionMaskDataset");
+    assert.equal(maskRow.getAttribute("data-changed"), "true");
+    assert.match(maskRow.textContent ?? "", /avgSpatialCoh/);
+
+    const showAllBtn = view.queryByTestId("insar-preset-diff-show-all-btn");
+    if (showAllBtn) {
+      fireEvent.click(showAllBtn);
+    }
+    assert.ok(view.getByTestId("insar-preset-diff-row-minTempCoh"));
+    assert.match(view.getByTestId("insar-preset-diff-row-minTempCoh").textContent ?? "", /0\.7/);
+    assert.ok(view.getByTestId("insar-preset-diff-row-unwrapErrorBridgePtsRadius"));
+    assert.match(
+      view.getByTestId("insar-preset-diff-row-unwrapErrorBridgePtsRadius").textContent ?? "",
+      /50 px/,
+    );
+
+    // Also verify switching scenarios shows live minTempCoh diff (urban 0.7 vs alpine C-band 0.5)
+    fireEvent.click(view.getByTestId("insar-preset-btn-alpine_vegetated_landslide"));
+    if (!view.queryByTestId("insar-preset-diff-table")) {
+      fireEvent.click(view.getByTestId("insar-preset-diff-toggle"));
+    }
+    if (view.queryByTestId("insar-preset-diff-show-all-btn")) {
+      fireEvent.click(view.getByTestId("insar-preset-diff-show-all-btn"));
+    }
+    assert.match(view.getByTestId("insar-preset-diff-row-minTempCoh").textContent ?? "", /0\.5/);
+
+    // Switch stack to NISAR -> controlled band auto-syncs to L-band and re-adapts active preset
+    fireEvent.click(view.getByTestId("test-switch-to-nisar"));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("insar-band-btn-l_band").getAttribute("aria-pressed"), "true");
+    });
+
+    // Switch stack back to HyP3 -> controlled band auto-syncs to C-band and re-adapts active preset
+    fireEvent.click(view.getByTestId("test-switch-to-hyp3"));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("insar-band-btn-c_band").getAttribute("aria-pressed"), "true");
+    });
+  } finally {
+    setIfgManifestTestAdapterForTests(null);
+    setInsarMintpyTestAdapterForTests(null);
     if (prevLocale === null) {
       window.localStorage.removeItem(LOCALE_STORAGE_KEY);
     } else {
