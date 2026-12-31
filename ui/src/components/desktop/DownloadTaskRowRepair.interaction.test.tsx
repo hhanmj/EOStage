@@ -245,8 +245,8 @@ test("a paused parent shows its Burst child as paused and resumes only its own m
   const calls: string[] = [];
   const row = renderBurstPair(burstPairTask("paused", "queued", "queued"), calls);
   assert.match(row.textContent ?? "", /已暂停/);
-  assert.equal(row.querySelectorAll('[aria-label^="暂停 "]').length, 0);
-  const resume = row.querySelectorAll('[aria-label^="继续 "]');
+  assert.equal(row.querySelectorAll('[aria-label^="暂停此分景："]').length, 0);
+  const resume = row.querySelectorAll('[aria-label^="继续此分景："]');
   assert.equal(resume.length, 1);
   fireEvent.click(resume[0]!);
   await waitFor(() => assert.deepEqual(calls, ["7.tiff:resume", "7.xml:resume"]));
@@ -255,8 +255,8 @@ test("a paused parent shows its Burst child as paused and resumes only its own m
 test("a paused parent keeps a failed plus queued Burst pair resumable and never pausable", async () => {
   const calls: string[] = [];
   const row = renderBurstPair(burstPairTask("paused", "failed", "queued"), calls);
-  assert.equal(row.querySelectorAll('[aria-label^="暂停 "]').length, 0);
-  const resume = row.querySelectorAll('[aria-label^="继续 "]');
+  assert.equal(row.querySelectorAll('[aria-label^="暂停此分景："]').length, 0);
+  const resume = row.querySelectorAll('[aria-label^="继续此分景："]');
   assert.equal(resume.length, 1);
   assert.equal(row.querySelectorAll('[aria-label^="重试 "]').length, 1);
   fireEvent.click(resume[0]!);
@@ -266,8 +266,8 @@ test("a paused parent keeps a failed plus queued Burst pair resumable and never 
 test("a running parent keeps resume and retry for a failed plus paused Burst pair", async () => {
   const calls: string[] = [];
   const row = renderBurstPair(burstPairTask("running", "failed", "paused"), calls);
-  assert.equal(row.querySelectorAll('[aria-label^="暂停 "]').length, 0);
-  const resume = row.querySelectorAll('[aria-label^="继续 "]');
+  assert.equal(row.querySelectorAll('[aria-label^="暂停此分景："]').length, 0);
+  const resume = row.querySelectorAll('[aria-label^="继续此分景："]');
   assert.equal(resume.length, 1);
   assert.equal(row.querySelectorAll('[aria-label^="重试 "]').length, 1);
   fireEvent.click(resume[0]!);
@@ -277,8 +277,8 @@ test("a running parent keeps resume and retry for a failed plus paused Burst pai
 test("a running parent with a queued member offers pause and hides resume", async () => {
   const calls: string[] = [];
   const row = renderBurstPair(burstPairTask("running", "queued", "paused"), calls);
-  assert.equal(row.querySelectorAll('[aria-label^="暂停 "]').length, 1);
-  assert.equal(row.querySelectorAll('[aria-label^="继续 "]').length, 0);
+  assert.equal(row.querySelectorAll('[aria-label^="暂停此分景："]').length, 1);
+  assert.equal(row.querySelectorAll('[aria-label^="继续此分景："]').length, 0);
 });
 
 test("100%-transferred running item and task show verifying state instead of stuck downloading", async () => {

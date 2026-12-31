@@ -1275,9 +1275,9 @@ test("下载与任务中心增强：图标、倒序置顶、popover vs full page
       await settle();
 
       assert.ok(view.getByText("单景超时"));
-      fireEvent.click(view.getByRole("button", { name: "暂停 SCENE_A" }));
+      fireEvent.click(view.getByRole("button", { name: "暂停此分景：SCENE_A" }));
       await settle();
-      fireEvent.click(view.getByRole("button", { name: "继续 SCENE_B" }));
+      fireEvent.click(view.getByRole("button", { name: "继续此分景：SCENE_B" }));
       await settle();
       fireEvent.click(view.getByRole("button", { name: "重试 SCENE_C" }));
       await settle();

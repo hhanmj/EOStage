@@ -224,6 +224,11 @@ fn map_stac_catalog(cat: StacIndexCatalog) -> OpenScienceDatasetHit {
         total_size_bytes: None,
         files_loaded: false,
         files: Vec::new(),
+        portal_id: None,
+        footprint_geojson: None,
+        citation_text: None,
+        units: None,
+        overlap_ratio: None,
     }
 }
 

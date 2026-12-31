@@ -853,6 +853,11 @@ fn map_zenodo_record(record: ZenodoRecordPayload) -> OpenScienceDatasetHit {
         total_size_bytes,
         files_loaded: !files.is_empty(),
         files,
+        portal_id: None,
+        footprint_geojson: None,
+        citation_text: None,
+        units: None,
+        overlap_ratio: None,
     }
 }
 
@@ -894,6 +899,11 @@ fn map_figshare_search_item(item: FigshareSearchItem) -> OpenScienceDatasetHit {
         total_size_bytes: None,
         files_loaded: false,
         files: Vec::new(),
+        portal_id: None,
+        footprint_geojson: None,
+        citation_text: None,
+        units: None,
+        overlap_ratio: None,
     }
 }
 

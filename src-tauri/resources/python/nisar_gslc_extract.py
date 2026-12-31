@@ -14,9 +14,10 @@ import json
 import math
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
-from typing import Any, Optional, Tuple
+from typing import Any, BinaryIO, Optional, Tuple
 
 SPEED_OF_LIGHT_M_S = 299792458.0
 ALLOWED_FREQUENCIES = ("A", "B")
@@ -24,6 +25,14 @@ ALLOWED_COPOL = ("HH", "VV")
 DEFAULT_MAX_PIXELS = 64_000_000
 STRIP_ROWS = 512
 STRIP_MAX_PIXELS = 4_000_000
+DEFAULT_STREAM_STRIP_MAX_BYTES = 32 * 1024 * 1024
+MIN_STREAM_STRIP_MAX_BYTES = 64 * 1024
+MAX_STREAM_STRIP_MAX_BYTES = 64 * 1024 * 1024
+STREAM_MAGIC = b"EOGSLC01"
+FRAME_META_JSON = 0x01
+FRAME_STRIP_COMPLEX64 = 0x02
+FRAME_EOF_OK = 0x03
+FRAME_ERROR_JSON = 0xFF
 SPACING_UNIFORMITY_REL_TOL = 1e-4
 
 ERR_CRS_MISMATCH = "NISAR_GSLC_CRS_MISMATCH"
@@ -394,22 +403,98 @@ def compute_strip_rows(width: int) -> int:
     return max(1, min(STRIP_ROWS, STRIP_MAX_PIXELS // max(1, int(width))))
 
 
-def _extract_fill_value(dset: Any) -> Optional[Tuple[float, float]]:
+def compute_chunk_aligned_strip_rows(
+    width: int,
+    chunk_h: Optional[int],
+    multilook_y: int = 1,
+    max_strip_bytes: int = DEFAULT_STREAM_STRIP_MAX_BYTES,
+) -> int:
+    """Compute strip height aligned to native HDF5 chunk height and multilook_y.
+
+    Strictly caps each strip's complex64 payload (`rows * width * 8`) to
+    `<= max_strip_bytes` (default 32 MiB), falling back to at least 1 row only
+    if a single row alone exceeds `max_strip_bytes`.
+    """
+    w = max(1, int(width))
+    ml_y = max(1, int(multilook_y))
+    cap = max(MIN_STREAM_STRIP_MAX_BYTES, min(MAX_STREAM_STRIP_MAX_BYTES, int(max_strip_bytes)))
+    bytes_per_row = w * 8
+    max_rows = max(1, cap // bytes_per_row)
+
+    ch = int(chunk_h) if (chunk_h is not None and int(chunk_h) > 0) else 64
+    unit = math.lcm(ch, ml_y)
+    if unit <= max_rows:
+        return (max_rows // unit) * unit
+    if ml_y <= max_rows:
+        # Pick largest multilook_y multiple <= max_rows, preferring chunk_h alignment when possible.
+        if ch <= max_rows and (ch % ml_y == 0):
+            return (max_rows // ch) * ch
+        return (max_rows // ml_y) * ml_y
+    return max_rows
+
+
+def _write_stream_meta_frame(out: BinaryIO, meta: dict[str, Any]) -> None:
+    payload = json.dumps(meta, sort_keys=True).encode("utf-8")
+    out.write(STREAM_MAGIC)
+    out.write(struct.pack("<BI", FRAME_META_JSON, len(payload)))
+    out.write(payload)
+    out.flush()
+
+
+def _write_stream_strip_frame(
+    out: BinaryIO, rel_row_start: int, nrows: int, ncols: int, packed: Any
+) -> int:
+    mv = memoryview(packed).cast("B")
+    out.write(
+        struct.pack(
+            "<BIIII", FRAME_STRIP_COMPLEX64, rel_row_start, nrows, ncols, mv.nbytes
+        )
+    )
+    out.write(mv)
+    out.flush()
+    return mv.nbytes
+
+
+def _write_stream_eof_frame(out: BinaryIO, total_rows: int, total_bytes: int) -> None:
+    out.write(struct.pack("<BIQ", FRAME_EOF_OK, total_rows, total_bytes))
+    out.flush()
+
+
+def _write_stream_error_frame(out: BinaryIO, code: str, message: str) -> None:
+    payload = json.dumps(
+        {"ok": False, "error_code": code, "message": message}, sort_keys=True
+    ).encode("utf-8")
+    out.write(struct.pack("<BI", FRAME_ERROR_JSON, len(payload)))
+    out.write(payload)
+    out.flush()
+
+
+def _extract_fill_value(dset: Any, np_mod: Any = None) -> Optional[Tuple[float, float]]:
     if "_FillValue" not in dset.attrs:
         return None
     raw = dset.attrs["_FillValue"]
     try:
-        if hasattr(raw, "dtype") and raw.dtype.names and len(raw.dtype.names) == 2:
-            r_val = float(raw[raw.dtype.names[0]])
-            i_val = float(raw[raw.dtype.names[1]])
+        if np_mod is None:
+            import numpy as np_mod  # type: ignore
+        arr = np_mod.asarray(raw)
+        if arr.size == 0:
+            return None
+        dt = arr.dtype
+        if dt.names and len(dt.names) == 2:
+            elem = arr.reshape(-1)[0]
+            r_val = float(elem[dt.names[0]])
+            i_val = float(elem[dt.names[1]])
+        elif arr.size == 2 and not np_mod.issubdtype(dt, np_mod.complexfloating):
+            flat = arr.reshape(-1)
+            r_val = float(flat[0])
+            i_val = float(flat[1])
         else:
-            if hasattr(raw, "item"):
-                raw = raw.item()
-            if isinstance(raw, complex):
-                r_val, i_val = float(raw.real), float(raw.imag)
+            elem = arr.reshape(-1)[0].item()
+            if isinstance(elem, complex):
+                r_val, i_val = float(elem.real), float(elem.imag)
             else:
-                r_val, i_val = float(raw), 0.0
-    except (TypeError, ValueError):
+                r_val, i_val = float(elem), 0.0
+    except (TypeError, ValueError, IndexError):
         return None
     if math.isfinite(r_val) and math.isfinite(i_val) and (r_val != 0.0 or i_val != 0.0):
         return r_val, i_val
@@ -584,6 +669,12 @@ def run_nisar_gslc(
     output_dir: Optional[str] = None,
     aoi_wgs84: Optional[str] = None,
     max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
+    *,
+    allow_large: bool = False,
+    multilook_y: int = 1,
+    max_strip_bytes: int = DEFAULT_STREAM_STRIP_MAX_BYTES,
+    window: Optional[Tuple[int, int, int, int]] = None,
+    stream_out: Optional[BinaryIO] = None,
 ) -> dict[str, Any]:
     freq = frequency.strip().upper()
     if freq not in ALLOWED_FREQUENCIES:
@@ -600,6 +691,15 @@ def run_nisar_gslc(
     if max_pixels is not None and max_pixels <= 0:
         raise NisarGslcError(
             ERR_OOM_GUARD, "--max-pixels must be a positive integer."
+        )
+    if multilook_y <= 0:
+        raise NisarGslcError(
+            ERR_INVALID_AOI, "--multilook-y must be a positive integer."
+        )
+    if not (MIN_STREAM_STRIP_MAX_BYTES <= max_strip_bytes <= MAX_STREAM_STRIP_MAX_BYTES):
+        raise NisarGslcError(
+            ERR_INVALID_AOI,
+            f"--max-strip-bytes must be in [{MIN_STREAM_STRIP_MAX_BYTES}, {MAX_STREAM_STRIP_MAX_BYTES}].",
         )
 
     h5_path = _validate_input_path(input_path)
@@ -734,7 +834,18 @@ def run_nisar_gslc(
             )
 
         full_height, full_width = int(y_coords.size), int(x_coords.size)
-        if aoi_bbox is not None:
+        if window is not None:
+            r0_req, r1_req, c0_req, c1_req = window
+            if not (
+                0 <= r0_req < r1_req <= full_height
+                and 0 <= c0_req < c1_req <= full_width
+            ):
+                raise NisarGslcError(
+                    ERR_INVALID_AOI,
+                    f"Explicit pixel window [{r0_req}:{r1_req}, {c0_req}:{c1_req}] out of bounds ({full_height}, {full_width}).",
+                )
+            row_start, row_end, col_start, col_end = r0_req, r1_req, c0_req, c1_req
+        elif aoi_bbox is not None:
             min_x, min_y, max_x, max_y = wgs84_bbox_to_utm_bounds(aoi_bbox, epsg)
             col_start, col_end = _compute_axis_window(x_coords, dx, min_x, max_x, np)
             row_start, row_end = _compute_axis_window(y_coords, dy, min_y, max_y, np)
@@ -748,7 +859,8 @@ def run_nisar_gslc(
             raise NisarGslcError(
                 ERR_LOW_OVERLAP, "Computed GSLC slice window is empty."
             )
-        if max_pixels is not None and (width * height) > max_pixels:
+        enforce_pixel_cap = (mode != "stream-strips") and (not allow_large)
+        if enforce_pixel_cap and max_pixels is not None and (width * height) > max_pixels:
             raise NisarGslcError(
                 ERR_OOM_GUARD,
                 f"Requested slice {width}x{height} ({width * height} px) exceeds --max-pixels cap ({max_pixels}).",
@@ -759,6 +871,14 @@ def run_nisar_gslc(
         # Convert NISAR PixelIsPoint center coordinates to RasterPixelIsArea upper-left outer corner.
         origin_x = float(x_coords[col_start]) - 0.5 * dx
         origin_y = float(y_coords[row_start]) - 0.5 * dy
+        native_chunks = list(dset.chunks) if dset.chunks is not None else None
+        chunk_h = int(native_chunks[0]) if native_chunks and len(native_chunks) >= 1 else None
+        stream_strip_rows = compute_chunk_aligned_strip_rows(
+            width=width,
+            chunk_h=chunk_h,
+            multilook_y=multilook_y,
+            max_strip_bytes=max_strip_bytes,
+        )
 
         meta: dict[str, Any] = {
             "ok": True,
@@ -778,6 +898,8 @@ def run_nisar_gslc(
             "slice_row_end": row_end,
             "slice_col_start": col_start,
             "slice_col_end": col_end,
+            "chunk_shape": native_chunks,
+            "strip_rows": stream_strip_rows,
             "wavelength_m": wavelength_m,
             "center_frequency_hz": center_freq_hz,
             "pass_direction": pass_dir,
@@ -794,6 +916,40 @@ def run_nisar_gslc(
             "dtype": str(dset.dtype),
         }
 
+        if mode == "stream-strips":
+            out_buf = stream_out if stream_out is not None else sys.stdout.buffer
+            fill_value = _extract_fill_value(dset, np)
+            # Validate dtype before emitting binary magic so unsupported dtypes fail cleanly.
+            probe_slab = dset[row_start : row_start + 1, col_start : col_start + 1]
+            _ = _slab_to_complex64_le(probe_slab, np, fill_value=fill_value)
+
+            _write_stream_meta_frame(out_buf, meta)
+            total_bytes = 0
+            try:
+                for r0 in range(row_start, row_end, stream_strip_rows):
+                    r1 = min(r0 + stream_strip_rows, row_end)
+                    slab = dset[r0:r1, col_start:col_end]
+                    packed = _slab_to_complex64_le(slab, np, fill_value=fill_value)
+                    total_bytes += _write_stream_strip_frame(
+                        out_buf, r0 - row_start, r1 - r0, width, packed
+                    )
+                expected_bytes = width * height * 8
+                if total_bytes != expected_bytes:
+                    raise NisarGslcError(
+                        ERR_MISSING_DATASET,
+                        f"Streamed byte mismatch: sent {total_bytes}, expected {expected_bytes}.",
+                    )
+                _write_stream_eof_frame(out_buf, height, total_bytes)
+            except NisarGslcError as exc:
+                _write_stream_error_frame(out_buf, exc.code, exc.message)
+                raise
+            except Exception as exc:
+                _write_stream_error_frame(
+                    out_buf, ERR_MISSING_DATASET, f"Stream strip read error: {exc}"
+                )
+                raise
+            return meta
+
         if mode == "extract":
             assert out_dir_path is not None
             bin_target = out_dir_path / "complex_f32.bin"
@@ -801,7 +957,7 @@ def run_nisar_gslc(
             _assert_inside_output_dir(out_dir_path, bin_target)
             _assert_inside_output_dir(out_dir_path, meta_target)
 
-            fill_value = _extract_fill_value(dset)
+            fill_value = _extract_fill_value(dset, np)
             strip_rows = compute_strip_rows(width)
 
             tmp_bin: Optional[Path] = None
@@ -868,9 +1024,11 @@ def run_nisar_gslc(
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Read-only NISAR L2 GSLC HDF5 inspector and hyperslab extractor."
+        description="Read-only NISAR L2 GSLC HDF5 inspector, hyperslab extractor, and chunk-aligned strip streamer."
     )
-    parser.add_argument("--mode", required=True, choices=("inspect", "extract"))
+    parser.add_argument(
+        "--mode", required=True, choices=("inspect", "extract", "stream-strips")
+    )
     parser.add_argument("--input", required=True, help="Path to NISAR L2 GSLC .h5 file")
     parser.add_argument("--frequency", required=True, help="Frequency band: A or B")
     parser.add_argument("--polarization", required=True, help="Co-pol channel: HH or VV")
@@ -886,8 +1044,29 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--max-pixels",
         type=int,
         default=DEFAULT_MAX_PIXELS,
-        help="Maximum allowed pixel count (W * H) for OOM guard",
+        help="Maximum allowed pixel count (W * H) for non-streaming OOM guard",
     )
+    parser.add_argument(
+        "--allow-large",
+        action="store_true",
+        help="Allow inspecting full-frame granules exceeding --max-pixels for streaming mode",
+    )
+    parser.add_argument(
+        "--multilook-y",
+        type=int,
+        default=1,
+        help="Multilook azimuth/Y factor for chunk-aligned strip height in stream-strips mode",
+    )
+    parser.add_argument(
+        "--max-strip-bytes",
+        type=int,
+        default=DEFAULT_STREAM_STRIP_MAX_BYTES,
+        help="Maximum payload bytes per emitted complex64 strip (default 32 MiB)",
+    )
+    parser.add_argument("--row-start", type=int, default=None)
+    parser.add_argument("--row-end", type=int, default=None)
+    parser.add_argument("--col-start", type=int, default=None)
+    parser.add_argument("--col-end", type=int, default=None)
     return parser
 
 
@@ -927,6 +1106,20 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise NisarGslcError(
                 ERR_INVALID_AOI, "--output-dir is required when --mode extract is used."
             )
+        win_vals = (args.row_start, args.row_end, args.col_start, args.col_end)
+        window: Optional[Tuple[int, int, int, int]] = None
+        if any(v is not None for v in win_vals):
+            if any(v is None for v in win_vals):
+                raise NisarGslcError(
+                    ERR_INVALID_AOI,
+                    "--row-start, --row-end, --col-start, and --col-end must all be provided together.",
+                )
+            window = (
+                int(args.row_start),
+                int(args.row_end),
+                int(args.col_start),
+                int(args.col_end),
+            )
         result = run_nisar_gslc(
             mode=args.mode,
             input_path=args.input,
@@ -935,28 +1128,46 @@ def main(argv: Optional[list[str]] = None) -> int:
             output_dir=args.output_dir,
             aoi_wgs84=args.aoi_wgs84,
             max_pixels=args.max_pixels,
+            allow_large=bool(args.allow_large),
+            multilook_y=int(args.multilook_y),
+            max_strip_bytes=int(args.max_strip_bytes),
+            window=window,
         )
-        print(json.dumps(result, sort_keys=True))
+        if args.mode != "stream-strips":
+            print(json.dumps(result, sort_keys=True))
         return 0
     except NisarGslcError as exc:
-        print(
-            json.dumps(
-                {"ok": False, "error_code": exc.code, "message": exc.message},
-                sort_keys=True,
+        if args.mode != "stream-strips":
+            print(
+                json.dumps(
+                    {"ok": False, "error_code": exc.code, "message": exc.message},
+                    sort_keys=True,
+                )
             )
-        )
+        else:
+            sys.stderr.write(
+                json.dumps(
+                    {"ok": False, "error_code": exc.code, "message": exc.message},
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+            sys.stderr.flush()
         return 1
     except Exception as exc:
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "error_code": ERR_MISSING_DATASET,
-                    "message": f"Unexpected extractor failure: {exc}",
-                },
-                sort_keys=True,
-            )
+        err_json = json.dumps(
+            {
+                "ok": False,
+                "error_code": ERR_MISSING_DATASET,
+                "message": f"Unexpected extractor failure: {exc}",
+            },
+            sort_keys=True,
         )
+        if args.mode != "stream-strips":
+            print(err_json)
+        else:
+            sys.stderr.write(err_json + "\n")
+            sys.stderr.flush()
         return 1
 
 

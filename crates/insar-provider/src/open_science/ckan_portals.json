@@ -1,0 +1,36 @@
+{
+  "schema_version": "eostage.ckan_portals.v1",
+  "portals": [
+    {
+      "id": "data_gov_us",
+      "display_name": "Data.gov (United States)",
+      "region": "US",
+      "api_base_url": "https://catalog.data.gov/api/3/action",
+      "landing_base_url": "https://catalog.data.gov/dataset",
+      "spatial_param_mode": "ext_bbox",
+      "ckan_major_version": 2,
+      "trusted_download_hosts": [
+        "catalog.data.gov",
+        "data.gov",
+        "*.gov"
+      ],
+      "default_enabled": true
+    },
+    {
+      "id": "open_canada",
+      "display_name": "Open Government Portal (Canada)",
+      "region": "CA",
+      "api_base_url": "https://open.canada.ca/data/api/3/action",
+      "landing_base_url": "https://open.canada.ca/data/en/dataset",
+      "spatial_param_mode": "ext_bbox",
+      "ckan_major_version": 2,
+      "trusted_download_hosts": [
+        "open.canada.ca",
+        "canada.ca",
+        "*.gc.ca",
+        "*.canada.ca"
+      ],
+      "default_enabled": false
+    }
+  ]
+}

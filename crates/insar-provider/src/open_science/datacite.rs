@@ -257,6 +257,11 @@ pub(crate) fn map_datacite_item(item: DataCiteItem) -> OpenScienceDatasetHit {
         total_size_bytes: None,
         files_loaded: false,
         files: Vec::new(),
+        portal_id: None,
+        footprint_geojson: None,
+        citation_text: None,
+        units: None,
+        overlap_ratio: None,
     }
 }
 

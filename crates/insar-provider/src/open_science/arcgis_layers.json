@@ -1,0 +1,91 @@
+{
+  "schema_version": "eostage.arcgis_layers.v1",
+  "layers": [
+    {
+      "id": "ntad_bridges",
+      "portal_id": "bts_ntad",
+      "display_name": "NTAD National Bridge Inventory (NBI)",
+      "publisher": "U.S. Department of Transportation - BTS (bts.gov)",
+      "category": "linear_infrastructure",
+      "geometry_type": "Point",
+      "service_url": "https://services.arcgis.com/xOi1kZaI0eWDREZv/ArcGIS/rest/services/NTAD_National_Bridge_Inventory/FeatureServer/0",
+      "out_fields": [
+        "OBJECTID",
+        "STRUCTURE_NUMBER_008",
+        "FACILITY_CARRIED_007",
+        "YEAR_BUILT_027",
+        "BRIDGE_CONDITION",
+        "ADT_029"
+      ],
+      "default_max_record_count": 1000,
+      "default_style": {
+        "color": "#f59e0b",
+        "radius": 4.0
+      }
+    },
+    {
+      "id": "ntad_railways",
+      "portal_id": "bts_ntad",
+      "display_name": "NTAD North American Rail Network Lines",
+      "publisher": "U.S. Department of Transportation - BTS (bts.gov)",
+      "category": "linear_infrastructure",
+      "geometry_type": "LineString",
+      "service_url": "https://services.arcgis.com/xOi1kZaI0eWDREZv/ArcGIS/rest/services/NTAD_North_American_Rail_Network_Lines/FeatureServer/0",
+      "out_fields": [
+        "OBJECTID",
+        "FRAARCID",
+        "RROWNER1",
+        "NET",
+        "MILES"
+      ],
+      "default_max_record_count": 1000,
+      "default_style": {
+        "color": "#ef4444",
+        "width": 2.0
+      }
+    },
+    {
+      "id": "ntad_pipelines_ng",
+      "portal_id": "bts_ntad",
+      "display_name": "NTAD Natural Gas Pipelines",
+      "publisher": "U.S. Department of Transportation - BTS (bts.gov)",
+      "category": "linear_infrastructure",
+      "geometry_type": "LineString",
+      "service_url": "https://geo.dot.gov/server/rest/services/Hosted/Natural_Gas_Pipelines_US_EIA/FeatureServer/0",
+      "out_fields": [
+        "objectid",
+        "operator",
+        "typepipe",
+        "status",
+        "shape_leng"
+      ],
+      "default_max_record_count": 1000,
+      "default_style": {
+        "color": "#a855f7",
+        "width": 2.0
+      }
+    },
+    {
+      "id": "ntad_roads_nhs",
+      "portal_id": "bts_ntad",
+      "display_name": "NTAD National Highway System (NHS)",
+      "publisher": "U.S. Department of Transportation - BTS (bts.gov)",
+      "category": "linear_infrastructure",
+      "geometry_type": "LineString",
+      "service_url": "https://services.arcgis.com/xOi1kZaI0eWDREZv/ArcGIS/rest/services/NTAD_National_Highway_System/FeatureServer/0",
+      "out_fields": [
+        "OBJECTID",
+        "SIGN1",
+        "LNAME",
+        "NHS",
+        "FCLASS",
+        "MILES"
+      ],
+      "default_max_record_count": 1000,
+      "default_style": {
+        "color": "#38bdf8",
+        "width": 2.2
+      }
+    }
+  ]
+}

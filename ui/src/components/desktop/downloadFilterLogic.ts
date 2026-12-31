@@ -1183,6 +1183,173 @@ export function eligibleMemberIdsForAction(
   });
 }
 
+export type PartialPausedItemStatus = TaskLifecycleStatus | "active" | "skipped";
+
+export interface PartialPausedBadge {
+  count: number;
+  unit: "scenes" | "files";
+}
+
+export interface PartialPausedCountInput extends Omit<NisarTaskClassificationInput, "scene_items"> {
+  status: TaskLifecycleStatus;
+  items_count?: number;
+  items_unit?: "scenes" | "files";
+  completed_items_count?: number;
+  failed_items_count?: number;
+  paused_items_count?: number;
+  skipped_items_count?: number;
+  cancelled_items_count?: number;
+  scene_ids?: readonly string[] | null;
+  scene_items?: ReadonlyArray<TaskSceneItem | { status: PartialPausedItemStatus }> | null;
+}
+
+function isGroupableSceneItem(
+  item: TaskSceneItem | { status: PartialPausedItemStatus },
+): item is TaskSceneItem {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    ("scene_id" in item || "burst_group_key" in item || "is_burst_asset" in item)
+  );
+}
+
+/**
+ * Single source of truth for the partial-paused pill badge across
+ * DownloadTaskRow, TaskCard, and TaskDetailView.
+ *
+ * - Returns null when the task is not running/queued, has <= 1 logical item,
+ *   has 0 paused items, or has all remaining non-terminal items paused.
+ * - For Sentinel-1 SLC-BURST tasks (2 raw .tiff/.xml items per logical Burst):
+ *   * Single-scene Burst (`card_summary.burst_logical_count === 1` or grouped length <= 1)
+ *     always returns null even in a split-companion state.
+ *   * When full un-truncated items are loaded, groups via `groupBurstCompanionItems`
+ *     first and counts strictly against grouped logical Burst items.
+ *   * When unloaded/truncated, never infers logical Burst scene counts from aggregate
+ *     raw counts without companion membership; returns the honest bounded `"files"`
+ *     unit count using disjoint raw summary fields (`completed` excludes `skipped`).
+ * - For `items_unit === "files"` tasks (e.g. optical band subsets), returns `unit: "files"`.
+ */
+export function computePartialPausedBadge(
+  task: PartialPausedCountInput,
+  loadedRawItems?: ReadonlyArray<TaskSceneItem | { status: PartialPausedItemStatus }> | null,
+  options?: { isPageTruncated?: boolean; isBurstTask?: boolean },
+): PartialPausedBadge | null {
+  if (task.status !== "running" && task.status !== "queued") {
+    return null;
+  }
+
+  const isTruncated = options?.isPageTruncated === true;
+  const candidateItems =
+    loadedRawItems && loadedRawItems.length > 0
+      ? loadedRawItems
+      : task.scene_items && task.scene_items.length > 0
+        ? task.scene_items
+        : null;
+
+  const isBurst =
+    options?.isBurstTask ??
+    isSentinel1BurstTask(
+      task as NisarTaskClassificationInput,
+      candidateItems as readonly NisarHierarchyItemInput[] | null,
+    );
+
+  const rawTotalItems =
+    typeof task.items_count === "number" && Number.isFinite(task.items_count) && task.items_count > 0
+      ? Math.floor(task.items_count)
+      : candidateItems && candidateItems.length > 0
+        ? candidateItems.length
+        : task.scene_ids && task.scene_ids.length > 0
+          ? task.scene_ids.length
+          : 0;
+
+  const countFromStatusList = (
+    items: ReadonlyArray<{ status: PartialPausedItemStatus }>,
+  ): { paused: number; remaining: number } => {
+    let paused = 0;
+    let remaining = 0;
+    for (const item of items) {
+      if (item.status === "paused") {
+        paused += 1;
+        remaining += 1;
+      } else if (item.status === "running" || item.status === "active" || item.status === "queued") {
+        remaining += 1;
+      }
+    }
+    return { paused, remaining };
+  };
+
+  const countRawSummary = (): { paused: number; remaining: number } => {
+    const paused =
+      typeof task.paused_items_count === "number" && Number.isFinite(task.paused_items_count)
+        ? Math.max(0, Math.floor(task.paused_items_count))
+        : candidateItems
+          ? candidateItems.filter((item) => item.status === "paused").length
+          : 0;
+    const completed = Math.max(0, Math.floor(task.completed_items_count ?? 0));
+    const failed = Math.max(0, Math.floor(task.failed_items_count ?? 0));
+    const skipped = Math.max(0, Math.floor(task.skipped_items_count ?? 0));
+    const cancelled = Math.max(0, Math.floor(task.cancelled_items_count ?? 0));
+    const remaining = Math.max(0, rawTotalItems - completed - failed - skipped - cancelled);
+    return { paused, remaining };
+  };
+
+  const boundedBadge = (
+    paused: number,
+    remaining: number,
+    unit: "scenes" | "files",
+  ): PartialPausedBadge | null => {
+    if (paused <= 0 || remaining <= 0 || paused >= remaining) {
+      return null;
+    }
+    return { count: paused, unit };
+  };
+
+  if (isBurst) {
+    const logicalTotal = task.card_summary?.burst_logical_count;
+    if (typeof logicalTotal === "number" && Number.isFinite(logicalTotal) && logicalTotal <= 1) {
+      return null;
+    }
+
+    if (
+      candidateItems &&
+      !isTruncated &&
+      rawTotalItems > 0 &&
+      candidateItems.length >= rawTotalItems
+    ) {
+      const groupable = candidateItems.every(isGroupableSceneItem);
+      const logicalItems = groupable
+        ? groupBurstCompanionItems(candidateItems)
+        : candidateItems;
+      if (logicalItems.length <= 1) {
+        return null;
+      }
+      const { paused, remaining } = countFromStatusList(logicalItems);
+      return boundedBadge(paused, remaining, task.items_unit === "files" ? "files" : "scenes");
+    }
+
+    // Unloaded or truncated Burst task: never infer paired logical Burst counts
+    // from aggregate raw counts without companion membership. Store summary counts
+    // (`completed_items_count`, `skipped_items_count`, etc.) are disjoint raw totals.
+    if (rawTotalItems <= 1) {
+      return null;
+    }
+    const { paused: rawPaused, remaining: rawRemaining } = countRawSummary();
+    return boundedBadge(rawPaused, rawRemaining, "files");
+  }
+
+  if (rawTotalItems <= 1) {
+    return null;
+  }
+
+  const unit: "scenes" | "files" = task.items_unit === "files" ? "files" : "scenes";
+  if (candidateItems && !isTruncated && candidateItems.length >= rawTotalItems) {
+    const { paused, remaining } = countFromStatusList(candidateItems);
+    return boundedBadge(paused, remaining, unit);
+  }
+  const { paused, remaining } = countRawSummary();
+  return boundedBadge(paused, remaining, unit);
+}
+
 /**
  * Compute task-wide logical Burst display counts without truncating multi-page
  * tasks to page 0 (`MAX_UI_TASK_PAGE_SIZE = 100`).
