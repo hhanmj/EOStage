@@ -104,6 +104,59 @@ export interface WaybackPeriodSelection {
   label?: string;
 }
 
+export interface WaybackReleaseCaptureInfo {
+  release_id: number;
+  release_date: string;
+  capture_date: string | null;
+  capture_date_end?: string | null;
+  source_desc?: string | null;
+  resolution_m?: number | null;
+  accuracy_m?: number | null;
+}
+
+export interface AnnotatedWaybackReleaseCaptureInfo extends WaybackReleaseCaptureInfo {
+  has_local_change: boolean;
+}
+
+/**
+ * Compare Esri Wayback release dates against local imagery capture metadata at
+ * the AOI centroid, marking releases where the underlying local capture date,
+ * sensor description, or resolution actually changed from the chronologically
+ * preceding inspected release.
+ */
+export function annotateWaybackReleaseChanges(
+  entries: readonly WaybackReleaseCaptureInfo[],
+): AnnotatedWaybackReleaseCaptureInfo[] {
+  if (entries.length === 0) return [];
+  const chronological = [...entries].sort((a, b) => {
+    const dateCmp = String(a.release_date || "").localeCompare(String(b.release_date || ""));
+    if (dateCmp !== 0) return dateCmp;
+    return a.release_id - b.release_id;
+  });
+  let prevSig: string | null = null;
+  const changedByReleaseId = new Map<number, boolean>();
+  for (const item of chronological) {
+    const capDate = (item.capture_date || "").trim();
+    const capEnd = (item.capture_date_end || "").trim();
+    const desc = (item.source_desc || "").trim();
+    const res =
+      typeof item.resolution_m === "number" && Number.isFinite(item.resolution_m)
+        ? item.resolution_m.toFixed(3)
+        : "";
+    const sig = `${capDate}|${capEnd}|${desc}|${res}`;
+    const hasMetadata = Boolean(capDate || capEnd || desc || res);
+    const changed = hasMetadata ? prevSig === null || sig !== prevSig : false;
+    if (hasMetadata) {
+      prevSig = sig;
+    }
+    changedByReleaseId.set(item.release_id, changed);
+  }
+  return entries.map((item) => ({
+    ...item,
+    has_local_change: changedByReleaseId.get(item.release_id) ?? false,
+  }));
+}
+
 export function isValidWaybackVersionId(raw: unknown): raw is string {
   const s = String(raw ?? "").trim();
   return /^\d{1,16}$/.test(s);

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   WAYBACK_TILE_ORIGIN,
+  annotateWaybackReleaseChanges,
   formatWaybackSubfolderName,
   isValidWaybackSourceKey,
   isValidWaybackVersionId,
@@ -64,4 +65,34 @@ test("scaleWaybackEstimateForPeriods multiplies tile and byte totals cleanly", (
   assert.equal(scaled.totalTiles, est.totalTiles * 4);
   assert.equal(scaled.totalNetworkDownloadBytes, est.totalNetworkDownloadBytes * 4);
   assert.equal(scaled.totalEstimatedOutputBytes, est.totalEstimatedOutputBytes * 4);
+});
+
+test("annotateWaybackReleaseChanges highlights releases where local imagery capture changed", () => {
+  const annotated = annotateWaybackReleaseChanges([
+    {
+      release_id: 300,
+      release_date: "2026-06-01",
+      capture_date: "2025-11-10",
+      source_desc: "Maxar Vivid",
+      resolution_m: 0.3,
+    },
+    {
+      release_id: 200,
+      release_date: "2025-12-01",
+      capture_date: "2025-11-10",
+      source_desc: "Maxar Vivid",
+      resolution_m: 0.3,
+    },
+    {
+      release_id: 100,
+      release_date: "2024-03-01",
+      capture_date: "2023-08-14",
+      source_desc: "Airbus SPOT",
+      resolution_m: 0.5,
+    },
+  ]);
+  const byId = new Map(annotated.map((item) => [item.release_id, item]));
+  assert.equal(byId.get(100)?.has_local_change, true, "earliest capture marks initial baseline change");
+  assert.equal(byId.get(200)?.has_local_change, true, "new capture date 2025-11-10 marks change");
+  assert.equal(byId.get(300)?.has_local_change, false, "identical capture metadata is unchanged");
 });

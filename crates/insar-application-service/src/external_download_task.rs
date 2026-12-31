@@ -284,6 +284,20 @@ pub enum ExternalDownloadTaskControlState {
 /// an external background direct-download task (`external_background_download = true`).
 pub type ExternalDownloadRearmHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Immediate control signal dispatched to registered external download workers
+/// (e.g., async XYZ tile engine) when Download Center issues Pause / Resume /
+/// Cancel / Delete so workers react in <500 ms without polling SQLite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalDownloadControlSignal {
+    Pause,
+    Resume,
+    Cancel,
+    Delete,
+}
+
+pub type ExternalDownloadControlHook =
+    std::sync::Arc<dyn Fn(&str, ExternalDownloadControlSignal) + Send + Sync>;
+
 /// Frozen item payload restored from SQLite when resuming or retrying an
 /// external background direct-download task.
 #[derive(Clone, Debug)]
@@ -904,10 +918,23 @@ impl ApplicationService {
                 bytes_written,
                 elapsed_millis,
             )?;
-            if recorded.is_none() {
+            if recorded.is_some() {
+                // After DB acceptance, remove any temporary EOStage raw-folder
+                // ownership marker so the user's finished tile folder stays clean.
+                cleanup_raw_folder_meta_marker_after_accept(saved_file_path);
+            } else {
                 // Cancellation won the atomic finalization race. Never leave
-                // a completed-looking file behind for a cancelled task.
-                if let Err(err) = std::fs::remove_file(saved_file_path) {
+                // a completed-looking file behind, and NEVER blindly remove a
+                // non-owned directory containing foreign user files.
+                let is_dir_nosymlink = std::fs::symlink_metadata(saved_file_path)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false);
+                let cleanup_res = if is_dir_nosymlink {
+                    cleanup_cancelled_directory_safely(saved_file_path)
+                } else {
+                    std::fs::remove_file(saved_file_path)
+                };
+                if let Err(err) = cleanup_res {
                     if err.kind() != std::io::ErrorKind::NotFound {
                         return Err(ApplicationServiceError::InvalidRequest {
                             reason: format!("cancelled subset cleanup failed: {err}"),
@@ -1085,11 +1112,71 @@ impl ApplicationService {
         )
     }
 
-    /// Install (or replace) the host callback that re-arms an external background
-    /// direct-download task when the user clicks Resume or Retry in Download Center.
+    /// Install (or replace) the default fallback host callback that re-arms an
+    /// external background direct-download task when no provider-specific hook
+    /// is registered for that task's provider_id.
     pub fn set_external_download_rearm_hook(&self, hook: ExternalDownloadRearmHook) {
         if let Ok(mut guard) = self.external_download_rearm_hook.lock() {
             *guard = Some(hook);
+        }
+    }
+
+    /// Register an exclusive provider-routed re-arm hook for a specific
+    /// `provider_id` (for example `"open_geodata.xyz_tiles"`). Tasks matching
+    /// this provider dispatch exclusively to this hook and never invoke the
+    /// default fallback hook.
+    pub fn register_external_download_rearm_hook_for_provider(
+        &self,
+        provider_id: impl Into<String>,
+        hook: ExternalDownloadRearmHook,
+    ) {
+        if let Ok(mut guard) = self.external_download_rearm_hooks_by_provider.lock() {
+            guard.insert(provider_id.into(), hook);
+        }
+    }
+
+    /// Chain an additional host callback onto the default fallback external
+    /// download re-arm hook.
+    pub fn add_external_download_rearm_hook(&self, hook: ExternalDownloadRearmHook) {
+        if let Ok(mut guard) = self.external_download_rearm_hook.lock() {
+            let prev = guard.take();
+            *guard = Some(std::sync::Arc::new(move |task_id: &str| {
+                if let Some(ref existing) = prev {
+                    existing(task_id);
+                }
+                hook(task_id);
+            }));
+        }
+    }
+
+    /// Install (or chain) a host callback that receives immediate Pause /
+    /// Resume / Cancel / Delete control signals for external background tasks.
+    pub fn set_external_download_control_hook(&self, hook: ExternalDownloadControlHook) {
+        if let Ok(mut guard) = self.external_download_control_hook.lock() {
+            let prev = guard.take();
+            *guard = Some(std::sync::Arc::new(
+                move |task_id: &str, signal: ExternalDownloadControlSignal| {
+                    if let Some(ref existing) = prev {
+                        existing(task_id, signal);
+                    }
+                    hook(task_id, signal);
+                },
+            ));
+        }
+    }
+
+    pub(crate) fn notify_external_download_control(
+        &self,
+        task_id: &str,
+        signal: ExternalDownloadControlSignal,
+    ) {
+        let hook = self
+            .external_download_control_hook
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(hook) = hook {
+            hook(task_id, signal);
         }
     }
 
@@ -1183,16 +1270,90 @@ impl ApplicationService {
         })
     }
 
+    /// Load the frozen output root and item payloads of any persisted external
+    /// background task regardless of lifecycle status (including Paused,
+    /// Failed, or Cancelled) so offline Cancel/Delete handlers can clean up
+    /// verified sidecar files cleanly.
+    pub fn load_external_background_task_output_spec(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<ExternalBackgroundResumePlan>, ApplicationServiceError> {
+        self.startup()?;
+        self.with_business_runtime(|runtime| {
+            let store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let Some(task) = store.load_task_record(task_id)? else {
+                return Ok(None);
+            };
+            if task.snapshot.provider_id == "open_geodata.nisar_hdf5_subset" {
+                return Ok(None);
+            }
+            let is_external_bg = task.snapshot.candidates.iter().any(|candidate| {
+                candidate
+                    .metadata
+                    .get("external_background_download")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            });
+            if !is_external_bg {
+                return Ok(None);
+            }
+            let dataset = task
+                .snapshot
+                .provider_id
+                .strip_prefix("open_geodata.")
+                .unwrap_or("open_geodata")
+                .to_owned();
+            let items = task
+                .snapshot
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    let estimated_bytes = candidate
+                        .metadata
+                        .get("size_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .max(1);
+                    ExternalBackgroundResumeItem {
+                        item_id: candidate.item_id.clone(),
+                        display_name: candidate.display_name.clone(),
+                        estimated_bytes,
+                        payload: candidate.payload.clone(),
+                    }
+                })
+                .collect();
+            Ok(Some(ExternalBackgroundResumePlan {
+                task_id: task.snapshot.task_id,
+                dataset,
+                output_root: task.snapshot.output_root,
+                items,
+            }))
+        })
+    }
+
     pub(crate) fn maybe_rearm_external_download(&self, task_id: &str) {
-        let hook = self
+        let Ok(Some(plan)) = self.load_external_background_resume_plan(task_id) else {
+            return;
+        };
+        let provider_id = format!("open_geodata.{}", plan.dataset);
+        let provider_hook = self
+            .external_download_rearm_hooks_by_provider
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&provider_id).cloned());
+        if let Some(hook) = provider_hook {
+            hook(task_id);
+            return;
+        }
+        let fallback_hook = self
             .external_download_rearm_hook
             .lock()
             .ok()
             .and_then(|guard| guard.clone());
-        let Some(hook) = hook else {
-            return;
-        };
-        if let Ok(Some(_)) = self.load_external_background_resume_plan(task_id) {
+        if let Some(hook) = fallback_hook {
             hook(task_id);
         }
     }
@@ -1730,6 +1891,75 @@ pub(crate) fn cleanup_deleted_task_temporary_workspaces(record: &insar_store::St
         .join(".insar-nisar-range")
         .join(&record.snapshot.task_id);
     let _ = insar_download::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&v1_ws_root);
+}
+
+const RAW_FOLDER_META_FILENAME: &str = ".eostage_raw_tile_meta.json";
+
+fn is_eostage_owned_raw_folder(dir: &Path) -> bool {
+    let meta_path = dir.join(RAW_FOLDER_META_FILENAME);
+    let is_regular_file = std::fs::symlink_metadata(&meta_path)
+        .map(|m| m.is_file() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_regular_file {
+        return false;
+    }
+    std::fs::read(&meta_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|val| val.get("owned_by_eostage").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn cleanup_raw_folder_meta_marker_after_accept(path: &Path) {
+    let is_dir_nosymlink = std::fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_dir_nosymlink && is_eostage_owned_raw_folder(path) {
+        let _ = std::fs::remove_file(path.join(RAW_FOLDER_META_FILENAME));
+    }
+}
+
+fn cleanup_cancelled_directory_safely(dir: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    if is_eostage_owned_raw_folder(dir) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.chars().all(|c| c.is_ascii_digit())
+                    && name_str.parse::<u32>().is_ok_and(|z| z <= 26)
+                {
+                    let child = entry.path();
+                    if std::fs::symlink_metadata(&child)
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false)
+                    {
+                        let _ = std::fs::remove_dir_all(&child);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(dir.join(RAW_FOLDER_META_FILENAME));
+    }
+    let is_empty = std::fs::read_dir(dir)
+        .map(|mut it| it.next().is_none())
+        .unwrap_or(false);
+    if is_empty {
+        match std::fs::remove_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -61,9 +61,10 @@ import { cn } from "@/lib/utils";
 import { notifyMapResizeSettled } from "@/lib/deferredMapResize";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { useI18n } from "@/i18n";
-import type {
-  RequiredRuntimeComponentId,
-  RuntimeComponentPromptReason,
+import {
+  detectMissingComponentsFromError,
+  type RequiredRuntimeComponentId,
+  type RuntimeComponentPromptReason,
 } from "@/lib/runtimeComponentRequirement";
 import type { SceneRow, Bbox } from "@/lib/bridge";
 import type { LocalPmTilesInfo } from "@/lib/desktopShellBridge";
@@ -2501,34 +2502,50 @@ export function ManualWorkbench({
         )}
 
         {/* B3(a): 任务创建反馈就地内联通知条 */}
-        {taskOutcomeNotice && (
-          <div
-            className={cn(
-              "shrink-0 flex items-center justify-between px-4 py-2 text-xs border-b border-sp-line",
-              taskOutcomeNotice.tone === "danger"
-                ? "bg-sp-danger-bg text-sp-danger-text"
-                : "bg-sp-surface-muted text-sp-text-secondary"
-            )}
-          >
-            <div className="flex items-center gap-1.5 min-w-0">
-              {taskOutcomeNotice.tone === "danger" ? (
-                <AlertTriangle className="w-3.5 h-3.5 text-sp-status-danger shrink-0" />
-              ) : (
-                <Info className="w-3.5 h-3.5 text-sp-text-secondary shrink-0" />
+        {taskOutcomeNotice && (() => {
+          const missingRuntimeComponents =
+            taskOutcomeNotice.tone === "danger" && onRequireRuntimeComponents
+              ? detectMissingComponentsFromError(taskOutcomeNotice.text)
+              : [];
+          return (
+            <div
+              className={cn(
+                "shrink-0 flex items-center justify-between px-4 py-2 text-xs border-b border-sp-line",
+                taskOutcomeNotice.tone === "danger"
+                  ? "bg-sp-danger-bg text-sp-danger-text"
+                  : "bg-sp-surface-muted text-sp-text-secondary"
               )}
-              <span className="min-w-0 break-words">{taskOutcomeNotice.text}</span>
-            </div>
-            <button
-              type="button"
-              onClick={onDismissTaskOutcomeNotice}
-              aria-label={t("mapWorkbench.results.close")}
-              title={t("mapWorkbench.results.close")}
-              className="w-5 h-5 flex items-center justify-center rounded-sp-sm hover:opacity-75 transition-opacity cursor-pointer shrink-0 ml-2"
             >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                {taskOutcomeNotice.tone === "danger" ? (
+                  <AlertTriangle className="w-3.5 h-3.5 text-sp-status-danger shrink-0" />
+                ) : (
+                  <Info className="w-3.5 h-3.5 text-sp-text-secondary shrink-0" />
+                )}
+                <span className="min-w-0 break-words">{taskOutcomeNotice.text}</span>
+                {missingRuntimeComponents.length > 0 && onRequireRuntimeComponents && (
+                  <button
+                    type="button"
+                    data-testid="task-outcome-install-runtime-btn"
+                    onClick={() => onRequireRuntimeComponents(missingRuntimeComponents, "failed_task")}
+                    className="shrink-0 font-semibold text-sp-accent underline hover:opacity-80 cursor-pointer ml-1"
+                  >
+                    {t("shell.runtimeComponentPrompt.installBtn")}
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={onDismissTaskOutcomeNotice}
+                aria-label={t("mapWorkbench.results.close")}
+                title={t("mapWorkbench.results.close")}
+                className="w-5 h-5 flex items-center justify-center rounded-sp-sm hover:opacity-75 transition-opacity cursor-pointer shrink-0 ml-2"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          );
+        })()}
 
         {/* 检索状态横幅 */}
         {isSearching && (

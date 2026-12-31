@@ -1,5 +1,6 @@
 import { isOrbitTaskRecord } from "../../shell/api/orbitTask.ts";
 import { t } from "../../i18n/index.ts";
+import { humanXyzSourceLabel, inferHumanXyzProviderFromTitle } from "../../lib/xyzTileSubmitPlanner.ts";
 import { classifyTaskDomain } from "./taskTaxonomy.ts";
 import type {
   TaskCardSummaryStitchOutcome,
@@ -1402,6 +1403,7 @@ const CANONICAL_TASK_DISPLAY_NAME_MAP: Record<string, string> = {
   NISAR_ASF_CMR: "NISAR",
   get GEE_CATALOG() { return t("downloads.datasetNames.GEE_CATALOG"); },
   get XYZ_SATELLITE_TILES() { return t("downloads.datasetNames.XYZ_SATELLITE_TILES"); },
+  get XYZ_TILES() { return t("downloads.datasetNames.XYZ_SATELLITE_TILES"); },
   get "OPTICAL.LANDSAT.C2.L2"() { return t("downloads.datasetNames.OPTICAL_LANDSAT_C2_L2"); },
   get "OPTICAL.SENTINEL-2.L2A"() { return t("downloads.datasetNames.OPTICAL_SENTINEL_2_L2A"); },
   get "OPTICAL.SENTINEL-2.L1C"() { return t("downloads.datasetNames.OPTICAL_SENTINEL_2_L1C"); },
@@ -1501,6 +1503,22 @@ export function normalizeTaskDisplayName(
   }
   const rawName = stripLegacyProductCountSuffix((task?.name || "").trim());
   const fallbackDs = (task?.dataset || "").trim();
+  const isXyzTileTask =
+    fallbackDs.toLowerCase() === "xyz_tiles" ||
+    (task?.source_provider_id || "").trim().toLowerCase() === "open_geodata.xyz_tiles";
+  if (isXyzTileTask) {
+    if (rawName && rawName.toLowerCase() !== "xyz_tiles" && !isInternalDatasetId(rawName)) {
+      return rawName;
+    }
+    const sceneTitle = (
+      (task as { card_summary?: { single_scene_name?: string | null } | null } | null | undefined)
+        ?.card_summary?.single_scene_name || ""
+    ).trim();
+    if (sceneTitle && !isInternalDatasetId(sceneTitle)) {
+      return sceneTitle;
+    }
+    return t("downloads.datasetNames.XYZ_SATELLITE_TILES");
+  }
   const mappedFallback = CANONICAL_TASK_DISPLAY_NAME_MAP[fallbackDs.toUpperCase()];
   if (!rawName || (task?.category === "dem_convert" && rawName === "SAR 影像")) {
     return mappedFallback || fallbackDs || (task?.category === "dem_convert" ? t("downloads.row.demElevation") : t("downloads.row.unnamedTask"));
@@ -1528,6 +1546,20 @@ export function normalizeTaskProviderLabel(
   }
   const raw = (provider || "").trim();
   if (!raw) return "";
+  if (/^XYZ Tiles \(/i.test(raw) || raw.toLowerCase() === "open_geodata.xyz_tiles") {
+    if (raw.toLowerCase() === "open_geodata.xyz_tiles") {
+      const sceneTitle = (
+        (task as { card_summary?: { single_scene_name?: string | null } | null } | null | undefined)
+          ?.card_summary?.single_scene_name || ""
+      ).trim();
+      return (
+        inferHumanXyzProviderFromTitle(sceneTitle) ??
+        inferHumanXyzProviderFromTitle(task?.name) ??
+        "XYZ Tiles"
+      );
+    }
+    return humanXyzSourceLabel(raw);
+  }
   const mapped = CANONICAL_PROVIDER_LABEL_MAP[raw] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toUpperCase()] ?? CANONICAL_PROVIDER_LABEL_MAP[raw.toLowerCase()];
   if (mapped) return mapped;
   if (isInternalDatasetId(raw)) return "";

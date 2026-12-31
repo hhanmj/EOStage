@@ -1,0 +1,404 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import React from "react";
+import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
+import { act, waitFor } from "@testing-library/react";
+import type { ApplicationTask } from "../../shell/api/types.ts";
+import { TaskCard, TaskDetailView } from "./DesktopDownloadDrawer.tsx";
+import { DownloadTaskRow } from "./DownloadTaskRow.tsx";
+import { createTauriDesktopShellBridge } from "../../lib/desktopShellBridgeTauri.ts";
+import {
+  ingestXyzTileProgress,
+  resetXyzTileProgressStore,
+} from "../../lib/xyzTileProgressStore.ts";
+
+function makeXyzTask(overrides: Partial<ApplicationTask> = {}): ApplicationTask {
+  return {
+    task_id: "geodata-xyz_tiles-wuhan-001",
+    revision: 2,
+    name: "Esri Wayback 2026-10-29 · Z18",
+    category: "scene_download",
+    status: "running",
+    provider: "XYZ Tiles (wayback_43291)",
+    dataset: "xyz_tiles",
+    done_bytes: 0,
+    total_bytes: 0,
+    speed_formatted: null,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "/tmp/eostage-tiles-out",
+    created_at: "2026-12-27T10:00:00Z",
+    updated_at: "2026-12-27T10:01:00Z",
+    ...overrides,
+  } as ApplicationTask;
+}
+
+test.afterEach(() => {
+  cleanup();
+  resetXyzTileProgressStore();
+});
+
+test("TaskCard renders live 2 Hz XYZ tile counter, human provider label, speed, ETA, packaging phase, and pause/cancel controls", async () => {
+  const paused: string[] = [];
+  const cancelled: string[] = [];
+  const task = makeXyzTask();
+  const view = render(
+    <TaskCard
+      task={task}
+      onPause={() => {
+        paused.push(task.task_id);
+      }}
+      onCancel={() => {
+        cancelled.push(task.task_id);
+      }}
+    />,
+  );
+
+  // Provider label normalizes raw `XYZ Tiles (wayback_43291)` to `Esri Wayback`
+  assert.ok(view.container.textContent?.includes("Esri Wayback"), "provider header must show human-readable Esri Wayback");
+  assert.ok(!view.container.textContent?.includes("wayback_43291"), "raw snake_case source key must not leak into card header");
+
+  // Stream live downloading telemetry
+  act(() => {
+    ingestXyzTileProgress({
+      task_id: task.task_id,
+      completed_tiles: 12000,
+      skipped_tiles: 450,
+      total_tiles: 500585,
+      failed_tiles: 2,
+      bytes_downloaded: 298 * 1024 * 1024,
+      speed_bps: 12.8 * 1024 * 1024,
+      eta_seconds: 840,
+      phase: "downloading",
+      message: null,
+    });
+  });
+
+  await waitFor(() => {
+    const progressEl = view.getByTestId("task-card-tile-progress");
+    assert.ok(progressEl.textContent?.includes("12,450"));
+    assert.ok(progressEl.textContent?.includes("500,585"));
+    assert.ok(progressEl.textContent?.includes("2.5%"));
+  });
+  assert.ok(view.container.textContent?.includes("12.8 MB/s"));
+  assert.ok(view.getByTestId("task-card-eta").textContent?.includes("14"));
+  assert.ok(view.container.textContent?.includes("失败 2"));
+
+  // Pause and Cancel controls stay wired and clickable
+  fireEvent.click(view.getByRole("button", { name: /暂停/ }));
+  fireEvent.click(view.getByRole("button", { name: /取消/ }));
+  assert.deepEqual(paused, [task.task_id]);
+  assert.deepEqual(cancelled, [task.task_id]);
+
+  // Packaging phase switches to packaging message and indeterminate bar
+  act(() => {
+    ingestXyzTileProgress({
+      task_id: task.task_id,
+      completed_tiles: 500585,
+      skipped_tiles: 0,
+      total_tiles: 500585,
+      failed_tiles: 0,
+      bytes_downloaded: 14 * 1024 * 1024 * 1024,
+      speed_bps: 0,
+      eta_seconds: null,
+      phase: "packaging",
+      message: null,
+    });
+  });
+  await waitFor(() => {
+    assert.ok(view.container.textContent?.includes("正在打包封装"));
+    assert.ok(view.container.querySelector(".progress-indeterminate-bar"));
+  });
+
+  // Authoritative SQLite paused status forces 0 B/s and hides ETA
+  view.rerender(<TaskCard task={makeXyzTask({ status: "paused" })} />);
+  await waitFor(() => {
+    assert.ok(view.container.textContent?.includes("0 B/s"));
+    assert.equal(view.queryByTestId("task-card-eta"), null);
+  });
+});
+
+test("DownloadTaskRow renders live 2 Hz tile telemetry without redundant single-scene-name row and Tauri bridge wires application.xyzTilesSubmitTask", async () => {
+  const invoked: Array<{ cmd: string; args: unknown }> = [];
+  const bridge = createTauriDesktopShellBridge(
+    {
+      invoke: async (cmd: string, args?: unknown) => {
+        invoked.push({ cmd, args });
+        return {
+          task_id: "geodata-xyz_tiles-bridge-1",
+          revision: 1,
+          status: "queued",
+          total_tiles: 100,
+          output_path: "/tmp/out/test.pmtiles",
+          export_format: "pmtiles",
+          resume_fingerprint: "abc",
+        };
+      },
+    } as never,
+    "tauri://localhost",
+  );
+  assert.equal(
+    typeof bridge.application.xyzTilesSubmitTask,
+    "function",
+    "bridge.application.xyzTilesSubmitTask must be wired directly on application",
+  );
+  const spec = {
+    source_key: "wayback_43291",
+    wayback_release: "43291",
+    bbox: [114.1, 30.4, 114.2, 30.5] as [number, number, number, number],
+    zoom_levels: [15],
+    export_format: "pmtiles" as const,
+    output_dir: "/tmp/out",
+  };
+  await bridge.application.xyzTilesSubmitTask!(spec);
+  assert.equal(invoked[0]?.cmd, "application_xyz_tiles_submit_task");
+  const submitArgs = invoked[0]?.args as Record<string, unknown>;
+  assert.ok(submitArgs.spec && submitArgs.request, "submit IPC must pass dual spec/request keys");
+
+  const paused: string[] = [];
+  const task = makeXyzTask({
+    name: "xyz_tiles",
+    dataset: "xyz_tiles",
+    provider: "open_geodata.xyz_tiles",
+    source_provider_id: "open_geodata.xyz_tiles",
+    card_summary: { single_scene_name: "Esri Wayback 2026-10-29 · Z18" } as never,
+  });
+  const view = render(
+    <DownloadTaskRow
+      task={task}
+      onPause={() => {
+        paused.push(task.task_id);
+      }}
+    />,
+  );
+
+  act(() => {
+    ingestXyzTileProgress({
+      task_id: task.task_id,
+      completed_tiles: 300,
+      skipped_tiles: 50,
+      total_tiles: 1000,
+      failed_tiles: 0,
+      bytes_downloaded: 8 * 1024 * 1024,
+      speed_bps: 4.2 * 1024 * 1024,
+      eta_seconds: 45,
+      phase: "downloading",
+      message: null,
+    });
+  });
+
+  await waitFor(() => {
+    const summary = view.getByTestId("task-summary-line").textContent || "";
+    assert.ok(view.container.textContent?.includes("Esri Wayback 2026-10-29 · Z18"));
+    assert.ok(summary.includes("Esri Wayback ·"), `expected inferred Esri Wayback provider in summary, got: ${summary}`);
+    assert.equal(view.container.textContent?.includes("xyz_tiles"), false, "raw xyz_tiles must never leak onto DownloadTaskRow");
+    assert.ok(summary.includes("350 / 1,000 瓦片 (35.0%)"), `expected tile progress in summary, got: ${summary}`);
+    assert.ok(summary.includes("4.2 MB/s"));
+    assert.ok(summary.includes("约 45 秒"));
+  });
+  assert.equal(
+    view.queryByTestId("single-scene-name"),
+    null,
+    "XYZ tile DownloadTaskRow must suppress redundant single-scene-name line",
+  );
+  fireEvent.click(view.getByRole("button", { name: /暂停/ }));
+  assert.deepEqual(paused, [task.task_id]);
+});
+
+test("TaskCard and DownloadTaskRow render extended XYZ phases, cached/repaired counters, and 1-click Repair Missing Tiles action", async () => {
+  const invoked: Array<{ cmd: string; args: unknown }> = [];
+  const bridge = createTauriDesktopShellBridge(
+    {
+      invoke: async (cmd: string, args?: unknown) => {
+        invoked.push({ cmd, args });
+        if (cmd === "application_wayback_inspect_point_dates") {
+          return [
+            {
+              release_id: 43291,
+              release_date: "2026-10-29",
+              capture_date: "2026-08-15",
+              source_desc: "Maxar Vivid",
+              resolution_m: 0.3,
+            },
+          ];
+        }
+        return {
+          task_id: "geodata-xyz_tiles-repair-001",
+          revision: 3,
+          status: "running",
+          total_tiles: 500,
+          output_path: "/tmp/out/test.tif",
+          export_format: "gtiff",
+          resume_fingerprint: "xyz",
+        };
+      },
+    } as never,
+    "tauri://localhost",
+  );
+
+  await bridge.application.xyzTilesRepairMissing!({
+    task_id: "geodata-xyz_tiles-repair-001",
+    allow_missing_fallback: false,
+  });
+  assert.equal(invoked[0]?.cmd, "application_xyz_tiles_repair_missing");
+  const repairArgs = invoked[0]?.args as Record<string, unknown>;
+  assert.equal(repairArgs.taskId, "geodata-xyz_tiles-repair-001");
+  assert.equal(repairArgs.task_id, "geodata-xyz_tiles-repair-001");
+  assert.equal(repairArgs.allowMissingFallback, false);
+  assert.equal(repairArgs.allow_missing_fallback, false);
+
+  const pointDates = await bridge.application.waybackInspectPointDates!({
+    lon: 114.3,
+    lat: 30.5,
+    zoom: 16,
+    release_ids: [43291],
+  });
+  assert.equal(invoked[1]?.cmd, "application_wayback_inspect_point_dates");
+  const pointArgs = invoked[1]?.args as Record<string, unknown>;
+  assert.deepEqual(pointArgs.releaseIds, [43291]);
+  assert.deepEqual(pointArgs.release_ids, [43291]);
+  assert.equal(pointDates.length, 1);
+  assert.equal(pointDates[0]?.capture_date, "2026-08-15");
+
+  const repairedIds: string[] = [];
+  const task = makeXyzTask({
+    task_id: "geodata-xyz_tiles-repair-001",
+    status: "running",
+  });
+  const view = render(
+    <TaskCard
+      task={task}
+      onRepairMissingTiles={() => {
+        repairedIds.push(task.task_id);
+      }}
+    />,
+  );
+
+  act(() => {
+    ingestXyzTileProgress({
+      task_id: task.task_id,
+      completed_tiles: 490,
+      skipped_tiles: 0,
+      total_tiles: 500,
+      failed_tiles: 10,
+      cached_tiles: 120,
+      repaired_tiles: 4,
+      stage_done: 4,
+      stage_total: 10,
+      bytes_downloaded: 12 * 1024 * 1024,
+      speed_bps: 2 * 1024 * 1024,
+      eta_seconds: 8,
+      phase: "repairing_missing",
+      message: null,
+    });
+  });
+
+  await waitFor(() => {
+    const phaseText = view.getByTestId("task-card-tile-phase").textContent || "";
+    assert.ok(phaseText.includes("补全缺失瓦片中"));
+    assert.ok(phaseText.includes("4/10"));
+    assert.ok(view.container.textContent?.includes("已缓存 120"));
+    assert.ok(view.container.textContent?.includes("已补全 4"));
+  });
+  // While running, repair button is hidden
+  assert.equal(view.queryByTestId("task-repair-missing-tiles-btn"), null);
+
+  // Transition to building_overviews with stage progress
+  act(() => {
+    ingestXyzTileProgress({
+      task_id: task.task_id,
+      completed_tiles: 495,
+      skipped_tiles: 0,
+      total_tiles: 500,
+      failed_tiles: 5,
+      cached_tiles: 120,
+      repaired_tiles: 5,
+      stage_done: 32,
+      stage_total: 64,
+      bytes_downloaded: 12 * 1024 * 1024,
+      speed_bps: 0,
+      eta_seconds: null,
+      phase: "building_overviews",
+      message: null,
+    });
+  });
+  await waitFor(() => {
+    const phaseText = view.getByTestId("task-card-tile-phase").textContent || "";
+    assert.ok(phaseText.includes("正在构建多级金字塔"));
+    assert.ok(phaseText.includes("32/64"));
+  });
+
+  // When paused/failed with failed_tiles > 0, 1-click Repair Missing Tiles button appears and fires handler
+  view.rerender(
+    <TaskCard
+      task={makeXyzTask({ task_id: task.task_id, status: "paused" })}
+      onRepairMissingTiles={() => {
+        repairedIds.push(task.task_id);
+      }}
+    />,
+  );
+  await waitFor(() => {
+    assert.ok(view.getByTestId("task-repair-missing-tiles-btn"));
+  });
+  fireEvent.click(view.getByTestId("task-repair-missing-tiles-btn"));
+  assert.deepEqual(repairedIds, [task.task_id]);
+
+  // Verify DownloadTaskRow also renders the 1-click Repair Missing Tiles button when failed with missing tiles
+  const rowRepaired: string[] = [];
+  let resolveRowRepair!: () => void;
+  const rowRepairPromise = new Promise<void>((resolve) => {
+    resolveRowRepair = resolve;
+  });
+  view.rerender(
+    <DownloadTaskRow
+      task={makeXyzTask({ task_id: task.task_id, status: "failed" })}
+      onRepairMissingTiles={async () => {
+        rowRepaired.push(task.task_id);
+        await rowRepairPromise;
+      }}
+    />,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("task-repair-missing-tiles-btn") !== null);
+  });
+  // Rapid double-click must fire only ONE repair call and disable the button while in-flight
+  const rowBtn = view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement;
+  fireEvent.click(rowBtn);
+  fireEvent.click(rowBtn);
+  assert.equal(rowRepaired.length, 1, "rapid double-click on DownloadTaskRow repair button must fire only once");
+  await waitFor(() => {
+    assert.equal((view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement).disabled, true);
+  });
+  resolveRowRepair();
+  await waitFor(() => {
+    assert.equal((view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement).disabled, false);
+  });
+
+  // Verify TaskDetailView renders task-repair-missing-tiles-btn and guards against double-click races
+  const detailRepaired: string[] = [];
+  let resolveDetailRepair!: () => void;
+  const detailRepairPromise = new Promise<void>((resolve) => {
+    resolveDetailRepair = resolve;
+  });
+  view.rerender(
+    <TaskDetailView
+      task={makeXyzTask({ task_id: task.task_id, status: "failed" })}
+      onRepairMissingTiles={async () => {
+        detailRepaired.push(task.task_id);
+        await detailRepairPromise;
+      }}
+    />,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("task-repair-missing-tiles-btn") !== null);
+  });
+  const detailBtn = view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement;
+  fireEvent.click(detailBtn);
+  fireEvent.click(detailBtn);
+  assert.equal(detailRepaired.length, 1, "rapid double-click on TaskDetailView repair button must fire only once");
+  resolveDetailRepair();
+  await waitFor(() => {
+    assert.equal((view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement).disabled, false);
+  });
+});

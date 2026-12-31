@@ -20,7 +20,9 @@ import {
   Trash2,
   Loader2,
   Layers,
+  Wrench,
 } from "lucide-react";
+import { repairMissingXyzTiles } from "../../lib/bridge.ts";
 import { getDesktopShellBridge } from "../../lib/desktopShellBridge.ts";
 import { loadLocalGisPathToMapLayer } from "../../lib/localGisDrop.ts";
 import { useI18n, type MessageKey } from "../../i18n/index.ts";
@@ -117,6 +119,13 @@ import {
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
 import { stripInternalDiagnosticSuffix } from "../../shell/api/resultListLogic.ts";
+import {
+  formatTileEtaSeconds,
+  formatTileSpeed,
+  resolveTileProgressViewModel,
+  seedXyzTileProgress,
+  useXyzTileProgress,
+} from "../../lib/xyzTileProgressStore.ts";
 
 interface OrbitTaskPage {
   taskId: string;
@@ -427,6 +436,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   onPause,
   onResume,
   onRetry,
+  onRepairMissingTiles,
   onRetryFallback,
   onViewDetails,
   onOpenFolder = openOutputDirectory,
@@ -443,7 +453,12 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
   onInstallRuntimeComponents,
   mapWorkspaceId = "manual",
 }: TaskCardProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const liveTileProgress = useXyzTileProgress(task.task_id);
+  const tileProgressVm = useMemo(
+    () => resolveTileProgressViewModel(liveTileProgress, task.status),
+    [liveTileProgress, task.status],
+  );
   const initialEffectiveTotalBytes = resolveTaskEffectiveTotalBytes(
     isSentinel1BurstTask(task) && !task.card_summary?.is_burst_task
       ? { ...task, dataset: task.dataset || "SLC-BURST" }
@@ -1145,6 +1160,29 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
       setActionError(resolveTaskActionErrorText(err, t("downloads.task.actionFailed")));
     }
   };
+  const repairBusyRef = useRef(false);
+  const [repairBusy, setRepairBusy] = useState(false);
+  useEffect(() => {
+    repairBusyRef.current = false;
+    setRepairBusy(false);
+  }, [task.task_id]);
+  const handleRepairMissingClick = async () => {
+    if (repairBusyRef.current) return;
+    repairBusyRef.current = true;
+    setRepairBusy(true);
+    try {
+      await runAction(
+        onRepairMissingTiles ??
+          (async () => {
+            const resp = await repairMissingXyzTiles(task.task_id);
+            if (resp?.progress) seedXyzTileProgress(resp.progress);
+          }),
+      );
+    } finally {
+      repairBusyRef.current = false;
+      setRepairBusy(false);
+    }
+  };
 
   const openFolder = async (open: (task: TaskOutputRef) => void | Promise<void>) => {
     setActionError(null);
@@ -1574,9 +1612,17 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         task.scene_ids?.[0] ||
         null
       : null;
-  const singleSceneName = rawSingleSceneName
+  const isXyzTileTask =
+    tileProgressVm !== null ||
+    (task.dataset || "").trim().toLowerCase() === "xyz_tiles" ||
+    (task.source_provider_id || "").trim().toLowerCase() === "open_geodata.xyz_tiles";
+  const formattedSingleSceneName = rawSingleSceneName
     ? formatReadableSceneId(rawSingleSceneName)
     : null;
+  const singleSceneName =
+    isXyzTileTask || (formattedSingleSceneName && formattedSingleSceneName === displayTitle)
+      ? null
+      : formattedSingleSceneName;
 
   const effectiveTotalBytes = !isNisarSubsetTask
     ? resolveTaskEffectiveTotalBytes(
@@ -1751,6 +1797,102 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
       line2Parts.push({ text: t("downloads.row.gacosRequestFailed") });
     } else {
       line2Parts.push({ text: t("downloads.row.gacosPendingSubmission") });
+    }
+  } else if (tileProgressVm) {
+    const phaseKeyMap: Record<typeof tileProgressVm.effectivePhase, MessageKey> = {
+      planning: "downloads.row.tilePhasePlanning",
+      downloading: "downloads.row.tilePhaseDownloading",
+      repairing_missing: "downloads.row.tilePhaseRepairingMissing",
+      rectifying: "downloads.row.tilePhaseRectifying",
+      stitching: "downloads.row.tilePhaseStitching",
+      building_overviews: "downloads.row.tilePhaseBuildingOverviews",
+      packaging: "downloads.row.tilePhasePackaging",
+      finalizing: "downloads.row.tilePhaseFinalizing",
+      completed: "downloads.row.tilePhaseCompleted",
+      paused: "downloads.row.tilePhasePaused",
+      cancelled: "downloads.row.tilePhaseCancelled",
+      failed: "downloads.row.tilePhaseFailed",
+    };
+    const showPhaseLabel =
+      tileProgressVm.effectivePhase === "planning" ||
+      tileProgressVm.effectivePhase === "repairing_missing" ||
+      tileProgressVm.effectivePhase === "rectifying" ||
+      tileProgressVm.effectivePhase === "stitching" ||
+      tileProgressVm.effectivePhase === "building_overviews" ||
+      tileProgressVm.effectivePhase === "packaging" ||
+      tileProgressVm.effectivePhase === "finalizing";
+    if (showPhaseLabel) {
+      const phaseLabel = t(phaseKeyMap[tileProgressVm.effectivePhase]);
+      line2Parts.push({
+        text:
+          tileProgressVm.stageTotal !== null &&
+          tileProgressVm.stageTotal > 0 &&
+          tileProgressVm.stageDone !== null
+            ? t("downloads.row.tileStageProgress", {
+                phase: phaseLabel,
+                done: tileProgressVm.stageDone.toLocaleString(),
+                total: tileProgressVm.stageTotal.toLocaleString(),
+              })
+            : phaseLabel,
+      });
+    }
+    const doneFormatted = tileProgressVm.doneTiles.toLocaleString();
+    const totalFormatted = tileProgressVm.totalTiles.toLocaleString();
+    if (tileProgressVm.percent !== null && tileProgressVm.effectivePhase !== "completed") {
+      line2Parts.push({
+        text: t("downloads.row.tileCountProgress", {
+          done: doneFormatted,
+          total: totalFormatted,
+          percent: tileProgressVm.percent.toFixed(1),
+        }),
+      });
+    } else {
+      line2Parts.push({
+        text: t("downloads.row.tileCountPlain", {
+          done: doneFormatted,
+          total: totalFormatted,
+        }),
+      });
+    }
+    if (tileProgressVm.cachedTiles > 0) {
+      line2Parts.push({
+        text: t("downloads.row.tileCachedBadge", {
+          count: tileProgressVm.cachedTiles.toLocaleString(),
+        }),
+      });
+    }
+    if (tileProgressVm.repairedTiles > 0) {
+      line2Parts.push({
+        text: t("downloads.row.tileRepairedBadge", {
+          count: tileProgressVm.repairedTiles.toLocaleString(),
+        }),
+      });
+    }
+    if (tileProgressVm.failedTiles > 0) {
+      line2Parts.push({
+        text: t("downloads.row.tileFailedBadge", {
+          count: tileProgressVm.failedTiles.toLocaleString(),
+        }),
+      });
+    }
+    if (tileProgressVm.bytesDownloaded > 0) {
+      line2Parts.push({ text: formatBytes(tileProgressVm.bytesDownloaded) });
+    }
+    const isActiveTileTransfer =
+      task.status === "running" &&
+      (tileProgressVm.effectivePhase === "downloading" ||
+        tileProgressVm.effectivePhase === "repairing_missing");
+    if (isActiveTileTransfer) {
+      line2Parts.push({
+        text: formatTileSpeed(tileProgressVm.speedBps),
+        isSpeed: true,
+      });
+      const tileEta = formatTileEtaSeconds(tileProgressVm.etaSeconds, locale);
+      if (tileEta) {
+        line2Parts.push({ text: tileEta });
+      }
+    } else if (task.status === "paused") {
+      line2Parts.push({ text: "0 B/s", isSpeed: true });
     }
   } else {
     if (typeof task.items_count === "number" && task.items_count > 0) {
@@ -2064,6 +2206,18 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
           <div className="w-full h-1 rounded-full bg-sp-line overflow-hidden">
             {task.status === "completed" || isGacosSubmitted ? (
               <div className="h-full w-full bg-sp-success-text rounded-full" />
+            ) : tileProgressVm ? (
+              tileProgressVm.isIndeterminate ? (
+                <div className="h-full w-1/3 bg-sp-accent rounded-full progress-indeterminate-bar" />
+              ) : (
+                <div
+                  className={cn(
+                    "h-full rounded-full transition-[width] duration-base ease-sp",
+                    progressFillClass
+                  )}
+                  style={{ width: `${tileProgressVm.percent ?? 0}%` }}
+                />
+              )
             ) : hasTotalBytes && percent !== null ? (
               <div
                 className={cn(
@@ -2309,6 +2463,26 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
               <Play className="h-3.5 w-3.5" />
             </button>
           )}
+
+          {(task.status === "paused" || task.status === "failed") &&
+            tileProgressVm &&
+            tileProgressVm.failedTiles > 0 && (
+              <button
+                type="button"
+                data-testid="task-repair-missing-tiles-btn"
+                disabled={repairBusy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleRepairMissingClick();
+                }}
+                className="sp-row-action-btn inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-accent/40 px-2 text-xs font-semibold text-sp-accent hover:bg-sp-accent/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors duration-fast ease-sp cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-accent whitespace-nowrap shrink-0"
+                aria-label={t("downloads.row.repairMissingTilesAria")}
+                title={t("downloads.row.repairMissingTilesAria")}
+              >
+                <Wrench className="h-3.5 w-3.5 shrink-0" />
+                <span>{t("downloads.row.repairMissingTilesBtn")}</span>
+              </button>
+            )}
 
           {actions.includes("retry") && onRetry && (
             <button
