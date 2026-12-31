@@ -41,12 +41,15 @@ use insar_agent::compute_target::{
 };
 use insar_agent::data_uri::DataURI;
 use insar_agent::geo_compute::{
-    append_lineage_entry, enforce_truncation_receipt_parity, filter_extra_env, inspect_zip_safety,
+    append_lineage_entry, classify_memory_limit_exceeded, enforce_truncation_receipt_parity,
+    filter_extra_env, inspect_zip_safety, parse_and_verify_worker_lineage_sidecar,
     postflight_geo_compute_with_options, preflight_geo_compute, sha256_file_cancellable,
-    sha256_hex, summarize_numeric_samples, validate_geo_compute_input, write_run_manifest,
-    GeoComputeArtifact, GeoComputeHealthCheck, GeoComputeInput, GeoComputeLogs, GeoComputeOutput,
-    GeoComputeScriptInfo, GeoComputeStatus, LineageEntry, LineageInput, LineageOutput,
-    DEFAULT_MAX_SCRATCH_BYTES, DEFAULT_MAX_SCRATCH_FILES,
+    sha256_hex, summarize_numeric_samples, validate_geo_compute_input, validate_max_memory_mb,
+    write_run_manifest, GeoComputeArtifact, GeoComputeHealthCheck, GeoComputeInput, GeoComputeLogs,
+    GeoComputeOutput, GeoComputeScriptInfo, GeoComputeStatus, GeoComputeTerminationMeta,
+    LineageEntry, LineageInput, LineageOutput, DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB,
+    DEFAULT_MAX_SCRATCH_BYTES, DEFAULT_MAX_SCRATCH_FILES, MAX_WORKER_LINEAGE_SIDECAR_BYTES,
+    WORKER_LINEAGE_SIDECAR_FILENAME,
 };
 use insar_agent::lineage_fingerprint::fingerprint_artifact_cancellable;
 use insar_agent::local_files::{
@@ -58,8 +61,10 @@ use serde_json::{json, Value};
 
 const MAX_LOG_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_INSPECTED_ARTIFACTS: usize = 16;
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const POLL_INTERVAL: Duration = Duration::from_millis(40);
 const RASTER_INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DISCOVERED_SIDECARS: usize = 4;
+const MAX_SIDECAR_SCAN_DEPTH: usize = 6;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -204,6 +209,22 @@ def _collect_forbidden_paths():
 
 _ALLOWED_READ_ROOTS, _ALLOWED_READ_LITERALS = _collect_read_allowlist()
 _FORBIDDEN_PATHS = _collect_forbidden_paths()
+
+# Prepend host-supplied read-only runtime/geo_python onto sys.path even under -I.
+_geo_py_env = os.environ.get("EOSTAGE_GEO_PYTHON_DIR") or ""
+if _geo_py_env:
+    _geo_py_norm = _norm_abs(_geo_py_env)
+    if (
+        _geo_py_norm
+        and _geo_py_norm != _scratch_norm
+        and not _under_root(_geo_py_norm, _scratch_norm)
+        and not any(_under_root(_geo_py_norm, fp) for fp in _FORBIDDEN_PATHS)
+        and os.path.isdir(_geo_py_norm)
+    ):
+        if _geo_py_norm not in sys.path:
+            sys.path.insert(0, _geo_py_norm)
+        if _geo_py_norm not in _ALLOWED_READ_ROOTS:
+            _ALLOWED_READ_ROOTS = tuple(sorted(_ALLOWED_READ_ROOTS + (_geo_py_norm,)))
 
 def _is_forbidden(raw_path):
     if raw_path is None or isinstance(raw_path, int):
@@ -878,6 +899,244 @@ fn select_python_env<'a>(
     select_python_env_with_workspace_default(envs, requested, None)
 }
 
+/// Resolves the host-owned read-only `runtime/geo_python` helper directory
+/// when present. Rejects symlinks on the parent `runtime` dir, the leaf
+/// `geo_python` dir, and immediate entries, and returns `None` cleanly if
+/// absent so minimal test environments continue to run without error.
+fn resolve_runtime_geo_python_dir(app_data_dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("runtime").join("geo_python"));
+            #[cfg(target_os = "macos")]
+            if let Some(contents_dir) = exe_dir.parent() {
+                candidates.push(contents_dir.join("Resources/runtime/geo_python"));
+            }
+        }
+    }
+    candidates.push(app_data_dir.join("runtime").join("geo_python"));
+    #[cfg(any(debug_assertions, test))]
+    if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        candidates.push(repo_root.join("runtime").join("geo_python"));
+    }
+
+    for cand in candidates {
+        let Some(runtime_parent) = cand.parent() else {
+            continue;
+        };
+        let Ok(parent_meta) = fs::symlink_metadata(runtime_parent) else {
+            continue;
+        };
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&cand) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&cand) else {
+            continue;
+        };
+        let has_symlink_entry = entries.flatten().any(|entry| {
+            fs::symlink_metadata(entry.path()).is_ok_and(|m| m.file_type().is_symlink())
+        });
+        if has_symlink_entry {
+            continue;
+        }
+        return Some(canonicalize_path_lossy(&cand));
+    }
+    None
+}
+
+/// Optional platform-specific memory limit handle attached to a spawned worker.
+struct ChildMemoryGuard {
+    #[cfg(windows)]
+    job_handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(not(windows))]
+    _phantom: (),
+}
+
+#[cfg(windows)]
+impl ChildMemoryGuard {
+    fn attach(child: &Child, _max_bytes: u64) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        // Configure kill-on-close only (no JOB_OBJECT_LIMIT_PROCESS_MEMORY /
+        // JOB_OBJECT_LIMIT_JOB_MEMORY) so Windows does not reject VirtualAlloc
+        // upfront before PeakJobMemoryUsed crosses the watchdog threshold.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of!(info) as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let proc_handle = child.as_raw_handle() as HANDLE;
+            if set_ok == 0 || AssignProcessToJobObject(job, proc_handle) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self { job_handle: job })
+        }
+    }
+
+    fn query_peak_memory_bytes(&self) -> Option<u64> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        };
+        unsafe {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            let ok = QueryInformationJobObject(
+                self.job_handle,
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of_mut!(info) as *mut std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            );
+            if ok == 0 {
+                return None;
+            }
+            let peak = info.PeakProcessMemoryUsed.max(info.PeakJobMemoryUsed);
+            Some(peak as u64)
+        }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        unsafe {
+            TerminateJobObject(self.job_handle, 137);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildMemoryGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe {
+            CloseHandle(self.job_handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl ChildMemoryGuard {
+    fn attach(_child: &Child, _max_bytes: u64) -> Option<Self> {
+        Some(Self { _phantom: () })
+    }
+
+    fn query_peak_memory_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    fn terminate(&self) {}
+}
+
+#[cfg(target_os = "macos")]
+fn query_process_rss_bytes(child: &Child) -> Option<u64> {
+    let pid = child.id() as libc::c_int;
+    if pid <= 0 {
+        return None;
+    }
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            std::ptr::addr_of_mut!(info) as *mut libc::c_void,
+            expected,
+        )
+    };
+    if written == expected {
+        Some(info.pti_resident_size)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_vm_rss_bytes(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb_str = rest.split_whitespace().next()?;
+            let kb = kb_str.parse::<u64>().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn query_process_rss_bytes(child: &Child) -> Option<u64> {
+    use std::collections::HashSet;
+    let root_pid = child.id();
+    let mut visited = HashSet::new();
+    let mut stack = vec![(root_pid, 0usize)];
+    let mut total: u64 = 0;
+    let mut saw_any = false;
+    while let Some((pid, depth)) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        if let Some(rss) = read_proc_vm_rss_bytes(pid) {
+            total = total.saturating_add(rss);
+            saw_any = true;
+        }
+        if depth >= 16 {
+            continue;
+        }
+        if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+            for task in tasks.flatten() {
+                let children_path = task.path().join("children");
+                if let Ok(text) = fs::read_to_string(children_path) {
+                    for tok in text.split_whitespace() {
+                        if let Ok(child_pid) = tok.parse::<u32>() {
+                            if !visited.contains(&child_pid) {
+                                stack.push((child_pid, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    saw_any.then_some(total)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn query_process_rss_bytes(_child: &Child) -> Option<u64> {
+    None
+}
+
+fn sample_child_memory_bytes(child: &Child, guard: Option<&ChildMemoryGuard>) -> Option<u64> {
+    let os_rss = query_process_rss_bytes(child);
+    let guard_peak = guard.and_then(ChildMemoryGuard::query_peak_memory_bytes);
+    match (os_rss, guard_peak) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_compute_sanitized_env(
     cmd: &mut Command,
@@ -887,6 +1146,8 @@ fn apply_compute_sanitized_env(
     mounts_json: &str,
     allowed_read_roots_json: &str,
     forbidden_paths_json: &str,
+    max_memory_mb: u64,
+    runtime_geo_python_dir: Option<&Path>,
     extra_env: &BTreeMap<String, String>,
 ) {
     cmd.env_clear();
@@ -965,6 +1226,13 @@ fn apply_compute_sanitized_env(
     cmd.env("TMP", scratch_dir);
 
     // Inject only the workspace protocol and read-policy allowlist/denylist variables.
+    cmd.env_remove("PYTHONPATH");
+    cmd.env("PYTHONHASHSEED", "0");
+    cmd.env("EOSTAGE_MAX_MEMORY_MB", max_memory_mb.to_string());
+    if let Some(geo_py_dir) = runtime_geo_python_dir {
+        cmd.env("PYTHONPATH", geo_py_dir);
+        cmd.env("EOSTAGE_GEO_PYTHON_DIR", geo_py_dir);
+    }
     cmd.env("EOSTAGE_WORKSPACE_SCRATCH", scratch_dir);
     cmd.env("EOSTAGE_OUTPUTS_DIR", outputs_dir);
     cmd.env("EOSTAGE_MOUNTS_JSON", mounts_json);
@@ -1730,6 +1998,8 @@ fn run_raster_health_check(
         "{}",
         "[]",
         "[]",
+        DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB,
+        None,
         &empty_env,
     );
     #[cfg(unix)]
@@ -1832,6 +2102,15 @@ fn rfc3339_utc_now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+struct LocalExecDetails {
+    result: ComputeExecutionResult,
+    truncated: bool,
+    sandbox_enforcement: &'static str,
+    termination_meta: Option<GeoComputeTerminationMeta>,
+    max_memory_mb: u64,
+    peak_rss_bytes: Option<u64>,
+}
+
 /// Local-host implementation of the `ComputeTarget` execution protocol.
 pub struct LocalHostTarget {
     target_id: String,
@@ -1861,7 +2140,8 @@ impl LocalHostTarget {
         cancel_flag: &Arc<AtomicBool>,
         readonly_verify: bool,
         log_sink: Option<&StreamLogSink>,
-    ) -> Result<(ComputeExecutionResult, bool, &'static str), ComputeTargetError> {
+        max_memory_mb: u64,
+    ) -> Result<LocalExecDetails, ComputeTargetError> {
         let extra_env = filter_extra_env(&req.extra_env)
             .map_err(|e| ComputeTargetError::InvalidRequest(e.to_string()))?;
 
@@ -1950,6 +2230,14 @@ impl LocalHostTarget {
                 authorized_mount_paths.push(canonicalize_path_lossy(&ws_outputs));
             }
         }
+        let canon_ws = canonicalize_path_lossy(&self.workspace_policy.workspace_root);
+        let working_dir_canon = canonicalize_path_lossy(&working_dir);
+        let outputs_dir_canon = canonicalize_path_lossy(&outputs_dir);
+        let runtime_geo_python_dir = resolve_runtime_geo_python_dir(&self.app_data_dir)
+            .filter(|dir| !dir.starts_with(&canon_ws));
+        if let Some(ref geo_py_dir) = runtime_geo_python_dir {
+            authorized_mount_paths.push(geo_py_dir.clone());
+        }
         let mut allowed_read_roots: Vec<String> = authorized_mount_paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -2016,8 +2304,6 @@ impl LocalHostTarget {
             req.network_policy,
             &py_args,
         )?;
-        let working_dir_canon = canonicalize_path_lossy(&working_dir);
-        let outputs_dir_canon = canonicalize_path_lossy(&outputs_dir);
         cmd.current_dir(&working_dir_canon)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2030,6 +2316,8 @@ impl LocalHostTarget {
             &mounts_json,
             &allowed_read_roots_json,
             &forbidden_json,
+            max_memory_mb,
+            runtime_geo_python_dir.as_deref(),
             &extra_env,
         );
         #[cfg(unix)]
@@ -2037,6 +2325,7 @@ impl LocalHostTarget {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        let max_memory_bytes = max_memory_mb.saturating_mul(1024 * 1024);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -2047,6 +2336,7 @@ impl LocalHostTarget {
         let mut child = cmd
             .spawn()
             .map_err(|e| ComputeTargetError::ExecutionFailed(format!("spawn failed: {e}")))?;
+        let memory_guard = ChildMemoryGuard::attach(&child, max_memory_bytes);
         let stdout_handle = child.stdout.take().map(|out| {
             spawn_pipe_reader_with_sink(out, MAX_LOG_OUTPUT_BYTES * 4, "stdout", log_sink.cloned())
         });
@@ -2057,9 +2347,23 @@ impl LocalHostTarget {
         let timeout = Duration::from_millis(req.timeout_ms);
         let mut timed_out = false;
         let mut cancelled = false;
+        let mut memory_limit_exceeded = false;
+        let mut peak_rss_bytes: u64 = 0;
         let exit_code: i32;
 
         loop {
+            if let Some(rss) = sample_child_memory_bytes(&child, memory_guard.as_ref()) {
+                peak_rss_bytes = peak_rss_bytes.max(rss);
+                if rss > max_memory_bytes {
+                    memory_limit_exceeded = true;
+                    if let Some(ref guard) = memory_guard {
+                        guard.terminate();
+                    }
+                    terminate_child_with_grace(&mut child, self.cancel_grace);
+                    exit_code = 137;
+                    break;
+                }
+            }
             if let Ok(Some(status)) = child.try_wait() {
                 exit_code = status.code().unwrap_or(-1);
                 break;
@@ -2084,6 +2388,18 @@ impl LocalHostTarget {
             }
             thread::sleep(POLL_INTERVAL);
         }
+
+        if let Some(rss) = sample_child_memory_bytes(&child, memory_guard.as_ref()) {
+            peak_rss_bytes = peak_rss_bytes.max(rss);
+        }
+        #[cfg(windows)]
+        drop(memory_guard);
+        let observed_peak_rss = (peak_rss_bytes > 0).then_some(peak_rss_bytes);
+        let termination_meta = if !cancelled && !timed_out {
+            classify_memory_limit_exceeded(memory_limit_exceeded, max_memory_mb, observed_peak_rss)
+        } else {
+            None
+        };
 
         let duration_ms = started.elapsed().as_millis() as u64;
         let (raw_out, out_pipe_trunc) = stdout_handle
@@ -2116,6 +2432,25 @@ impl LocalHostTarget {
             || raw_out.len() > stdout_clean.len() && out_summary.kept_bytes < out_summary.raw_bytes
             || raw_err.len() > stderr_clean.len() && err_summary.kept_bytes < err_summary.raw_bytes;
 
+        let stderr_final = if let Some(ref meta) = termination_meta {
+            let prefix = format!(
+                "{}: worker exceeded max_memory_mb={} (peak_rss_bytes={}). {}",
+                meta.reason,
+                meta.max_memory_mb,
+                meta.peak_rss_bytes
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned()),
+                meta.retry_hint
+            );
+            if stderr_clean.trim().is_empty() {
+                prefix
+            } else {
+                format!("{prefix}\n{stderr_clean}")
+            }
+        } else {
+            stderr_clean
+        };
+
         let after = snapshot_scratch_files(&working_dir);
         let mut produced_artifacts = Vec::new();
         for (path, meta) in after {
@@ -2129,16 +2464,20 @@ impl LocalHostTarget {
         }
         produced_artifacts.sort_by_key(DataURI::to_canonical_string);
 
-        Ok((
-            ComputeExecutionResult {
+        Ok(LocalExecDetails {
+            result: ComputeExecutionResult {
                 run_id: req.run_id.clone(),
                 target_id: self.target_id.clone(),
-                exit_code,
+                exit_code: if termination_meta.is_some() {
+                    137
+                } else {
+                    exit_code
+                },
                 timed_out,
                 cancelled,
                 duration_ms,
                 stdout_dehydrated: stdout_clean,
-                stderr_dehydrated: stderr_clean,
+                stderr_dehydrated: stderr_final,
                 env_fingerprint: EnvFingerprint {
                     kind: chosen.kind.clone(),
                     name: chosen.name.clone(),
@@ -2149,7 +2488,10 @@ impl LocalHostTarget {
             },
             truncated,
             sandbox_enforcement,
-        ))
+            termination_meta,
+            max_memory_mb,
+            peak_rss_bytes: observed_peak_rss,
+        })
     }
 }
 
@@ -2182,8 +2524,14 @@ impl ComputeTarget for LocalHostTarget {
         req: &ComputeExecutionRequest,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<ComputeExecutionResult, ComputeTargetError> {
-        self.execute_with_details(req, cancel_flag, false, None)
-            .map(|(r, _, _)| r)
+        self.execute_with_details(
+            req,
+            cancel_flag,
+            false,
+            None,
+            DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB,
+        )
+        .map(|d| d.result)
     }
 }
 
@@ -2192,6 +2540,104 @@ struct EphemeralDirGuard(PathBuf);
 impl Drop for EphemeralDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Discovers `.eostage_lineage_sidecar.json` files inside `working_dir`
+/// (skipping `.runs` and never recursing through symlinked directories).
+/// Includes symlink entries named `.eostage_lineage_sidecar.json` so callers
+/// can reject and unlink them safely.
+fn discover_run_sidecars(working_dir: &Path, outputs_dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![(working_dir.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == ".runs" {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if name == WORKER_LINEAGE_SIDECAR_FILENAME {
+                found.push(path);
+                continue;
+            }
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() && depth < MAX_SIDECAR_SCAN_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    let root_sidecar = outputs_dir.join(WORKER_LINEAGE_SIDECAR_FILENAME);
+    found.sort_by(|a, b| {
+        let a_root = a == &root_sidecar;
+        let b_root = b == &root_sidecar;
+        b_root.cmp(&a_root).then_with(|| a.cmp(b))
+    });
+    found
+}
+
+/// Removes any pre-existing `.eostage_lineage_sidecar.json` files from Zone-W
+/// using `symlink_metadata` + `fs::remove_file` only (never following symlinks).
+fn remove_stale_sidecars(working_dir: &Path, outputs_dir: &Path) {
+    for sc in discover_run_sidecars(working_dir, outputs_dir) {
+        if let Ok(meta) = fs::symlink_metadata(&sc) {
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&sc);
+            }
+        }
+    }
+}
+
+fn archive_sidecar_if_regular(sidecar_path: &Path, archive_dest: &Path) {
+    let Ok(meta) = fs::symlink_metadata(sidecar_path) else {
+        return;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() > MAX_WORKER_LINEAGE_SIDECAR_BYTES
+    {
+        return;
+    }
+    let _ = fs::copy(sidecar_path, archive_dest);
+}
+
+fn merge_verified_sidecar_output(
+    lineage_outputs: &mut Vec<LineageOutput>,
+    vo: &insar_agent::geo_compute::VerifiedSidecarOutput,
+) {
+    if let Some(existing) = lineage_outputs
+        .iter_mut()
+        .find(|lo| lo.rel_path == vo.rel_path)
+    {
+        existing.sha256 = vo.host_sha256.clone();
+        existing.size_bytes = vo.size_bytes;
+        existing.fingerprint_strategy =
+            Some(insar_agent::lineage_fingerprint::FingerprintStrategy::Sha256Full);
+        if existing.crs.is_none() {
+            existing.crs = vo.crs.clone();
+        }
+        if existing.valid_fraction.is_none() {
+            existing.valid_fraction = vo.valid_fraction;
+        }
+    } else {
+        lineage_outputs.push(LineageOutput {
+            rel_path: vo.rel_path.clone(),
+            sha256: vo.host_sha256.clone(),
+            size_bytes: vo.size_bytes,
+            fingerprint_strategy: Some(
+                insar_agent::lineage_fingerprint::FingerprintStrategy::Sha256Full,
+            ),
+            valid_fraction: vo.valid_fraction,
+            crs: vo.crs.clone(),
+        });
     }
 }
 
@@ -2307,6 +2753,8 @@ pub fn execute_geo_compute_request_with_stream(
 ) -> Result<GeoComputeOutput, String> {
     let normalized_script_rel =
         validate_geo_compute_input(input).map_err(|e| format!("GEO_COMPUTE_INVALID: {e}"))?;
+    let max_memory_mb = validate_max_memory_mb(input.max_memory_mb)
+        .map_err(|e| format!("GEO_COMPUTE_INVALID: {e}"))?;
     let validated_run_id_override = run_id_override.map(validate_run_id_override).transpose()?;
 
     if input.readonly_verify && input.script_content.is_some() {
@@ -2371,14 +2819,18 @@ pub fn execute_geo_compute_request_with_stream(
         };
 
         let target = LocalHostTarget::new(app_data_dir.to_path_buf(), workspace_policy.clone());
-        let (res, truncated, _sandbox_enforcement) = target
-            .execute_with_details(&req, cancel_flag, true, log_sink.as_ref())
+        let details = target
+            .execute_with_details(&req, cancel_flag, true, log_sink.as_ref(), max_memory_mb)
             .map_err(|e| format!("GEO_COMPUTE_EXEC_FAILED: {e}"))?;
+        let (res, truncated, termination_meta) =
+            (details.result, details.truncated, details.termination_meta);
 
         let status = if res.cancelled {
             GeoComputeStatus::Cancelled
         } else if res.timed_out {
             GeoComputeStatus::TimedOut
+        } else if termination_meta.is_some() {
+            GeoComputeStatus::Failed
         } else if res.exit_code == 0 {
             GeoComputeStatus::Succeeded
         } else {
@@ -2506,6 +2958,8 @@ pub fn execute_geo_compute_request_with_stream(
     fs::create_dir_all(&run_dir).map_err(|e| format!("GEO_COMPUTE_RUN_DIR_FAILED: {e}"))?;
     let outputs_dir = workspace_policy.scratch_dir.join("outputs");
     fs::create_dir_all(&outputs_dir).map_err(|e| format!("GEO_COMPUTE_OUTPUTS_DIR_FAILED: {e}"))?;
+    // Remove any stale sidecar files from prior runs before spawning the worker.
+    remove_stale_sidecars(&workspace_policy.scratch_dir, &outputs_dir);
 
     let req = ComputeExecutionRequest {
         run_id: run_id.clone(),
@@ -2528,9 +2982,17 @@ pub fn execute_geo_compute_request_with_stream(
     };
 
     let target = LocalHostTarget::new(app_data_dir.to_path_buf(), workspace_policy.clone());
-    let (res, truncated, sandbox_enforcement) = target
-        .execute_with_details(&req, cancel_flag, false, log_sink.as_ref())
+    let details = target
+        .execute_with_details(&req, cancel_flag, false, log_sink.as_ref(), max_memory_mb)
         .map_err(|e| format!("GEO_COMPUTE_EXEC_FAILED: {e}"))?;
+    let (res, truncated, sandbox_enforcement, termination_meta, exec_max_mem_mb, peak_rss_bytes) = (
+        details.result,
+        details.truncated,
+        details.sandbox_enforcement,
+        details.termination_meta,
+        details.max_memory_mb,
+        details.peak_rss_bytes,
+    );
 
     // Persist combined dehydrated log inside scratch/.runs/<run_id>/combined.log.
     let combined_log_path = run_dir.join("combined.log");
@@ -2547,6 +3009,8 @@ pub fn execute_geo_compute_request_with_stream(
         GeoComputeStatus::Cancelled
     } else if res.timed_out {
         GeoComputeStatus::TimedOut
+    } else if termination_meta.is_some() {
+        GeoComputeStatus::Failed
     } else if res.exit_code == 0 {
         GeoComputeStatus::Succeeded
     } else {
@@ -2641,7 +3105,7 @@ pub fn execute_geo_compute_request_with_stream(
             },
         })
         .collect();
-    let lineage_outputs: Vec<LineageOutput> = artifacts
+    let mut lineage_outputs: Vec<LineageOutput> = artifacts
         .iter()
         .map(|a| LineageOutput {
             rel_path: a.rel_path.clone(),
@@ -2652,6 +3116,99 @@ pub fn execute_geo_compute_request_with_stream(
             crs: a.health_check.as_ref().and_then(|h| h.crs.clone()),
         })
         .collect();
+
+    // Host-side two-stage provenance merge: discover `.eostage_lineage_sidecar.json`
+    // across Zone-W (`scratch/` and `scratch/outputs/` subdirectories), archive into
+    // `scratch/.runs/<run_id>/`, unlink from Zone-W so subsequent runs never re-ingest
+    // stale sidecars, and ONLY merge verified host-rehashed outputs into
+    // `.eostage/lineage.jsonl` on clean zero exit.
+    let discovered_sidecars = discover_run_sidecars(&workspace_policy.scratch_dir, &outputs_dir);
+    let can_merge_into_lineage =
+        res.exit_code == 0 && !res.cancelled && !res.timed_out && termination_meta.is_none();
+    let sidecar_manifest_json =
+        if !res.cancelled && !res.timed_out && !discovered_sidecars.is_empty() {
+            let mut parsed_entries = Vec::new();
+            for (idx, sc_path) in discovered_sidecars
+                .iter()
+                .take(MAX_DISCOVERED_SIDECARS)
+                .enumerate()
+            {
+                let archive_name = if idx == 0 && discovered_sidecars.len() == 1 {
+                    "worker_lineage_sidecar.json".to_owned()
+                } else {
+                    format!("worker_lineage_sidecar_{idx}.json")
+                };
+                archive_sidecar_if_regular(sc_path, &run_dir.join(archive_name));
+                let zone_w_dir = if sc_path.starts_with(&outputs_dir) {
+                    &outputs_dir
+                } else {
+                    &workspace_policy.scratch_dir
+                };
+                match parse_and_verify_worker_lineage_sidecar(
+                    sc_path,
+                    zone_w_dir,
+                    &workspace_policy.workspace_root,
+                    Some(cancel_flag),
+                ) {
+                    Ok(report) => {
+                        if can_merge_into_lineage {
+                            for vo in &report.verified_outputs {
+                                merge_verified_sidecar_output(&mut lineage_outputs, vo);
+                            }
+                        }
+                        parsed_entries.push(json!({
+                            "present": true,
+                            "valid": true,
+                            "merged_into_lineage": can_merge_into_lineage,
+                            "schema_version": report.schema_version,
+                            "generated_at_utc": report.generated_at_utc,
+                            "skill_id": report.skill_id,
+                            "skill_version": report.skill_version,
+                            "seed": report.seed,
+                            "parameters": report.parameters,
+                            "inputs": report.inputs,
+                            "runtime": report.runtime,
+                            "qa_checks": report.qa_checks,
+                            "units": report.units,
+                            "warnings": report.warnings,
+                            "verified_output_count": report.verified_outputs.len(),
+                            "rejected_outputs": report.rejected_outputs,
+                            "hash_mismatches": report.hash_mismatches,
+                        }));
+                    }
+                    Err(err) => parsed_entries.push(json!({
+                        "present": true,
+                        "valid": false,
+                        "merged_into_lineage": false,
+                        "error": err.to_string(),
+                    })),
+                }
+            }
+            if parsed_entries.len() == 1 {
+                parsed_entries
+                    .pop()
+                    .unwrap_or_else(|| json!({ "present": false }))
+            } else {
+                json!({
+                    "present": true,
+                    "valid": parsed_entries.iter().any(|e| e["valid"] == json!(true)),
+                    "merged_into_lineage": can_merge_into_lineage,
+                    "count": parsed_entries.len(),
+                    "truncated": discovered_sidecars.len() > MAX_DISCOVERED_SIDECARS,
+                    "sidecars": parsed_entries,
+                })
+            }
+        } else {
+            json!({ "present": false })
+        };
+    // Always unlink discovered sidecars from Zone-W so subsequent runs never re-ingest them.
+    for sc_path in &discovered_sidecars {
+        if let Ok(meta) = fs::symlink_metadata(sc_path) {
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                let _ = fs::remove_file(sc_path);
+            }
+        }
+    }
 
     let lineage_entry = LineageEntry {
         schema_version: 1,
@@ -2694,6 +3251,10 @@ pub fn execute_geo_compute_request_with_stream(
         "script_rel_path": normalized_script_rel,
         "script_sha256": script_sha256,
         "sandbox_enforcement": sandbox_enforcement,
+        "max_memory_mb": exec_max_mem_mb,
+        "peak_rss_bytes": peak_rss_bytes,
+        "termination_reason": termination_meta.as_ref().map(|m| m.reason.as_str()),
+        "termination_meta": termination_meta,
         "exit_code": res.exit_code,
         "status": status,
         "truncated": truncated,
@@ -2703,6 +3264,7 @@ pub fn execute_geo_compute_request_with_stream(
         "total_artifacts_count": total_artifacts_count,
         "inspected_artifacts_count": inspected_artifacts_count,
         "inspection_capped": inspection_capped,
+        "worker_lineage_sidecar": sidecar_manifest_json,
         "physics_guard": {
             "passed": physics_report.passed,
             "highest_severity": physics_report.highest_severity,
@@ -2755,7 +3317,7 @@ pub fn execute_geo_compute_request_with_stream(
 mod tests {
     use super::*;
     use insar_agent::compute_target::MountBinding;
-    use insar_agent::geo_compute::verify_lineage_chain;
+    use insar_agent::geo_compute::{verify_lineage_chain, MEMORY_LIMIT_EXCEEDED_REASON};
     use std::sync::atomic::AtomicU64;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2828,6 +3390,7 @@ with open(out, "w", encoding="utf-8") as fh:
                 auto_inspect: false,
                 allow_constant_mask: false,
                 readonly_verify: false,
+                max_memory_mb: None,
                 target: None,
             },
             Some("sess-1"),
@@ -2862,6 +3425,7 @@ with open(out, "w", encoding="utf-8") as fh:
                 auto_inspect: false,
                 allow_constant_mask: false,
                 readonly_verify: false,
+                max_memory_mb: None,
                 target: None,
             },
             Some("sess-1"),
@@ -2993,6 +3557,7 @@ print(json.dumps({
                 auto_inspect: false,
                 allow_constant_mask: false,
                 readonly_verify: false,
+                max_memory_mb: None,
                 target: None,
             },
             Some("sess-audit"),
@@ -3109,6 +3674,7 @@ print(json.dumps({
                 auto_inspect: false,
                 allow_constant_mask: false,
                 readonly_verify: false,
+                max_memory_mb: None,
                 target: None,
             },
             Some("sess-audit-r2"),
@@ -3218,6 +3784,7 @@ print(json.dumps({{
                 auto_inspect: false,
                 allow_constant_mask: false,
                 readonly_verify: false,
+                max_memory_mb: None,
                 target: None,
             },
             Some("sess-read-ctypes"),
@@ -3355,6 +3922,7 @@ print("wrote-20")
                 auto_inspect: true,
                 allow_constant_mask: false,
                 readonly_verify: false,
+                max_memory_mb: None,
                 target: None,
             },
             Some("sess-20"),
@@ -3497,6 +4065,7 @@ print(json.dumps({{"sample": sample, "ws_write_blocked": ws_write_blocked}}))
             auto_inspect: false,
             allow_constant_mask: false,
             readonly_verify: false,
+            max_memory_mb: None,
             target: None,
         };
         // Beijing AOI -> UTM Zone 50N (EPSG:32650).
@@ -4194,6 +4763,7 @@ print(json.dumps({
                 auto_inspect: false,
                 allow_constant_mask: false,
                 readonly_verify: false,
+                max_memory_mb: None,
                 target: None,
             },
             Some("sess-sym"),
@@ -4226,5 +4796,576 @@ print(json.dumps({
         assert!(real_ws.join("scratch/outputs/out_summary.json").is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_max_memory_mb_before_writing_script_or_run_dir() {
+        let (root, app_data, policy) = temp_workspace("mem-reject");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let script_path = policy.scripts_dir.join("never_written.py");
+        let err = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-mem".into(),
+                script_rel_path: "scripts/never_written.py".into(),
+                script_content: Some("print('nope')\n".into()),
+                max_memory_mb: Some(32),
+                timeout_sec: 30,
+                auto_inspect: false,
+                ..Default::default()
+            },
+            Some("sess-mem"),
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(err.contains("GEO_COMPUTE_INVALID"), "err={err}");
+        assert!(err.contains("max_memory_mb"), "err={err}");
+        assert!(!script_path.exists());
+        assert!(!policy.scratch_dir.join(".runs").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_watchdog_terminates_over_budget_worker_with_structured_metadata() {
+        let (root, app_data, policy) = temp_workspace("mem-watchdog");
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let script_path = policy.scripts_dir.join("alloc_boom.py");
+        fs::write(
+            &script_path,
+            "import time\nbuf = bytearray(128 * 1024 * 1024)\nbuf[0] = 1\nbuf[-1] = 2\ntime.sleep(5)\n",
+        )
+        .unwrap();
+
+        let target = LocalHostTarget::new(app_data, policy.clone())
+            .with_cancel_grace(Duration::from_millis(200));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let req = ComputeExecutionRequest {
+            run_id: "run-oom".into(),
+            workspace_id: "ws-oom".into(),
+            script_path: DataURI::File { path: script_path },
+            working_dir: DataURI::File {
+                path: policy.scratch_dir.clone(),
+            },
+            read_only_mounts: vec![],
+            scratch_outputs_dir: DataURI::File {
+                path: policy.scratch_dir.join("outputs"),
+            },
+            env_profile: None,
+            extra_args: vec![],
+            extra_env: BTreeMap::new(),
+            network_policy: NetworkPolicy::Deny,
+            timeout_ms: 10_000,
+            max_scratch_bytes: DEFAULT_MAX_SCRATCH_BYTES,
+            max_scratch_files: DEFAULT_MAX_SCRATCH_FILES,
+        };
+        let details = target
+            .execute_with_details(&req, &cancel, false, None, 32)
+            .expect("watchdog captures structured memory exit");
+        let meta = details
+            .termination_meta
+            .expect("expected MEMORY_LIMIT_EXCEEDED termination_meta");
+        assert_eq!(meta.reason, MEMORY_LIMIT_EXCEEDED_REASON);
+        assert_eq!(meta.max_memory_mb, 32);
+        assert_eq!(details.result.exit_code, 137);
+        assert!(details
+            .result
+            .stderr_dehydrated
+            .contains(MEMORY_LIMIT_EXCEEDED_REASON));
+        assert!(!details.result.timed_out);
+        assert!(!details.result.cancelled);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_and_mounts_runtime_geo_python_read_only_and_ignores_user_pythonpath() {
+        let (root, app_data, policy) = temp_workspace("geo-python-ro");
+        // Missing dir returns None cleanly.
+        assert_eq!(resolve_runtime_geo_python_dir(&app_data), None);
+
+        // Symlinked runtime/geo_python must be rejected.
+        let real_geo_py = root.join("real_geo_python");
+        fs::create_dir_all(&real_geo_py).unwrap();
+        fs::write(
+            real_geo_py.join("_eostage_common_probe.py"),
+            "PROBE_OK = True\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            // Symlinked `runtime/` parent directory must be rejected.
+            let real_runtime = root.join("real_runtime");
+            fs::create_dir_all(real_runtime.join("geo_python")).unwrap();
+            std::os::unix::fs::symlink(&real_runtime, app_data.join("runtime")).unwrap();
+            assert_eq!(resolve_runtime_geo_python_dir(&app_data), None);
+            fs::remove_file(app_data.join("runtime")).unwrap();
+
+            // Symlinked `runtime/geo_python` leaf directory must be rejected.
+            fs::create_dir_all(app_data.join("runtime")).unwrap();
+            std::os::unix::fs::symlink(&real_geo_py, app_data.join("runtime/geo_python")).unwrap();
+            assert_eq!(resolve_runtime_geo_python_dir(&app_data), None);
+            fs::remove_file(app_data.join("runtime/geo_python")).unwrap();
+
+            // Symlinked `.py` entry inside `runtime/geo_python` must be rejected.
+            let entry_sym_dir = app_data.join("runtime/geo_python");
+            fs::create_dir_all(&entry_sym_dir).unwrap();
+            std::os::unix::fs::symlink(
+                real_geo_py.join("_eostage_common_probe.py"),
+                entry_sym_dir.join("_eostage_common_probe.py"),
+            )
+            .unwrap();
+            assert_eq!(resolve_runtime_geo_python_dir(&app_data), None);
+            fs::remove_dir_all(&entry_sym_dir).unwrap();
+        }
+
+        // Real directory is resolved and injected read-only even under `python -I -s`.
+        let geo_py_dir = app_data.join("runtime/geo_python");
+        fs::create_dir_all(&geo_py_dir).unwrap();
+        fs::write(
+            geo_py_dir.join("_eostage_common_probe.py"),
+            "PROBE_OK = True\n",
+        )
+        .unwrap();
+        assert!(resolve_runtime_geo_python_dir(&app_data).is_some());
+
+        // User-supplied PYTHONPATH is blocked by filter_extra_env.
+        let mut user_env = BTreeMap::new();
+        user_env.insert("PYTHONPATH".to_owned(), "/tmp/evil".to_owned());
+        assert!(filter_extra_env(&user_env).is_err());
+
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let script = r#"import json, os, _eostage_common_probe as p
+geo_dir = os.environ.get("EOSTAGE_GEO_PYTHON_DIR", "")
+write_blocked = False
+try:
+    with open(os.path.join(geo_dir, "evil.py"), "w", encoding="utf-8") as fh:
+        fh.write("x = 1")
+except PermissionError:
+    write_blocked = True
+print(json.dumps({
+    "probe_ok": bool(p.PROBE_OK),
+    "pythonpath_matches": os.environ.get("PYTHONPATH") == geo_dir,
+    "pythonhashseed": os.environ.get("PYTHONHASHSEED"),
+    "max_mem_env": os.environ.get("EOSTAGE_MAX_MEMORY_MB"),
+    "write_blocked": write_blocked,
+}))
+"#;
+        let out = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-geopy".into(),
+                script_rel_path: "scripts/check_geopy.py".into(),
+                script_content: Some(script.into()),
+                max_memory_mb: Some(512),
+                timeout_sec: 30,
+                auto_inspect: false,
+                ..Default::default()
+            },
+            Some("sess-geopy"),
+            &cancel,
+        )
+        .expect("runtime/geo_python run succeeds");
+        assert_eq!(
+            out.status,
+            GeoComputeStatus::Succeeded,
+            "stderr={}",
+            out.logs.stderr
+        );
+        let parsed: Value = serde_json::from_str(out.logs.stdout.trim()).unwrap();
+        assert_eq!(parsed["probe_ok"], json!(true));
+        assert_eq!(parsed["pythonpath_matches"], json!(true));
+        assert_eq!(parsed["pythonhashseed"], json!("0"));
+        assert_eq!(parsed["max_mem_env"], json!("512"));
+        assert_eq!(parsed["write_blocked"], json!(true));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merges_host_rehashed_worker_sidecar_into_lineage_and_manifest_with_backward_compat() {
+        let (root, app_data, policy) = temp_workspace("sidecar-merge");
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Run with NO sidecar emitted: backward-compatible manifest & valid chain.
+        let out_plain = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-sidecar".into(),
+                script_rel_path: "scripts/plain.py".into(),
+                script_content: Some(
+                    "import os\nopen(os.path.join(os.environ['EOSTAGE_OUTPUTS_DIR'], 'a.txt'), 'w').write('ok')\n"
+                        .into(),
+                ),
+                timeout_sec: 30,
+                auto_inspect: false,
+                ..Default::default()
+            },
+            Some("sess-sc"),
+            &cancel,
+        )
+        .expect("plain run succeeds");
+        assert_eq!(out_plain.status, GeoComputeStatus::Succeeded);
+        let plain_manifest: Value = serde_json::from_str(
+            &fs::read_to_string(
+                policy
+                    .scratch_dir
+                    .join(".runs")
+                    .join(&out_plain.run_id)
+                    .join("run_manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            plain_manifest["worker_lineage_sidecar"]["present"],
+            json!(false)
+        );
+
+        // 2. Run emitting sidecar with a tampered sha256 + traversal attempt + valid output.
+        let sc_script = r#"import hashlib, json, os
+out_dir = os.environ["EOSTAGE_OUTPUTS_DIR"]
+data = b'{"q":0.75}'
+p = os.path.join(out_dir, "opgd_results.json")
+with open(p, "wb") as fh:
+    fh.write(data)
+sidecar = {
+    "schema_version": "eostage.worker-lineage-sidecar.v1",
+    "skill_id": "geodetector-opgd",
+    "skill_version": "0.2.0",
+    "seed": 42,
+    "parameters": {"methods": ["geometric", "natural"]},
+    "outputs": [
+        {
+            "rel_path": "opgd_results.json",
+            "role": "results",
+            "sha256": "0" * 64,
+            "size_bytes": 99999,
+            "crs": "EPSG:32650",
+            "unit": "dimensionless",
+            "valid_fraction": 1.0
+        },
+        {
+            "rel_path": "../../.eostage/lineage.jsonl",
+            "sha256": hashlib.sha256(data).hexdigest()
+        }
+    ],
+    "qa_checks": [{"rule_id": "PHY-CRS-001", "status": "passed", "detail": "ok"}]
+}
+with open(os.path.join(out_dir, ".eostage_lineage_sidecar.json"), "w", encoding="utf-8") as fh:
+    json.dump(sidecar, fh)
+"#;
+        let out_sc = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-sidecar".into(),
+                script_rel_path: "scripts/emit_sc.py".into(),
+                script_content: Some(sc_script.into()),
+                timeout_sec: 30,
+                auto_inspect: false,
+                ..Default::default()
+            },
+            Some("sess-sc"),
+            &cancel,
+        )
+        .expect("sidecar run succeeds");
+        assert_eq!(
+            out_sc.status,
+            GeoComputeStatus::Succeeded,
+            "stderr={}",
+            out_sc.logs.stderr
+        );
+
+        let expected_hash = insar_agent::geo_compute::sha256_hex(br#"{"q":0.75}"#);
+        let lineage_text = fs::read_to_string(&policy.lineage_log).unwrap();
+        let last_entry: LineageEntry =
+            serde_json::from_str(lineage_text.lines().last().unwrap()).unwrap();
+        let lin_out = last_entry
+            .outputs
+            .iter()
+            .find(|o| o.rel_path.ends_with("opgd_results.json"))
+            .expect("verified output present in lineage.jsonl");
+        assert_eq!(lin_out.sha256, expected_hash);
+        assert_eq!(lin_out.size_bytes, br#"{"q":0.75}"#.len() as u64);
+        assert_eq!(lin_out.crs.as_deref(), Some("EPSG:32650"));
+        assert_eq!(lin_out.valid_fraction, Some(1.0));
+        assert_eq!(verify_lineage_chain(&policy.lineage_log).unwrap(), 2);
+
+        let sc_manifest: Value = serde_json::from_str(
+            &fs::read_to_string(
+                policy
+                    .scratch_dir
+                    .join(".runs")
+                    .join(&out_sc.run_id)
+                    .join("run_manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sc_manifest["worker_lineage_sidecar"]["present"],
+            json!(true)
+        );
+        assert_eq!(sc_manifest["worker_lineage_sidecar"]["valid"], json!(true));
+        assert_eq!(
+            sc_manifest["worker_lineage_sidecar"]["hash_mismatches"],
+            json!(1)
+        );
+        assert_eq!(
+            sc_manifest["worker_lineage_sidecar"]["rejected_outputs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // Sidecar was archived into .runs/<run_id>/ and unlinked from Zone-W.
+        assert!(policy
+            .scratch_dir
+            .join(".runs")
+            .join(&out_sc.run_id)
+            .join("worker_lineage_sidecar.json")
+            .is_file());
+        assert!(!policy
+            .scratch_dir
+            .join("outputs")
+            .join(WORKER_LINEAGE_SIDECAR_FILENAME)
+            .exists());
+
+        // 3. Sequential plain run AFTER sidecar run must NOT re-ingest stale provenance.
+        let out_after = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-sidecar".into(),
+                script_rel_path: "scripts/after.py".into(),
+                script_content: Some("print('clean-after')\n".into()),
+                timeout_sec: 30,
+                auto_inspect: false,
+                ..Default::default()
+            },
+            Some("sess-sc"),
+            &cancel,
+        )
+        .expect("post-sidecar run succeeds");
+        assert_eq!(out_after.status, GeoComputeStatus::Succeeded);
+        let after_manifest: Value = serde_json::from_str(
+            &fs::read_to_string(
+                policy
+                    .scratch_dir
+                    .join(".runs")
+                    .join(&out_after.run_id)
+                    .join("run_manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            after_manifest["worker_lineage_sidecar"]["present"],
+            json!(false)
+        );
+        let after_lineage_text = fs::read_to_string(&policy.lineage_log).unwrap();
+        let after_entry: LineageEntry =
+            serde_json::from_str(after_lineage_text.lines().last().unwrap()).unwrap();
+        assert!(after_entry.outputs.is_empty());
+
+        // 4. Failing run emitting a sidecar must NOT merge outputs into lineage.jsonl,
+        //    and must still unlink the sidecar from Zone-W.
+        let fail_sc_script = r#"import json, os, sys
+out_dir = os.environ["EOSTAGE_OUTPUTS_DIR"]
+sc = {
+    "schema_version": "eostage.worker-lineage-sidecar.v1",
+    "skill_id": "geodetector-opgd",
+    "outputs": [{"rel_path": "opgd_results.json", "role": "results"}]
+}
+with open(os.path.join(out_dir, ".eostage_lineage_sidecar.json"), "w", encoding="utf-8") as fh:
+    json.dump(sc, fh)
+sys.exit(1)
+"#;
+        let out_fail = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-sidecar".into(),
+                script_rel_path: "scripts/fail_sc.py".into(),
+                script_content: Some(fail_sc_script.into()),
+                timeout_sec: 30,
+                auto_inspect: false,
+                ..Default::default()
+            },
+            Some("sess-sc"),
+            &cancel,
+        )
+        .expect("fail sidecar run returns output");
+        assert_eq!(out_fail.status, GeoComputeStatus::Failed);
+        let fail_manifest: Value = serde_json::from_str(
+            &fs::read_to_string(
+                policy
+                    .scratch_dir
+                    .join(".runs")
+                    .join(&out_fail.run_id)
+                    .join("run_manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fail_manifest["worker_lineage_sidecar"]["merged_into_lineage"],
+            json!(false)
+        );
+        assert!(!policy
+            .scratch_dir
+            .join("outputs")
+            .join(WORKER_LINEAGE_SIDECAR_FILENAME)
+            .exists());
+        let fail_lineage_text = fs::read_to_string(&policy.lineage_log).unwrap();
+        let fail_entry: LineageEntry =
+            serde_json::from_str(fail_lineage_text.lines().last().unwrap()).unwrap();
+        assert!(fail_entry.outputs.is_empty());
+
+        // 5. Subdirectory `--out-dir` sidecar with S2 parity fields (`generated_at_utc`,
+        //    negative `seed`, `inputs`, `runtime`, output `stats`) is discovered & merged.
+        let sub_sc_script = r#"import hashlib, json, os
+sub_dir = os.path.join(os.environ["EOSTAGE_OUTPUTS_DIR"], "opgd_run")
+os.makedirs(sub_dir, exist_ok=True)
+data = b'{"q":0.81}'
+p = os.path.join(sub_dir, "sub_results.json")
+with open(p, "wb") as fh:
+    fh.write(data)
+h = hashlib.sha256(data).hexdigest()
+sc = {
+    "schema_version": "eostage.worker-lineage-sidecar.v1",
+    "generated_at_utc": "2026-12-31T01:02:03Z",
+    "skill_id": "geodetector-opgd",
+    "skill_version": "0.2.0",
+    "seed": -7,
+    "parameters": {"method": "geometric"},
+    "inputs": [{"rel_path": "raw/input.tif", "crs": "EPSG:32650"}],
+    "outputs": [{"rel_path": "sub_results.json", "role": "results", "sha256": h, "stats": {"min": 0.0, "max": 1.0}}],
+    "qa_checks": [{"rule_id": "PHY-CRS-001", "status": "passed", "detail": "ok"}],
+    "runtime": {"python": "3.11.9", "platform": "Darwin"}
+}
+with open(os.path.join(sub_dir, ".eostage_lineage_sidecar.json"), "w", encoding="utf-8") as fh:
+    json.dump(sc, fh)
+"#;
+        let out_sub = execute_geo_compute_request(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-sidecar".into(),
+                script_rel_path: "scripts/sub_sc.py".into(),
+                script_content: Some(sub_sc_script.into()),
+                timeout_sec: 30,
+                auto_inspect: false,
+                ..Default::default()
+            },
+            Some("sess-sc"),
+            &cancel,
+        )
+        .expect("subdir sidecar run succeeds");
+        assert_eq!(
+            out_sub.status,
+            GeoComputeStatus::Succeeded,
+            "stderr={}",
+            out_sub.logs.stderr
+        );
+        let sub_manifest: Value = serde_json::from_str(
+            &fs::read_to_string(
+                policy
+                    .scratch_dir
+                    .join(".runs")
+                    .join(&out_sub.run_id)
+                    .join("run_manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sub_manifest["worker_lineage_sidecar"]["generated_at_utc"],
+            json!("2026-12-31T01:02:03Z")
+        );
+        assert_eq!(sub_manifest["worker_lineage_sidecar"]["seed"], json!(-7));
+        assert_eq!(
+            sub_manifest["worker_lineage_sidecar"]["inputs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            sub_manifest["worker_lineage_sidecar"]["runtime"]["python"],
+            json!("3.11.9")
+        );
+        assert!(!policy
+            .scratch_dir
+            .join("outputs/opgd_run")
+            .join(WORKER_LINEAGE_SIDECAR_FILENAME)
+            .exists());
+        assert_eq!(verify_lineage_chain(&policy.lineage_log).unwrap(), 5);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merging_sidecar_full_digest_updates_sampled_fingerprint_strategy_to_sha256_full() {
+        use insar_agent::geo_compute::VerifiedSidecarOutput;
+        use insar_agent::lineage_fingerprint::FingerprintStrategy;
+
+        let mut lineage_outputs = vec![LineageOutput {
+            rel_path: "scratch/outputs/large_stack.tif".to_owned(),
+            sha256: "1".repeat(64),
+            size_bytes: 70 * 1024 * 1024,
+            fingerprint_strategy: Some(FingerprintStrategy::SampledSha256V1),
+            valid_fraction: None,
+            crs: Some("EPSG:32650".to_owned()),
+        }];
+
+        let verified = VerifiedSidecarOutput {
+            rel_path: "scratch/outputs/large_stack.tif".to_owned(),
+            host_sha256: "a".repeat(64),
+            worker_sha256: Some("a".repeat(64)),
+            hash_mismatch: false,
+            size_bytes: 70 * 1024 * 1024 + 16,
+            role: Some("raster".to_owned()),
+            crs: Some("EPSG:4326".to_owned()),
+            unit: Some("m".to_owned()),
+            vertical_datum: None,
+            valid_fraction: Some(0.95),
+            stats: None,
+        };
+
+        merge_verified_sidecar_output(&mut lineage_outputs, &verified);
+        assert_eq!(lineage_outputs.len(), 1);
+        let merged = &lineage_outputs[0];
+        assert_eq!(merged.sha256, "a".repeat(64));
+        assert_eq!(merged.size_bytes, 70 * 1024 * 1024 + 16);
+        assert_eq!(
+            merged.fingerprint_strategy,
+            Some(FingerprintStrategy::Sha256Full)
+        );
+        assert_eq!(merged.valid_fraction, Some(0.95));
+        assert_eq!(merged.crs.as_deref(), Some("EPSG:32650"));
     }
 }
