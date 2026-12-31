@@ -163,6 +163,7 @@ export function SpSelect({
     switch (e.key) {
       case "Escape":
         e.preventDefault();
+        e.stopPropagation();
         setIsOpen(false);
         triggerRef.current?.focus();
         break;
@@ -259,7 +260,8 @@ export function SpSelect({
             aria-label={ariaLabel}
             style={popupStyle ?? { position: "fixed", left: 0, top: 0, minWidth: 160 }}
             className={cn(
-              "z-[1200] w-max overflow-y-auto rounded-card border border-sp-line bg-sp-surface py-1 shadow-overlay animate-in fade-in-50 zoom-in-95 duration-fast outline-none",
+              Boolean(triggerRef.current?.closest(".sp-modern")) && "sp-modern",
+              "z-[3000] w-max overflow-y-auto rounded-card border border-sp-line bg-sp-surface py-1 shadow-overlay animate-in fade-in-50 zoom-in-95 duration-fast outline-none",
               popupClassName
             )}
           >

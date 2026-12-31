@@ -545,8 +545,46 @@ test("Round-1 fixes: SpSelect portals to body, completed XYZ cards show delivere
   const rowView = render(<DownloadTaskRow task={completedTask} compact={true} />);
   const rowSummary = rowView.getByTestId("task-summary-line").textContent || "";
   assert.ok(rowSummary.includes("22.7 MB"), `DownloadTaskRow must show delivered size 22.7 MB, got: ${rowSummary}`);
-  assert.ok(
+  assert.equal(
     rowSummary.includes("网络已接收") && rowSummary.includes("2.6 MB"),
+    true,
     `DownloadTaskRow must label network bytes 2.6 MB, got: ${rowSummary}`,
   );
+});
+
+test("SpSelect portal preserves sp-modern scope, uses z-[3000] above modals, and stops Escape propagation", async () => {
+  const { SpSelect } = await import("../ui/SpSelect.tsx");
+  let outerEscapeCount = 0;
+  const onWindowKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Escape") outerEscapeCount += 1;
+  };
+  window.addEventListener("keydown", onWindowKeyDown);
+  try {
+    const view = render(
+      <div className="sp-modern z-[2500]">
+        <SpSelect
+          value="a"
+          onChange={() => {}}
+          options={[
+            { value: "a", label: "Option A" },
+            { value: "b", label: "Option B" },
+          ]}
+          aria-label="模态内下拉"
+        />
+      </div>,
+    );
+    const trigger = view.getByRole("combobox", { name: "模态内下拉" });
+    fireEvent.click(trigger);
+    const listbox = document.body.querySelector('[role="listbox"]') as HTMLElement | null;
+    assert.ok(listbox !== null, "listbox must portal to document.body");
+    assert.ok(listbox.className.includes("z-[3000]"), `expected z-[3000], got: ${listbox.className}`);
+    assert.ok(listbox.className.includes("sp-modern"), `expected sp-modern scope on portal, got: ${listbox.className}`);
+
+    // Pressing Escape closes the open SpSelect and MUST NOT bubble to modal/window listeners.
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    assert.equal(document.body.querySelector('[role="listbox"]'), null);
+    assert.equal(outerEscapeCount, 0, "Escape inside open SpSelect must stopPropagation");
+  } finally {
+    window.removeEventListener("keydown", onWindowKeyDown);
+  }
 });
