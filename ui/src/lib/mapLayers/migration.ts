@@ -1185,6 +1185,11 @@ export function migrateLegacyWorkspaceState(
         ...migrated,
         pinned: existing.pinned || migrated.pinned,
       };
+    } else if (migrated.pinned && !existing.pinned) {
+      layersById[migrated.id] = {
+        ...existing,
+        pinned: true,
+      };
     }
     return migrated.id;
   };

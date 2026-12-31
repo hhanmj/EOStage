@@ -524,4 +524,71 @@ describe("unifiedMapLayerStore — SSOT Engine, Workspace Isolation & Lifecycle"
     const reFetched = store.getWorkspaceSnapshot("agent:ephemeral-0");
     assert.notStrictEqual(reFetched, emptySnap);
   });
+
+  it("upsertLayer recomputes swipeEligible default when origin or renderKind changes while honoring explicit overrides", () => {
+    store.upsertLayer("manual", {
+      id: "r-peer",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "Peer Raster",
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "/peer/{z}/{x}/{y}.png" },
+    });
+    const initial = store.upsertLayer("manual", {
+      id: "adaptive-layer",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "Raster Initially",
+      payload: { renderKind: "cog_image", imageUrl: "/a.png", bounds: [0, 0, 1, 1] },
+    });
+    assert.equal(initial.swipeEligible, true);
+
+    store.setSwipeState("manual", {
+      active: true,
+      leftLayerId: "adaptive-layer",
+      rightLayerId: "r-peer",
+    });
+    assert.equal(store.getWorkspaceSnapshot("manual").swipe.active, true);
+
+    // Upsert with vector payload and omitted swipeEligible -> recomputes default (false) and clears active swipe
+    const asVector = store.upsertLayer("manual", {
+      id: "adaptive-layer",
+      origin: "local_file",
+      renderKind: "geojson_vector",
+      title: "Now Vector",
+      payload: { renderKind: "geojson_vector", data: { type: "FeatureCollection", features: [] } },
+    });
+    assert.equal(asVector.swipeEligible, false);
+    assert.equal(store.getWorkspaceSnapshot("manual").swipe.active, false);
+
+    // Upsert back to raster with explicit swipeEligible: false -> honors explicit override
+    const asRasterExplicitFalse = store.upsertLayer("manual", {
+      id: "adaptive-layer",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "Back to Raster (explicit false)",
+      swipeEligible: false,
+      payload: { renderKind: "cog_image", imageUrl: "/b.png", bounds: [0, 0, 1, 1] },
+    });
+    assert.equal(asRasterExplicitFalse.swipeEligible, false);
+
+    // Upsert with same origin + renderKind and omitted swipeEligible -> preserves existing false
+    const sameKind = store.upsertLayer("manual", {
+      id: "adaptive-layer",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "Same Kind",
+      payload: { renderKind: "cog_image", imageUrl: "/c.png", bounds: [0, 0, 1, 1] },
+    });
+    assert.equal(sameKind.swipeEligible, false);
+
+    // Upsert with changed origin (local_file -> gee_cloud) and omitted swipeEligible -> recomputes default (true)
+    const changedOrigin = store.upsertLayer("manual", {
+      id: "adaptive-layer",
+      origin: "gee_cloud",
+      renderKind: "cog_image",
+      title: "Changed Origin",
+      payload: { renderKind: "cog_image", imageUrl: "/d.png", bounds: [0, 0, 1, 1] },
+    });
+    assert.equal(changedOrigin.swipeEligible, true);
+  });
 });

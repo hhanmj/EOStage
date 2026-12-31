@@ -498,8 +498,11 @@ export function createUnifiedMapLayerStore(
           reorderable: input.reorderable ?? existing?.reorderable ?? !isSystemLocked,
           swipeEligible:
             input.swipeEligible ??
-            existing?.swipeEligible ??
-            isDefaultSwipeEligible(input.origin, renderKind),
+            (existing &&
+            input.origin === existing.origin &&
+            renderKind === existing.renderKind
+              ? existing.swipeEligible
+              : isDefaultSwipeEligible(input.origin, renderKind)),
           hydrationStatus: input.hydrationStatus ?? "ready",
           ...(input.errorMessage !== undefined ? { errorMessage: input.errorMessage } : {}),
           ...(bbox ? { bbox } : {}),

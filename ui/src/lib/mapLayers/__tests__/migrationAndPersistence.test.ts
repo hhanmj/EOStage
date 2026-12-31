@@ -754,4 +754,43 @@ describe("unifiedPersistence.ts — Dehydrate, Hydrate, Debounce & Legacy Storag
     // Oldest unpinned layer dropped before newest
     assert.equal(savedLayers.some((l) => l.id === "unpinned-old"), false);
   });
+
+  it("preserves pinned: true across duplicate collision when richer unpinned record is absorbed before poorer pinned gee: duplicate", () => {
+    const migrated = migrateLegacyWorkspaceState({
+      workspaceId: "manual",
+      orderedLayerIds: ["ndvi-1", "gee:ndvi-1"],
+      layersById: {
+        // Richer unpinned record absorbed first
+        "ndvi-1": {
+          id: "ndvi-1",
+          title: "NDVI Rich",
+          datasetId: "COPERNICUS/S2_SR_HARMONIZED",
+          operation: "index_ndvi",
+          tileUrlTemplate: "/tiles/rich/{z}/{x}/{y}.png",
+          bbox: [116.8, 31.5, 117.6, 32.1],
+          pinned: false,
+          visMin: -0.2,
+          visMax: 0.8,
+          palette: ["#d73027", "#1a9850"],
+        },
+        // Poorer pinned gee: duplicate absorbed second
+        "gee:ndvi-1": {
+          id: "gee:ndvi-1",
+          title: "NDVI Sparse Pinned",
+          kind: "gee_raster",
+          origin: "gee",
+          pinned: true,
+        },
+      },
+    });
+
+    const winner = migrated.layersById["ndvi-1"];
+    assert.ok(winner);
+    assert.equal(winner.title, "NDVI Rich");
+    assert.equal(winner.pinned, true);
+    assert.equal(
+      winner.payload.renderKind === "xyz_tile" ? winner.payload.tileUrlTemplate : "",
+      "/tiles/rich/{z}/{x}/{y}.png",
+    );
+  });
 });
