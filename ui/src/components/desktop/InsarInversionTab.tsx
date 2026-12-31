@@ -755,6 +755,15 @@ export function InsarInversionTab({
   );
 
   const activeSourceKind = activeStack?.source_kind ?? null;
+  const handleChangeRadarBand = useCallback(
+    (nextBand: InsarRadarBand) => {
+      // Mark the currently rendered source kind as synced so a still-pending
+      // passive effect for this stack cannot overwrite the user's explicit choice.
+      prevSourceKindRef.current = activeSourceKind;
+      setSelectedRadarBand(nextBand);
+    },
+    [activeSourceKind],
+  );
   const handleSelectStudyAreaPreset = useCallback(
     (preset: InsarEmpiricalPresetSpec, band?: InsarRadarBand) => {
       const effectiveBand: InsarRadarBand =
@@ -762,6 +771,7 @@ export function InsarInversionTab({
       const effective = getEffectivePresetMintPyForBand(preset, effectiveBand);
       const toRamp = (raw: string): "no" | "linear" | "quadratic" =>
         raw === "linear" || raw === "quadratic" ? raw : "no";
+      prevSourceKindRef.current = activeSourceKind;
       setSelectedRadarBand(effectiveBand);
       setSelectedPresetId(preset.id);
       setCoherenceThresholdText(String(effective.networkMinCoherence));
@@ -3682,7 +3692,7 @@ export function InsarInversionTab({
                 presets={studyAreaPresets}
                 selectedPresetId={selectedPresetId}
                 band={selectedRadarBand}
-                onChangeBand={setSelectedRadarBand}
+                onChangeBand={handleChangeRadarBand}
                 onSelectPreset={handleSelectStudyAreaPreset}
                 solidEarthTides={solidEarthTides}
                 onChangeSolidEarthTides={setSolidEarthTides}
