@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { isNisarGslcH5Path } from "../../lib/nisarGslcClient";
+import { isNisarGslcH5Path } from "../../lib/nisarGslcClient.ts";
 
 export const INSAR_PROJECT_SCHEMA_VERSION = 1 as const;
 

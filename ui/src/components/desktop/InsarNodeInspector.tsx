@@ -2362,9 +2362,9 @@ export function InsarNodeInspector({
                 {isNisarRow && (
                   <div
                     data-testid={`insar-sbas-epoch-${idx}-nisar-self-contained`}
-                    className="text-[11px] text-sp-text-muted"
+                    className="text-xs text-sp-text-muted"
                   >
-                    NISAR GSLC HDF5 (self-contained metadata &amp; orbit)
+                    {t("panels.insarWorkbench.sbasNisarSelfContainedHint")}
                   </div>
                 )}
                 <div className="pt-0.5">
