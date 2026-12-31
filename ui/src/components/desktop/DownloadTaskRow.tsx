@@ -1875,7 +1875,22 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
         }),
       });
     }
-    if (tileProgressVm.bytesDownloaded > 0) {
+    const isTileTaskCompleted =
+      task.status === "completed" || tileProgressVm.effectivePhase === "completed";
+    if (isTileTaskCompleted) {
+      if (typeof task.done_bytes === "number" && task.done_bytes > 0) {
+        line2Parts.push({ text: formatBytes(task.done_bytes) });
+      }
+      const completedNetBytes =
+        typeof task.network_bytes_received === "number" && task.network_bytes_received > 0
+          ? task.network_bytes_received
+          : tileProgressVm.bytesDownloaded;
+      if (completedNetBytes > 0) {
+        line2Parts.push({
+          text: t("downloads.row.networkReceived", { bytes: formatBytes(completedNetBytes) }),
+        });
+      }
+    } else if (tileProgressVm.bytesDownloaded > 0) {
       line2Parts.push({ text: formatBytes(tileProgressVm.bytesDownloaded) });
     }
     const isActiveTileTransfer =

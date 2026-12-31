@@ -2096,11 +2096,43 @@ export function TaskCard({
                       </span>
                     </>
                   )}
-                  {tileProgressVm.bytesDownloaded > 0 && (
-                    <>
-                      <span>·</span>
-                      <span>{formatBytes(tileProgressVm.bytesDownloaded)}</span>
-                    </>
+                  {(task.status === "completed" || tileProgressVm.effectivePhase === "completed") ? (
+                    (() => {
+                      const completedNetBytes =
+                        typeof task.network_bytes_received === "number" &&
+                        task.network_bytes_received > 0
+                          ? task.network_bytes_received
+                          : tileProgressVm.bytesDownloaded;
+                      return (
+                        <>
+                          {typeof task.done_bytes === "number" && task.done_bytes > 0 && (
+                            <>
+                              <span>·</span>
+                              <span data-testid="task-card-delivered-size">
+                                {formatBytes(task.done_bytes)}
+                              </span>
+                            </>
+                          )}
+                          {completedNetBytes > 0 && (
+                            <>
+                              <span>·</span>
+                              <span data-testid="task-card-network-received">
+                                {t("downloads.row.networkReceived", {
+                                  bytes: formatBytes(completedNetBytes),
+                                })}
+                              </span>
+                            </>
+                          )}
+                        </>
+                      );
+                    })()
+                  ) : (
+                    tileProgressVm.bytesDownloaded > 0 && (
+                      <>
+                        <span>·</span>
+                        <span>{formatBytes(tileProgressVm.bytesDownloaded)}</span>
+                      </>
+                    )
                   )}
                   <span>·</span>
                   <span className="inline-block min-w-[9ch] tabular-nums">

@@ -4883,6 +4883,20 @@ impl TaskStore {
             download_rev,
             false,
         )?;
+        let prior_network_bytes: Option<u64> = transaction
+            .query_row(
+                "SELECT network_bytes_received FROM task_transfer_telemetry WHERE task_id = ?1",
+                params![task_request.task_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .and_then(|v| u64::try_from(v).ok());
+        let monotonic_network_bytes = match (prior_network_bytes, network_bytes_received) {
+            (Some(prior), Some(next)) => Some(next.max(prior)),
+            (Some(prior), None) => Some(prior),
+            (None, next) => next,
+        };
         crate::task_telemetry::save_task_transfer_telemetry_in_transaction(
             &transaction,
             &crate::task_telemetry::StoreTaskTransferTelemetryUpdate {
@@ -4891,7 +4905,7 @@ impl TaskStore {
                 transfer_active_millis: elapsed_millis.max(50),
                 updated_at: now_sec.to_owned(),
             },
-            network_bytes_received,
+            monotonic_network_bytes,
         )?;
         // The task is already queued from creation; mark completion against
         // its CURRENT runtime revision (not the download-result revision).

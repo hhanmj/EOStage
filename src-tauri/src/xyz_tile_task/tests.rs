@@ -5030,3 +5030,126 @@ fn tile_cache_dir_isolated_by_output_name_and_guarded_by_exclusive_lock() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resume_and_repair_seed_cumulative_cached_bytes_excluding_rectified_layers() {
+    use crate::xyz_tile_task::telemetry::TileProgressTracker;
+    use crate::xyz_tile_task::tile_cache::{
+        TileCacheDb, TILE_LAYER_BASE, TILE_LAYER_OVERLAY, TILE_LAYER_RECTIFIED_BASE,
+        TILE_LAYER_RECTIFIED_OVERLAY,
+    };
+    use crate::xyz_tile_task::writers::XyzTileWriterSession;
+
+    let dir = unique_temp_dir("cumulative_cached_bytes");
+    let cache_dir = dir.join("cache");
+    let mut cache =
+        TileCacheDb::open_or_resume(&cache_dir, "fp-cum-bytes", false).expect("open cache db");
+    cache
+        .put_ok(
+            12,
+            1,
+            1,
+            TILE_LAYER_BASE,
+            vec![1u8; 1200],
+            Some("jpg"),
+            Some(200),
+        )
+        .expect("put base tile");
+    cache
+        .put_ok(
+            12,
+            1,
+            1,
+            TILE_LAYER_OVERLAY,
+            vec![2u8; 300],
+            Some("png"),
+            Some(200),
+        )
+        .expect("put overlay tile");
+    // Synthetic rectified layers must NOT inflate network_bytes_received.
+    cache
+        .put_ok(
+            12,
+            1,
+            1,
+            TILE_LAYER_RECTIFIED_BASE,
+            vec![3u8; 5000],
+            Some("png"),
+            None,
+        )
+        .expect("put rectified base");
+    cache
+        .put_ok(
+            12,
+            1,
+            1,
+            TILE_LAYER_RECTIFIED_OVERLAY,
+            vec![4u8; 2500],
+            Some("png"),
+            None,
+        )
+        .expect("put rectified overlay");
+    assert_eq!(cache.cached_raw_bytes(), 1500);
+    cache.close_preserving_files();
+
+    // Seed tracker on simulated resume/repair and verify cumulative bytes are preserved.
+    let mut reopened =
+        TileCacheDb::open_or_resume(&cache_dir, "fp-cum-bytes", true).expect("reopen cache db");
+    let tracker = TileProgressTracker::new(
+        "task-cum-1".to_owned(),
+        "item-1".to_owned(),
+        4,
+        10_000,
+        None,
+        None,
+    );
+    tracker.seed_bytes_downloaded(reopened.cached_raw_bytes());
+    tracker.record_cached_batch(1);
+    assert_eq!(tracker.snapshot().bytes_downloaded, 1500);
+    tracker.record_repaired(450);
+    assert_eq!(tracker.snapshot().bytes_downloaded, 1950);
+    reopened.close_preserving_files();
+
+    // MBTiles direct-container session staging_bytes_written() reflects SQLite + pending bytes.
+    let mbtiles_path = dir.join("out.mbtiles");
+    let mut mbtiles = XyzTileWriterSession::open(
+        XyzExportFormat::Mbtiles,
+        &mbtiles_path,
+        "fp-mbtiles-bytes",
+        false,
+    )
+    .expect("open mbtiles");
+    mbtiles
+        .write_tile(12, 1, 1, &vec![7u8; 700], Some("png"))
+        .expect("write mbtile");
+    assert_eq!(mbtiles.staging_bytes_written(), 700);
+    let _ = mbtiles.pause_and_flush();
+    drop(mbtiles);
+    let reopened_mb = XyzTileWriterSession::open(
+        XyzExportFormat::Mbtiles,
+        &mbtiles_path,
+        "fp-mbtiles-bytes",
+        true,
+    )
+    .expect("reopen mbtiles");
+    assert_eq!(reopened_mb.staging_bytes_written(), 700);
+    drop(reopened_mb);
+
+    // RawFolder direct-container session staging_bytes_written() preserves initial_bytes on resume.
+    let raw_dir = dir.join("raw_tiles");
+    let mut raw =
+        XyzTileWriterSession::open(XyzExportFormat::RawFolder, &raw_dir, "fp-raw-bytes", false)
+            .expect("open raw folder");
+    raw.write_tile(12, 2, 3, &vec![9u8; 640], Some("jpg"))
+        .expect("write raw tile");
+    assert_eq!(raw.staging_bytes_written(), 640);
+    let _ = raw.pause_and_flush();
+    drop(raw);
+    let reopened_raw =
+        XyzTileWriterSession::open(XyzExportFormat::RawFolder, &raw_dir, "fp-raw-bytes", true)
+            .expect("reopen raw folder");
+    assert_eq!(reopened_raw.staging_bytes_written(), 640);
+    drop(reopened_raw);
+
+    let _ = fs::remove_dir_all(&dir);
+}

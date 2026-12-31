@@ -933,7 +933,7 @@ fn query_metadata_layer_once_with_options(
                     Ok(body) => {
                         if let Some(err_obj) = body.get("error") {
                             let err_code = err_obj["code"].as_i64().unwrap_or(0);
-                            if err_code >= 500 && attempt < 2 {
+                            if err_code >= 500 && attempt + 1 < attempts {
                                 continue;
                             }
                             if err_code >= 500 {
@@ -945,14 +945,14 @@ fn query_metadata_layer_once_with_options(
                         return MetadataQueryOutcome::Features(features);
                     }
                     Err(e) => {
-                        if attempt == 2 {
+                        if attempt + 1 >= attempts {
                             return MetadataQueryOutcome::TransientError(e.to_string());
                         }
                     }
                 }
             }
             Err(e) => {
-                if attempt == 2 {
+                if attempt + 1 >= attempts {
                     return MetadataQueryOutcome::TransientError(e.to_string());
                 }
             }
@@ -1928,6 +1928,13 @@ pub(crate) fn inspect_point_dates_bounded_with_versions(
                                 aborted = true;
                                 break;
                             }
+                            MetadataQueryOutcome::TransientError(_)
+                                if Instant::now() >= deadline =>
+                            {
+                                timed_out_ref.store(true, Ordering::Release);
+                                aborted = true;
+                                break;
+                            }
                             _ => {}
                         }
                     }
@@ -2581,5 +2588,149 @@ mod tests {
         assert!(res.partial);
         assert_eq!(res.inspected_count, 0);
         assert_eq!(res.total_count, 1);
+    }
+
+    #[test]
+    fn inspect_point_dates_breaks_on_json_5xx_and_flags_deadline_straddle() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wb_inspect_p2b_{}_{}",
+            std::process::id(),
+            SCAN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let hits_5xx = Arc::new(AtomicUsize::new(0));
+        let hits_5xx_srv = Arc::clone(&hits_5xx);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind p2b mock");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
+        listener.set_nonblocking(true).expect("nonblocking");
+        let srv = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_ref.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let hits_inner = Arc::clone(&hits_5xx_srv);
+                        handles.push(std::thread::spawn(move || {
+                            let mut buf = [0u8; 2048];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            let req_line = String::from_utf8_lossy(&buf[..n])
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .to_owned();
+                            if req_line.contains("/json503/") {
+                                hits_inner.fetch_add(1, Ordering::AcqRel);
+                                let body = json!({
+                                    "error": { "code": 503, "message": "Service unavailable" }
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = s.write_all(resp.as_bytes());
+                            } else {
+                                std::thread::sleep(Duration::from_millis(260));
+                                let _ = s.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{truncated",
+                                );
+                            }
+                        }));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        // 1) ArcGIS HTTP-200 JSON 503 must return DeadService5xx and stop layer cascade on attempt 1.
+        let base_url = Url::parse(&format!("http://{addr}/json503/MapServer")).expect("url");
+        let outcome = query_metadata_layer_once_with_options(
+            &tmp_dir,
+            &base_url,
+            3,
+            [114.0, 30.0, 114.01, 30.01],
+            false,
+            2,
+            1,
+            None,
+            None,
+        );
+        assert!(
+            matches!(outcome, MetadataQueryOutcome::DeadService5xx(_)),
+            "expected DeadService5xx on HTTP-200 JSON 503 with max_attempts=1"
+        );
+        let dead_versions = vec![WaybackVersion {
+            release_num: "777".to_owned(),
+            release_date: "2026-01-01".to_owned(),
+            label: "WB 777".to_owned(),
+            item_url: String::new(),
+            metadata_layer_url: format!("http://{addr}/json503/MapServer"),
+            layer_identifier: "WB_777".to_owned(),
+            tile_url_template: String::new(),
+        }];
+        let before = hits_5xx.load(Ordering::Acquire);
+        let _ = inspect_point_dates_bounded_with_versions(
+            &tmp_dir,
+            114.3,
+            30.5,
+            16,
+            &[777],
+            &dead_versions,
+            Duration::from_secs(5),
+            2,
+            None,
+        )
+        .expect("dead service inspect");
+        assert_eq!(
+            hits_5xx.load(Ordering::Acquire) - before,
+            1,
+            "JSON 503 with max_attempts=1 must break out of the fallback layer cascade after 1 call"
+        );
+
+        // 2) Deadline-straddling slow request on final layer must flag timed_out=true and omit false capture_date: None entry.
+        let slow_versions = vec![WaybackVersion {
+            release_num: "888".to_owned(),
+            release_date: "2026-02-01".to_owned(),
+            label: "WB 888".to_owned(),
+            item_url: String::new(),
+            metadata_layer_url: format!("http://{addr}/straddle/MapServer"),
+            layer_identifier: "WB_888".to_owned(),
+            tile_url_template: String::new(),
+        }];
+        let res = inspect_point_dates_bounded_with_versions(
+            &tmp_dir,
+            114.3,
+            30.5,
+            10,
+            &[888],
+            &slow_versions,
+            Duration::from_millis(120),
+            1,
+            None,
+        )
+        .expect("straddle inspect");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert!(
+            res.timed_out,
+            "deadline-straddling error must set timed_out=true"
+        );
+        assert_eq!(
+            res.items.len(),
+            0,
+            "deadline-straddling failure must not emit false capture_date: None row"
+        );
     }
 }

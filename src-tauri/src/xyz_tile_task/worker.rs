@@ -430,6 +430,10 @@ fn run_direct_container_pipeline(
         }
     };
 
+    if spec.resume || spec.repair_missing_only {
+        tracker.seed_bytes_downloaded(writer.staging_bytes_written());
+    }
+
     let header_map = match build_header_map(&spec.validated_headers) {
         Ok(h) => Arc::new(h),
         Err(err) => {
@@ -950,6 +954,9 @@ fn run_sqlite_cached_pipeline(
     };
 
     let cached_count = cached_base_ok.len() as u64;
+    if cached_count > 0 || !cached_overlay_ok.is_empty() {
+        tracker.seed_bytes_downloaded(cache.cached_raw_bytes());
+    }
     if cached_count > 0 {
         tracker.record_cached_batch(cached_count);
     }

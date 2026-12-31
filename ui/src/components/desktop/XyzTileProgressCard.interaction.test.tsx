@@ -456,3 +456,97 @@ test("XYZ task domain resolves to basemap_tiles and TaskDetailView hides raw ope
     assert.ok(span.className.includes("whitespace-nowrap"), `stat token must have whitespace-nowrap: ${span.textContent}`);
   }
 });
+
+test("Round-1 fixes: SpSelect portals to body, completed XYZ cards show delivered + labeled network bytes, and taskDataTypeKey returns canonical builtin:basemap_tiles", async () => {
+  const { SpSelect } = await import("../ui/SpSelect.tsx");
+  const { taskDataTypeKey, taskDataTypeLabel } = await import("./downloadFilterLogic.ts");
+  const { setCurrentLocale } = await import("../../i18n/index.ts");
+
+  // P2-C: canonical key across locales and empty dataset with open_geodata.xyz_tiles provider
+  assert.equal(
+    taskDataTypeKey({ dataset: "xyz_tiles", source_provider_id: "open_geodata.xyz_tiles" }),
+    "builtin:basemap_tiles",
+  );
+  assert.equal(
+    taskDataTypeKey({ dataset: "", source_provider_id: "open_geodata.xyz_tiles" }),
+    "builtin:basemap_tiles",
+  );
+  setCurrentLocale("zh-CN");
+  assert.equal(taskDataTypeLabel("builtin:basemap_tiles"), "瓦片底图");
+  setCurrentLocale("en");
+  assert.equal(taskDataTypeLabel("builtin:basemap_tiles"), "Basemap Tiles");
+  setCurrentLocale("ja");
+  assert.equal(taskDataTypeLabel("builtin:basemap_tiles"), "ベースマップタイル");
+  setCurrentLocale("zh-CN");
+
+  // P1-A: SpSelect listbox portals into document.body with position: fixed
+  let picked = "";
+  const selectView = render(
+    <div style={{ overflow: "hidden", width: 200 }}>
+      <SpSelect
+        value="a"
+        onChange={(v) => {
+          picked = v;
+        }}
+        options={[
+          { value: "a", label: "NASA MODIS Terra", description: "全球每日真彩色 (250m · Z9)" },
+          { value: "b", label: "NASA VIIRS Suomi NPP", description: "全球每日真彩色 (375m · Z9)" },
+        ]}
+        aria-label="图源选择"
+      />
+    </div>,
+  );
+  fireEvent.click(selectView.getByRole("combobox", { name: "图源选择" }));
+  const listbox = document.body.querySelector('[role="listbox"]') as HTMLElement | null;
+  assert.ok(listbox !== null, "SpSelect listbox must render via portal in document.body");
+  assert.equal(
+    selectView.container.contains(listbox),
+    false,
+    "SpSelect listbox must NOT be trapped inside overflow-hidden sidebar container",
+  );
+  assert.equal(listbox.style.position, "fixed");
+  const optB = Array.from(listbox.querySelectorAll('[role="option"]')).find((el) =>
+    el.textContent?.includes("NASA VIIRS"),
+  );
+  assert.ok(optB !== undefined);
+  fireEvent.click(optB);
+  assert.equal(picked, "b");
+  assert.equal(document.body.querySelector('[role="listbox"]'), null);
+
+  // P2-A: Same-session completed XYZ DownloadTaskRow & TaskCard show delivered size + labeled network bytes
+  const completedTask = makeXyzTask({
+    task_id: "geodata-xyz_tiles-done-r1",
+    status: "completed",
+    name: "Esri World Imagery · Z12",
+    done_bytes: 23_834_948,
+    total_bytes: 23_834_948,
+    network_bytes_received: 2_726_297,
+  });
+  act(() => {
+    ingestXyzTileProgress({
+      task_id: completedTask.task_id,
+      item_id: "item-done-r1",
+      total_tiles: 164,
+      completed_tiles: 164,
+      failed_tiles: 0,
+      skipped_tiles: 0,
+      bytes_downloaded: 2_726_297,
+      speed_bps: 0,
+      phase: "completed",
+    });
+  });
+  const cardView = render(<TaskCard task={completedTask} />);
+  const cardText = cardView.container.textContent || "";
+  assert.ok(cardText.includes("22.7 MB"), `TaskCard must show delivered size 22.7 MB, got: ${cardText}`);
+  assert.ok(
+    cardText.includes("网络已接收") && cardText.includes("2.6 MB"),
+    `TaskCard must label network bytes 2.6 MB, got: ${cardText}`,
+  );
+  const rowView = render(<DownloadTaskRow task={completedTask} compact={true} />);
+  const rowSummary = rowView.getByTestId("task-summary-line").textContent || "";
+  assert.ok(rowSummary.includes("22.7 MB"), `DownloadTaskRow must show delivered size 22.7 MB, got: ${rowSummary}`);
+  assert.ok(
+    rowSummary.includes("网络已接收") && rowSummary.includes("2.6 MB"),
+    `DownloadTaskRow must label network bytes 2.6 MB, got: ${rowSummary}`,
+  );
+});

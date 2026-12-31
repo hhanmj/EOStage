@@ -1,4 +1,5 @@
-import React, { useState, useRef, useEffect, useId } from "react";
+import React, { useState, useRef, useEffect, useLayoutEffect, useId, useCallback } from "react";
+import { createPortal } from "react-dom";
 import { ChevronDown, Check } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -38,6 +39,7 @@ export function SpSelect({
 }: SpSelectProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const [popupStyle, setPopupStyle] = useState<React.CSSProperties | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const listboxRef = useRef<HTMLUListElement>(null);
@@ -45,13 +47,94 @@ export function SpSelect({
 
   const selectedOption = options.find((opt) => opt.value === value);
 
-  // 点击外部关闭
+  const updatePopupPosition = useCallback(() => {
+    const triggerEl = triggerRef.current;
+    if (!triggerEl || typeof window === "undefined") {
+      setPopupStyle(null);
+      return;
+    }
+    const rect = triggerEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 8;
+    const gap = 4;
+    const maxAllowedHeight = 256; // matches max-h-64
+    const spaceBelow = Math.max(0, vh - rect.bottom - margin - gap);
+    const spaceAbove = Math.max(0, rect.top - margin - gap);
+    const estimatedHeight = Math.min(maxAllowedHeight, Math.max(44, options.length * 36 + 12));
+    const flipUp = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(88, Math.min(maxAllowedHeight, flipUp ? spaceAbove : spaceBelow));
+    const left = Math.max(margin, Math.min(rect.left, vw - margin - Math.min(rect.width, vw - margin * 2)));
+
+    setPopupStyle(
+      flipUp
+        ? {
+            position: "fixed",
+            left,
+            bottom: Math.max(margin, vh - rect.top + gap),
+            minWidth: rect.width,
+            maxWidth: `min(460px, ${Math.max(120, vw - left - margin)}px)`,
+            maxHeight,
+          }
+        : {
+            position: "fixed",
+            left,
+            top: Math.max(margin, rect.bottom + gap),
+            minWidth: rect.width,
+            maxWidth: `min(460px, ${Math.max(120, vw - left - margin)}px)`,
+            maxHeight,
+          },
+    );
+  }, [options.length]);
+
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      setPopupStyle(null);
+      return;
+    }
+    updatePopupPosition();
+  }, [isOpen, updatePopupPosition]);
+
+  // Reposition/close on ancestor scroll or window resize
+  useEffect(() => {
+    if (!isOpen || typeof window === "undefined") return;
+    const handleScroll = (e: Event) => {
+      if (listboxRef.current && e.target instanceof Node && listboxRef.current.contains(e.target)) {
+        return;
+      }
+      const triggerEl = triggerRef.current;
+      if (!triggerEl) {
+        setIsOpen(false);
+        return;
+      }
+      const rect = triggerEl.getBoundingClientRect();
+      if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
+        setIsOpen(false);
+        return;
+      }
+      updatePopupPosition();
+    };
+    const handleResize = () => updatePopupPosition();
+    window.addEventListener("scroll", handleScroll, true);
+    window.addEventListener("resize", handleResize);
+    return () => {
+      window.removeEventListener("scroll", handleScroll, true);
+      window.removeEventListener("resize", handleResize);
+    };
+  }, [isOpen, updatePopupPosition]);
+
+  // 点击外部关闭（同时检查 trigger 容器与 portaled listbox）
   useEffect(() => {
     if (!isOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setIsOpen(false);
+      const target = e.target as Node;
+      if (
+        containerRef.current?.contains(target) ||
+        listboxRef.current?.contains(target)
+      ) {
+        return;
       }
+      setIsOpen(false);
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
@@ -166,64 +249,68 @@ export function SpSelect({
         />
       </button>
 
-      {isOpen && (
-        <ul
-          id={listboxId}
-          ref={listboxRef}
-          role="listbox"
-          tabIndex={-1}
-          aria-label={ariaLabel}
-          className={cn(
-            "absolute left-0 min-w-full w-max max-w-[min(460px,calc(100vw-24px))] z-50 mt-1 max-h-64 overflow-y-auto rounded-card border border-sp-line bg-sp-surface py-1 shadow-overlay animate-in fade-in-50 zoom-in-95 duration-fast outline-none",
-            popupClassName
-          )}
-        >
-          {options.map((opt, idx) => {
-            const isSelected = opt.value === value;
-            const isHighlighted = idx === highlightedIndex;
+      {isOpen && (() => {
+        const listboxNode = (
+          <ul
+            id={listboxId}
+            ref={listboxRef}
+            role="listbox"
+            tabIndex={-1}
+            aria-label={ariaLabel}
+            style={popupStyle ?? { position: "fixed", left: 0, top: 0, minWidth: 160 }}
+            className={cn(
+              "z-[1200] w-max overflow-y-auto rounded-card border border-sp-line bg-sp-surface py-1 shadow-overlay animate-in fade-in-50 zoom-in-95 duration-fast outline-none",
+              popupClassName
+            )}
+          >
+            {options.map((opt, idx) => {
+              const isSelected = opt.value === value;
+              const isHighlighted = idx === highlightedIndex;
 
-            return (
-              <li
-                key={opt.value}
-                role="option"
-                title={opt.description ? `${opt.label} — ${opt.description}` : opt.label}
-                aria-selected={isSelected}
-                aria-disabled={opt.disabled}
-                onClick={() => handleSelect(opt)}
-                onMouseEnter={() => !opt.disabled && setHighlightedIndex(idx)}
-                className={cn(
-                  "relative flex items-center justify-between gap-2 px-2.5 py-1.5 cursor-pointer text-xs transition-colors",
-                  isHighlighted && !opt.disabled && "bg-sp-hover",
-                  isSelected && "font-semibold text-sp-text",
-                  !isSelected && "text-sp-text-secondary",
-                  opt.disabled && "opacity-40 cursor-not-allowed hover:bg-transparent"
-                )}
-              >
-                <div className="flex flex-col min-w-0 flex-1">
-                  <span
-                    className="eo-bold-reserve justify-items-start self-start max-w-full"
-                    data-label={opt.label}
-                  >
-                    <span className="whitespace-nowrap">{opt.label}</span>
-                  </span>
-                  {opt.description && (
-                    <span className="text-sp-text-muted text-xs whitespace-normal leading-tight">
-                      {opt.description}
-                    </span>
-                  )}
-                </div>
-                <Check
-                  aria-hidden="true"
+              return (
+                <li
+                  key={opt.value}
+                  role="option"
+                  title={opt.description ? `${opt.label} — ${opt.description}` : opt.label}
+                  aria-selected={isSelected}
+                  aria-disabled={opt.disabled}
+                  onClick={() => handleSelect(opt)}
+                  onMouseEnter={() => !opt.disabled && setHighlightedIndex(idx)}
                   className={cn(
-                    "w-3.5 h-3.5 text-sp-accent shrink-0 transition-opacity duration-fast",
-                    isSelected ? "opacity-100" : "opacity-0",
+                    "relative flex items-center justify-between gap-2 px-2.5 py-1.5 cursor-pointer text-xs transition-colors",
+                    isHighlighted && !opt.disabled && "bg-sp-hover",
+                    isSelected && "font-semibold text-sp-text",
+                    !isSelected && "text-sp-text-secondary",
+                    opt.disabled && "opacity-40 cursor-not-allowed hover:bg-transparent"
                   )}
-                />
-              </li>
-            );
-          })}
-        </ul>
-      )}
+                >
+                  <div className="flex flex-col min-w-0 flex-1">
+                    <span
+                      className="eo-bold-reserve justify-items-start self-start max-w-full"
+                      data-label={opt.label}
+                    >
+                      <span className="whitespace-nowrap">{opt.label}</span>
+                    </span>
+                    {opt.description && (
+                      <span className="text-sp-text-muted text-xs whitespace-normal leading-tight">
+                        {opt.description}
+                      </span>
+                    )}
+                  </div>
+                  <Check
+                    aria-hidden="true"
+                    className={cn(
+                      "w-3.5 h-3.5 text-sp-accent shrink-0 transition-opacity duration-fast",
+                      isSelected ? "opacity-100" : "opacity-0",
+                    )}
+                  />
+                </li>
+              );
+            })}
+          </ul>
+        );
+        return typeof document !== "undefined" ? createPortal(listboxNode, document.body) : listboxNode;
+      })()}
     </div>
   );
 }
