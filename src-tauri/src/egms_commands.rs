@@ -5,6 +5,8 @@
 //! endpoints never echo service key JSON, client/user IDs, PEM data, or bearer
 //! tokens.
 
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -19,12 +21,14 @@ use insar_download::{
 };
 use insar_provider::declarative_catalog::spatial::AoiPolygon;
 use insar_provider::egms::{
-    validate_bbox, validate_safe_token, ClmsServiceKey, CommunityMirrorClient,
-    CommunityMirrorConfig, EgmsClient, EgmsClientConfig, EgmsDirection, EgmsError, EgmsLevel,
-    EgmsOrthoComponent, EgmsRelease, EgmsSearchRequest, EgmsSwath, EgmsTileHit,
-    COMMUNITY_MIRROR_PROVENANCE, DEFAULT_MAX_DOWNLOAD_BYTES, EGMS_ATTRIBUTION,
-    OFFICIAL_EGMS_PROVENANCE,
+    plan_egms_query_bboxes, resolve_archive_download_url, validate_bbox, validate_safe_token,
+    ClmsServiceKey, CommunityMirrorClient, CommunityMirrorConfig, EgmsClient, EgmsClientConfig,
+    EgmsDirection, EgmsError, EgmsLevel, EgmsOrthoComponent, EgmsRelease, EgmsSearchRequest,
+    EgmsSwath, EgmsTileHit, COMMUNITY_MIRROR_PROVENANCE, DEFAULT_MAX_DOWNLOAD_BYTES,
+    EGMS_ATTRIBUTION, OFFICIAL_EGMS_PROVENANCE,
 };
+use insar_provider::open_science::parse_aoi_geojson;
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -45,6 +49,7 @@ pub(crate) const MAX_EGMS_ZIP_COMPRESSION_RATIO: u64 = 100;
 const MIN_RATIO_CHECK_UNCOMPRESSED_BYTES: u64 = 1024 * 1024; // 1 MiB
 const ZIP_VERIFY_CHUNK_BYTES: usize = 64 * 1024;
 const EGMS_SIDECAR_SUFFIX: &str = ".meta.json";
+const REDACTED_MARKER: &str = "[redacted]";
 
 static PARTIAL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -121,7 +126,11 @@ pub struct EgmsSearchTilesResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgmsDownloadTileRequest {
-    pub download_url: String,
+    /// Explicit EGMS download URL. May be omitted (or `"[redacted]"`) when
+    /// `query_id` and `filename` are provided, in which case the canonical URL
+    /// is rebuilt deterministically against the configured archive base URL.
+    #[serde(default)]
+    pub download_url: Option<String>,
     pub filename: String,
     #[serde(default)]
     pub workspace_id: Option<String>,
@@ -171,6 +180,29 @@ impl Default for ZipLimits {
             max_entries: MAX_EGMS_ZIP_ENTRIES,
             max_uncompressed_bytes: MAX_EGMS_ZIP_UNCOMPRESSED_BYTES,
             max_compression_ratio: MAX_EGMS_ZIP_COMPRESSION_RATIO,
+        }
+    }
+}
+
+/// RAII cleanup guard for staging files strictly created and owned by the current call.
+struct StagingFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_file(p);
         }
     }
 }
@@ -286,6 +318,103 @@ fn validate_optional_token(raw: Option<&str>, field: &str) -> Result<Option<Stri
     }
 }
 
+pub(crate) fn is_redacted_or_empty_url(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => true,
+        Some(s) => s.eq_ignore_ascii_case(REDACTED_MARKER),
+    }
+}
+
+fn validate_explicit_download_url(base_url: &Url, raw_url: &str) -> Result<Url, ShellError> {
+    let trimmed = raw_url.trim();
+    let parsed = Url::parse(trimmed).map_err(|err| {
+        egms_err(
+            "EGMS_BLOCKED_URL",
+            "egms.blocked_url",
+            format!("malformed download URL: {err}"),
+        )
+    })?;
+    let base_path = base_url.path().trim_end_matches('/');
+    let required_prefix = format!("{base_path}/download/");
+    if parsed.origin() != base_url.origin()
+        || !parsed.path().starts_with(&required_prefix)
+        || parsed.path().len() == required_prefix.len()
+        || parsed.path().contains("..")
+        || parsed.path().contains('\\')
+        || parsed.path().contains('%')
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(egms_err(
+            "EGMS_BLOCKED_URL",
+            "egms.blocked_url",
+            "download URL must match EGMS Archive API origin and /download/ prefix",
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Resolves the canonical EGMS Archive API download URL.
+///
+/// - When `explicit_url` is omitted, empty, or `"[redacted]"` (produced by
+///   `sanitize_for_agent_trace`), deterministically builds the URL from
+///   `(base_url, query_id, clean_filename)`.
+/// - When `explicit_url` is provided, strictly validates its origin and
+///   `/download/` prefix first. If `safe_value` stripped `?id=<query_id>` from
+///   that validated URL, rebuilds the canonical URL using `query_id`.
+pub(crate) fn resolve_egms_download_url(
+    base_url: &Url,
+    explicit_url: Option<&str>,
+    query_id: Option<&str>,
+    clean_filename: &str,
+) -> Result<String, ShellError> {
+    if is_redacted_or_empty_url(explicit_url) {
+        let qid = query_id.ok_or_else(|| {
+            egms_err(
+                "EGMS_INVALID_REQUEST",
+                "egms.invalid_request",
+                "download_url was omitted or redacted; query_id is required alongside filename",
+            )
+        })?;
+        return resolve_archive_download_url(base_url, qid, clean_filename)
+            .map(|u| u.to_string())
+            .map_err(map_egms_error);
+    }
+
+    let raw_url = explicit_url.unwrap_or_default();
+    let parsed = validate_explicit_download_url(base_url, raw_url)?;
+    let has_id_param = parsed
+        .query_pairs()
+        .any(|(k, v)| k == "id" && !v.trim().is_empty());
+    if has_id_param {
+        return Ok(parsed.to_string());
+    }
+
+    if let Some(qid) = query_id {
+        return resolve_archive_download_url(base_url, qid, clean_filename)
+            .map(|u| u.to_string())
+            .map_err(map_egms_error);
+    }
+
+    Err(egms_err(
+        "EGMS_INVALID_REQUEST",
+        "egms.invalid_request",
+        "download_url is missing query parameter `id` and no query_id was provided",
+    ))
+}
+
+fn canonical_url_without_query(raw_url: &str) -> String {
+    match Url::parse(raw_url) {
+        Ok(mut u) => {
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => String::new(),
+    }
+}
+
 fn bbox_to_aoi_polygon(bbox: [f64; 4]) -> Result<AoiPolygon, ShellError> {
     let [west, south, east, north] = validate_bbox(bbox).map_err(map_egms_error)?;
     if east <= west || north <= south {
@@ -307,156 +436,33 @@ fn bbox_to_aoi_polygon(bbox: [f64; 4]) -> Result<AoiPolygon, ShellError> {
     })
 }
 
-fn parse_ring_coords(val: &Value, field: &str) -> Result<Vec<[f64; 2]>, ShellError> {
-    let arr = val.as_array().ok_or_else(|| {
-        egms_err(
-            "EGMS_INVALID_REQUEST",
-            "egms.invalid_request",
-            format!("{field} must be an array of [lon, lat] coordinates"),
-        )
-    })?;
-    let mut ring = Vec::with_capacity(arr.len());
-    for pt in arr {
-        let pair = pt.as_array().ok_or_else(|| {
-            egms_err(
-                "EGMS_INVALID_REQUEST",
-                "egms.invalid_request",
-                format!("{field} vertices must be [lon, lat] arrays"),
-            )
-        })?;
-        if pair.len() < 2 {
-            return Err(egms_err(
-                "EGMS_INVALID_REQUEST",
-                "egms.invalid_request",
-                format!("{field} vertices must contain at least [lon, lat]"),
-            ));
-        }
-        let (Some(lon), Some(lat)) = (pair[0].as_f64(), pair[1].as_f64()) else {
-            return Err(egms_err(
-                "EGMS_INVALID_REQUEST",
-                "egms.invalid_request",
-                format!("{field} coordinates must be finite numbers"),
-            ));
-        };
-        if !lon.is_finite() || !lat.is_finite() {
-            return Err(egms_err(
-                "EGMS_INVALID_REQUEST",
-                "egms.invalid_request",
-                format!("{field} coordinates must be finite numbers"),
-            ));
-        }
-        ring.push([lon, lat]);
-    }
-    Ok(ring)
-}
-
-fn parse_polygon_geometry(geom: &Value) -> Result<AoiPolygon, ShellError> {
-    let geom_type = geom.get("type").and_then(Value::as_str).unwrap_or_default();
-    let coords = geom.get("coordinates").ok_or_else(|| {
-        egms_err(
-            "EGMS_INVALID_REQUEST",
-            "egms.invalid_request",
-            "GeoJSON geometry missing `coordinates`",
-        )
-    })?;
-    match geom_type {
-        "Polygon" => {
-            let rings = coords.as_array().ok_or_else(|| {
-                egms_err(
-                    "EGMS_INVALID_REQUEST",
-                    "egms.invalid_request",
-                    "Polygon coordinates must be an array of linear rings",
-                )
-            })?;
-            let exterior_val = rings.first().ok_or_else(|| {
-                egms_err(
-                    "EGMS_INVALID_REQUEST",
-                    "egms.invalid_request",
-                    "Polygon must contain an exterior ring",
-                )
-            })?;
-            let exterior = parse_ring_coords(exterior_val, "exterior")?;
-            let mut holes = Vec::new();
-            for hole_val in rings.iter().skip(1) {
-                holes.push(parse_ring_coords(hole_val, "hole")?);
-            }
-            Ok(AoiPolygon { exterior, holes })
-        }
-        "MultiPolygon" => {
-            let polys = coords.as_array().ok_or_else(|| {
-                egms_err(
-                    "EGMS_INVALID_REQUEST",
-                    "egms.invalid_request",
-                    "MultiPolygon coordinates must be an array of polygons",
-                )
-            })?;
-            let first = polys
-                .first()
-                .and_then(Value::as_array)
-                .and_then(|rings| rings.first())
-                .ok_or_else(|| {
-                    egms_err(
-                        "EGMS_INVALID_REQUEST",
-                        "egms.invalid_request",
-                        "MultiPolygon must contain at least one polygon ring",
-                    )
-                })?;
-            let exterior = parse_ring_coords(first, "exterior")?;
-            Ok(AoiPolygon {
-                exterior,
-                holes: Vec::new(),
-            })
-        }
-        other => Err(egms_err(
-            "EGMS_INVALID_REQUEST",
-            "egms.invalid_request",
-            format!(
-                "unsupported GeoJSON geometry type '{other}'; expected Polygon or MultiPolygon"
-            ),
-        )),
-    }
-}
-
-pub(crate) fn parse_egms_aoi(
+/// Parses ALL polygon components and interior holes from GeoJSON `Polygon`,
+/// `MultiPolygon`, `Feature`, or `FeatureCollection`, or converts a WGS84 `bbox`.
+pub(crate) fn parse_egms_aoi_polygons(
     bbox: Option<[f64; 4]>,
     aoi_geojson: Option<&Value>,
-) -> Result<AoiPolygon, ShellError> {
+) -> Result<Vec<AoiPolygon>, ShellError> {
     if let Some(geo) = aoi_geojson.filter(|v| !v.is_null()) {
-        let obj_type = geo.get("type").and_then(Value::as_str).unwrap_or_default();
-        let geom = match obj_type {
-            "Feature" => geo.get("geometry").ok_or_else(|| {
-                egms_err(
-                    "EGMS_INVALID_REQUEST",
-                    "egms.invalid_request",
-                    "GeoJSON Feature missing `geometry`",
-                )
-            })?,
-            "FeatureCollection" => geo
-                .get("features")
-                .and_then(Value::as_array)
-                .and_then(|f| f.first())
-                .and_then(|f| f.get("geometry"))
-                .ok_or_else(|| {
-                    egms_err(
-                        "EGMS_INVALID_REQUEST",
-                        "egms.invalid_request",
-                        "GeoJSON FeatureCollection must contain a feature with geometry",
-                    )
-                })?,
-            _ => geo,
-        };
-        let aoi = parse_polygon_geometry(geom)?;
-        aoi.validate().map_err(|err| {
+        let polygons = parse_aoi_geojson(geo).map_err(|err| {
             egms_err(
                 "EGMS_INVALID_REQUEST",
                 "egms.invalid_request",
                 err.to_string(),
             )
         })?;
-        return Ok(aoi);
+        for poly in &polygons {
+            poly.validate().map_err(|err| {
+                egms_err(
+                    "EGMS_INVALID_REQUEST",
+                    "egms.invalid_request",
+                    err.to_string(),
+                )
+            })?;
+        }
+        return Ok(polygons);
     }
     if let Some(b) = bbox {
-        return bbox_to_aoi_polygon(b);
+        return Ok(vec![bbox_to_aoi_polygon(b)?]);
     }
     Err(egms_err(
         "EGMS_INVALID_REQUEST",
@@ -465,10 +471,10 @@ pub(crate) fn parse_egms_aoi(
     ))
 }
 
-pub(crate) fn build_egms_search_request(
+pub(crate) fn build_egms_search_requests(
     req: &EgmsSearchTilesRequest,
-) -> Result<(EgmsSearchRequest, EgmsRelease), ShellError> {
-    let aoi = parse_egms_aoi(req.bbox, req.aoi_geojson.as_ref())?;
+) -> Result<(Vec<EgmsSearchRequest>, EgmsRelease), ShellError> {
+    let polygons = parse_egms_aoi_polygons(req.bbox, req.aoi_geojson.as_ref())?;
     let mut levels = req.levels.clone();
     if let Some(lvl) = req.level {
         if !levels.contains(&lvl) {
@@ -502,20 +508,24 @@ pub(crate) fn build_egms_search_request(
         }
     }
 
-    let search_req = EgmsSearchRequest {
-        aoi,
-        levels,
-        releases: vec![release],
-        directions,
-        swaths,
-        ortho_components,
-        relative_orbits: req.relative_orbits.clone(),
-        burst_cycles: req.burst_cycles.clone(),
-        strict_local_intersection: true,
-        limit: req.limit,
-    };
-    search_req.validate().map_err(map_egms_error)?;
-    Ok((search_req, release))
+    let mut requests = Vec::with_capacity(polygons.len());
+    for aoi in polygons {
+        let search_req = EgmsSearchRequest {
+            aoi,
+            levels: levels.clone(),
+            releases: vec![release],
+            directions: directions.clone(),
+            swaths: swaths.clone(),
+            ortho_components: ortho_components.clone(),
+            relative_orbits: req.relative_orbits.clone(),
+            burst_cycles: req.burst_cycles.clone(),
+            strict_local_intersection: true,
+            limit: None,
+        };
+        search_req.validate().map_err(map_egms_error)?;
+        requests.push(search_req);
+    }
+    Ok((requests, release))
 }
 
 pub(crate) fn build_community_preview_hints(
@@ -574,7 +584,17 @@ pub(crate) fn search_egms_tiles_core(
     config: Option<EgmsClientConfig>,
     explicit_key: Option<&ClmsServiceKey>,
 ) -> Result<EgmsSearchTilesResponse, ShellError> {
-    let (search_req, release) = build_egms_search_request(request)?;
+    search_egms_tiles_core_with_status_override(request, proxy_policy, config, explicit_key, None)
+}
+
+pub(crate) fn search_egms_tiles_core_with_status_override(
+    request: &EgmsSearchTilesRequest,
+    proxy_policy: ProxyPolicy,
+    config: Option<EgmsClientConfig>,
+    explicit_key: Option<&ClmsServiceKey>,
+    cred_status_override: Option<&str>,
+) -> Result<EgmsSearchTilesResponse, ShellError> {
+    let (search_reqs, release) = build_egms_search_requests(request)?;
     let cfg = config.unwrap_or_else(|| EgmsClientConfig {
         proxy_policy,
         allow_community_preview_mirror: request.include_community_preview,
@@ -588,6 +608,8 @@ pub(crate) fn search_egms_tiles_core(
 
     let cred_status = if explicit_key.is_some() {
         "set".to_owned()
+    } else if let Some(status) = cred_status_override {
+        status.to_owned()
     } else {
         desktop_clms_egms_status()
     };
@@ -615,27 +637,89 @@ pub(crate) fn search_egms_tiles_core(
         ));
     }
 
+    // Enforce shared max_query_tiles budget across ALL polygon components
+    // before issuing any remote request.
+    let mut total_planned_tiles = 0usize;
+    for sr in &search_reqs {
+        let planned =
+            plan_egms_query_bboxes(&sr.aoi, cfg.max_query_tiles).map_err(map_egms_error)?;
+        total_planned_tiles = total_planned_tiles.saturating_add(planned.len());
+        if total_planned_tiles > cfg.max_query_tiles {
+            return Err(map_egms_error(EgmsError::TileBudgetExceeded {
+                required_tiles: total_planned_tiles,
+                max_tiles: cfg.max_query_tiles,
+            }));
+        }
+    }
+
     let client = EgmsClient::new(cfg).map_err(map_egms_error)?;
-    let response = match explicit_key {
-        Some(key) => client.search(key, &search_req).map_err(map_egms_error)?,
+    let loaded_key;
+    let key_ref = match explicit_key {
+        Some(key) => key,
         None => {
-            let key = load_service_key_for_execution(client.config().allow_loopback_http)?;
-            client.search(&key, &search_req).map_err(map_egms_error)?
+            loaded_key = load_service_key_for_execution(client.config().allow_loopback_http)?;
+            &loaded_key
         }
     };
 
-    let tile_count = response.tiles.len();
+    let mut query_ids = Vec::new();
+    let mut seen_query_ids = HashSet::new();
+    let mut remote_bboxes = Vec::new();
+    let mut seen_bboxes = HashSet::new();
+    let mut tile_map: HashMap<(String, EgmsLevel, EgmsRelease), EgmsTileHit> = HashMap::new();
+    let mut filtered_out_count = 0usize;
+    let mut provenance = OFFICIAL_EGMS_PROVENANCE.to_owned();
+    let mut attribution = EGMS_ATTRIBUTION.to_owned();
+
+    for sr in &search_reqs {
+        let resp = client.search(key_ref, sr).map_err(map_egms_error)?;
+        provenance = resp.provenance;
+        attribution = resp.attribution;
+        filtered_out_count = filtered_out_count.saturating_add(resp.filtered_out_count);
+        for qid in resp.query_ids {
+            if seen_query_ids.insert(qid.clone()) {
+                query_ids.push(qid);
+            }
+        }
+        for bbox in resp.remote_bboxes_queried {
+            let key = bbox.map(f64::to_bits);
+            if seen_bboxes.insert(key) {
+                remote_bboxes.push(bbox);
+            }
+        }
+        for hit in resp.tiles {
+            let dedup_key = (hit.id.clone(), hit.level, hit.release);
+            match tile_map.get(&dedup_key) {
+                Some(existing) if existing.overlap_ratio >= hit.overlap_ratio => {}
+                _ => {
+                    tile_map.insert(dedup_key, hit);
+                }
+            }
+        }
+    }
+
+    let mut tiles: Vec<EgmsTileHit> = tile_map.into_values().collect();
+    tiles.sort_by(|a, b| {
+        b.overlap_ratio
+            .total_cmp(&a.overlap_ratio)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if let Some(limit) = request.limit {
+        tiles.truncate(limit);
+    }
+
+    let tile_count = tiles.len();
     Ok(EgmsSearchTilesResponse {
         ok: true,
         credential_status: cred_status,
-        query_ids: response.query_ids,
+        query_ids,
         tile_count,
-        tiles: response.tiles,
-        remote_bboxes_queried: response.remote_bboxes_queried,
-        filtered_out_count: response.filtered_out_count,
+        tiles,
+        remote_bboxes_queried: remote_bboxes,
+        filtered_out_count,
         release: release.as_str().to_owned(),
-        provenance: response.provenance,
-        attribution: response.attribution,
+        provenance,
+        attribution,
         community_preview_hints,
     })
 }
@@ -668,6 +752,18 @@ fn validate_zip_entry_path(raw_name: &str) -> Result<(), ShellError> {
         }
     }
     Ok(())
+}
+
+/// Overflow-safe exact compression-ratio check (`uncompressed / compressed > max_ratio`).
+/// Rejects `compressed == 0 && uncompressed > 0` and avoids integer-division truncation.
+fn exceeds_compression_ratio(uncompressed: u64, compressed: u64, max_ratio: u64) -> bool {
+    if uncompressed < MIN_RATIO_CHECK_UNCOMPRESSED_BYTES {
+        return false;
+    }
+    if compressed == 0 {
+        return true;
+    }
+    u128::from(uncompressed) > u128::from(compressed).saturating_mul(u128::from(max_ratio))
 }
 
 /// Strictly validates a downloaded EGMS ZIP archive against corruption, path
@@ -777,18 +873,15 @@ pub(crate) fn validate_egms_zip_bytes(
                 ),
             ));
         }
-        if declared_size >= MIN_RATIO_CHECK_UNCOMPRESSED_BYTES {
-            let denom = compressed_size.max(1);
-            if declared_size / denom > limits.max_compression_ratio {
-                return Err(egms_err(
-                    "EGMS_ZIP_BOMB_REJECTED",
-                    "egms.invalid_archive",
-                    format!(
-                        "ZIP entry '{raw_name}' compression ratio exceeds limit {}:1",
-                        limits.max_compression_ratio
-                    ),
-                ));
-            }
+        if exceeds_compression_ratio(declared_size, compressed_size, limits.max_compression_ratio) {
+            return Err(egms_err(
+                "EGMS_ZIP_BOMB_REJECTED",
+                "egms.invalid_archive",
+                format!(
+                    "ZIP entry '{raw_name}' compression ratio exceeds limit {}:1",
+                    limits.max_compression_ratio
+                ),
+            ));
         }
 
         if is_dir {
@@ -828,18 +921,19 @@ pub(crate) fn validate_egms_zip_bytes(
             }
         }
 
-        if actual_entry_bytes >= MIN_RATIO_CHECK_UNCOMPRESSED_BYTES {
-            let denom = compressed_size.max(1);
-            if actual_entry_bytes / denom > limits.max_compression_ratio {
-                return Err(egms_err(
-                    "EGMS_ZIP_BOMB_REJECTED",
-                    "egms.invalid_archive",
-                    format!(
-                        "ZIP entry '{raw_name}' actual compression ratio exceeds limit {}:1",
-                        limits.max_compression_ratio
-                    ),
-                ));
-            }
+        if exceeds_compression_ratio(
+            actual_entry_bytes,
+            compressed_size,
+            limits.max_compression_ratio,
+        ) {
+            return Err(egms_err(
+                "EGMS_ZIP_BOMB_REJECTED",
+                "egms.invalid_archive",
+                format!(
+                    "ZIP entry '{raw_name}' actual compression ratio exceeds limit {}:1",
+                    limits.max_compression_ratio
+                ),
+            ));
         }
     }
 
@@ -849,24 +943,136 @@ pub(crate) fn validate_egms_zip_bytes(
     })
 }
 
+fn validate_absolute_no_dot_path(candidate: &Path) -> Result<(), ShellError> {
+    let raw = candidate.to_string_lossy();
+    if raw.is_empty()
+        || raw.len() > 1024
+        || raw.chars().any(char::is_control)
+        || !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(egms_err(
+            "EGMS_WORKSPACE_UNAVAILABLE",
+            "egms.invalid_request",
+            "workspace root must be an absolute path without '.' or '..' segments",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an absolute workspace root candidate without creating directories,
+/// rejecting dangling symlinks, direct symlink roots, non-directory ancestors,
+/// and sensitive locations before and after canonicalizing the nearest existing
+/// ancestor.
+fn preflight_workspace_root(workspace_root: &Path) -> Result<(PathBuf, Vec<OsString>), ShellError> {
+    validate_absolute_no_dot_path(workspace_root)?;
+    if crate::local_file_actions::sensitive_reason(workspace_root) {
+        return Err(egms_err(
+            "EGMS_SYMLINK_REJECTED",
+            "egms.invalid_request",
+            "workspace root targets a sensitive location",
+        ));
+    }
+
+    let mut existing: &Path = workspace_root;
+    let mut tail: Vec<OsString> = Vec::new();
+    while !existing.exists() {
+        if fs::symlink_metadata(existing).is_ok() {
+            return Err(egms_err(
+                "EGMS_SYMLINK_REJECTED",
+                "egms.invalid_request",
+                "workspace root path contains a dangling symlink",
+            ));
+        }
+        let name = existing.file_name().ok_or_else(|| {
+            egms_err(
+                "EGMS_WORKSPACE_UNAVAILABLE",
+                "egms.invalid_request",
+                "workspace root has no existing parent directory",
+            )
+        })?;
+        tail.push(name.to_os_string());
+        existing = existing.parent().ok_or_else(|| {
+            egms_err(
+                "EGMS_WORKSPACE_UNAVAILABLE",
+                "egms.invalid_request",
+                "workspace root has no existing parent directory",
+            )
+        })?;
+    }
+
+    let existing_meta = fs::symlink_metadata(existing).map_err(|err| {
+        egms_err(
+            "EGMS_WORKSPACE_UNAVAILABLE",
+            "egms.invalid_request",
+            format!("workspace root ancestor unavailable: {err}"),
+        )
+    })?;
+    if existing_meta.file_type().is_symlink() || !existing_meta.is_dir() {
+        return Err(egms_err(
+            "EGMS_SYMLINK_REJECTED",
+            "egms.invalid_request",
+            "workspace root or nearest existing ancestor must be a real non-symlink directory",
+        ));
+    }
+
+    let ancestor_canon = fs::canonicalize(existing).map_err(|err| {
+        egms_err(
+            "EGMS_WORKSPACE_UNAVAILABLE",
+            "egms.invalid_request",
+            format!("failed to canonicalize workspace root ancestor: {err}"),
+        )
+    })?;
+    if crate::local_file_actions::sensitive_reason(&ancestor_canon) {
+        return Err(egms_err(
+            "EGMS_SYMLINK_REJECTED",
+            "egms.invalid_request",
+            "canonical workspace root ancestor targets a sensitive location",
+        ));
+    }
+
+    let mut projected = ancestor_canon.clone();
+    for seg in tail.iter().rev() {
+        projected.push(seg);
+    }
+    if crate::local_file_actions::sensitive_reason(&projected) {
+        return Err(egms_err(
+            "EGMS_SYMLINK_REJECTED",
+            "egms.invalid_request",
+            "canonical workspace root targets a sensitive location",
+        ));
+    }
+
+    Ok((ancestor_canon, tail))
+}
+
 pub(crate) fn resolve_egms_download_root(
     ws_root_dir: Option<&str>,
     default_export_root: Option<&str>,
 ) -> Result<PathBuf, ShellError> {
     if let Some(root) = ws_root_dir.map(str::trim).filter(|s| !s.is_empty()) {
         let candidate = PathBuf::from(root);
-        if !crate::local_file_actions::sensitive_reason(&candidate) {
-            return Ok(candidate);
+        validate_absolute_no_dot_path(&candidate)?;
+        let (ancestor_canon, tail) = preflight_workspace_root(&candidate)?;
+        let mut rebuilt = ancestor_canon;
+        for seg in tail.into_iter().rev() {
+            rebuilt.push(seg);
         }
+        return Ok(rebuilt);
     }
-    crate::local_file_actions::resolve_workbench_export_directory(None, default_export_root)
-        .map_err(|code| {
-            egms_err(
-                "EGMS_WORKSPACE_UNAVAILABLE",
-                "egms.invalid_request",
-                format!("failed to resolve authorized EGMS download root: {code}"),
-            )
-        })
+    let resolved =
+        crate::local_file_actions::resolve_workbench_export_directory(None, default_export_root)
+            .map_err(|code| {
+                egms_err(
+                    "EGMS_WORKSPACE_UNAVAILABLE",
+                    "egms.invalid_request",
+                    format!("failed to resolve authorized EGMS download root: {code}"),
+                )
+            })?;
+    validate_absolute_no_dot_path(&resolved)?;
+    Ok(resolved)
 }
 
 pub(crate) fn resolve_workspace_egms_root(
@@ -874,31 +1080,125 @@ pub(crate) fn resolve_workspace_egms_root(
     default_export_root: Option<&str>,
 ) -> Result<PathBuf, ShellError> {
     let clean_default = default_export_root.map(str::trim).filter(|s| !s.is_empty());
+    if ws.archived {
+        return Err(egms_err(
+            "EGMS_WORKSPACE_UNAVAILABLE",
+            "egms.invalid_request",
+            "requested workspace is archived",
+        ));
+    }
+    if !ws.is_default {
+        let Some(root_str) = ws
+            .root_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(egms_err(
+                "EGMS_WORKSPACE_UNAVAILABLE",
+                "egms.invalid_request",
+                "requested non-default workspace has no configured root directory",
+            ));
+        };
+        return resolve_egms_download_root(Some(root_str), None);
+    }
     resolve_egms_download_root(ws.root_dir.as_deref(), clean_default)
 }
 
-fn ensure_confined_egms_dir(workspace_root: &Path) -> Result<PathBuf, ShellError> {
-    let root_meta = fs::symlink_metadata(workspace_root).map_err(|err| {
-        egms_err(
+/// Resolves an explicitly requested workspace (failing closed when missing or
+/// archived) or falls back to the active workspace strictly when no explicit
+/// `workspace_id` was supplied.
+pub(crate) fn resolve_explicit_or_active_workspace_for_egms(
+    store: &insar_agent::TaskStore,
+    data_root: Option<&Path>,
+    explicit_ws_id: Option<&str>,
+    active_fallback_ws_id: Option<&str>,
+    default_export_root: Option<&str>,
+) -> Result<(String, PathBuf), ShellError> {
+    let ws_id = if let Some(explicit) = explicit_ws_id.map(str::trim).filter(|s| !s.is_empty()) {
+        explicit.to_owned()
+    } else {
+        crate::workspace_commands::resolve_active_workspace_id_for_aoi(
+            store,
+            data_root,
+            active_fallback_ws_id,
+        )
+        .ok_or_else(|| {
+            egms_err(
+                "EGMS_WORKSPACE_UNAVAILABLE",
+                "egms.invalid_request",
+                "no active workspace available for EGMS download",
+            )
+        })?
+    };
+
+    let ws = store
+        .get_workspace(&ws_id)
+        .map_err(|_| {
+            egms_err(
+                "EGMS_WORKSPACE_UNAVAILABLE",
+                "egms.invalid_request",
+                "failed to load workspace metadata",
+            )
+        })?
+        .ok_or_else(|| {
+            egms_err(
+                "EGMS_WORKSPACE_UNAVAILABLE",
+                "egms.invalid_request",
+                format!("workspace '{ws_id}' not found"),
+            )
+        })?;
+    if ws.archived {
+        return Err(egms_err(
             "EGMS_WORKSPACE_UNAVAILABLE",
             "egms.invalid_request",
-            format!("workspace root unavailable: {err}"),
-        )
-    })?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(egms_err(
-            "EGMS_SYMLINK_REJECTED",
-            "egms.invalid_request",
-            "workspace root must be a real non-symlink directory",
+            format!("workspace '{ws_id}' is archived"),
         ));
     }
-    let root_canon = fs::canonicalize(workspace_root).map_err(|err| {
+    let root = resolve_workspace_egms_root(&ws, default_export_root)?;
+    Ok((ws_id, root))
+}
+
+fn ensure_confined_egms_dir(workspace_root: &Path) -> Result<PathBuf, ShellError> {
+    let (mut root_cursor, tail) = preflight_workspace_root(workspace_root)?;
+    for seg in tail.into_iter().rev() {
+        root_cursor.push(seg);
+        match fs::symlink_metadata(&root_cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(egms_err(
+                        "EGMS_SYMLINK_REJECTED",
+                        "egms.invalid_request",
+                        "workspace root segment must be a real non-symlink directory",
+                    ));
+                }
+            }
+            Err(_) => {
+                fs::create_dir(&root_cursor).map_err(|err| {
+                    egms_err(
+                        "EGMS_IO_ERROR",
+                        "egms.invalid_request",
+                        format!("failed to create workspace root directory: {err}"),
+                    )
+                })?;
+            }
+        }
+    }
+
+    let root_canon = fs::canonicalize(&root_cursor).map_err(|err| {
         egms_err(
             "EGMS_WORKSPACE_UNAVAILABLE",
             "egms.invalid_request",
             format!("failed to canonicalize workspace root: {err}"),
         )
     })?;
+    if crate::local_file_actions::sensitive_reason(&root_canon) {
+        return Err(egms_err(
+            "EGMS_SYMLINK_REJECTED",
+            "egms.invalid_request",
+            "canonical workspace root targets a sensitive location",
+        ));
+    }
 
     let mut cursor = root_canon.clone();
     for seg in ["downloads", "egms"] {
@@ -939,11 +1239,13 @@ fn ensure_confined_egms_dir(workspace_root: &Path) -> Result<PathBuf, ShellError
             format!("failed to canonicalize EGMS download directory: {err}"),
         )
     })?;
-    if !dest_dir_canon.starts_with(&root_canon) {
+    if !dest_dir_canon.starts_with(&root_canon)
+        || crate::local_file_actions::sensitive_reason(&dest_dir_canon)
+    {
         return Err(egms_err(
             "EGMS_SYMLINK_REJECTED",
             "egms.invalid_request",
-            "EGMS download directory escapes workspace root",
+            "EGMS download directory escapes workspace root or targets a sensitive location",
         ));
     }
     Ok(dest_dir_canon)
@@ -971,15 +1273,65 @@ fn copy_partial_into_new_file(partial_path: &Path, dest_path: &Path) -> io::Resu
         .write(true)
         .create_new(true)
         .open(dest_path)?;
-    io::copy(&mut src, &mut dst)?;
-    dst.sync_all()
+    let copy_res = (|| -> io::Result<()> {
+        io::copy(&mut src, &mut dst)?;
+        dst.sync_all()
+    })();
+    if copy_res.is_err() {
+        drop(dst);
+        let _ = fs::remove_file(dest_path);
+    }
+    copy_res
+}
+
+fn create_staging_file(
+    dest_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<StagingFileGuard, ShellError> {
+    let seq = PARTIAL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let partial_path = dest_dir.join(format!(".{filename}.{}.{seq}.partial", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial_path)
+        .map_err(|err| {
+            egms_err(
+                "EGMS_IO_ERROR",
+                "egms.invalid_request",
+                format!("failed to create staging file: {err}"),
+            )
+        })?;
+    let guard = StagingFileGuard::new(partial_path);
+    file.write_all(bytes).map_err(|err| {
+        egms_err(
+            "EGMS_IO_ERROR",
+            "egms.invalid_request",
+            format!("failed to write staging file: {err}"),
+        )
+    })?;
+    file.sync_all().map_err(|err| {
+        egms_err(
+            "EGMS_IO_ERROR",
+            "egms.invalid_request",
+            format!("failed to sync staging file: {err}"),
+        )
+    })?;
+    Ok(guard)
 }
 
 fn publish_partial_file_without_clobber(
     dest_dir: &Path,
-    partial_path: &Path,
+    guard: StagingFileGuard,
     base_filename: &str,
 ) -> Result<(PathBuf, String), ShellError> {
+    let Some(partial_path) = guard.path().map(Path::to_path_buf) else {
+        return Err(egms_err(
+            "EGMS_IO_ERROR",
+            "egms.invalid_request",
+            "missing staging file path",
+        ));
+    };
     for attempt in 1..=MAX_COLLISION_ATTEMPTS {
         let candidate_name = build_disambiguated_filename(base_filename, attempt);
         let candidate_path = dest_dir.join(&candidate_name);
@@ -995,9 +1347,9 @@ fn publish_partial_file_without_clobber(
             continue;
         }
 
-        match fs::hard_link(partial_path, &candidate_path) {
+        match fs::hard_link(&partial_path, &candidate_path) {
             Ok(()) => {
-                let _ = fs::remove_file(partial_path);
+                // `guard` drop removes ONLY our owned partial staging file.
                 return Ok((candidate_path, candidate_name));
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -1012,9 +1364,8 @@ fn publish_partial_file_without_clobber(
                 }
                 continue;
             }
-            Err(_) => match copy_partial_into_new_file(partial_path, &candidate_path) {
+            Err(_) => match copy_partial_into_new_file(&partial_path, &candidate_path) {
                 Ok(()) => {
-                    let _ = fs::remove_file(partial_path);
                     return Ok((candidate_path, candidate_name));
                 }
                 Err(copy_err) if copy_err.kind() == io::ErrorKind::AlreadyExists => {
@@ -1051,110 +1402,49 @@ fn write_bytes_atomic_new(
     filename: &str,
     bytes: &[u8],
 ) -> Result<(PathBuf, String), ShellError> {
-    let seq = PARTIAL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let partial_path = dest_dir.join(format!(".{filename}.{}.{seq}.partial", std::process::id()));
-    let write_res = (|| -> Result<(), ShellError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&partial_path)
-            .map_err(|err| {
-                egms_err(
-                    "EGMS_IO_ERROR",
-                    "egms.invalid_request",
-                    format!("failed to create staging file: {err}"),
-                )
-            })?;
-        file.write_all(bytes).map_err(|err| {
-            egms_err(
-                "EGMS_IO_ERROR",
-                "egms.invalid_request",
-                format!("failed to write staging file: {err}"),
-            )
-        })?;
-        file.sync_all().map_err(|err| {
-            egms_err(
-                "EGMS_IO_ERROR",
-                "egms.invalid_request",
-                format!("failed to sync staging file: {err}"),
-            )
-        })?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&partial_path);
-        return Err(err);
-    }
-    match publish_partial_file_without_clobber(dest_dir, &partial_path, filename) {
-        Ok(published) => Ok(published),
-        Err(err) => {
-            let _ = fs::remove_file(&partial_path);
-            Err(err)
-        }
-    }
+    let guard = create_staging_file(dest_dir, filename, bytes)?;
+    publish_partial_file_without_clobber(dest_dir, guard, filename)
 }
 
-fn write_exact_sidecar_atomic(
+/// Publishes a `.meta.json` sidecar atomically without clobbering any existing
+/// file or symlink (`hard_link` / `create_new(true)` only; never `fs::rename`).
+fn write_exact_sidecar_atomic_no_clobber(
     dest_dir: &Path,
     sidecar_filename: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, ShellError> {
     let sidecar_path = dest_dir.join(sidecar_filename);
-    if let Ok(meta) = fs::symlink_metadata(&sidecar_path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
-            return Err(egms_err(
-                "EGMS_SYMLINK_REJECTED",
-                "egms.invalid_request",
-                "sidecar destination must not be a symlink or directory",
-            ));
-        }
-    }
-    let seq = PARTIAL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let partial_path = dest_dir.join(format!(
-        ".{sidecar_filename}.{}.{seq}.partial",
-        std::process::id()
-    ));
-    let write_res = (|| -> Result<(), ShellError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&partial_path)
-            .map_err(|err| {
-                egms_err(
-                    "EGMS_IO_ERROR",
-                    "egms.invalid_request",
-                    format!("failed to create sidecar staging file: {err}"),
-                )
-            })?;
-        file.write_all(bytes).map_err(|err| {
-            egms_err(
-                "EGMS_IO_ERROR",
-                "egms.invalid_request",
-                format!("failed to write sidecar staging file: {err}"),
-            )
-        })?;
-        file.sync_all().map_err(|err| {
-            egms_err(
-                "EGMS_IO_ERROR",
-                "egms.invalid_request",
-                format!("failed to sync sidecar staging file: {err}"),
-            )
-        })?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&partial_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&partial_path, &sidecar_path) {
-        let _ = fs::remove_file(&partial_path);
+    if fs::symlink_metadata(&sidecar_path).is_ok() {
         return Err(egms_err(
             "EGMS_IO_ERROR",
             "egms.invalid_request",
-            format!("failed to publish sidecar file: {err}"),
+            "sidecar destination already exists; refusing to overwrite",
         ));
     }
-    Ok(sidecar_path)
+    let guard = create_staging_file(dest_dir, sidecar_filename, bytes)?;
+    let Some(partial_path) = guard.path().map(Path::to_path_buf) else {
+        return Err(egms_err(
+            "EGMS_IO_ERROR",
+            "egms.invalid_request",
+            "missing sidecar staging file",
+        ));
+    };
+    match fs::hard_link(&partial_path, &sidecar_path) {
+        Ok(()) => Ok(sidecar_path),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(egms_err(
+            "EGMS_IO_ERROR",
+            "egms.invalid_request",
+            "sidecar destination already exists; refusing to overwrite",
+        )),
+        Err(_) => match copy_partial_into_new_file(&partial_path, &sidecar_path) {
+            Ok(()) => Ok(sidecar_path),
+            Err(copy_err) => Err(egms_err(
+                "EGMS_IO_ERROR",
+                "egms.invalid_request",
+                format!("failed to publish sidecar file without clobbering: {copy_err}"),
+            )),
+        },
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1176,8 +1466,8 @@ pub(crate) fn download_egms_tile_core(
     explicit_key: Option<&ClmsServiceKey>,
     zip_limits: ZipLimits,
 ) -> Result<EgmsDownloadTileResult, ShellError> {
-    // 1. Validate inputs and confine workspace directory BEFORE any credential
-    //    read or network call (zero side effects before rejection).
+    // 1. Validate inputs, download URL, and workspace root WITHOUT creating
+    //    directories or touching credentials (zero side effects before rejection).
     let clean_filename = sanitize_egms_zip_filename(&request.filename)?;
     let tile_id = validate_optional_token(request.tile_id.as_deref(), "tile_id")?;
     let query_id = validate_optional_token(request.query_id.as_deref(), "query_id")?;
@@ -1187,59 +1477,23 @@ pub(crate) fn download_egms_tile_core(
         ..EgmsClientConfig::default()
     });
     let client = EgmsClient::new(cfg).map_err(map_egms_error)?;
+    let resolved_url = resolve_egms_download_url(
+        client.base_url(),
+        request.download_url.as_deref(),
+        query_id.as_deref(),
+        &clean_filename,
+    )?;
+    let _ = preflight_workspace_root(workspace_root)?;
 
-    // Reject disallowed workspace roots / symlinks before network transfer.
-    let root_meta = fs::symlink_metadata(workspace_root).map_err(|err| {
-        egms_err(
-            "EGMS_WORKSPACE_UNAVAILABLE",
-            "egms.invalid_request",
-            format!("workspace root unavailable: {err}"),
-        )
-    })?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(egms_err(
-            "EGMS_SYMLINK_REJECTED",
-            "egms.invalid_request",
-            "workspace root must be a real non-symlink directory",
-        ));
-    }
-
-    // 2. Fetch bounded ZIP bytes through host-pinned EgmsClient (which validates
-    //    origin & `/download/` prefix before minting any bearer token).
+    // 2. Fetch bounded ZIP bytes through host-pinned EgmsClient.
     let bytes = match explicit_key {
         Some(key) => client
-            .fetch_download_bytes(key, &request.download_url)
+            .fetch_download_bytes(key, &resolved_url)
             .map_err(map_egms_error)?,
         None => {
-            // Validate URL prefix without touching keychain when invalid.
-            let parsed_check = reqwest::Url::parse(request.download_url.trim()).map_err(|err| {
-                egms_err(
-                    "EGMS_BLOCKED_URL",
-                    "egms.blocked_url",
-                    format!("malformed download URL: {err}"),
-                )
-            })?;
-            let base_path = client.base_url().path().trim_end_matches('/');
-            let required_prefix = format!("{base_path}/download/");
-            if parsed_check.origin() != client.base_url().origin()
-                || !parsed_check.path().starts_with(&required_prefix)
-                || parsed_check.path().len() == required_prefix.len()
-                || parsed_check.path().contains("..")
-                || parsed_check.path().contains('\\')
-                || parsed_check.path().contains('%')
-                || parsed_check.fragment().is_some()
-                || !parsed_check.username().is_empty()
-                || parsed_check.password().is_some()
-            {
-                return Err(egms_err(
-                    "EGMS_BLOCKED_URL",
-                    "egms.blocked_url",
-                    "download URL must match EGMS Archive API origin and /download/ prefix",
-                ));
-            }
             let key = load_service_key_for_execution(client.config().allow_loopback_http)?;
             client
-                .fetch_download_bytes(&key, &request.download_url)
+                .fetch_download_bytes(&key, &resolved_url)
                 .map_err(map_egms_error)?
         }
     };
@@ -1248,6 +1502,7 @@ pub(crate) fn download_egms_tile_core(
     let zip_summary = validate_egms_zip_bytes(&bytes, zip_limits)?;
     let digest = sha256_hex(&bytes);
     let retrieved_at_utc = Utc::now().to_rfc3339();
+    let canonical_source_url = canonical_url_without_query(&resolved_url);
 
     // 4. Create confined `<workspace_root>/downloads/egms/` directory only after
     //    download and ZIP validation succeed, then publish ZIP + sidecar atomically.
@@ -1260,20 +1515,25 @@ pub(crate) fn download_egms_tile_core(
         "schema_version": "eostage.egms.attribution.v1",
         "attribution": EGMS_ATTRIBUTION,
         "provenance": OFFICIAL_EGMS_PROVENANCE,
+        "canonical_download_url": canonical_source_url,
         "filename": published_name,
         "sha256": digest,
         "bytes_written": bytes.len() as u64,
         "zip_entries": zip_summary.entry_count,
         "zip_uncompressed_bytes": zip_summary.total_uncompressed_bytes,
-        "tile_id": tile_id,
-        "level": request.level.map(EgmsLevel::as_str),
-        "release": request.release.map(EgmsRelease::as_str),
-        "query_id": query_id,
         "retrieved_at_utc": retrieved_at_utc,
+        "caller_supplied_metadata": {
+            "tile_id": tile_id,
+            "level": request.level.map(EgmsLevel::as_str),
+            "release": request.release.map(EgmsRelease::as_str),
+            "query_id": query_id,
+            "metadata_verified": false,
+        },
         "modified": false,
         "eu_endorsement": false,
     });
     let sidecar_bytes = serde_json::to_vec_pretty(&sidecar_json).map_err(|err| {
+        let _ = fs::remove_file(&published_path);
         egms_err(
             "EGMS_IO_ERROR",
             "egms.invalid_request",
@@ -1281,7 +1541,7 @@ pub(crate) fn download_egms_tile_core(
         )
     })?;
     let sidecar_path =
-        match write_exact_sidecar_atomic(&dest_dir, &sidecar_filename, &sidecar_bytes) {
+        match write_exact_sidecar_atomic_no_clobber(&dest_dir, &sidecar_filename, &sidecar_bytes) {
             Ok(path) => path,
             Err(err) => {
                 let _ = fs::remove_file(&published_path);
@@ -1289,11 +1549,14 @@ pub(crate) fn download_egms_tile_core(
             }
         };
 
+    let display_saved = crate::local_file_actions::windows_display_path(&published_path);
+    let display_sidecar = crate::local_file_actions::windows_display_path(&sidecar_path);
+
     Ok(EgmsDownloadTileResult {
         workspace_id: workspace_id.to_owned(),
-        saved_path: published_path.to_string_lossy().into_owned(),
+        saved_path: display_saved.to_string_lossy().into_owned(),
         relative_path: format!("downloads/egms/{published_name}"),
-        sidecar_path: sidecar_path.to_string_lossy().into_owned(),
+        sidecar_path: display_sidecar.to_string_lossy().into_owned(),
         sidecar_relative_path: format!("downloads/egms/{sidecar_filename}"),
         filename: published_name,
         bytes_written: bytes.len() as u64,
@@ -1325,9 +1588,9 @@ pub async fn egms_credential_save(
     _state: State<'_, ApplicationServiceState>,
     raw_json: String,
 ) -> Result<EgmsCredentialStatusResponse, ShellError> {
+    let raw = Zeroizing::new(raw_json);
     validate_application_window(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let raw = Zeroizing::new(raw_json);
         store_desktop_clms_egms_service_key(raw.as_str()).map_err(|err| {
             egms_err(
                 err.code(),
@@ -1383,9 +1646,18 @@ pub async fn egms_download_tile(
     request: EgmsDownloadTileRequest,
 ) -> Result<EgmsDownloadTileResult, ShellError> {
     validate_application_window(&window)?;
-    let _ = sanitize_egms_zip_filename(&request.filename)?;
+    let clean_filename = sanitize_egms_zip_filename(&request.filename)?;
     let _ = validate_optional_token(request.tile_id.as_deref(), "tile_id")?;
-    let _ = validate_optional_token(request.query_id.as_deref(), "query_id")?;
+    let query_id = validate_optional_token(request.query_id.as_deref(), "query_id")?;
+    let default_base = Url::parse(insar_provider::egms::EGMS_ARCHIVE_API_BASE_URL)
+        .map_err(|err| egms_err("EGMS_BLOCKED_URL", "egms.blocked_url", err.to_string()))?;
+    let _ = resolve_egms_download_url(
+        &default_base,
+        request.download_url.as_deref(),
+        query_id.as_deref(),
+        &clean_filename,
+    )?;
+
     let proxy_policy = state.ordinary_proxy_policy();
     let default_export_root = crate::agent::default_agent_export_root(&state);
     let app = window.app_handle().clone();
@@ -1393,55 +1665,34 @@ pub async fn egms_download_tile(
     tauri::async_runtime::spawn_blocking(move || {
         let agent_state = app.state::<AgentHostState>();
         let data_root = agent_state.application().data_root();
-        let requested_ws_id = request
+        let explicit_ws_id = request
             .workspace_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                agent_state
-                    .host()
-                    .ok()
-                    .and_then(|h| h.active_workspace_id())
-            });
+            .map(str::to_owned);
+        let active_fallback_ws_id = if explicit_ws_id.is_none() {
+            agent_state
+                .host()
+                .ok()
+                .and_then(|h| h.active_workspace_id())
+        } else {
+            None
+        };
         let (workspace_id, workspace_root) = agent_state
             .application()
             .with_store(|store| {
-                let ws_id = crate::workspace_commands::resolve_active_workspace_id_for_aoi(
+                resolve_explicit_or_active_workspace_for_egms(
                     store,
                     data_root.as_deref(),
-                    requested_ws_id.as_deref(),
+                    explicit_ws_id.as_deref(),
+                    active_fallback_ws_id.as_deref(),
+                    default_export_root.as_deref(),
                 )
-                .ok_or_else(|| {
-                    egms_err(
-                        "EGMS_WORKSPACE_UNAVAILABLE",
-                        "egms.invalid_request",
-                        "no active workspace available for EGMS download",
-                    )
-                })?;
-                let ws = store
-                    .get_workspace(&ws_id)
-                    .map_err(|_| {
-                        egms_err(
-                            "EGMS_WORKSPACE_UNAVAILABLE",
-                            "egms.invalid_request",
-                            "failed to load active workspace metadata",
-                        )
-                    })?
-                    .ok_or_else(|| {
-                        egms_err(
-                            "EGMS_WORKSPACE_UNAVAILABLE",
-                            "egms.invalid_request",
-                            "active workspace not found",
-                        )
-                    })?;
-                let root = resolve_workspace_egms_root(&ws, default_export_root.as_deref())?;
-                Ok((ws_id, root))
             })
             .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
 
-        download_egms_tile_core(
+        let res = download_egms_tile_core(
             &workspace_id,
             &workspace_root,
             &request,
@@ -1449,7 +1700,19 @@ pub async fn egms_download_tile(
             None,
             None,
             ZipLimits::default(),
-        )
+        )?;
+
+        let saved_path = PathBuf::from(&res.saved_path);
+        let sidecar_path = PathBuf::from(&res.sidecar_path);
+        agent_state.record_exported_file(saved_path.clone());
+        agent_state.record_exported_file(sidecar_path);
+        if let (Some(parent), Some(verified_dirs)) = (
+            saved_path.parent(),
+            app.try_state::<crate::local_file_actions::VerifiedLocalOutputDirectories>(),
+        ) {
+            verified_dirs.record(parent);
+        }
+        Ok(res)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -1516,6 +1779,110 @@ mod tests {
         let s3 = build_credential_status("secret-leak-should-never-pass".to_owned());
         assert!(!s3.configured);
         assert_eq!(s3.status, "unavailable");
+    }
+
+    #[test]
+    fn resolve_egms_download_url_handles_redacted_and_stripped_query_id() {
+        let base = Url::parse("https://egms.land.copernicus.eu/insar-api/archive").unwrap();
+        let rebuilt = resolve_egms_download_url(
+            &base,
+            Some("[redacted]"),
+            Some("qid-42"),
+            "EGMS_L3_E40N20_100km_U_2020_2025_1.zip",
+        )
+        .expect("rebuilds from redacted url");
+        assert_eq!(
+            rebuilt,
+            "https://egms.land.copernicus.eu/insar-api/archive/download/EGMS_L3_E40N20_100km_U_2020_2025_1.zip?id=qid-42"
+        );
+
+        let stripped = resolve_egms_download_url(
+            &base,
+            Some("https://egms.land.copernicus.eu/insar-api/archive/download/EGMS_L3_E40N20_100km_U_2020_2025_1.zip"),
+            Some("qid-99"),
+            "EGMS_L3_E40N20_100km_U_2020_2025_1.zip",
+        )
+        .expect("rebuilds when safe_value stripped query");
+        assert!(stripped.ends_with("?id=qid-99"));
+
+        assert!(resolve_egms_download_url(
+            &base,
+            Some("https://evil.example.org/insar-api/archive/download/tile.zip"),
+            Some("qid-99"),
+            "tile.zip",
+        )
+        .is_err());
+
+        assert!(resolve_egms_download_url(&base, None, None, "tile.zip").is_err());
+    }
+
+    #[test]
+    fn exceeds_compression_ratio_is_exact_and_overflow_safe() {
+        let compressed = 20_000u64;
+        assert!(!exceeds_compression_ratio(
+            compressed * 100,
+            compressed,
+            100
+        ));
+        assert!(exceeds_compression_ratio(
+            compressed * 100 + 1,
+            compressed,
+            100
+        ));
+        assert!(exceeds_compression_ratio(
+            compressed * 100 + (compressed * 9) / 10,
+            compressed,
+            100
+        ));
+        assert!(exceeds_compression_ratio(2 * 1024 * 1024, 0, 100));
+        assert!(exceeds_compression_ratio(u64::MAX, u64::MAX / 200, 100));
+    }
+
+    #[test]
+    fn parse_egms_aoi_polygons_preserves_multipolygon_features_and_holes() {
+        let multi = serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [
+                [
+                    [[10.0, 43.0], [11.0, 43.0], [11.0, 44.0], [10.0, 44.0], [10.0, 43.0]],
+                    [[10.2, 43.2], [10.8, 43.2], [10.8, 43.8], [10.2, 43.8], [10.2, 43.2]]
+                ],
+                [
+                    [[13.0, 45.0], [14.0, 45.0], [14.0, 46.0], [13.0, 46.0], [13.0, 45.0]]
+                ]
+            ]
+        });
+        let polys = parse_egms_aoi_polygons(None, Some(&multi)).expect("multi polygon parses");
+        assert_eq!(polys.len(), 2);
+        assert_eq!(polys[0].holes.len(), 1);
+        assert!(polys[1].holes.is_empty());
+
+        let fc = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[[10.0, 43.0], [10.5, 43.0], [10.5, 43.5], [10.0, 43.5], [10.0, 43.0]]]
+                    }
+                },
+                {
+                    "type": "Feature",
+                    "properties": {},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[[12.0, 44.0], [12.5, 44.0], [12.5, 44.5], [12.0, 44.5], [12.0, 44.0]]]
+                    }
+                }
+            ]
+        });
+        let fc_polys = parse_egms_aoi_polygons(None, Some(&fc)).expect("feature collection parses");
+        assert_eq!(fc_polys.len(), 2);
+
+        let point = serde_json::json!({"type": "Point", "coordinates": [10.0, 43.0]});
+        assert!(parse_egms_aoi_polygons(None, Some(&point)).is_err());
     }
 
     #[test]
@@ -1592,7 +1959,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_confined_egms_dir_rejects_symlink_workspace_segment() {
+    fn ensure_confined_egms_dir_rejects_symlink_and_initializes_uncreated_root() {
         let base = std::env::temp_dir().join(format!(
             "eostage-egms-symlink-test-{}",
             std::time::SystemTime::now()
@@ -1612,6 +1979,37 @@ mod tests {
             assert_eq!(err.code, "EGMS_SYMLINK_REJECTED");
         }
 
+        // Uncreated workspace root initializes cleanly under safe parent
+        let fresh_ws = base.join("uncreated-ws");
+        let created = ensure_confined_egms_dir(&fresh_ws).expect("uncreated root initializes");
+        assert!(created.ends_with("uncreated-ws/downloads/egms"));
+        assert!(created.is_dir());
+
+        // Relative / traversal workspace root rejected
+        assert!(resolve_egms_download_root(Some("relative/ws"), None).is_err());
+        assert!(resolve_egms_download_root(Some("/tmp/../etc"), None).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sidecar_atomic_no_clobber_refuses_overwrite_of_existing_file_or_symlink() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage-egms-sidecar-noclobber-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let path = write_exact_sidecar_atomic_no_clobber(&base, "tile.zip.meta.json", b"{}")
+            .expect("first sidecar succeeds");
+        assert!(path.exists());
+        assert!(
+            write_exact_sidecar_atomic_no_clobber(&base, "tile.zip.meta.json", b"{\"x\":1}")
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1626,8 +2024,9 @@ mod tests {
         ));
         fs::create_dir_all(&base).unwrap();
         let req = EgmsDownloadTileRequest {
-            download_url: "https://evil.example.org/insar-api/archive/download/tile.zip?id=1"
-                .to_owned(),
+            download_url: Some(
+                "https://evil.example.org/insar-api/archive/download/tile.zip?id=1".to_owned(),
+            ),
             filename: "tile.zip".to_owned(),
             workspace_id: None,
             tile_id: None,
@@ -1647,6 +2046,57 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "EGMS_BLOCKED_URL");
         assert!(!base.join("downloads").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn explicit_unknown_or_archived_workspace_fails_closed() {
+        let base = std::env::temp_dir().join(format!(
+            "eostage-egms-ws-failclosed-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let mut store =
+            insar_agent::session::TaskStore::open(base.join("store.sqlite")).expect("open store");
+        let archived_root = base.join("archived-ws");
+        let scratch_root = base.join("scratch");
+        let now = Utc::now().to_rfc3339();
+        let ws = store
+            .create_workspace(&insar_agent::CreateWorkspaceRequest {
+                workspace_id: "ws-archived-test".to_owned(),
+                name: "Archived".to_owned(),
+                slug: "archived".to_owned(),
+                root_dir: Some(archived_root.to_string_lossy().into_owned()),
+                scratch_root: scratch_root.to_string_lossy().into_owned(),
+                default_target_id: Some("local".to_owned()),
+                timestamp: now.clone(),
+            })
+            .expect("create workspace");
+        store
+            .archive_workspace(&ws.workspace_id, true, &now)
+            .expect("archive");
+
+        let missing = resolve_explicit_or_active_workspace_for_egms(
+            &store,
+            Some(&base),
+            Some("ws-does-not-exist"),
+            None,
+            None,
+        )
+        .unwrap_err();
+        let archived = resolve_explicit_or_active_workspace_for_egms(
+            &store,
+            Some(&base),
+            Some(&ws.workspace_id),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, "EGMS_WORKSPACE_UNAVAILABLE");
+        assert_eq!(archived.code, "EGMS_WORKSPACE_UNAVAILABLE");
         let _ = fs::remove_dir_all(&base);
     }
 }

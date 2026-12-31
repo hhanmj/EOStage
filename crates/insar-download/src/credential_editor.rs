@@ -112,10 +112,10 @@ pub fn update_desktop_credential_field(
     field: DesktopCredentialField,
     value: String,
 ) -> Result<(), DesktopCredentialError> {
+    let value = Zeroizing::new(value);
     if matches!(field, DesktopCredentialField::ClmsEgmsServiceKey) {
         return Err(DesktopCredentialError::InvalidInput);
     }
-    let value = Zeroizing::new(value);
     validate_edit(&value)?;
     let bhoonidhi = matches!(
         field,

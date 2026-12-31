@@ -2740,7 +2740,7 @@
    "effect": "write",
    "resource": "network",
    "known_limitations": [
-    "Always requires persisted plan approval bound to session_id/run_id; downloads strictly from egms.land.copernicus.eu/insar-api/archive/download/ into <workspace_root>/downloads/egms/ with zip-bomb/symlink guards, SHA-256 checksum, and mandatory Copernicus CLMS attribution .meta.json sidecar."
+    "Always requires persisted plan approval bound to session_id/run_id; downloads strictly from egms.land.copernicus.eu/insar-api/archive/download/ into <workspace_root>/downloads/egms/ with zip-bomb/symlink guards, SHA-256 checksum, and mandatory Copernicus CLMS attribution .meta.json sidecar. Uses schema execution_mode async_job (matching open_science_materialize and the closed v3 schema enum) while completing synchronously inside the approved tool call without returning a polled job handle."
    ],
    "capability_boundaries": {
     "execution_mode": "async_job",

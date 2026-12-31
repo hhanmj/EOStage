@@ -15,13 +15,15 @@ use insar_agent_model::ToolDescription;
 use insar_core::ProxyPolicy;
 use insar_provider::egms::{
     ClmsServiceKey, EgmsClientConfig, EgmsDirection, EgmsLevel, EgmsOrthoComponent, EgmsRelease,
-    EgmsSwath,
+    EgmsSwath, EGMS_ARCHIVE_API_BASE_URL,
 };
+use reqwest::Url;
 use serde_json::{json, Value};
 
 use crate::egms_commands::{
-    build_egms_search_request, download_egms_tile_core, sanitize_egms_zip_filename,
-    search_egms_tiles_core, EgmsDownloadTileRequest, EgmsSearchTilesRequest, ZipLimits,
+    build_egms_search_requests, download_egms_tile_core, resolve_egms_download_url,
+    sanitize_egms_zip_filename, search_egms_tiles_core_with_status_override,
+    EgmsDownloadTileRequest, EgmsSearchTilesRequest, ZipLimits,
 };
 use crate::gee_cloud_suite::sanitize_for_agent_trace;
 
@@ -127,25 +129,25 @@ pub fn extension_tools() -> Vec<ToolDescription> {
         ),
         mk_tool(
             "egms_materialize",
-            "Confirm-gated (propose_plan required): download a verified official Copernicus CLMS EGMS burst/tile ZIP into <workspace_root>/downloads/egms/ with zip-bomb/symlink checks, SHA-256 digest, and mandatory Copernicus attribution .meta.json sidecar.",
+            "Confirm-gated (propose_plan required): download a verified official Copernicus CLMS EGMS burst/tile ZIP into <workspace_root>/downloads/egms/ with zip-bomb/symlink checks, SHA-256 digest, and mandatory Copernicus attribution .meta.json sidecar. Provide (query_id, filename) when download_url is omitted or redacted by trace sanitization.",
             json!({
-                "download_url": s_prop("Verified official EGMS Archive API download URL under https://egms.land.copernicus.eu/insar-api/archive/download/."),
+                "download_url": s_prop("Optional verified official EGMS Archive API download URL under https://egms.land.copernicus.eu/insar-api/archive/download/. May be omitted or '[redacted]' when query_id and filename are provided."),
                 "filename": s_prop("Safe target .zip filename (no directories, traversal, or control characters)."),
-                "tile_id": s_prop("Optional EGMS burst or 100 km tile identifier for provenance sidecar."),
+                "tile_id": s_prop("Optional caller-supplied EGMS burst or 100 km tile identifier for provenance sidecar (recorded as unverified caller metadata)."),
                 "level": {
                     "type": "string",
                     "enum": ["L2a", "L2b", "L3"],
-                    "description": "Optional EGMS product level for provenance sidecar."
+                    "description": "Optional caller-supplied EGMS product level for provenance sidecar."
                 },
                 "release": {
                     "type": "string",
                     "enum": ["2020-2025", "2020-2024", "2019-2023", "2018-2022", "2015-2021"],
-                    "description": "Optional EGMS release generation for provenance sidecar."
+                    "description": "Optional caller-supplied EGMS release generation for provenance sidecar."
                 },
-                "query_id": s_prop("Optional short-lived EGMS query handle for provenance sidecar."),
-                "workspace_id": s_prop("Optional target workspace ID.")
+                "query_id": s_prop("Short-lived EGMS query handle returned by egms_discover; required when download_url is omitted, '[redacted]', or missing ?id=."),
+                "workspace_id": s_prop("Optional explicit target workspace ID (fails closed if missing or archived).")
             }),
-            &["download_url", "filename"],
+            &["filename"],
         ),
     ]
 }
@@ -340,7 +342,7 @@ fn parse_discover_request(input: &Value, tool_id: &str) -> Result<EgmsSearchTile
         include_community_preview,
         community_country_code,
     };
-    let _ = build_egms_search_request(&req)
+    let _ = build_egms_search_requests(&req)
         .map_err(|err| err_val(tool_id, &err.code, err.context.unwrap_or(err.message_key)))?;
     Ok(req)
 }
@@ -348,59 +350,57 @@ fn parse_discover_request(input: &Value, tool_id: &str) -> Result<EgmsSearchTile
 fn parse_materialize_request(
     input: &Value,
     tool_id: &str,
-    allow_loopback_http: bool,
+    base_url_override: Option<&str>,
 ) -> Result<EgmsDownloadTileRequest, Value> {
     let clean = strip_internal_keys(input);
-    let download_url = clean
-        .get("download_url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            err_val(
-                tool_id,
-                "TOOL_ARGS_INVALID",
-                "missing required `download_url`",
-            )
-        })?;
-    let parsed_url = reqwest::Url::parse(download_url).map_err(|err| {
-        err_val(
-            tool_id,
-            "EGMS_BLOCKED_URL",
-            format!("invalid download_url: {err}"),
-        )
-    })?;
-    if !allow_loopback_http {
-        let host = parsed_url
-            .host_str()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if parsed_url.scheme() != "https"
-            || host != insar_provider::egms::EGMS_API_HOST
-            || !parsed_url
-                .path()
-                .starts_with("/insar-api/archive/download/")
-            || parsed_url.path().contains("..")
-            || parsed_url.path().contains('\\')
-            || parsed_url.path().contains('%')
-            || parsed_url.fragment().is_some()
-            || !parsed_url.username().is_empty()
-            || parsed_url.password().is_some()
-        {
-            return Err(err_val(
-                tool_id,
-                "EGMS_BLOCKED_URL",
-                "download_url must target https://egms.land.copernicus.eu/insar-api/archive/download/",
-            ));
-        }
-    }
-
     let filename = clean
         .get("filename")
         .and_then(Value::as_str)
         .ok_or_else(|| err_val(tool_id, "TOOL_ARGS_INVALID", "missing required `filename`"))?;
     let clean_filename = sanitize_egms_zip_filename(filename)
         .map_err(|err| err_val(tool_id, &err.code, err.context.unwrap_or(err.message_key)))?;
+
+    let download_url = match clean.get("download_url") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_owned()),
+        Some(_) => {
+            return Err(err_val(
+                tool_id,
+                "TOOL_ARGS_INVALID",
+                "download_url must be a string when provided",
+            ));
+        }
+    };
+    let query_id = match clean.get("query_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => {
+            return Err(err_val(
+                tool_id,
+                "TOOL_ARGS_INVALID",
+                "query_id must be a string when provided",
+            ));
+        }
+    };
+
+    let base_str = base_url_override.unwrap_or(EGMS_ARCHIVE_API_BASE_URL);
+    let base_url = Url::parse(base_str).map_err(|err| {
+        err_val(
+            tool_id,
+            "EGMS_BLOCKED_URL",
+            format!("invalid base URL: {err}"),
+        )
+    })?;
+    let resolved_url = resolve_egms_download_url(
+        &base_url,
+        download_url.as_deref(),
+        query_id.as_deref(),
+        &clean_filename,
+    )
+    .map_err(|err| err_val(tool_id, &err.code, err.context.unwrap_or(err.message_key)))?;
 
     let level: Option<EgmsLevel> = match clean.get("level") {
         None | Some(Value::Null) => None,
@@ -424,7 +424,7 @@ fn parse_materialize_request(
     };
 
     Ok(EgmsDownloadTileRequest {
-        download_url: download_url.to_owned(),
+        download_url: Some(resolved_url),
         filename: clean_filename,
         workspace_id: clean
             .get("workspace_id")
@@ -440,12 +440,7 @@ fn parse_materialize_request(
             .map(str::to_owned),
         level,
         release,
-        query_id: clean
-            .get("query_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        query_id,
     })
 }
 
@@ -455,7 +450,7 @@ pub fn validate_input(tool_id: &str, input: &Value) -> Option<Value> {
     }
     match tool_id {
         "egms_discover" => parse_discover_request(input, tool_id).err(),
-        "egms_materialize" => parse_materialize_request(input, tool_id, false).err(),
+        "egms_materialize" => parse_materialize_request(input, tool_id, None).err(),
         _ => None,
     }
 }
@@ -479,9 +474,11 @@ pub fn execute(
         proxy_policy,
         None,
         None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_with_config(
     tool_id: &str,
     input: &Value,
@@ -490,15 +487,22 @@ pub(crate) fn execute_with_config(
     proxy_policy: ProxyPolicy,
     config: Option<EgmsClientConfig>,
     explicit_key: Option<&ClmsServiceKey>,
+    cred_status_override: Option<&str>,
 ) -> Value {
-    let allow_loopback = config.as_ref().is_some_and(|c| c.allow_loopback_http);
+    let base_url_override = config.as_ref().map(|c| c.archive_base_url.as_str());
     let raw = match tool_id {
         "egms_discover" => {
             let req = match parse_discover_request(input, tool_id) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            match search_egms_tiles_core(&req, proxy_policy, config, explicit_key) {
+            match search_egms_tiles_core_with_status_override(
+                &req,
+                proxy_policy,
+                config,
+                explicit_key,
+                cred_status_override,
+            ) {
                 Ok(res) => match serde_json::to_value(res) {
                     Ok(mut v) => {
                         if let Some(obj) = v.as_object_mut() {
@@ -516,7 +520,7 @@ pub(crate) fn execute_with_config(
             }
         }
         "egms_materialize" => {
-            let req = match parse_materialize_request(input, tool_id, allow_loopback) {
+            let req = match parse_materialize_request(input, tool_id, base_url_override) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
@@ -536,11 +540,12 @@ pub(crate) fn execute_with_config(
                 explicit_key,
                 ZipLimits::default(),
             ) {
+                // Omit host-absolute saved_path / sidecar_path from Agent JSON output
+                // (matches open_science_materialize).
                 Ok(res) => json!({
                     "ok": true,
                     "tool_id": tool_id,
                     "workspace_id": res.workspace_id,
-                    "saved_path": res.saved_path,
                     "relative_path": res.relative_path,
                     "sidecar_relative_path": res.sidecar_relative_path,
                     "filename": res.filename,
@@ -563,7 +568,75 @@ pub(crate) fn execute_with_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use insar_provider::egms::COMMUNITY_MIRROR_PROVENANCE;
+    use std::io::{Cursor, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use insar_provider::egms::{COMMUNITY_MIRROR_PROVENANCE, EGMS_ATTRIBUTION};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    fn synthetic_test_key(token_uri: &str) -> ClmsServiceKey {
+        let mut pem = String::new();
+        pem.push_str(&format!("-----{} PRIVATE KEY-----\n", "BEGIN"));
+        for line in [
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDsfapImBUnDkoD\n",
+            "dRylH9bhSaJonoabIwQDXXZE3zAcgb4nceSe2lMdJk/D9vwDX8DL/AigCuKA8O63\n",
+            "IhYlF8G2ya6ku0tnOWOS0XKK3KOPCnTNLhpHmf3ljy6IYoi5zh4Ia4itw4uAGBHN\n",
+            "1EHoDieB2rdWTkjY31LYFtFep1tQCr9SN0NoyzlUdvhUURCFVGREqnuGkXrNN/RQ\n",
+            "3yATYrRLTfKWstY3gcOgDyAPxHQcjvo7aQhk7e9ph+2ut0gTyXHllOdCnGVhylpT\n",
+            "mJm8AFRc9Xd8FdT5G7E39TwzA6+GUMosd2g8TSwv2D3Pt6Rq9hFDcBiySmDs3B/G\n",
+            "8QMVuA7jAgMBAAECggEAJBnw50EUJZCoWsvDci+gmWaovMjKap9XSv43Aj+B9DAY\n",
+            "K6RWzqsseewxzAwFn6w73cfdNzVCK4XcIye4crQkNbenCe2vjpPzr+N6VVlmPH1P\n",
+            "pEzP5TNMT4FijJ5iGd8ttYJY7JHH12eVPDMVVovmmwuc5jdwJm89EdC16Hmq1lZq\n",
+            "i5yB7TJT1u1dgVugJBwNmK7CUG8K/REZL7+0ma8iU4ZT9+IGfAgXAmKMxpY3IABR\n",
+            "ydF59wVmN0DcP0LFJSDOwrUSt6qtHowMLGcmoj+kLb9jCblSyzqf6f/dIqyYVvaO\n",
+            "wVDRKfgLXe+ZP9RJDceIqNFisttGYhjlUhmcD1ne2QKBgQD3hqVMaYDt3YTWka4H\n",
+            "VP7xKIfUyEcBDQA1aY2NmSJShBAUHuf/SQ2Fih2UplXb6x8Q7Ic9avUayY/p0X/l\n",
+            "4EVcT3wrHKKdKEAW+bB0HwtVyAnEMDe10nXz1RTkI/5Ja/KE8mN1rE10sAn7Y1ZG\n",
+            "IcxCaPHugPHC7K2Vq4rvBoP1+QKBgQD0lk5vk+bRkT7cVUFqdRkOOKUGVkO8KbeD\n",
+            "7RDmsSvSQt5Vp1lEuu4EXxy/Iq4Zhko82dvtBaGKzFZY1yN9r5U7QI7+evh4RJCA\n",
+            "RA8KXSuxE7kHIlqYrqBwds17WB8aJGA/eQLNwkmorxtdmaU+qCH6wRufhcaqyRHh\n",
+            "6f05tr7yuwKBgHnddsCaKPnzWBVz/+RoOmRs+gMO37ZqujGR2DlgrX9GucvOM5aC\n",
+            "Vv/qMgofoqH1roPcj/DzGd2oYwxRMtDwi/WYxJ9NJ9qMGJG3OOLS7fe71uMagjMo\n",
+            "fR4hSHnSJr3rQamm1MT4oeHTUfbMv4sj1LbViFdOcLjxYb0QigSIhquxAoGBAJBk\n",
+            "k9WnOSMLXlLxOfdBPhN5OWNuVfqlniOSNuIaQkaVF3D1pOvAd3e5Nt1X+fQzpWwb\n",
+            "KYzaQC4Sx/8Ws2sl1zHtwP1XV4yY3b37b+2sZ3jYrekaTOXKYglC+bgRo/ro8rFG\n",
+            "HXOfeaDOD5fIdxdwZu8ERex9K3Xz0kzOuKHz0vK1AoGBALm9Z0CNxzW4fIFX7rgR\n",
+            "zEaIF7MmZoI7XKUbPGHQSGlaNkPvbZCcFCLo2RI3NA/1XdVRQ/408eYQiSWfYGa4\n",
+            "qczQHbBEgIzill46W7UPG99AWMuS8xhUsttW4yFDhzPj2zGlvkWz5ms7GpZVT7ZG\n",
+            "a6os0v0aEGkaI6udG9+Mk6Yw\n",
+        ] {
+            pem.push_str(line);
+        }
+        pem.push_str(&format!("-----{} PRIVATE KEY-----\n", "END"));
+        let doc = json!({
+            "client_id": "offline-test-client",
+            "user_id": "offline-test-user",
+            "token_uri": token_uri,
+            "private_key": pem,
+        });
+        ClmsServiceKey::from_json_with_options(&doc.to_string(), true)
+            .expect("synthetic key parses")
+    }
+
+    fn make_valid_egms_zip() -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o100_644);
+            writer
+                .start_file("EGMS_L3_E40N20_100km_U_2020_2025_1.csv", opts)
+                .expect("start zip");
+            writer
+                .write_all(b"pid,mean_velocity\n1,2.5\n")
+                .expect("write csv");
+            writer.finish().expect("finish zip");
+        }
+        buf.into_inner()
+    }
 
     #[test]
     fn tool_classification_and_input_validation_fail_closed() {
@@ -598,6 +671,32 @@ mod tests {
         assert_eq!(bad_url["ok"], false);
         assert_eq!(bad_url["code"], "EGMS_BLOCKED_URL");
 
+        // Omitted URL without query_id fails closed
+        let missing_qid = validate_input("egms_materialize", &json!({"filename": "tile.zip"}))
+            .expect("missing url and query_id must fail");
+        assert_eq!(missing_qid["ok"], false);
+
+        // Omitted URL WITH query_id succeeds (P1-A)
+        assert!(validate_input(
+            "egms_materialize",
+            &json!({
+                "query_id": "qid-valid-1",
+                "filename": "EGMS_L3_E40N20_100km_U_2020_2025_1.zip"
+            })
+        )
+        .is_none());
+
+        // Redacted URL WITH query_id succeeds (P1-A)
+        assert!(validate_input(
+            "egms_materialize",
+            &json!({
+                "download_url": "[redacted]",
+                "query_id": "qid-valid-1",
+                "filename": "EGMS_L3_E40N20_100km_U_2020_2025_1.zip"
+            })
+        )
+        .is_none());
+
         // Traversal filename fails closed
         let bad_file = validate_input(
             "egms_materialize",
@@ -612,7 +711,8 @@ mod tests {
     }
 
     #[test]
-    fn egms_discover_community_preview_passes_safe_value() {
+    fn egms_discover_community_preview_is_offline_and_passes_safe_value() {
+        // Explicit cred_status_override="none" ensures zero OS keyring or live network access.
         let out = execute_with_config(
             "egms_discover",
             &json!({
@@ -627,16 +727,180 @@ mod tests {
             ProxyPolicy::Direct,
             None,
             None,
+            Some("none"),
         );
-        // Either returns community preview hints (no cred) or official search error (if host had cred).
+        assert_eq!(out["ok"], true);
+        // sanitize_for_agent_trace scrubs any key containing "credential".
+        assert!(out.get("credential_status").is_none());
+        assert_eq!(out["provenance"], COMMUNITY_MIRROR_PROVENANCE);
+        assert_eq!(out["community_preview_hints"][0]["country_code"], "IT");
         assert_eq!(
             insar_agent::run::safe_value(&out).expect("egms_discover passes safe_value"),
             out
         );
-        if out["credential_status"] == "none" {
-            assert_eq!(out["ok"], true);
-            assert_eq!(out["provenance"], COMMUNITY_MIRROR_PROVENANCE);
-            assert_eq!(out["community_preview_hints"][0]["country_code"], "IT");
-        }
+    }
+
+    #[test]
+    fn egms_discover_sanitize_safe_value_to_materialize_end_to_end_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let base_url = format!("http://{addr}/insar-api/archive");
+        let token_uri = format!("http://{addr}/@@oauth2-token");
+        let tile_filename = "EGMS_L3_E40N20_100km_U_2020_2025_1.zip";
+        let zip_bytes = make_valid_egms_zip();
+        let search_body = json!({
+            "id": "qid-loopback-42",
+            "results": [
+                {
+                    "id": "EGMS_L3_E40N20_100km_U_2020_2025_1",
+                    "filename": tile_filename,
+                    "level": "L3",
+                    "release": "2020-2025",
+                    "bbox": [11.0, 43.0, 12.0, 44.0],
+                    "download_url": format!("{base_url}/download/{tile_filename}?id=qid-loopback-42"),
+                }
+            ]
+        })
+        .to_string();
+
+        let server = thread::spawn(move || {
+            // 4 requests: token + search (discover), then token + download (materialize).
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).expect("read req");
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or_default();
+                let (status, content_type, body): (&str, &str, Vec<u8>) =
+                    if first_line.starts_with("POST /@@oauth2-token ") {
+                        let tok_key = concat!("access", "_token");
+                        let tok_val = format!("loopback-{}", "session-value");
+                        let payload = json!({
+                            tok_key: tok_val,
+                            "expires_in": 3600,
+                            "token_type": "Bearer",
+                        });
+                        (
+                            "200 OK",
+                            "application/json",
+                            payload.to_string().into_bytes(),
+                        )
+                    } else if first_line.starts_with("POST /insar-api/archive/search ") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            search_body.as_bytes().to_vec(),
+                        )
+                    } else if first_line.starts_with(&format!(
+                        "GET /insar-api/archive/download/{tile_filename}?id=qid-loopback-42 "
+                    )) {
+                        ("200 OK", "application/zip", zip_bytes.clone())
+                    } else {
+                        ("404 Not Found", "text/plain", b"not found".to_vec())
+                    };
+                let resp_head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(resp_head.as_bytes()).expect("write head");
+                stream.write_all(&body).expect("write body");
+            }
+        });
+
+        let ws_root = std::env::temp_dir().join(format!(
+            "eostage-egms-e2e-loopback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&ws_root).expect("create ws_root");
+
+        let cfg = EgmsClientConfig {
+            archive_base_url: base_url.clone(),
+            allow_loopback_http: true,
+            resolve_dns: false,
+            allowed_hosts: vec![addr.ip().to_string()],
+            proxy_policy: ProxyPolicy::Direct,
+            ..EgmsClientConfig::default()
+        };
+        let key = synthetic_test_key(&token_uri);
+
+        // 1. Discover official tile hit, then pass through trace sanitizer and safe_value.
+        let discovered = execute_with_config(
+            "egms_discover",
+            &json!({
+                "bbox": [11.1, 43.1, 11.9, 43.9],
+                "level": "L3",
+                "release": "2020-2025"
+            }),
+            Some("ws-e2e"),
+            Some(&ws_root),
+            ProxyPolicy::Direct,
+            Some(cfg.clone()),
+            Some(&key),
+            None,
+        );
+        assert_eq!(discovered["ok"], true);
+        assert_eq!(discovered["tile_count"], 1);
+        let safe_discovered =
+            insar_agent::run::safe_value(&discovered).expect("discovered passes safe_value");
+        let tile = &safe_discovered["tiles"][0];
+        let qid = tile["query_id"].as_str().expect("query_id preserved");
+        let fname = tile["filename"].as_str().expect("filename preserved");
+        let sanitized_url = tile["download_url"].as_str();
+
+        // 2. Materialize strictly from sanitized discover output (even when download_url is redacted or stripped).
+        let materialized = execute_with_config(
+            "egms_materialize",
+            &json!({
+                "download_url": sanitized_url,
+                "query_id": qid,
+                "filename": fname,
+                "tile_id": tile["id"],
+                "level": "L3",
+                "release": "2020-2025",
+            }),
+            Some("ws-e2e"),
+            Some(&ws_root),
+            ProxyPolicy::Direct,
+            Some(cfg),
+            Some(&key),
+            None,
+        );
+        assert_eq!(
+            materialized["ok"], true,
+            "materialize failed: {materialized}"
+        );
+        assert!(
+            materialized.get("saved_path").is_none(),
+            "agent output must omit host-absolute saved_path"
+        );
+        assert_eq!(
+            insar_agent::run::safe_value(&materialized).expect("materialized passes safe_value"),
+            materialized
+        );
+
+        let zip_rel = materialized["relative_path"]
+            .as_str()
+            .expect("relative_path");
+        let sidecar_rel = materialized["sidecar_relative_path"]
+            .as_str()
+            .expect("sidecar_relative_path");
+        assert!(ws_root.join(zip_rel).is_file());
+        let sidecar_raw = std::fs::read_to_string(ws_root.join(sidecar_rel)).expect("read sidecar");
+        let sidecar: Value = serde_json::from_str(&sidecar_raw).expect("parse sidecar");
+        assert_eq!(sidecar["attribution"], EGMS_ATTRIBUTION);
+        assert_eq!(
+            sidecar["caller_supplied_metadata"]["metadata_verified"],
+            false
+        );
+        assert_eq!(
+            sidecar["canonical_download_url"],
+            format!("{base_url}/download/{tile_filename}")
+        );
+
+        server.join().expect("server thread finished");
+        let _ = std::fs::remove_dir_all(&ws_root);
     }
 }

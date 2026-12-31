@@ -2796,15 +2796,75 @@ mod platform_keyring {
     pub(super) use self::{delete as delete_owned, get as read_owned, set as write_owned};
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_KEYRING_OVERRIDE: std::cell::RefCell<
+        Option<std::collections::BTreeMap<(String, String), String>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct ScopedTestKeyring;
+
+#[cfg(test)]
+impl ScopedTestKeyring {
+    fn install() -> Self {
+        TEST_KEYRING_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(std::collections::BTreeMap::new());
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedTestKeyring {
+    fn drop(&mut self) {
+        TEST_KEYRING_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        invalidate_credential_presence_cache();
+    }
+}
+
 fn keyring_get(service: &str, username: &str) -> Result<Option<String>, DesktopCredentialError> {
+    #[cfg(test)]
+    if let Some(found) = TEST_KEYRING_OVERRIDE.with(|cell| {
+        cell.borrow().as_ref().map(|map| {
+            map.get(&(service.to_owned(), username.to_owned()))
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+        })
+    }) {
+        return Ok(found);
+    }
     Ok(platform_keyring::get(service, username)?.filter(|value| !value.trim().is_empty()))
 }
 
 fn keyring_set(service: &str, username: &str, value: &str) -> Result<(), DesktopCredentialError> {
+    #[cfg(test)]
+    if TEST_KEYRING_OVERRIDE.with(|cell| {
+        if let Some(map) = cell.borrow_mut().as_mut() {
+            map.insert((service.to_owned(), username.to_owned()), value.to_owned());
+            true
+        } else {
+            false
+        }
+    }) {
+        return Ok(());
+    }
     platform_keyring::set(service, username, value)
 }
 
 fn keyring_delete(service: &str, username: &str) -> Result<bool, DesktopCredentialError> {
+    #[cfg(test)]
+    if let Some(removed) = TEST_KEYRING_OVERRIDE.with(|cell| {
+        cell.borrow_mut().as_mut().map(|map| {
+            map.remove(&(service.to_owned(), username.to_owned()))
+                .is_some()
+        })
+    }) {
+        return Ok(removed);
+    }
     platform_keyring::delete(service, username)
 }
 
@@ -5952,6 +6012,7 @@ mod credential_presence_tests {
         let _guard = PRESENCE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _test_keyring = ScopedTestKeyring::install();
         invalidate_credential_presence_cache();
         let earthdata_tok = "edl-presence-synthetic-token-9988";
         let cdse_user = "cdse-presence-user@example.test";
@@ -6304,7 +6365,8 @@ mod credential_presence_tests {
         let _guard = PRESENCE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = clear_desktop_clms_egms();
+        let _test_keyring = ScopedTestKeyring::install();
+        invalidate_credential_presence_cache();
 
         let bad_cases = [
             "".to_owned(),
@@ -6361,7 +6423,8 @@ mod credential_presence_tests {
         let _guard = PRESENCE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = clear_desktop_clms_egms();
+        let _test_keyring = ScopedTestKeyring::install();
+        invalidate_credential_presence_cache();
 
         let client_id = "clms-roundtrip-client-42";
         let user_id = "clms-roundtrip-user-99";

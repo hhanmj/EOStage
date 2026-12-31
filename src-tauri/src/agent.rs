@@ -533,6 +533,56 @@ fn collect_geo_compute_open_science_ro_mounts(
     }
 }
 
+fn resolve_confined_egms_ro_dir(base_root: &Path) -> Option<PathBuf> {
+    let base_meta = std::fs::symlink_metadata(base_root).ok()?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return None;
+    }
+    let base_canon = std::fs::canonicalize(base_root).ok()?;
+    if crate::local_file_actions::sensitive_reason(&base_canon) {
+        return None;
+    }
+    let mut cursor = base_canon.clone();
+    for seg in ["downloads", "egms"] {
+        cursor.push(seg);
+        let meta = std::fs::symlink_metadata(&cursor).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    let dir_canon = std::fs::canonicalize(&cursor).ok()?;
+    if !dir_canon.starts_with(&base_canon)
+        || crate::local_file_actions::sensitive_reason(&dir_canon)
+    {
+        return None;
+    }
+    Some(dir_canon)
+}
+
+fn collect_geo_compute_egms_ro_mounts(
+    ws_rec: &insar_agent::WorkspaceRecord,
+    default_root: Option<&str>,
+    ro_mounts: &mut Vec<PathBuf>,
+    mount_bindings: &mut Vec<insar_agent::compute_target::MountBinding>,
+) {
+    let Ok(base) = crate::egms_commands::resolve_workspace_egms_root(ws_rec, default_root) else {
+        return;
+    };
+    let Some(canon_dir) = resolve_confined_egms_ro_dir(&base) else {
+        return;
+    };
+    if !ro_mounts.iter().any(|existing| existing == &canon_dir) {
+        ro_mounts.push(canon_dir.clone());
+    }
+    if !mount_bindings.iter().any(|b| b.alias == "egms") {
+        mount_bindings.push(insar_agent::compute_target::MountBinding {
+            alias: "egms".to_owned(),
+            uri: insar_agent::data_uri::DataURI::File { path: canon_dir },
+            read_only: true,
+        });
+    }
+}
+
 fn host_session_scope_from_input(input: &Value) -> Option<String> {
     input
         .get("_eostage_session_id")
@@ -2274,34 +2324,52 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         .flatten()
                         .filter(|r| !r.trim().is_empty());
                     let session_scope = host_session_scope_from_input(input);
-                    let requested_ws_id = clean
+                    let explicit_ws_id = clean
                         .get("workspace_id")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            resolve_session_bound_workspace_id(
-                                data_root.as_deref(),
-                                session_scope.as_deref(),
-                            )
-                        });
-                    self.with_store(|store| {
-                        let ws_id = crate::workspace_commands::resolve_active_workspace_id_for_aoi(
+                        .map(str::to_owned);
+                    let active_fallback_ws_id = if explicit_ws_id.is_none() {
+                        resolve_session_bound_workspace_id(
+                            data_root.as_deref(),
+                            session_scope.as_deref(),
+                        )
+                    } else {
+                        None
+                    };
+                    let ws_res = self.with_store(|store| {
+                        crate::egms_commands::resolve_explicit_or_active_workspace_for_egms(
                             store,
                             data_root.as_deref(),
-                            requested_ws_id.as_deref(),
-                        )?;
-                        let ws = store.get_workspace(&ws_id).ok().flatten()?;
-                        let root = crate::egms_commands::resolve_workspace_egms_root(
-                            &ws,
+                            explicit_ws_id.as_deref(),
+                            active_fallback_ws_id.as_deref(),
                             default_root.as_deref(),
                         )
-                        .ok()?;
-                        Some((ws_id, root))
-                    })
-                    .ok()
-                    .flatten()
+                    });
+                    match ws_res {
+                        Ok(Ok(pair)) => Some(pair),
+                        Ok(Err(err)) => {
+                            return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
+                                &json!({
+                                    "ok": false,
+                                    "tool_id": tool_id,
+                                    "code": err.code,
+                                    "error": err.context.unwrap_or(err.message_key),
+                                }),
+                            )));
+                        }
+                        Err(_) => {
+                            return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
+                                &json!({
+                                    "ok": false,
+                                    "tool_id": tool_id,
+                                    "code": "EGMS_WORKSPACE_UNAVAILABLE",
+                                    "error": "failed to access workspace store",
+                                }),
+                            )));
+                        }
+                    }
                 } else {
                     None
                 };
@@ -5386,6 +5454,12 @@ impl DesktopGeeAgentService {
             .flatten()
             .filter(|r| !r.trim().is_empty());
         collect_geo_compute_open_science_ro_mounts(
+            &ws_rec,
+            default_export_root.as_deref(),
+            &mut ro_mounts,
+            &mut mount_bindings,
+        );
+        collect_geo_compute_egms_ro_mounts(
             &ws_rec,
             default_export_root.as_deref(),
             &mut ro_mounts,
