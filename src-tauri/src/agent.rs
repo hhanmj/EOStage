@@ -14049,30 +14049,27 @@ data: [DONE]
         // Sibling unlisted file simulating secret leakage attempt (Threat T7).
         std::fs::write(plugin_dir.join("unlisted.txt"), b"DO_NOT_READ").unwrap();
 
-        std::fs::write(
-            plugin_dir.join("plugin.json"),
-            serde_json::to_string(&json!({
-                "id": "eostage-test-decl-pack",
-                "name": "Declarative Test Pack",
-                "version": "1.0.0",
-                "enabled": true,
-                "bundledSkills": [{
-                    "id": "decl-pack-skill",
-                    "name": "Decl Pack Skill",
-                    "description": "Allowlisted skill",
-                    "path": skill_rel
-                }],
-                "bundledConnectors": [{
-                    "id": "decl-pack-mcp",
-                    "name": "Decl Pack MCP",
-                    "transport": "http",
-                    "endpoint": "https://decl.example.invalid/mcp",
-                    "description": "Opt-in only connector"
-                }]
-            }))
-            .unwrap(),
-        )
+        let plugin_json_bytes = serde_json::to_vec(&json!({
+            "id": "eostage-test-decl-pack",
+            "name": "Declarative Test Pack",
+            "version": "1.0.0",
+            "enabled": true,
+            "bundledSkills": [{
+                "id": "decl-pack-skill",
+                "name": "Decl Pack Skill",
+                "description": "Allowlisted skill",
+                "path": skill_rel
+            }],
+            "bundledConnectors": [{
+                "id": "decl-pack-mcp",
+                "name": "Decl Pack MCP",
+                "transport": "http",
+                "endpoint": "https://decl.example.invalid/mcp",
+                "description": "Opt-in only connector"
+            }]
+        }))
         .unwrap();
+        std::fs::write(plugin_dir.join("plugin.json"), &plugin_json_bytes).unwrap();
 
         let write_manifest = |min_host: &str, max_host: &str| {
             let manifest = json!({
@@ -14090,6 +14087,12 @@ data: [DONE]
                     "mcp.tools": true
                 },
                 "files": [
+                    {
+                        "path": "plugin.json",
+                        "kind": "asset",
+                        "sha256": sha256_hex(&plugin_json_bytes),
+                        "size_bytes": plugin_json_bytes.len()
+                    },
                     {
                         "path": schema_rel,
                         "kind": "schema",

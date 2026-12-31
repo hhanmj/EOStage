@@ -2672,6 +2672,7 @@ fn run_desktop_with_application_service(
             commands::plugin_list,
             commands::application_plugin_install,
             commands::application_plugin_set_enabled,
+            commands::application_skill_pack_set_capability,
             commands::application_plugin_uninstall,
             commands::application_custom_connector_save,
             commands::application_custom_connector_delete,

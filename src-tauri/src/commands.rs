@@ -6912,6 +6912,39 @@ pub async fn application_plugin_set_enabled(
 }
 
 #[tauri::command]
+pub async fn application_skill_pack_set_capability(
+    window: tauri::WebviewWindow,
+    plugin_id: String,
+    capability: String,
+    allowed: bool,
+) -> Result<crate::application::SkillPackCapabilityMutationResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        let resp = crate::application::set_skill_pack_capability_for_plugin_at(
+            &app_data,
+            &plugin_id,
+            &capability,
+            allowed,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .map_err(|err| {
+            ShellError::application_service_with_context("V3_SKILL_PACK_GRANT_FAILED", err)
+        })?;
+        if capability.trim() == "mcp.tools" {
+            crate::mcp_client::invalidate_connector_cache(None);
+            app.state::<crate::mcp_apps::McpAppHostState>()
+                .invalidate_cache(None);
+        }
+        Ok(resp)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_plugin_uninstall(
     window: tauri::WebviewWindow,
     plugin_id: String,

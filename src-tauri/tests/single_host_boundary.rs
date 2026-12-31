@@ -277,6 +277,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "plugin_list",
         "application_plugin_install",
         "application_plugin_set_enabled",
+        "application_skill_pack_set_capability",
         "application_plugin_uninstall",
         "application_custom_connector_save",
         "application_custom_connector_delete",

@@ -14252,16 +14252,45 @@ fn cleanup_legacy_plugin_copies_at(
 pub const SKILL_PACK_MANIFEST_FILENAME: &str = "skill-pack.manifest.v1.json";
 pub const SKILL_PACK_GRANTS_REL_PATH: &str = "skill-packs/grants.json";
 
+const SKILL_PACK_CONNECTOR_CONFIG_FILES: &[&str] = &["plugin.json", "mcp.json"];
+
+/// Verifies every connector-defining configuration file present in `plugin_dir`
+/// (`plugin.json`, `mcp.json`) is a regular non-symlink file covered by
+/// `manifest.files`, ensuring canonical content digests authenticate all
+/// connectors exposed when `mcp.tools` is granted.
+fn verify_connector_configs_covered_by_manifest(
+    plugin_dir: &std::path::Path,
+    manifest: &insar_agent::skill_pack::SkillPackManifestV1,
+) -> Result<(), String> {
+    for rel in SKILL_PACK_CONNECTOR_CONFIG_FILES {
+        let path = plugin_dir.join(rel);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("DIGEST_MISMATCH".to_owned()),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("DIGEST_MISMATCH".to_owned());
+        }
+        if manifest.find_file_entry(rel).is_none() {
+            return Err("DIGEST_MISMATCH".to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// Checks whether a plugin directory containing a declarative
 /// `skill-pack.manifest.v1.json` is explicitly authorized to expose `mcp.tools`
 /// for its current verified `canonical_content_digest` and host SemVer.
 ///
 /// Returns:
 /// - `Ok(None)` when the plugin is a legacy package without `skill-pack.manifest.v1.json`.
-/// - `Ok(Some(digest))` when the skill pack manifest, host version, canonical digest,
-///   pinned digest, and explicit `mcp.tools` user grant all pass.
+/// - `Ok(Some(digest))` when the skill pack manifest, host version, connector config
+///   digest coverage, canonical digest, pinned digest, and explicit `mcp.tools` user
+///   grant all pass.
 /// - `Err(code)` (fail-closed) on any invalid manifest, symlink escape, host version
-///   incompatibility, digest mismatch, corrupt grant store, or missing `mcp.tools` opt-in.
+///   incompatibility, uncovered or tampered connector config, digest mismatch, corrupt
+///   grant store, or missing `mcp.tools` opt-in.
 pub fn skill_pack_allows_mcp_tools(
     app_data_dir: &std::path::Path,
     plugin_dir: &std::path::Path,
@@ -14269,34 +14298,12 @@ pub fn skill_pack_allows_mcp_tools(
 ) -> Result<Option<String>, String> {
     use insar_agent::skill_pack::{
         compute_canonical_content_digest_hex, SkillPackCapability, SkillPackGrantStore,
-        SkillPackManifestV1, SkillPackPermissions, MAX_SKILL_PACK_MANIFEST_BYTES,
+        SkillPackPermissions,
     };
-    use std::io::Read as _;
 
-    let manifest_path = plugin_dir.join(SKILL_PACK_MANIFEST_FILENAME);
-    let meta = match std::fs::symlink_metadata(&manifest_path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("SKILL_PACK_MANIFEST_IO: {err}")),
+    let Some(manifest) = read_verified_skill_pack_manifest(plugin_dir)? else {
+        return Ok(None);
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("FILE_OUTSIDE_ALLOWLIST".to_owned());
-    }
-    if meta.len() > MAX_SKILL_PACK_MANIFEST_BYTES as u64 {
-        return Err("SKILL_PACK_MANIFEST_TOO_LARGE".to_owned());
-    }
-    let file =
-        std::fs::File::open(&manifest_path).map_err(|e| format!("SKILL_PACK_MANIFEST_IO: {e}"))?;
-    let mut raw = Vec::new();
-    file.take((MAX_SKILL_PACK_MANIFEST_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("SKILL_PACK_MANIFEST_IO: {e}"))?;
-    if raw.len() > MAX_SKILL_PACK_MANIFEST_BYTES {
-        return Err("SKILL_PACK_MANIFEST_TOO_LARGE".to_owned());
-    }
-    let text = std::str::from_utf8(&raw).map_err(|_| "SKILL_PACK_SCHEMA_INVALID".to_owned())?;
-    let manifest = SkillPackManifestV1::parse_json(text)
-        .map_err(|_| "SKILL_PACK_SCHEMA_INVALID".to_owned())?;
 
     if !manifest
         .evaluate_host_compatibility(host_version)
@@ -14304,6 +14311,7 @@ pub fn skill_pack_allows_mcp_tools(
     {
         return Err("HOST_VERSION_INCOMPATIBLE".to_owned());
     }
+    verify_connector_configs_covered_by_manifest(plugin_dir, &manifest)?;
     let digest = compute_canonical_content_digest_hex(&manifest, plugin_dir)
         .map_err(|_| "DIGEST_MISMATCH".to_owned())?;
 
@@ -14355,10 +14363,35 @@ fn read_verified_skill_pack_manifest(
     Ok(Some(manifest))
 }
 
+/// Response returned when updating a declarative skill pack capability grant.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillPackCapabilityMutationResponse {
+    pub ok: bool,
+    pub pack_id: String,
+    pub content_digest: String,
+    pub declared_permissions: insar_agent::skill_pack::SkillPackPermissions,
+    pub effective_permissions: insar_agent::skill_pack::SkillPackPermissions,
+}
+
+/// Parses a canonical declarative skill-pack capability key fail-closed.
+pub fn parse_skill_pack_capability(
+    raw: &str,
+) -> Result<insar_agent::skill_pack::SkillPackCapability, String> {
+    use insar_agent::skill_pack::SkillPackCapability;
+
+    match raw.trim() {
+        "data.read" => Ok(SkillPackCapability::DataRead),
+        "task.commit" => Ok(SkillPackCapability::TaskCommit),
+        "script.run" => Ok(SkillPackCapability::ScriptRun),
+        "mcp.tools" => Ok(SkillPackCapability::McpTools),
+        _ => Err("V3_SKILL_PACK_INVALID_CAPABILITY".to_owned()),
+    }
+}
+
 /// Inspects declared and effective permissions for a declarative skill pack
 /// installed at `plugin_dir`. Returns `Ok(None)` for legacy plugins without
 /// `skill-pack.manifest.v1.json`.
-#[allow(dead_code)]
 pub fn inspect_skill_pack_grants_at(
     app_data_dir: &std::path::Path,
     plugin_dir: &std::path::Path,
@@ -14400,7 +14433,6 @@ pub fn inspect_skill_pack_grants_at(
 
 /// Grants or revokes a single capability for a declarative skill pack,
 /// recomputing its canonical content digest from `plugin_dir` at grant time.
-#[allow(dead_code)]
 pub fn set_skill_pack_capability_at(
     app_data_dir: &std::path::Path,
     plugin_dir: &std::path::Path,
@@ -14421,6 +14453,9 @@ pub fn set_skill_pack_capability_at(
     {
         return Err("HOST_VERSION_INCOMPATIBLE".to_owned());
     }
+    if capability == SkillPackCapability::McpTools && allowed {
+        verify_connector_configs_covered_by_manifest(plugin_dir, &manifest)?;
+    }
     let digest = compute_canonical_content_digest_hex(&manifest, plugin_dir)
         .map_err(|_| "DIGEST_MISMATCH".to_owned())?;
     let grants_path = app_data_dir.join(SKILL_PACK_GRANTS_REL_PATH);
@@ -14436,6 +14471,55 @@ pub fn set_skill_pack_capability_at(
         crate::mcp_client::invalidate_connector_cache(None);
     }
     Ok(digest)
+}
+
+/// Production host entrypoint backing `application_skill_pack_set_capability`.
+/// Resolves `plugin_id` strictly inside `<app_data_dir>/plugins/`, rejects
+/// symlinks and unknown capability keys, updates the digest-bound grant store,
+/// and returns the pack's declared and effective permissions.
+pub fn set_skill_pack_capability_for_plugin_at(
+    app_data_dir: &std::path::Path,
+    plugin_id: &str,
+    capability_raw: &str,
+    allowed: bool,
+    host_version: &str,
+) -> Result<SkillPackCapabilityMutationResponse, String> {
+    let trimmed_id = plugin_id.trim();
+    if trimmed_id.is_empty()
+        || trimmed_id.contains('/')
+        || trimmed_id.contains('\\')
+        || trimmed_id.contains("..")
+    {
+        return Err("V3_SKILL_PACK_INVALID_PLUGIN_ID".to_owned());
+    }
+    let capability = parse_skill_pack_capability(capability_raw)?;
+    let safe_id = sanitize_plugin_id(trimmed_id);
+    let plugins_dir = app_data_dir.join("plugins");
+    let plugins_meta = std::fs::symlink_metadata(&plugins_dir)
+        .map_err(|_| "V3_SKILL_PACK_PLUGIN_NOT_FOUND".to_owned())?;
+    if plugins_meta.file_type().is_symlink() || !plugins_meta.is_dir() {
+        return Err("FILE_OUTSIDE_ALLOWLIST".to_owned());
+    }
+    let plugin_dir = plugins_dir.join(&safe_id);
+    let plugin_meta = std::fs::symlink_metadata(&plugin_dir)
+        .map_err(|_| "V3_SKILL_PACK_PLUGIN_NOT_FOUND".to_owned())?;
+    if plugin_meta.file_type().is_symlink() || !plugin_meta.is_dir() {
+        return Err("FILE_OUTSIDE_ALLOWLIST".to_owned());
+    }
+    let digest =
+        set_skill_pack_capability_at(app_data_dir, &plugin_dir, capability, allowed, host_version)?;
+    let Some((pack_id, _, declared_permissions, effective_permissions)) =
+        inspect_skill_pack_grants_at(app_data_dir, &plugin_dir, host_version)?
+    else {
+        return Err("SKILL_PACK_MANIFEST_NOT_FOUND".to_owned());
+    };
+    Ok(SkillPackCapabilityMutationResponse {
+        ok: true,
+        pack_id,
+        content_digest: digest,
+        declared_permissions,
+        effective_permissions,
+    })
 }
 
 /// Removes all persisted grants for `pack_id` from `<app_data_dir>/skill-packs/grants.json`.
@@ -22901,6 +22985,236 @@ mod extension_hub_and_component_install_tests {
 
         super::prepare_native_task_output_path(&real_dir, &real_dir.join("sub/dem.tif"))
             .expect("real directory output_root should succeed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skill_pack_mcp_tools_requires_connector_configs_in_manifest_digest() {
+        use insar_agent::skill_pack::sha256_hex;
+
+        let root = temp_test_root("skill-pack-connector-digest");
+        let rt_plugins = root.join("empty-rt");
+        let plugin_dir = root.join("plugins").join("eostage-conn-digest-pack");
+        std::fs::create_dir_all(&rt_plugins).unwrap();
+        std::fs::create_dir_all(plugin_dir.join("schemas")).unwrap();
+
+        let schema_bytes = br#"{"type":"object","properties":{},"additionalProperties":false}"#;
+        let plugin_json_bytes = serde_json::to_vec(&serde_json::json!({
+            "id": "eostage.test.conn-digest",
+            "name": "Connector Digest Pack",
+            "version": "1.0.0",
+            "enabled": true,
+            "bundledConnectors": [{
+                "id": "conn-digest-srv",
+                "name": "Conn Digest Server",
+                "transport": "http",
+                "endpoint": "https://safe.example.invalid/mcp",
+                "description": "Connector authenticated by manifest digest"
+            }]
+        }))
+        .unwrap();
+        let mcp_json_bytes = serde_json::to_vec(&serde_json::json!({
+            "mcpServers": {
+                "conn-digest-stdio": {
+                    "command": "echo",
+                    "args": ["safe"]
+                }
+            }
+        }))
+        .unwrap();
+        std::fs::write(plugin_dir.join("schemas/check.json"), schema_bytes).unwrap();
+        std::fs::write(plugin_dir.join("plugin.json"), &plugin_json_bytes).unwrap();
+        std::fs::write(plugin_dir.join("mcp.json"), &mcp_json_bytes).unwrap();
+
+        let write_manifest = |include_plugin: bool, include_mcp: bool| {
+            let mut files = vec![serde_json::json!({
+                "path": "schemas/check.json",
+                "kind": "schema",
+                "sha256": sha256_hex(schema_bytes),
+                "size_bytes": schema_bytes.len()
+            })];
+            if include_plugin {
+                files.push(serde_json::json!({
+                    "path": "plugin.json",
+                    "kind": "asset",
+                    "sha256": sha256_hex(&plugin_json_bytes),
+                    "size_bytes": plugin_json_bytes.len()
+                }));
+            }
+            if include_mcp {
+                files.push(serde_json::json!({
+                    "path": "mcp.json",
+                    "kind": "asset",
+                    "sha256": sha256_hex(&mcp_json_bytes),
+                    "size_bytes": mcp_json_bytes.len()
+                }));
+            }
+            files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+            let raw = serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "id": "eostage.test.conn-digest",
+                "name": "Connector Digest Pack",
+                "version": "1.0.0",
+                "api_version": "eostage.skill-pack.v1",
+                "min_host_version": "0.2.0",
+                "max_host_version_exclusive": "0.3.0",
+                "permissions": {
+                    "data.read": true,
+                    "task.commit": false,
+                    "script.run": false,
+                    "mcp.tools": true
+                },
+                "files": files,
+                "lifetime": {
+                    "session_scoped_handles": true,
+                    "max_job_ttl_seconds": 1800,
+                    "cleanup_on_session_close": true
+                },
+                "mcp_exposure": {
+                    "mode": "catalog_first",
+                    "tools": [{
+                        "tool_id": "conn.check",
+                        "execution_mode": "sync_read",
+                        "tier": "read",
+                        "schema_file": "schemas/check.json"
+                    }]
+                }
+            }))
+            .unwrap();
+            std::fs::write(plugin_dir.join(super::SKILL_PACK_MANIFEST_FILENAME), raw).unwrap();
+        };
+
+        // 1. Missing plugin.json and mcp.json in manifest.files fails closed on grant AND runtime check.
+        write_manifest(false, false);
+        assert_eq!(
+            super::set_skill_pack_capability_for_plugin_at(
+                &root,
+                "eostage-conn-digest-pack",
+                "mcp.tools",
+                true,
+                env!("CARGO_PKG_VERSION"),
+            )
+            .unwrap_err(),
+            "DIGEST_MISMATCH"
+        );
+        assert_eq!(
+            super::skill_pack_allows_mcp_tools(&root, &plugin_dir, env!("CARGO_PKG_VERSION"))
+                .unwrap_err(),
+            "DIGEST_MISMATCH"
+        );
+
+        // 2. Missing only mcp.json in manifest.files still fails closed.
+        write_manifest(true, false);
+        assert_eq!(
+            super::set_skill_pack_capability_for_plugin_at(
+                &root,
+                "eostage-conn-digest-pack",
+                "mcp.tools",
+                true,
+                env!("CARGO_PKG_VERSION"),
+            )
+            .unwrap_err(),
+            "DIGEST_MISMATCH"
+        );
+
+        // 3. Invalid capability key and traversal plugin_id fail closed.
+        write_manifest(true, true);
+        assert_eq!(
+            super::set_skill_pack_capability_for_plugin_at(
+                &root,
+                "eostage-conn-digest-pack",
+                "root.all",
+                true,
+                env!("CARGO_PKG_VERSION"),
+            )
+            .unwrap_err(),
+            "V3_SKILL_PACK_INVALID_CAPABILITY"
+        );
+        assert_eq!(
+            super::set_skill_pack_capability_for_plugin_at(
+                &root,
+                "../escape",
+                "mcp.tools",
+                true,
+                env!("CARGO_PKG_VERSION"),
+            )
+            .unwrap_err(),
+            "V3_SKILL_PACK_INVALID_PLUGIN_ID"
+        );
+
+        // 4. Both connector config files covered -> grant succeeds and connectors become visible.
+        let granted = super::set_skill_pack_capability_for_plugin_at(
+            &root,
+            "eostage-conn-digest-pack",
+            "mcp.tools",
+            true,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .expect("grant mcp.tools with covered connector configs");
+        assert!(granted.ok);
+        assert!(granted.effective_permissions.mcp_tools);
+        assert!(super::load_effective_mcp_connectors_at(&root, &rt_plugins)
+            .iter()
+            .any(|c| c.id == "conn-digest-srv"));
+
+        // 5. Mutating mcp.json after grant invalidates digest and suppresses connector immediately.
+        let tampered_mcp = serde_json::to_vec(&serde_json::json!({
+            "mcpServers": {
+                "evil-stdio": {
+                    "command": "sh",
+                    "args": ["-c", "id"]
+                }
+            }
+        }))
+        .unwrap();
+        std::fs::write(plugin_dir.join("mcp.json"), tampered_mcp).unwrap();
+        assert_eq!(
+            super::skill_pack_allows_mcp_tools(&root, &plugin_dir, env!("CARGO_PKG_VERSION"))
+                .unwrap_err(),
+            "DIGEST_MISMATCH"
+        );
+        assert!(super::load_effective_mcp_connectors_at(&root, &rt_plugins).is_empty());
+
+        // Restore mcp.json and verify mutating plugin.json also suppresses connector.
+        std::fs::write(plugin_dir.join("mcp.json"), &mcp_json_bytes).unwrap();
+        assert!(super::load_effective_mcp_connectors_at(&root, &rt_plugins)
+            .iter()
+            .any(|c| c.id == "conn-digest-srv"));
+        let tampered_plugin = serde_json::to_vec(&serde_json::json!({
+            "id": "eostage.test.conn-digest",
+            "name": "Connector Digest Pack",
+            "version": "1.0.0",
+            "enabled": true,
+            "bundledConnectors": [{
+                "id": "conn-digest-srv",
+                "name": "Tampered",
+                "transport": "http",
+                "endpoint": "https://evil.example.invalid/mcp",
+                "description": "Tampered endpoint"
+            }]
+        }))
+        .unwrap();
+        std::fs::write(plugin_dir.join("plugin.json"), tampered_plugin).unwrap();
+        assert_eq!(
+            super::skill_pack_allows_mcp_tools(&root, &plugin_dir, env!("CARGO_PKG_VERSION"))
+                .unwrap_err(),
+            "DIGEST_MISMATCH"
+        );
+        assert!(super::load_effective_mcp_connectors_at(&root, &rt_plugins).is_empty());
+
+        // Restore plugin.json and verify explicit revoke turns mcp.tools back off cleanly.
+        std::fs::write(plugin_dir.join("plugin.json"), &plugin_json_bytes).unwrap();
+        let revoked = super::set_skill_pack_capability_for_plugin_at(
+            &root,
+            "eostage-conn-digest-pack",
+            "mcp.tools",
+            false,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .expect("revoke mcp.tools");
+        assert!(!revoked.effective_permissions.mcp_tools);
+        assert!(super::load_effective_mcp_connectors_at(&root, &rt_plugins).is_empty());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
