@@ -2371,3 +2371,171 @@ test("InsarInversionTab discards stale controller prepareWorkspace when Project 
     setIfgManifestTestAdapterForTests(null);
   }
 });
+
+test("InsarInversionTab allows first-time controller prepareWorkspace across null -> Stack A auto-select and clears busy on missing second target", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  let resolveManifests: ((val: unknown) => void) | null = null;
+  let resolvePrepA: ((val: unknown) => void) | null = null;
+  let prepareCalls = 0;
+  const boundCalls: Array<{ stackId?: string | null; workspaceDir?: string | null }> = [];
+  const controllerRef: {
+    current: { prepareWorkspace: (stackId: string) => Promise<void> } | null;
+  } = { current: null };
+
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () =>
+      new Promise((resolve) => {
+        resolveManifests = resolve;
+      }) as Promise<never>,
+    prepareWorkspace: async () => {
+      prepareCalls += 1;
+      return new Promise((resolve) => {
+        resolvePrepA = resolve;
+      }) as Promise<never>;
+    },
+  });
+
+  function InitialPrepareHarness() {
+    const [batch, setBatch] = useState<string | null>(null);
+    return (
+      <I18nProvider initialLocale="en">
+        <InsarInversionTab
+          active
+          pageActive
+          controlledByParent
+          activeSubStep="04"
+          onSelectSubStep={() => {}}
+          deployment="basic"
+          jobs={[]}
+          selectedBatchName={batch}
+          onSelectBatchName={setBatch}
+          onOpenRuntimeSettings={() => {}}
+          workbenchControllerRef={controllerRef as never}
+          onStackOrWorkspaceBound={(b) => {
+            boundCalls.push(b);
+          }}
+          inspectExternalGisOverride={async () => ({
+            installed: true,
+            conda_environments: [
+              { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
+            ],
+          })}
+        />
+      </I18nProvider>
+    );
+  }
+
+  try {
+    const view = render(<InitialPrepareHarness />);
+    await waitFor(() => {
+      assert.ok(controllerRef.current !== null);
+      assert.ok(resolveManifests !== null);
+    });
+    // Start prepareWorkspace("local:stack-a") while manifest is NOT yet loaded & selectedBatchName=null.
+    let prepPromiseA: Promise<void> | null = null;
+    await act(async () => {
+      prepPromiseA = controllerRef.current!.prepareWorkspace("local:stack-a");
+    });
+    // Resolve manifest -> triggers Classic auto-select null -> local:stack-a (NO project switch).
+    await act(async () => {
+      resolveManifests?.({
+        stacks: [
+          {
+            stack_id: "local:stack-a",
+            name: "stack-a",
+            source_kind: "local",
+            source_deployment: null,
+            root_dir: "/ws/stack-a",
+            workspace_dir: null,
+            product_count: 2,
+            ready_product_count: 2,
+            missing_path_count: 0,
+            incomplete_layer_count: 0,
+            corrupt_count: 0,
+            total_bytes: 1024,
+            has_conncomp_all: true,
+            has_lv_phi_any: true,
+            epoch_dates: ["20250714", "20250726"],
+            crs_epsg: 4326,
+            common_bounds: [116.0, 39.0, 117.0, 40.0],
+            duplicate_pair_warnings: [],
+            job_types: ["INSAR_ISCE_BURST"],
+            geometry_status: "ready",
+            geometry_detail: null,
+            mintpy_ready: true,
+            mintpy_blocker: null,
+            warnings: [],
+            products: [],
+          },
+        ],
+        manifest_path: "/tmp/ifg_product_manifest.v1.json",
+        reconciled_hyp3_count: 0,
+      });
+    });
+    await waitFor(() => {
+      assert.ok(resolvePrepA !== null);
+    });
+    // Complete prepare A -> MUST SUCCEED (1 prepare / 1 bind)!
+    await act(async () => {
+      resolvePrepA?.({
+        stack_id: "local:stack-a",
+        effective_input_dir: "/ws/stack-a",
+        workspace_dir: "/ws/stack-a",
+        unpacked_pair_count: 2,
+        total_pair_count: 2,
+        valid_bperp_count: 2,
+        cfg_path: "/ws/stack-a/mintpy/smallbaselineApp.cfg",
+        prep_script_path: "/ws/stack-a/prepare_hyp3_for_mintpy.py",
+        bperp_file_path: "/ws/stack-a/bperp_file.txt",
+        plot_script_path: "/ws/stack-a/plot_baseline_network.py",
+        run_script_sh_path: "/ws/stack-a/run_mintpy.sh",
+        run_script_ps1_path: "/ws/stack-a/run_mintpy.ps1",
+        generated_files: ["smallbaselineApp.cfg"],
+      });
+      await prepPromiseA;
+    });
+    assert.equal(prepareCalls, 1);
+    assert.equal(boundCalls.length, 1);
+    assert.equal(boundCalls[0].stackId, "local:stack-a");
+    assert.equal(boundCalls[0].workspaceDir, "/ws/stack-a");
+
+    // Verify second prepareWorkspace with missing target while a real prepare is in flight clears preparingWorkspace (never sticks busy).
+    resolvePrepA = null;
+    let inFlightPrep: Promise<void> | null = null;
+    await act(async () => {
+      inFlightPrep = controllerRef.current!.prepareWorkspace("local:stack-a");
+    });
+    await waitFor(() => {
+      assert.ok(resolvePrepA !== null);
+    });
+    await act(async () => {
+      await controllerRef.current!.prepareWorkspace("local:does-not-exist");
+    });
+    const prepBtn = view.queryByTestId("insar-prepare-mintpy-workspace-btn") as HTMLButtonElement | null;
+    if (prepBtn) {
+      assert.equal(prepBtn.disabled, false);
+    }
+    await act(async () => {
+      resolvePrepA?.({
+        stack_id: "local:stack-a",
+        effective_input_dir: "/ws/stack-a",
+        workspace_dir: "/ws/stack-a",
+        unpacked_pair_count: 2,
+        total_pair_count: 2,
+        valid_bperp_count: 2,
+        cfg_path: "/ws/stack-a/mintpy/smallbaselineApp.cfg",
+        prep_script_path: "/ws/stack-a/prepare_hyp3_for_mintpy.py",
+        bperp_file_path: "/ws/stack-a/bperp_file.txt",
+        plot_script_path: "/ws/stack-a/plot_baseline_network.py",
+        run_script_sh_path: "/ws/stack-a/run_mintpy.sh",
+        run_script_ps1_path: "/ws/stack-a/run_mintpy.ps1",
+        generated_files: ["smallbaselineApp.cfg"],
+      });
+      await inFlightPrep;
+    });
+    assert.equal(prepareCalls, 2);
+    assert.equal(boundCalls.length, 1);
+  } finally {
+    setIfgManifestTestAdapterForTests(null);
+  }
+});

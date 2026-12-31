@@ -1459,24 +1459,44 @@ export function InsarInversionTab({
     return res;
   };
 
-  const capturePrepareToken = () => ({
+  const capturePrepareToken = (fromWorkbench = false, requestedStackId?: string) => ({
     opId: ++prepareOpRef.current,
     prepareGen: hydrateGenRef.current,
     prepareBatch: activeBatchNameRef.current,
     prepareActiveStackId: activeStackIdRef.current,
+    fromWorkbench,
+    requestedStackId,
   });
-  const isPrepareTokenCurrent = (tok: {
-    opId: number;
-    prepareGen: number;
-    prepareBatch: string | null;
-    prepareActiveStackId: string;
-  }) =>
-    mountedRef.current &&
-    hydrateGenRef.current === tok.prepareGen &&
-    prepareOpRef.current === tok.opId &&
-    activeBatchNameRef.current === tok.prepareBatch &&
-    (tok.prepareActiveStackId === "" ||
-      activeStackIdRef.current === tok.prepareActiveStackId);
+  const isPrepareTokenCurrent = (
+    tok: {
+      opId: number;
+      prepareGen: number;
+      prepareBatch: string | null;
+      prepareActiveStackId: string;
+      fromWorkbench: boolean;
+      requestedStackId?: string;
+    },
+    resolvedStackId?: string,
+  ) => {
+    if (
+      !mountedRef.current ||
+      hydrateGenRef.current !== tok.prepareGen ||
+      prepareOpRef.current !== tok.opId
+    ) {
+      return false;
+    }
+    if (tok.fromWorkbench) {
+      if (tok.requestedStackId !== undefined && resolvedStackId !== undefined) {
+        return resolvedStackId === tok.requestedStackId;
+      }
+      return true;
+    }
+    return (
+      (tok.prepareBatch === null || activeBatchNameRef.current === tok.prepareBatch) &&
+      (tok.prepareActiveStackId === "" ||
+        activeStackIdRef.current === tok.prepareActiveStackId)
+    );
+  };
 
   const handlePrepareWorkspace = async (
     explicitStack?: IfgStackSummary | null,
@@ -1485,18 +1505,20 @@ export function InsarInversionTab({
       prepareGen: number;
       prepareBatch: string | null;
       prepareActiveStackId: string;
+      fromWorkbench: boolean;
+      requestedStackId?: string;
     },
   ) => {
     const targetStack = explicitStack ?? activeStack;
     if (!targetStack) return;
-    const token = capturedToken ?? capturePrepareToken();
-    if (!isPrepareTokenCurrent(token)) return;
+    const token = capturedToken ?? capturePrepareToken(false, targetStack.stack_id);
+    if (!isPrepareTokenCurrent(token, targetStack.stack_id)) return;
     setPreparingWorkspace(true);
     setWorkspaceError(null);
     setWorkspaceErrorCode(null);
     try {
       const res = await prepareActiveStackWorkspace(targetStack);
-      if (!isPrepareTokenCurrent(token)) return;
+      if (!isPrepareTokenCurrent(token, targetStack.stack_id)) return;
       setWorkspaceResult(res);
       setPipelinePrepDone(true);
       onStackOrWorkspaceBound?.({
@@ -1511,7 +1533,7 @@ export function InsarInversionTab({
         }),
       });
     } catch (err) {
-      if (!isPrepareTokenCurrent(token)) return;
+      if (!isPrepareTokenCurrent(token, targetStack.stack_id)) return;
       setWorkspaceErrorCode(extractInsarErrorCode(err));
       setWorkspaceError(extractHyp3ErrorMessage(err));
     } finally {
@@ -2848,15 +2870,23 @@ export function InsarInversionTab({
         }
       },
       prepareWorkspace: async (stackId: string) => {
-        const token = capturePrepareToken();
-        let pool = manifestStacks;
-        if (!hasLoadedManifestOnce) {
-          pool = await refreshManifest();
-          if (!isPrepareTokenCurrent(token)) return;
+        const token = capturePrepareToken(true, stackId);
+        let handedOff = false;
+        try {
+          let pool = manifestStacks;
+          if (!hasLoadedManifestOnce) {
+            pool = await refreshManifest();
+            if (!isPrepareTokenCurrent(token)) return;
+          }
+          const target = pool.find((st) => st.stack_id === stackId);
+          if (!target || !isPrepareTokenCurrent(token, target.stack_id)) return;
+          handedOff = true;
+          await handlePrepareWorkspace(target, token);
+        } finally {
+          if (!handedOff && mountedRef.current && prepareOpRef.current === token.opId) {
+            setPreparingWorkspace(false);
+          }
         }
-        const target = pool.find((st) => st.stack_id === stackId);
-        if (!target) return;
-        await handlePrepareWorkspace(target, token);
       },
       syncEffectiveParams: (eff: Record<string, unknown>) => {
         if (typeof eff.network_coherence_based === "boolean") {
