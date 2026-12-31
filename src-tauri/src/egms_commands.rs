@@ -185,13 +185,28 @@ impl Default for ZipLimits {
 }
 
 /// RAII cleanup guard for staging files strictly created and owned by the current call.
+/// Verifies file identity (regular non-symlink file, matching `(dev, ino)` on Unix)
+/// before deleting on drop.
 struct StagingFileGuard {
     path: Option<PathBuf>,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
 }
 
 impl StagingFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+    fn new(path: PathBuf, file: &fs::File) -> Self {
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            file.metadata().ok().map(|m| (m.dev(), m.ino()))
+        };
+        #[cfg(not(unix))]
+        let _ = file;
+        Self {
+            path: Some(path),
+            #[cfg(unix)]
+            identity,
+        }
     }
 
     fn path(&self) -> Option<&Path> {
@@ -201,10 +216,39 @@ impl StagingFileGuard {
 
 impl Drop for StagingFileGuard {
     fn drop(&mut self) {
-        if let Some(ref p) = self.path {
-            let _ = fs::remove_file(p);
+        let Some(ref p) = self.path else {
+            return;
+        };
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Some((dev, ino)) = self.identity {
+                if meta.dev() != dev || meta.ino() != ino {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        let _ = fs::remove_file(p);
     }
+}
+
+fn open_create_new_nofollow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
 }
 
 fn egms_err(code: &'static str, key: &'static str, detail: impl Into<String>) -> ShellError {
@@ -474,6 +518,13 @@ pub(crate) fn parse_egms_aoi_polygons(
 pub(crate) fn build_egms_search_requests(
     req: &EgmsSearchTilesRequest,
 ) -> Result<(Vec<EgmsSearchRequest>, EgmsRelease), ShellError> {
+    if req.limit == Some(0) {
+        return Err(egms_err(
+            "EGMS_INVALID_REQUEST",
+            "egms.invalid_request",
+            "limit must be at least 1 when specified",
+        ));
+    }
     let polygons = parse_egms_aoi_polygons(req.bbox, req.aoi_geojson.as_ref())?;
     let mut levels = req.levels.clone();
     if let Some(lvl) = req.level {
@@ -919,6 +970,20 @@ pub(crate) fn validate_egms_zip_bytes(
                     ),
                 ));
             }
+            if exceeds_compression_ratio(
+                actual_entry_bytes,
+                compressed_size,
+                limits.max_compression_ratio,
+            ) {
+                return Err(egms_err(
+                    "EGMS_ZIP_BOMB_REJECTED",
+                    "egms.invalid_archive",
+                    format!(
+                        "ZIP entry '{raw_name}' streaming compression ratio exceeds limit {}:1",
+                        limits.max_compression_ratio
+                    ),
+                ));
+            }
         }
 
         if exceeds_compression_ratio(
@@ -962,10 +1027,52 @@ fn validate_absolute_no_dot_path(candidate: &Path) -> Result<(), ShellError> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_alias(prefix: &Path) -> bool {
+    let expected = match prefix.to_str() {
+        Some("/var") => "private/var",
+        Some("/tmp") => "private/tmp",
+        Some("/etc") => "private/etc",
+        _ => return false,
+    };
+    fs::read_link(prefix)
+        .ok()
+        .is_some_and(|target| target == Path::new(expected))
+}
+
+fn verify_every_existing_ancestor_non_symlink(path: &Path) -> Result<(), ShellError> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        let Ok(meta) = fs::symlink_metadata(&prefix) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            #[cfg(target_os = "macos")]
+            if is_macos_system_root_alias(&prefix) {
+                continue;
+            }
+            return Err(egms_err(
+                "EGMS_SYMLINK_REJECTED",
+                "egms.invalid_request",
+                "workspace root path contains a symlink ancestor",
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(egms_err(
+                "EGMS_SYMLINK_REJECTED",
+                "egms.invalid_request",
+                "workspace root path contains a non-directory ancestor",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates an absolute workspace root candidate without creating directories,
-/// rejecting dangling symlinks, direct symlink roots, non-directory ancestors,
-/// and sensitive locations before and after canonicalizing the nearest existing
-/// ancestor.
+/// rejecting dangling symlinks, symlink ancestors, direct symlink roots,
+/// non-directory ancestors, and sensitive locations before and after
+/// canonicalizing the nearest existing ancestor.
 fn preflight_workspace_root(workspace_root: &Path) -> Result<(PathBuf, Vec<OsString>), ShellError> {
     validate_absolute_no_dot_path(workspace_root)?;
     if crate::local_file_actions::sensitive_reason(workspace_root) {
@@ -975,6 +1082,7 @@ fn preflight_workspace_root(workspace_root: &Path) -> Result<(PathBuf, Vec<OsStr
             "workspace root targets a sensitive location",
         ));
     }
+    verify_every_existing_ancestor_non_symlink(workspace_root)?;
 
     let mut existing: &Path = workspace_root;
     let mut tail: Vec<OsString> = Vec::new();
@@ -1269,10 +1377,7 @@ fn build_disambiguated_filename(base_filename: &str, attempt: u32) -> String {
 
 fn copy_partial_into_new_file(partial_path: &Path, dest_path: &Path) -> io::Result<()> {
     let mut src = fs::File::open(partial_path)?;
-    let mut dst = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest_path)?;
+    let mut dst = open_create_new_nofollow(dest_path)?;
     let copy_res = (|| -> io::Result<()> {
         io::copy(&mut src, &mut dst)?;
         dst.sync_all()
@@ -1291,18 +1396,14 @@ fn create_staging_file(
 ) -> Result<StagingFileGuard, ShellError> {
     let seq = PARTIAL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let partial_path = dest_dir.join(format!(".{filename}.{}.{seq}.partial", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&partial_path)
-        .map_err(|err| {
-            egms_err(
-                "EGMS_IO_ERROR",
-                "egms.invalid_request",
-                format!("failed to create staging file: {err}"),
-            )
-        })?;
-    let guard = StagingFileGuard::new(partial_path);
+    let mut file = open_create_new_nofollow(&partial_path).map_err(|err| {
+        egms_err(
+            "EGMS_IO_ERROR",
+            "egms.invalid_request",
+            format!("failed to create staging file: {err}"),
+        )
+    })?;
+    let guard = StagingFileGuard::new(partial_path, &file);
     file.write_all(bytes).map_err(|err| {
         egms_err(
             "EGMS_IO_ERROR",
@@ -1631,6 +1732,13 @@ pub async fn egms_search_tiles(
     request: EgmsSearchTilesRequest,
 ) -> Result<EgmsSearchTilesResponse, ShellError> {
     validate_application_window(&window)?;
+    if request.limit == Some(0) {
+        return Err(egms_err(
+            "EGMS_INVALID_REQUEST",
+            "egms.invalid_request",
+            "limit must be at least 1 when specified",
+        ));
+    }
     let proxy_policy = state.ordinary_proxy_policy();
     tauri::async_runtime::spawn_blocking(move || {
         search_egms_tiles_core(&request, proxy_policy, None, None)
@@ -2097,6 +2205,72 @@ mod tests {
         .unwrap_err();
         assert_eq!(missing.code, "EGMS_WORKSPACE_UNAVAILABLE");
         assert_eq!(archived.code, "EGMS_WORKSPACE_UNAVAILABLE");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn search_limit_zero_and_symlink_ancestor_and_staging_identity_guards() {
+        // 1. limit == Some(0) rejected before auth/network
+        let zero_limit_req = EgmsSearchTilesRequest {
+            bbox: Some([11.0, 43.0, 12.0, 44.0]),
+            aoi_geojson: None,
+            level: Some(EgmsLevel::L3),
+            levels: Vec::new(),
+            release: Some(EgmsRelease::R2020_2025),
+            direction: None,
+            directions: Vec::new(),
+            swath: None,
+            swaths: Vec::new(),
+            ortho_component: None,
+            ortho_components: Vec::new(),
+            relative_orbits: Vec::new(),
+            burst_cycles: Vec::new(),
+            limit: Some(0),
+            include_community_preview: true,
+            community_country_code: None,
+        };
+        assert_eq!(
+            build_egms_search_requests(&zero_limit_req)
+                .unwrap_err()
+                .code,
+            "EGMS_INVALID_REQUEST"
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "eostage-egms-r2-hardenings-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real_parent = base.join("real-parent");
+        let link_parent = base.join("link-parent");
+        fs::create_dir_all(&real_parent).unwrap();
+
+        // 2. Existing symlink ancestor rejected even when leaf workspace is uncreated
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+            let err = preflight_workspace_root(&link_parent.join("uncreated-leaf")).unwrap_err();
+            assert_eq!(err.code, "EGMS_SYMLINK_REJECTED");
+
+            // 3. StagingFileGuard refuses to delete a file swapped to a different inode
+            let stage_path = real_parent.join("stage.partial");
+            let guard = create_staging_file(&real_parent, "stage", b"original").unwrap();
+            let created_path = guard.path().unwrap().to_path_buf();
+            fs::rename(&created_path, &stage_path).unwrap();
+            fs::write(&created_path, b"replacement-owned-by-other").unwrap();
+            drop(guard);
+            assert!(
+                created_path.exists(),
+                "guard must not delete a replaced file with a different inode"
+            );
+            assert_eq!(
+                fs::read(&created_path).unwrap(),
+                b"replacement-owned-by-other"
+            );
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

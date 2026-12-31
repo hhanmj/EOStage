@@ -2330,20 +2330,20 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    let active_fallback_ws_id = if explicit_ws_id.is_none() {
+                    // Fail closed on a stale/archived session preferred_workspace_id as well
+                    // as an explicit tool workspace_id instead of silently falling back.
+                    let target_ws_id = explicit_ws_id.or_else(|| {
                         resolve_session_bound_workspace_id(
                             data_root.as_deref(),
                             session_scope.as_deref(),
                         )
-                    } else {
-                        None
-                    };
+                    });
                     let ws_res = self.with_store(|store| {
                         crate::egms_commands::resolve_explicit_or_active_workspace_for_egms(
                             store,
                             data_root.as_deref(),
-                            explicit_ws_id.as_deref(),
-                            active_fallback_ws_id.as_deref(),
+                            target_ws_id.as_deref(),
+                            None,
                             default_root.as_deref(),
                         )
                     });
