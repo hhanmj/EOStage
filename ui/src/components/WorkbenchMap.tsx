@@ -5252,62 +5252,64 @@ function WorkbenchMapComponent({
       ? `transient:catalog-preview:${previewTileLayer.identity}`
       : "transient:catalog-preview";
     let nextInput: Parameters<typeof unifiedMapLayerStore.upsertLayer>[1] | null = null;
-    if (previewTileLayerVisible && previewTileLayer?.urlTemplate?.trim() && isValidBbox(renderedPreviewBbox)) {
-      const pTuple = bboxLikeToTuple(renderedPreviewBbox);
-      if (pTuple) {
-        nextInput = {
-          id,
-          origin: "search_footprint",
-          renderKind: "xyz_tile",
-          groupId: "rasters",
-          zSlot: "eostage-anchor-raster-top",
-          title: "catalog-preview",
-          bbox: pTuple,
-          pinned: true,
-          removable: false,
-          reorderable: false,
-          swipeEligible: false,
-          style: {
-            visible: true,
-            opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
-            blendMode: "normal",
-          },
-          metadata: { panelHidden: true, derivedByWorkbenchMap: true, ephemeral: true },
-          payload: {
+    if (pinnedPreviews === undefined) {
+      if (previewTileLayerVisible && previewTileLayer?.urlTemplate?.trim() && isValidBbox(renderedPreviewBbox)) {
+        const pTuple = bboxLikeToTuple(renderedPreviewBbox);
+        if (pTuple) {
+          nextInput = {
+            id,
+            origin: "search_footprint",
             renderKind: "xyz_tile",
-            tileUrlTemplate: previewTileLayer.urlTemplate.trim(),
-            bounds: pTuple,
-            maxZoom: ("maxZoom" in previewTileLayer && typeof previewTileLayer.maxZoom === "number" ? previewTileLayer.maxZoom : 22),
-          },
-        };
-      }
-    } else if (previewMapVisible && preview?.url && isSafeQuicklookOverlayBbox(renderedPreviewBbox)) {
-      const pTuple = bboxLikeToTuple(renderedPreviewBbox);
-      if (pTuple) {
-        nextInput = {
-          id,
-          origin: "search_footprint",
-          renderKind: "cog_image",
-          groupId: "rasters",
-          zSlot: "eostage-anchor-raster-top",
-          title: "catalog-preview",
-          bbox: pTuple,
-          pinned: true,
-          removable: false,
-          reorderable: false,
-          swipeEligible: false,
-          style: {
-            visible: true,
-            opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
-            blendMode: "normal",
-          },
-          metadata: { panelHidden: true, derivedByWorkbenchMap: true, ephemeral: true },
-          payload: {
+            groupId: "rasters",
+            zSlot: "eostage-anchor-raster-top",
+            title: "catalog-preview",
+            bbox: pTuple,
+            pinned: true,
+            removable: false,
+            reorderable: false,
+            swipeEligible: false,
+            style: {
+              visible: true,
+              opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
+              blendMode: "normal",
+            },
+            metadata: { panelHidden: true, derivedByWorkbenchMap: true, ephemeral: true },
+            payload: {
+              renderKind: "xyz_tile",
+              tileUrlTemplate: previewTileLayer.urlTemplate.trim(),
+              bounds: pTuple,
+              maxZoom: ("maxZoom" in previewTileLayer && typeof previewTileLayer.maxZoom === "number" ? previewTileLayer.maxZoom : 22),
+            },
+          };
+        }
+      } else if (previewMapVisible && preview?.url && isSafeQuicklookOverlayBbox(renderedPreviewBbox)) {
+        const pTuple = bboxLikeToTuple(renderedPreviewBbox);
+        if (pTuple) {
+          nextInput = {
+            id,
+            origin: "search_footprint",
             renderKind: "cog_image",
-            imageUrl: preview.url,
-            bounds: pTuple,
-          },
-        };
+            groupId: "rasters",
+            zSlot: "eostage-anchor-raster-top",
+            title: "catalog-preview",
+            bbox: pTuple,
+            pinned: true,
+            removable: false,
+            reorderable: false,
+            swipeEligible: false,
+            style: {
+              visible: true,
+              opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
+              blendMode: "normal",
+            },
+            metadata: { panelHidden: true, derivedByWorkbenchMap: true, ephemeral: true },
+            payload: {
+              renderKind: "cog_image",
+              imageUrl: preview.url,
+              bounds: pTuple,
+            },
+          };
+        }
       }
     }
     const prevWs = prevCatalogPreviewRef.current.workspaceId;
@@ -5332,7 +5334,7 @@ function WorkbenchMapComponent({
       placeOnTop: false,
       preserveExistingStyle: true,
     });
-  }, [mapWorkspaceId, previewTileLayerVisible, previewTileLayer, previewMapVisible, preview?.url, renderedPreviewBbox]);
+  }, [mapWorkspaceId, pinnedPreviews, previewTileLayerVisible, previewTileLayer, previewMapVisible, preview?.url, renderedPreviewBbox]);
   useEffect(() => {
     const ownedWs = mapWorkspaceId;
     return () => {
@@ -6389,7 +6391,13 @@ function WorkbenchMapComponent({
         reorderable: false,
         swipeEligible: false,
         style: { visible: true, opacity: 1, blendMode: "normal" },
-        metadata: { panelHidden: true, derivedByWorkbenchMap: true, ephemeral: true },
+        metadata: {
+          panelHidden: true,
+          derivedByWorkbenchMap: true,
+          ephemeral: true,
+          pointStyles: INSAR_MARKER_POINT_STYLES,
+          labelStyle: INSAR_MARKER_LABEL_STYLE,
+        },
         payload: {
           renderKind: "geojson_vector",
           data: geojson as unknown as Record<string, unknown>,

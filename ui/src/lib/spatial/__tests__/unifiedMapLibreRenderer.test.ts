@@ -1258,4 +1258,128 @@ describe("UnifiedMapLibreRenderer", () => {
     assert.equal(map.getLayer(`${base}-line-dashed`), undefined);
     assert.equal(map.getSource(srcId), undefined);
   });
+
+  it("PR328 P2-2: mounts distinct data-driven InSAR marker styles and reference label symbol layer and cleans them up", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "transient:insar-markers",
+      origin: "insar_product",
+      renderKind: "geojson_vector",
+      groupId: "vectors_top",
+      zSlot: "eostage-anchor-vector-top",
+      title: "insar-markers",
+      metadata: {
+        panelHidden: true,
+        derivedByWorkbenchMap: true,
+        ephemeral: true,
+        pointStyles: [
+          { kind: "insar_reference", color: "#d97706", radius: 6, strokeColor: "#ffffff", strokeWidth: 2 },
+          { kind: "insar_pixel", color: "#0f172a", radius: 5, strokeColor: "#ffffff", strokeWidth: 2 },
+          { color: "#0f172a", radius: 5, strokeColor: "#ffffff", strokeWidth: 2 },
+        ],
+        labelStyle: {
+          field: "label",
+          color: "#d97706",
+          haloColor: "#ffffff",
+          kinds: ["insar_reference"],
+          size: 12,
+          offset: [0, -1.4],
+        },
+      },
+      payload: {
+        renderKind: "geojson_vector",
+        data: {
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: { kind: "insar_reference", label: "Ref ★" },
+              geometry: { type: "Point", coordinates: [110.5, 30.5] },
+            },
+            {
+              type: "Feature",
+              properties: { kind: "insar_pixel", label: "Px" },
+              geometry: { type: "Point", coordinates: [110.6, 30.6] },
+            },
+          ],
+        },
+        featureCount: 2,
+      },
+    });
+    const map = new MockMapLibre();
+    const renderer = new UnifiedMapLibreRenderer();
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+
+    const base = computeUnifiedBaseLayerId("transient:insar-markers");
+    const pointSpec = map.layerSpec(`${base}-point`);
+    assert.ok(pointSpec);
+    const pointPaint = pointSpec?.paint as Record<string, unknown>;
+    assert.deepEqual(pointPaint["circle-color"], [
+      "match",
+      ["get", "kind"],
+      "insar_reference",
+      "#d97706",
+      "insar_pixel",
+      "#0f172a",
+      "#0f172a",
+    ]);
+    assert.deepEqual(pointPaint["circle-radius"], [
+      "match",
+      ["get", "kind"],
+      "insar_reference",
+      6,
+      "insar_pixel",
+      5,
+      5,
+    ]);
+
+    const labelSpec = map.layerSpec(`${base}-label`);
+    assert.ok(labelSpec, "reference label symbol layer must be mounted");
+    assert.equal(labelSpec?.type, "symbol");
+    assert.deepEqual(labelSpec?.filter, [
+      "all",
+      ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]],
+      ["in", ["get", "kind"], ["literal", ["insar_reference"]]],
+    ]);
+    assert.deepEqual((labelSpec?.layout as Record<string, unknown>)["text-field"], [
+      "to-string",
+      ["get", "label"],
+    ]);
+
+    // Removal tears down both point and label symbol layers.
+    store.removeLayer("manual", "transient:insar-markers");
+    renderer.reconcile(map, store.getWorkspaceSnapshot("manual"));
+    assert.equal(map.getLayer(`${base}-point`), undefined);
+    assert.equal(map.getLayer(`${base}-label`), undefined);
+    assert.equal(map.getSource(computeUnifiedSourceId("transient:insar-markers")), undefined);
+
+    // Partial mount fault removes leaked -label symbol layer too.
+    const partialMap = new MockMapLibre();
+    const partialBase = computeUnifiedBaseLayerId("partial-insar-markers");
+    const partialSrc = computeUnifiedSourceId("partial-insar-markers");
+    partialMap.addSource(partialSrc, { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+    partialMap.addLayer({ id: `${partialBase}-label`, type: "symbol", source: partialSrc });
+    let threw = false;
+    const faulty = Object.create(partialMap) as MockMapLibre;
+    faulty.addLayer = (spec: Record<string, unknown>, beforeId?: string) => {
+      if (String(spec.id).endsWith("-point") && !threw) {
+        threw = true;
+        throw new Error("simulated marker mount fault");
+      }
+      partialMap.addLayer(spec, beforeId);
+    };
+    store.upsertLayer("manual", {
+      id: "partial-insar-markers",
+      origin: "insar_product",
+      renderKind: "geojson_vector",
+      title: "Partial Markers",
+      payload: {
+        renderKind: "geojson_vector",
+        data: { type: "FeatureCollection", features: [] },
+      },
+    });
+    renderer.reconcile(faulty, store.getWorkspaceSnapshot("manual"));
+    assert.equal(partialMap.getLayer(`${partialBase}-label`), undefined);
+    assert.equal(partialMap.getSource(partialSrc), undefined);
+  });
 });

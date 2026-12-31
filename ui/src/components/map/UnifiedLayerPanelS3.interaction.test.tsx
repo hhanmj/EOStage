@@ -444,3 +444,64 @@ test("P1-B & P1-C: WorkbenchMap isolates derived layers across A -> B -> A works
   assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-b").layersById["geodata:active"], undefined);
   assert.ok(unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-b").layersById["user-agent-layer"]);
 });
+
+test("PR328 P2-1: WorkbenchMap skips transient:catalog-preview when pinnedPreviews owns rendering", () => {
+  const globe = createMapLibreRuntime(false);
+  const fakeImg = async (url: string) => ({ src: url, crossOrigin: "" }) as HTMLImageElement;
+  const bbox = { west: BBOX[0], south: BBOX[1], east: BBOX[2], north: BBOX[3], crs: "EPSG:4326" as const };
+  render(
+    <I18nProvider>
+      <div style={{ width: 800, height: 600 }}>
+        <WorkbenchMap
+          mapWorkspaceId="manual"
+          bbox={bbox}
+          aoiBbox={bbox}
+          aoiName="AOI"
+          scenes={[]}
+          selectedSceneId={null}
+          onSceneSelect={() => {}}
+          chrome="panel"
+          declutter
+          layerKey="cartoLight"
+          tiandituToken=""
+          onLayerChange={() => {}}
+          drawMode="rect"
+          drawActive={false}
+          onDrawModeChange={() => {}}
+          onDrawActiveChange={() => {}}
+          onClearLayers={() => {}}
+          onRectDraw={() => {}}
+          onPolygonDraw={() => {}}
+          onPointDraw={() => {}}
+          globeRuntimeLoader={async () => globe.runtime}
+          globeImageLoader={fakeImg}
+          preview={{
+            status: "ready",
+            url: SAMPLE_PNG,
+            bbox,
+            scene_id: "scene-p21",
+            product_key: "key-p21",
+          } as never}
+          previewMapVisible={true}
+          pinnedPreviews={[
+            {
+              identity: "key-p21",
+              sceneId: "scene-p21",
+              productKey: "key-p21",
+              url: SAMPLE_PNG,
+              bbox,
+            },
+          ]}
+        />
+      </div>
+    </I18nProvider>,
+  );
+
+  const layers = unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById;
+  assert.ok(layers["preview:key-p21"], "pinned preview must remain registered");
+  assert.equal(
+    Object.keys(layers).some((id) => id.startsWith("transient:catalog-preview")),
+    false,
+    "transient:catalog-preview must not duplicate a preview owned by pinnedPreviews",
+  );
+});

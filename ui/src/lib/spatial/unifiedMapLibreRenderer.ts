@@ -264,6 +264,88 @@ function extractMetaDashArray(layer: UnifiedMapLayer): number[] | undefined {
   return nums.length >= 2 ? nums : undefined;
 }
 
+interface MetaPointStyle {
+  kind?: string;
+  color: string;
+  radius: number;
+  strokeColor?: string;
+  strokeWidth?: number;
+}
+
+interface MetaLabelStyle {
+  field: string;
+  color: string;
+  haloColor?: string;
+  kinds?: readonly string[];
+  size?: number;
+  offset?: readonly [number, number];
+}
+
+function extractMetaPointStyles(layer: UnifiedMapLayer): MetaPointStyle[] | null {
+  const raw = layer.metadata?.pointStyles;
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const valid: MetaPointStyle[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.color !== "string" || typeof rec.radius !== "number" || !Number.isFinite(rec.radius)) {
+      continue;
+    }
+    valid.push({
+      ...(typeof rec.kind === "string" && rec.kind ? { kind: rec.kind } : {}),
+      color: rec.color,
+      radius: rec.radius,
+      ...(typeof rec.strokeColor === "string" ? { strokeColor: rec.strokeColor } : {}),
+      ...(typeof rec.strokeWidth === "number" && Number.isFinite(rec.strokeWidth)
+        ? { strokeWidth: rec.strokeWidth }
+        : {}),
+    });
+  }
+  return valid.length > 0 ? valid : null;
+}
+
+function extractMetaLabelStyle(layer: UnifiedMapLayer): MetaLabelStyle | null {
+  const raw = layer.metadata?.labelStyle;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.field !== "string" || !rec.field || typeof rec.color !== "string") return null;
+  const kinds = Array.isArray(rec.kinds)
+    ? rec.kinds.filter((k): k is string => typeof k === "string" && k.length > 0)
+    : undefined;
+  const offset =
+    Array.isArray(rec.offset) &&
+    rec.offset.length === 2 &&
+    typeof rec.offset[0] === "number" &&
+    typeof rec.offset[1] === "number"
+      ? ([rec.offset[0], rec.offset[1]] as const)
+      : undefined;
+  return {
+    field: rec.field,
+    color: rec.color,
+    ...(typeof rec.haloColor === "string" ? { haloColor: rec.haloColor } : {}),
+    ...(kinds && kinds.length > 0 ? { kinds } : {}),
+    ...(typeof rec.size === "number" && Number.isFinite(rec.size) ? { size: rec.size } : {}),
+    ...(offset ? { offset } : {}),
+  };
+}
+
+function buildKindMatchExpression<T>(
+  styles: readonly MetaPointStyle[] | null,
+  pick: (style: MetaPointStyle) => T,
+  fallback: T,
+): unknown {
+  if (!styles || styles.length === 0) return fallback;
+  const defaultEntry = styles.find((s) => !s.kind);
+  const defaultValue = defaultEntry ? pick(defaultEntry) : fallback;
+  const pairs: unknown[] = [];
+  for (const s of styles) {
+    if (!s.kind) continue;
+    pairs.push(s.kind, pick(s));
+  }
+  if (pairs.length === 0) return defaultValue;
+  return ["match", ["get", "kind"], ...pairs, defaultValue];
+}
+
 function buildFootprintLinePaint(
   strokeColor: string,
   strokeWidth: number,
@@ -745,7 +827,9 @@ function computeSourceSignature(layer: UnifiedMapLayer, projection: MapLibreProj
       const casingOpacity =
         typeof layer.metadata?.casingOpacity === "number" ? layer.metadata.casingOpacity : 1;
       const hasDash = Array.isArray(layer.metadata?.dashArray) && layer.metadata.dashArray.length >= 2;
-      return `geojson:${layer.origin}|c:${hasCasing ? "1" : "0"}|co:${casingOpacity}|d:${hasDash ? "1" : "0"}`;
+      const labelStyle = extractMetaLabelStyle(layer);
+      const pointStyles = extractMetaPointStyles(layer);
+      return `geojson:${layer.origin}|c:${hasCasing ? "1" : "0"}|co:${casingOpacity}|d:${hasDash ? "1" : "0"}|l:${labelStyle ? labelStyle.field : "0"}|p:${pointStyles ? pointStyles.length : "0"}`;
     }
     case "pmtiles_vector":
       return `pmtiles:${payload.pmtilesUrl}|${payload.sourceLayer ?? ""}|${payload.minZoom ?? 0}|${payload.maxZoom ?? 22}|${Array.isArray(payload.bounds) ? payload.bounds.join(",") : ""}`;
@@ -1224,6 +1308,7 @@ export class UnifiedMapLibreRenderer {
       `${baseLayerId}-line`,
       `${baseLayerId}-line-dashed`,
       `${baseLayerId}-point`,
+      `${baseLayerId}-label`,
       `${baseLayerId}-aoi-fill`,
       `${baseLayerId}-aoi-casing`,
       `${baseLayerId}-aoi-outline`,
@@ -1812,6 +1897,21 @@ export class UnifiedMapLibreRenderer {
       }
       mountedLayerIds.push(lineDashedId);
     }
+    const pointStyles = extractMetaPointStyles(layer);
+    const labelStyle = extractMetaLabelStyle(layer);
+    const pointColorExpr = buildKindMatchExpression(pointStyles, (s) => s.color, fillColor);
+    const pointRadiusExpr = buildKindMatchExpression(pointStyles, (s) => s.radius, pointRadius);
+    const pointStrokeColorExpr = buildKindMatchExpression(
+      pointStyles,
+      (s) => s.strokeColor ?? strokeColor,
+      strokeColor,
+    );
+    const pointStrokeWidthExpr = buildKindMatchExpression(
+      pointStyles,
+      (s) => s.strokeWidth ?? 1.5,
+      1.5,
+    );
+    const labelId = `${baseLayerId}-label`;
     if (!map.getLayer(pointId)) {
       map.addLayer(
         {
@@ -1821,10 +1921,10 @@ export class UnifiedMapLibreRenderer {
           filter: ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]],
           layout: { visibility: "visible" },
           paint: {
-            "circle-radius": pointRadius,
-            "circle-color": fillColor,
-            "circle-stroke-color": strokeColor,
-            "circle-stroke-width": 1.5,
+            "circle-radius": pointRadiusExpr,
+            "circle-color": pointColorExpr,
+            "circle-stroke-color": pointStrokeColorExpr,
+            "circle-stroke-width": pointStrokeWidthExpr,
             "circle-opacity": opacity,
             "circle-stroke-opacity": opacity,
           },
@@ -1833,6 +1933,44 @@ export class UnifiedMapLibreRenderer {
       );
     }
     mountedLayerIds.push(pointId);
+    if (labelStyle) {
+      const labelFilter =
+        labelStyle.kinds && labelStyle.kinds.length > 0
+          ? [
+              "all",
+              ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]],
+              ["in", ["get", "kind"], ["literal", [...labelStyle.kinds]]],
+            ]
+          : ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]];
+      if (!map.getLayer(labelId)) {
+        map.addLayer(
+          {
+            id: labelId,
+            type: "symbol",
+            source: sourceId,
+            filter: labelFilter,
+            layout: {
+              visibility: "visible",
+              "text-field": ["to-string", ["get", labelStyle.field]],
+              "text-size": labelStyle.size ?? 11,
+              "text-offset": [...(labelStyle.offset ?? [0, -1.25])],
+              "text-anchor": "bottom",
+              "text-allow-overlap": true,
+              "text-ignore-placement": true,
+            },
+            paint: {
+              "text-color": labelStyle.color,
+              "text-halo-color": labelStyle.haloColor ?? INSAR_PREVIEW_PALETTE.pinnedStroke,
+              "text-halo-width": 2.2,
+              "text-halo-blur": 0.5,
+              "text-opacity": opacity,
+            },
+          },
+          beforeId,
+        );
+      }
+      mountedLayerIds.push(labelId);
+    }
     return {
       layerId: layer.id,
       renderKind: layer.renderKind,
@@ -1845,7 +1983,7 @@ export class UnifiedMapLibreRenderer {
       geojsonDataRef: payload.data,
       lastVisibility: "visible",
       lastOpacity: opacity,
-      lastStyleSignature: `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}|${dashArray?.join(",") ?? ""}|${casingColor ?? ""}|${casingWidth ?? ""}|${casingOpacity}`,
+      lastStyleSignature: `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}|${dashArray?.join(",") ?? ""}|${casingColor ?? ""}|${casingWidth ?? ""}|${casingOpacity}|${JSON.stringify(pointStyles ?? null)}|${JSON.stringify(labelStyle ?? null)}`,
     };
   }
 
@@ -2167,7 +2305,9 @@ export class UnifiedMapLibreRenderer {
         typeof layer.metadata?.casingWidth === "number" ? layer.metadata.casingWidth : null;
       const casingOpacity =
         typeof layer.metadata?.casingOpacity === "number" ? layer.metadata.casingOpacity : 1;
-      const sig = `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}|${dashArray?.join(",") ?? ""}|${casingColor ?? ""}|${casingWidth ?? ""}|${casingOpacity}`;
+      const pointStyles = extractMetaPointStyles(layer);
+      const labelStyle = extractMetaLabelStyle(layer);
+      const sig = `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}|${dashArray?.join(",") ?? ""}|${casingColor ?? ""}|${casingWidth ?? ""}|${casingOpacity}|${JSON.stringify(pointStyles ?? null)}|${JSON.stringify(labelStyle ?? null)}`;
       if (entry.lastStyleSignature !== sig) {
         const fillId = entry.mapLayerIds.find((id) => id.endsWith("-fill"));
         const casingId = entry.mapLayerIds.find((id) => id.endsWith("-casing"));
@@ -2175,6 +2315,7 @@ export class UnifiedMapLibreRenderer {
         const lineId = entry.mapLayerIds.find((id) => id.endsWith("-line"));
         const lineDashedId = entry.mapLayerIds.find((id) => id.endsWith("-line-dashed"));
         const pointId = entry.mapLayerIds.find((id) => id.endsWith("-point"));
+        const labelId = entry.mapLayerIds.find((id) => id.endsWith("-label"));
         const footprintLinePaint = isFootprint
           ? buildFootprintLinePaint(strokeColor, strokeWidth, opacity)
           : null;
@@ -2214,11 +2355,17 @@ export class UnifiedMapLibreRenderer {
           map.setPaintProperty(lineDashedId, "line-opacity", footprintLinePaint.dashedLineOpacity);
         }
         if (pointId) {
-          map.setPaintProperty(pointId, "circle-radius", pointRadius);
-          map.setPaintProperty(pointId, "circle-color", fillColor);
-          map.setPaintProperty(pointId, "circle-stroke-color", strokeColor);
+          map.setPaintProperty(pointId, "circle-radius", buildKindMatchExpression(pointStyles, (s) => s.radius, pointRadius));
+          map.setPaintProperty(pointId, "circle-color", buildKindMatchExpression(pointStyles, (s) => s.color, fillColor));
+          map.setPaintProperty(pointId, "circle-stroke-color", buildKindMatchExpression(pointStyles, (s) => s.strokeColor ?? strokeColor, strokeColor));
+          map.setPaintProperty(pointId, "circle-stroke-width", buildKindMatchExpression(pointStyles, (s) => s.strokeWidth ?? 1.5, 1.5));
           map.setPaintProperty(pointId, "circle-opacity", opacity);
           map.setPaintProperty(pointId, "circle-stroke-opacity", opacity);
+        }
+        if (labelId && labelStyle) {
+          map.setPaintProperty(labelId, "text-color", labelStyle.color);
+          map.setPaintProperty(labelId, "text-halo-color", labelStyle.haloColor ?? INSAR_PREVIEW_PALETTE.pinnedStroke);
+          map.setPaintProperty(labelId, "text-opacity", opacity);
         }
         entry.lastStyleSignature = sig;
         entry.lastOpacity = opacity;
