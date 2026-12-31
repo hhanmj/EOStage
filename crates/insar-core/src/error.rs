@@ -39,6 +39,7 @@ pub enum CredentialSource {
     Keyring,
     Environment,
     Netrc,
+    RcFile,
     None,
     Unavailable,
 }

@@ -63,15 +63,16 @@ use insar_core::{
     WorkbenchSelectionCommand, WorkbenchSelectionSummary,
 };
 use insar_download::{
-    clear_desktop_bhoonidhi, clear_desktop_cdse, clear_desktop_earthdata,
+    clear_desktop_bhoonidhi, clear_desktop_cds_key, clear_desktop_cdse, clear_desktop_earthdata,
     clear_desktop_gacos_email, clear_desktop_opentopography_key, clear_desktop_usgs,
-    desktop_bhoonidhi_status, desktop_cdse_status, desktop_earthdata_status, desktop_gacos_status,
-    desktop_opentopography_status, desktop_usgs_status, resolve_desktop_cdse_login,
-    resolve_desktop_usgs_login, resolve_earthdata_credential, store_desktop_bhoonidhi_login,
-    store_desktop_cdse_login, store_desktop_earthdata_login, store_desktop_earthdata_token,
-    store_desktop_gacos_email, store_desktop_opentopography_key, store_desktop_usgs_login,
-    DesktopCredentialError, EarthdataAuthProbeOutcome, EarthdataCredentialError,
-    EarthdataCredentialSource, HttpTransfer, TransferOptions,
+    desktop_bhoonidhi_status, desktop_cds_status, desktop_cdse_status, desktop_earthdata_status,
+    desktop_gacos_status, desktop_opentopography_status, desktop_usgs_status,
+    resolve_desktop_cdse_login, resolve_desktop_usgs_login, resolve_earthdata_credential,
+    store_desktop_bhoonidhi_login, store_desktop_cds_key, store_desktop_cdse_login,
+    store_desktop_earthdata_login, store_desktop_earthdata_token, store_desktop_gacos_email,
+    store_desktop_opentopography_key, store_desktop_usgs_login, DesktopCredentialError,
+    EarthdataAuthProbeOutcome, EarthdataCredentialError, EarthdataCredentialSource, HttpTransfer,
+    TransferOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1947,6 +1948,7 @@ pub struct DesktopCredentialStatus {
     pub bhoonidhi: String,
     pub opentopography: String,
     pub gacos: String,
+    pub cds: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1964,7 +1966,9 @@ pub struct DesktopEarthdataAuth {
     pub message: &'static str,
 }
 
-use crate::application::{current_netrc_metadata_fingerprint, NetrcFingerprintEntry};
+use crate::application::{
+    current_cds_env_digest, current_netrc_metadata_fingerprint, NetrcFingerprintEntry,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CredentialEnvKey {
@@ -1974,6 +1978,7 @@ struct CredentialEnvKey {
     isolate_empty_keychain: Option<String>,
     earthdata_env_digest: [u8; 32],
     netrc_fingerprint: Vec<NetrcFingerprintEntry>,
+    cds_env_digest: [u8; 32],
 }
 
 fn current_credential_env_key() -> CredentialEnvKey {
@@ -1997,6 +2002,7 @@ fn current_credential_env_key() -> CredentialEnvKey {
     let earthdata_env_digest: [u8; 32] = hasher.finalize().into();
 
     let netrc_fingerprint = current_netrc_metadata_fingerprint();
+    let cds_env_digest = current_cds_env_digest();
 
     CredentialEnvKey {
         vault_path,
@@ -2005,6 +2011,7 @@ fn current_credential_env_key() -> CredentialEnvKey {
         isolate_empty_keychain,
         earthdata_env_digest,
         netrc_fingerprint,
+        cds_env_digest,
     }
 }
 
@@ -2016,6 +2023,7 @@ fn credential_status_is_cacheable(status: &DesktopCredentialStatus) -> bool {
         status.bhoonidhi.as_str(),
         status.opentopography.as_str(),
         status.gacos.as_str(),
+        status.cds.as_str(),
     ]
     .contains(&"unavailable")
 }
@@ -2159,13 +2167,14 @@ pub(crate) fn invalidate_credential_status_cache() {
     CREDENTIAL_STATUS_CACHE.invalidate();
 }
 
-fn load_credential_status_parallel<F1, F2, F3, F4, F5, F6>(
+fn load_credential_status_parallel<F1, F2, F3, F4, F5, F6, F7>(
     earthdata_fn: F1,
     cdse_fn: F2,
     usgs_fn: F3,
     bhoonidhi_fn: F4,
     opentopography_fn: F5,
     gacos_fn: F6,
+    cds_fn: F7,
 ) -> DesktopCredentialStatus
 where
     F1: FnOnce() -> String + Send,
@@ -2174,29 +2183,33 @@ where
     F4: FnOnce() -> String + Send,
     F5: FnOnce() -> String + Send,
     F6: FnOnce() -> String + Send,
+    F7: FnOnce() -> String + Send,
 {
-    let (earthdata, cdse, usgs, bhoonidhi, opentopography, gacos) = std::thread::scope(|scope| {
-        let h_earthdata = scope.spawn(earthdata_fn);
-        let h_cdse = scope.spawn(cdse_fn);
-        let h_usgs = scope.spawn(usgs_fn);
-        let h_bhoonidhi = scope.spawn(bhoonidhi_fn);
-        let h_opentopography = scope.spawn(opentopography_fn);
-        let h_gacos = scope.spawn(gacos_fn);
-        (
-            h_earthdata
-                .join()
-                .unwrap_or_else(|_| "unavailable".to_owned()),
-            h_cdse.join().unwrap_or_else(|_| "unavailable".to_owned()),
-            h_usgs.join().unwrap_or_else(|_| "unavailable".to_owned()),
-            h_bhoonidhi
-                .join()
-                .unwrap_or_else(|_| "unavailable".to_owned()),
-            h_opentopography
-                .join()
-                .unwrap_or_else(|_| "unavailable".to_owned()),
-            h_gacos.join().unwrap_or_else(|_| "unavailable".to_owned()),
-        )
-    });
+    let (earthdata, cdse, usgs, bhoonidhi, opentopography, gacos, cds) =
+        std::thread::scope(|scope| {
+            let h_earthdata = scope.spawn(earthdata_fn);
+            let h_cdse = scope.spawn(cdse_fn);
+            let h_usgs = scope.spawn(usgs_fn);
+            let h_bhoonidhi = scope.spawn(bhoonidhi_fn);
+            let h_opentopography = scope.spawn(opentopography_fn);
+            let h_gacos = scope.spawn(gacos_fn);
+            let h_cds = scope.spawn(cds_fn);
+            (
+                h_earthdata
+                    .join()
+                    .unwrap_or_else(|_| "unavailable".to_owned()),
+                h_cdse.join().unwrap_or_else(|_| "unavailable".to_owned()),
+                h_usgs.join().unwrap_or_else(|_| "unavailable".to_owned()),
+                h_bhoonidhi
+                    .join()
+                    .unwrap_or_else(|_| "unavailable".to_owned()),
+                h_opentopography
+                    .join()
+                    .unwrap_or_else(|_| "unavailable".to_owned()),
+                h_gacos.join().unwrap_or_else(|_| "unavailable".to_owned()),
+                h_cds.join().unwrap_or_else(|_| "unavailable".to_owned()),
+            )
+        });
     let mode = if earthdata == "token" || earthdata == "env-token" {
         "token"
     } else if earthdata.starts_with("login:") {
@@ -2220,6 +2233,7 @@ where
         bhoonidhi,
         opentopography,
         gacos,
+        cds,
     }
 }
 
@@ -2232,6 +2246,7 @@ fn credential_status_payload() -> DesktopCredentialStatus {
             desktop_bhoonidhi_status,
             desktop_opentopography_status,
             desktop_gacos_status,
+            desktop_cds_status,
         )
     })
 }
@@ -2722,6 +2737,38 @@ pub fn credential_clear_gacos_email(
     let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
     let removed = clear_desktop_gacos_email().map_err(credential_error)?;
     Ok(credential_mutation(removed))
+}
+
+#[tauri::command]
+pub async fn credential_save_cds_key(
+    window: tauri::WebviewWindow,
+    api_key: String,
+) -> Result<DesktopCredentialMutation, ShellError> {
+    let api_key = zeroize::Zeroizing::new(api_key);
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        invalidate_credential_status_cache();
+        let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
+        store_desktop_cds_key(api_key.as_str()).map_err(credential_error)?;
+        Ok(credential_mutation(false))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn credential_clear_cds_key(
+    window: tauri::WebviewWindow,
+) -> Result<DesktopCredentialMutation, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        invalidate_credential_status_cache();
+        let _invalidate_on_drop = InvalidateCredentialCacheOnDrop;
+        let removed = clear_desktop_cds_key().map_err(credential_error)?;
+        Ok(credential_mutation(removed))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -15126,6 +15173,10 @@ mod perf_w1a_credential_cache_tests {
                 std::thread::sleep(Duration::from_millis(40));
                 "email".to_owned()
             },
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                "keychain".to_owned()
+            },
         );
         let elapsed = start.elapsed();
         assert_eq!(status.earthdata, "token");
@@ -15135,9 +15186,10 @@ mod perf_w1a_credential_cache_tests {
         assert_eq!(status.bhoonidhi, "none");
         assert_eq!(status.opentopography, "key");
         assert_eq!(status.gacos, "email");
+        assert_eq!(status.cds, "keychain");
         assert!(
             elapsed < Duration::from_millis(160),
-            "6x40ms parallel keyring lookups took {elapsed:?} (expected <160ms vs 240ms serial)"
+            "7x40ms parallel keyring lookups took {elapsed:?} (expected <160ms vs 280ms serial)"
         );
     }
 
@@ -15152,6 +15204,7 @@ mod perf_w1a_credential_cache_tests {
             isolate_empty_keychain: None,
             earthdata_env_digest: [0_u8; 32],
             netrc_fingerprint: Vec::new(),
+            cds_env_digest: [0_u8; 32],
         };
         let make_status = |tag: String| DesktopCredentialStatus {
             ok: true,
@@ -15167,6 +15220,7 @@ mod perf_w1a_credential_cache_tests {
             bhoonidhi: "none".to_owned(),
             opentopography: "none".to_owned(),
             gacos: "none".to_owned(),
+            cds: "none".to_owned(),
         };
 
         let first = cache.get_or_load(test_key, || {
@@ -15228,6 +15282,7 @@ mod perf_w1a_credential_cache_tests {
             isolate_empty_keychain: None,
             earthdata_env_digest: [0_u8; 32],
             netrc_fingerprint: Vec::new(),
+            cds_env_digest: [0_u8; 32],
         };
 
         let cache_bg = Arc::clone(&cache);
@@ -15259,6 +15314,7 @@ mod perf_w1a_credential_cache_tests {
                     bhoonidhi: "none".to_owned(),
                     opentopography: "none".to_owned(),
                     gacos: "none".to_owned(),
+                    cds: "none".to_owned(),
                 }
             })
         });
@@ -15290,6 +15346,7 @@ mod perf_w1a_credential_cache_tests {
             bhoonidhi: "none".to_owned(),
             opentopography: "none".to_owned(),
             gacos: "none".to_owned(),
+            cds: "none".to_owned(),
         });
         assert_eq!(next.cdse, "new-after-save");
     }
@@ -15311,6 +15368,7 @@ mod perf_w1a_credential_cache_tests {
             bhoonidhi: "none".to_owned(),
             opentopography: "none".to_owned(),
             gacos: "none".to_owned(),
+            cds: "none".to_owned(),
         };
 
         let vault_a = || CredentialEnvKey {
@@ -15320,6 +15378,7 @@ mod perf_w1a_credential_cache_tests {
             isolate_empty_keychain: None,
             earthdata_env_digest: [0_u8; 32],
             netrc_fingerprint: Vec::new(),
+            cds_env_digest: [0_u8; 32],
         };
         let vault_b = || CredentialEnvKey {
             vault_path: Some("/vault-b".to_owned()),
@@ -15328,6 +15387,7 @@ mod perf_w1a_credential_cache_tests {
             isolate_empty_keychain: None,
             earthdata_env_digest: [0_u8; 32],
             netrc_fingerprint: Vec::new(),
+            cds_env_digest: [0_u8; 32],
         };
 
         assert_eq!(cache.get_or_load(vault_a, || make_status("a")).cdse, "a");
@@ -15349,6 +15409,7 @@ mod perf_w1a_credential_cache_tests {
                 false,
                 |k| (k == "HOME").then(|| dir.as_os_str().to_os_string()),
             ),
+            cds_env_digest: [0_u8; 32],
         };
         assert_eq!(
             cache
@@ -15379,6 +15440,7 @@ mod perf_w1a_credential_cache_tests {
             netrc_fingerprint: crate::application::netrc_metadata_fingerprint_from_env(true, |k| {
                 (k == "HOME").then(|| dir.as_os_str().to_os_string())
             }),
+            cds_env_digest: [0_u8; 32],
         };
         assert_eq!(
             cache
@@ -15420,6 +15482,7 @@ mod perf_w1a_credential_cache_tests {
                     _ => None,
                 }
             }),
+            cds_env_digest: [0_u8; 32],
         };
         assert_eq!(
             cache
@@ -15451,6 +15514,7 @@ mod perf_w1a_credential_cache_tests {
                 false,
                 |k| (k == "NETRC").then(|| std::ffi::OsString::from(&padded_netrc)),
             ),
+            cds_env_digest: [0_u8; 32],
         };
         assert_eq!(
             cache
@@ -15501,6 +15565,7 @@ mod perf_w1a_credential_cache_tests {
             isolate_empty_keychain: None,
             earthdata_env_digest: [0_u8; 32],
             netrc_fingerprint: Vec::new(),
+            cds_env_digest: [0_u8; 32],
         };
         let mut handles = Vec::new();
         for _ in 0..8 {
@@ -15524,6 +15589,7 @@ mod perf_w1a_credential_cache_tests {
                         bhoonidhi: "none".to_owned(),
                         opentopography: "none".to_owned(),
                         gacos: "none".to_owned(),
+                        cds: "none".to_owned(),
                     }
                 })
             }));
@@ -15548,9 +15614,10 @@ mod perf_w1a_credential_cache_tests {
             isolate_empty_keychain: None,
             earthdata_env_digest: [0_u8; 32],
             netrc_fingerprint: Vec::new(),
+            cds_env_digest: [0_u8; 32],
         };
         let make = |field_idx: usize, val: &str| {
-            let mut fields = ["none", "none", "none", "none", "none", "none"];
+            let mut fields = ["none", "none", "none", "none", "none", "none", "none"];
             fields[field_idx] = val;
             DesktopCredentialStatus {
                 ok: true,
@@ -15560,6 +15627,7 @@ mod perf_w1a_credential_cache_tests {
                 bhoonidhi: fields[3].to_owned(),
                 opentopography: fields[4].to_owned(),
                 gacos: fields[5].to_owned(),
+                cds: fields[6].to_owned(),
                 earthdata_input: DesktopEarthdataInput {
                     mode: "none",
                     token: "",
@@ -15569,7 +15637,7 @@ mod perf_w1a_credential_cache_tests {
             }
         };
 
-        for field_idx in 0..6 {
+        for field_idx in 0..7 {
             let unavailable_res = cache.get_or_load(key, || make(field_idx, "unavailable"));
             let vals = [
                 unavailable_res.earthdata.as_str(),
@@ -15578,6 +15646,7 @@ mod perf_w1a_credential_cache_tests {
                 unavailable_res.bhoonidhi.as_str(),
                 unavailable_res.opentopography.as_str(),
                 unavailable_res.gacos.as_str(),
+                unavailable_res.cds.as_str(),
             ];
             assert_eq!(
                 vals[field_idx], "unavailable",
@@ -15601,6 +15670,7 @@ mod perf_w1a_credential_cache_tests {
                 recovered.bhoonidhi.as_str(),
                 recovered.opentopography.as_str(),
                 recovered.gacos.as_str(),
+                recovered.cds.as_str(),
             ];
             assert_eq!(rec_vals[field_idx], "ready");
 
@@ -15618,6 +15688,7 @@ mod perf_w1a_credential_cache_tests {
                 cached.bhoonidhi.as_str(),
                 cached.opentopography.as_str(),
                 cached.gacos.as_str(),
+                cached.cds.as_str(),
             ];
             assert_eq!(cached_vals[field_idx], "ready");
             cache.invalidate();

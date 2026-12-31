@@ -343,6 +343,28 @@ impl IfgManifestRuntimeState {
         self.list_manifests_inner(data_dir, reconciled)
     }
 
+    /// Strict zero-write authorization check against recorded materialized workspaces.
+    pub(crate) fn is_authorized_materialized_workspace(
+        &self,
+        data_dir: &Path,
+        candidate_canon: &Path,
+    ) -> bool {
+        let store = {
+            let _guard = self
+                .io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            load_manifest_store_unlocked(data_dir)
+        };
+        let Ok(store) = store else {
+            return false;
+        };
+        store
+            .materialized_workspaces
+            .iter()
+            .any(|recorded| fs::canonicalize(recorded).is_ok_and(|c| c == candidate_canon))
+    }
+
     /// Strict zero-write variant used by read-only inspection/agent tools: never
     /// triggers legacy HyP3 backfill writes to disk.
     pub fn list_manifests_readonly(
