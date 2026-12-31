@@ -14,6 +14,7 @@ import {
 import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { SpSelect } from "@/components/ui/SpSelect";
+import { Wsl2SetupWizard } from "@/components/settings/Wsl2SetupWizard";
 import type { RemoteComputeProjectBinding } from "@/shell/api/insarProject";
 import {
   DEFAULT_MAX_PULLBACK_BYTES,
@@ -161,6 +162,9 @@ export function InsarRemoteComputePanel({
     [aoiSnwe],
   );
 
+  const [targetMode, setTargetMode] = useState<"remote_ssh_slurm" | "local_wsl2">(
+    "remote_ssh_slurm",
+  );
   const [profiles, setProfiles] = useState<RemoteSshProfileRecord[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(true);
   const [selectedProfileId, setSelectedProfileId] = useState<string>(
@@ -882,6 +886,49 @@ export function InsarRemoteComputePanel({
         </p>
       </div>
 
+      {/* Compute Target Switcher: Remote SSH/SLURM vs Local WSL2 */}
+      <div
+        role="tablist"
+        aria-label={t("panels.insarRemote.targetModeLabel")}
+        data-testid="remote-panel-target-switcher"
+        className="grid grid-cols-2 gap-1 rounded-sp-sm border border-sp-line bg-sp-card p-0.5"
+      >
+        <button
+          type="button"
+          role="tab"
+          data-testid="remote-panel-target-ssh"
+          aria-selected={targetMode === "remote_ssh_slurm"}
+          onClick={() => setTargetMode("remote_ssh_slurm")}
+          className={cn(
+            "h-7 rounded-sp-sm px-2 text-xs font-medium transition-colors cursor-pointer truncate",
+            targetMode === "remote_ssh_slurm"
+              ? "bg-sp-surface text-sp-text shadow-xs"
+              : "text-sp-text-muted hover:text-sp-text",
+          )}
+        >
+          {t("panels.insarRemote.targetModeSshSlurm")}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          data-testid="remote-panel-target-wsl2"
+          aria-selected={targetMode === "local_wsl2"}
+          onClick={() => setTargetMode("local_wsl2")}
+          className={cn(
+            "h-7 rounded-sp-sm px-2 text-xs font-medium transition-colors cursor-pointer truncate",
+            targetMode === "local_wsl2"
+              ? "bg-sp-surface text-sp-text shadow-xs"
+              : "text-sp-text-muted hover:text-sp-text",
+          )}
+        >
+          {t("panels.insarRemote.targetModeLocalWsl2")}
+        </button>
+      </div>
+
+      {targetMode === "local_wsl2" ? (
+        <Wsl2SetupWizard compact />
+      ) : (
+        <>
       {/* Reconcile warnings banner */}
       {reconcileWarnings.length > 0 && (
         <div
@@ -1500,6 +1547,8 @@ export function InsarRemoteComputePanel({
             </div>
           )}
         </div>
+      )}
+        </>
       )}
     </div>
   );

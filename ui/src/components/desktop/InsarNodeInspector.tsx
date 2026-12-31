@@ -15,6 +15,11 @@ import type { Hyp3DinsarPairResult } from "@/shell/api/insarDinsar";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
 import { InsarRemoteComputePanel } from "./InsarRemoteComputePanel";
+import { NisarGslcStreamingControls } from "./NisarGslcStreamingControls";
+import {
+  NISAR_GSLC_STREAMING_DEFAULTS,
+  type NisarGslcUnwrapperBackend,
+} from "@/lib/nisarGslcClient";
 import type { RemotePullbackLandReceipt } from "@/shell/api/remoteCompute";
 import {
   formatPipelineDuration,
@@ -2054,6 +2059,37 @@ export function InsarNodeInspector({
                 <span>{t("panels.insarWorkbench.burstEsdEnabledLabel")}</span>
               </label>
             )}
+            <NisarGslcStreamingControls
+              streamingMode={Boolean(
+                effectiveParams.streaming_mode ?? NISAR_GSLC_STREAMING_DEFAULTS.streaming_mode,
+              )}
+              ramBudgetMb={
+                typeof effectiveParams.ram_budget_mb === "number"
+                  ? effectiveParams.ram_budget_mb
+                  : NISAR_GSLC_STREAMING_DEFAULTS.ram_budget_mb
+              }
+              tileSize={
+                typeof effectiveParams.tile_size === "number"
+                  ? effectiveParams.tile_size
+                  : NISAR_GSLC_STREAMING_DEFAULTS.tile_size
+              }
+              tileOverlap={
+                typeof effectiveParams.tile_overlap === "number"
+                  ? effectiveParams.tile_overlap
+                  : NISAR_GSLC_STREAMING_DEFAULTS.tile_overlap
+              }
+              unwrapperBackend={
+                (typeof effectiveParams.unwrapper_backend === "string"
+                  ? effectiveParams.unwrapper_backend
+                  : NISAR_GSLC_STREAMING_DEFAULTS.unwrapper_backend) as NisarGslcUnwrapperBackend
+              }
+              disabled={localBurstRunning}
+              onChange={(patch) => {
+                for (const [k, v] of Object.entries(patch)) {
+                  onUpdateParam(k, v);
+                }
+              }}
+            />
           </div>
         );
       }
@@ -2631,6 +2667,39 @@ export function InsarNodeInspector({
                 </button>
               )}
             </div>
+            {node.node_id === "l2_local_ifg_stack" && (
+              <NisarGslcStreamingControls
+                streamingMode={Boolean(
+                  effectiveParams.streaming_mode ?? NISAR_GSLC_STREAMING_DEFAULTS.streaming_mode,
+                )}
+                ramBudgetMb={
+                  typeof effectiveParams.ram_budget_mb === "number"
+                    ? effectiveParams.ram_budget_mb
+                    : NISAR_GSLC_STREAMING_DEFAULTS.ram_budget_mb
+                }
+                tileSize={
+                  typeof effectiveParams.tile_size === "number"
+                    ? effectiveParams.tile_size
+                    : NISAR_GSLC_STREAMING_DEFAULTS.tile_size
+                }
+                tileOverlap={
+                  typeof effectiveParams.tile_overlap === "number"
+                    ? effectiveParams.tile_overlap
+                    : NISAR_GSLC_STREAMING_DEFAULTS.tile_overlap
+                }
+                unwrapperBackend={
+                  (typeof effectiveParams.unwrapper_backend === "string"
+                    ? effectiveParams.unwrapper_backend
+                    : NISAR_GSLC_STREAMING_DEFAULTS.unwrapper_backend) as NisarGslcUnwrapperBackend
+                }
+                disabled={localSbasRunning || mintpyRunning}
+                onChange={(patch) => {
+                  for (const [k, v] of Object.entries(patch)) {
+                    onUpdateParam(k, v);
+                  }
+                }}
+              />
+            )}
             {localSbasPreflightError && (
               <p className="rounded-sp-sm bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text">
                 {localSbasPreflightError}

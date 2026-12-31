@@ -30,6 +30,7 @@ import {
   type RemotePreflightResponse,
   type RemoteSshProfileRecord,
 } from "../../shell/api/remoteCompute";
+import { Wsl2SetupWizard } from "./Wsl2SetupWizard";
 
 interface ProfileDraft {
   profile_id: string;
@@ -1072,6 +1073,8 @@ export const RemoteComputeSettingsSection: React.FC = () => {
           )}
         </div>
       </div>
+
+      <Wsl2SetupWizard />
     </div>
   );
 };

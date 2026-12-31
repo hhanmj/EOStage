@@ -31,6 +31,7 @@ export const NISAR_GSLC_IPC_ERROR_CODES = [
   "NISAR_GSLC_UNSAFE_PATH",
   "NISAR_GSLC_INVALID_META",
   "NISAR_GSLC_RUN_FAILED",
+  "NISAR_GSLC_BACKEND_UNAVAILABLE",
 ] as const;
 
 export const NISAR_GSLC_ALL_ERROR_CODES = [
@@ -39,6 +40,23 @@ export const NISAR_GSLC_ALL_ERROR_CODES = [
   ...NISAR_GSLC_IPC_ERROR_CODES,
 ] as const;
 
+export const NISAR_GSLC_UNWRAPPER_BACKENDS = [
+  "rust_mcf_tile",
+  "snaphu_tile",
+  "isce3_icu_tile",
+] as const;
+
+export const NISAR_GSLC_RAM_BUDGET_PRESETS_MB = [1024, 2048, 4096, 8192] as const;
+
+export const NISAR_GSLC_STREAMING_DEFAULTS = {
+  streaming_mode: false,
+  tile_size: 2048,
+  tile_overlap: 128,
+  ram_budget_mb: 2048,
+  unwrapper_backend: "rust_mcf_tile" as NisarGslcUnwrapperBackend,
+  auto_streaming_pixel_threshold: 64_000_000,
+} as const;
+
 export type NisarGslcErrorCode = (typeof NISAR_GSLC_ERROR_CODES)[number];
 export type NisarGslcExtractorErrorCode = (typeof NISAR_GSLC_EXTRACTOR_ERROR_CODES)[number];
 export type NisarGslcIpcErrorCode = (typeof NISAR_GSLC_IPC_ERROR_CODES)[number];
@@ -46,7 +64,16 @@ export type NisarGslcAllErrorCode = (typeof NISAR_GSLC_ALL_ERROR_CODES)[number];
 export type NisarGslcFrequency = "A" | "B";
 export type NisarGslcPolarization = "HH" | "VV";
 export type NisarGslcUnwrapMethod = "mcf" | "quality_guided";
+export type NisarGslcUnwrapperBackend = (typeof NISAR_GSLC_UNWRAPPER_BACKENDS)[number];
 export type NisarGslcBboxWgs84 = [number, number, number, number];
+
+export interface NisarGslcStreamingOptions {
+  streaming_mode?: boolean;
+  tile_size?: number;
+  tile_overlap?: number;
+  ram_budget_mb?: number;
+  unwrapper_backend?: NisarGslcUnwrapperBackend;
+}
 
 export type NisarGslcProgressStage =
   | "extract_h5"
@@ -82,7 +109,9 @@ export interface NisarGslcPreflightResponse {
   warnings: string[];
 }
 
-export interface NisarGslcPairRequest extends NisarGslcPreflightRequest {
+export interface NisarGslcPairRequest
+  extends NisarGslcPreflightRequest,
+    NisarGslcStreamingOptions {
   multilook_x?: number;
   multilook_y?: number;
   goldstein_enabled?: boolean;
@@ -139,6 +168,16 @@ export interface NisarGslcQcReport {
   warnings: string[];
   total_elapsed_ms: number;
   artifacts: NisarGslcArtifactEntry[];
+  streaming_mode?: boolean;
+  tile_grid?: [number, number];
+  tile_size?: number;
+  tile_overlap?: number;
+  unwrapper_backend?: string;
+  seam_closure_loops_checked?: number;
+  seam_closure_residuals?: number;
+  seam_max_phase_jump_rad?: number;
+  tiles_resumed?: number;
+  peak_rss_mb?: number | null;
 }
 
 export interface NisarGslcPairResponse {
@@ -151,7 +190,7 @@ export interface NisarGslcPairResponse {
   wgs84_bbox: NisarGslcBboxWgs84;
 }
 
-export interface NisarGslcSbasRequest {
+export interface NisarGslcSbasRequest extends NisarGslcStreamingOptions {
   project_id?: string;
   root_dir?: string;
   epoch_h5_paths: string[];
@@ -310,11 +349,65 @@ export async function preflightNisarGslcPair(
   return client.invoke<NisarGslcPreflightResponse>("preflight_nisar_gslc_pair", { request });
 }
 
+const UNWRAPPER_BACKEND_SET: ReadonlySet<string> = new Set(NISAR_GSLC_UNWRAPPER_BACKENDS);
+
+export function computeTiledUnwrapWorkerCount(
+  ramBudgetMb: number,
+  cpuCount = 8,
+): number {
+  const safeBudget = Number.isFinite(ramBudgetMb) ? Math.max(512, ramBudgetMb) : 2048;
+  const safeCpus = Number.isFinite(cpuCount) ? Math.max(1, Math.floor(cpuCount)) : 1;
+  const byBudget = Math.max(1, Math.floor(safeBudget / 512));
+  return Math.min(safeCpus, byBudget);
+}
+
+export function assertValidStreamingOptions(options: NisarGslcStreamingOptions): void {
+  const effectiveTileSize = options.tile_size ?? NISAR_GSLC_STREAMING_DEFAULTS.tile_size;
+  if (options.tile_size !== undefined) {
+    if (
+      !Number.isInteger(options.tile_size) ||
+      options.tile_size < 512 ||
+      options.tile_size > 4096
+    ) {
+      throw new Error(
+        "NISAR_GSLC_INVALID_INPUT: tile_size must be an integer between 512 and 4096.",
+      );
+    }
+  }
+  if (options.tile_overlap !== undefined) {
+    if (
+      !Number.isInteger(options.tile_overlap) ||
+      options.tile_overlap < 16 ||
+      options.tile_overlap * 2 >= effectiveTileSize
+    ) {
+      throw new Error(
+        "NISAR_GSLC_INVALID_INPUT: tile_overlap must be >= 16 and satisfy 2 * tile_overlap < tile_size.",
+      );
+    }
+  }
+  if (options.ram_budget_mb !== undefined) {
+    if (!Number.isInteger(options.ram_budget_mb) || options.ram_budget_mb < 512) {
+      throw new Error(
+        "NISAR_GSLC_INVALID_INPUT: ram_budget_mb must be an integer >= 512 MB.",
+      );
+    }
+  }
+  if (
+    options.unwrapper_backend !== undefined &&
+    !UNWRAPPER_BACKEND_SET.has(options.unwrapper_backend)
+  ) {
+    throw new Error(
+      "NISAR_GSLC_INVALID_INPUT: unwrapper_backend must be 'rust_mcf_tile', 'snaphu_tile', or 'isce3_icu_tile'.",
+    );
+  }
+}
+
 export async function runNisarGslcPair(
   request: NisarGslcPairRequest,
   transport?: NisarGslcTransport,
 ): Promise<NisarGslcPairResponse> {
   assertValidCommonFields(request.frequency, request.polarization, request.aoi_wgs84_bbox);
+  assertValidStreamingOptions(request);
   if (!request.master_h5.trim() || !request.secondary_h5.trim()) {
     throw new Error("master_h5 and secondary_h5 must be non-empty paths.");
   }
@@ -327,6 +420,7 @@ export async function runNisarGslcSbas(
   transport?: NisarGslcTransport,
 ): Promise<NisarGslcSbasResponse> {
   assertValidCommonFields(request.frequency, request.polarization, request.aoi_wgs84_bbox);
+  assertValidStreamingOptions(request);
   if (
     !Array.isArray(request.epoch_h5_paths) ||
     request.epoch_h5_paths.length < 2 ||

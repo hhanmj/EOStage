@@ -6,7 +6,10 @@ import {
   NISAR_GSLC_EXTRACTOR_ERROR_CODES,
   NISAR_GSLC_IPC_ERROR_CODES,
   NISAR_GSLC_PROGRESS_EVENT,
+  NISAR_GSLC_STREAMING_DEFAULTS,
+  assertValidStreamingOptions,
   cancelNisarGslcJob,
+  computeTiledUnwrapWorkerCount,
   extractNisarGslcErrorCode,
   isNisarGslcAllErrorCode,
   isNisarGslcErrorCode,
@@ -26,8 +29,8 @@ import {
 test("NISAR GSLC error code guards recognize all grid, extractor, and IPC codes", () => {
   assert.equal(NISAR_GSLC_ERROR_CODES.length, 6);
   assert.equal(NISAR_GSLC_EXTRACTOR_ERROR_CODES.length, 3);
-  assert.equal(NISAR_GSLC_IPC_ERROR_CODES.length, 9);
-  assert.equal(NISAR_GSLC_ALL_ERROR_CODES.length, 18);
+  assert.equal(NISAR_GSLC_IPC_ERROR_CODES.length, 10);
+  assert.equal(NISAR_GSLC_ALL_ERROR_CODES.length, 19);
 
   for (const code of NISAR_GSLC_ERROR_CODES) {
     assert.equal(isNisarGslcErrorCode(code), true);
@@ -336,4 +339,39 @@ test("subscribes to insar:nisar-gslc-progress and cleans up idempotently", async
 
   emittedHandler!({ stage: "unwrap", progress: 0.5 });
   assert.equal(received.length, 2);
+});
+
+test("NISAR GSLC streaming defaults, worker count calculation, and fail-closed tile validation", () => {
+  assert.equal(NISAR_GSLC_STREAMING_DEFAULTS.tile_size, 2048);
+  assert.equal(NISAR_GSLC_STREAMING_DEFAULTS.tile_overlap, 128);
+  assert.equal(NISAR_GSLC_STREAMING_DEFAULTS.ram_budget_mb, 2048);
+  assert.equal(NISAR_GSLC_STREAMING_DEFAULTS.unwrapper_backend, "rust_mcf_tile");
+
+  assert.equal(computeTiledUnwrapWorkerCount(1024, 8), 2);
+  assert.equal(computeTiledUnwrapWorkerCount(2048, 8), 4);
+  assert.equal(computeTiledUnwrapWorkerCount(8192, 6), 6);
+  assert.equal(computeTiledUnwrapWorkerCount(512, 8), 1);
+
+  assert.doesNotThrow(() =>
+    assertValidStreamingOptions({
+      streaming_mode: true,
+      tile_size: 2048,
+      tile_overlap: 128,
+      ram_budget_mb: 4096,
+      unwrapper_backend: "snaphu_tile",
+    }),
+  );
+
+  assert.throws(
+    () => assertValidStreamingOptions({ tile_size: 256 }),
+    /NISAR_GSLC_INVALID_INPUT/,
+  );
+  assert.throws(
+    () => assertValidStreamingOptions({ tile_size: 512, tile_overlap: 256 }),
+    /NISAR_GSLC_INVALID_INPUT/,
+  );
+  assert.throws(
+    () => assertValidStreamingOptions({ ram_budget_mb: 256 }),
+    /NISAR_GSLC_INVALID_INPUT/,
+  );
 });

@@ -1,0 +1,287 @@
+import "../../test-utils/setup-dom";
+import assert from "node:assert/strict";
+import { afterEach, describe, it } from "node:test";
+import React from "react";
+import { waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
+import { I18nProvider } from "../../i18n";
+import {
+  DEFAULT_WSL2_DISTRO_NAME,
+  setWsl2PlatformOverrideForTests,
+  setWsl2RuntimeTestAdapterForTests,
+  type Wsl2BootstrapPreflightReport,
+  type Wsl2InstallReceipt,
+  type Wsl2UninstallReceipt,
+} from "../../shell/api/wsl2Runtime";
+import { Wsl2SetupWizard } from "./Wsl2SetupWizard";
+
+function makePreflight(
+  overrides: Partial<Wsl2BootstrapPreflightReport> = {},
+): Wsl2BootstrapPreflightReport {
+  return {
+    available: true,
+    host_supported: true,
+    target_distro: DEFAULT_WSL2_DISTRO_NAME,
+    distro_state: "stopped",
+    distro_version: 2,
+    sandbox_enforcement: "bwrap_ro_zone_r",
+    bwrap_ro_verified: true,
+    wsl_conf_hardened: true,
+    ext4_free_gb: 95.2,
+    gpu_available: true,
+    gpu_model: "NVIDIA RTX 4090",
+    detected_packages: { isce3: "0.24.0", dolphin: "0.31.1" },
+    host_report: {
+      available: true,
+      host_supported: true,
+      target_distro: DEFAULT_WSL2_DISTRO_NAME,
+      distro_state: "stopped",
+      distro_version: 2,
+      host_status: {
+        default_distribution: DEFAULT_WSL2_DISTRO_NAME,
+        default_version: 2,
+        wsl_version: "2.3.26.0",
+        kernel_version: "5.15.167.4-microsoft-standard-WSL2",
+        kernel_semver: [5, 15, 167],
+        virtualization_disabled: false,
+      },
+      installed_distros: [
+        {
+          name: DEFAULT_WSL2_DISTRO_NAME,
+          state: "stopped",
+          version: 2,
+          is_default: true,
+        },
+      ],
+      supports_gpu: true,
+      supports_dockerless_linux: true,
+      blockers: [],
+      warnings: [],
+    },
+    blockers: [],
+    warnings: [],
+    ...overrides,
+  };
+}
+
+describe("Wsl2SetupWizard interaction tests", () => {
+  afterEach(() => {
+    cleanup();
+    setWsl2RuntimeTestAdapterForTests(null);
+    setWsl2PlatformOverrideForTests(null);
+  });
+
+  it("shows graceful informational badge and hides Windows-only controls on non-Windows hosts", () => {
+    setWsl2PlatformOverrideForTests(false);
+    const { getByTestId, queryByTestId } = render(
+      <I18nProvider>
+        <Wsl2SetupWizard />
+      </I18nProvider>,
+    );
+
+    assert.ok(getByTestId("wsl2-non-windows-notice"));
+    assert.ok(getByTestId("wsl2-zone-r-notice"));
+    assert.equal(queryByTestId("wsl2-install-btn"), null);
+    assert.equal(queryByTestId("wsl2-uninstall-btn"), null);
+    assert.equal(queryByTestId("wsl2-preflight-checklist"), null);
+  });
+
+  it("renders all 5 passing steps and ready badge on a ready Windows WSL2 host", async () => {
+    setWsl2PlatformOverrideForTests(true);
+    setWsl2RuntimeTestAdapterForTests({
+      preflight: async () => makePreflight(),
+    });
+
+    const { getByTestId } = render(
+      <I18nProvider>
+        <Wsl2SetupWizard />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(getByTestId("wsl2-ready-badge"));
+    });
+
+    assert.equal(getByTestId("wsl2-step-host").getAttribute("data-state"), "pass");
+    assert.equal(getByTestId("wsl2-step-kernel").getAttribute("data-state"), "pass");
+    assert.equal(getByTestId("wsl2-step-distro").getAttribute("data-state"), "pass");
+    assert.equal(getByTestId("wsl2-step-sandbox").getAttribute("data-state"), "pass");
+    assert.equal(getByTestId("wsl2-step-sha256").getAttribute("data-state"), "pass");
+    assert.ok(getByTestId("wsl2-uninstall-btn"));
+  });
+
+  it("blocks installation and highlights failures when WSL2 is missing or kernel is too old", async () => {
+    setWsl2PlatformOverrideForTests(true);
+    setWsl2RuntimeTestAdapterForTests({
+      preflight: async () =>
+        makePreflight({
+          available: false,
+          distro_state: "not_installed",
+          bwrap_ro_verified: false,
+          wsl_conf_hardened: false,
+          host_report: {
+            available: false,
+            host_supported: true,
+            target_distro: DEFAULT_WSL2_DISTRO_NAME,
+            distro_state: "not_installed",
+            host_status: {
+              wsl_version: "2.0.9.0",
+              kernel_version: "5.10.16.3-microsoft-standard-WSL2",
+              kernel_semver: [5, 10, 16],
+              virtualization_disabled: false,
+            },
+            installed_distros: [],
+            supports_gpu: false,
+            supports_dockerless_linux: false,
+            blockers: ["WSL2_KERNEL_TOO_OLD"],
+            warnings: [],
+          },
+          blockers: ["WSL2_KERNEL_TOO_OLD"],
+        }),
+    });
+
+    const { getByTestId } = render(
+      <I18nProvider>
+        <Wsl2SetupWizard />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(getByTestId("wsl2-blockers-box"));
+    });
+
+    assert.equal(getByTestId("wsl2-step-kernel").getAttribute("data-state"), "fail");
+    assert.equal(
+      (getByTestId("wsl2-install-btn") as HTMLButtonElement).disabled,
+      true,
+    );
+  });
+
+  it("supports 1-click install progress with non-blocking Cancel", async () => {
+    setWsl2PlatformOverrideForTests(true);
+    const cancelledRunIds: string[] = [];
+    let resolveInstall!: (receipt: Wsl2InstallReceipt) => void;
+
+    setWsl2RuntimeTestAdapterForTests({
+      preflight: async () =>
+        makePreflight({
+          available: false,
+          distro_state: "not_installed",
+          bwrap_ro_verified: false,
+          wsl_conf_hardened: false,
+          blockers: [],
+          host_report: {
+            ...makePreflight().host_report,
+            available: false,
+            distro_state: "not_installed",
+            installed_distros: [],
+            blockers: [],
+          },
+        }),
+      install: async () =>
+        new Promise<Wsl2InstallReceipt>((resolve) => {
+          resolveInstall = resolve;
+        }),
+      cancelRun: async (req) => {
+        cancelledRunIds.push(req.run_id);
+        return {
+          run_id: req.run_id,
+          distro_name: DEFAULT_WSL2_DISTRO_NAME,
+          sigterm_sent: true,
+          sigkill_sent: false,
+          distro_terminated: false,
+          already_exited: false,
+          elapsed_ms: 45,
+        };
+      },
+    });
+
+    const { getByTestId, queryByTestId } = render(
+      <I18nProvider>
+        <Wsl2SetupWizard />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.equal(
+        (getByTestId("wsl2-install-btn") as HTMLButtonElement).disabled,
+        false,
+      );
+    });
+
+    fireEvent.click(getByTestId("wsl2-install-btn"));
+    await waitFor(() => {
+      assert.ok(getByTestId("wsl2-install-progress"));
+    });
+
+    fireEvent.click(getByTestId("wsl2-install-cancel-btn"));
+    await waitFor(() => {
+      assert.equal(queryByTestId("wsl2-install-progress"), null);
+      assert.ok(getByTestId("wsl2-status-notice"));
+    });
+    assert.equal(cancelledRunIds.length, 1);
+
+    // Resolving stale install promise after cancel must not crash or overwrite notice
+    resolveInstall({
+      distro_name: DEFAULT_WSL2_DISTRO_NAME,
+      install_dir: "C:\\EOStage\\wsl2-isce3",
+      rootfs_version: "2026.04",
+      verified_sha256: "a".repeat(64),
+      archive_bytes: 1000,
+      offline_import: false,
+      reinstalled: false,
+      wsl_conf_hardened: true,
+      detected_packages: {},
+    });
+  });
+
+  it("completes two-step Uninstall confirmation and refreshes preflight", async () => {
+    setWsl2PlatformOverrideForTests(true);
+    let installed = true;
+    const uninstallCalls: string[] = [];
+
+    setWsl2RuntimeTestAdapterForTests({
+      preflight: async () =>
+        installed
+          ? makePreflight()
+          : makePreflight({
+              available: false,
+              distro_state: "not_installed",
+              bwrap_ro_verified: false,
+              wsl_conf_hardened: false,
+              blockers: ["WSL2_DISTRO_NOT_INSTALLED"],
+            }),
+      uninstall: async (req) => {
+        installed = false;
+        uninstallCalls.push(req?.distro_name ?? "");
+        const receipt: Wsl2UninstallReceipt = {
+          distro_name: DEFAULT_WSL2_DISTRO_NAME,
+          terminated: true,
+          unregistered: true,
+          install_dir_removed: true,
+        };
+        return receipt;
+      },
+    });
+
+    const { getByTestId, queryByTestId } = render(
+      <I18nProvider>
+        <Wsl2SetupWizard />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(getByTestId("wsl2-uninstall-btn"));
+    });
+
+    fireEvent.click(getByTestId("wsl2-uninstall-btn"));
+    assert.ok(getByTestId("wsl2-uninstall-confirm-panel"));
+
+    fireEvent.click(getByTestId("wsl2-uninstall-confirm-btn"));
+    await waitFor(() => {
+      assert.equal(queryByTestId("wsl2-uninstall-confirm-panel"), null);
+      assert.equal(getByTestId("wsl2-step-distro").getAttribute("data-state"), "warn");
+    });
+    assert.deepEqual(uninstallCalls, [DEFAULT_WSL2_DISTRO_NAME]);
+  });
+});

@@ -9,6 +9,7 @@ import {
   InsarRemoteComputePanel,
   REMOTE_JOB_SPECS_STORAGE_KEY,
 } from "@/components/desktop/InsarRemoteComputePanel";
+import { setWsl2PlatformOverrideForTests } from "@/shell/api/wsl2Runtime";
 import {
   deriveFreshRemoteRunDir,
   registerRemotePullbackLayer,
@@ -879,4 +880,39 @@ test("P1-12: InsarRemoteComputePanel invalidates preflight digest on ANY buildSp
     );
     assert.equal(nextZoneW.value.includes("proj-alpha"), false);
   });
+});
+
+test("InsarRemoteComputePanel switches cleanly to Local WSL2 target view", async () => {
+  setWsl2PlatformOverrideForTests(false);
+  setRemoteComputeTestAdapterForTests({
+    listProfiles: async () => [SAMPLE_PROFILE],
+    listJobs: async () => ({ jobs: [], reconcile_warnings: [] }),
+  });
+
+  try {
+    const view = render(
+      <InsarRemoteComputePanel
+        projectId="proj-wsl2"
+        projectRoot="/tmp/proj-wsl2"
+        projectAoiBbox={[-118.5, 34.0, -117.5, 35.0]}
+      />,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("remote-panel-target-switcher"));
+    });
+
+    fireEvent.click(view.getByTestId("remote-panel-target-wsl2"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("wsl2-setup-wizard"));
+      assert.ok(view.getByTestId("wsl2-non-windows-notice"));
+    });
+
+    fireEvent.click(view.getByTestId("remote-panel-target-ssh"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("remote-panel-preflight-btn"));
+    });
+  } finally {
+    setWsl2PlatformOverrideForTests(null);
+  }
 });
