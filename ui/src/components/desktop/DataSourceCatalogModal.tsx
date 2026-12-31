@@ -90,8 +90,10 @@ import {
   localizeGeeThemeLabel,
 } from "@/lib/dataSourceCatalogTranslations";
 import { OpenScienceDiscoveryPanel } from "./OpenScienceDiscoveryPanel";
+import { EgmsCatalogPanel } from "@/components/workbench/EgmsCatalogPanel";
 import { DatasetComparisonDrawer } from "./DatasetComparisonDrawer";
 import type { MapWorkspaceId } from "@/lib/mapLayers/unifiedTypes";
+import type { EgmsBbox } from "@/lib/egmsBridge";
 
 function mapCredentialStatusToAccountStates(status: CredentialStatus): Record<string, string> {
   const mapLoginPair = (raw: string | undefined): string => {
@@ -138,6 +140,7 @@ const VALID_CATALOG_CATEGORIES: ReadonlySet<CatalogCategoryKey> = new Set([
   "auxiliary-geodesy",
   "gee-catalog",
   "open-science",
+  "egms",
 ]);
 const VALID_BAND_TAGS: ReadonlySet<CatalogBandTag> = new Set(["all", "C", "L", "S"]);
 const RADAR_BAND_FILTER_CATEGORIES: ReadonlySet<CatalogCategoryKey> = new Set([
@@ -172,7 +175,8 @@ function loadLastCatalogModalState(): PersistedCatalogModalState | null {
     const activeCategory =
       typeof parsed.activeCategory === "string" &&
       VALID_CATALOG_CATEGORIES.has(parsed.activeCategory as CatalogCategoryKey) &&
-      parsed.activeCategory !== "open-science"
+      parsed.activeCategory !== "open-science" &&
+      parsed.activeCategory !== "egms"
         ? (parsed.activeCategory as CatalogCategoryKey)
         : null;
     if (!activeCategory) return null;
@@ -222,6 +226,7 @@ export interface DataSourceCatalogModalProps {
   activeResourceId: string;
   onSelectSource: (resourceId: string) => void;
   workingBbox?: Bbox | null;
+  workingGeometry?: Record<string, unknown> | null;
   mapWorkspaceId?: MapWorkspaceId;
   workspaceId?: string | null;
   onOpenAccountSettings?: () => void;
@@ -245,6 +250,7 @@ export function DataSourceCatalogModal({
   activeResourceId,
   onSelectSource,
   workingBbox,
+  workingGeometry,
   mapWorkspaceId,
   workspaceId,
   onOpenAccountSettings,
@@ -384,7 +390,10 @@ export function DataSourceCatalogModal({
     );
     setHydratedForOpen(true);
 
-    const restoreTop = effectiveCategory === "open-science" ? 0 : (saved?.scrollTop ?? 0);
+    const restoreTop =
+      effectiveCategory === "open-science" || effectiveCategory === "egms"
+        ? 0
+        : (saved?.scrollTop ?? 0);
     if (restoreTop > 0 && typeof window.requestAnimationFrame === "function") {
       window.requestAnimationFrame(() => {
         if (listContainerRef.current) {
@@ -398,6 +407,11 @@ export function DataSourceCatalogModal({
           '[data-testid="open-science-query-input"]'
         );
         openScienceInput?.focus();
+      } else if (effectiveCategory === "egms") {
+        const egmsSearchBtn = modalRootRef.current?.querySelector<HTMLButtonElement>(
+          '[data-testid="egms-search-btn"]'
+        );
+        egmsSearchBtn?.focus();
       } else {
         searchInputRef.current?.focus();
       }
@@ -406,7 +420,13 @@ export function DataSourceCatalogModal({
   }, [isOpen, activeResourceId, lockedToGee, initialCategory, initialQuery]);
 
   useEffect(() => {
-    if (!isOpen || lockedToGee || !hydratedForOpen || activeCategory === "open-science") return;
+    if (
+      !isOpen ||
+      lockedToGee ||
+      !hydratedForOpen ||
+      activeCategory === "open-science" ||
+      activeCategory === "egms"
+    ) return;
     saveLastCatalogModalState({
       activeCategory,
       highlightedId: highlightedId || null,
@@ -528,6 +548,18 @@ export function DataSourceCatalogModal({
   );
 
   const isOpenScienceMode = !lockedToGee && activeCategory === "open-science";
+  const isEgmsMode = !lockedToGee && activeCategory === "egms";
+  const isSpecialDiscoveryMode = isOpenScienceMode || isEgmsMode;
+  const egmsDefaultBbox: EgmsBbox | null =
+    workingBbox &&
+    Number.isFinite(workingBbox.west) &&
+    Number.isFinite(workingBbox.south) &&
+    Number.isFinite(workingBbox.east) &&
+    Number.isFinite(workingBbox.north) &&
+    workingBbox.west < workingBbox.east &&
+    workingBbox.south < workingBbox.north
+      ? [workingBbox.west, workingBbox.south, workingBbox.east, workingBbox.north]
+      : null;
   const activeScientificFacetCount = useMemo(
     () => countActiveScientificFacets(scientificFacets),
     [scientificFacets]
@@ -542,10 +574,10 @@ export function DataSourceCatalogModal({
   );
   const visiblePinnedIdSet = useMemo(() => new Set(visiblePinnedIds), [visiblePinnedIds]);
   const isCrossCategorySearch =
-    !lockedToGee && !isOpenScienceMode && searchQuery.trim().length > 0;
+    !lockedToGee && !isSpecialDiscoveryMode && searchQuery.trim().length > 0;
   const showRadarBandFilter =
     !lockedToGee &&
-    !isOpenScienceMode &&
+    !isSpecialDiscoveryMode &&
     (RADAR_BAND_FILTER_CATEGORIES.has(activeCategory) || searchQuery.trim().length > 0) &&
     (scientificFacets.sensorFamily === "all" || scientificFacets.sensorFamily === "sar") &&
     scientificFacets.verticalDatum === "all";
@@ -564,7 +596,7 @@ export function DataSourceCatalogModal({
 
   // 4. 过滤当前条目列表（含科学属性筛选与已固定置顶）
   const filteredItems = useMemo(() => {
-    if (isOpenScienceMode) return [];
+    if (isSpecialDiscoveryMode) return [];
     const base = filterCatalogItems(allItems, {
       category: lockedToGee ? "gee-catalog" : activeCategory,
       ignoreCategory: isCrossCategorySearch,
@@ -579,7 +611,7 @@ export function DataSourceCatalogModal({
     return lockedToGee ? faceted : sortCatalogItemsWithPinned(faceted, visiblePinnedIds);
   }, [
     allItems,
-    isOpenScienceMode,
+    isSpecialDiscoveryMode,
     lockedToGee,
     activeCategory,
     isCrossCategorySearch,
@@ -626,6 +658,8 @@ export function DataSourceCatalogModal({
         return "GEE";
       case "open-science":
         return t("panels.catalogModal.openScienceNav");
+      case "egms":
+        return t("panels.catalogModal.egmsNav");
       default:
         return t("panels.catalogModal.primaryAll");
     }
@@ -770,7 +804,7 @@ export function DataSourceCatalogModal({
         return;
       }
 
-      if (isOpenScienceMode || isCompareOpen) return;
+      if (isSpecialDiscoveryMode || isCompareOpen) return;
 
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -796,7 +830,7 @@ export function DataSourceCatalogModal({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, isCompareOpen, isOpenScienceMode, filteredItems, highlightedId, currentItem]);
+  }, [isOpen, isCompareOpen, isSpecialDiscoveryMode, filteredItems, highlightedId, currentItem]);
 
   if (!isOpen) return null;
 
@@ -876,6 +910,9 @@ export function DataSourceCatalogModal({
       if (searchQuery.trim()) {
         setOpenScienceSeedQuery(searchQuery.trim());
       }
+      return;
+    }
+    if (cat === "egms") {
       return;
     }
     const nextFiltered = filterCatalogItems(allItems, {
@@ -1172,6 +1209,7 @@ export function DataSourceCatalogModal({
             </div>
 
             {!lockedToGee && (
+              <>
               <div
                 role="button"
                 tabIndex={0}
@@ -1188,6 +1226,23 @@ export function DataSourceCatalogModal({
                   {t("panels.catalogModal.openScienceNavBadge")}
                 </span>
               </div>
+              <div
+                role="button"
+                tabIndex={0}
+                data-testid="catalog-nav-egms"
+                className={navItemClass("egms")}
+                onClick={() => handleCategorySelect("egms")}
+                onKeyDown={(e) => handleNavKeyDown(e, "egms")}
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <Activity className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+                  <span className="truncate">{t("panels.catalogModal.egmsNav")}</span>
+                </span>
+                <span className="text-xs text-sp-text-muted font-normal shrink-0">
+                  {t("panels.catalogModal.egmsNavBadge")}
+                </span>
+              </div>
+              </>
             )}
 
             {lockedToGee && (
@@ -1205,6 +1260,14 @@ export function DataSourceCatalogModal({
               mapWorkspaceId={mapWorkspaceId}
               workspaceId={workspaceId}
               invoker={openScienceInvoker}
+            />
+          ) : isEgmsMode ? (
+            <EgmsCatalogPanel
+              mapWorkspaceId={mapWorkspaceId}
+              downloadWorkspaceId={workspaceId}
+              defaultBbox={egmsDefaultBbox}
+              aoiGeojson={workingGeometry ?? null}
+              className="flex-1 min-h-0 overflow-y-auto rounded-none border-0"
             />
           ) : isCompareOpen && comparedItems.length >= 2 ? (
             <DatasetComparisonDrawer
@@ -1476,7 +1539,13 @@ export function DataSourceCatalogModal({
             ref={listContainerRef}
             data-testid="catalog-list-scroll-container"
             onScroll={(e) => {
-              if (!isOpen || lockedToGee || !hydratedForOpen || activeCategory === "open-science") return;
+              if (
+      !isOpen ||
+      lockedToGee ||
+      !hydratedForOpen ||
+      activeCategory === "open-science" ||
+      activeCategory === "egms"
+    ) return;
               lastScrollTopRef.current = e.currentTarget.scrollTop;
               if (scrollSaveTimerRef.current !== null) {
                 window.clearTimeout(scrollSaveTimerRef.current);
@@ -2148,7 +2217,7 @@ export function DataSourceCatalogModal({
         </div>
 
         {/* 底部多数据源对比栏 */}
-        {!lockedToGee && !isOpenScienceMode && !isCompareOpen && comparedItems.length > 0 && (
+        {!lockedToGee && !isSpecialDiscoveryMode && !isCompareOpen && comparedItems.length > 0 && (
           <div
             data-testid="catalog-comparison-bar"
             className="shrink-0 h-11 px-3 border-t border-sp-line bg-sp-surface-muted flex items-center justify-between gap-2 text-xs"
