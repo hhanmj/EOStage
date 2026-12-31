@@ -72,6 +72,7 @@ import {
 } from "@/lib/spatial/mapLayerReconciler";
 import {
   computeUnifiedBaseLayerId,
+  computeUnifiedSourceId,
   ensureUnifiedAoiOnTop,
   isUnifiedMapLayerId,
   UnifiedMapLibreRenderer,
@@ -1328,45 +1329,111 @@ export function WorkbenchGlobeMap({
   const swipePositionRef = useRef<number | undefined>(swipePosition);
   swipePositionRef.current = swipePosition;
 
-  const buildSelectedOverlayCollection = useCallback((selId: string | null): FeatureCollection => {
-    if (selId) {
-      const matched = sceneFeatureByIdRef.current.get(selId);
-      if (matched && matched.length > 0) {
-        return { type: "FeatureCollection", features: matched };
+  const findUnifiedSceneFeaturesById = useCallback((selId: string): Feature[] => {
+    const ws = unifiedWorkspaceRef.current;
+    if (!ws) return [];
+    const matched: Feature[] = [];
+    for (const layer of Object.values(ws.layersById)) {
+      if (layer.origin !== "search_footprint" || layer.payload.renderKind !== "geojson_vector") {
+        continue;
+      }
+      const raw = layer.payload.data as { type?: string; features?: Feature[] } | null | undefined;
+      if (!raw || !Array.isArray(raw.features)) continue;
+      for (const feat of raw.features) {
+        if ((feat?.properties as Record<string, unknown> | undefined)?.sceneId === selId) {
+          matched.push(feat);
+        }
       }
     }
-    return layersRef.current.selectedScenes;
+    return matched;
   }, []);
+
+  const safeSetUnifiedSceneFeatureState = useCallback(
+    (
+      map: MapLibreMap,
+      sceneId: string | null | undefined,
+      state: { hover?: boolean; selected?: boolean },
+    ): void => {
+      if (!sceneId || typeof map.setFeatureState !== "function") return;
+      const ws = unifiedWorkspaceRef.current;
+      if (!ws) return;
+      for (const layer of Object.values(ws.layersById)) {
+        if (layer.origin !== "search_footprint") continue;
+        const srcId = computeUnifiedSourceId(layer.id);
+        if (!map.getSource(srcId)) continue;
+        try {
+          map.setFeatureState({ source: srcId, id: sceneId }, state);
+        } catch {
+          // Style may be mid-reload or feature may not exist in this footprint source.
+        }
+      }
+    },
+    [],
+  );
+
+  const buildSelectedOverlayCollection = useCallback(
+    (selId: string | null): FeatureCollection => {
+      if (selId) {
+        const matched = sceneFeatureByIdRef.current.get(selId);
+        if (matched && matched.length > 0) {
+          return { type: "FeatureCollection", features: matched };
+        }
+        const unifiedMatched = findUnifiedSceneFeaturesById(selId);
+        if (unifiedMatched.length > 0) {
+          return { type: "FeatureCollection", features: unifiedMatched };
+        }
+      }
+      return layersRef.current.selectedScenes;
+    },
+    [findUnifiedSceneFeaturesById],
+  );
 
   const applySelectedInteractionState = useCallback((map: MapLibreMap, nextSelectedId: string | null) => {
     const prevSelectedId = appliedSelectedIdRef.current;
+    const isUnified = Boolean(unifiedWorkspaceRef.current);
     if (prevSelectedId && prevSelectedId !== nextSelectedId) {
+      if (isUnified) {
+        safeSetUnifiedSceneFeatureState(map, prevSelectedId, { selected: false });
+      }
       safeSetSceneFeatureState(map, prevSelectedId, { selected: false });
     }
     if (nextSelectedId) {
+      if (isUnified) {
+        safeSetUnifiedSceneFeatureState(map, nextSelectedId, { selected: true });
+      }
       safeSetSceneFeatureState(map, nextSelectedId, { selected: true });
     }
     appliedSelectedIdRef.current = nextSelectedId;
     const cur = layersRef.current;
-    const scenesVisible = cur.scenesVisible ?? true;
+    const ws = unifiedWorkspaceRef.current;
+    const scenesVisible = ws
+      ? Object.values(ws.layersById).some((layer) => layer.origin === "search_footprint" && layer.style.visible)
+      : (cur.scenesVisible ?? true);
     const scenesOpacity = cur.scenesOpacity ?? 1;
     const hadSelectedOutline = Boolean(map.getLayer("globe-selected-fill-outline"));
     syncSelectedSceneCollection(map, buildSelectedOverlayCollection(nextSelectedId), scenesOpacity, scenesVisible);
     if (!hadSelectedOutline) {
       ensureAoiOnTop(map);
     }
-  }, [buildSelectedOverlayCollection]);
+  }, [buildSelectedOverlayCollection, safeSetUnifiedSceneFeatureState]);
 
   const applyHoveredInteractionState = useCallback((map: MapLibreMap, nextHoveredId: string | null) => {
     const prevHoveredId = appliedHoveredIdRef.current;
+    const isUnified = Boolean(unifiedWorkspaceRef.current);
     if (prevHoveredId && prevHoveredId !== nextHoveredId) {
+      if (isUnified) {
+        safeSetUnifiedSceneFeatureState(map, prevHoveredId, { hover: false });
+      }
       safeSetSceneFeatureState(map, prevHoveredId, { hover: false });
     }
     if (nextHoveredId) {
+      if (isUnified) {
+        safeSetUnifiedSceneFeatureState(map, nextHoveredId, { hover: true });
+      }
       safeSetSceneFeatureState(map, nextHoveredId, { hover: true });
     }
     appliedHoveredIdRef.current = nextHoveredId;
-  }, []);
+  }, [safeSetUnifiedSceneFeatureState]);
 
   const projectionRef = useRef<MapLibreProjectionType>(projection);
   const isVisibleRef = useRef(isVisible);
@@ -1747,36 +1814,42 @@ export function WorkbenchGlobeMap({
     [loadImage],
   );
 
-  const cleanupLegacyGlobePipeline = useCallback((map: MapLibreMap) => {
-    const legacyLayerIds = [
-      "globe-aoi-fill",
-      "globe-aoi-fill-casing",
-      "globe-aoi-fill-outline",
-      "globe-hovered-halo",
-      "globe-scene-fill",
-      "globe-scene-fill-outline",
-      "globe-scene-fill-outline-dashed",
-      "globe-selected-fill",
-      "globe-selected-halo",
-      "globe-selected-fill-outline",
-      "globe-selected-fill-outline-dashed",
-      "globe-local-pmtiles",
-    ];
-    for (const id of legacyLayerIds) {
-      if (map.getLayer(id)) {
-        try {
-          map.removeLayer(id);
-        } catch {
-          // Ignore teardown errors during transitions.
+  const cleanupLegacyGlobePipeline = useCallback(
+    (map: MapLibreMap, options?: { preserveSelectedOverlay?: boolean }) => {
+      const preserveSelected = Boolean(options?.preserveSelectedOverlay);
+      const legacyLayerIds = [
+        "globe-aoi-fill",
+        "globe-aoi-fill-casing",
+        "globe-aoi-fill-outline",
+        "globe-hovered-halo",
+        "globe-scene-fill",
+        "globe-scene-fill-outline",
+        "globe-scene-fill-outline-dashed",
+        ...(preserveSelected
+          ? []
+          : [
+              "globe-selected-fill",
+              "globe-selected-halo",
+              "globe-selected-fill-outline",
+              "globe-selected-fill-outline-dashed",
+            ]),
+        "globe-local-pmtiles",
+      ];
+      for (const id of legacyLayerIds) {
+        if (map.getLayer(id)) {
+          try {
+            map.removeLayer(id);
+          } catch {
+            // Ignore teardown errors during transitions.
+          }
         }
       }
-    }
-    const legacySourceIds = [
-      "globe-aoi",
-      GLOBE_SCENES_SOURCE_ID,
-      "globe-selected",
-      "globe-local-pmtiles",
-    ];
+      const legacySourceIds = [
+        "globe-aoi",
+        GLOBE_SCENES_SOURCE_ID,
+        ...(preserveSelected ? [] : ["globe-selected"]),
+        "globe-local-pmtiles",
+      ];
     for (const id of legacySourceIds) {
       if (map.getSource(id)) {
         try {
@@ -1845,13 +1918,19 @@ export function WorkbenchGlobeMap({
 
       const activeUnifiedWorkspace = unifiedWorkspaceRef.current;
       if (activeUnifiedWorkspace) {
-        // Consolidated single-pipeline path: clean up any legacy layers and
-        // render strictly through `UnifiedMapLibreRenderer`.
-        cleanupLegacyGlobePipeline(map);
+        // Consolidated single-pipeline path: clean up legacy layers while
+        // preserving the selected-scene highlight overlay across reconciles.
+        cleanupLegacyGlobePipeline(map, { preserveSelectedOverlay: true });
         unifiedRendererRef.current.reconcile(map as never, activeUnifiedWorkspace, {
           projection: projectionRef.current,
           hideAoiLayers: isAoiEditing,
         });
+        // Re-apply O(1) feature-state highlights and selected overlay on
+        // unified scene footprint sources after every reconciliation pass.
+        appliedSelectedIdRef.current = null;
+        appliedHoveredIdRef.current = null;
+        applySelectedInteractionState(map, selectedSceneIdRef.current);
+        applyHoveredInteractionState(map, hoveredSceneIdRef.current);
         if (drawActiveRef.current) {
           aoiControllerRef.current?.syncVisuals();
         }
@@ -1995,7 +2074,7 @@ export function WorkbenchGlobeMap({
       ensureAoiOnTop(map);
       markUiSmoke("aoi_overlay_rendered", cur.aoi.features.length > 0);
     },
-    [syncRasterImages, cleanupLegacyGlobePipeline],
+    [syncRasterImages, cleanupLegacyGlobePipeline, applySelectedInteractionState, applyHoveredInteractionState],
   );
 
   const handleMapReady = useCallback(
@@ -2721,6 +2800,10 @@ export function WorkbenchGlobeMap({
           projection: projectionRef.current,
           hideAoiLayers: isAoiEditing,
         });
+        appliedSelectedIdRef.current = null;
+        appliedHoveredIdRef.current = null;
+        applySelectedInteractionState(map, selectedSceneIdRef.current);
+        applyHoveredInteractionState(map, hoveredSceneIdRef.current);
         ensureAoiOnTop(map);
       } else {
         syncAllLayers(map);
@@ -2728,7 +2811,7 @@ export function WorkbenchGlobeMap({
       emitStatus(map);
       setStyleVersion(nextStyleVersion);
     },
-    [syncAllLayers, emitStatus],
+    [syncAllLayers, emitStatus, applySelectedInteractionState, applyHoveredInteractionState],
   );
 
   const handleMapDispose = useCallback(() => {
@@ -2901,6 +2984,10 @@ export function WorkbenchGlobeMap({
           projection,
           hideAoiLayers: isAoiEditing,
         });
+        appliedSelectedIdRef.current = null;
+        appliedHoveredIdRef.current = null;
+        applySelectedInteractionState(mapRef.current, selectedSceneIdRef.current);
+        applyHoveredInteractionState(mapRef.current, hoveredSceneIdRef.current);
         ensureAoiOnTop(mapRef.current);
       } else {
         syncAllLayers(mapRef.current);

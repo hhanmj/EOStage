@@ -51,9 +51,7 @@ import {
 } from "./mapLayerAnchors.ts";
 import {
   encodeReconcilerId,
-  multiplyPixelBuffers,
   type MultiplyCompositeResult,
-  type MultiplyImageCompositor,
 } from "./mapLayerReconciler.ts";
 import type { SwipeRasterSpec } from "./maplibreSwipeLayers.ts";
 import { VECTOR_FEATURE_INDEX_PROP } from "./vectorHitResolver.ts";
@@ -76,8 +74,224 @@ const DEFAULT_VECTOR_STROKE_WIDTH = 2;
 const DEFAULT_VECTOR_FILL_OPACITY = 0.28;
 const DEFAULT_VECTOR_POINT_RADIUS = 5;
 const DEFAULT_FOOTPRINT_STROKE_COLOR = "#0ea5e9";
+const DEFAULT_FOOTPRINT_HOVER_COLOR = "#fde047";
+const DEFAULT_FOOTPRINT_SELECTED_COLOR = "#38bdf8";
 const DEFAULT_FOOTPRINT_STROKE_WIDTH = 1.8;
 const DEFAULT_TERRAIN_EXAGGERATION = 1.2;
+
+export interface ActiveHillshadeCandidate {
+  imageUrl: string;
+  bounds: BboxTuple;
+}
+
+export interface UnifiedMultiplyParams {
+  foregroundUrl: string;
+  hillshadeUrl: string;
+  foregroundBounds?: BboxTuple | null;
+  hillshadeBounds?: BboxTuple | null;
+}
+
+export type UnifiedMultiplyImageCompositor = (
+  params: UnifiedMultiplyParams,
+) => Promise<MultiplyCompositeResult | null>;
+
+export interface GeoOverlapRects {
+  intersection: BboxTuple;
+  fgRect: { x: number; y: number; width: number; height: number };
+  hsRect: { x: number; y: number; width: number; height: number };
+}
+
+/**
+ * Returns the geographic intersection `[west, south, east, north]` of two
+ * WGS84 bounding boxes, or `null` when invalid or non-overlapping.
+ */
+export function boundsOverlap(
+  a: BboxTuple | null | undefined,
+  b: BboxTuple | null | undefined,
+): BboxTuple | null {
+  if (!isValidBboxTuple(a) || !isValidBboxTuple(b)) return null;
+  const west = Math.max(a[0], b[0]);
+  const south = Math.max(a[1], b[1]);
+  const east = Math.min(a[2], b[2]);
+  const north = Math.min(a[3], b[3]);
+  if (!(west < east && south < north)) return null;
+  return [west, south, east, north];
+}
+
+/**
+ * Maps the geographic intersection of a foreground raster and a hillshade
+ * image into destination `(dx, dy, dw, dh)` and source `(sx, sy, sw, sh)`
+ * pixel rectangles. Returns `null` if extents do not overlap.
+ */
+export function computeGeoOverlapPixelRects(params: {
+  foregroundBounds: BboxTuple;
+  foregroundWidth: number;
+  foregroundHeight: number;
+  hillshadeBounds: BboxTuple;
+  hillshadeWidth: number;
+  hillshadeHeight: number;
+}): GeoOverlapRects | null {
+  const {
+    foregroundBounds,
+    foregroundWidth,
+    foregroundHeight,
+    hillshadeBounds,
+    hillshadeWidth,
+    hillshadeHeight,
+  } = params;
+  if (
+    foregroundWidth <= 0 ||
+    foregroundHeight <= 0 ||
+    hillshadeWidth <= 0 ||
+    hillshadeHeight <= 0
+  ) {
+    return null;
+  }
+  const intersection = boundsOverlap(foregroundBounds, hillshadeBounds);
+  if (!intersection) return null;
+  const [ixW, ixS, ixE, ixN] = intersection;
+
+  const fgSpanLon = foregroundBounds[2] - foregroundBounds[0];
+  const fgSpanLat = foregroundBounds[3] - foregroundBounds[1];
+  const dx0 = Math.max(0, Math.min(foregroundWidth, Math.round(((ixW - foregroundBounds[0]) / fgSpanLon) * foregroundWidth)));
+  const dx1 = Math.max(0, Math.min(foregroundWidth, Math.round(((ixE - foregroundBounds[0]) / fgSpanLon) * foregroundWidth)));
+  const dy0 = Math.max(0, Math.min(foregroundHeight, Math.round(((foregroundBounds[3] - ixN) / fgSpanLat) * foregroundHeight)));
+  const dy1 = Math.max(0, Math.min(foregroundHeight, Math.round(((foregroundBounds[3] - ixS) / fgSpanLat) * foregroundHeight)));
+
+  const hsSpanLon = hillshadeBounds[2] - hillshadeBounds[0];
+  const hsSpanLat = hillshadeBounds[3] - hillshadeBounds[1];
+  const sx0 = Math.max(0, Math.min(hillshadeWidth, Math.round(((ixW - hillshadeBounds[0]) / hsSpanLon) * hillshadeWidth)));
+  const sx1 = Math.max(0, Math.min(hillshadeWidth, Math.round(((ixE - hillshadeBounds[0]) / hsSpanLon) * hillshadeWidth)));
+  const sy0 = Math.max(0, Math.min(hillshadeHeight, Math.round(((hillshadeBounds[3] - ixN) / hsSpanLat) * hillshadeHeight)));
+  const sy1 = Math.max(0, Math.min(hillshadeHeight, Math.round(((hillshadeBounds[3] - ixS) / hsSpanLat) * hillshadeHeight)));
+
+  const fgW = dx1 - dx0;
+  const fgH = dy1 - dy0;
+  const hsW = sx1 - sx0;
+  const hsH = sy1 - sy0;
+  if (fgW <= 0 || fgH <= 0 || hsW <= 0 || hsH <= 0) return null;
+
+  return {
+    intersection,
+    fgRect: { x: dx0, y: dy0, width: fgW, height: fgH },
+    hsRect: { x: sx0, y: sy0, width: hsW, height: hsH },
+  };
+}
+
+/**
+ * Multiplies a foreground RGBA buffer by a geographically aligned hillshade
+ * RGBA buffer. Only pixels falling inside the geographic intersection are
+ * multiplied; non-overlapping foreground pixels are preserved unmodified.
+ */
+export function multiplyAlignedPixelBuffers(params: {
+  fgRgba: Uint8ClampedArray;
+  fgWidth: number;
+  fgHeight: number;
+  fgBounds: BboxTuple;
+  hsRgba: Uint8ClampedArray;
+  hsWidth: number;
+  hsHeight: number;
+  hsBounds: BboxTuple;
+}): { data: Uint8ClampedArray; applied: boolean; overlap: GeoOverlapRects | null } {
+  const { fgRgba, fgWidth, fgHeight, fgBounds, hsRgba, hsWidth, hsHeight, hsBounds } = params;
+  const out = new Uint8ClampedArray(fgRgba);
+  const overlap = computeGeoOverlapPixelRects({
+    foregroundBounds: fgBounds,
+    foregroundWidth: fgWidth,
+    foregroundHeight: fgHeight,
+    hillshadeBounds: hsBounds,
+    hillshadeWidth: hsWidth,
+    hillshadeHeight: hsHeight,
+  });
+  if (!overlap) {
+    return { data: out, applied: false, overlap: null };
+  }
+
+  const fgSpanLon = fgBounds[2] - fgBounds[0];
+  const fgSpanLat = fgBounds[3] - fgBounds[1];
+  const hsSpanLon = hsBounds[2] - hsBounds[0];
+  const hsSpanLat = hsBounds[3] - hsBounds[1];
+  const { x: dx0, y: dy0, width: dw, height: dh } = overlap.fgRect;
+
+  for (let dy = dy0; dy < dy0 + dh; dy += 1) {
+    const lat = fgBounds[3] - ((dy + 0.5) / fgHeight) * fgSpanLat;
+    if (lat < hsBounds[1] || lat > hsBounds[3]) continue;
+    const rawSy = Math.floor(((hsBounds[3] - lat) / hsSpanLat) * hsHeight);
+    const sy = Math.max(0, Math.min(hsHeight - 1, rawSy));
+    for (let dx = dx0; dx < dx0 + dw; dx += 1) {
+      const lon = fgBounds[0] + ((dx + 0.5) / fgWidth) * fgSpanLon;
+      if (lon < hsBounds[0] || lon > hsBounds[2]) continue;
+      const rawSx = Math.floor(((lon - hsBounds[0]) / hsSpanLon) * hsWidth);
+      const sx = Math.max(0, Math.min(hsWidth - 1, rawSx));
+
+      const fgIdx = (dy * fgWidth + dx) * 4;
+      const hsIdx = (sy * hsWidth + sx) * 4;
+      if (fgIdx + 3 >= fgRgba.length || hsIdx + 3 >= hsRgba.length) continue;
+
+      const hr = hsRgba[hsIdx]!;
+      const hg = hsRgba[hsIdx + 1]!;
+      const hb = hsRgba[hsIdx + 2]!;
+      const gray = hr === hg && hg === hb ? hr : Math.round(0.299 * hr + 0.587 * hg + 0.114 * hb);
+      out[fgIdx] = Math.round((fgRgba[fgIdx]! * gray) / 255);
+      out[fgIdx + 1] = Math.round((fgRgba[fgIdx + 1]! * gray) / 255);
+      out[fgIdx + 2] = Math.round((fgRgba[fgIdx + 2]! * gray) / 255);
+      out[fgIdx + 3] = fgRgba[fgIdx + 3]!;
+    }
+  }
+
+  return { data: out, applied: true, overlap };
+}
+
+function resolveOverlappingHillshade(
+  targetBounds: BboxTuple | null | undefined,
+  hillshades: readonly ActiveHillshadeCandidate[],
+): ActiveHillshadeCandidate | null {
+  if (!isValidBboxTuple(targetBounds)) return null;
+  for (let i = hillshades.length - 1; i >= 0; i -= 1) {
+    const candidate = hillshades[i]!;
+    if (boundsOverlap(targetBounds, candidate.bounds)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function buildFootprintLinePaint(
+  strokeColor: string,
+  strokeWidth: number,
+  opacity: number,
+): {
+  lineColor: unknown;
+  lineWidth: unknown;
+  lineOpacity: unknown;
+} {
+  const isHoveredExpr = ["boolean", ["feature-state", "hover"], false];
+  const isSelectedExpr = ["boolean", ["feature-state", "selected"], false];
+  return {
+    lineColor: [
+      "case",
+      isSelectedExpr,
+      DEFAULT_FOOTPRINT_SELECTED_COLOR,
+      isHoveredExpr,
+      DEFAULT_FOOTPRINT_HOVER_COLOR,
+      strokeColor,
+    ],
+    lineWidth: [
+      "case",
+      isSelectedExpr,
+      Math.max(3.6, strokeWidth * 2),
+      isHoveredExpr,
+      Math.max(3.0, strokeWidth * 1.6),
+      strokeWidth,
+    ],
+    lineOpacity: [
+      "case",
+      ["any", isSelectedExpr, isHoveredExpr],
+      Math.min(1, Math.max(0.95, opacity)),
+      opacity,
+    ],
+  };
+}
 
 export interface UnifiedMapLibreTarget {
   getSource(id: string): unknown;
@@ -517,7 +731,7 @@ export class UnifiedMapLibreRenderer {
   private deckBridge: DeckOverlayBridge;
   private swipeSink: UnifiedSwipeSink | null;
   private imageLoader: ((url: string) => Promise<unknown>) | null;
-  private multiplyCompositor: MultiplyImageCompositor | null;
+  private multiplyCompositor: UnifiedMultiplyImageCompositor | null;
   private onRasterStyleChange: ((meta: UnifiedRasterStyleMeta) => void) | null;
   private rasterStyleMetas = new Map<string, UnifiedRasterStyleMeta>();
   private activeWorkspaceId: string | null = null;
@@ -532,7 +746,7 @@ export class UnifiedMapLibreRenderer {
     deckSink?: DeckOverlaySink | null;
     swipeSink?: UnifiedSwipeSink | null;
     loadImage?: ((url: string) => Promise<unknown>) | null;
-    compositeMultiplyImage?: MultiplyImageCompositor | null;
+    compositeMultiplyImage?: UnifiedMultiplyImageCompositor | null;
     onRasterStyleChange?: ((meta: UnifiedRasterStyleMeta) => void) | null;
     initialProjection?: MapLibreProjectionType;
   }) {
@@ -559,7 +773,7 @@ export class UnifiedMapLibreRenderer {
     this.imageLoader = loader;
   }
 
-  setMultiplyCompositor(compositor: MultiplyImageCompositor | null): void {
+  setMultiplyCompositor(compositor: UnifiedMultiplyImageCompositor | null): void {
     this.multiplyCompositor = compositor;
   }
 
@@ -727,17 +941,27 @@ export class UnifiedMapLibreRenderer {
     // Reconcile deck.gl overlays anchored strictly at `eostage-anchor-deck-top`.
     this.deckBridge.reconcileUnified(deckLayers);
 
-    // Resolve topmost visible MDOW hillshade URL for Multiply compositing.
-    let activeHillshadeUrl: string | null = null;
-    for (let i = nativePlan.length - 1; i >= 0; i -= 1) {
+    // Collect all visible MDOW hillshade candidates with valid geographic bounds
+    // for geographically aligned Multiply compositing (bottom-to-top order).
+    const activeHillshades: ActiveHillshadeCandidate[] = [];
+    for (let i = 0; i < nativePlan.length; i += 1) {
       const layer = nativePlan[i]!.layer;
       if (
         layer.payload.renderKind === "hillshade_mdow" &&
         layer.payload.imageUrl &&
         isLayerEffectivelyVisible(snapshot, layer)
       ) {
-        activeHillshadeUrl = layer.payload.imageUrl;
-        break;
+        const hsBounds = isValidBboxTuple(layer.payload.bounds)
+          ? layer.payload.bounds
+          : isValidBboxTuple(layer.bbox)
+            ? layer.bbox
+            : null;
+        if (hsBounds) {
+          activeHillshades.push({
+            imageUrl: layer.payload.imageUrl,
+            bounds: hsBounds,
+          });
+        }
       }
     }
 
@@ -790,7 +1014,7 @@ export class UnifiedMapLibreRenderer {
             beforeAnchorId,
             nextSig,
             nextProjection,
-            activeHillshadeUrl,
+            activeHillshades,
             hideAoiLayers,
           );
           if (mounted) {
@@ -806,7 +1030,7 @@ export class UnifiedMapLibreRenderer {
             existing,
             layer,
             nextProjection,
-            activeHillshadeUrl,
+            activeHillshades,
             projectionChanged,
             hideAoiLayers,
           );
@@ -993,7 +1217,7 @@ export class UnifiedMapLibreRenderer {
     beforeAnchorId: MapLayerAnchorId,
     sourceSignature: string,
     projection: MapLibreProjectionType,
-    activeHillshadeUrl: string | null,
+    activeHillshades: readonly ActiveHillshadeCandidate[],
     hideAoiLayers = false,
   ): OwnedUnifiedEntry | null {
     const sourceId = computeUnifiedSourceId(layer.id);
@@ -1063,11 +1287,19 @@ export class UnifiedMapLibreRenderer {
       const imageUrl = payload.imageUrl;
       const coordinates = extractLayerImageCoords(payload);
       if (!imageUrl || !coordinates) return null;
-      const shouldMultiply =
-        payload.renderKind === "cog_image" &&
-        layer.style.blendMode === "multiply" &&
-        activeHillshadeUrl !== null;
-      const blendKey = shouldMultiply ? `multiply:${activeHillshadeUrl}` : "normal";
+      const fgBounds = isValidBboxTuple(payload.bounds)
+        ? payload.bounds
+        : isValidBboxTuple(layer.bbox)
+          ? layer.bbox
+          : null;
+      const matchedHillshade =
+        payload.renderKind === "cog_image" && layer.style.blendMode === "multiply"
+          ? resolveOverlappingHillshade(fgBounds, activeHillshades)
+          : null;
+      const shouldMultiply = matchedHillshade !== null && fgBounds !== null;
+      const blendKey = shouldMultiply
+        ? `multiply:${matchedHillshade.imageUrl}:${matchedHillshade.bounds.join(",")}`
+        : "normal";
       const rasterStyleKey = this.trackRasterStyleMeta(layer);
 
       if (!map.getSource(sourceId)) {
@@ -1114,8 +1346,16 @@ export class UnifiedMapLibreRenderer {
         lastVisibility: "visible",
         lastOpacity: opacity,
       };
-      if (shouldMultiply && activeHillshadeUrl) {
-        this.applyMultiplyComposite(map, entry, imageUrl, coordinates, activeHillshadeUrl, opacity);
+      if (shouldMultiply && matchedHillshade && fgBounds) {
+        this.applyMultiplyComposite(
+          map,
+          entry,
+          imageUrl,
+          coordinates,
+          fgBounds,
+          matchedHillshade,
+          opacity,
+        );
       }
       return entry;
     }
@@ -1324,10 +1564,14 @@ export class UnifiedMapLibreRenderer {
     const pointRadius = layer.style.pointRadius ?? DEFAULT_VECTOR_POINT_RADIUS;
 
     if (!map.getSource(sourceId)) {
-      map.addSource(sourceId, {
+      const srcSpec: Record<string, unknown> = {
         type: "geojson",
         data: normalizeVectorGeoJson(payload.data),
-      });
+      };
+      if (isFootprint) {
+        srcSpec.promoteId = "sceneId";
+      }
+      map.addSource(sourceId, srcSpec);
     }
     if (!map.getLayer(fillId)) {
       map.addLayer(
@@ -1345,6 +1589,9 @@ export class UnifiedMapLibreRenderer {
         beforeId,
       );
     }
+    const footprintLinePaint = isFootprint
+      ? buildFootprintLinePaint(strokeColor, strokeWidth, opacity)
+      : null;
     if (!map.getLayer(lineId)) {
       map.addLayer(
         {
@@ -1353,9 +1600,9 @@ export class UnifiedMapLibreRenderer {
           source: sourceId,
           layout: { visibility: "visible" },
           paint: {
-            "line-color": strokeColor,
-            "line-width": strokeWidth,
-            "line-opacity": opacity,
+            "line-color": footprintLinePaint ? footprintLinePaint.lineColor : strokeColor,
+            "line-width": footprintLinePaint ? footprintLinePaint.lineWidth : strokeWidth,
+            "line-opacity": footprintLinePaint ? footprintLinePaint.lineOpacity : opacity,
           },
         },
         beforeId,
@@ -1553,7 +1800,7 @@ export class UnifiedMapLibreRenderer {
     entry: OwnedUnifiedEntry,
     layer: UnifiedMapLayer,
     projection: MapLibreProjectionType,
-    activeHillshadeUrl: string | null,
+    activeHillshades: readonly ActiveHillshadeCandidate[],
     projectionChanged: boolean,
     hideAoiLayers = false,
   ): void {
@@ -1597,20 +1844,31 @@ export class UnifiedMapLibreRenderer {
         }
       }
       if (payload.renderKind === "cog_image" && !payload.tileUrlTemplate && payload.imageUrl) {
-        const shouldMultiply =
-          layer.style.blendMode === "multiply" && activeHillshadeUrl !== null;
-        const nextBlendKey = shouldMultiply ? `multiply:${activeHillshadeUrl}` : "normal";
+        const fgBounds = isValidBboxTuple(payload.bounds)
+          ? payload.bounds
+          : isValidBboxTuple(layer.bbox)
+            ? layer.bbox
+            : null;
+        const matchedHillshade =
+          layer.style.blendMode === "multiply"
+            ? resolveOverlappingHillshade(fgBounds, activeHillshades)
+            : null;
+        const shouldMultiply = matchedHillshade !== null && fgBounds !== null;
+        const nextBlendKey = shouldMultiply
+          ? `multiply:${matchedHillshade.imageUrl}:${matchedHillshade.bounds.join(",")}`
+          : "normal";
         if ((entry.blendKey ?? "normal") !== nextBlendKey) {
           entry.blendKey = nextBlendKey;
           const coords = extractLayerImageCoords(payload);
           if (coords) {
-            if (shouldMultiply && activeHillshadeUrl) {
+            if (shouldMultiply && matchedHillshade && fgBounds) {
               this.applyMultiplyComposite(
                 map,
                 entry,
                 payload.imageUrl,
                 coords,
-                activeHillshadeUrl,
+                fgBounds,
+                matchedHillshade,
                 opacity,
               );
             } else {
@@ -1689,9 +1947,16 @@ export class UnifiedMapLibreRenderer {
           map.setPaintProperty(fillId, "fill-opacity", fillOpacity);
         }
         if (lineId) {
-          map.setPaintProperty(lineId, "line-color", strokeColor);
-          map.setPaintProperty(lineId, "line-width", strokeWidth);
-          map.setPaintProperty(lineId, "line-opacity", opacity);
+          if (isFootprint) {
+            const footprintLinePaint = buildFootprintLinePaint(strokeColor, strokeWidth, opacity);
+            map.setPaintProperty(lineId, "line-color", footprintLinePaint.lineColor);
+            map.setPaintProperty(lineId, "line-width", footprintLinePaint.lineWidth);
+            map.setPaintProperty(lineId, "line-opacity", footprintLinePaint.lineOpacity);
+          } else {
+            map.setPaintProperty(lineId, "line-color", strokeColor);
+            map.setPaintProperty(lineId, "line-width", strokeWidth);
+            map.setPaintProperty(lineId, "line-opacity", opacity);
+          }
         }
         if (pointId) {
           map.setPaintProperty(pointId, "circle-radius", pointRadius);
@@ -1820,7 +2085,8 @@ export class UnifiedMapLibreRenderer {
     entry: OwnedUnifiedEntry,
     foregroundUrl: string,
     coordinates: [[number, number], [number, number], [number, number], [number, number]],
-    hillshadeUrl: string,
+    foregroundBounds: BboxTuple,
+    hillshade: ActiveHillshadeCandidate,
     opacity: number,
   ): void {
     const epoch = this.styleEpoch;
@@ -1829,7 +2095,12 @@ export class UnifiedMapLibreRenderer {
     this.imageLoadTokens.set(entry.layerId, token);
     const compositor =
       this.multiplyCompositor ?? ((params) => this.defaultCompositeMultiply(params));
-    void compositor({ foregroundUrl, hillshadeUrl })
+    void compositor({
+      foregroundUrl,
+      hillshadeUrl: hillshade.imageUrl,
+      foregroundBounds,
+      hillshadeBounds: hillshade.bounds,
+    })
       .then((result) => {
         if (
           !result ||
@@ -1846,11 +2117,16 @@ export class UnifiedMapLibreRenderer {
       });
   }
 
-  private async defaultCompositeMultiply(params: {
-    foregroundUrl: string;
-    hillshadeUrl: string;
-  }): Promise<MultiplyCompositeResult | null> {
+  private async defaultCompositeMultiply(
+    params: UnifiedMultiplyParams,
+  ): Promise<MultiplyCompositeResult | null> {
     try {
+      if (!isValidBboxTuple(params.foregroundBounds) || !isValidBboxTuple(params.hillshadeBounds)) {
+        return null;
+      }
+      if (!boundsOverlap(params.foregroundBounds, params.hillshadeBounds)) {
+        return null;
+      }
       const load = this.imageLoader ?? loadBrowserImage;
       const [fgImg, hsImg] = await Promise.all([
         load(params.foregroundUrl),
@@ -1863,50 +2139,82 @@ export class UnifiedMapLibreRenderer {
         width?: number;
         height?: number;
       };
-      const width = fg.naturalWidth || fg.width || 0;
-      const height = fg.naturalHeight || fg.height || 0;
-      if (width <= 0 || height <= 0) return null;
+      const hs = hsImg as {
+        naturalWidth?: number;
+        naturalHeight?: number;
+        width?: number;
+        height?: number;
+      };
+      const fgWidth = fg.naturalWidth || fg.width || 0;
+      const fgHeight = fg.naturalHeight || fg.height || 0;
+      const hsWidth = hs.naturalWidth || hs.width || 0;
+      const hsHeight = hs.naturalHeight || hs.height || 0;
+      if (fgWidth <= 0 || fgHeight <= 0 || hsWidth <= 0 || hsHeight <= 0) return null;
 
-      let canvas: any = null;
-      let isHtmlCanvas = false;
-      if (typeof document !== "undefined" && typeof document.createElement === "function") {
-        canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        isHtmlCanvas = true;
-      } else if (typeof OffscreenCanvas !== "undefined") {
-        canvas = new OffscreenCanvas(width, height);
-      } else {
+      const makeCanvas = (w: number, h: number): { canvas: any; isHtml: boolean } | null => {
+        if (typeof document !== "undefined" && typeof document.createElement === "function") {
+          const c = document.createElement("canvas");
+          c.width = w;
+          c.height = h;
+          return { canvas: c, isHtml: true };
+        }
+        if (typeof OffscreenCanvas !== "undefined") {
+          return { canvas: new OffscreenCanvas(w, h), isHtml: false };
+        }
+        return null;
+      };
+
+      const fgTarget = makeCanvas(fgWidth, fgHeight);
+      const hsTarget = makeCanvas(hsWidth, hsHeight);
+      if (!fgTarget || !hsTarget) return null;
+      const fgCtx = typeof fgTarget.canvas.getContext === "function" ? fgTarget.canvas.getContext("2d") : null;
+      const hsCtx = typeof hsTarget.canvas.getContext === "function" ? hsTarget.canvas.getContext("2d") : null;
+      if (
+        !fgCtx ||
+        !hsCtx ||
+        typeof fgCtx.getImageData !== "function" ||
+        typeof fgCtx.putImageData !== "function" ||
+        typeof hsCtx.getImageData !== "function"
+      ) {
         return null;
       }
-      const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
-      if (!ctx || typeof ctx.getImageData !== "function" || typeof ctx.putImageData !== "function") {
-        return null;
-      }
-      ctx.clearRect(0, 0, width, height);
-      ctx.drawImage(fgImg, 0, 0, width, height);
-      const fgData = ctx.getImageData(0, 0, width, height);
-      ctx.clearRect(0, 0, width, height);
-      ctx.drawImage(hsImg, 0, 0, width, height);
-      const hsData = ctx.getImageData(0, 0, width, height);
 
-      const blended = multiplyPixelBuffers(fgData.data, hsData.data);
+      fgCtx.clearRect(0, 0, fgWidth, fgHeight);
+      fgCtx.drawImage(fgImg, 0, 0, fgWidth, fgHeight);
+      const fgData = fgCtx.getImageData(0, 0, fgWidth, fgHeight);
+
+      hsCtx.clearRect(0, 0, hsWidth, hsHeight);
+      hsCtx.drawImage(hsImg, 0, 0, hsWidth, hsHeight);
+      const hsData = hsCtx.getImageData(0, 0, hsWidth, hsHeight);
+
+      const aligned = multiplyAlignedPixelBuffers({
+        fgRgba: fgData.data,
+        fgWidth,
+        fgHeight,
+        fgBounds: params.foregroundBounds,
+        hsRgba: hsData.data,
+        hsWidth,
+        hsHeight,
+        hsBounds: params.hillshadeBounds,
+      });
+      if (!aligned.applied) return null;
+
       const outData =
-        typeof ctx.createImageData === "function"
-          ? ctx.createImageData(width, height)
-          : { data: blended, width, height };
-      if (outData.data && outData.data !== blended) {
-        outData.data.set(blended);
+        typeof fgCtx.createImageData === "function"
+          ? fgCtx.createImageData(fgWidth, fgHeight)
+          : { data: aligned.data, width: fgWidth, height: fgHeight };
+      if (outData.data && outData.data !== aligned.data) {
+        outData.data.set(aligned.data);
       }
-      ctx.putImageData(outData, 0, 0);
+      fgCtx.putImageData(outData, 0, 0);
 
-      if (isHtmlCanvas && typeof canvas.toDataURL === "function") {
-        return { url: canvas.toDataURL("image/png") };
+      if (fgTarget.isHtml && typeof fgTarget.canvas.toDataURL === "function") {
+        return { url: fgTarget.canvas.toDataURL("image/png") };
       }
-      if (typeof canvas.transferToImageBitmap === "function") {
-        return { image: canvas.transferToImageBitmap() };
+      if (typeof fgTarget.canvas.transferToImageBitmap === "function") {
+        return { image: fgTarget.canvas.transferToImageBitmap() };
       }
-      return { image: canvas };
+      return { image: fgTarget.canvas };
     } catch {
       return null;
     }
