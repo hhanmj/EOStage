@@ -3517,6 +3517,10 @@ fn desktop_cds_status_with(
 /// Presence-only status for the Copernicus CDS API v2 key: `"keychain"`, `"env"`,
 /// `"rc_file"`, `"none"`, or `"unavailable"`. Never returns secret material.
 pub fn desktop_cds_status() -> String {
+    #[cfg(test)]
+    if TEST_KEYRING_OVERRIDE.with(|cell| cell.borrow().is_some()) {
+        return desktop_cds_status_with(|_| None, None, None);
+    }
     if is_isolated_empty_keychain_mode() {
         return "none".to_owned();
     }
@@ -6409,6 +6413,15 @@ mod credential_presence_tests {
         let _guard = PRESENCE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _test_keyring = ScopedTestKeyring::install();
+        let prev_isolate = TEST_ISOLATE_EMPTY_KEYCHAIN_OVERRIDE.swap(true, Ordering::SeqCst);
+        struct ResetIsolate(bool);
+        impl Drop for ResetIsolate {
+            fn drop(&mut self) {
+                TEST_ISOLATE_EMPTY_KEYCHAIN_OVERRIDE.store(self.0, Ordering::SeqCst);
+            }
+        }
+        let _reset = ResetIsolate(prev_isolate);
         // Credential mutations legitimately invalidate the snapshot. Retry
         // until a window without a concurrent mutation is observed.
         for _ in 0..16 {
@@ -6445,6 +6458,7 @@ mod credential_presence_tests {
         let _guard = PRESENCE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _test_keyring = ScopedTestKeyring::install();
         // Clear any leftover GACOS email, then warm the presence cache.
         let _ = clear_desktop_gacos_email();
         invalidate_credential_presence_cache();

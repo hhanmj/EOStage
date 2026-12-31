@@ -7253,6 +7253,22 @@ fn probe_native_weather_provider_tier(
     }
 }
 
+fn classify_transit_weather_risk(
+    precip_mm: Option<f64>,
+    temp_mean_c: Option<f64>,
+    wind_speed_max_kmh: Option<f64>,
+) -> &'static str {
+    if precip_mm.is_none() && temp_mean_c.is_none() && wind_speed_max_kmh.is_none() {
+        "unknown"
+    } else if precip_mm.is_some_and(|p| p >= 10.0) {
+        "high_precipitation_troposphere_risk"
+    } else if precip_mm.is_some_and(|p| p >= 3.0) || wind_speed_max_kmh.is_some_and(|w| w >= 35.0) {
+        "moderate_atmospheric_turbulence"
+    } else {
+        "clear_or_low_risk"
+    }
+}
+
 /// Checks atmospheric conditions for SAR acquisition dates, preferring Tier 1A
 /// ARCO-ERA5 / Tier 1B ECMWF Open Data via `insar_provider::weather` and
 /// gracefully falling back to the Open-Meteo historical archive when upstream
@@ -7342,15 +7358,13 @@ pub fn check_transit_weather(
         if p.is_none() && tm.is_none() && w.is_none() {
             missing_dates.push(d.clone());
         }
-        let risk = if p.unwrap_or(0.0) >= 10.0 {
+        let risk = classify_transit_weather_risk(p, tm, w);
+        if matches!(
+            risk,
+            "high_precipitation_troposphere_risk" | "moderate_atmospheric_turbulence"
+        ) {
             flagged_dates.push(d.clone());
-            "high_precipitation_troposphere_risk"
-        } else if p.unwrap_or(0.0) >= 3.0 || w.unwrap_or(0.0) >= 35.0 {
-            flagged_dates.push(d.clone());
-            "moderate_atmospheric_turbulence"
-        } else {
-            "clear_or_low_risk"
-        };
+        }
         samples.push(InsarTransitWeatherSample {
             date: d.clone(),
             precipitation_mm: p,
@@ -7484,6 +7498,21 @@ mod tests {
         });
         let null_enriched = compute_transit_tropo_enrichment(&null_gap, &iso_dates, 37.5, None);
         assert!(null_enriched.precip_6h_mm.is_none());
+
+        // All-null Open-Meteo date classifies as "unknown", never "clear_or_low_risk".
+        assert_eq!(classify_transit_weather_risk(None, None, None), "unknown");
+        assert_eq!(
+            classify_transit_weather_risk(Some(0.0), Some(18.0), Some(10.0)),
+            "clear_or_low_risk"
+        );
+        assert_eq!(
+            classify_transit_weather_risk(Some(12.0), None, None),
+            "high_precipitation_troposphere_risk"
+        );
+        assert_eq!(
+            classify_transit_weather_risk(None, None, Some(40.0)),
+            "moderate_atmospheric_turbulence"
+        );
     }
 
     fn temp_test_dir(tag: &str) -> PathBuf {

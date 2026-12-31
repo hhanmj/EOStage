@@ -148,6 +148,26 @@ fn task_event_and_output_authorities_cross_only_narrow_service_routes() {
 
 #[test]
 fn readiness_exposes_cached_presence_and_upstream_status_without_reprobing() {
+    struct IsolateKeychainGuard(Option<std::ffi::OsString>);
+    impl IsolateKeychainGuard {
+        fn enable() -> Self {
+            let prev = std::env::var_os("EOSTAGE_ISOLATE_EMPTY_KEYCHAIN");
+            std::env::set_var("EOSTAGE_ISOLATE_EMPTY_KEYCHAIN", "1");
+            insar_download::invalidate_credential_presence_cache();
+            Self(prev)
+        }
+    }
+    impl Drop for IsolateKeychainGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(prev) => std::env::set_var("EOSTAGE_ISOLATE_EMPTY_KEYCHAIN", prev),
+                None => std::env::remove_var("EOSTAGE_ISOLATE_EMPTY_KEYCHAIN"),
+            }
+            insar_download::invalidate_credential_presence_cache();
+        }
+    }
+    let _isolate = IsolateKeychainGuard::enable();
+
     let path = temp_store_path("readiness-diagnostics");
     let service = ApplicationService::new(ApplicationServiceConfig::store(&path));
     service.startup().expect("store starts");

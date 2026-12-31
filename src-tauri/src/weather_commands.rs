@@ -76,6 +76,9 @@ const MAX_GACOS_AGGREGATE_BYTES: u64 = 64 * 1024 * 1024;
 const GACOS_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const GACOS_MIN_PHYSICAL_ZTD_M: f64 = 0.5;
 const GACOS_MAX_PHYSICAL_ZTD_M: f64 = 4.0;
+const MAX_PHYSICAL_ZTD_MM: f64 = 5000.0;
+const CALLER_SUPPLIED_ATTRIBUTION: &str =
+    "Caller-supplied ZTD reference compared against GACOS zenith tropospheric delay.";
 /// Aligned 16 MiB cap across BOTH `weather_stage_mintpy_era5` and
 /// `weather_crosscheck_gacos_era5` so staged output is always readable back.
 const MAX_STAGED_ERA5_BYTES: usize = 16 * 1024 * 1024;
@@ -267,6 +270,8 @@ pub struct WeatherFetchSoundingRequest {
     pub pad_deg: Option<f64>,
     #[serde(default)]
     pub ecmwf_model: Option<EcmwfModel>,
+    #[serde(default)]
+    pub arco_era5t_stop_utc: Option<String>,
     #[serde(default)]
     pub surface_reference: Option<SurfaceAtmosphereInput>,
 }
@@ -564,6 +569,16 @@ fn snap_datetime_down_to_6h(dt: DateTime<Utc>) -> DateTime<Utc> {
         .unwrap_or(dt)
 }
 
+fn validate_physical_ztd_mm(ztd: f64, label: &str) -> Result<f64, ShellError> {
+    if !ztd.is_finite() || ztd <= 0.0 || ztd > MAX_PHYSICAL_ZTD_MM {
+        return Err(weather_err(
+            "WEATHER_INVALID_REQUEST",
+            format!("{label} must be finite and within (0, {MAX_PHYSICAL_ZTD_MM}] mm, got {ztd}"),
+        ));
+    }
+    Ok(ztd)
+}
+
 fn snap_epoch_to_ecmwf_run(
     epoch: DateTime<Utc>,
     now: DateTime<Utc>,
@@ -574,10 +589,11 @@ fn snap_epoch_to_ecmwf_run(
         EcmwfModel::AifsSingle0p25 | EcmwfModel::AifsEns0p25 => 6,
         EcmwfModel::Ifs0p25 | EcmwfModel::Ifs0p1 => 3,
     };
+    let cadence_secs = step_cadence_h * 3600;
     let (base_dt, step_hours) = if epoch > now {
         let base = snap_datetime_down_to_6h(now);
-        let raw_h = (epoch - base).num_hours().max(0);
-        let rounded_h = ((raw_h + step_cadence_h / 2) / step_cadence_h) * step_cadence_h;
+        let raw_secs = (epoch - base).num_seconds().max(0);
+        let rounded_h = ((raw_secs + cadence_secs / 2) / cadence_secs) * step_cadence_h;
         if rounded_h > 360 {
             return Err(WeatherError::InvalidRequest(format!(
                 "ECMWF forecast horizon {rounded_h}h exceeds maximum 360h lead time"
@@ -586,8 +602,8 @@ fn snap_epoch_to_ecmwf_run(
         (base, rounded_h as u16)
     } else {
         let base = snap_datetime_down_to_6h(epoch);
-        let diff_h = (epoch - base).num_hours().max(0);
-        let rounded_h = ((diff_h + step_cadence_h / 2) / step_cadence_h) * step_cadence_h;
+        let diff_secs = (epoch - base).num_seconds().max(0);
+        let rounded_h = ((diff_secs + cadence_secs / 2) / cadence_secs) * step_cadence_h;
         (base, rounded_h.min(360) as u16)
     };
     let run = EcmwfForecastRun {
@@ -851,13 +867,21 @@ fn fetch_insar_sounding_with_cds_status(
     let mut arco_epochs_for_plan = Vec::new();
     let retrieved_at_utc = now.to_rfc3339();
     let model = request.ecmwf_model.unwrap_or(EcmwfModel::Ifs0p25);
+    let cutoff = match request.arco_era5t_stop_utc.as_deref() {
+        Some(raw) => Some(AcquisitionEpoch::parse(raw).map_err(map_weather_error)?.utc),
+        None => None,
+    };
 
     // Pre-assign tiers across ALL requested epochs (never silently plan only epoch 0).
     let assignments: Vec<(AcquisitionEpoch, WeatherProviderTier)> = epochs
         .iter()
         .map(|ep| {
-            let tier =
-                select_provider_tier_for_epoch(ep.utc, now, None, request.sounding.preferred_tier);
+            let tier = select_provider_tier_for_epoch(
+                ep.utc,
+                now,
+                cutoff,
+                request.sounding.preferred_tier,
+            );
             if matches!(tier, WeatherProviderTier::ArcoEra5) {
                 arco_epochs_for_plan.push(ep.utc.to_rfc3339());
             }
@@ -1691,7 +1715,8 @@ fn read_bounded_file_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Shell
 
 fn decode_gacos_ztd_mm(raw_f32: f32, meta: &GacosRscMeta) -> Option<f64> {
     let raw = f64::from(raw_f32);
-    if !raw.is_finite() || raw == 0.0 {
+    // Reject non-finite or raw negative/zero NoData sentinels BEFORE applying Z_OFFSET.
+    if !raw.is_finite() || raw <= 0.0 {
         return None;
     }
     let meters = raw * meta.z_scale + meta.z_offset;
@@ -1702,6 +1727,61 @@ fn decode_gacos_ztd_mm(raw_f32: f32, meta: &GacosRscMeta) -> Option<f64> {
         return None;
     }
     Some(meters * 1000.0)
+}
+
+fn stream_gacos_mean_ztd_mm<R: Read>(
+    reader: &mut R,
+    expected_bytes: u64,
+    meta: &GacosRscMeta,
+) -> Result<f64, ShellError> {
+    let mut buf = vec![0_u8; GACOS_STREAM_CHUNK_BYTES];
+    let mut carry = 0usize;
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    let mut total_read = 0_u64;
+    loop {
+        let n = reader.read(&mut buf[carry..]).map_err(|err| {
+            weather_err(
+                "WEATHER_IO_ERROR",
+                format!("failed to stream GACOS .ztd: {err}"),
+            )
+        })?;
+        if n == 0 {
+            if carry != 0 {
+                return Err(weather_err(
+                    "WEATHER_GACOS_PARSE",
+                    "GACOS .ztd stream misaligned on float32 boundary",
+                ));
+            }
+            break;
+        }
+        let valid_len = carry + n;
+        total_read = total_read.saturating_add(n as u64);
+        let (chunks, rem) = buf[..valid_len].as_chunks::<4>();
+        for &px in chunks {
+            if let Some(ztd_mm) = decode_gacos_ztd_mm(f32::from_le_bytes(px), meta) {
+                sum += ztd_mm;
+                count += 1;
+            }
+        }
+        carry = rem.len();
+        if carry > 0 {
+            buf.copy_within(valid_len - carry..valid_len, 0);
+        }
+    }
+    if total_read != expected_bytes {
+        return Err(weather_err(
+            "WEATHER_GACOS_PARSE",
+            "GACOS .ztd read byte count mismatch",
+        ));
+    }
+    if count == 0 {
+        return Err(weather_err(
+            "WEATHER_GACOS_NODATA",
+            "GACOS .ztd grid contains no valid finite physical samples",
+        ));
+    }
+    Ok(sum / (count as f64))
 }
 
 fn read_gacos_sample_ztd_mm(
@@ -1821,54 +1901,14 @@ fn read_gacos_sample_ztd_mm(
         }
         *aggregate_mean_bytes_remaining =
             aggregate_mean_bytes_remaining.saturating_sub(expected_bytes);
-
-        let mut buf = vec![0_u8; GACOS_STREAM_CHUNK_BYTES];
-        let mut sum = 0.0_f64;
-        let mut count = 0usize;
-        let mut total_read = 0_u64;
-        loop {
-            let n = file.read(&mut buf).map_err(|err| {
-                weather_err(
-                    "WEATHER_IO_ERROR",
-                    format!("failed to stream GACOS .ztd: {err}"),
-                )
-            })?;
-            if n == 0 {
-                break;
-            }
-            if n % 4 != 0 {
-                return Err(weather_err(
-                    "WEATHER_GACOS_PARSE",
-                    "GACOS .ztd stream misaligned on float32 boundary",
-                ));
-            }
-            total_read = total_read.saturating_add(n as u64);
-            for &px in buf[..n].as_chunks::<4>().0 {
-                if let Some(ztd_mm) = decode_gacos_ztd_mm(f32::from_le_bytes(px), &meta) {
-                    sum += ztd_mm;
-                    count += 1;
-                }
-            }
-        }
-        if total_read != expected_bytes {
-            return Err(weather_err(
-                "WEATHER_GACOS_PARSE",
-                "GACOS .ztd read byte count mismatch",
-            ));
-        }
-        if count == 0 {
-            return Err(weather_err(
-                "WEATHER_GACOS_NODATA",
-                "GACOS .ztd grid contains no valid finite physical samples",
-            ));
-        }
-        Ok(sum / (count as f64))
+        stream_gacos_mean_ztd_mm(&mut file, expected_bytes, &meta)
     }
 }
 
 struct StagedEra5Entry {
     epoch_utc: DateTime<Utc>,
     ztd_mm: f64,
+    provider_id: String,
 }
 
 fn read_staged_era5_entry(
@@ -1902,18 +1942,50 @@ fn read_staged_era5_entry(
             "staged ERA5 JSON is missing epoch_utc/epoch_token_utc for verified pairing",
         ));
     };
-    let ztd_mm = val
+    let raw_ztd = val
         .get("ztd_mm")
         .or_else(|| val.pointer("/tropo/ztd_mm"))
         .and_then(serde_json::Value::as_f64)
-        .filter(|v| v.is_finite() && *v > 0.0)
         .ok_or_else(|| {
             weather_err(
                 "WEATHER_METADATA_ERROR",
-                "staged ERA5 file does not contain finite positive ztd_mm",
+                "staged ERA5 file does not contain numeric ztd_mm",
             )
         })?;
-    Ok(StagedEra5Entry { epoch_utc, ztd_mm })
+    let ztd_mm = validate_physical_ztd_mm(raw_ztd, "staged ztd_mm")?;
+    let provider_id = val
+        .get("provider_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("arco_era5")
+        .to_owned();
+    let _ = provider_attribution(&provider_id)?;
+    Ok(StagedEra5Entry {
+        epoch_utc,
+        ztd_mm,
+        provider_id,
+    })
+}
+
+fn resolve_crosscheck_attribution(provider_ids: &BTreeSet<String>) -> String {
+    if provider_ids.is_empty() {
+        return CALLER_SUPPLIED_ATTRIBUTION.to_owned();
+    }
+    let mut parts = Vec::new();
+    let mut seen = BTreeSet::new();
+    for id in provider_ids {
+        if let Ok(attr) = provider_attribution(id) {
+            if seen.insert(attr) {
+                parts.push(attr);
+            }
+        }
+    }
+    if parts.is_empty() {
+        CALLER_SUPPLIED_ATTRIBUTION.to_owned()
+    } else {
+        parts.join(" | ")
+    }
 }
 
 fn crosscheck_gacos_era5_core(
@@ -1947,9 +2019,10 @@ fn crosscheck_gacos_era5_core(
         ordered_epochs.push(ep);
     }
 
+    let mut provider_ids = BTreeSet::new();
     let (era5_source, gacos_ztd_mm, era5_ztd_mm, epoch_labels) =
         if let Some(staged_paths) = &request.era5_staged_rel_paths {
-            let mut staged_by_epoch: BTreeMap<DateTime<Utc>, f64> = BTreeMap::new();
+            let mut staged_by_epoch: BTreeMap<DateTime<Utc>, StagedEra5Entry> = BTreeMap::new();
             for rel in staged_paths {
                 let entry = read_staged_era5_entry(&root_canon, rel)?;
                 if staged_by_epoch.contains_key(&entry.epoch_utc) {
@@ -1961,13 +2034,13 @@ fn crosscheck_gacos_era5_core(
                         ),
                     ));
                 }
-                staged_by_epoch.insert(entry.epoch_utc, entry.ztd_mm);
+                staged_by_epoch.insert(entry.epoch_utc, entry);
             }
             let mut g_vals = Vec::with_capacity(ordered_epochs.len());
             let mut e_vals = Vec::with_capacity(ordered_epochs.len());
             let mut labels = Vec::with_capacity(ordered_epochs.len());
             for ep in ordered_epochs {
-                let e_ztd = staged_by_epoch.get(&ep).copied().ok_or_else(|| {
+                let entry = staged_by_epoch.get(&ep).ok_or_else(|| {
                     weather_err(
                         "WEATHER_EPOCH_MISMATCH",
                         format!(
@@ -1979,8 +2052,9 @@ fn crosscheck_gacos_era5_core(
                 let g_ztd = gacos_by_epoch.get(&ep).copied().ok_or_else(|| {
                     weather_err("WEATHER_EPOCH_MISMATCH", "missing GACOS epoch entry")
                 })?;
+                provider_ids.insert(entry.provider_id.clone());
                 g_vals.push(g_ztd);
-                e_vals.push(e_ztd);
+                e_vals.push(entry.ztd_mm);
                 labels.push(ep.to_rfc3339());
             }
             ("staged_verified", g_vals, e_vals, labels)
@@ -1991,12 +2065,16 @@ fn crosscheck_gacos_era5_core(
                     "era5_ztd_mm length must match gacos_samples length",
                 ));
             }
+            let mut e_vals = Vec::with_capacity(explicit.len());
+            for &v in explicit {
+                e_vals.push(validate_physical_ztd_mm(v, "caller era5_ztd_mm")?);
+            }
             let g_vals: Vec<f64> = ordered_epochs
                 .iter()
                 .filter_map(|ep| gacos_by_epoch.get(ep).copied())
                 .collect();
             let labels: Vec<String> = ordered_epochs.iter().map(DateTime::to_rfc3339).collect();
-            ("caller_supplied", g_vals, explicit.clone(), labels)
+            ("caller_supplied", g_vals, e_vals, labels)
         } else {
             return Err(weather_err(
                 "WEATHER_INVALID_REQUEST",
@@ -2004,6 +2082,7 @@ fn crosscheck_gacos_era5_core(
             ));
         };
 
+    let attribution = resolve_crosscheck_attribution(&provider_ids);
     let stats = crosscheck_gacos_vs_era5(&gacos_ztd_mm, &era5_ztd_mm).map_err(map_weather_error)?;
     let outlier_set: BTreeSet<usize> = stats.outlier_epoch_indices.iter().copied().collect();
     let mut pairs = Vec::with_capacity(epoch_labels.len());
@@ -2034,7 +2113,7 @@ fn crosscheck_gacos_era5_core(
         stats,
         pairs,
         outlier_epochs,
-        attribution: ARCO_ERA5_ATTRIBUTION.to_owned(),
+        attribution,
     })
 }
 
@@ -2083,12 +2162,7 @@ fn stage_mintpy_era5_core(
         let _ = AoiBbox::from_array(bbox).map_err(map_weather_error)?;
     }
     if let Some(ztd) = request.ztd_mm {
-        if !ztd.is_finite() || ztd < 0.0 {
-            return Err(weather_err(
-                "WEATHER_INVALID_REQUEST",
-                "ztd_mm must be finite and non-negative",
-            ));
-        }
+        validate_physical_ztd_mm(ztd, "ztd_mm")?;
     }
 
     let payload_bytes: Vec<u8> = match request.payload_format {
@@ -2111,23 +2185,24 @@ fn stage_mintpy_era5_core(
             validate_or_insert_json_identity_field(&mut obj, "epoch_utc", &epoch_utc)?;
             validate_or_insert_json_identity_field(&mut obj, "provider_id", provider_id)?;
             validate_or_insert_json_identity_field(&mut obj, "attribution", attribution)?;
-            if let Some(ztd) = request.ztd_mm {
-                if let Some(existing_ztd) = obj.get("ztd_mm") {
-                    let Some(val) = existing_ztd.as_f64() else {
-                        return Err(weather_err(
-                            "WEATHER_INVALID_PAYLOAD",
-                            "staged JSON field 'ztd_mm' must be numeric",
-                        ));
-                    };
+            if let Some(existing_ztd) = obj.get("ztd_mm") {
+                let Some(val) = existing_ztd.as_f64() else {
+                    return Err(weather_err(
+                        "WEATHER_INVALID_PAYLOAD",
+                        "staged JSON field 'ztd_mm' must be numeric",
+                    ));
+                };
+                validate_physical_ztd_mm(val, "staged JSON field 'ztd_mm'")?;
+                if let Some(ztd) = request.ztd_mm {
                     if (val - ztd).abs() > 1e-6 {
                         return Err(weather_err(
                             "WEATHER_INVALID_PAYLOAD",
                             "staged JSON field 'ztd_mm' conflicts with request ztd_mm",
                         ));
                     }
-                } else {
-                    obj.insert("ztd_mm".to_owned(), serde_json::json!(ztd));
                 }
+            } else if let Some(ztd) = request.ztd_mm {
+                obj.insert("ztd_mm".to_owned(), serde_json::json!(ztd));
             }
             serde_json::to_vec_pretty(&serde_json::Value::Object(obj)).map_err(|err| {
                 weather_err(
@@ -2700,7 +2775,7 @@ mod tests {
         assert!(ens_url.contains("/enfo/"));
         assert!(ens_url.contains("-enfo-cf.grib2"));
 
-        // 3. Future forecast epoch computes non-zero step_hours
+        // 3. Future forecast epoch computes non-zero step_hours and rounds minutes/seconds cleanly
         let now = AcquisitionEpoch::parse("2026-12-31T00:00:00Z")
             .expect("now")
             .utc;
@@ -2709,6 +2784,12 @@ mod tests {
             .utc;
         let run = snap_epoch_to_ecmwf_run(future, now, EcmwfModel::Ifs0p25).expect("run");
         assert_eq!(run.step_hours, 36);
+
+        let near_3h = AcquisitionEpoch::parse("2026-12-31T01:59:00Z")
+            .expect("near 3h")
+            .utc;
+        let run_3h = snap_epoch_to_ecmwf_run(near_3h, now, EcmwfModel::Ifs0p25).expect("run 3h");
+        assert_eq!(run_3h.step_hours, 3);
     }
 
     #[test]
@@ -2754,6 +2835,7 @@ mod tests {
             },
             pad_deg: None,
             ecmwf_model: None,
+            arco_era5t_stop_utc: Some("2026-12-20T00:00:00Z".to_owned()),
             surface_reference: Some(SurfaceAtmosphereInput {
                 surface_pressure_hpa: Some(1013.25),
                 tcwv_kg_m2: Some(25.0),
@@ -2804,6 +2886,7 @@ mod tests {
             },
             pad_deg: None,
             ecmwf_model: Some(EcmwfModel::Ifs0p25),
+            arco_era5t_stop_utc: None,
             surface_reference: None,
         };
         let grib_url = format!("{ec_base}/run.grib2");
@@ -3053,5 +3136,77 @@ mod tests {
         let scrubbed = scrub_weather_error(&raw, Some(&key));
         assert!(!scrubbed.contains(&fake_key));
         assert!(scrubbed.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn gacos_short_reads_raw_negative_offset_ztd_range_and_provider_attribution() {
+        // 1. Short-read reader returning 3, 5, 1, 3 bytes carries remainder cleanly across iterations.
+        struct ChunkedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            steps: &'a [usize],
+            step_idx: usize,
+        }
+        impl Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let want = self.steps[self.step_idx % self.steps.len()];
+                self.step_idx += 1;
+                let n = want.min(buf.len()).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let mut raw = Vec::new();
+        for v in [2.40_f32, -1.0_f32, 2.50_f32] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        // Raw negative sentinel (-1.0) MUST be rejected even with z_offset = 3.0!
+        let meta_offset = GacosRscMeta {
+            width: 3,
+            height: 1,
+            x_first: 0.0,
+            y_first: 0.0,
+            x_step: 1.0,
+            y_step: -1.0,
+            z_offset: 3.0,
+            z_scale: 1.0,
+        };
+        assert!(decode_gacos_ztd_mm(-1.0_f32, &meta_offset).is_none());
+
+        let meta_unit = GacosRscMeta {
+            z_offset: 0.0,
+            ..meta_offset
+        };
+        let mut reader = ChunkedReader {
+            data: &raw,
+            pos: 0,
+            steps: &[3, 5, 1, 3],
+            step_idx: 0,
+        };
+        let mean_mm = stream_gacos_mean_ztd_mm(&mut reader, raw.len() as u64, &meta_unit)
+            .expect("short-read mean succeeds");
+        assert!((mean_mm - 2450.0).abs() < 1e-3);
+
+        // 2. ZTD physical range (0.0, 5000.0] enforced consistently on stage & crosscheck.
+        assert!(validate_physical_ztd_mm(0.0, "ztd").is_err());
+        assert!(validate_physical_ztd_mm(-10.0, "ztd").is_err());
+        assert!(validate_physical_ztd_mm(5000.1, "ztd").is_err());
+        assert!(validate_physical_ztd_mm(2400.0, "ztd").is_ok());
+
+        // 3. Staged ECMWF attribution propagates into crosscheck response.
+        let mut providers = BTreeSet::new();
+        providers.insert("ecmwf_open_data".to_owned());
+        assert_eq!(
+            resolve_crosscheck_attribution(&providers),
+            ECMWF_OPEN_DATA_ATTRIBUTION
+        );
+        assert_eq!(
+            resolve_crosscheck_attribution(&BTreeSet::new()),
+            CALLER_SUPPLIED_ATTRIBUTION
+        );
     }
 }
