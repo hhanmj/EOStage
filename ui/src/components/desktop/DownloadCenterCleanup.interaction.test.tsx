@@ -3452,7 +3452,7 @@ test("Sentinel-1 Burst DownloadTaskRow displays clean Sentinel-1 title, SLC-BURS
     assert.equal(view.queryByText("3.xml"), null);
     assert.ok((view.getByTestId("task-summary-line").textContent || "").includes("0/1 景"));
 
-    fireEvent.click(view.getByRole("button", { name: `暂停 ${canonicalId}` }));
+    fireEvent.click(view.getByRole("button", { name: `暂停此分景：${canonicalId}` }));
     await waitFor(() => {
       assert.equal(invokedActions.length, 2);
     });

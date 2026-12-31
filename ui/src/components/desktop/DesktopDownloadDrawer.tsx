@@ -93,7 +93,7 @@ import {
   resolveTaskDetailProviderLabel,
 } from "./taskDetailLogic.ts";
 import { formatBytes, truncateMiddle } from "@/shell/api/rowProjection";
-import { formatReadableSceneId } from "@/shell/api/sceneProgress";
+import { formatReadableSceneId, taskPageToSceneItems } from "@/shell/api/sceneProgress";
 import { failureReasonLine, taskCardSizeLine, pauseReasonLine } from "@/shell/api/taskCardLogic";
 import { explainActionError } from "@/shell/api/errorExplanations";
 import { resolveAccountActionFromError } from "@/shell/api/opticalCreateError";
@@ -139,6 +139,8 @@ import { orbitItemAction } from "@/shell/api/orbitItemAction";
 import type { OrbitRowAction } from "@/shell/api/orbitChildRows";
 import { DownloadFilterBar, taskDataTypeKey } from "./DownloadFilterBar.tsx";
 import {
+  computePartialPausedBadge,
+  isSentinel1BurstTask,
   nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
@@ -1917,6 +1919,9 @@ export function TaskCard({
 
   const outputDir = taskOutputDir(task);
   const actions = getAvailableTaskActions(task.status, outputDir !== null);
+  const partialPausedBadge = isGacosWebformTask(task)
+    ? null
+    : computePartialPausedBadge(task);
 
   return (
     <div className="eo-settings-card transition-colors duration-fast ease-sp">
@@ -1965,11 +1970,30 @@ export function TaskCard({
           </div>
 
           {/* 状态徽章：彩色只表示状态 */}
-          <StatusBadge
-            status={task.status}
-            category={task.category}
-            converting={isDemTaskConvertingPhase(task)}
-          />
+          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+            <StatusBadge
+              status={task.status}
+              category={task.category}
+              converting={isDemTaskConvertingPhase(task)}
+            />
+            {partialPausedBadge && (
+              <span
+                data-testid="partial-paused-badge"
+                data-unit={partialPausedBadge.unit}
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-sp-warning-text/25 bg-sp-warning-bg/70 px-2 text-xs font-semibold text-sp-warning-text whitespace-nowrap shrink-0 tabular-nums"
+              >
+                <Pause aria-hidden="true" className="h-3 w-3 shrink-0" />
+                <span>
+                  {t(
+                    partialPausedBadge.unit === "files"
+                      ? "downloads.row.partialPausedFiles"
+                      : "downloads.row.partialPausedScenes",
+                    { count: partialPausedBadge.count },
+                  )}
+                </span>
+              </span>
+            )}
+          </div>
         </div>
 
         {/* 进度条：只有真实总量已知时才显示确定进度条；否则用不定进度 */}
@@ -2248,6 +2272,7 @@ export function TaskCard({
               onClick={() => void runAction(onPause)}
               className="eo-settings-btn-secondary h-7 px-3"
               aria-label={t("downloads.task.pauseTask")}
+              title={t("downloads.task.pauseTask")}
             >
               <Pause className="h-3.5 w-3.5" />
               {t("downloads.task.pause")}
@@ -2260,6 +2285,7 @@ export function TaskCard({
               onClick={() => void runAction(onResume)}
               className="eo-settings-btn-primary h-7 px-3"
               aria-label={t("downloads.task.resumeTask")}
+              title={t("downloads.task.resumeTask")}
             >
               <Play className="h-3.5 w-3.5" />
               {t("downloads.task.resume")}
@@ -2787,6 +2813,16 @@ export function TaskDetailView({
   const pageItems = effectiveTaskPage?.items ?? [];
   const totalItemCount = effectiveTaskPage?.total_count ?? task.items_count ?? task.scene_items?.length ?? task.scene_ids?.length ?? pageItems.length;
   const isPageTruncated = Boolean(effectiveTaskPage && effectiveTaskPage.total_count > pageItems.length);
+  const partialPausedBadge = useMemo(() => {
+    if (isGacos) return null;
+    const mappedSceneItems = effectiveTaskPage ? taskPageToSceneItems(effectiveTaskPage) : null;
+    const isDetailBurst = isSentinel1BurstTask(task, mappedSceneItems ?? task.scene_items ?? undefined);
+    const loadedItems = isDetailBurst && mappedSceneItems ? mappedSceneItems : pageItems;
+    return computePartialPausedBadge(task, loadedItems, {
+      isPageTruncated,
+      isBurstTask: isDetailBurst,
+    });
+  }, [isGacos, effectiveTaskPage, task, pageItems, isPageTruncated]);
   const activeDetailErrorMessage =
     (isCurrentPageError && pageRefreshError?.message) ||
     (isCurrentGacosError && gacosRefreshError?.message) ||
@@ -3357,11 +3393,30 @@ export function TaskDetailView({
             />
           )
         ) : (
-          <StatusBadge
-            status={task.status}
-            category={task.category}
-            converting={isDemTaskConvertingPhase(task)}
-          />
+          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+            <StatusBadge
+              status={task.status}
+              category={task.category}
+              converting={isDemTaskConvertingPhase(task)}
+            />
+            {partialPausedBadge && (
+              <span
+                data-testid="partial-paused-badge"
+                data-unit={partialPausedBadge.unit}
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-sp-warning-text/25 bg-sp-warning-bg/70 px-2 text-xs font-semibold text-sp-warning-text whitespace-nowrap shrink-0 tabular-nums"
+              >
+                <Pause aria-hidden="true" className="h-3 w-3 shrink-0" />
+                <span>
+                  {t(
+                    partialPausedBadge.unit === "files"
+                      ? "downloads.row.partialPausedFiles"
+                      : "downloads.row.partialPausedScenes",
+                    { count: partialPausedBadge.count },
+                  )}
+                </span>
+              </span>
+            )}
+          </div>
         )}
       </div>
 
@@ -3853,6 +3908,7 @@ export function TaskDetailView({
                   onClick={handleResumeClick}
                   className="flex h-sp-control items-center gap-2 rounded-sp-sm px-3 text-[13px] font-semibold text-sp-accent-strong border border-sp-line hover:bg-sp-hover transition-colors duration-fast ease-sp cursor-pointer"
                   aria-label={t("downloads.task.resumeTask")}
+                  title={t("downloads.task.resumeTask")}
                 >
                   <Play className="h-3.5 w-3.5" />
                   <span>{t("downloads.task.resume")}</span>
