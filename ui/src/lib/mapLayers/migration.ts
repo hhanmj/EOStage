@@ -42,6 +42,7 @@ import {
   createDefaultSwipeState,
   dehydrateStoreSnapshot,
   hydrateStoreFromPersisted,
+  isEphemeralUnifiedLayer,
   normalizeUnifiedWorkspaceId,
   type StorageAdapter,
 } from "./unifiedPersistence.ts";
@@ -411,12 +412,28 @@ export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOri
     (typeof legacy.tileUrlTemplate === "string" ? legacy.tileUrlTemplate : undefined) ??
     (typeof src.tileUrlTemplate === "string" ? src.tileUrlTemplate : undefined);
   const geeLayerId = typeof src.geeLayerId === "string" ? src.geeLayerId : undefined;
-  // Strictly genuine Earth Engine tile URL or asset path — legacy borrow-shell tags
-  // (`kind: "gee_raster"`, `origin: "gee"`, or `source.geeLayerId`) appear on non-GEE
-  // `geo_compute` records and must NOT override step 4.
   const hasExplicitGeeTileOrAsset =
     (typeof tileUrl === "string" && /earthengine\.googleapis\.com/i.test(tileUrl)) ||
+    (typeof datasetId === "string" && datasetId.trim().toLowerCase() === "gee_catalog") ||
     (typeof datasetId === "string" && GEE_ASSET_PATH_PREFIX_RE.test(datasetId.trim()));
+  const metaRunner = typeof meta.runner === "string" ? meta.runner.toLowerCase() : undefined;
+  const metaCloud = typeof meta.cloud === "string" ? meta.cloud.toLowerCase() : undefined;
+  const isGeeCodeRunner =
+    (bareId.startsWith("code-runner:") &&
+      (hasExplicitGeeTileOrAsset ||
+        origin === "gee" ||
+        origin === "gee_cloud" ||
+        sourceKind === "gee_cloud" ||
+        kind === "gee_raster" ||
+        kind === "gee_vector" ||
+        metaRunner === "gee" ||
+        metaCloud === "gee" ||
+        (typeof operation === "string" && /\b(?:gee|earth[_\s-]?engine|ee)\b/i.test(operation)))) ||
+    (typeof operation === "string" && /^(?:gee[_-]|python_script_gee)/i.test(operation.trim()));
+  const hasWeakGenericGeeTagOnly =
+    !hasExplicitGeeTileOrAsset &&
+    !isGeeCodeRunner &&
+    !bareId.startsWith("gee-cloud:");
 
   // 1. Explicit AOI
   if (kind === "aoi" || origin === "aoi" || origin === "aoi_boundary" || bareId === "aoi") {
@@ -452,9 +469,10 @@ export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOri
   }
 
   // 4. GeoCompute / GeoVector / CodeRunner (must precede generic localPath check!)
-  // Genuine GEE Code Runner outputs carrying an Earth Engine tile URL/asset stay `gee_cloud`.
+  // Genuine GEE Code Runner outputs carrying explicit GEE provenance or EE tile URLs stay `gee_cloud`.
   if (
     !hasExplicitGeeTileOrAsset &&
+    !isGeeCodeRunner &&
     (sourceKind === "geo_compute" ||
       origin === "geo_compute" ||
       datasetId === "geo_compute" ||
@@ -506,7 +524,8 @@ export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOri
     return "search_footprint";
   }
 
-  // 7. Explicit local file markers (GeoTIFF, SHP, KML, KMZ, GeoJSON, GPKG, PMTiles, Workbench)
+  // 7. Explicit local file markers OR sparse legacy local borrow-shell records
+  // carrying `filePath` with only weak generic `gee`/`gee_raster` tags and no EE URL/asset.
   if (
     sourceKind === "local_file" ||
     sourceKind === "local_raster" ||
@@ -518,14 +537,15 @@ export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOri
     origin === "local_file" ||
     origin === "workbench" ||
     bareId.startsWith("local-gis:") ||
-    bareId.startsWith("local:")
+    bareId.startsWith("local:") ||
+    (Boolean(filePath) && hasWeakGenericGeeTagOnly)
   ) {
     return "local_file";
   }
 
-  // 8. Genuine Google Earth Engine cloud assets / tiles (evaluated before bare filePath fallback
-  // so GEE Code Runner records carrying a script path/filePath stay gee_cloud).
+  // 8. Genuine Google Earth Engine cloud assets / tiles / GEE Code Runner records.
   if (
+    isGeeCodeRunner ||
     isGenuineGeeAssetOrTile(
       bareId,
       origin,
@@ -1424,32 +1444,62 @@ export function migrateLegacyStorage(
       }
 
       for (const [wsId, incomingWs] of Object.entries(bucketWorkspaces)) {
+        // Filter reserved/ephemeral WorkbenchMap layers out of migrated legacy snapshots.
+        const filteredIncomingOrder = incomingWs.orderedLayerIds.filter((id) => {
+          const layer = incomingWs.layersById[id];
+          return Boolean(layer && !isEphemeralUnifiedLayer(layer));
+        });
+        const filteredIncomingById: Record<string, UnifiedMapLayer> = {};
+        for (const id of filteredIncomingOrder) {
+          filteredIncomingById[id] = incomingWs.layersById[id];
+        }
+        const cleanedIncoming: UnifiedWorkspaceSnapshot = {
+          ...incomingWs,
+          orderedLayerIds: filteredIncomingOrder,
+          layersById: filteredIncomingById,
+        };
+
         const existingWs = mergedWorkspaces[wsId];
         if (!existingWs) {
-          mergedWorkspaces[wsId] = incomingWs;
+          mergedWorkspaces[wsId] = cleanedIncoming;
           continue;
         }
-        // Merge & deduplicate by bare ID with earlier legacy key taking priority.
+        // Merge & deduplicate by bare ID using richness/pinned precedence so a richer
+        // or pinned record in a later bucket upgrades a sparse stub from an earlier bucket.
         const nextLayersById: Record<string, UnifiedMapLayer> = { ...existingWs.layersById };
         const nextOrder = [...existingWs.orderedLayerIds];
         const seenIds = new Set(nextOrder);
-        for (const id of incomingWs.orderedLayerIds) {
-          const incomingLayer = incomingWs.layersById[id];
-          if (!incomingLayer || seenIds.has(id)) continue;
-          seenIds.add(id);
-          nextLayersById[id] = incomingLayer;
-          nextOrder.push(id);
+        for (const id of cleanedIncoming.orderedLayerIds) {
+          const incomingLayer = cleanedIncoming.layersById[id];
+          if (!incomingLayer) continue;
+          const existingLayer = nextLayersById[id];
+          if (!existingLayer) {
+            seenIds.add(id);
+            nextLayersById[id] = incomingLayer;
+            nextOrder.push(id);
+          } else if (scoreLayerRichness(incomingLayer) > scoreLayerRichness(existingLayer)) {
+            nextLayersById[id] = {
+              ...existingLayer,
+              ...incomingLayer,
+              pinned: existingLayer.pinned || incomingLayer.pinned,
+            };
+          } else if (incomingLayer.pinned && !existingLayer.pinned) {
+            nextLayersById[id] = {
+              ...existingLayer,
+              pinned: true,
+            };
+          }
         }
         const sortedOrder = sortOrderedLayerIdsByStrata(nextOrder, nextLayersById);
         const swipe =
           existingWs.swipe.active
             ? existingWs.swipe
-            : incomingWs.swipe.active &&
-                incomingWs.swipe.leftLayerId &&
-                incomingWs.swipe.rightLayerId &&
-                nextLayersById[incomingWs.swipe.leftLayerId]?.swipeEligible &&
-                nextLayersById[incomingWs.swipe.rightLayerId]?.swipeEligible
-              ? incomingWs.swipe
+            : cleanedIncoming.swipe.active &&
+                cleanedIncoming.swipe.leftLayerId &&
+                cleanedIncoming.swipe.rightLayerId &&
+                nextLayersById[cleanedIncoming.swipe.leftLayerId]?.swipeEligible &&
+                nextLayersById[cleanedIncoming.swipe.rightLayerId]?.swipeEligible
+              ? cleanedIncoming.swipe
               : existingWs.swipe;
         mergedWorkspaces[wsId] = {
           ...existingWs,

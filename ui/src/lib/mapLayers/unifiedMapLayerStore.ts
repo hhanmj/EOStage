@@ -1182,18 +1182,24 @@ export function createUnifiedMapLayerStore(
       }
       const target = state.workspaces[toKey] ?? createEmptyWorkspaceSnapshot(toKey);
       const mergedLayersById: Record<string, UnifiedMapLayer> = { ...target.layersById };
+      const promotedIds: string[] = [];
       for (const id of source.orderedLayerIds) {
         const layer = source.layersById[id];
-        if (!layer) continue;
+        if (!layer || isEphemeralUnifiedLayer(layer)) continue;
         mergedLayersById[id] = {
           ...layer,
           workspaceId: toKey,
         };
+        promotedIds.push(id);
       }
+      if (promotedIds.length === 0 && !source.swipe.active && !source.viewportCommand) {
+        return false;
+      }
+      const promotedSet = new Set(promotedIds);
       const mergedOrder = sortOrderedLayerIdsByStrata(
         [
-          ...source.orderedLayerIds,
-          ...target.orderedLayerIds.filter((id) => !source.layersById[id]),
+          ...promotedIds,
+          ...target.orderedLayerIds.filter((id) => !promotedSet.has(id)),
         ],
         mergedLayersById,
       );

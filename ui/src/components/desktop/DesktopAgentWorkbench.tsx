@@ -69,6 +69,7 @@ import {
 import {
   unifiedMapLayerStore,
 } from "@/lib/mapLayers/unifiedMapLayerStore";
+import { isEphemeralUnifiedLayer } from "@/lib/mapLayers/unifiedPersistence";
 import { useUnifiedMapLayerWorkspace } from "@/lib/mapLayers/useUnifiedMapLayerStore";
 import type { MapWorkspaceId } from "@/lib/mapLayers/unifiedTypes";
 import type { InlineCodeRunnerScriptOverride } from "./artifacts/ArtifactFilesPanel";
@@ -3017,16 +3018,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
     ? `agent:${activeSessionId}`
     : "agent:draft";
   const agentUnifiedWorkspace = useUnifiedMapLayerWorkspace(agentMapWorkspaceId);
-  const agentAnalyticalLayerCount = agentUnifiedWorkspace.orderedLayerIds.filter((id) => {
-    const origin = agentUnifiedWorkspace.layersById[id]?.origin;
+  const isAnalyticalUserLayer = useCallback((layer: (typeof agentUnifiedWorkspace.layersById)[string] | undefined) => {
+    if (!layer || isEphemeralUnifiedLayer(layer)) return false;
     return (
-      origin === "local_file" ||
-      origin === "geo_compute" ||
-      origin === "open_science" ||
-      origin === "insar_product" ||
-      origin === "gee_cloud"
+      layer.origin === "local_file" ||
+      layer.origin === "geo_compute" ||
+      layer.origin === "open_science" ||
+      layer.origin === "insar_product" ||
+      layer.origin === "gee_cloud"
     );
-  }).length;
+  }, []);
+  const agentAnalyticalLayerCount = agentUnifiedWorkspace.orderedLayerIds.filter((id) =>
+    isAnalyticalUserLayer(agentUnifiedWorkspace.layersById[id]),
+  ).length;
   const hasAgentAnalyticalLayers = agentAnalyticalLayerCount > 0;
 
   const fitScenesOrAoiBounds = useCallback(
@@ -3052,7 +3056,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
       const ws = unifiedMapLayerStore.getWorkspaceSnapshot(agentMapWorkspaceId);
       const topLayerBbox = ws.orderedLayerIds
-        .map((id) => ws.layersById[id]?.bbox)
+        .map((id) => ws.layersById[id])
+        .filter((layer) => isAnalyticalUserLayer(layer))
+        .map((layer) => layer?.bbox)
         .find((b) => Array.isArray(b) && b.length === 4 && b.every(Number.isFinite));
       if (topLayerBbox) {
         triggerFocusBounds({
@@ -3068,7 +3074,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         triggerFocusBounds(workbenchAoi);
       }
     },
-    [agentMapWorkspaceId, triggerFocusBounds, workbenchAoi]
+    [agentMapWorkspaceId, isAnalyticalUserLayer, triggerFocusBounds, workbenchAoi]
   );
 
   const handleSelectDatasetFilter = useCallback(

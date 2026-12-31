@@ -229,6 +229,34 @@ export function getDefaultBrowserStorage(): StorageAdapter | null {
   return null;
 }
 
+export const RESERVED_EPHEMERAL_LAYER_IDS: ReadonlySet<string> = new Set([
+  "aoi:active",
+  "workbench:scene-footprints",
+  "geodata:active",
+  "local:pmtiles",
+  "xyz:tile-coverage-extent",
+]);
+
+const RESERVED_EPHEMERAL_PREFIXES: readonly string[] = [
+  "multisource-overlay:",
+  "agent:",
+  "transient:",
+  "system:",
+];
+
+/**
+ * Returns true when a layer ID belongs to WorkbenchMap's reserved derived,
+ * transient, or system overlay namespaces (even on legacy snapshots lacking
+ * `metadata.derivedByWorkbenchMap`).
+ */
+export function isReservedEphemeralLayerId(rawId: string): boolean {
+  const id = stripLegacyPrefix(rawId.trim());
+  return (
+    RESERVED_EPHEMERAL_LAYER_IDS.has(id) ||
+    RESERVED_EPHEMERAL_PREFIXES.some((prefix) => id.startsWith(prefix))
+  );
+}
+
 /**
  * Returns true when a layer is runtime-derived, transient, or system chrome
  * managed by `WorkbenchMap` and must never be persisted to storage or copied
@@ -241,8 +269,7 @@ export function isEphemeralUnifiedLayer(layer: {
   return (
     layer.metadata?.derivedByWorkbenchMap === true ||
     layer.metadata?.ephemeral === true ||
-    layer.id.startsWith("transient:") ||
-    layer.id.startsWith("system:")
+    isReservedEphemeralLayerId(layer.id)
   );
 }
 

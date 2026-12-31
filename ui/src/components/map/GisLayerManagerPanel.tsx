@@ -99,6 +99,7 @@ export interface GisLayerManagerPanelProps {
   onToggleAgentLayer?: (agentLayerId: string) => void;
   onRemoveAgentLayer?: (agentLayerId: string) => void;
   onToggleGeodataVisible?: (visible: boolean) => void;
+  onTogglePlaceLabels?: (visible: boolean) => void;
   onClearGeodataOverlay?: () => void;
   onClearLocalPmTiles?: () => void;
   onRemovePinnedPreview?: (sceneId: string) => void;
@@ -663,6 +664,9 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       }
       if (layer.id === "geodata:active") {
         props.onToggleGeodataVisible?.(next);
+      }
+      if (layer.id === "system:place-labels") {
+        props.onTogglePlaceLabels?.(next);
       }
     },
     [props],

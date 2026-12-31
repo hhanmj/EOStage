@@ -629,4 +629,42 @@ describe("unifiedMapLayerStore — SSOT Engine, Workspace Isolation & Lifecycle"
     const manual = store.getWorkspaceSnapshot("manual");
     assert.deepEqual(manual.orderedLayerIds, ["user-gee"]);
   });
+
+  it("R2b P1-2: migrateWorkspace strips unflagged reserved ephemeral IDs during agent:draft promotion", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    const reserved = [
+      "aoi:active",
+      "workbench:scene-footprints",
+      "geodata:active",
+      "local:pmtiles",
+      "xyz:tile-coverage-extent",
+      "multisource-overlay:b1",
+      "agent:a1",
+      "transient:ghost",
+      "system:terrain",
+    ];
+    for (const id of reserved) {
+      store.upsertLayer("agent:draft", {
+        id,
+        origin: "local_file",
+        renderKind: "cog_image",
+        title: id,
+        payload: { renderKind: "cog_image", bounds: [0, 0, 1, 1] },
+      });
+    }
+    store.upsertLayer("agent:draft", {
+      id: "durable-user-raster",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "Durable NDVI",
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "https://example.com/{z}/{x}/{y}.png" },
+    });
+
+    assert.equal(store.migrateWorkspace("agent:draft", "agent:sess-42"), true);
+    assert.deepEqual(
+      store.getWorkspaceSnapshot("agent:sess-42").orderedLayerIds,
+      ["durable-user-raster"],
+    );
+    assert.deepEqual(store.getWorkspaceSnapshot("agent:draft").orderedLayerIds, []);
+  });
 });
