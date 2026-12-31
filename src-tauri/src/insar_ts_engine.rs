@@ -156,6 +156,7 @@ pub enum AliasingRisk {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryPointRequest {
     pub mintpy_rel_dir: String,
     #[serde(default)]
@@ -174,8 +175,6 @@ pub struct QueryPointRequest {
     pub compare_ref_lat: Option<f64>,
     #[serde(default)]
     pub compare_ref_lon: Option<f64>,
-    #[serde(default)]
-    pub conda_env_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +212,7 @@ pub struct QueryPointResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryProfileRequest {
     pub mintpy_rel_dir: String,
     pub start_lat: f64,
@@ -225,8 +225,6 @@ pub struct QueryProfileRequest {
     pub swath_width_m: Option<f64>,
     #[serde(default)]
     pub epoch_date: Option<String>,
-    #[serde(default)]
-    pub conda_env_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +252,8 @@ pub struct QueryProfileResponse {
     pub los_sign: String,
     pub epoch_date: Option<String>,
     pub swath_width_m: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_swath_width_m: Option<f64>,
     pub total_distance_km: f64,
     pub wavelength_m: Option<f64>,
     pub orbit_direction: Option<String>,
@@ -265,10 +265,9 @@ pub struct QueryProfileResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceSummaryRequest {
     pub mintpy_rel_dir: String,
-    #[serde(default)]
-    pub conda_env_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -286,6 +285,8 @@ pub struct GridMetadata {
     pub n_rows: i64,
     pub n_cols: i64,
     pub crs_epsg: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs_utm_zone: Option<String>,
     pub x_first: Option<f64>,
     pub y_first: Option<f64>,
     pub x_step: Option<f64>,
@@ -301,6 +302,8 @@ pub struct SensorMetadata {
     pub track_number: Option<String>,
     pub look_direction: Option<String>,
     pub los_sign: String,
+    #[serde(default, skip_serializing)]
+    pub los_sign_explicit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,6 +355,8 @@ pub struct CompanionGridEntry {
     pub n_rows: i64,
     pub n_cols: i64,
     pub crs_epsg: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs_utm_zone: Option<String>,
     pub x_first: Option<f64>,
     pub y_first: Option<f64>,
     pub x_step: Option<f64>,
@@ -371,20 +376,20 @@ pub struct WorkspaceSummaryResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditInvariantsRequest {
     pub mintpy_rel_dir: String,
     #[serde(default)]
     pub compare_mintpy_rel_dir: Option<String>,
     #[serde(default)]
     pub max_adjacent_gradient_mm_per_px: Option<f64>,
-    #[serde(default)]
-    pub conda_env_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditStatus {
     Pass,
+    Info,
     Warn,
     Fail,
 }
@@ -407,6 +412,7 @@ pub struct InvariantCheckResult {
 pub struct AuditInvariantsResponse {
     pub overall_status: AuditStatus,
     pub pass_count: usize,
+    pub info_count: usize,
     pub warn_count: usize,
     pub fail_count: usize,
     pub checks: Vec<InvariantCheckResult>,
@@ -424,7 +430,6 @@ pub struct ValidatedPointQuery {
     pub step_date: Option<String>,
     pub compare_ref_lat: Option<f64>,
     pub compare_ref_lon: Option<f64>,
-    pub conda_env_path: Option<String>,
 }
 
 /// Validated spatial profile query passed to a `TimeSeriesBackend`.
@@ -437,7 +442,6 @@ pub struct ValidatedProfileQuery {
     pub n_samples: usize,
     pub swath_width_m: f64,
     pub epoch_date: Option<String>,
-    pub conda_env_path: Option<String>,
 }
 
 /// Raw meter-unit point payload produced by any backend before shared Rust post-processing.
@@ -449,6 +453,7 @@ pub struct RawPointPayload {
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub los_sign: Option<String>,
+    pub los_sign_explicit: bool,
     pub wavelength_m: Option<f64>,
     pub orbit_direction: Option<String>,
     pub reference_date: Option<String>,
@@ -457,6 +462,8 @@ pub struct RawPointPayload {
     pub reference_lat: Option<f64>,
     pub reference_lon: Option<f64>,
     pub ref_ts_value_m: Option<f64>,
+    pub ref_temporal_coherence: Option<f64>,
+    pub ref_dem_height_m: Option<f64>,
     pub compare_reference_applied: bool,
     pub velocity_m_yr: Option<f64>,
     pub velocity_std_m_yr: Option<f64>,
@@ -490,7 +497,10 @@ pub struct RawProfileSample {
 pub struct RawProfilePayload {
     pub status: QueryStatus,
     pub los_sign: Option<String>,
+    pub los_sign_explicit: bool,
     pub epoch_date: Option<String>,
+    pub effective_swath_width_m: Option<f64>,
+    pub max_segment_gradient_mm_per_px: Option<f64>,
     pub wavelength_m: Option<f64>,
     pub orbit_direction: Option<String>,
     pub samples: Vec<RawProfileSample>,
@@ -531,11 +541,7 @@ pub trait TimeSeriesBackend: Send + Sync {
         req: &ValidatedProfileQuery,
     ) -> Result<RawProfilePayload, TsEngineError>;
 
-    fn fetch_summary(
-        &self,
-        mintpy_dir: &Path,
-        conda_env_path: Option<&str>,
-    ) -> Result<RawWorkspaceSummary, TsEngineError>;
+    fn fetch_summary(&self, mintpy_dir: &Path) -> Result<RawWorkspaceSummary, TsEngineError>;
 }
 
 /// Default Backend A: isolated Python MintPy worker using `ProcessTreeController`
@@ -543,6 +549,7 @@ pub trait TimeSeriesBackend: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct PythonWorkerTimeSeriesBackend {
     app_data_dir: PathBuf,
+    trusted_conda_env: Option<String>,
     timeout: Duration,
     stdout_cap_bytes: usize,
 }
@@ -551,26 +558,52 @@ impl PythonWorkerTimeSeriesBackend {
     pub fn new(app_data_dir: PathBuf) -> Self {
         Self {
             app_data_dir,
+            trusted_conda_env: None,
             timeout: Duration::from_secs(WORKER_TIMEOUT_SECS),
             stdout_cap_bytes: WORKER_STDOUT_CAP_BYTES,
         }
     }
 
-    fn resolve_python(
-        &self,
-        explicit_env: Option<&str>,
-    ) -> Result<(PathBuf, PathBuf), TsEngineError> {
-        if let Some(raw) = explicit_env.map(str::trim).filter(|s| !s.is_empty()) {
-            return resolve_conda_env_python(Path::new(raw)).map_err(|e| {
+    /// Constructs a backend with an explicit Conda environment override strictly
+    /// validated against host-discovered Conda environments. Never reachable from MCP.
+    pub fn with_trusted_conda_env(app_data_dir: PathBuf, explicit_env: Option<String>) -> Self {
+        Self {
+            app_data_dir,
+            trusted_conda_env: explicit_env.and_then(|s| {
+                let t = s.trim().to_owned();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
+            }),
+            timeout: Duration::from_secs(WORKER_TIMEOUT_SECS),
+            stdout_cap_bytes: WORKER_STDOUT_CAP_BYTES,
+        }
+    }
+
+    fn resolve_python(&self) -> Result<(PathBuf, PathBuf), TsEngineError> {
+        let prefs = load_external_gis_prefs(&self.app_data_dir).map_err(|_| {
+            TsEngineError::new("MINTPY_PREFS_ERR", "failed to load runtime settings")
+        })?;
+        let envs = discover_conda_environments(&prefs, &self.app_data_dir, false);
+        if let Some(raw) = self.trusted_conda_env.as_deref() {
+            let matched = envs
+                .iter()
+                .find(|e| e.id == raw || e.name == raw || e.env_prefix == raw)
+                .ok_or_else(|| {
+                    TsEngineError::new(
+                        "MINTPY_ENV_INVALID",
+                        "requested Python/Conda environment is not in host-discovered trusted environments",
+                    )
+                })?;
+            return resolve_conda_env_python(Path::new(&matched.env_prefix)).map_err(|_| {
                 TsEngineError::new(
                     "MINTPY_ENV_INVALID",
-                    format!("configured Python/Conda environment is unavailable ({raw}): {e}"),
+                    "configured Python/Conda environment is unavailable",
                 )
             });
         }
-        let prefs = load_external_gis_prefs(&self.app_data_dir)
-            .map_err(|e| TsEngineError::new("MINTPY_PREFS_ERR", e))?;
-        let envs = discover_conda_environments(&prefs, &self.app_data_dir, false);
         if let Some(preferred) = prefs.preferred_conda_env.as_deref() {
             if let Some(found) = envs
                 .iter()
@@ -608,15 +641,14 @@ impl PythonWorkerTimeSeriesBackend {
         ))
     }
 
-    fn run_mode(
-        &self,
-        mode: &str,
-        cfg: &Value,
-        explicit_env: Option<&str>,
-    ) -> Result<Value, TsEngineError> {
-        let (env_prefix, python_path) = self.resolve_python(explicit_env)?;
-        let worker_py = materialize_worker_script(&self.app_data_dir)
-            .map_err(|e| TsEngineError::new("TS_WORKER_MATERIALIZE_FAILED", e.to_string()))?;
+    fn run_mode(&self, mode: &str, cfg: &Value) -> Result<Value, TsEngineError> {
+        let (env_prefix, python_path) = self.resolve_python()?;
+        let worker_py = materialize_worker_script(&self.app_data_dir).map_err(|_| {
+            TsEngineError::new(
+                "TS_WORKER_MATERIALIZE_FAILED",
+                "failed to prepare isolated time-series worker script",
+            )
+        })?;
 
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -627,8 +659,12 @@ impl PythonWorkerTimeSeriesBackend {
             .join(WORKER_CACHE_DIR)
             .join("jobs")
             .join(format!("cfg_ts_{mode}_{}.{nanos}.json", std::process::id()));
-        write_atomic_json(&cfg_path, cfg)
-            .map_err(|e| TsEngineError::new("TS_WORKER_CONFIG_FAILED", e.to_string()))?;
+        write_atomic_json(&cfg_path, cfg).map_err(|_| {
+            TsEngineError::new(
+                "TS_WORKER_CONFIG_FAILED",
+                "failed to persist isolated time-series worker configuration",
+            )
+        })?;
 
         let mut cmd = Command::new(&python_path);
         configure_isolated_conda_command(
@@ -648,8 +684,12 @@ impl PythonWorkerTimeSeriesBackend {
         let outcome_res = run_command_in_process_tree(&mut cmd, &controller, self.timeout, None);
         let _ = fs::remove_file(&cfg_path);
 
-        let outcome = outcome_res
-            .map_err(|e| TsEngineError::new("TS_WORKER_SPAWN_FAILED", redact_sensitive_text(&e)))?;
+        let outcome = outcome_res.map_err(|_| {
+            TsEngineError::new(
+                "TS_WORKER_SPAWN_FAILED",
+                "failed to start isolated read-only time-series worker process",
+            )
+        })?;
         if outcome.timed_out {
             return Err(TsEngineError::new(
                 "TS_WORKER_TIMEOUT",
@@ -730,7 +770,7 @@ impl TimeSeriesBackend for PythonWorkerTimeSeriesBackend {
             "fit_model": req.fit_model.as_str(),
             "compare_reference_lalo": compare_ref_lalo,
         });
-        let val = self.run_mode("query_pixel", &cfg, req.conda_env_path.as_deref())?;
+        let val = self.run_mode("query_pixel", &cfg)?;
         parse_raw_point_from_worker_json(&val)
     }
 
@@ -749,19 +789,15 @@ impl TimeSeriesBackend for PythonWorkerTimeSeriesBackend {
             "swath_width_m": req.swath_width_m,
             "epoch_date": req.epoch_date,
         });
-        let val = self.run_mode("query_profile", &cfg, req.conda_env_path.as_deref())?;
+        let val = self.run_mode("query_profile", &cfg)?;
         parse_raw_profile_from_worker_json(&val)
     }
 
-    fn fetch_summary(
-        &self,
-        mintpy_dir: &Path,
-        conda_env_path: Option<&str>,
-    ) -> Result<RawWorkspaceSummary, TsEngineError> {
+    fn fetch_summary(&self, mintpy_dir: &Path) -> Result<RawWorkspaceSummary, TsEngineError> {
         let cfg = json!({
             "mintpy_dir": mintpy_dir.to_string_lossy(),
         });
-        let val = self.run_mode("ts_summary", &cfg, conda_env_path)?;
+        let val = self.run_mode("ts_summary", &cfg)?;
         parse_raw_summary_from_worker_json(&val)
     }
 }
@@ -836,6 +872,10 @@ fn parse_raw_point_from_worker_json(val: &Value) -> Result<RawPointPayload, TsEn
         lat: opt_f64(val, "lat"),
         lon: opt_f64(val, "lon"),
         los_sign: opt_str(val, "los_sign"),
+        los_sign_explicit: val
+            .get("los_sign_explicit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         wavelength_m: opt_f64(val, "wavelength_m"),
         orbit_direction: opt_str(val, "orbit_direction"),
         reference_date: opt_str(val, "reference_date"),
@@ -844,6 +884,8 @@ fn parse_raw_point_from_worker_json(val: &Value) -> Result<RawPointPayload, TsEn
         reference_lat: opt_f64(val, "reference_lat"),
         reference_lon: opt_f64(val, "reference_lon"),
         ref_ts_value_m: opt_f64(val, "ref_ts_value_m"),
+        ref_temporal_coherence: opt_f64(val, "ref_temporal_coherence"),
+        ref_dem_height_m: opt_f64(val, "ref_dem_height_m"),
         compare_reference_applied: val
             .get("compare_reference_applied")
             .and_then(Value::as_bool)
@@ -905,7 +947,14 @@ fn parse_raw_profile_from_worker_json(val: &Value) -> Result<RawProfilePayload, 
     Ok(RawProfilePayload {
         status,
         los_sign: opt_str(val, "los_sign"),
+        los_sign_explicit: val
+            .get("los_sign_explicit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         epoch_date: opt_str(val, "epoch_date"),
+        effective_swath_width_m: opt_f64(val, "effective_swath_width_m"),
+        max_segment_gradient_mm_per_px: opt_f64(val, "max_segment_gradient_mm_per_px")
+            .or_else(|| opt_f64(val, "max_segment_gradient_m_per_px").map(|v| v * 1000.0)),
         wavelength_m: opt_f64(val, "wavelength_m"),
         orbit_direction: opt_str(val, "orbit_direction"),
         samples,
@@ -949,6 +998,7 @@ fn parse_raw_summary_from_worker_json(val: &Value) -> Result<RawWorkspaceSummary
                         n_rows: opt_i64(item, "n_rows")?,
                         n_cols: opt_i64(item, "n_cols")?,
                         crs_epsg: opt_i64(item, "crs_epsg"),
+                        crs_utm_zone: opt_str(item, "crs_utm_zone"),
                         x_first: opt_f64(item, "x_first"),
                         y_first: opt_f64(item, "y_first"),
                         x_step: opt_f64(item, "x_step"),
@@ -1005,6 +1055,7 @@ fn parse_raw_summary_from_worker_json(val: &Value) -> Result<RawWorkspaceSummary
             n_rows,
             n_cols,
             crs_epsg: opt_i64(g, "crs_epsg"),
+            crs_utm_zone: opt_str(g, "crs_utm_zone"),
             x_first: opt_f64(g, "x_first"),
             y_first: opt_f64(g, "y_first"),
             x_step: opt_f64(g, "x_step"),
@@ -1020,6 +1071,10 @@ fn parse_raw_summary_from_worker_json(val: &Value) -> Result<RawWorkspaceSummary
             look_direction: opt_str(s, "look_direction"),
             los_sign: opt_str(s, "los_sign")
                 .unwrap_or_else(|| LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned()),
+            los_sign_explicit: s
+                .get("los_sign_explicit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         },
         temporal: TemporalMetadata {
             epoch_count: t
@@ -1257,81 +1312,172 @@ fn haversine_distance_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 }
 
 /// Solves `A * x = b` via Gaussian elimination with partial pivoting.
-/// Returns `None` if the matrix is singular or ill-conditioned.
-fn solve_linear_system(a: &mut [Vec<f64>], b: &mut [f64]) -> Option<Vec<f64>> {
-    let n = b.len();
-    if n == 0 || a.len() != n || a.iter().any(|row| row.len() != n) {
-        return None;
-    }
-
-    for col in 0..n {
-        let mut pivot_row = col;
-        let mut pivot_abs = a[col][col].abs();
-        for (r, row) in a.iter().enumerate().skip(col + 1) {
-            let candidate = row[col].abs();
-            if candidate > pivot_abs {
-                pivot_abs = candidate;
-                pivot_row = r;
-            }
-        }
-        if !pivot_abs.is_finite() || pivot_abs < 1e-12 {
-            return None;
-        }
-        if pivot_row != col {
-            a.swap(col, pivot_row);
-            b.swap(col, pivot_row);
-        }
-        let pivot = a[col][col];
-        let pivot_tail: Vec<f64> = a[col][(col + 1)..n].to_vec();
-        for r in (col + 1)..n {
-            let factor = a[r][col] / pivot;
-            a[r][col] = 0.0;
-            for (dst, src) in a[r][(col + 1)..n].iter_mut().zip(pivot_tail.iter()) {
-                *dst -= factor * *src;
-            }
-            b[r] -= factor * b[col];
-        }
-    }
-
-    let mut x = vec![0.0; n];
-    for r in (0..n).rev() {
-        let mut sum = b[r];
-        for c in (r + 1)..n {
-            sum -= a[r][c] * x[c];
-        }
-        let diag = a[r][r];
-        if !diag.is_finite() || diag.abs() < 1e-12 {
-            return None;
-        }
-        let val = sum / diag;
-        if !val.is_finite() {
-            return None;
-        }
-        x[r] = val;
-    }
-    Some(x)
-}
-
-fn solve_ols(design: &[Vec<f64>], y: &[f64]) -> Option<Vec<f64>> {
+/// Solves `min ||A * x - b||_2` via column-scaled Householder QR factorization.
+///
+/// Avoids squaring the condition number as normal equations (`X^T X`) do, and
+/// checks rank relative to the maximum R diagonal magnitude. Zero external crates.
+fn solve_ols_qr(design: &[Vec<f64>], y: &[f64]) -> Result<Vec<f64>, TsEngineError> {
     let n_obs = y.len();
-    let n_params = design.first()?.len();
-    if n_obs < n_params || n_params == 0 || design.len() != n_obs {
-        return None;
+    let n_params = design.first().map_or(0, Vec::len);
+    if n_params == 0 || design.len() != n_obs {
+        return Err(TsEngineError::new(
+            "OLS_INVALID_DESIGN",
+            "OLS design matrix is empty or misaligned with observations",
+        ));
     }
-    let mut ata = vec![vec![0.0; n_params]; n_params];
-    let mut aty = vec![0.0; n_params];
+    if n_obs < n_params {
+        return Err(TsEngineError::new(
+            "OLS_INSUFFICIENT_EPOCHS",
+            format!("need at least {n_params} epochs for regression, got {n_obs}"),
+        ));
+    }
+
+    // Column scaling improves numerical conditioning across mixed-scale predictors.
+    let mut col_norms = vec![0.0; n_params];
     for (row, &yi) in design.iter().zip(y.iter()) {
         if row.len() != n_params || !yi.is_finite() {
-            return None;
+            return Err(TsEngineError::new(
+                "OLS_NONFINITE_INPUT",
+                "OLS inputs contain misaligned rows or non-finite observations",
+            ));
         }
-        for j in 0..n_params {
-            aty[j] += row[j] * yi;
-            for k in 0..n_params {
-                ata[j][k] += row[j] * row[k];
+        for (j, &val) in row.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(TsEngineError::new(
+                    "OLS_NONFINITE_INPUT",
+                    "OLS design matrix contains non-finite predictor values",
+                ));
+            }
+            col_norms[j] += val * val;
+        }
+    }
+    let mut scales = vec![0.0; n_params];
+    for (j, norm_sq) in col_norms.iter().enumerate() {
+        let norm = norm_sq.sqrt();
+        if !norm.is_finite() || norm <= 1e-15 {
+            return Err(TsEngineError::new(
+                "OLS_RANK_DEFICIENT",
+                format!("regression predictor column {j} has zero variance"),
+            ));
+        }
+        scales[j] = norm;
+    }
+
+    // Build scaled column-major matrix A (n_params columns x n_obs rows) and copy b = y.
+    let mut cols: Vec<Vec<f64>> = (0..n_params)
+        .map(|j| design.iter().map(|row| row[j] / scales[j]).collect())
+        .collect();
+    let mut b: Vec<f64> = y.to_vec();
+
+    for k in 0..n_params {
+        let mut tail_sq = 0.0;
+        for &val in cols[k].iter().skip(k) {
+            tail_sq += val * val;
+        }
+        let norm_x = tail_sq.sqrt();
+        if !norm_x.is_finite() || norm_x == 0.0 {
+            return Err(TsEngineError::new(
+                "OLS_RANK_DEFICIENT",
+                "Householder QR encountered a zero-norm column",
+            ));
+        }
+
+        let x0 = cols[k][k];
+        let sign = if x0 >= 0.0 { 1.0 } else { -1.0 };
+        let alpha = -sign * norm_x;
+        let v0 = x0 - alpha;
+
+        // Build Householder vector v[k..n_obs] normalized with v[0] = v0.
+        let mut v_tail = Vec::with_capacity(n_obs - k);
+        v_tail.push(v0);
+        for &val in cols[k].iter().skip(k + 1) {
+            v_tail.push(val);
+        }
+        let mut v_sq = 0.0;
+        for &val in &v_tail {
+            v_sq += val * val;
+        }
+        if v_sq > 0.0 {
+            let beta = 2.0 / v_sq;
+            // Apply reflector to remaining columns j >= k.
+            for col in cols.iter_mut().take(n_params).skip(k) {
+                let mut dot = 0.0;
+                for (offset, &vj) in v_tail.iter().enumerate() {
+                    dot += vj * col[k + offset];
+                }
+                let coeff = beta * dot;
+                for (offset, &vj) in v_tail.iter().enumerate() {
+                    col[k + offset] -= coeff * vj;
+                }
+            }
+            // Apply reflector to RHS vector b.
+            let mut dot_b = 0.0;
+            for (offset, &vj) in v_tail.iter().enumerate() {
+                dot_b += vj * b[k + offset];
+            }
+            let coeff_b = beta * dot_b;
+            for (offset, &vj) in v_tail.iter().enumerate() {
+                b[k + offset] -= coeff_b * vj;
             }
         }
     }
-    solve_linear_system(&mut ata, &mut aty)
+
+    // Scale-relative rank check on upper-triangular R diagonals.
+    let mut max_diag = 0.0_f64;
+    for (k, col) in cols.iter().enumerate() {
+        let d = col[k].abs();
+        if !d.is_finite() {
+            return Err(TsEngineError::new(
+                "OLS_RANK_DEFICIENT",
+                "Householder QR produced non-finite diagonal entry",
+            ));
+        }
+        max_diag = max_diag.max(d);
+    }
+    let rank_tol = max_diag * (n_obs as f64).max(1.0) * 1e-12;
+    if max_diag <= 0.0 {
+        return Err(TsEngineError::new(
+            "OLS_RANK_DEFICIENT",
+            "regression design matrix has zero rank",
+        ));
+    }
+    for (k, col) in cols.iter().enumerate() {
+        if col[k].abs() <= rank_tol {
+            return Err(TsEngineError::new(
+                "OLS_RANK_DEFICIENT",
+                format!("regression design matrix is rank deficient at column {k} (|R_kk| <= tol)"),
+            ));
+        }
+    }
+
+    // Back-substitution R * z = b[0..n_params], then unscale x_j = z_j / scales[j].
+    let mut z = vec![0.0; n_params];
+    for r in (0..n_params).rev() {
+        let mut sum = b[r];
+        for (c, &zc) in z.iter().enumerate().skip(r + 1) {
+            sum -= cols[c][r] * zc;
+        }
+        let zr = sum / cols[r][r];
+        if !zr.is_finite() {
+            return Err(TsEngineError::new(
+                "OLS_RANK_DEFICIENT",
+                "Householder QR back-substitution produced non-finite value",
+            ));
+        }
+        z[r] = zr;
+    }
+    let mut x = vec![0.0; n_params];
+    for (j, (&zj, &sj)) in z.iter().zip(scales.iter()).enumerate() {
+        let val = zj / sj;
+        if !val.is_finite() {
+            return Err(TsEngineError::new(
+                "OLS_RANK_DEFICIENT",
+                "Householder QR unscaling produced non-finite coefficient",
+            ));
+        }
+        x[j] = val;
+    }
+    Ok(x)
 }
 
 #[derive(Debug, Clone)]
@@ -1420,15 +1566,7 @@ pub fn fit_ols_time_series(
     let coef = if dates.len() == 1 {
         vec![corrected_mm[0]]
     } else {
-        solve_ols(&design, corrected_mm).ok_or_else(|| {
-            TsEngineError::new(
-                "OLS_SINGULAR_DESIGN",
-                format!(
-                    "time-series design matrix for fit_model '{}' is singular or underdetermined",
-                    effective_model.as_str()
-                ),
-            )
-        })?
+        solve_ols_qr(&design, corrected_mm)?
     };
 
     let mut fitted_mm = Vec::with_capacity(corrected_mm.len());
@@ -1494,16 +1632,32 @@ pub fn classify_aliasing_risk(gradient_mm_per_px: f64, nyquist_mm_per_px: f64) -
 }
 
 /// `INV-SIGN-001`: LOS sign convention verification.
-pub fn evaluate_sign_invariant(los_sign: Option<&str>) -> InvariantCheckResult {
+///
+/// Distinguishes explicit HDF5 sign metadata (`explicit == true`) from an assumed
+/// MintPy convention (`AuditStatus::Info`) so implicit tags never masquerade as
+/// verified metadata.
+pub fn evaluate_sign_invariant(los_sign: Option<&str>, explicit: bool) -> InvariantCheckResult {
     match los_sign.map(str::trim) {
-        Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE) => InvariantCheckResult {
+        Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE) if explicit => InvariantCheckResult {
             code: INV_SIGN_001.to_owned(),
             name: "LOS Sign Convention".to_owned(),
             status: AuditStatus::Pass,
-            message: "LOS displacement sign convention is explicitly tagged positive_toward_satellite.".to_owned(),
+            message: "LOS displacement sign convention is explicitly tagged positive_toward_satellite in HDF5 metadata.".to_owned(),
             measured_value: Some(json!(LOS_SIGN_POSITIVE_TOWARD_SATELLITE)),
             threshold: Some(json!(LOS_SIGN_POSITIVE_TOWARD_SATELLITE)),
             remediation: None,
+        },
+        Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE) => InvariantCheckResult {
+            code: INV_SIGN_001.to_owned(),
+            name: "LOS Sign Convention".to_owned(),
+            status: AuditStatus::Info,
+            message: "LOS displacement sign convention uses default MintPy positive_toward_satellite (not explicitly declared in HDF5 attributes).".to_owned(),
+            measured_value: Some(json!("assumed_positive_toward_satellite")),
+            threshold: Some(json!(LOS_SIGN_POSITIVE_TOWARD_SATELLITE)),
+            remediation: Some(
+                "Record explicit LOS sign metadata in HDF5 attributes when exchanging products across processors."
+                    .to_owned(),
+            ),
         },
         other => InvariantCheckResult {
             code: INV_SIGN_001.to_owned(),
@@ -1524,21 +1678,34 @@ pub fn evaluate_sign_invariant(los_sign: Option<&str>) -> InvariantCheckResult {
 }
 
 /// `INV-ALIAS-002`: Nyquist gradient ceiling (`lambda / 4`).
+///
+/// Treats cumulative profile gradients as a heuristic screening proxy for
+/// per-interferogram `lambda / 4` aliasing. Never silently defaults a missing
+/// radar wavelength to C-band.
 pub fn evaluate_aliasing_invariant(
     max_gradient_mm_per_px: Option<f64>,
-    wavelength_m: f64,
+    wavelength_m: Option<f64>,
 ) -> InvariantCheckResult {
-    let nyquist = nyquist_gradient_mm_per_px(wavelength_m);
+    let Some(wl) = wavelength_m.filter(|v| v.is_finite() && *v > 0.0) else {
+        return InvariantCheckResult {
+            code: INV_ALIAS_002.to_owned(),
+            name: "Nyquist Gradient Ceiling".to_owned(),
+            status: AuditStatus::Info,
+            message: "Unevaluated: radar WAVELENGTH metadata is missing; cannot compute lambda/4 Nyquist ceiling without assuming a band.".to_owned(),
+            measured_value: max_gradient_mm_per_px.filter(|v| v.is_finite()).map(|v| json!(round_decimals(v.abs(), 3))),
+            threshold: None,
+            remediation: Some("Populate WAVELENGTH attribute in MintPy HDF5 metadata to enable aliasing checks.".to_owned()),
+        };
+    };
+    let nyquist = nyquist_gradient_mm_per_px(wl);
     let warn_limit = round_decimals(ALIAS_WARN_FRACTION * nyquist, 3);
     let nyquist_rounded = round_decimals(nyquist, 3);
     let Some(grad) = max_gradient_mm_per_px.filter(|v| v.is_finite()) else {
         return InvariantCheckResult {
             code: INV_ALIAS_002.to_owned(),
             name: "Nyquist Gradient Ceiling".to_owned(),
-            status: AuditStatus::Pass,
-            message:
-                "No spatial gradient supplied; Nyquist ceiling computed from radar wavelength."
-                    .to_owned(),
+            status: AuditStatus::Info,
+            message: "Unevaluated: no valid adjacent-pixel gradient pairs supplied (heuristic proxy for per-interferogram lambda/4 aliasing).".to_owned(),
             measured_value: None,
             threshold: Some(json!(nyquist_rounded)),
             remediation: None,
@@ -1551,7 +1718,7 @@ pub fn evaluate_aliasing_invariant(
             name: "Nyquist Gradient Ceiling".to_owned(),
             status: AuditStatus::Fail,
             message: format!(
-                "ALIASING_EXCEEDED: adjacent gradient {abs_grad} mm/px exceeds lambda/4 Nyquist ceiling ({nyquist_rounded} mm/px)."
+                "ALIASING_EXCEEDED: adjacent gradient {abs_grad} mm/px exceeds lambda/4 Nyquist ceiling ({nyquist_rounded} mm/px); heuristic cumulative-gradient proxy flags potential per-interferogram unwrapping aliasing."
             ),
             measured_value: Some(json!(abs_grad)),
             threshold: Some(json!(nyquist_rounded)),
@@ -1565,7 +1732,7 @@ pub fn evaluate_aliasing_invariant(
             name: "Nyquist Gradient Ceiling".to_owned(),
             status: AuditStatus::Warn,
             message: format!(
-                "Adjacent gradient {abs_grad} mm/px exceeds 0.8 * lambda/4 warning threshold ({warn_limit} mm/px)."
+                "Adjacent gradient {abs_grad} mm/px exceeds 0.8 * lambda/4 warning threshold ({warn_limit} mm/px); heuristic cumulative-gradient proxy suggests inspecting wrapped fringes."
             ),
             measured_value: Some(json!(abs_grad)),
             threshold: Some(json!(warn_limit)),
@@ -1579,7 +1746,7 @@ pub fn evaluate_aliasing_invariant(
             name: "Nyquist Gradient Ceiling".to_owned(),
             status: AuditStatus::Pass,
             message: format!(
-                "Maximum adjacent gradient {abs_grad} mm/px is within 0.8 * lambda/4 ({warn_limit} mm/px)."
+                "Maximum adjacent gradient {abs_grad} mm/px is within 0.8 * lambda/4 ({warn_limit} mm/px); cumulative gradient is a heuristic proxy for per-interferogram aliasing."
             ),
             measured_value: Some(json!(abs_grad)),
             threshold: Some(json!(nyquist_rounded)),
@@ -1596,70 +1763,117 @@ fn opt_close(a: Option<f64>, b: Option<f64>) -> bool {
     }
 }
 
+fn crs_signature(epsg: Option<i64>, utm_zone: Option<&str>) -> Option<String> {
+    if let Some(code) = epsg {
+        Some(format!("EPSG:{code}"))
+    } else {
+        utm_zone
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|z| format!("UTM:{}", z.to_ascii_uppercase()))
+    }
+}
+
 /// `INV-CRS-003`: Grid and CRS consistency across companion MintPy HDF5 files.
 pub fn evaluate_crs_grid_invariant(
     primary: &GridMetadata,
     companions: &[CompanionGridEntry],
 ) -> InvariantCheckResult {
+    let primary_crs = crs_signature(primary.crs_epsg, primary.crs_utm_zone.as_deref());
     let mut mismatches = Vec::new();
+    let mut missing_crs = primary_crs.is_none();
     for c in companions {
         let dims_ok = c.n_rows == primary.n_rows && c.n_cols == primary.n_cols;
-        let epsg_ok = c.crs_epsg == primary.crs_epsg;
+        let comp_crs = crs_signature(c.crs_epsg, c.crs_utm_zone.as_deref());
+        if comp_crs.is_none() {
+            missing_crs = true;
+        }
+        let crs_ok = match (&primary_crs, &comp_crs) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
         let origin_ok = opt_close(c.x_first, primary.x_first)
             && opt_close(c.y_first, primary.y_first)
             && opt_close(c.x_step, primary.x_step)
             && opt_close(c.y_step, primary.y_step);
-        if !(dims_ok && epsg_ok && origin_ok) {
+        if !(dims_ok && crs_ok && origin_ok) {
             mismatches.push(format!(
-                "{} ({}x{}, epsg={:?})",
-                c.name, c.n_rows, c.n_cols, c.crs_epsg
+                "{} ({}x{}, crs={})",
+                c.name,
+                c.n_rows,
+                c.n_cols,
+                comp_crs.as_deref().unwrap_or("missing")
             ));
         }
     }
-    if mismatches.is_empty() {
-        InvariantCheckResult {
-            code: INV_CRS_003.to_owned(),
-            name: "Grid & CRS Consistency".to_owned(),
-            status: AuditStatus::Pass,
-            message: format!(
-                "Primary and {} companion product(s) share identical grid dimensions, CRS, and transform (WGS84 geodesic distances enforced).",
-                companions.len()
-            ),
-            measured_value: Some(json!(format!("{}x{}", primary.n_rows, primary.n_cols))),
-            threshold: Some(json!(primary.crs_epsg)),
-            remediation: None,
-        }
-    } else {
+    if !mismatches.is_empty() {
         InvariantCheckResult {
             code: INV_CRS_003.to_owned(),
             name: "Grid & CRS Consistency".to_owned(),
             status: AuditStatus::Fail,
             message: format!(
-                "GRID_OR_CRS_MISMATCH: companion layer(s) disagree with primary grid {}x{} (epsg={:?}): {}",
+                "GRID_OR_CRS_MISMATCH: companion layer(s) disagree with primary grid {}x{} (crs={}): {}",
                 primary.n_rows,
                 primary.n_cols,
-                primary.crs_epsg,
+                primary_crs.as_deref().unwrap_or("missing"),
                 mismatches.join(", ")
             ),
             measured_value: Some(json!(mismatches)),
             threshold: Some(json!(format!(
-                "{}x{}, epsg={:?}",
-                primary.n_rows, primary.n_cols, primary.crs_epsg
+                "{}x{}, crs={}",
+                primary.n_rows,
+                primary.n_cols,
+                primary_crs.as_deref().unwrap_or("missing")
             ))),
             remediation: Some(
                 "Re-align or re-geocode companion MintPy HDF5 layers onto a common grid and CRS before mixing values."
                     .to_owned(),
             ),
         }
+    } else if missing_crs {
+        InvariantCheckResult {
+            code: INV_CRS_003.to_owned(),
+            name: "Grid & CRS Consistency".to_owned(),
+            status: AuditStatus::Info,
+            message: format!(
+                "Grid dimensions match across {} companion product(s), but CRS metadata (EPSG/UTM_ZONE) is missing on one or more layers.",
+                companions.len()
+            ),
+            measured_value: Some(json!(format!("{}x{}", primary.n_rows, primary.n_cols))),
+            threshold: Some(json!("explicit EPSG or UTM_ZONE")),
+            remediation: Some(
+                "Populate EPSG or UTM_ZONE attributes in all MintPy HDF5 products to verify CRS parity."
+                    .to_owned(),
+            ),
+        }
+    } else {
+        InvariantCheckResult {
+            code: INV_CRS_003.to_owned(),
+            name: "Grid & CRS Consistency".to_owned(),
+            status: AuditStatus::Pass,
+            message: format!(
+                "Primary and {} companion product(s) share identical grid dimensions, CRS ({}), and transform (WGS84 geodesic distances enforced).",
+                companions.len(),
+                primary_crs.as_deref().unwrap_or("unknown")
+            ),
+            measured_value: Some(json!(format!("{}x{}", primary.n_rows, primary.n_cols))),
+            threshold: Some(json!(primary_crs)),
+            remediation: None,
+        }
     }
 }
 
 /// `INV-REF-004`: Reference pixel integrity (`REF_Y`/`REF_X` in bounds, unmasked, finite DEM,
 /// `tcoh >= 0.70`, `|ts[ref_date, ref_y, ref_x]| < 1e-6 m`).
+///
+/// Uses `files_present` to distinguish a missing companion dataset (`AuditStatus::Info`)
+/// from a present dataset whose reference pixel value is non-finite (`AuditStatus::Fail`).
 pub fn evaluate_reference_pixel_invariant(
     ref_px: &ReferencePixelSummary,
     n_rows: i64,
     n_cols: i64,
+    files_present: &FilesPresent,
 ) -> InvariantCheckResult {
     let (Some(ry), Some(rx)) = (ref_px.row, ref_px.col) else {
         return InvariantCheckResult {
@@ -1707,69 +1921,121 @@ pub fn evaluate_reference_pixel_invariant(
             ),
         };
     }
-    if let Some(dem) = ref_px.dem_height_m {
-        if !dem.is_finite() {
-            return InvariantCheckResult {
-                code: INV_REF_004.to_owned(),
-                name: "Reference Pixel Integrity".to_owned(),
-                status: AuditStatus::Fail,
-                message: format!("Reference pixel ({ry}, {rx}) has non-finite DEM height."),
-                measured_value: Some(Value::Null),
-                threshold: Some(json!("finite DEM")),
-                remediation: Some(
-                    "Relocate the reference point to a pixel with valid DEM elevation.".to_owned(),
-                ),
-            };
+    if files_present.geometry_h5 {
+        match ref_px.dem_height_m {
+            Some(dem) if dem.is_finite() => {}
+            _ => {
+                return InvariantCheckResult {
+                    code: INV_REF_004.to_owned(),
+                    name: "Reference Pixel Integrity".to_owned(),
+                    status: AuditStatus::Fail,
+                    message: format!("Reference pixel ({ry}, {rx}) has missing or non-finite DEM height in geometry file."),
+                    measured_value: Some(Value::Null),
+                    threshold: Some(json!("finite DEM")),
+                    remediation: Some(
+                        "Relocate the reference point to a pixel with valid DEM elevation.".to_owned(),
+                    ),
+                };
+            }
         }
     }
-    if let Some(ts_val) = ref_px.ref_ts_value_m {
-        if !ts_val.is_finite() || ts_val.abs() >= REF_DATE_ZERO_EPS_M {
-            return InvariantCheckResult {
-                code: INV_REF_004.to_owned(),
-                name: "Reference Pixel Integrity".to_owned(),
-                status: AuditStatus::Fail,
-                message: format!(
-                    "Reference pixel residual |ts[ref_date, {ry}, {rx}]| = {:.3e} m exceeds 1e-6 m tolerance.",
-                    ts_val.abs()
-                ),
-                measured_value: Some(json!(ts_val)),
-                threshold: Some(json!(REF_DATE_ZERO_EPS_M)),
-                remediation: Some("Re-reference timeseries.h5 to (REF_DATE, REF_Y, REF_X) so displacement is exact 0.0.".to_owned()),
-            };
+    if files_present.timeseries_h5 {
+        match ref_px.ref_ts_value_m {
+            Some(ts_val) if ts_val.is_finite() && ts_val.abs() < REF_DATE_ZERO_EPS_M => {}
+            Some(ts_val) => {
+                return InvariantCheckResult {
+                    code: INV_REF_004.to_owned(),
+                    name: "Reference Pixel Integrity".to_owned(),
+                    status: AuditStatus::Fail,
+                    message: format!(
+                        "Reference pixel residual |ts[ref_date, {ry}, {rx}]| = {:.3e} m exceeds 1e-6 m tolerance.",
+                        ts_val.abs()
+                    ),
+                    measured_value: Some(json!(ts_val)),
+                    threshold: Some(json!(REF_DATE_ZERO_EPS_M)),
+                    remediation: Some("Re-reference timeseries.h5 to (REF_DATE, REF_Y, REF_X) so displacement is exact 0.0.".to_owned()),
+                };
+            }
+            None => {
+                return InvariantCheckResult {
+                    code: INV_REF_004.to_owned(),
+                    name: "Reference Pixel Integrity".to_owned(),
+                    status: AuditStatus::Fail,
+                    message: format!(
+                        "Reference pixel ({ry}, {rx}) has missing or non-finite REF_DATE displacement in timeseries file."
+                    ),
+                    measured_value: Some(Value::Null),
+                    threshold: Some(json!(REF_DATE_ZERO_EPS_M)),
+                    remediation: Some("Re-reference timeseries.h5 to a valid unmasked pixel at REF_DATE.".to_owned()),
+                };
+            }
         }
     }
-    if let Some(tcoh) = ref_px.temporal_coherence {
-        if !tcoh.is_finite() {
-            return InvariantCheckResult {
-                code: INV_REF_004.to_owned(),
-                name: "Reference Pixel Integrity".to_owned(),
-                status: AuditStatus::Fail,
-                message: "Reference pixel temporal coherence is non-finite.".to_owned(),
-                measured_value: Some(Value::Null),
-                threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
-                remediation: Some("Relocate the reference point to a coherent pixel.".to_owned()),
-            };
+    if files_present.temporal_coherence_h5 {
+        match ref_px.temporal_coherence {
+            Some(tcoh) if tcoh.is_finite() => {
+                if tcoh < REF_TCOH_MIN_THRESHOLD {
+                    return InvariantCheckResult {
+                        code: INV_REF_004.to_owned(),
+                        name: "Reference Pixel Integrity".to_owned(),
+                        status: AuditStatus::Warn,
+                        message: format!(
+                            "Reference pixel temporal coherence ({tcoh:.3}) is below recommended {REF_TCOH_MIN_THRESHOLD:.2} floor."
+                        ),
+                        measured_value: Some(json!(tcoh)),
+                        threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
+                        remediation: Some("Consider moving the reference point to bedrock/urban scatterers with temporal coherence >= 0.70.".to_owned()),
+                    };
+                }
+            }
+            _ => {
+                return InvariantCheckResult {
+                    code: INV_REF_004.to_owned(),
+                    name: "Reference Pixel Integrity".to_owned(),
+                    status: AuditStatus::Fail,
+                    message: format!(
+                        "Reference pixel ({ry}, {rx}) has missing or non-finite temporal coherence."
+                    ),
+                    measured_value: Some(Value::Null),
+                    threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
+                    remediation: Some(
+                        "Relocate the reference point to a coherent pixel.".to_owned(),
+                    ),
+                };
+            }
         }
-        if tcoh < REF_TCOH_MIN_THRESHOLD {
-            return InvariantCheckResult {
-                code: INV_REF_004.to_owned(),
-                name: "Reference Pixel Integrity".to_owned(),
-                status: AuditStatus::Warn,
-                message: format!(
-                    "Reference pixel temporal coherence ({tcoh:.3}) is below recommended {REF_TCOH_MIN_THRESHOLD:.2} floor."
-                ),
-                measured_value: Some(json!(tcoh)),
-                threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
-                remediation: Some("Consider moving the reference point to bedrock/urban scatterers with temporal coherence >= 0.70.".to_owned()),
-            };
-        }
+    }
+
+    let mut missing_companions = Vec::new();
+    if !files_present.geometry_h5 {
+        missing_companions.push("geometry");
+    }
+    if !files_present.timeseries_h5 {
+        missing_companions.push("timeseries");
+    }
+    if !files_present.temporal_coherence_h5 {
+        missing_companions.push("temporalCoherence");
+    }
+    if !missing_companions.is_empty() {
+        return InvariantCheckResult {
+            code: INV_REF_004.to_owned(),
+            name: "Reference Pixel Integrity".to_owned(),
+            status: AuditStatus::Info,
+            message: format!(
+                "Reference pixel ({ry}, {rx}) is in bounds and unmasked, but companion check(s) could not be evaluated (missing: {}).",
+                missing_companions.join(", ")
+            ),
+            measured_value: ref_px.temporal_coherence.map(|v| json!(v)),
+            threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
+            remediation: None,
+        };
     }
 
     InvariantCheckResult {
         code: INV_REF_004.to_owned(),
         name: "Reference Pixel Integrity".to_owned(),
         status: AuditStatus::Pass,
-        message: format!("Reference pixel ({ry}, {rx}) is in bounds, unmasked, and passes coherence/zero-offset checks."),
+        message: format!("Reference pixel ({ry}, {rx}) is in bounds, unmasked, has finite DEM/REF_DATE zero offset, and coherence >= {REF_TCOH_MIN_THRESHOLD:.2}."),
         measured_value: ref_px.temporal_coherence.map(|v| json!(v)),
         threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
         remediation: None,
@@ -1781,7 +2047,26 @@ pub fn evaluate_epoch_invariant(
     dates: &[String],
     series_opt: Option<&[f64]>,
 ) -> InvariantCheckResult {
+    evaluate_epoch_invariant_with_presence(dates, series_opt, true)
+}
+
+pub fn evaluate_epoch_invariant_with_presence(
+    dates: &[String],
+    series_opt: Option<&[f64]>,
+    timeseries_present: bool,
+) -> InvariantCheckResult {
     if dates.is_empty() {
+        if !timeseries_present {
+            return InvariantCheckResult {
+                code: INV_EPOCH_005.to_owned(),
+                name: "Epoch Monotonicity & Finite Values".to_owned(),
+                status: AuditStatus::Info,
+                message: "Unevaluated: timeseries.h5 is absent from this workspace.".to_owned(),
+                measured_value: Some(json!(0)),
+                threshold: Some(json!(">= 1 valid YYYYMMDD epoch")),
+                remediation: None,
+            };
+        }
         return InvariantCheckResult {
             code: INV_EPOCH_005.to_owned(),
             name: "Epoch Monotonicity & Finite Values".to_owned(),
@@ -1829,6 +2114,24 @@ pub fn evaluate_epoch_invariant(
     }
 
     if let Some(series) = series_opt {
+        if series.len() != dates.len() {
+            return InvariantCheckResult {
+                code: INV_EPOCH_005.to_owned(),
+                name: "Epoch Monotonicity & Finite Values".to_owned(),
+                status: AuditStatus::Fail,
+                message: format!(
+                    "Time-series length ({}) does not match epoch count ({}).",
+                    series.len(),
+                    dates.len()
+                ),
+                measured_value: Some(json!(series.len())),
+                threshold: Some(json!(dates.len())),
+                remediation: Some(
+                    "Rebuild timeseries.h5 so displacement samples align 1-to-1 with dates."
+                        .to_owned(),
+                ),
+            };
+        }
         if series.iter().any(|v| !v.is_finite()) {
             return InvariantCheckResult {
                 code: INV_EPOCH_005.to_owned(),
@@ -1861,14 +2164,26 @@ pub fn evaluate_orbit_consistency_invariant(
 ) -> InvariantCheckResult {
     let Some(other) = secondary else {
         let orbit_label = primary.orbit_direction.as_deref().unwrap_or("unknown");
+        let status = if primary.orbit_direction.is_some() && primary.wavelength_m.is_some() {
+            AuditStatus::Pass
+        } else {
+            AuditStatus::Info
+        };
         return InvariantCheckResult {
             code: INV_ORBIT_006.to_owned(),
             name: "Orbit Pass & Wavelength Consistency".to_owned(),
-            status: AuditStatus::Pass,
-            message: format!("Single-track workspace audit (orbit={orbit_label})."),
+            status,
+            message: format!(
+                "Single-track workspace audit (orbit={orbit_label}, wavelength={:?} m).",
+                primary.wavelength_m
+            ),
             measured_value: Some(json!(orbit_label)),
             threshold: Some(json!("matching orbit pass and radar band when comparing")),
-            remediation: None,
+            remediation: if status == AuditStatus::Info {
+                Some("Populate ORBIT_DIRECTION and WAVELENGTH attributes for dual-track comparisons.".to_owned())
+            } else {
+                None
+            },
         };
     };
 
@@ -1885,9 +2200,12 @@ pub fn evaluate_orbit_consistency_invariant(
         _ => true,
     };
 
+    // Fail closed if wavelength is missing on either side during dual-track comparison!
     let wavelength_mismatch = match (primary.wavelength_m, other.wavelength_m) {
-        (Some(a), Some(b)) => (a - b).abs() > WAVELENGTH_MATCH_TOL_M,
-        _ => false,
+        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => {
+            (a - b).abs() > WAVELENGTH_MATCH_TOL_M
+        }
+        _ => true,
     };
 
     if orbit_mismatch || wavelength_mismatch {
@@ -1910,7 +2228,7 @@ pub fn evaluate_orbit_consistency_invariant(
             })),
             threshold: Some(json!("same orbit direction and wavelength band for raw LOS comparison")),
             remediation: Some(
-                "Never directly difference or average ascending and descending LOS rasters; run 2D East-West / Vertical decomposition using incidenceAngle and azimuthAngle on a common grid."
+                "Never directly difference or average ascending and descending LOS rasters; verify ORBIT_DIRECTION and WAVELENGTH on both tracks and run 2D East-West / Vertical decomposition using incidenceAngle and azimuthAngle on a common grid."
                     .to_owned(),
             ),
         };
@@ -1956,6 +2274,7 @@ pub fn evaluate_bounds_invariant(status: QueryStatus, detail: &str) -> Invariant
 fn check_to_flag(check: &InvariantCheckResult) -> Option<InvariantFlag> {
     let severity = match check.status {
         AuditStatus::Pass => return None,
+        AuditStatus::Info => InvariantSeverity::Info,
         AuditStatus::Warn => InvariantSeverity::Warn,
         AuditStatus::Fail => InvariantSeverity::Fail,
     };
@@ -1969,8 +2288,72 @@ fn check_to_flag(check: &InvariantCheckResult) -> Option<InvariantFlag> {
     })
 }
 
+const CONFINED_MINTPY_SUBDIRS: &[&str] = &["derived", "geo", "inputs"];
+const CONFINED_MINTPY_FILES: &[&str] = &[
+    ".eostage_pipeline_tropo",
+    "velocity.h5",
+    "geo_velocity.h5",
+    "timeseries.h5",
+    "timeseries_base.h5",
+    "maskTempCoh.h5",
+    "temporalCoherence.h5",
+    "geo_temporalCoherence.h5",
+    "geometryGeo.h5",
+    "geometryRadar.h5",
+    "derived/velocity_corrected.h5",
+    "derived/timeseries_corrected.h5",
+    "derived/mask_temp_coh.h5",
+    "geo/geo_velocity.h5",
+    "geo/geo_temporalCoherence.h5",
+    "inputs/geometryGeo.h5",
+    "inputs/geometryRadar.h5",
+];
+
+/// Verifies no candidate MintPy subdirectory or HDF5/marker file is a symlink
+/// escaping confinement BEFORE spawning any subprocess or writing any temp file.
+fn verify_no_mintpy_symlinks(mintpy_dir: &Path) -> Result<(), TsEngineError> {
+    let root_canon = fs::canonicalize(mintpy_dir).map_err(|_| {
+        TsEngineError::new(
+            INV_BOUNDS_007,
+            "failed to canonicalize MintPy workspace directory",
+        )
+    })?;
+    for sub in CONFINED_MINTPY_SUBDIRS {
+        let p = mintpy_dir.join(sub);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_symlink() {
+                return Err(TsEngineError::new(
+                    INV_BOUNDS_007,
+                    format!("symlinks are forbidden for MintPy subdirectory '{sub}'"),
+                ));
+            }
+        }
+    }
+    for rel in CONFINED_MINTPY_FILES {
+        let p = mintpy_dir.join(rel);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_symlink() {
+                return Err(TsEngineError::new(
+                    INV_BOUNDS_007,
+                    format!("symlinks are forbidden for MintPy artifact '{rel}'"),
+                ));
+            }
+            if let Ok(canon) = fs::canonicalize(&p) {
+                if !canon.starts_with(&root_canon) {
+                    return Err(TsEngineError::new(
+                        INV_BOUNDS_007,
+                        format!("MintPy artifact '{rel}' escapes confined directory"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates and confines `mintpy_rel_dir` strictly inside `workspace_root`
-/// before any worker execution or directory mutation.
+/// (including intra-workspace subdirs and artifact symlinks) before any worker
+/// materialization or execution.
 pub fn validate_mintpy_rel_dir(
     workspace_root: &Path,
     mintpy_rel_dir: &str,
@@ -1983,6 +2366,7 @@ pub fn validate_mintpy_rel_dir(
             format!("MintPy directory '{mintpy_rel_dir}' does not exist inside workspace"),
         ));
     }
+    verify_no_mintpy_symlinks(&resolved)?;
     Ok(resolved)
 }
 
@@ -2028,6 +2412,12 @@ pub fn validate_point_request(
 
     let has_rc = req.row.is_some() || req.col.is_some();
     let has_ll = req.lat.is_some() || req.lon.is_some();
+    if has_rc && has_ll {
+        return Err(TsEngineError::new(
+            "INVALID_COORDS",
+            "provide either (lat, lon) or (row, col), not both simultaneously",
+        ));
+    }
     if has_rc {
         let (Some(row), Some(col)) = (req.row, req.col) else {
             return Err(TsEngineError::new(
@@ -2076,7 +2466,6 @@ pub fn validate_point_request(
         step_date,
         compare_ref_lat: req.compare_ref_lat,
         compare_ref_lon: req.compare_ref_lon,
-        conda_env_path: req.conda_env_path.clone(),
     })
 }
 
@@ -2133,7 +2522,6 @@ pub fn validate_profile_request(
         n_samples,
         swath_width_m,
         epoch_date,
-        conda_env_path: req.conda_env_path.clone(),
     })
 }
 
@@ -2259,11 +2647,12 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
             });
         }
 
-        let sign_chk = evaluate_sign_invariant(raw.los_sign.as_deref());
+        let sign_chk = evaluate_sign_invariant(raw.los_sign.as_deref(), raw.los_sign_explicit);
         if let Some(f) = check_to_flag(&sign_chk) {
             flags.push(f);
         }
         let ep_chk = evaluate_epoch_invariant(&raw.dates, Some(&raw.corrected_m));
+        let epoch_ok = ep_chk.status == AuditStatus::Pass;
         if let Some(f) = check_to_flag(&ep_chk) {
             flags.push(f);
         }
@@ -2282,6 +2671,40 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
                 });
             }
         }
+        if let Some(ref_tc) = raw.ref_temporal_coherence {
+            if !ref_tc.is_finite() || ref_tc < REF_TCOH_MIN_THRESHOLD {
+                flags.push(InvariantFlag {
+                    code: INV_REF_004.to_owned(),
+                    severity: if ref_tc.is_finite() {
+                        InvariantSeverity::Warn
+                    } else {
+                        InvariantSeverity::Fail
+                    },
+                    message: format!(
+                        "Reference pixel temporal coherence ({ref_tc:.3}) fails >= {REF_TCOH_MIN_THRESHOLD:.2} check."
+                    ),
+                    measured_value: if ref_tc.is_finite() {
+                        Some(json!(ref_tc))
+                    } else {
+                        Some(Value::Null)
+                    },
+                    threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
+                    remediation: Some("Select a coherent reference pixel (>= 0.70).".to_owned()),
+                });
+            }
+        }
+        if let Some(ref_dem) = raw.ref_dem_height_m {
+            if !ref_dem.is_finite() {
+                flags.push(InvariantFlag {
+                    code: INV_REF_004.to_owned(),
+                    severity: InvariantSeverity::Fail,
+                    message: "Reference pixel DEM height is non-finite.".to_owned(),
+                    measured_value: Some(Value::Null),
+                    threshold: Some(json!("finite DEM")),
+                    remediation: Some("Relocate reference pixel to valid DEM coverage.".to_owned()),
+                });
+            }
+        }
 
         let raw_mm: Vec<f64> = raw
             .raw_m
@@ -2294,12 +2717,43 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
             .map(|&v| round_decimals(v * 1000.0, 3))
             .collect();
 
-        let fit = fit_ols_time_series(
-            &raw.dates,
-            &corrected_mm,
-            validated.fit_model,
-            validated.step_date.as_deref(),
-        )?;
+        // Preserve INV-EPOCH-005 flags on non-monotonic/duplicate epochs instead
+        // of masking them behind a hard OLS_SINGULAR_DESIGN error.
+        let (
+            fitted_velocity_mm_yr,
+            seasonal_amplitude_mm,
+            step_offset_mm,
+            fit_model,
+            fit_rms_mm,
+            fitted_mm,
+            residual_mm,
+        ) = if epoch_ok {
+            let fit = fit_ols_time_series(
+                &raw.dates,
+                &corrected_mm,
+                validated.fit_model,
+                validated.step_date.as_deref(),
+            )?;
+            (
+                fit.fitted_velocity_mm_yr,
+                fit.seasonal_amplitude_mm,
+                fit.step_offset_mm,
+                fit.effective_model,
+                Some(fit.fit_rms_mm),
+                fit.fitted_mm,
+                fit.residual_mm,
+            )
+        } else {
+            (
+                None,
+                None,
+                None,
+                validated.fit_model,
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
+        };
 
         Ok(QueryPointResponse {
             status: QueryStatus::Ok,
@@ -2319,18 +2773,18 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
             compare_reference_applied: raw.compare_reference_applied,
             velocity_mm_yr: raw.velocity_m_yr.map(|v| round_decimals(v * 1000.0, 4)),
             velocity_std_mm_yr: raw.velocity_std_m_yr.map(|v| round_decimals(v * 1000.0, 4)),
-            fitted_velocity_mm_yr: fit.fitted_velocity_mm_yr,
-            seasonal_amplitude_mm: fit.seasonal_amplitude_mm,
-            step_offset_mm: fit.step_offset_mm,
+            fitted_velocity_mm_yr,
+            seasonal_amplitude_mm,
+            step_offset_mm,
             temporal_coherence: raw.temporal_coherence.map(|v| round_decimals(v, 4)),
             dem_height_m: raw.dem_height_m.map(|v| round_decimals(v, 2)),
-            fit_model: fit.effective_model,
-            fit_rms_mm: Some(fit.fit_rms_mm),
+            fit_model,
+            fit_rms_mm,
             dates: raw.dates,
             raw_mm,
             corrected_mm,
-            fitted_mm: fit.fitted_mm,
-            residual_mm: fit.residual_mm,
+            fitted_mm,
+            residual_mm,
             invariant_flags: flags,
         })
     }
@@ -2353,15 +2807,15 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
             ),
             4,
         );
-        let wavelength = raw.wavelength_m.unwrap_or(DEFAULT_C_BAND_WAVELENGTH_M);
-        let nyquist = nyquist_gradient_mm_per_px(wavelength);
+        let wavelength_opt = raw.wavelength_m.filter(|v| v.is_finite() && *v > 0.0);
+        let nyquist_opt = wavelength_opt.map(nyquist_gradient_mm_per_px);
         let los_sign_str = raw
             .los_sign
             .clone()
             .unwrap_or_else(|| LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned());
 
         let mut flags = Vec::new();
-        let sign_chk = evaluate_sign_invariant(raw.los_sign.as_deref());
+        let sign_chk = evaluate_sign_invariant(raw.los_sign.as_deref(), raw.los_sign_explicit);
         if let Some(f) = check_to_flag(&sign_chk) {
             flags.push(f);
         }
@@ -2407,7 +2861,9 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
                 } else {
                     0.0
                 };
-                let r = classify_aliasing_risk(grad, nyquist);
+                let r = nyquist_opt
+                    .map(|nyq| classify_aliasing_risk(grad, nyq))
+                    .unwrap_or(AliasingRisk::None);
                 if matches!(r, AliasingRisk::Warn | AliasingRisk::Exceeded) {
                     aliasing_warning_count += 1;
                 }
@@ -2455,11 +2911,16 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
             });
         }
 
-        if let Some(mg) = max_grad {
-            let alias_chk = evaluate_aliasing_invariant(Some(mg), wavelength);
-            if let Some(f) = check_to_flag(&alias_chk) {
-                flags.push(f);
-            }
+        // Combine secant sample-to-sample gradient with true 1-px Bresenham segment gradient.
+        let effective_max_grad = match (max_grad, raw.max_segment_gradient_mm_per_px) {
+            (Some(a), Some(b)) if b.is_finite() => Some(a.max(round_decimals(b.abs(), 3))),
+            (Some(a), _) => Some(a),
+            (None, Some(b)) if b.is_finite() => Some(round_decimals(b.abs(), 3)),
+            _ => None,
+        };
+        let alias_chk = evaluate_aliasing_invariant(effective_max_grad, wavelength_opt);
+        if let Some(f) = check_to_flag(&alias_chk) {
+            flags.push(f);
         }
 
         let status = if raw.status == QueryStatus::OutOfBounds {
@@ -2483,11 +2944,12 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
             los_sign: los_sign_str,
             epoch_date: raw.epoch_date.or(validated.epoch_date),
             swath_width_m: validated.swath_width_m,
+            effective_swath_width_m: raw.effective_swath_width_m,
             total_distance_km,
-            wavelength_m: raw.wavelength_m,
+            wavelength_m: wavelength_opt,
             orbit_direction: raw.orbit_direction,
-            nyquist_gradient_mm_per_px: Some(round_decimals(nyquist, 3)),
-            max_adjacent_gradient_mm_per_px: max_grad,
+            nyquist_gradient_mm_per_px: nyquist_opt.map(|n| round_decimals(n, 3)),
+            max_adjacent_gradient_mm_per_px: effective_max_grad,
             aliasing_warning_count,
             samples,
             invariant_flags: flags,
@@ -2500,20 +2962,23 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
         req: &WorkspaceSummaryRequest,
     ) -> Result<WorkspaceSummaryResponse, TsEngineError> {
         let mintpy_dir = validate_mintpy_rel_dir(workspace_root, &req.mintpy_rel_dir)?;
-        let raw = self
-            .backend
-            .fetch_summary(&mintpy_dir, req.conda_env_path.as_deref())?;
+        let raw = self.backend.fetch_summary(&mintpy_dir)?;
 
         let mut flags = Vec::new();
         for chk in [
-            evaluate_sign_invariant(Some(&raw.sensor.los_sign)),
+            evaluate_sign_invariant(Some(&raw.sensor.los_sign), raw.sensor.los_sign_explicit),
             evaluate_crs_grid_invariant(&raw.grid, &raw.companion_grids),
             evaluate_reference_pixel_invariant(
                 &raw.reference_pixel,
                 raw.grid.n_rows,
                 raw.grid.n_cols,
+                &raw.files_present,
             ),
-            evaluate_epoch_invariant(&raw.dates, None),
+            evaluate_epoch_invariant_with_presence(
+                &raw.dates,
+                None,
+                raw.files_present.timeseries_h5,
+            ),
         ] {
             if let Some(f) = check_to_flag(&chk) {
                 flags.push(f);
@@ -2548,31 +3013,33 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
             None => None,
         };
 
-        let primary = self
-            .backend
-            .fetch_summary(&mintpy_dir, req.conda_env_path.as_deref())?;
+        let primary = self.backend.fetch_summary(&mintpy_dir)?;
         let secondary = match compare_dir {
-            Some(dir) => Some(
-                self.backend
-                    .fetch_summary(&dir, req.conda_env_path.as_deref())?,
-            ),
+            Some(dir) => Some(self.backend.fetch_summary(&dir)?),
             None => None,
         };
 
-        let wavelength = primary
-            .sensor
-            .wavelength_m
-            .unwrap_or(DEFAULT_C_BAND_WAVELENGTH_M);
         let checks = vec![
-            evaluate_sign_invariant(Some(&primary.sensor.los_sign)),
-            evaluate_aliasing_invariant(req.max_adjacent_gradient_mm_per_px, wavelength),
+            evaluate_sign_invariant(
+                Some(&primary.sensor.los_sign),
+                primary.sensor.los_sign_explicit,
+            ),
+            evaluate_aliasing_invariant(
+                req.max_adjacent_gradient_mm_per_px,
+                primary.sensor.wavelength_m,
+            ),
             evaluate_crs_grid_invariant(&primary.grid, &primary.companion_grids),
             evaluate_reference_pixel_invariant(
                 &primary.reference_pixel,
                 primary.grid.n_rows,
                 primary.grid.n_cols,
+                &primary.files_present,
             ),
-            evaluate_epoch_invariant(&primary.dates, None),
+            evaluate_epoch_invariant_with_presence(
+                &primary.dates,
+                None,
+                primary.files_present.timeseries_h5,
+            ),
             evaluate_orbit_consistency_invariant(
                 &primary.sensor,
                 secondary.as_ref().map(|s| &s.sensor),
@@ -2584,12 +3051,14 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
         ];
 
         let mut pass_count = 0usize;
+        let mut info_count = 0usize;
         let mut warn_count = 0usize;
         let mut fail_count = 0usize;
         let mut flags = Vec::new();
         for c in &checks {
             match c.status {
                 AuditStatus::Pass => pass_count += 1,
+                AuditStatus::Info => info_count += 1,
                 AuditStatus::Warn => warn_count += 1,
                 AuditStatus::Fail => fail_count += 1,
             }
@@ -2601,13 +3070,16 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
             AuditStatus::Fail
         } else if warn_count > 0 {
             AuditStatus::Warn
-        } else {
+        } else if pass_count > 0 {
             AuditStatus::Pass
+        } else {
+            AuditStatus::Info
         };
 
         Ok(AuditInvariantsResponse {
             overall_status,
             pass_count,
+            info_count,
             warn_count,
             fail_count,
             checks,
@@ -2621,6 +3093,18 @@ pub fn default_engine(
     app_data_dir: PathBuf,
 ) -> TimeSeriesQueryEngine<PythonWorkerTimeSeriesBackend> {
     TimeSeriesQueryEngine::new(PythonWorkerTimeSeriesBackend::new(app_data_dir))
+}
+
+/// Trusted IPC-only helper allowing an optional Conda env override strictly
+/// validated against host-discovered environments. Never exposed to MCP tools.
+pub fn default_engine_with_trusted_env(
+    app_data_dir: PathBuf,
+    conda_env_path: Option<String>,
+) -> TimeSeriesQueryEngine<PythonWorkerTimeSeriesBackend> {
+    TimeSeriesQueryEngine::new(PythonWorkerTimeSeriesBackend::with_trusted_conda_env(
+        app_data_dir,
+        conda_env_path,
+    ))
 }
 
 #[cfg(test)]
@@ -2668,11 +3152,7 @@ mod tests {
             Ok(self.profile_result.clone().expect("profile_result"))
         }
 
-        fn fetch_summary(
-            &self,
-            mintpy_dir: &Path,
-            _conda_env_path: Option<&str>,
-        ) -> Result<RawWorkspaceSummary, TsEngineError> {
+        fn fetch_summary(&self, mintpy_dir: &Path) -> Result<RawWorkspaceSummary, TsEngineError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if mintpy_dir.to_string_lossy().contains("mintpy_desc") {
                 if let Some(sec) = &self.secondary_summary {
@@ -2733,6 +3213,7 @@ mod tests {
                 n_rows: 100,
                 n_cols: 120,
                 crs_epsg: Some(4326),
+                crs_utm_zone: None,
                 x_first: Some(-99.5),
                 y_first: Some(19.6),
                 x_step: Some(0.001),
@@ -2744,6 +3225,7 @@ mod tests {
                 n_rows: 100,
                 n_cols: 120,
                 crs_epsg: Some(4326),
+                crs_utm_zone: None,
                 x_first: Some(-99.5),
                 y_first: Some(19.6),
                 x_step: Some(0.001),
@@ -2756,6 +3238,7 @@ mod tests {
                 track_number: Some("143".to_owned()),
                 look_direction: Some("RIGHT".to_owned()),
                 los_sign: LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned(),
+                los_sign_explicit: true,
             },
             temporal: TemporalMetadata {
                 epoch_count: 6,
@@ -2804,17 +3287,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_traversal_absolute_and_symlink_with_zero_backend_calls() {
+    fn rejects_traversal_and_absolute_paths_with_zero_backend_calls() {
         let (ws, _) = make_temp_ws();
-        let outside = TestTempDir::new("outside");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(outside.path(), ws.path().join("sym_mintpy")).unwrap();
-
         let backend = FakeBackend::new();
         let calls = Arc::clone(&backend.calls);
         let engine = TimeSeriesQueryEngine::new(backend);
 
-        for bad in ["../outside", "/etc", "sym_mintpy", ""] {
+        for bad in ["../outside", "/etc", ""] {
             let req = QueryPointRequest {
                 mintpy_rel_dir: bad.to_owned(),
                 lat: Some(19.55),
@@ -2825,11 +3304,112 @@ mod tests {
                 step_date: None,
                 compare_ref_lat: None,
                 compare_ref_lon: None,
-                conda_env_path: None,
             };
             let err = engine.query_point(ws.path(), &req).unwrap_err();
             assert_eq!(err.code, INV_BOUNDS_007, "expected bounds error for {bad}");
         }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_root_and_intra_workspace_symlinks_with_zero_backend_calls() {
+        let (ws, mintpy) = make_temp_ws();
+        let outside = TestTempDir::new("outside");
+        std::os::unix::fs::symlink(outside.path(), ws.path().join("sym_mintpy")).unwrap();
+        let ext_file = outside.path().join("velocity.h5");
+        fs::write(&ext_file, b"fake").unwrap();
+        std::os::unix::fs::symlink(&ext_file, mintpy.join("velocity.h5")).unwrap();
+
+        let backend = FakeBackend::new();
+        let calls = Arc::clone(&backend.calls);
+        let engine = TimeSeriesQueryEngine::new(backend);
+
+        let err_root = engine
+            .query_point(
+                ws.path(),
+                &QueryPointRequest {
+                    mintpy_rel_dir: "sym_mintpy".to_owned(),
+                    lat: Some(19.55),
+                    lon: Some(-99.45),
+                    row: None,
+                    col: None,
+                    fit_model: None,
+                    step_date: None,
+                    compare_ref_lat: None,
+                    compare_ref_lon: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_root.code, INV_BOUNDS_007);
+
+        let err_inner = engine
+            .query_point(
+                ws.path(),
+                &QueryPointRequest {
+                    mintpy_rel_dir: "mintpy".to_owned(),
+                    lat: Some(19.55),
+                    lon: Some(-99.45),
+                    row: None,
+                    col: None,
+                    fit_model: None,
+                    step_date: None,
+                    compare_ref_lat: None,
+                    compare_ref_lon: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_inner.code, INV_BOUNDS_007);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn request_structs_deny_unknown_fields_and_reject_mixed_coords() {
+        assert!(serde_json::from_value::<QueryPointRequest>(json!({
+            "mintpy_rel_dir": "mintpy",
+            "row": 1,
+            "col": 2,
+            "conda_env_path": "/usr/bin/python3"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<QueryProfileRequest>(json!({
+            "mintpy_rel_dir": "mintpy",
+            "start_lat": 19.0, "start_lon": -99.0,
+            "end_lat": 19.1, "end_lon": -99.1,
+            "conda_env_path": "/usr/bin/python3"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<WorkspaceSummaryRequest>(json!({
+            "mintpy_rel_dir": "mintpy",
+            "conda_env_path": "/usr/bin/python3"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<AuditInvariantsRequest>(json!({
+            "mintpy_rel_dir": "mintpy",
+            "conda_env_path": "/usr/bin/python3"
+        }))
+        .is_err());
+
+        let (ws, _) = make_temp_ws();
+        let backend = FakeBackend::new();
+        let calls = Arc::clone(&backend.calls);
+        let err = TimeSeriesQueryEngine::new(backend)
+            .query_point(
+                ws.path(),
+                &QueryPointRequest {
+                    mintpy_rel_dir: "mintpy".to_owned(),
+                    lat: Some(999.0),
+                    lon: Some(-99.0),
+                    row: Some(1),
+                    col: Some(2),
+                    fit_model: None,
+                    step_date: None,
+                    compare_ref_lat: None,
+                    compare_ref_lon: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_COORDS");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
@@ -2844,6 +3424,7 @@ mod tests {
             lat: Some(19.55),
             lon: Some(-99.45),
             los_sign: Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned()),
+            los_sign_explicit: true,
             wavelength_m: Some(DEFAULT_C_BAND_WAVELENGTH_M),
             orbit_direction: Some("DESCENDING".to_owned()),
             reference_date: Some("20230101".to_owned()),
@@ -2852,6 +3433,8 @@ mod tests {
             reference_lat: Some(19.55),
             reference_lon: Some(-99.45),
             ref_ts_value_m: Some(-0.0),
+            ref_temporal_coherence: Some(0.95),
+            ref_dem_height_m: Some(2200.0),
             compare_reference_applied: false,
             velocity_m_yr: Some(-0.0),
             velocity_std_m_yr: Some(0.0),
@@ -2881,7 +3464,6 @@ mod tests {
                     step_date: None,
                     compare_ref_lat: None,
                     compare_ref_lon: None,
-                    conda_env_path: None,
                 },
             )
             .unwrap();
@@ -2898,6 +3480,7 @@ mod tests {
             lat: Some(19.55),
             lon: Some(-99.45),
             los_sign: Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned()),
+            los_sign_explicit: true,
             wavelength_m: Some(DEFAULT_C_BAND_WAVELENGTH_M),
             orbit_direction: Some("DESCENDING".to_owned()),
             reference_date: Some("20230101".to_owned()),
@@ -2906,6 +3489,8 @@ mod tests {
             reference_lat: None,
             reference_lon: None,
             ref_ts_value_m: Some(0.0),
+            ref_temporal_coherence: Some(0.95),
+            ref_dem_height_m: Some(2200.0),
             compare_reference_applied: false,
             velocity_m_yr: None,
             velocity_std_m_yr: None,
@@ -2930,7 +3515,6 @@ mod tests {
                     step_date: None,
                     compare_ref_lat: None,
                     compare_ref_lon: None,
-                    conda_env_path: None,
                 },
             )
             .unwrap();
@@ -2943,7 +3527,7 @@ mod tests {
     }
 
     #[test]
-    fn ols_models_fit_linear_seasonal_and_step_accurately() {
+    fn ols_models_fit_linear_seasonal_and_step_with_qr_and_preserve_epoch_flag() {
         let dates: Vec<String> = vec![
             "20230101", "20230301", "20230501", "20230701", "20230901", "20231101", "20240101",
             "20240301",
@@ -2984,8 +3568,61 @@ mod tests {
         assert!((res_step.step_offset_mm.unwrap() - (-45.0)).abs() < 1e-2);
         assert!(res_step.fit_rms_mm < 1e-2);
 
-        // Missing step_date rejected before backend invocation.
+        // Non-monotonic epochs preserve INV-EPOCH-005 flag instead of hard-erroring OLS_SINGULAR_DESIGN.
         let (ws, _) = make_temp_ws();
+        let mut dup_backend = FakeBackend::new();
+        dup_backend.point_result = Some(RawPointPayload {
+            status: QueryStatus::Ok,
+            row: Some(1),
+            col: Some(2),
+            lat: Some(19.5),
+            lon: Some(-99.4),
+            los_sign: Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned()),
+            los_sign_explicit: true,
+            wavelength_m: Some(DEFAULT_C_BAND_WAVELENGTH_M),
+            orbit_direction: Some("ASCENDING".to_owned()),
+            reference_date: Some("20230101".to_owned()),
+            reference_y: Some(0),
+            reference_x: Some(0),
+            reference_lat: None,
+            reference_lon: None,
+            ref_ts_value_m: Some(0.0),
+            ref_temporal_coherence: Some(0.9),
+            ref_dem_height_m: Some(2200.0),
+            compare_reference_applied: false,
+            velocity_m_yr: Some(-0.01),
+            velocity_std_m_yr: Some(0.001),
+            temporal_coherence: Some(0.9),
+            dem_height_m: Some(2200.0),
+            dates: vec!["20230101".to_owned(), "20230101".to_owned()],
+            raw_m: vec![0.0, -0.005],
+            corrected_m: vec![0.0, -0.005],
+            n_rows: Some(100),
+            n_cols: Some(120),
+        });
+        let dup_resp = TimeSeriesQueryEngine::new(dup_backend)
+            .query_point(
+                ws.path(),
+                &QueryPointRequest {
+                    mintpy_rel_dir: "mintpy".to_owned(),
+                    lat: None,
+                    lon: None,
+                    row: Some(1),
+                    col: Some(2),
+                    fit_model: Some(FitModel::Linear),
+                    step_date: None,
+                    compare_ref_lat: None,
+                    compare_ref_lon: None,
+                },
+            )
+            .unwrap();
+        assert!(dup_resp.fitted_mm.is_empty());
+        assert!(dup_resp
+            .invariant_flags
+            .iter()
+            .any(|f| f.code == INV_EPOCH_005 && f.severity == InvariantSeverity::Fail));
+
+        // Missing step_date rejected before backend invocation.
         let backend = FakeBackend::new();
         let calls = Arc::clone(&backend.calls);
         let err = TimeSeriesQueryEngine::new(backend)
@@ -3001,7 +3638,6 @@ mod tests {
                     step_date: None,
                     compare_ref_lat: None,
                     compare_ref_lon: None,
-                    conda_env_path: None,
                 },
             )
             .unwrap_err();
@@ -3016,7 +3652,10 @@ mod tests {
         backend.profile_result = Some(RawProfilePayload {
             status: QueryStatus::Ok,
             los_sign: Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned()),
+            los_sign_explicit: true,
             epoch_date: Some("20240101".to_owned()),
+            effective_swath_width_m: Some(0.0),
+            max_segment_gradient_mm_per_px: Some(18.5),
             wavelength_m: Some(DEFAULT_C_BAND_WAVELENGTH_M),
             orbit_direction: Some("DESCENDING".to_owned()),
             dates: vec!["20230101".to_owned(), "20240101".to_owned()],
@@ -3043,7 +3682,6 @@ mod tests {
                     valid: true,
                     velocity_m_yr: Some(-0.02),
                     velocity_std_m_yr: Some(0.001),
-                    // 16 mm jump over 1 pixel exceeds C-band lambda/4 = 13.866 mm/px!
                     cumulative_disp_m: Some(-0.016),
                     temporal_coherence: Some(0.85),
                     dem_height_m: Some(2241.0),
@@ -3062,12 +3700,12 @@ mod tests {
                     n_samples: Some(2),
                     swath_width_m: Some(0.0),
                     epoch_date: None,
-                    conda_env_path: None,
                 },
             )
             .unwrap();
         // ~10.49 km at lat 19.4 (definitely NOT 0.1 deg Euclidean)
         assert!((resp.total_distance_km - 10.49).abs() < 0.15);
+        assert_eq!(resp.max_adjacent_gradient_mm_per_px, Some(18.5));
         assert_eq!(resp.aliasing_warning_count, 1);
         assert_eq!(resp.samples[1].aliasing_risk, AliasingRisk::Exceeded);
         assert!(resp
@@ -3099,7 +3737,6 @@ mod tests {
                     mintpy_rel_dir: "mintpy".to_owned(),
                     compare_mintpy_rel_dir: Some("mintpy_desc".to_owned()),
                     max_adjacent_gradient_mm_per_px: Some(12.0), // warn for C-band
-                    conda_env_path: None,
                 },
             )
             .unwrap();
@@ -3124,6 +3761,132 @@ mod tests {
     }
 
     #[test]
+    fn honest_invariants_report_info_when_unevaluated_and_fail_on_present_nan_ref() {
+        let mut s = base_summary("ASCENDING", DEFAULT_C_BAND_WAVELENGTH_M);
+        s.sensor.los_sign_explicit = false;
+        s.sensor.wavelength_m = None;
+        s.grid.crs_epsg = None;
+        s.companion_grids[0].crs_epsg = None;
+        s.reference_pixel.dem_height_m = None; // geometry_h5 == true => MUST fail!
+
+        assert_eq!(
+            evaluate_sign_invariant(Some(&s.sensor.los_sign), false).status,
+            AuditStatus::Info
+        );
+        assert_eq!(
+            evaluate_aliasing_invariant(Some(5.0), None).status,
+            AuditStatus::Info
+        );
+        assert_eq!(
+            evaluate_crs_grid_invariant(&s.grid, &s.companion_grids).status,
+            AuditStatus::Info
+        );
+        assert_eq!(
+            evaluate_reference_pixel_invariant(
+                &s.reference_pixel,
+                s.grid.n_rows,
+                s.grid.n_cols,
+                &s.files_present
+            )
+            .status,
+            AuditStatus::Fail
+        );
+        // When geometry_h5 is absent, missing DEM is Info, not false Pass or Fail.
+        let mut absent_files = s.files_present.clone();
+        absent_files.geometry_h5 = false;
+        assert_eq!(
+            evaluate_reference_pixel_invariant(
+                &s.reference_pixel,
+                s.grid.n_rows,
+                s.grid.n_cols,
+                &absent_files
+            )
+            .status,
+            AuditStatus::Info
+        );
+        // Dual-track comparison fails when wavelength is missing on either side.
+        let mut other = s.sensor.clone();
+        other.wavelength_m = Some(DEFAULT_C_BAND_WAVELENGTH_M);
+        assert_eq!(
+            evaluate_orbit_consistency_invariant(&s.sensor, Some(&other)).status,
+            AuditStatus::Fail
+        );
+    }
+
+    #[test]
+    fn audit_outputs_conform_to_v3_contract_schema() {
+        let schema_raw = include_str!("../../contracts/v3/insar-ts-inspection.v1.json");
+        let schema: Value = serde_json::from_str(schema_raw).unwrap();
+        let flag_schema = &schema["$defs"]["InvariantFlag"]["properties"];
+        let check_schema = &schema["$defs"]["InvariantCheckResult"]["properties"];
+
+        let allowed_types = |node: &Value| -> Vec<String> {
+            node["type"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        };
+        let value_type = |v: &Value| -> &'static str {
+            match v {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            }
+        };
+
+        let (ws, _) = make_temp_ws();
+        fs::create_dir_all(ws.path().join("mintpy_desc")).unwrap();
+        let mut primary = base_summary("ASCENDING", DEFAULT_C_BAND_WAVELENGTH_M);
+        primary.companion_grids[0].n_cols = 999;
+        let secondary = base_summary("DESCENDING", DEFAULT_L_BAND_WAVELENGTH_M);
+        let mut backend = FakeBackend::new();
+        backend.summary_result = Some(primary);
+        backend.secondary_summary = Some(secondary);
+
+        let audit = TimeSeriesQueryEngine::new(backend)
+            .audit_invariants(
+                ws.path(),
+                &AuditInvariantsRequest {
+                    mintpy_rel_dir: "mintpy".to_owned(),
+                    compare_mintpy_rel_dir: Some("mintpy_desc".to_owned()),
+                    max_adjacent_gradient_mm_per_px: Some(12.0),
+                },
+            )
+            .unwrap();
+        let val = serde_json::to_value(&audit).unwrap();
+        assert_eq!(audit.checks.len(), 7);
+        for check in val["checks"].as_array().unwrap() {
+            if let Some(mv) = check.get("measured_value") {
+                assert!(allowed_types(&check_schema["measured_value"])
+                    .iter()
+                    .any(|t| t == value_type(mv)));
+            }
+            if let Some(th) = check.get("threshold") {
+                assert!(allowed_types(&check_schema["threshold"])
+                    .iter()
+                    .any(|t| t == value_type(th)));
+            }
+        }
+        for flag in val["invariant_flags"].as_array().unwrap() {
+            if let Some(mv) = flag.get("measured_value") {
+                assert!(allowed_types(&flag_schema["measured_value"])
+                    .iter()
+                    .any(|t| t == value_type(mv)));
+            }
+            if let Some(th) = flag.get("threshold") {
+                assert!(allowed_types(&flag_schema["threshold"])
+                    .iter()
+                    .any(|t| t == value_type(th)));
+            }
+        }
+    }
+
+    #[test]
     fn rejects_profile_bounds_and_non_monotonic_epochs() {
         let (ws, _) = make_temp_ws();
         let backend = FakeBackend::new();
@@ -3142,7 +3905,6 @@ mod tests {
                     n_samples: Some(513),
                     swath_width_m: Some(0.0),
                     epoch_date: None,
-                    conda_env_path: None,
                 },
             )
             .unwrap_err();
@@ -3160,7 +3922,6 @@ mod tests {
                     n_samples: Some(16),
                     swath_width_m: Some(6000.0),
                     epoch_date: None,
-                    conda_env_path: None,
                 },
             )
             .unwrap_err();

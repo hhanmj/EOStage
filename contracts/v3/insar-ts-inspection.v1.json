@@ -98,8 +98,8 @@
         "code": { "$ref": "#/$defs/InvariantCode" },
         "severity": { "$ref": "#/$defs/InvariantSeverity" },
         "message": { "type": "string", "minLength": 1 },
-        "measured_value": { "type": ["string", "number", "null"] },
-        "threshold": { "type": ["string", "number", "null"] },
+        "measured_value": { "type": ["string", "number", "boolean", "array", "object", "null"] },
+        "threshold": { "type": ["string", "number", "boolean", "array", "object", "null"] },
         "remediation": { "type": ["string", "null"] }
       }
     },
@@ -275,6 +275,7 @@
         "los_sign": { "type": "string" },
         "epoch_date": { "type": ["string", "null"] },
         "swath_width_m": { "type": "number" },
+        "effective_swath_width_m": { "type": ["number", "null"] },
         "total_distance_km": { "type": "number", "minimum": 0 },
         "wavelength_m": { "type": ["number", "null"] },
         "orbit_direction": { "type": ["string", "null"] },
@@ -327,6 +328,7 @@
         "n_rows": { "type": "integer", "minimum": 1 },
         "n_cols": { "type": "integer", "minimum": 1 },
         "crs_epsg": { "type": ["integer", "null"] },
+        "crs_utm_zone": { "type": ["string", "null"] },
         "x_first": { "type": ["number", "null"] },
         "y_first": { "type": ["number", "null"] },
         "x_step": { "type": ["number", "null"] },
@@ -458,10 +460,10 @@
       "properties": {
         "code": { "$ref": "#/$defs/InvariantCode" },
         "name": { "type": "string", "minLength": 1 },
-        "status": { "type": "string", "enum": ["pass", "warn", "fail"] },
+        "status": { "type": "string", "enum": ["pass", "info", "warn", "fail"] },
         "message": { "type": "string", "minLength": 1 },
-        "measured_value": { "type": ["string", "number", "null"] },
-        "threshold": { "type": ["string", "number", "null"] },
+        "measured_value": { "type": ["string", "number", "boolean", "array", "object", "null"] },
+        "threshold": { "type": ["string", "number", "boolean", "array", "object", "null"] },
         "remediation": { "type": ["string", "null"] }
       }
     },
@@ -471,14 +473,16 @@
       "required": [
         "overall_status",
         "pass_count",
+        "info_count",
         "warn_count",
         "fail_count",
         "checks",
         "invariant_flags"
       ],
       "properties": {
-        "overall_status": { "type": "string", "enum": ["pass", "warn", "fail"] },
+        "overall_status": { "type": "string", "enum": ["pass", "info", "warn", "fail"] },
         "pass_count": { "type": "integer", "minimum": 0 },
+        "info_count": { "type": "integer", "minimum": 0 },
         "warn_count": { "type": "integer", "minimum": 0 },
         "fail_count": { "type": "integer", "minimum": 0 },
         "checks": {

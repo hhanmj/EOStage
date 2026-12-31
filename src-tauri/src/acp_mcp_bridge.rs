@@ -351,6 +351,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Read,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "mintpy_rel_dir": { "type": "string", "minLength": 1, "description": "Workspace-relative path to MintPy output directory" },
                     "lat": { "type": "number", "minimum": -90, "maximum": 90 },
@@ -371,6 +372,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Read,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "mintpy_rel_dir": { "type": "string", "minLength": 1 },
                     "start_lat": { "type": "number", "minimum": -90, "maximum": 90 },
@@ -390,6 +392,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Read,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "mintpy_rel_dir": { "type": "string", "minLength": 1 }
                 },
@@ -402,6 +405,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Read,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "mintpy_rel_dir": { "type": "string", "minLength": 1 },
                     "compare_mintpy_rel_dir": { "type": "string", "minLength": 1 },
@@ -4731,6 +4735,7 @@ mod tests {
                     lat: Some(19.4326),
                     lon: Some(-99.1332),
                     los_sign: Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned()),
+                    los_sign_explicit: true,
                     wavelength_m: Some(DEFAULT_C_BAND_WAVELENGTH_M),
                     orbit_direction: Some("DESCENDING".to_owned()),
                     reference_date: Some("20230101".to_owned()),
@@ -4739,6 +4744,8 @@ mod tests {
                     reference_lat: Some(19.31),
                     reference_lon: Some(-99.24),
                     ref_ts_value_m: Some(0.0),
+                    ref_temporal_coherence: Some(0.92),
+                    ref_dem_height_m: Some(2240.0),
                     compare_reference_applied: false,
                     velocity_m_yr: Some(-0.025),
                     velocity_std_m_yr: Some(0.002),
@@ -4766,7 +4773,10 @@ mod tests {
                 Ok(RawProfilePayload {
                     status: crate::insar_ts_engine::QueryStatus::Ok,
                     los_sign: Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned()),
+                    los_sign_explicit: true,
                     epoch_date: Some("20240101".to_owned()),
+                    effective_swath_width_m: Some(0.0),
+                    max_segment_gradient_mm_per_px: Some(16.0),
                     wavelength_m: Some(DEFAULT_C_BAND_WAVELENGTH_M),
                     orbit_direction: Some("DESCENDING".to_owned()),
                     dates: vec!["20230101".to_owned(), "20240101".to_owned()],
@@ -4804,7 +4814,6 @@ mod tests {
             fn fetch_summary(
                 &self,
                 _mintpy_dir: &Path,
-                _conda_env_path: Option<&str>,
             ) -> Result<RawWorkspaceSummary, TsEngineError> {
                 Ok(RawWorkspaceSummary {
                     files_present: FilesPresent {
@@ -4819,6 +4828,7 @@ mod tests {
                         n_rows: 100,
                         n_cols: 120,
                         crs_epsg: Some(4326),
+                        crs_utm_zone: None,
                         x_first: Some(-99.5),
                         y_first: Some(19.6),
                         x_step: Some(0.001),
@@ -4830,6 +4840,7 @@ mod tests {
                         n_rows: 100,
                         n_cols: 120,
                         crs_epsg: Some(4326),
+                        crs_utm_zone: None,
                         x_first: Some(-99.5),
                         y_first: Some(19.6),
                         x_step: Some(0.001),
@@ -4842,6 +4853,7 @@ mod tests {
                         track_number: Some("143".to_owned()),
                         look_direction: Some("RIGHT".to_owned()),
                         los_sign: LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned(),
+                        los_sign_explicit: true,
                     },
                     temporal: TemporalMetadata {
                         epoch_count: 2,
@@ -5001,7 +5013,22 @@ mod tests {
             assert_eq!(t["annotations"]["readOnlyHint"], json!(true));
             assert_eq!(t["annotations"]["destructiveHint"], json!(false));
             assert_eq!(t["annotations"]["eostageTier"], json!("read"));
+            assert_eq!(t["inputSchema"]["additionalProperties"], json!(false));
         }
+
+        // 0. Reject arbitrary conda_env_path injection on Read-tier MCP tool.
+        let env_inject = post(json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {
+                "name": "eostage_insar_ts_query_point",
+                "arguments": {
+                    "mintpy_rel_dir": "mintpy",
+                    "row": 10, "col": 20,
+                    "conda_env_path": "/bin/sh"
+                }
+            }
+        }));
+        assert_eq!(env_inject["result"]["isError"], json!(true), "{env_inject}");
 
         // 1. query_point
         let pt = post(json!({
@@ -5074,7 +5101,9 @@ mod tests {
             audit["result"]["structuredContent"]["overall_status"],
             json!("pass")
         );
-        assert_eq!(audit["result"]["structuredContent"]["pass_count"], json!(7));
+        // INV-ALIAS-002 is honestly `info` when no spatial gradient is supplied.
+        assert_eq!(audit["result"]["structuredContent"]["pass_count"], json!(6));
+        assert_eq!(audit["result"]["structuredContent"]["info_count"], json!(1));
 
         assert_eq!(backend.confirm_calls.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&ws_path);

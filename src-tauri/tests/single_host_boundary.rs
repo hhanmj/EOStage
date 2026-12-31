@@ -1451,8 +1451,12 @@ fn insar_ts_commands_are_registered_and_guarded() {
             "{command} must run off the window thread"
         );
         assert!(
-            body.contains("default_engine(data_dir)"),
-            "{command} must delegate to insar_ts_engine"
+            body.contains("authorize_workspace_root(&app, &request.workspace_dir)"),
+            "{command} must verify host-authorized workspace root"
+        );
+        assert!(
+            body.contains("default_engine_with_trusted_env(data_dir, request.conda_env_path)"),
+            "{command} must delegate to insar_ts_engine with host-validated env"
         );
     }
 }
