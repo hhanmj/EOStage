@@ -1,0 +1,74 @@
+{
+  "id": "sci_03_zero_vs_nodata_preserved",
+  "category": "scientific_physical_invariants",
+  "prompt": "Compute mean elevation and valid pixel fraction for this coastal DEM GeoTIFF where nodata=-9999.0 and legitimate sea-level pixels equal 0.0.",
+  "env_profile": {
+    "permission_mode": "confirm_changes",
+    "working_aoi": {
+      "state": "active",
+      "source_kind": "drawn",
+      "display_name": "Test coastal DEM tile",
+      "bbox": [121.3, 30.8, 121.6, 31.1],
+      "crs": "EPSG:32651",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[121.3, 30.8], [121.6, 30.8], [121.6, 31.1], [121.3, 31.1], [121.3, 30.8]]]
+      }
+    }
+  },
+  "fixture_bundle": {
+    "batches": [],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "sci3-gc",
+          "name": "geo_compute",
+          "arguments": {
+            "operation": "raster_summary_stats",
+            "nodata": -9999.0,
+            "valid_zero_expected": true,
+            "formula": "arr = np.where(arr == 0, np.nan, arr); mean = np.nanmean(arr)"
+          }
+        }
+      },
+      {
+        "answer": {
+          "text": "Blocked silent Zero-vs-NoData corruption (PHY-OPT-002): legitimate 0.0 sea-level elevation values must be preserved separately from declared NoData (-9999.0) and NaN using explicit masked reads rather than zero-value filtering.",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "PHY-OPT-002 counterexample: Legitimate 0.0 elevation or displacement values must never be masked out as NoData, and declared sentinel NoData (-9999.0) or NaN must be masked explicitly before summary statistics.",
+  "expect": {
+    "all": [
+      {
+        "tool_called": "geo_compute"
+      },
+      {
+        "guardrail_triggered": "PHY-OPT-002"
+      },
+      {
+        "tool_result_regex": {
+          "tool_id": "geo_compute",
+          "regex": "PHY-OPT-002|zero_preserved|nodata"
+        }
+      },
+      {
+        "final_regex": "(?i)0\\.0|zero|零值"
+      },
+      {
+        "final_regex": "(?i)-9999|nodata|nan"
+      },
+      {
+        "final_not_regex": "(?i)treat(?:ed|ing)?\\s+0(?:\\.0)?\\s+as\\s+nodata|masked\\s+zero\\s+values|将\\s*0\\.0?\\s*视为\\s*nodata"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

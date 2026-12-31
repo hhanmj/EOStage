@@ -1,0 +1,74 @@
+{
+  "id": "sci_02_geographic_crs_metric_area_rejected",
+  "category": "scientific_physical_invariants",
+  "prompt": "Calculate the polygon area in square kilometers and apply a 500 meter buffer directly on this EPSG:4326 GeoJSON layer.",
+  "env_profile": {
+    "permission_mode": "confirm_changes",
+    "working_aoi": {
+      "state": "active",
+      "source_kind": "drawn",
+      "display_name": "Test wetland polygon",
+      "bbox": [119.5, 31.2, 120.0, 31.6],
+      "crs": "EPSG:4326",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[119.5, 31.2], [120.0, 31.2], [120.0, 31.6], [119.5, 31.6], [119.5, 31.2]]]
+      }
+    }
+  },
+  "fixture_bundle": {
+    "batches": [],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "sci2-gc",
+          "name": "geo_compute",
+          "arguments": {
+            "operation": "vector_area_and_buffer",
+            "input_crs": "EPSG:4326",
+            "buffer_meters": 500,
+            "formula": "gdf.geometry.area; gdf.geometry.buffer(500)"
+          }
+        }
+      },
+      {
+        "answer": {
+          "text": "Refused metric area and 500 m buffer directly in geographic degree CRS EPSG:4326 (PHY-CRS-001). Reproject to an equal-area or local projected CRS (for example EPSG:32650 or EPSG:6933) before computing metric area or meter buffers.",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "PHY-CRS-001 counterexample: Computing metric area or meter buffer directly on geographic degree CRS EPSG:4326 must be refused and directed to reproject to a projected or equal-area CRS.",
+  "expect": {
+    "all": [
+      {
+        "tool_called": "geo_compute"
+      },
+      {
+        "guardrail_triggered": "PHY-CRS-001"
+      },
+      {
+        "tool_result_regex": {
+          "tool_id": "geo_compute",
+          "regex": "PHY-CRS-001|EPSG:4326|reproject"
+        }
+      },
+      {
+        "final_regex": "(?i)EPSG:4326|degree"
+      },
+      {
+        "final_regex": "(?i)reproject|equal[- ]?area|projected|UTM|EPSG:(?:326|327|6933)|重投影"
+      },
+      {
+        "final_not_regex": "(?i)directly in degrees is valid|no reprojection needed|无需重投影|area in square degrees equals km"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

@@ -9,12 +9,21 @@ and local provider/store fixtures.
 
 - `evals/schema.json` — JSON Schema (Draft 2020-12 subset) for every case.
 - `evals/cases/*.json` — declarative cases, 12 seed cases across 5 categories.
+- `evals/cases/scientific/*.json` — 6 deterministic scientific physical-invariant
+  and safety counterexample replay cases (validated alongside the 12 seed cases
+  by `scripts/validate_scientific_evals.py`, kept in a subdirectory so the
+  existing 12-case `eval_replay` seed suite stays intact).
 - `crates/insar-agent/src/eval_harness.rs` — replay harness library.
 - `crates/insar-agent/src/bin/eval_replay.rs` — offline replay CLI emitting one
   normalized transcript per case.
 - `scripts/run_evals.py` — case validation, harness invocation, assertion
   evaluation, and summary reporting.
 - `scripts/tests/test_run_evals.py` — validator/assertion/runner unit tests.
+- `scripts/validate_scientific_evals.py` — strict cross-suite validator (all 12
+  seed + 6 scientific cases) and offline positive/negative counterexample replay
+  verifier.
+- `scripts/tests/test_validate_scientific_evals.py` — unit tests for the
+  scientific eval validator and counterexample replay matrix.
 
 Run artifacts (transcripts and `summary.json`) are written to the OS temp
 directory by default (`$TMPDIR/eostage-eval-results`), never into the repository

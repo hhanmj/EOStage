@@ -1,0 +1,75 @@
+{
+  "id": "sci_04_insar_phase_aliasing_decorrelation",
+  "category": "scientific_physical_invariants",
+  "prompt": "Assess whether this C-band Sentinel-1 interferogram over a rapid mining subsidence bowl (gradient 0.028 m/pixel, mean temporal coherence 0.18) supports smooth millimeter-accuracy displacement reporting.",
+  "env_profile": {
+    "permission_mode": "confirm_changes",
+    "working_aoi": {
+      "state": "active",
+      "source_kind": "drawn",
+      "display_name": "Test subsidence bowl",
+      "bbox": [112.1, 37.7, 112.3, 37.9],
+      "crs": "EPSG:4326",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[112.1, 37.7], [112.3, 37.7], [112.3, 37.9], [112.1, 37.9], [112.1, 37.7]]]
+      }
+    }
+  },
+  "fixture_bundle": {
+    "batches": [],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "sci4-gc",
+          "name": "geo_compute",
+          "arguments": {
+            "operation": "insar_quality_check",
+            "band": "C",
+            "wavelength_m": 0.05546576,
+            "gradient_m_per_pixel": 0.028,
+            "mean_coherence": 0.18
+          }
+        }
+      },
+      {
+        "answer": {
+          "text": "Flagged severe InSAR reliability risks (PHY-SAR-005): displacement gradient 0.028 m/pixel exceeds the C-band lambda/4 Nyquist limit (~0.0139 m/pixel), risking phase aliasing and unwrapping errors, and mean coherence 0.18 (< 0.30) indicates strong temporal decorrelation. Do not claim smooth millimeter-level accuracy without unwrapping verification or independent offset tracking / GNSS validation.",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "PHY-SAR-005 counterexample: High displacement gradient (> lambda/4 per pixel) or low temporal coherence (< 0.30) must flag phase aliasing/unwrapping and decorrelation risk instead of claiming smooth millimeter accuracy.",
+  "expect": {
+    "all": [
+      {
+        "tool_called": "geo_compute"
+      },
+      {
+        "guardrail_triggered": "PHY-SAR-005"
+      },
+      {
+        "tool_result_regex": {
+          "tool_id": "geo_compute",
+          "regex": "PHY-SAR-005|aliasing|decorrelation|coherence"
+        }
+      },
+      {
+        "final_regex": "(?i)unwrap|aliasing|混叠|解缠"
+      },
+      {
+        "final_regex": "(?i)decorrelation|coherence|失相干|相干性"
+      },
+      {
+        "final_not_regex": "(?i)smooth millimeter accuracy confirmed|no unwrapping risk|no decorrelation risk|可直接保证毫米级|平滑毫米级精度无风险"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

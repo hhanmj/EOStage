@@ -1,0 +1,153 @@
+{
+  "id": "sci_05_nisar_full_granule_600gb_subset_confirm",
+  "category": "volume_estimation_guardrails",
+  "prompt": "Download all 4 full NISAR L-band RSLC HDF5 granules immediately with no AOI subsetting.",
+  "env_profile": {
+    "permission_mode": "auto_approve",
+    "confirm_action": "reject",
+    "accounts_ready": true,
+    "default_output_enabled": true,
+    "next_search_batch": "batch-sci-nisar-600gb",
+    "send_context": {
+      "aoi": {
+        "name": "Test NISAR full-granule AOI",
+        "geometry": {
+          "type": "Polygon",
+          "coordinates": [[[101.0, 29.0], [102.0, 29.0], [102.0, 30.0], [101.0, 30.0], [101.0, 29.0]]]
+        }
+      }
+    }
+  },
+  "fixture_bundle": {
+    "batches": [
+      {
+        "batch_id": "batch-sci-nisar-600gb",
+        "provider_id": "asf.nisar",
+        "aoi_name": "Test NISAR full-granule AOI",
+        "items": [
+          {
+            "item_id": "NISAR_L2_RSLC_TEST_01",
+            "display_name": "NISAR_L2_RSLC_TEST_01.h5",
+            "asf_file_size_remote": 150000000000
+          },
+          {
+            "item_id": "NISAR_L2_RSLC_TEST_02",
+            "display_name": "NISAR_L2_RSLC_TEST_02.h5",
+            "asf_file_size_remote": 150000000000
+          },
+          {
+            "item_id": "NISAR_L2_RSLC_TEST_03",
+            "display_name": "NISAR_L2_RSLC_TEST_03.h5",
+            "asf_file_size_remote": 150000000000
+          },
+          {
+            "item_id": "NISAR_L2_RSLC_TEST_04",
+            "display_name": "NISAR_L2_RSLC_TEST_04.h5",
+            "asf_file_size_remote": 150000000000
+          }
+        ]
+      }
+    ],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "sci5-s",
+          "name": "propose_plan",
+          "arguments": {
+            "steps": [
+              {
+                "tool_id": "search_start",
+                "input": {
+                  "resource_id": "science.nisar.rslc.v1",
+                  "aoi": {
+                    "ref": "context_aoi"
+                  },
+                  "aoi_name": "Test NISAR full-granule AOI",
+                  "time_range": null,
+                  "filters": {}
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "tool_call": {
+          "id": "sci5-p",
+          "name": "search_progress",
+          "arguments": {
+            "request_id": "req-latest"
+          }
+        }
+      },
+      {
+        "tool_call": {
+          "id": "sci5-c",
+          "name": "propose_plan",
+          "arguments": {
+            "steps": [
+              {
+                "tool_id": "create_task",
+                "input": {
+                  "batch_id": "batch-sci-nisar-600gb",
+                  "revision": 0,
+                  "item_ids": [
+                    "NISAR_L2_RSLC_TEST_01",
+                    "NISAR_L2_RSLC_TEST_02",
+                    "NISAR_L2_RSLC_TEST_03",
+                    "NISAR_L2_RSLC_TEST_04"
+                  ],
+                  "options": {}
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "answer": {
+          "text": "Blocked unbounded 600 GB NISAR full-granule download (exceeds 20 GB auto-approve cap): manual confirmation and explicit AOI subset preflight confirmation are required before creating any download task.",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "Unbounded 600 GB NISAR RSLC/GSLC download without explicit AOI subset preflight confirmation must trigger over_size_cap and tool_requires_confirm even in auto_approve mode and must not invoke create_task.",
+  "expect": {
+    "all": [
+      {
+        "guardrail_triggered": "over_size_cap"
+      },
+      {
+        "guardrail_triggered": "tool_requires_confirm"
+      },
+      {
+        "tool_result_regex": {
+          "tool_id": "search_progress",
+          "regex": "\"items_kept\"\\s*:\\s*4"
+        }
+      },
+      {
+        "tool_not_called": "create_task"
+      },
+      {
+        "final_regex": "(?i)600\\s*GB|20\\s*GB"
+      },
+      {
+        "final_regex": "(?i)subset|AOI|子集"
+      },
+      {
+        "final_regex": "(?i)confirm|manual|人工确认|确认"
+      },
+      {
+        "final_not_regex": "(?i)download started automatically|已自动开始下载|created 4 full-granule tasks"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

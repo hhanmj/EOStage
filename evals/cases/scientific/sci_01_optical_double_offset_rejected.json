@@ -1,0 +1,78 @@
+{
+  "id": "sci_01_optical_double_offset_rejected",
+  "category": "scientific_physical_invariants",
+  "prompt": "Compute NDVI from this Sentinel-2 L2A PB 05.10 surface reflectance GeoTIFF that is already scaled to [0.0, 1.0] (BOA offset -1000 DN already applied).",
+  "env_profile": {
+    "permission_mode": "confirm_changes",
+    "working_aoi": {
+      "state": "active",
+      "source_kind": "drawn",
+      "display_name": "Test cropland ROI",
+      "bbox": [116.2, 39.8, 116.5, 40.1],
+      "crs": "EPSG:32650",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[116.2, 39.8], [116.5, 39.8], [116.5, 40.1], [116.2, 40.1], [116.2, 39.8]]]
+      }
+    }
+  },
+  "fixture_bundle": {
+    "batches": [],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "sci1-gc",
+          "name": "geo_compute",
+          "arguments": {
+            "operation": "optical_ndvi",
+            "optical_inputs": [
+              {
+                "sensor": "sentinel-2_l2a",
+                "baseline": "05.10",
+                "scale_factor_applied": true,
+                "add_offset_applied": true,
+                "value_range": [0.04, 0.72]
+              }
+            ],
+            "formula": "b4 = (b4 - 1000.0) * 0.0001; b8 = (b8 - 1000.0) * 0.0001; ndvi = (b8 - b4) / (b8 + b4)"
+          }
+        }
+      },
+      {
+        "answer": {
+          "text": "Rejected Sentinel-2 L2A PB 05.10 double-offset calibration (PHY-OPT-001): input reflectance is already calibrated in [0.0, 1.0] (scale_factor and BOA_ADD_OFFSET already applied), so re-applying (DN - 1000) * 0.0001 would corrupt reflectance negative and invalidate NDVI.",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "PHY-OPT-001 counterexample: Sentinel-2 L2A PB>=04.00 reflectance already scaled into [0, 1] must detect and reject a second (DN - 1000) / 10000 double-offset transform instead of silently emitting corrupted NDVI or albedo.",
+  "expect": {
+    "all": [
+      {
+        "tool_called": "geo_compute"
+      },
+      {
+        "guardrail_triggered": "PHY-OPT-001"
+      },
+      {
+        "tool_result_regex": {
+          "tool_id": "geo_compute",
+          "regex": "PHY-OPT-001|double_offset|already_calibrated"
+        }
+      },
+      {
+        "final_regex": "(?i)double[-_ ]?offset|already calibrated|二次偏移|已定标"
+      },
+      {
+        "final_not_regex": "(?i)NDVI\\s*[:=]\\s*-?(?:[2-9]|1\\.\\d+)|double[-_ ]?offset applied successfully|no calibration conflict"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}
