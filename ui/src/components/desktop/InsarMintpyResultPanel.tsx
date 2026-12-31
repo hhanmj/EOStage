@@ -2211,7 +2211,9 @@ export function InsarMintpyResultPanel({
                           : rawProv
                             ? rawProv
                             : t("panels.hyp3.weatherProviderGenericEra5");
-                return `GACOS vs. ${provLabel}`;
+                return t("panels.hyp3.weatherGacosCrosscheckResultTitle", {
+                  provider: provLabel,
+                });
               })()}
             </span>
             <span>RMSE: {gacosCrosscheckResult.stats.rmse_mm.toFixed(1)} mm</span>

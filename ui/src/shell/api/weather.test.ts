@@ -496,6 +496,41 @@ describe("weather API & PR #332 IPC contracts", () => {
       resolveGacosRelDirFromCfg('mintpy.troposphericDelay.gacosDir = "../GACOS"\n'),
       { ok: true, relDir: 'mintpy/"../GACOS"' },
     );
+    // Absent cfg -> GACOS; present empty cfg -> mintpy/GACOS; case-sensitive key match; reject backslash.
+    assert.deepEqual(resolveGacosRelDirFromCfg(null), { ok: true, relDir: "GACOS" });
+    assert.deepEqual(resolveGacosRelDirFromCfg(undefined), { ok: true, relDir: "GACOS" });
+    assert.deepEqual(resolveGacosRelDirFromCfg(""), { ok: true, relDir: "mintpy/GACOS" });
+    assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericdelay.gacosDir = ../OTHER\n"), {
+      ok: true,
+      relDir: "mintpy/GACOS",
+    });
+    assert.deepEqual(resolveGacosRelDirFromCfg("mintpy.troposphericDelay.gacosDir = a\\b\n"), {
+      ok: false,
+      reason: "outside_workspace",
+    });
+    assert.deepEqual(
+      buildGacosCrosscheckPayload({
+        workspaceDir: "/ws",
+        gacosRelDir: "a\\b",
+        rawDates: ["2025-07-14T13:00:00Z"],
+        stagedFiles: [f13],
+        sampleLat: 19.43,
+        sampleLon: -99.13,
+      }),
+      { ok: false, reason: "invalid_gacos_dir" },
+    );
+    // Mixed date-only + exact-UTC on same calendar day MUST be treated as ambiguous.
+    assert.deepEqual(
+      buildGacosCrosscheckPayload({
+        workspaceDir: "/ws",
+        gacosRelDir: "GACOS",
+        rawDates: ["20250714", "2025-07-14T13:00:00Z", "2025-07-14T13:00:00Z"],
+        stagedFiles: [f13],
+        sampleLat: 19.43,
+        sampleLon: -99.13,
+      }),
+      { ok: false, reason: "ambiguous_days", ambiguousDayCount: 1 },
+    );
   });
 
   it("serializes CDS save and clear mutations through a FIFO queue with zero unhandledRejection on failure", async () => {

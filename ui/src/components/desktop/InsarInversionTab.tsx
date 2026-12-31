@@ -846,7 +846,8 @@ export function InsarInversionTab({
   useEffect(() => {
     setWorkspaceDir("");
     const batchKey = `${deployment}|${selectedBatchName ?? ""}`;
-    if (prevBatchKeyRef.current !== null && prevBatchKeyRef.current !== batchKey) {
+    const batchChanged = prevBatchKeyRef.current !== null && prevBatchKeyRef.current !== batchKey;
+    if (batchChanged) {
       hydrateGenRef.current += 1;
       pipelineRunOpRef.current += 1;
       activePipelineRunRef.current = null;
@@ -859,6 +860,10 @@ export function InsarInversionTab({
       setRunningPipeline(false);
     }
     prevBatchKeyRef.current = batchKey;
+    activeWorkspaceRef.current = "";
+    setActivePipelineWs("");
+    setPipelineStatus(null);
+    setPixelData(null);
     setWorkspaceResult(null);
     setWorkspaceError(null);
     setWorkspaceErrorCode(null);
@@ -894,9 +899,6 @@ export function InsarInversionTab({
     pixelQueryTrackerRef.current.resetOverlay();
     setOverviewData(null);
     setCorrectionsReport(null);
-    if (!runningPipeline) {
-      setActivePipelineWs("");
-    }
   }, [selectedBatchName, deployment]);
 
   const activeStack = useMemo(
@@ -913,18 +915,38 @@ export function InsarInversionTab({
   }, [activeStack?.stack_id]);
 
   const activeStackId = activeStack?.stack_id ?? "";
-  const activeStackOwnsCurrentWs = Boolean(
-    activeStack &&
+  // Separate Workbench/hydrated workspace ownership (`batchName === null`) from Classic
+  // batch selection (`selectedBatchName`) so Workbench workspace /B never gets blanked
+  // or mislabeled by Classic's unrelated selection A.
+  const isWorkbenchBoundView =
+    overviewMeta !== null &&
+    overviewMeta.workspaceDir === activeWsNorm &&
+    overviewMeta.batchName === null;
+  const effectiveStack = isWorkbenchBoundView && activeWsNorm
+    ? (manifestStacks.find((s) => normalizeWsPath(s.workspace_dir) === activeWsNorm) ??
+        (overviewMeta.stackId !== ""
+          ? (manifestStacks.find((s) => s.stack_id === overviewMeta.stackId) ?? null)
+          : null))
+    : activeStack;
+  const effectiveStackOwnsCurrentWs = Boolean(
+    effectiveStack &&
       (!activeWsNorm ||
-        normalizeWsPath(activeStack.workspace_dir) === activeWsNorm ||
-        (workspaceResult?.stack_id && workspaceResult.stack_id === activeStack.stack_id)),
+        normalizeWsPath(effectiveStack.workspace_dir) === activeWsNorm ||
+        Boolean(
+          workspaceResult &&
+            workspaceResult.stack_id === effectiveStack.stack_id &&
+            normalizeWsPath(workspaceResult.workspace_dir) === activeWsNorm,
+        )),
   );
   const overviewData =
     overviewMeta &&
     overviewMeta.workspaceDir === activeWsNorm &&
-    (overviewMeta.stackId !== ""
-      ? overviewMeta.stackId === activeStackId
-      : overviewMeta.batchName === null || overviewMeta.batchName === selectedBatchName)
+    (overviewMeta.batchName !== null
+      ? overviewMeta.batchName === selectedBatchName &&
+        (overviewMeta.stackId === "" || overviewMeta.stackId === activeStackId)
+      : !effectiveStack ||
+        overviewMeta.stackId === "" ||
+        overviewMeta.stackId === effectiveStack.stack_id)
       ? overviewMeta.data
       : null;
 
@@ -2600,7 +2622,7 @@ export function InsarInversionTab({
                   (st) => normalizeWsPath(st.workspace_dir) === normIncoming,
                 );
                 setOverviewData(ov, {
-                  batchName: matchedStack ? matchedStack.stack_id : null,
+                  batchName: null,
                   stackId: matchedStack ? matchedStack.stack_id : "",
                   workspaceDir: trimmed,
                 });
@@ -2628,7 +2650,8 @@ export function InsarInversionTab({
       },
       pushOverviewToMap: (preferredTitle?: string | null) => {
         if (!onPushToMap || !overviewData) return;
-        const rawStackName = activeStack?.name?.trim() || null;
+        const mapStack = effectiveStack;
+        const rawStackName = mapStack?.name?.trim() || null;
         const cleanTitle =
           preferredTitle?.trim() && (!rawStackName || rawStackName.toLowerCase() === "interferograms")
             ? preferredTitle.trim()
@@ -2637,9 +2660,9 @@ export function InsarInversionTab({
           overview: overviewData,
           workspaceDir: activePipelineWs,
           condaEnvPath: effectiveCondaPrefix,
-          stackId: activeStack?.stack_id ?? null,
+          stackId: mapStack?.stack_id ?? null,
           stackName: cleanTitle,
-          sourceKind: activeStack?.source_kind ?? "hyp3",
+          sourceKind: mapStack?.source_kind ?? "hyp3",
           pipelineStatus,
           deramp: corrDeramp,
           troposphere: tropoMethod,
@@ -2699,7 +2722,7 @@ export function InsarInversionTab({
               (st) => normalizeWsPath(st.workspace_dir) === normalizeWsPath(trimmed),
             );
             setOverviewData(freshOverview, {
-              batchName: matchedStack ? matchedStack.stack_id : null,
+              batchName: null,
               stackId: matchedStack ? matchedStack.stack_id : "",
               workspaceDir: trimmed,
             });
@@ -2721,7 +2744,11 @@ export function InsarInversionTab({
         ) {
           return;
         }
-        const rawStackName = activeStack?.name?.trim() || null;
+        const matchedForPush =
+          manifestStacksRef.current.find(
+            (st) => normalizeWsPath(st.workspace_dir) === normalizeWsPath(trimmed),
+          ) ?? null;
+        const rawStackName = matchedForPush?.name?.trim() || null;
         const cleanTitle =
           preferredTitle?.trim() && (!rawStackName || rawStackName.toLowerCase() === "interferograms")
             ? preferredTitle.trim()
@@ -2730,9 +2757,9 @@ export function InsarInversionTab({
           overview: freshOverview,
           workspaceDir: trimmed,
           condaEnvPath: effectiveCondaPrefix,
-          stackId: activeStack?.stack_id ?? null,
+          stackId: matchedForPush?.stack_id ?? null,
           stackName: cleanTitle,
-          sourceKind: sourceKindOverride?.trim() || activeStack?.source_kind || "hyp3",
+          sourceKind: sourceKindOverride?.trim() || matchedForPush?.source_kind || "hyp3",
           pipelineStatus: freshStatus,
           deramp: corrDeramp,
           troposphere: tropoMethod,
@@ -2985,19 +3012,19 @@ export function InsarInversionTab({
         bbox = candidate;
       }
     }
-    if (!bbox && activeStackOwnsCurrentWs && activeStack?.common_bounds && activeStack.common_bounds.length >= 4) {
-      if (activeStack.crs_epsg === 4326) {
+    if (!bbox && effectiveStackOwnsCurrentWs && effectiveStack?.common_bounds && effectiveStack.common_bounds.length >= 4) {
+      if (effectiveStack.crs_epsg === 4326) {
         const candidate: [number, number, number, number] = [
-          Number(activeStack.common_bounds[0]),
-          Number(activeStack.common_bounds[1]),
-          Number(activeStack.common_bounds[2]),
-          Number(activeStack.common_bounds[3]),
+          Number(effectiveStack.common_bounds[0]),
+          Number(effectiveStack.common_bounds[1]),
+          Number(effectiveStack.common_bounds[2]),
+          Number(effectiveStack.common_bounds[3]),
         ];
         if (isValidWgs84Bbox(candidate)) {
           bbox = candidate;
         }
-      } else if (activeStack.crs_epsg != null) {
-        const converted = utmBoundsToWgs84Bbox(activeStack.common_bounds, activeStack.crs_epsg);
+      } else if (effectiveStack.crs_epsg != null) {
+        const converted = utmBoundsToWgs84Bbox(effectiveStack.common_bounds, effectiveStack.crs_epsg);
         if (converted) {
           bbox = converted;
         } else {
@@ -3007,15 +3034,15 @@ export function InsarInversionTab({
     }
     if (!bbox) return { ok: false, reason: "missing_inputs" };
 
-    // Extract real SAR acquisition UTC timestamps from granule filenames only when activeStack owns this workspace.
-    const granuleUtcByDate = activeStackOwnsCurrentWs
-      ? extractGranuleUtcTimestamps(activeStack?.products)
+    // Extract real SAR acquisition UTC timestamps from granule filenames only when effectiveStack owns this workspace.
+    const granuleUtcByDate = effectiveStackOwnsCurrentWs
+      ? extractGranuleUtcTimestamps(effectiveStack?.products)
       : {};
     const rawDates =
       overviewData?.dates && overviewData.dates.length > 0
         ? overviewData.dates
-        : activeStackOwnsCurrentWs
-          ? activeStack?.epoch_dates ?? []
+        : effectiveStackOwnsCurrentWs
+          ? effectiveStack?.epoch_dates ?? []
           : [];
     const epochsUtc: string[] = [];
     const seenDates = new Set<string>();
@@ -3041,7 +3068,7 @@ export function InsarInversionTab({
     }
     if (epochsUtc.length === 0) return { ok: false, reason: "missing_inputs" };
     const wsKey = activePipelineWs.trim() || workspaceResult?.workspace_dir?.trim() || "";
-    const snapshotKey = `${activeStack?.stack_id ?? ""}|${wsKey}|${bbox.join(",")}|${epochsUtc.join(",")}`;
+    const snapshotKey = `${effectiveStack?.stack_id ?? ""}|${wsKey}|${bbox.join(",")}|${epochsUtc.join(",")}`;
     return { ok: true, bbox, epochsUtc, hasExactHours, snapshotKey };
   };
 
@@ -3206,8 +3233,8 @@ export function InsarInversionTab({
     if (!gacosRelDirState.ok) {
       return { ok: false as const, reason: "outside_workspace" as const };
     }
-    const granuleUtcByDate = activeStackOwnsCurrentWs
-      ? extractGranuleUtcTimestamps(activeStack?.products)
+    const granuleUtcByDate = effectiveStackOwnsCurrentWs
+      ? extractGranuleUtcTimestamps(effectiveStack?.products)
       : {};
     const enrichedDates = (overviewData?.dates ?? []).map((raw) => {
       const exact = parseStrictUtcTimestamp(raw);
@@ -3224,12 +3251,13 @@ export function InsarInversionTab({
       sampleLat: gacosSamplePoint.lat,
       sampleLon: gacosSamplePoint.lon,
     });
-  }, [activePipelineWs, activeStack?.products, activeStackOwnsCurrentWs, gacosRelDirState, gacosSamplePoint, overviewData?.dates, stagedEra5Files]);
+  }, [activePipelineWs, effectiveStack?.products, effectiveStackOwnsCurrentWs, gacosRelDirState, gacosSamplePoint, overviewData?.dates, stagedEra5Files]);
 
   const gacosCrosscheckDisabled = !gacosCrosscheckPlan.ok;
   const gacosCrosscheckDisabledHint = gacosCrosscheckPlan.ok
     ? null
-    : gacosCrosscheckPlan.reason === "outside_workspace"
+    : gacosCrosscheckPlan.reason === "outside_workspace" ||
+        gacosCrosscheckPlan.reason === "invalid_gacos_dir"
       ? t("panels.hyp3.weatherGacosOutsideWorkspaceError")
       : gacosCrosscheckPlan.reason === "no_sampling_point"
         ? t("panels.hyp3.weatherGacosMissingPointHint")

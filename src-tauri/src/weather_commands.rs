@@ -1752,23 +1752,23 @@ fn read_bounded_file_bytes_with_budget(
     }
     let cap = max_bytes.min(*aggregate_bytes_remaining);
     let mut out = Vec::new();
-    file.take(cap.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|err| weather_err("WEATHER_IO_ERROR", format!("failed to read file: {err}")))?;
+    let read_res = file.take(cap.saturating_add(1)).read_to_end(&mut out);
     let read_len = out.len() as u64;
+    *aggregate_bytes_remaining = aggregate_bytes_remaining.saturating_sub(read_len);
+    read_res
+        .map_err(|err| weather_err("WEATHER_IO_ERROR", format!("failed to read file: {err}")))?;
     if read_len > max_bytes {
         return Err(weather_err(
             "WEATHER_QUOTA_EXCEEDED",
             format!("file read exceeded limit of {max_bytes} bytes"),
         ));
     }
-    if read_len > *aggregate_bytes_remaining {
+    if read_len > cap {
         return Err(weather_err(
             "WEATHER_QUOTA_EXCEEDED",
             "aggregate read byte budget exceeded",
         ));
     }
-    *aggregate_bytes_remaining = aggregate_bytes_remaining.saturating_sub(read_len);
     Ok(out)
 }
 
@@ -1846,6 +1846,7 @@ fn stream_gacos_mean_ztd_mm<R: Read>(
 fn read_gacos_sample_ztd_mm(
     workspace_root_canon: &Path,
     spec: &WeatherGacosSampleSpec,
+    expected_epoch_utc: DateTime<Utc>,
     aggregate_mean_bytes_remaining: &mut u64,
 ) -> Result<(PathBuf, f64), ShellError> {
     // Reject partial coordinates instead of silently falling back to whole-grid mean.
@@ -1860,11 +1861,49 @@ fn read_gacos_sample_ztd_mm(
     }
 
     let ztd_path = resolve_confined_relative_file(workspace_root_canon, &spec.gacos_ztd_rel_path)?;
+    let ztd_fname = ztd_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            weather_err(
+                "WEATHER_INVALID_PAYLOAD",
+                "GACOS .ztd filename is not valid UTF-8",
+            )
+        })?;
+    let Some(ztd_date_tok) = ztd_fname.strip_suffix(".ztd") else {
+        return Err(weather_err(
+            "WEATHER_INVALID_PAYLOAD",
+            "GACOS ZTD file must use canonical YYYYMMDD.ztd filename",
+        ));
+    };
+    if ztd_date_tok.len() != 8 || !ztd_date_tok.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(weather_err(
+            "WEATHER_INVALID_PAYLOAD",
+            "GACOS ZTD filename must use canonical YYYYMMDD.ztd format",
+        ));
+    }
+    let expected_date_tok = expected_epoch_utc.format("%Y%m%d").to_string();
+    if ztd_date_tok != expected_date_tok {
+        return Err(weather_err(
+            "WEATHER_EPOCH_MISMATCH",
+            format!(
+                "GACOS file '{ztd_fname}' calendar date does not match epoch_utc date '{expected_date_tok}'"
+            ),
+        ));
+    }
+
+    let expected_rsc_path = ztd_path.with_file_name(format!("{ztd_fname}.rsc"));
     let rsc_rel = spec
         .gacos_rsc_rel_path
         .clone()
         .unwrap_or_else(|| format!("{}.rsc", spec.gacos_ztd_rel_path.trim()));
     let rsc_path = resolve_confined_relative_file(workspace_root_canon, &rsc_rel)?;
+    if rsc_path != expected_rsc_path {
+        return Err(weather_err(
+            "WEATHER_INVALID_PAYLOAD",
+            format!("explicit gacos_rsc_rel_path must match sibling '{ztd_fname}.rsc'"),
+        ));
+    }
 
     let rsc_bytes = read_bounded_file_bytes_with_budget(
         &rsc_path,
@@ -1939,6 +1978,13 @@ fn read_gacos_sample_ztd_mm(
                 format!("failed to seek GACOS .ztd: {err}"),
             )
         })?;
+        if 4 > *aggregate_mean_bytes_remaining {
+            return Err(weather_err(
+                "WEATHER_QUOTA_EXCEEDED",
+                format!("aggregate GACOS read exceeds {MAX_GACOS_AGGREGATE_BYTES} byte budget"),
+            ));
+        }
+        *aggregate_mean_bytes_remaining = aggregate_mean_bytes_remaining.saturating_sub(4);
         let mut buf = [0_u8; 4];
         file.read_exact(&mut buf).map_err(|err| {
             weather_err(
@@ -2657,14 +2703,27 @@ fn resolve_gacos_rel_dir_in_workspace(root_canon: &Path) -> (Option<String>, boo
         );
         return (None, true, warnings);
     }
-    let rel_str = resolved_rel
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/");
+    let mut segs = Vec::new();
+    for c in resolved_rel.components() {
+        if let Component::Normal(s) = c {
+            let Some(seg) = s.to_str() else {
+                push_bounded_warning(
+                    &mut warnings,
+                    "Configured gacosDir contains non-UTF-8 path segment".to_owned(),
+                );
+                return (None, true, warnings);
+            };
+            if seg.contains('\\') {
+                push_bounded_warning(
+                    &mut warnings,
+                    "Configured gacosDir contains backslash character not safe for cross-platform relative paths".to_owned(),
+                );
+                return (None, true, warnings);
+            }
+            segs.push(seg);
+        }
+    }
+    let rel_str = segs.join("/");
     if rel_str.is_empty() {
         return (None, true, warnings);
     }
@@ -3005,7 +3064,7 @@ fn crosscheck_gacos_era5_core(
             ));
         }
         let (resolved_ztd_path, ztd) =
-            read_gacos_sample_ztd_mm(&root_canon, spec, &mut aggregate_budget)?;
+            read_gacos_sample_ztd_mm(&root_canon, spec, ep, &mut aggregate_budget)?;
         if !seen_gacos_paths.insert(resolved_ztd_path) {
             return Err(weather_err(
                 "WEATHER_AMBIGUOUS_GACOS_EPOCH",
@@ -4259,6 +4318,50 @@ mod tests {
         .expect_err("must reject orphan ERA5 JSON without .meta.json sidecar");
         assert_eq!(orphan_err.code, "WEATHER_INTEGRITY_MISMATCH");
 
+        // Wrong-date GACOS .ztd filename is rejected fail-closed
+        let wrong_date_err = crosscheck_gacos_era5_core(
+            "ws-cc",
+            &ws,
+            &WeatherCrosscheckRequest {
+                workspace_id: Some("ws-cc".to_owned()),
+                workspace_dir: None,
+                gacos_samples: vec![WeatherGacosSampleSpec {
+                    epoch_utc: "2025-07-14T13:00:00Z".to_owned(),
+                    gacos_ztd_rel_path: "gacos/20250726.ztd".to_owned(),
+                    gacos_rsc_rel_path: None,
+                    latitude: Some(38.0),
+                    longitude: Some(-122.0),
+                }],
+                era5_ztd_mm: Some(vec![2400.0]),
+                era5_staged_rel_paths: None,
+                total_stack_epochs: None,
+            },
+        )
+        .expect_err("must reject mismatched GACOS .ztd calendar date");
+        assert_eq!(wrong_date_err.code, "WEATHER_EPOCH_MISMATCH");
+
+        // Mismatched explicit .rsc path is rejected fail-closed
+        let wrong_rsc_err = crosscheck_gacos_era5_core(
+            "ws-cc",
+            &ws,
+            &WeatherCrosscheckRequest {
+                workspace_id: Some("ws-cc".to_owned()),
+                workspace_dir: None,
+                gacos_samples: vec![WeatherGacosSampleSpec {
+                    epoch_utc: "2025-07-14T13:00:00Z".to_owned(),
+                    gacos_ztd_rel_path: "gacos/20250714.ztd".to_owned(),
+                    gacos_rsc_rel_path: Some("gacos/20250726.ztd.rsc".to_owned()),
+                    latitude: Some(38.0),
+                    longitude: Some(-122.0),
+                }],
+                era5_ztd_mm: Some(vec![2400.0]),
+                era5_staged_rel_paths: None,
+                total_stack_epochs: None,
+            },
+        )
+        .expect_err("must reject mismatched explicit .rsc path");
+        assert_eq!(wrong_rsc_err.code, "WEATHER_INVALID_PAYLOAD");
+
         let _ = fs::remove_dir_all(&ws);
     }
 
@@ -4455,6 +4558,15 @@ mod tests {
             Some("mintpy/\"../GACOS\"")
         );
         assert!(!res_quoted.gacos_dir_outside_workspace);
+
+        // On POSIX, backslash inside a path component is rejected fail-closed
+        #[cfg(unix)]
+        {
+            fs::write(&cfg_path, "mintpy.troposphericDelay.gacosDir = a\\b\n").unwrap();
+            let res_bs = list_staged_era5_core("ws-1", &ws).expect("backslash cfg");
+            assert_eq!(res_bs.gacos_rel_dir, None);
+            assert!(res_bs.gacos_dir_outside_workspace);
+        }
 
         // Symlink inside subdir/link/../GACOS MUST be rejected BEFORE resolving `..`
         #[cfg(unix)]

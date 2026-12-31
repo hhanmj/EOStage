@@ -471,41 +471,56 @@ export function parseStagedEra5Json(
 /**
  * Resolves `mintpy.troposphericDelay.gacosDir` from `smallbaselineApp.cfg`
  * strictly confined within the workspace root, matching Rust/MintPy rules verbatim:
- * - No config text -> `"GACOS"`
- * - Non-empty config omitting `gacosDir` or setting `auto` -> `"<mintpyRelDir>/GACOS"`
+ * - Absent config (`null` / `undefined`) -> `"GACOS"`
+ * - Present config (even empty `""`) omitting `gacosDir` or setting `auto` -> `"<mintpyRelDir>/GACOS"`
+ * - Case-sensitive exact key match `mintpy.troposphericDelay.gacosDir`
  * - Quotes stay literal (NOT stripped), matching `insar_mintpy.rs` / `insar_mintpy_worker.py`
- * - Rejects `~`/`~/...`, absolute paths, and parent-escaping `..` paths
+ * - Rejects `~`/`~/...`, backslashes, absolute paths, and parent-escaping `..` paths
  */
 export function resolveGacosRelDirFromCfg(
   cfgText: string | null | undefined,
   mintpyRelDir = "mintpy",
 ): { ok: true; relDir: string } | { ok: false; reason: "outside_workspace" } {
-  if (!cfgText || !cfgText.trim()) return { ok: true, relDir: "GACOS" };
+  if (cfgText === null || cfgText === undefined) {
+    return { ok: true, relDir: "GACOS" };
+  }
+  if (mintpyRelDir.includes("\\")) {
+    return { ok: false, reason: "outside_workspace" };
+  }
   const baseSegs = mintpyRelDir
     .trim()
-    .replace(/\\/g, "/")
     .split("/")
     .filter((s) => s && s !== ".");
-  let rawDir = "";
-  for (const line of cfgText.split(/\r?\n/)) {
-    const stripped = line.replace(/#.*$/, "").trim();
-    const match = stripped.match(/^mintpy\.troposphericDelay\.gacosDir\s*=\s*(.+)$/i);
-    if (match) {
-      rawDir = match[1].trim();
+  if (baseSegs.some((s) => s === "..")) {
+    return { ok: false, reason: "outside_workspace" };
+  }
+  let rawDir: string | null = null;
+  for (const rawLine of cfgText.split(/\r?\n/)) {
+    const line = rawLine.split("#", 1)[0].trim();
+    if (!line) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = line.slice(0, eqIdx).trim();
+    if (key === "mintpy.troposphericDelay.gacosDir") {
+      const cleaned = line.slice(eqIdx + 1).trim();
+      rawDir = cleaned && cleaned.toLowerCase() !== "auto" ? cleaned : null;
       break;
     }
   }
-  if (!rawDir || rawDir.toLowerCase() === "auto") {
+  if (!rawDir) {
     return {
       ok: true,
       relDir: baseSegs.length > 0 ? `${baseSegs.join("/")}/GACOS` : "GACOS",
     };
   }
-  // Reject home-directory prefix (~ / ~/...) and absolute paths (POSIX or Windows drive / UNC)
-  if (rawDir === "~" || rawDir.startsWith("~/") || rawDir.startsWith("~\\")) {
+  if (rawDir.includes("\\")) {
     return { ok: false, reason: "outside_workspace" };
   }
-  if (/^(?:\/|\\|[a-zA-Z]:)/.test(rawDir)) {
+  // Reject home-directory prefix (~ / ~/...) and absolute paths (POSIX or Windows drive / UNC)
+  if (rawDir === "~" || rawDir.startsWith("~/")) {
+    return { ok: false, reason: "outside_workspace" };
+  }
+  if (/^(?:\/|[a-zA-Z]:)/.test(rawDir)) {
     return { ok: false, reason: "outside_workspace" };
   }
   const relSegs = rawDir.split("/");
@@ -531,9 +546,10 @@ export function resolveGacosRelDirFromCfg(
  * Pure builder producing a valid `WeatherCrosscheckRequest` by pairing exact
  * SAR acquisition UTC timestamps with exact hourly or 1-hour bracketed
  * `[floor_hour, floor_hour + 1h]` staged ERA5 entries. Never substitutes an
- * ERA5 hour for a date-only SAR acquisition, deduplicates `totalCount`, and
- * excludes calendar days where multiple distinct exact UTC epochs collide on
- * the same daily `YYYYMMDD.ztd` GACOS file.
+ * ERA5 hour for a date-only SAR acquisition, rejects unsafe `gacosRelDir`
+ * paths containing backslashes / leading `/` / `..`, deduplicates `totalCount`,
+ * and excludes calendar days where multiple distinct exact UTC epochs OR mixed
+ * date-only + exact-UTC entries collide on the same daily `YYYYMMDD.ztd` file.
  */
 export function buildGacosCrosscheckPayload(params: {
   workspaceDir: string;
@@ -555,6 +571,7 @@ export function buildGacosCrosscheckPayload(params: {
       reason:
         | "no_workspace"
         | "no_sampling_point"
+        | "invalid_gacos_dir"
         | "date_only_epochs"
         | "ambiguous_days"
         | "no_matches";
@@ -562,6 +579,17 @@ export function buildGacosCrosscheckPayload(params: {
     } {
   const ws = params.workspaceDir.trim();
   if (!ws) return { ok: false, reason: "no_workspace" };
+  const rawGacosDir = params.gacosRelDir.trim();
+  if (
+    !rawGacosDir ||
+    rawGacosDir.includes("\\") ||
+    rawGacosDir.startsWith("/") ||
+    /^[a-zA-Z]:/.test(rawGacosDir) ||
+    rawGacosDir.split("/").some((s) => s === "..")
+  ) {
+    return { ok: false, reason: "invalid_gacos_dir" };
+  }
+  const cleanDir = rawGacosDir.replace(/\/+$/, "");
   if (
     params.sampleLat === null ||
     params.sampleLon === null ||
@@ -584,8 +612,10 @@ export function buildGacosCrosscheckPayload(params: {
   }
 
   // Deduplicate normalized non-empty epochs for honest total_stack_epochs denominator,
-  // and detect same-day multi-epoch collisions on daily GACOS `YYYYMMDD.ztd` files.
+  // and detect same-day multi-epoch OR mixed date-only + exact-UTC collisions on
+  // daily GACOS `YYYYMMDD.ztd` files.
   const totalUniqueEpochs = new Set<string>();
+  const dateOnlyDays = new Set<string>();
   const exactEpochsByDay = new Map<string, Set<string>>();
   const uniqueExactEntries: Array<{ exactUtc: string; dateKey: string }> = [];
   const seenExact = new Set<string>();
@@ -595,7 +625,10 @@ export function buildGacosCrosscheckPayload(params: {
     const dateKey = extractCalendarYyyyMmDd(raw);
     if (!dateKey) continue;
     totalUniqueEpochs.add(exactUtc ?? dateKey);
-    if (!exactUtc) continue;
+    if (!exactUtc) {
+      dateOnlyDays.add(dateKey);
+      continue;
+    }
     const daySet = exactEpochsByDay.get(dateKey) ?? new Set<string>();
     daySet.add(exactUtc);
     exactEpochsByDay.set(dateKey, daySet);
@@ -607,7 +640,7 @@ export function buildGacosCrosscheckPayload(params: {
 
   const ambiguousDays = new Set<string>();
   for (const [dayKey, daySet] of exactEpochsByDay.entries()) {
-    if (daySet.size > 1) {
+    if (daySet.size > 1 || dateOnlyDays.has(dayKey)) {
       ambiguousDays.add(dayKey);
     }
   }
@@ -616,7 +649,6 @@ export function buildGacosCrosscheckPayload(params: {
 
   const gacosSamples: WeatherGacosSampleSpec[] = [];
   const era5PathSet = new Set<string>();
-  const cleanDir = params.gacosRelDir.replace(/\\/g, "/").replace(/\/+$/, "");
 
   for (const { exactUtc, dateKey } of uniqueExactEntries) {
     if (ambiguousDays.has(dateKey)) continue;

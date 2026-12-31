@@ -1488,6 +1488,39 @@ test("InsarMintpyResultPanel displays honest weather provider, dimensional strat
   );
   assert.match(view.getByTestId("insar-staged-era5-notice").textContent ?? "", /ERA5_20250714_15\.json/);
   assert.match(view.getByTestId("insar-gacos-crosscheck-card").textContent ?? "", /GACOS vs\. Mixed ERA5/);
+
+  // Verify localized zh-CN crosscheck result heading uses template (no hardcoded "GACOS vs.").
+  view.unmount();
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  const zhView = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarMintpyResultPanel
+        {...baseProps}
+        gacosCrosscheckDisabled={false}
+        gacosCrosscheckResult={{
+          ok: true,
+          workspace_id: "ws-a",
+          era5_source: "staged_verified",
+          provider: "arco_era5",
+          matched_epochs: 1,
+          total_requested_epochs: 2,
+          stats: {
+            sample_count: 1,
+            pearson_r: null,
+            rmse_mm: 2.1,
+            mean_bias_mm: 0.2,
+            max_abs_diff_mm: 2.1,
+            outlier_epoch_indices: [],
+            outlier_threshold_mm: 25,
+          },
+          pairs: [],
+          outlier_epochs: [],
+          attribution: "ARCO-ERA5",
+        }}
+      />
+    </I18nProvider>,
+  );
+  assert.match(zhView.getByTestId("insar-gacos-crosscheck-card").textContent ?? "", /GACOS 与 ARCO-ERA5 交叉校验/);
 });
 
 test("InsarTimeSeriesDrawer breaks exact-timestamp mismatches and always shows ambiguity note when toggle is off", () => {
@@ -1709,6 +1742,161 @@ test("InsarInversionTab blocks late Stack A pipeline completion from contaminati
     assert.equal(queryCallsForA, 0);
     assert.ok(view.queryByTestId("insar-step04-next-btn") === null);
     assert.ok(!(view.container.textContent ?? "").includes("STACK_A_WARNING"));
+  } finally {
+    setInsarMintpyTestAdapterForTests(null);
+    setIfgManifestTestAdapterForTests(null);
+  }
+});
+
+test("InsarInversionTab preserves Workbench-hydrated Stack B overview and map push while Classic selects Stack A", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  let pushedOverlay: { stackId?: string | null; title?: string | null; workspaceDir?: string | null } | null = null;
+  let lastRuntimeHasResults = false;
+  const controllerRef: { current: { hydrateWorkspace: (ws: string | null) => Promise<void>; pushOverviewToMap: () => void } | null } = {
+    current: null,
+  };
+
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () => ({
+      stacks: [
+        {
+          stack_id: "local:stack-a",
+          name: "stack-a",
+          source_kind: "local",
+          source_deployment: null,
+          root_dir: "/ws/stack-a",
+          workspace_dir: "/ws/stack-a",
+          product_count: 2,
+          ready_product_count: 2,
+          missing_path_count: 0,
+          incomplete_layer_count: 0,
+          corrupt_count: 0,
+          total_bytes: 1024,
+          has_conncomp_all: true,
+          has_lv_phi_any: true,
+          epoch_dates: ["20250714", "20250726"],
+          crs_epsg: 4326,
+          common_bounds: [116.0, 39.0, 117.0, 40.0],
+          duplicate_pair_warnings: [],
+          job_types: ["INSAR_ISCE_BURST"],
+          geometry_status: "ready",
+          geometry_detail: null,
+          mintpy_ready: true,
+          mintpy_blocker: null,
+          warnings: [],
+          products: [],
+        } as unknown as IfgStackSummary,
+        {
+          stack_id: "local:stack-b",
+          name: "stack-b",
+          source_kind: "local",
+          source_deployment: null,
+          root_dir: "/ws/stack-b",
+          workspace_dir: "/ws/stack-b",
+          product_count: 2,
+          ready_product_count: 2,
+          missing_path_count: 0,
+          incomplete_layer_count: 0,
+          corrupt_count: 0,
+          total_bytes: 1024,
+          has_conncomp_all: true,
+          has_lv_phi_any: true,
+          epoch_dates: ["20250801", "20250813"],
+          crs_epsg: 4326,
+          common_bounds: [-100.0, 19.0, -98.0, 20.0],
+          duplicate_pair_warnings: [],
+          job_types: ["INSAR_ISCE_BURST"],
+          geometry_status: "ready",
+          geometry_detail: null,
+          mintpy_ready: true,
+          mintpy_blocker: null,
+          warnings: [],
+          products: [],
+        } as unknown as IfgStackSummary,
+      ],
+      manifest_path: "/tmp/ifg_product_manifest.v1.json",
+      reconciled_hyp3_count: 0,
+    }),
+    prepareWorkspace: async () => {
+      throw new Error("unused");
+    },
+  });
+
+  setInsarMintpyTestAdapterForTests({
+    getRunStatus: async (ws) => ({
+      run_id: "run-b",
+      workspace_dir: ws,
+      mintpy_dir: `${ws}/mintpy`,
+      state: "completed",
+      stages: [{ step: "load_data", status: "completed", fingerprint: "fb", duration_ms: 10, skipped_cached: false, finished_at: "2026-12-27T00:00:00Z" }],
+      cfg_path: `${ws}/mintpy/smallbaselineApp.cfg`,
+      updated_at: "2026-12-27T00:00:00Z",
+      logs_tail: [],
+    }),
+    runPipeline: async () => {
+      throw new Error("unused");
+    },
+    applyCorrections: async () => {
+      throw new Error("unused");
+    },
+    queryResult: async () => ({
+      ok: true,
+      preview_png_data_url: "data:image/png;base64,iVBORw0KGgo=",
+      shape: [8, 8],
+      crs_epsg: 4326,
+      bounds_latlon: [19.0, -100.0, 20.0, -98.0],
+      map_overlay_png_path: "/ws/stack-b/exports/velocity.png",
+      dates: ["20250801", "20250813"],
+      stats: { min_mm_yr: -8, max_mm_yr: 8, mean_mm_yr: 0, p98_abs_mm_yr: 7 },
+    }),
+    queryPixel: async () => ({ ok: true, status: "masked_nodata", row: 0, col: 0 }),
+    exportResult: async () => ({ ok: true, format: "csv", output_path: "/ws/b.csv", size_bytes: 1 }),
+  });
+
+  try {
+    const view = render(
+      <I18nProvider initialLocale="en">
+        <InsarInversionTab
+          active
+          pageActive
+          controlledByParent
+          activeSubStep="05"
+          onSelectSubStep={() => {}}
+          deployment="basic"
+          jobs={[]}
+          selectedBatchName="stack-a"
+          onSelectBatchName={() => {}}
+          onOpenRuntimeSettings={() => {}}
+          workbenchControllerRef={controllerRef as never}
+          onRuntimeStatusChange={(st) => {
+            lastRuntimeHasResults = st.hasResults;
+          }}
+          onPushToMap={(overlay) => {
+            pushedOverlay = overlay as unknown as typeof pushedOverlay;
+          }}
+          inspectExternalGisOverride={async () => ({
+            installed: true,
+            conda_environments: [
+              { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
+            ],
+          })}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.ok(controllerRef.current !== null);
+    });
+    await act(async () => {
+      await controllerRef.current!.hydrateWorkspace("/ws/stack-b");
+    });
+    await waitFor(() => {
+      assert.equal(lastRuntimeHasResults, true);
+    });
+    controllerRef.current!.pushOverviewToMap();
+    assert.ok(pushedOverlay !== null);
+    assert.equal(pushedOverlay!.stackId, "local:stack-b");
+    assert.equal(pushedOverlay!.title, "stack-b");
+    assert.ok(view.queryByTestId("insar-result-qgis-export-btn"));
   } finally {
     setInsarMintpyTestAdapterForTests(null);
     setIfgManifestTestAdapterForTests(null);
