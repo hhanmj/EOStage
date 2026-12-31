@@ -26,6 +26,24 @@ pub const MAX_GEO_COMPUTE_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_SCRATCH_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_MAX_SCRATCH_FILES: usize = 512;
 
+/// Safe default worker memory limit in MiB (`4096 MiB`).
+pub const DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB: u64 = 4_096;
+/// Lower bound for worker memory limit in MiB (`128 MiB`).
+pub const MIN_GEO_COMPUTE_MAX_MEMORY_MB: u64 = 128;
+/// Hard ceiling for worker memory limit in MiB (`16384 MiB`).
+pub const MAX_GEO_COMPUTE_MAX_MEMORY_MB: u64 = 16_384;
+/// Structured termination reason emitted when a worker exceeds its memory limit.
+pub const MEMORY_LIMIT_EXCEEDED_REASON: &str = "MEMORY_LIMIT_EXCEEDED";
+/// Canonical schema identifier for worker-emitted provenance sidecars.
+pub const WORKER_LINEAGE_SIDECAR_SCHEMA: &str = "eostage.worker-lineage-sidecar.v1";
+/// Canonical filename inside `EOSTAGE_OUTPUTS_DIR` for worker lineage handoff.
+pub const WORKER_LINEAGE_SIDECAR_FILENAME: &str = ".eostage_lineage_sidecar.json";
+/// Hard host-side size ceiling for `.eostage_lineage_sidecar.json` (1 MiB).
+pub const MAX_WORKER_LINEAGE_SIDECAR_BYTES: u64 = 1024 * 1024;
+const MAX_SIDECAR_INPUTS: usize = 256;
+const MAX_SIDECAR_OUTPUTS: usize = 256;
+const MAX_SIDECAR_CHECKS: usize = 512;
+
 /// Hard zip-bomb bounds for inspecting archive outputs or inputs.
 pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
@@ -74,6 +92,8 @@ pub struct GeoComputeInput {
     pub allow_constant_mask: bool,
     #[serde(default)]
     pub readonly_verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
 }
@@ -284,6 +304,13 @@ pub fn geo_compute_tool_schema() -> Value {
                 "default": false,
                 "description": "Execute inside an isolated ephemeral read-only verification sandbox without writing workspace scripts, outputs, run logs, or lineage."
             },
+            "max_memory_mb": {
+                "type": "integer",
+                "minimum": MIN_GEO_COMPUTE_MAX_MEMORY_MB,
+                "maximum": MAX_GEO_COMPUTE_MAX_MEMORY_MB,
+                "default": DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB,
+                "description": "Maximum resident memory budget in MiB for the local Geo-Python worker."
+            },
             "target": {
                 "type": "string",
                 "enum": ["local"],
@@ -470,6 +497,7 @@ pub fn validate_geo_compute_input(input: &GeoComputeInput) -> Result<String, Geo
             "timeout_sec must be within {MIN_GEO_COMPUTE_TIMEOUT_SEC}..={MAX_GEO_COMPUTE_TIMEOUT_SEC}"
         )));
     }
+    validate_max_memory_mb(input.max_memory_mb)?;
     if input.args.len() > MAX_GEO_COMPUTE_ARGS {
         return Err(GeoComputeError::InvalidInput(format!(
             "args must contain at most {MAX_GEO_COMPUTE_ARGS} entries"
@@ -992,6 +1020,538 @@ pub fn filter_extra_env(
     Ok(out)
 }
 
+/// Validates an optional worker memory budget in MiB.
+/// Returns `DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB` when omitted, and rejects
+/// values outside `MIN_GEO_COMPUTE_MAX_MEMORY_MB..=MAX_GEO_COMPUTE_MAX_MEMORY_MB`.
+pub fn validate_max_memory_mb(max_memory_mb: Option<u64>) -> Result<u64, GeoComputeError> {
+    match max_memory_mb {
+        None => Ok(DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB),
+        Some(mb)
+            if (MIN_GEO_COMPUTE_MAX_MEMORY_MB..=MAX_GEO_COMPUTE_MAX_MEMORY_MB).contains(&mb) =>
+        {
+            Ok(mb)
+        }
+        Some(mb) => Err(GeoComputeError::InvalidInput(format!(
+            "max_memory_mb ({mb}) must be within {MIN_GEO_COMPUTE_MAX_MEMORY_MB}..={MAX_GEO_COMPUTE_MAX_MEMORY_MB}"
+        ))),
+    }
+}
+
+/// Clamps an optional memory hint in MiB into safe host bounds.
+pub fn clamp_max_memory_mb(max_memory_mb: Option<u64>) -> u64 {
+    max_memory_mb
+        .unwrap_or(DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB)
+        .clamp(MIN_GEO_COMPUTE_MAX_MEMORY_MB, MAX_GEO_COMPUTE_MAX_MEMORY_MB)
+}
+
+/// Structured outcome metadata describing abnormal worker termination
+/// (for example `MEMORY_LIMIT_EXCEEDED`), emitted in `run_manifest.json`
+/// and failure diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeoComputeTerminationMeta {
+    pub reason: String,
+    pub max_memory_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_bytes: Option<u64>,
+    pub retry_hint: String,
+}
+
+/// Classifies a worker termination as `MEMORY_LIMIT_EXCEEDED` when either the
+/// host memory watchdog tripped or observed RSS exceeded the configured budget.
+pub fn classify_memory_limit_exceeded(
+    watchdog_tripped: bool,
+    max_memory_mb: u64,
+    peak_rss_bytes: Option<u64>,
+) -> Option<GeoComputeTerminationMeta> {
+    let limit_bytes = max_memory_mb.saturating_mul(1024 * 1024);
+    let rss_exceeded = peak_rss_bytes.is_some_and(|rss| rss > limit_bytes);
+    if watchdog_tripped || rss_exceeded {
+        Some(GeoComputeTerminationMeta {
+            reason: MEMORY_LIMIT_EXCEEDED_REASON.to_owned(),
+            max_memory_mb,
+            peak_rss_bytes,
+            retry_hint: "Reduce rasterio window or xarray chunk size, or increase max_memory_mb within host limits.".to_owned(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Deserialized input record inside `eostage.worker-lineage-sidecar.v1`.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerLineageInput {
+    #[serde(default, alias = "path")]
+    pub rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_datum: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodata: Option<f64>,
+}
+
+/// Deserialized output record inside `eostage.worker-lineage-sidecar.v1`.
+/// `sha256` and `size_bytes` are treated strictly as untrusted claims and are
+/// always re-computed independently by the host before merging into lineage.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerLineageOutput {
+    #[serde(alias = "path")]
+    pub rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_datum: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Value>,
+}
+
+/// Structured invariant check result inside `eostage.worker-lineage-sidecar.v1`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerLineageCheck {
+    pub rule_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// Untrusted worker-emitted Zone-W provenance handoff sidecar matching
+/// `eostage.worker-lineage-sidecar.v1`.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerLineageSidecar {
+    pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_utc: Option<String>,
+    #[serde(default)]
+    pub parameters: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub inputs: Vec<WorkerLineageInput>,
+    #[serde(default)]
+    pub outputs: Vec<WorkerLineageOutput>,
+    #[serde(default, alias = "qa_checks")]
+    pub checks: Vec<WorkerLineageCheck>,
+    #[serde(default)]
+    pub units: BTreeMap<String, String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Host-verified sidecar output with independently computed SHA-256 and size.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedSidecarOutput {
+    pub rel_path: String,
+    pub host_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_sha256: Option<String>,
+    pub hash_mismatch: bool,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_datum: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_fraction: Option<f64>,
+}
+
+/// Entry describing a sidecar output path that failed host validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedSidecarOutput {
+    pub rel_path: String,
+    pub reason: String,
+}
+
+/// Result of host-side validation and SHA-256 re-hashing of a worker sidecar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedSidecarReport {
+    pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub parameters: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub qa_checks: Vec<WorkerLineageCheck>,
+    #[serde(default)]
+    pub units: BTreeMap<String, String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub verified_outputs: Vec<VerifiedSidecarOutput>,
+    #[serde(default)]
+    pub rejected_outputs: Vec<RejectedSidecarOutput>,
+    pub hash_mismatches: usize,
+}
+
+fn sanitize_optional_meta_str(raw: Option<String>, max_len: usize) -> Option<String> {
+    let trimmed = raw?.trim().to_owned();
+    if trimmed.is_empty() || trimmed.len() > max_len || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Validates a sidecar-declared output path relative to Zone-W (`outputs_dir`),
+/// rejecting traversal, absolute paths, remote/VSI prefixes, Zone-F targets,
+/// and the sidecar file itself.
+pub fn validate_sidecar_output_rel_path(raw: &str) -> Result<String, GeoComputeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(GeoComputeError::InvalidInput(
+            "sidecar output rel_path must be 1..=512 bytes".into(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) || trimmed.contains('\\') {
+        return Err(GeoComputeError::SecurityRejected(
+            "sidecar output rel_path contains control characters or backslashes".into(),
+        ));
+    }
+    if trimmed.starts_with('/') {
+        return Err(GeoComputeError::SecurityRejected(
+            "sidecar output rel_path must be relative to Zone-W".into(),
+        ));
+    }
+    reject_remote_or_vsi_arg(trimmed)?;
+    let path = Path::new(trimmed);
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    GeoComputeError::InvalidInput(
+                        "sidecar output rel_path must be valid UTF-8".into(),
+                    )
+                })?;
+                if s.is_empty() {
+                    return Err(GeoComputeError::InvalidInput(
+                        "sidecar output rel_path contains empty segment".into(),
+                    ));
+                }
+                parts.push(s);
+            }
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(GeoComputeError::SecurityRejected(
+                    "sidecar output rel_path must not contain traversal or root components".into(),
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(GeoComputeError::InvalidInput(
+            "sidecar output rel_path is empty".into(),
+        ));
+    }
+    // Reject Zone-F metadata directories and the sidecar handoff file itself.
+    if parts
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(".eostage") || p.eq_ignore_ascii_case(".runs"))
+    {
+        return Err(GeoComputeError::SecurityRejected(
+            "sidecar output rel_path targets forbidden Zone-F metadata".into(),
+        ));
+    }
+    if parts
+        .last()
+        .is_some_and(|p| *p == WORKER_LINEAGE_SIDECAR_FILENAME)
+    {
+        return Err(GeoComputeError::SecurityRejected(
+            "sidecar output rel_path cannot reference the sidecar file itself".into(),
+        ));
+    }
+    // Normalize optional Zone-W prefixes (`scratch/outputs/` or `outputs/`) so
+    // paths resolve strictly inside `zone_w_root` (`EOSTAGE_OUTPUTS_DIR`).
+    let stripped = if parts.len() >= 3 && parts[0] == "scratch" && parts[1] == "outputs" {
+        &parts[2..]
+    } else if parts.len() >= 2 && parts[0] == "outputs" {
+        &parts[1..]
+    } else {
+        &parts[..]
+    };
+    Ok(stripped.join("/"))
+}
+
+fn verify_no_symlink_components(base: &Path, rel_posix: &str) -> Result<PathBuf, GeoComputeError> {
+    let mut cur = base.to_path_buf();
+    for seg in rel_posix.split('/') {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).map_err(|err| {
+            GeoComputeError::InvalidInput(format!("sidecar output missing or unreadable: {err}"))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(GeoComputeError::SecurityRejected(format!(
+                "sidecar output path contains symlink component '{seg}'"
+            )));
+        }
+    }
+    Ok(cur)
+}
+
+/// Safely reads, validates, and independently SHA-256 re-hashes a worker-emitted
+/// `.eostage_lineage_sidecar.json` confined strictly to `zone_w_root`.
+/// Never trusts worker-supplied SHA-256 digests or file sizes.
+pub fn parse_and_verify_worker_lineage_sidecar(
+    sidecar_path: &Path,
+    zone_w_root: &Path,
+    workspace_root: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<VerifiedSidecarReport, GeoComputeError> {
+    use std::io::Read;
+
+    let sidecar_meta = fs::symlink_metadata(sidecar_path)?;
+    if sidecar_meta.file_type().is_symlink() {
+        return Err(GeoComputeError::SecurityRejected(
+            "lineage sidecar must not be a symlink".into(),
+        ));
+    }
+    if !sidecar_meta.is_file() {
+        return Err(GeoComputeError::SecurityRejected(
+            "lineage sidecar must be a regular file".into(),
+        ));
+    }
+    if sidecar_meta.len() > MAX_WORKER_LINEAGE_SIDECAR_BYTES {
+        return Err(GeoComputeError::InvalidInput(format!(
+            "lineage sidecar exceeds {MAX_WORKER_LINEAGE_SIDECAR_BYTES} byte limit"
+        )));
+    }
+
+    let file = File::open(sidecar_path)?;
+    let mut raw_bytes = Vec::new();
+    file.take(MAX_WORKER_LINEAGE_SIDECAR_BYTES.saturating_add(1))
+        .read_to_end(&mut raw_bytes)?;
+    if raw_bytes.len() as u64 > MAX_WORKER_LINEAGE_SIDECAR_BYTES {
+        return Err(GeoComputeError::InvalidInput(format!(
+            "lineage sidecar grew beyond {MAX_WORKER_LINEAGE_SIDECAR_BYTES} byte limit"
+        )));
+    }
+
+    let sidecar: WorkerLineageSidecar = serde_json::from_slice(&raw_bytes).map_err(|err| {
+        GeoComputeError::InvalidInput(format!("invalid lineage sidecar JSON: {err}"))
+    })?;
+    if sidecar.schema_version != WORKER_LINEAGE_SIDECAR_SCHEMA {
+        return Err(GeoComputeError::InvalidInput(format!(
+            "unsupported lineage sidecar schema_version '{}', expected '{WORKER_LINEAGE_SIDECAR_SCHEMA}'",
+            sidecar.schema_version
+        )));
+    }
+    if sidecar.inputs.len() > MAX_SIDECAR_INPUTS {
+        return Err(GeoComputeError::InvalidInput(format!(
+            "lineage sidecar inputs exceed limit {MAX_SIDECAR_INPUTS}"
+        )));
+    }
+    if sidecar.outputs.len() > MAX_SIDECAR_OUTPUTS {
+        return Err(GeoComputeError::InvalidInput(format!(
+            "lineage sidecar outputs exceed limit {MAX_SIDECAR_OUTPUTS}"
+        )));
+    }
+    if sidecar.checks.len() > MAX_SIDECAR_CHECKS {
+        return Err(GeoComputeError::InvalidInput(format!(
+            "lineage sidecar checks exceed limit {MAX_SIDECAR_CHECKS}"
+        )));
+    }
+
+    let zone_w_canon = fs::canonicalize(zone_w_root)?;
+    let workspace_canon =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.into());
+
+    let mut qa_checks: Vec<WorkerLineageCheck> = sidecar
+        .checks
+        .into_iter()
+        .filter_map(|c| {
+            let rule_id = sanitize_optional_meta_str(Some(c.rule_id), 64)?;
+            let status = sanitize_optional_meta_str(Some(c.status), 32)?;
+            let detail = c
+                .detail
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(512)
+                .collect::<String>();
+            Some(WorkerLineageCheck {
+                rule_id,
+                status,
+                detail,
+            })
+        })
+        .collect();
+
+    let mut verified_outputs = Vec::new();
+    let mut rejected_outputs = Vec::new();
+    let mut hash_mismatches = 0usize;
+
+    for out in sidecar.outputs {
+        let rel_inside_zone_w = match validate_sidecar_output_rel_path(&out.rel_path) {
+            Ok(p) => p,
+            Err(err) => {
+                rejected_outputs.push(RejectedSidecarOutput {
+                    rel_path: out.rel_path.chars().take(128).collect(),
+                    reason: err.to_string(),
+                });
+                continue;
+            }
+        };
+
+        let walked = match verify_no_symlink_components(&zone_w_canon, &rel_inside_zone_w) {
+            Ok(p) => p,
+            Err(err) => {
+                rejected_outputs.push(RejectedSidecarOutput {
+                    rel_path: rel_inside_zone_w,
+                    reason: err.to_string(),
+                });
+                continue;
+            }
+        };
+
+        let meta = match fs::symlink_metadata(&walked) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+            Ok(_) => {
+                rejected_outputs.push(RejectedSidecarOutput {
+                    rel_path: rel_inside_zone_w,
+                    reason: "sidecar output must be a regular non-symlink file".into(),
+                });
+                continue;
+            }
+            Err(err) => {
+                rejected_outputs.push(RejectedSidecarOutput {
+                    rel_path: rel_inside_zone_w,
+                    reason: format!("sidecar output stat failed: {err}"),
+                });
+                continue;
+            }
+        };
+
+        let candidate_canon = match fs::canonicalize(&walked) {
+            Ok(c) => c,
+            Err(err) => {
+                rejected_outputs.push(RejectedSidecarOutput {
+                    rel_path: rel_inside_zone_w,
+                    reason: format!("sidecar output canonicalize failed: {err}"),
+                });
+                continue;
+            }
+        };
+        if !candidate_canon.starts_with(&zone_w_canon) {
+            rejected_outputs.push(RejectedSidecarOutput {
+                rel_path: rel_inside_zone_w,
+                reason: "sidecar output escaped Zone-W confinement".into(),
+            });
+            continue;
+        }
+        if candidate_canon.components().any(|c| {
+            c.as_os_str().to_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case(".eostage") || s.eq_ignore_ascii_case(".runs")
+            })
+        }) {
+            rejected_outputs.push(RejectedSidecarOutput {
+                rel_path: rel_inside_zone_w,
+                reason: "sidecar output targets forbidden Zone-F path".into(),
+            });
+            continue;
+        }
+
+        let host_sha256 = sha256_file_cancellable(&candidate_canon, cancel_flag)?;
+        let worker_sha256 =
+            sanitize_optional_meta_str(out.sha256, 128).map(|s| s.to_ascii_lowercase());
+        let hash_mismatch = worker_sha256
+            .as_deref()
+            .is_some_and(|claimed| claimed != host_sha256.as_str());
+
+        let canonical_rel_path = candidate_canon
+            .strip_prefix(&workspace_canon)
+            .or_else(|_| candidate_canon.strip_prefix(&zone_w_canon))
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or(rel_inside_zone_w);
+
+        if hash_mismatch {
+            hash_mismatches = hash_mismatches.saturating_add(1);
+            qa_checks.push(WorkerLineageCheck {
+                rule_id: "SIDECAR-SHA256-MISMATCH".to_owned(),
+                status: "tamper_detected".to_owned(),
+                detail: format!(
+                    "worker-claimed sha256 for '{canonical_rel_path}' did not match host digest; host sha256 enforced"
+                ),
+            });
+        }
+
+        let valid_fraction = out
+            .valid_fraction
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+
+        verified_outputs.push(VerifiedSidecarOutput {
+            rel_path: canonical_rel_path,
+            host_sha256,
+            worker_sha256,
+            hash_mismatch,
+            size_bytes: meta.len(),
+            role: sanitize_optional_meta_str(out.role, 64),
+            crs: sanitize_optional_meta_str(out.crs, 256),
+            unit: sanitize_optional_meta_str(out.unit, 64),
+            vertical_datum: sanitize_optional_meta_str(out.vertical_datum, 64),
+            valid_fraction,
+        });
+    }
+
+    let units = sidecar
+        .units
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let clean_k = sanitize_optional_meta_str(Some(k), 128)?;
+            let clean_v = sanitize_optional_meta_str(Some(v), 64)?;
+            Some((clean_k, clean_v))
+        })
+        .collect();
+    let warnings = sidecar
+        .warnings
+        .into_iter()
+        .filter_map(|w| sanitize_optional_meta_str(Some(w), 256))
+        .take(64)
+        .collect();
+
+    Ok(VerifiedSidecarReport {
+        schema_version: sidecar.schema_version,
+        skill_id: sanitize_optional_meta_str(sidecar.skill_id, 128),
+        skill_version: sanitize_optional_meta_str(sidecar.skill_version, 64),
+        seed: sidecar.seed,
+        parameters: sidecar.parameters,
+        qa_checks,
+        units,
+        warnings,
+        verified_outputs,
+        rejected_outputs,
+        hash_mismatches,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,6 +1609,7 @@ mod tests {
             auto_inspect: true,
             allow_constant_mask: false,
             readonly_verify: false,
+            max_memory_mb: None,
             target: None,
         };
         assert!(validate_geo_compute_input(&bad_input).is_err());
@@ -1064,6 +1625,7 @@ mod tests {
             auto_inspect: false,
             allow_constant_mask: false,
             readonly_verify: true,
+            max_memory_mb: None,
             target: Some("local".into()),
         };
         assert!(validate_geo_compute_input(&readonly_with_content).is_err());
@@ -1079,6 +1641,7 @@ mod tests {
             auto_inspect: false,
             allow_constant_mask: false,
             readonly_verify: true,
+            max_memory_mb: None,
             target: Some("remote".into()),
         };
         assert!(validate_geo_compute_input(&remote_target).is_err());
@@ -1094,6 +1657,7 @@ mod tests {
             auto_inspect: false,
             allow_constant_mask: false,
             readonly_verify: true,
+            max_memory_mb: None,
             target: Some("local".into()),
         };
         assert_eq!(
@@ -1308,6 +1872,7 @@ mod tests {
             auto_inspect: true,
             allow_constant_mask: false,
             readonly_verify: false,
+            max_memory_mb: None,
             target: None,
         };
         let pre = preflight_geo_compute(&blocked_input, None);
@@ -1325,6 +1890,7 @@ mod tests {
             auto_inspect: true,
             allow_constant_mask: false,
             readonly_verify: false,
+            max_memory_mb: None,
             target: None,
         };
         let pre_ok = preflight_geo_compute(&clean_input, None);
@@ -1468,6 +2034,213 @@ mod tests {
             (app.prev_entry_sha256, verify_lineage_chain(&path).unwrap()),
             (sha256_hex(legacy.as_bytes()), 2)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_and_clamps_max_memory_mb_and_classifies_memory_limit_exceeded() {
+        assert_eq!(
+            validate_max_memory_mb(None).unwrap(),
+            DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB
+        );
+        assert_eq!(
+            validate_max_memory_mb(Some(MIN_GEO_COMPUTE_MAX_MEMORY_MB)).unwrap(),
+            MIN_GEO_COMPUTE_MAX_MEMORY_MB
+        );
+        assert_eq!(
+            validate_max_memory_mb(Some(MAX_GEO_COMPUTE_MAX_MEMORY_MB)).unwrap(),
+            MAX_GEO_COMPUTE_MAX_MEMORY_MB
+        );
+        assert!(validate_max_memory_mb(Some(0)).is_err());
+        assert!(validate_max_memory_mb(Some(MIN_GEO_COMPUTE_MAX_MEMORY_MB - 1)).is_err());
+        assert!(validate_max_memory_mb(Some(MAX_GEO_COMPUTE_MAX_MEMORY_MB + 1)).is_err());
+
+        assert_eq!(clamp_max_memory_mb(None), DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB);
+        assert_eq!(clamp_max_memory_mb(Some(16)), MIN_GEO_COMPUTE_MAX_MEMORY_MB);
+        assert_eq!(
+            clamp_max_memory_mb(Some(999_999)),
+            MAX_GEO_COMPUTE_MAX_MEMORY_MB
+        );
+
+        let backward_compat: GeoComputeInput = serde_json::from_value(json!({
+            "workspace_id": "ws-mem",
+            "script_rel_path": "scripts/run.py"
+        }))
+        .unwrap();
+        assert_eq!(backward_compat.max_memory_mb, None);
+        assert!(validate_geo_compute_input(&backward_compat).is_ok());
+
+        let invalid_mem: GeoComputeInput = serde_json::from_value(json!({
+            "workspace_id": "ws-mem",
+            "script_rel_path": "scripts/run.py",
+            "max_memory_mb": 64
+        }))
+        .unwrap();
+        assert!(validate_geo_compute_input(&invalid_mem).is_err());
+
+        let schema = geo_compute_tool_schema();
+        assert_eq!(
+            schema["properties"]["max_memory_mb"]["default"],
+            json!(DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB)
+        );
+        assert_eq!(
+            schema["properties"]["max_memory_mb"]["maximum"],
+            json!(MAX_GEO_COMPUTE_MAX_MEMORY_MB)
+        );
+
+        assert!(classify_memory_limit_exceeded(false, 256, Some(200 * 1024 * 1024)).is_none());
+        let tripped = classify_memory_limit_exceeded(true, 256, Some(260 * 1024 * 1024)).unwrap();
+        assert_eq!(tripped.reason, MEMORY_LIMIT_EXCEEDED_REASON);
+        assert_eq!(tripped.max_memory_mb, 256);
+        assert_eq!(tripped.peak_rss_bytes, Some(260 * 1024 * 1024));
+        let rss_only = classify_memory_limit_exceeded(false, 256, Some(257 * 1024 * 1024)).unwrap();
+        assert_eq!(rss_only.reason, MEMORY_LIMIT_EXCEEDED_REASON);
+    }
+
+    #[test]
+    fn worker_lineage_sidecar_verifies_schema_rehashes_and_rejects_tampering_and_escapes() {
+        let dir = temp_dir("sidecar-verify");
+        let ws = dir.join("ws");
+        let outputs = ws.join("scratch/outputs");
+        fs::create_dir_all(&outputs).unwrap();
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"outside-secret").unwrap();
+
+        let good_file = outputs.join("opgd_results.json");
+        fs::write(&good_file, br#"{"q":0.75}"#).unwrap();
+        let good_hash = sha256_file(&good_file).unwrap();
+
+        let tampered_file = outputs.join("delta_ndvi.tif");
+        fs::write(&tampered_file, b"real-raster-bytes").unwrap();
+        let real_tampered_hash = sha256_file(&tampered_file).unwrap();
+        let fake_hash = "f".repeat(64);
+
+        #[cfg(unix)]
+        let symlink_name = "escape_link.tif";
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, outputs.join(symlink_name)).unwrap();
+
+        let mut sidecar_outputs = vec![
+            json!({
+                "rel_path": "opgd_results.json",
+                "role": "results",
+                "sha256": good_hash,
+                "size_bytes": 12,
+                "crs": "EPSG:32650",
+                "unit": "dimensionless",
+                "valid_fraction": 1.0
+            }),
+            json!({
+                "rel_path": "outputs/delta_ndvi.tif",
+                "role": "change_map",
+                "sha256": fake_hash,
+                "size_bytes": 999999,
+                "unit": "index",
+                "valid_fraction": 1.5
+            }),
+            json!({
+                "rel_path": "../secret.txt",
+                "sha256": good_hash
+            }),
+            json!({
+                "rel_path": ".eostage/lineage.jsonl",
+                "sha256": good_hash
+            }),
+            json!({
+                "rel_path": WORKER_LINEAGE_SIDECAR_FILENAME
+            }),
+            json!({
+                "rel_path": "/etc/passwd"
+            }),
+        ];
+        #[cfg(unix)]
+        sidecar_outputs.push(json!({
+            "rel_path": symlink_name,
+            "sha256": good_hash
+        }));
+
+        let sidecar_path = outputs.join(WORKER_LINEAGE_SIDECAR_FILENAME);
+        let payload = json!({
+            "schema_version": WORKER_LINEAGE_SIDECAR_SCHEMA,
+            "skill_id": "geodetector-opgd",
+            "skill_version": "0.2.0",
+            "seed": 42,
+            "parameters": {"k_min": 3, "k_max": 8},
+            "inputs": [{"rel_path": "raw/dem.tif", "crs": "EPSG:4326"}],
+            "outputs": sidecar_outputs,
+            "qa_checks": [{"rule_id": "PHY-CRS-001", "status": "passed", "detail": "projected"}],
+            "units": {"q": "dimensionless"},
+            "warnings": []
+        });
+        fs::write(&sidecar_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let report =
+            parse_and_verify_worker_lineage_sidecar(&sidecar_path, &outputs, &ws, None).unwrap();
+        assert_eq!(report.schema_version, WORKER_LINEAGE_SIDECAR_SCHEMA);
+        assert_eq!(report.skill_id.as_deref(), Some("geodetector-opgd"));
+        assert_eq!(report.seed, Some(42));
+        assert_eq!(report.verified_outputs.len(), 2);
+        assert_eq!(report.hash_mismatches, 1);
+
+        let good_out = report
+            .verified_outputs
+            .iter()
+            .find(|o| o.rel_path.ends_with("opgd_results.json"))
+            .unwrap();
+        assert_eq!(good_out.host_sha256, good_hash);
+        assert!(!good_out.hash_mismatch);
+        assert_eq!(good_out.valid_fraction, Some(1.0));
+
+        let tampered_out = report
+            .verified_outputs
+            .iter()
+            .find(|o| o.rel_path.ends_with("delta_ndvi.tif"))
+            .unwrap();
+        assert_eq!(tampered_out.host_sha256, real_tampered_hash);
+        assert_ne!(tampered_out.host_sha256, fake_hash);
+        assert!(tampered_out.hash_mismatch);
+        assert_eq!(tampered_out.size_bytes, b"real-raster-bytes".len() as u64);
+        assert_eq!(tampered_out.valid_fraction, None);
+        assert!(report
+            .qa_checks
+            .iter()
+            .any(|c| c.rule_id == "SIDECAR-SHA256-MISMATCH"));
+
+        #[cfg(unix)]
+        assert_eq!(report.rejected_outputs.len(), 5);
+        #[cfg(not(unix))]
+        assert_eq!(report.rejected_outputs.len(), 4);
+
+        // Wrong schema version fails closed.
+        let bad_schema_path = outputs.join("bad_schema.json");
+        fs::write(
+            &bad_schema_path,
+            serde_json::to_vec(&json!({"schema_version": "unknown.v99"})).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            parse_and_verify_worker_lineage_sidecar(&bad_schema_path, &outputs, &ws, None).is_err()
+        );
+
+        // Oversized sidecar (> 1 MiB) fails closed.
+        let huge_path = outputs.join("huge.json");
+        fs::write(
+            &huge_path,
+            vec![b' '; (MAX_WORKER_LINEAGE_SIDECAR_BYTES + 1) as usize],
+        )
+        .unwrap();
+        assert!(parse_and_verify_worker_lineage_sidecar(&huge_path, &outputs, &ws, None).is_err());
+
+        // Symlinked sidecar itself fails closed.
+        #[cfg(unix)]
+        {
+            let sym_sidecar = outputs.join("sym_sidecar.json");
+            std::os::unix::fs::symlink(&outside, &sym_sidecar).unwrap();
+            assert!(
+                parse_and_verify_worker_lineage_sidecar(&sym_sidecar, &outputs, &ws, None).is_err()
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

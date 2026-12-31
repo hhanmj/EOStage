@@ -1468,6 +1468,7 @@ impl VerifierReadonlyComputeRequest {
             auto_inspect: false,
             allow_constant_mask: false,
             readonly_verify: true,
+            max_memory_mb: None,
             target: self.target.or_else(|| Some("local".to_owned())),
         }
     }
