@@ -56,6 +56,48 @@ describe("NisarGslcStreamingControls interaction tests", () => {
     ]);
   });
 
+  it("P2-1: supports multi-digit keyboard typing with local draft state, clamps on blur, and sets tile_overlap max to floor((tileSize - 1) / 2)", () => {
+    const patches: Array<Partial<NisarGslcStreamingOptions>> = [];
+    const { getByTestId } = render(
+      <I18nProvider>
+        <NisarGslcStreamingControls
+          defaultExpanded
+          tileSize={512}
+          tileOverlap={64}
+          onChange={(patch) => patches.push(patch)}
+        />
+      </I18nProvider>,
+    );
+
+    const tileSizeInput = getByTestId("nisar-tile-size-input") as HTMLInputElement;
+    const tileOverlapInput = getByTestId("nisar-tile-overlap-input") as HTMLInputElement;
+
+    // Overlap max must be Math.floor((512 - 1) / 2) === 255
+    assert.equal(tileOverlapInput.max, "255");
+
+    // Clearing and typing intermediate digits must keep draft text without emitting invalid patches
+    fireEvent.change(tileSizeInput, { target: { value: "" } });
+    assert.equal(tileSizeInput.value, "");
+    fireEvent.change(tileSizeInput, { target: { value: "10" } });
+    assert.equal(tileSizeInput.value, "10");
+    assert.equal(patches.length, 0);
+
+    // Completing a valid integer commits immediately
+    fireEvent.change(tileSizeInput, { target: { value: "1024" } });
+    assert.deepEqual(patches, [{ tile_size: 1024 }]);
+
+    // Out-of-range value on blur clamps to bounds (512..4096) and emits clamped value
+    fireEvent.change(tileSizeInput, { target: { value: "9999" } });
+    fireEvent.blur(tileSizeInput);
+    assert.equal(tileSizeInput.value, "4096");
+    assert.deepEqual(patches[patches.length - 1], { tile_size: 4096 });
+
+    // Non-numeric text on blur reverts to committed prop value
+    fireEvent.change(tileOverlapInput, { target: { value: "" } });
+    fireEvent.blur(tileOverlapInput);
+    assert.equal(tileOverlapInput.value, "64");
+  });
+
   it("displays an inline warning when 2 * tile_overlap >= tile_size", () => {
     const { getByTestId } = render(
       <I18nProvider>

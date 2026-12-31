@@ -5,6 +5,8 @@
  */
 
 export const DEFAULT_WSL2_DISTRO_NAME = "EOStage-ISCE3" as const;
+export const DEFAULT_WSL2_PROFILE_ID = "local-wsl2-eostage-isce3" as const;
+export const DEFAULT_WSL2_PROFILE_DISPLAY_NAME = "Local WSL2 (EOStage-ISCE3)" as const;
 export const DEFAULT_WSL2_TARGET_ID = "local_wsl2:EOStage-ISCE3" as const;
 export const DEFAULT_WSL2_WORK_ROOT_POSIX = "/var/eostage" as const;
 export const DEFAULT_WSL2_CONDA_ENV_DIR = "/opt/eostage-env" as const;
@@ -151,6 +153,13 @@ export const KNOWN_WSL2_ERROR_CODES: ReadonlySet<string> = new Set([
   "WSL2_DOWNLOAD_FAILED",
   "WSL2_POST_IMPORT_VERIFY_FAILED",
   "WSL2_PACKAGE_MISSING",
+  "WSL2_INVALID_CONTRACT",
+  "WSL2_INVALID_REQUEST",
+  "WSL2_SECURITY_REJECTED",
+  "WSL2_ARCHIVE_TOO_LARGE",
+  "WSL2_COMMAND_FAILED",
+  "WSL2_IO_ERROR",
+  "WSL2_TASK_JOIN",
 ]);
 
 export interface ParsedWsl2Error {
@@ -372,7 +381,7 @@ export async function pickWsl2OfflineArchive(): Promise<string | null> {
     const picked = await open({
       multiple: false,
       directory: false,
-      filters: [{ name: "WSL2 Rootfs Archive", extensions: ["zst", "tar", "gz"] }],
+      filters: [{ name: "WSL2 Rootfs Archive", extensions: ["zst", "tar", "gz", "tgz"] }],
     });
     return typeof picked === "string" && picked.trim() ? picked.trim() : null;
   } catch {

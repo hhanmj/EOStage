@@ -10,14 +10,20 @@ import {
   Loader2,
   RefreshCw,
   ShieldCheck,
-  Square,
   Trash2,
   XCircle,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
 import {
-  cancelWsl2Run,
+  upsertRemoteProfile,
+  type RemoteSshProfileRecord,
+} from "../../shell/api/remoteCompute";
+import {
+  DEFAULT_WSL2_CONDA_ENV_DIR,
   DEFAULT_WSL2_DISTRO_NAME,
+  DEFAULT_WSL2_PROFILE_DISPLAY_NAME,
+  DEFAULT_WSL2_PROFILE_ID,
+  DEFAULT_WSL2_WORK_ROOT_POSIX,
   detectIsWindowsPlatform,
   extractWsl2Error,
   hasWsl2KernelAtLeast,
@@ -34,6 +40,7 @@ import {
 export interface Wsl2SetupWizardProps {
   compact?: boolean;
   onReadyChange?: (ready: boolean) => void;
+  onProfileSynced?: (profile: RemoteSshProfileRecord) => void;
   initialInstallDir?: string;
 }
 
@@ -46,6 +53,56 @@ const INSTALL_STAGE_ORDER: readonly InstallStage[] = [
   "import_rootfs",
   "harden_verify",
 ];
+
+interface ActiveWsl2InstallState {
+  attemptId: number;
+  promise: Promise<Wsl2InstallReceipt>;
+  installDir: string;
+}
+
+// Module-level single-flight install tracker so remounting after a tab/modal switch
+// re-attaches to the running `wsl --import` instead of unlocking concurrent races.
+let activeWsl2Install: ActiveWsl2InstallState | null = null;
+let wsl2InstallAttemptCounter = 0;
+
+export function resetWsl2InstallStateForTests(): void {
+  activeWsl2Install = null;
+  wsl2InstallAttemptCounter = 0;
+}
+
+export function buildLocalWsl2ProfileRecord(
+  report: Pick<Wsl2BootstrapPreflightReport, "target_distro" | "gpu_available">,
+  installDirWin: string,
+): RemoteSshProfileRecord {
+  const distroName = report.target_distro?.trim() || DEFAULT_WSL2_DISTRO_NAME;
+  const trimmedDir = installDirWin.trim() || "C:\\EOStage\\wsl2-isce3";
+  return {
+    profile_id: DEFAULT_WSL2_PROFILE_ID,
+    display_name: DEFAULT_WSL2_PROFILE_DISPLAY_NAME,
+    target_kind: "local_wsl2",
+    wsl2_target: {
+      id: `local_wsl2:${distroName}`,
+      distro_name: distroName,
+      install_dir_win: trimmedDir,
+      work_root_posix: DEFAULT_WSL2_WORK_ROOT_POSIX,
+      conda_env_dir: DEFAULT_WSL2_CONDA_ENV_DIR,
+      gpu_enabled: Boolean(report.gpu_available),
+      network_policy: "deny",
+    },
+    host: "",
+    port: 22,
+    user: "",
+    auth: { mode: "ssh_agent" },
+    host_key_policy: "strict_yes",
+    known_hosts_file: null,
+    proxy_jump: null,
+    default_zone_r_root: null,
+    default_zone_w_root: DEFAULT_WSL2_WORK_ROOT_POSIX,
+    default_partition: null,
+    default_account: null,
+    connect_timeout_secs: 20,
+  };
+}
 
 function stepIcon(state: StepState): React.ReactNode {
   switch (state) {
@@ -67,6 +124,7 @@ function hasCode(codes: readonly string[], code: string): boolean {
 export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
   compact = false,
   onReadyChange,
+  onProfileSynced,
   initialInstallDir = "C:\\EOStage\\wsl2-isce3",
 }) => {
   const { t } = useI18n();
@@ -77,158 +135,201 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
   const [errorText, setErrorText] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
 
-  const [installDir, setInstallDir] = useState(initialInstallDir);
+  const [installDir, setInstallDir] = useState(
+    () => activeWsl2Install?.installDir ?? initialInstallDir,
+  );
   const [offlineArchivePath, setOfflineArchivePath] = useState("");
   const [expectedSha256, setExpectedSha256] = useState("");
   const [showAdvancedSource, setShowAdvancedSource] = useState(false);
 
-  const [installing, setInstalling] = useState(false);
-  const [installStageIdx, setInstallStageIdx] = useState(0);
-  const [cancellingInstall, setCancellingInstall] = useState(false);
+  const [installing, setInstalling] = useState(() => activeWsl2Install !== null);
+  const [installStageIdx, setInstallStageIdx] = useState(() =>
+    activeWsl2Install !== null ? 2 : 0,
+  );
   const [installReceipt, setInstallReceipt] = useState<Wsl2InstallReceipt | null>(null);
 
   const [uninstallConfirmArmed, setUninstallConfirmArmed] = useState(false);
   const [uninstalling, setUninstalling] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
-  const mountedRef = useRef(true);
-  const installRunIdRef = useRef<string | null>(null);
-  const cancelledRunIdRef = useRef<string | null>(null);
+  const isMountedRef = useRef(true);
+  const installAttemptIdRef = useRef<number>(activeWsl2Install?.attemptId ?? 0);
   const stageTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const installDirRef = useRef(installDir);
+  installDirRef.current = installDir;
+  const lastSyncedProfileSigRef = useRef<string | null>(null);
+  const onReadyChangeRef = useRef(onReadyChange);
+  onReadyChangeRef.current = onReadyChange;
+  const onProfileSyncedRef = useRef(onProfileSynced);
+  onProfileSyncedRef.current = onProfileSynced;
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (stageTimerRef.current) {
-        clearInterval(stageTimerRef.current);
-        stageTimerRef.current = null;
-      }
-    };
+  const stopStageTimer = useCallback(() => {
+    if (stageTimerRef.current) {
+      clearInterval(stageTimerRef.current);
+      stageTimerRef.current = null;
+    }
   }, []);
 
-  const runPreflight = useCallback(async () => {
-    if (!isWindows) return;
-    setPreflightLoading(true);
-    setErrorText(null);
-    setErrorCode(null);
-    try {
-      const next = await preflightWsl2Runtime({ distro_name: DEFAULT_WSL2_DISTRO_NAME });
-      if (!mountedRef.current) return;
-      setReport(next);
-      onReadyChange?.(next.available);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      const parsed = extractWsl2Error(err);
-      setErrorText(parsed.message);
-      setErrorCode(parsed.code);
-      onReadyChange?.(false);
-    } finally {
-      if (mountedRef.current) {
-        setPreflightLoading(false);
+  const startStageTimer = useCallback(() => {
+    stopStageTimer();
+    stageTimerRef.current = setInterval(() => {
+      if (!isMountedRef.current) return;
+      setInstallStageIdx((prev) =>
+        prev < INSTALL_STAGE_ORDER.length - 1 ? prev + 1 : prev,
+      );
+    }, 900);
+  }, [stopStageTimer]);
+
+  const syncLocalWsl2Profile = useCallback(
+    async (
+      nextReport: Wsl2BootstrapPreflightReport,
+      dirOverride?: string,
+    ): Promise<void> => {
+      if (!nextReport.available) return;
+      const profile = buildLocalWsl2ProfileRecord(
+        nextReport,
+        dirOverride ?? installDirRef.current,
+      );
+      const sig = JSON.stringify(profile);
+      if (lastSyncedProfileSigRef.current === sig) return;
+      try {
+        const saved = await upsertRemoteProfile(profile);
+        if (!isMountedRef.current) return;
+        lastSyncedProfileSigRef.current = sig;
+        onProfileSyncedRef.current?.(saved);
+      } catch {
+        // Non-fatal in non-Tauri environments or unit tests without remoteCompute mock.
       }
+    },
+    [],
+  );
+
+  const runPreflight = useCallback(
+    async (dirOverride?: string) => {
+      if (!isWindows) return;
+      setPreflightLoading(true);
+      setErrorText(null);
+      setErrorCode(null);
+      try {
+        const next = await preflightWsl2Runtime({ distro_name: DEFAULT_WSL2_DISTRO_NAME });
+        if (!isMountedRef.current) return;
+        setReport(next);
+        onReadyChangeRef.current?.(next.available);
+        if (next.available) {
+          await syncLocalWsl2Profile(next, dirOverride);
+        }
+      } catch (err) {
+        if (!isMountedRef.current) return;
+        const parsed = extractWsl2Error(err);
+        setErrorText(parsed.message);
+        setErrorCode(parsed.code);
+        onReadyChangeRef.current?.(false);
+      } finally {
+        if (isMountedRef.current) {
+          setPreflightLoading(false);
+        }
+      }
+    },
+    [isWindows, syncLocalWsl2Profile],
+  );
+
+  const attachToActiveInstall = useCallback(
+    (active: ActiveWsl2InstallState) => {
+      installAttemptIdRef.current = active.attemptId;
+      setInstalling(true);
+      startStageTimer();
+      active.promise
+        .then(async (receipt) => {
+          if (activeWsl2Install?.attemptId === active.attemptId) {
+            activeWsl2Install = null;
+          }
+          if (!isMountedRef.current || installAttemptIdRef.current !== active.attemptId) {
+            return;
+          }
+          stopStageTimer();
+          setInstallStageIdx(INSTALL_STAGE_ORDER.length - 1);
+          setInstallReceipt(receipt);
+          setInstalling(false);
+          setStatusNotice(
+            t("settings.remoteCompute.wsl2.installSuccessNotice", {
+              distro: receipt.distro_name,
+              sha: receipt.verified_sha256.slice(0, 12),
+            }),
+          );
+          await runPreflight(receipt.install_dir || active.installDir);
+        })
+        .catch((err) => {
+          if (activeWsl2Install?.attemptId === active.attemptId) {
+            activeWsl2Install = null;
+          }
+          if (!isMountedRef.current || installAttemptIdRef.current !== active.attemptId) {
+            return;
+          }
+          stopStageTimer();
+          setInstalling(false);
+          const parsed = extractWsl2Error(err);
+          setErrorText(parsed.message);
+          setErrorCode(parsed.code);
+        });
+    },
+    [runPreflight, startStageTimer, stopStageTimer, t],
+  );
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    if (isWindows && activeWsl2Install !== null) {
+      attachToActiveInstall(activeWsl2Install);
     }
-  }, [isWindows, onReadyChange]);
+    return () => {
+      isMountedRef.current = false;
+      stopStageTimer();
+    };
+  }, [attachToActiveInstall, isWindows, stopStageTimer]);
 
   useEffect(() => {
     if (isWindows) {
       void runPreflight();
     } else {
-      onReadyChange?.(false);
+      onReadyChangeRef.current?.(false);
     }
-  }, [isWindows, onReadyChange, runPreflight]);
+  }, [isWindows, runPreflight]);
 
-  const stopStageTimer = () => {
-    if (stageTimerRef.current) {
-      clearInterval(stageTimerRef.current);
-      stageTimerRef.current = null;
-    }
-  };
-
-  const handleInstall = async () => {
+  const handleInstall = () => {
+    if (activeWsl2Install !== null || installing || uninstalling) return;
     const trimmedDir = installDir.trim();
     if (!trimmedDir) {
       setErrorText(t("settings.remoteCompute.wsl2.validationInstallDir"));
       setErrorCode(null);
       return;
     }
-    const runId = `wsl2-bootstrap-${Date.now().toString(36)}`;
-    installRunIdRef.current = runId;
-    cancelledRunIdRef.current = null;
-    setInstalling(true);
-    setCancellingInstall(false);
+    const attemptId = ++wsl2InstallAttemptCounter;
     setInstallStageIdx(0);
     setErrorText(null);
     setErrorCode(null);
     setStatusNotice(null);
 
-    stopStageTimer();
-    stageTimerRef.current = setInterval(() => {
-      setInstallStageIdx((prev) =>
-        prev < INSTALL_STAGE_ORDER.length - 1 ? prev + 1 : prev,
-      );
-    }, 900);
+    const promise = installWsl2Rootfs({
+      install_dir: trimmedDir,
+      ...(offlineArchivePath.trim()
+        ? { offline_archive_path: offlineArchivePath.trim() }
+        : {}),
+      ...(expectedSha256.trim()
+        ? { expected_sha256: expectedSha256.trim() }
+        : {}),
+      reinstall: report !== null && report.distro_state !== "not_installed",
+    });
 
-    try {
-      const receipt = await installWsl2Rootfs({
-        install_dir: trimmedDir,
-        ...(offlineArchivePath.trim()
-          ? { offline_archive_path: offlineArchivePath.trim() }
-          : {}),
-        ...(expectedSha256.trim()
-          ? { expected_sha256: expectedSha256.trim() }
-          : {}),
-        reinstall: report !== null && report.distro_state !== "not_installed",
-      });
-      if (!mountedRef.current || cancelledRunIdRef.current === runId) return;
-      stopStageTimer();
-      setInstallStageIdx(INSTALL_STAGE_ORDER.length - 1);
-      setInstallReceipt(receipt);
-      setStatusNotice(
-        t("settings.remoteCompute.wsl2.installSuccessNotice", {
-          distro: receipt.distro_name,
-          sha: receipt.verified_sha256.slice(0, 12),
-        }),
-      );
-      await runPreflight();
-    } catch (err) {
-      if (!mountedRef.current || cancelledRunIdRef.current === runId) return;
-      stopStageTimer();
-      const parsed = extractWsl2Error(err);
-      setErrorText(parsed.message);
-      setErrorCode(parsed.code);
-    } finally {
-      stopStageTimer();
-      if (mountedRef.current && installRunIdRef.current === runId) {
-        setInstalling(false);
-        setCancellingInstall(false);
-      }
-    }
-  };
-
-  const handleCancelInstall = async () => {
-    const activeRunId = installRunIdRef.current;
-    if (!activeRunId) return;
-    cancelledRunIdRef.current = activeRunId;
-    setCancellingInstall(true);
-    stopStageTimer();
-    try {
-      await cancelWsl2Run({
-        run_id: activeRunId,
-        distro_name: report?.target_distro ?? DEFAULT_WSL2_DISTRO_NAME,
-      });
-    } catch {
-      // Cancellation is best-effort and must never trap the user in the wizard.
-    } finally {
-      if (mountedRef.current) {
-        setInstalling(false);
-        setCancellingInstall(false);
-        setStatusNotice(t("settings.remoteCompute.wsl2.installCancelledNotice"));
-      }
-    }
+    const active: ActiveWsl2InstallState = {
+      attemptId,
+      promise,
+      installDir: trimmedDir,
+    };
+    activeWsl2Install = active;
+    attachToActiveInstall(active);
   };
 
   const handleConfirmUninstall = async () => {
+    if (activeWsl2Install !== null || installing || uninstalling) return;
     setUninstalling(true);
     setErrorText(null);
     setErrorCode(null);
@@ -238,7 +339,8 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
         distro_name: report?.target_distro ?? DEFAULT_WSL2_DISTRO_NAME,
         install_dir: installDir.trim() || undefined,
       });
-      if (!mountedRef.current) return;
+      if (!isMountedRef.current) return;
+      lastSyncedProfileSigRef.current = null;
       setUninstallConfirmArmed(false);
       setInstallReceipt(null);
       setStatusNotice(
@@ -248,12 +350,12 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
       );
       await runPreflight();
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!isMountedRef.current) return;
       const parsed = extractWsl2Error(err);
       setErrorText(parsed.message);
       setErrorCode(parsed.code);
     } finally {
-      if (mountedRef.current) {
+      if (isMountedRef.current) {
         setUninstalling(false);
       }
     }
@@ -600,7 +702,7 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
             </div>
           )}
 
-          {/* Install Progress + Non-Blocking Cancel */}
+          {/* Install Progress — mutating actions remain locked until active import settles */}
           {installing && (
             <div
               data-testid="wsl2-install-progress"
@@ -608,7 +710,7 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-2 font-medium text-sp-text">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sp-text-secondary" />
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sp-text-secondary shrink-0" />
                   <span>
                     {t(
                       `settings.remoteCompute.wsl2.stages.${currentInstallStage}` as
@@ -619,16 +721,6 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                     )}
                   </span>
                 </span>
-                <button
-                  type="button"
-                  data-testid="wsl2-install-cancel-btn"
-                  disabled={cancellingInstall}
-                  onClick={() => void handleCancelInstall()}
-                  className="eo-settings-btn-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs text-sp-danger-text disabled:opacity-50"
-                >
-                  <Square className="h-3 w-3" />
-                  <span>{t("settings.remoteCompute.wsl2.cancelInstallBtn")}</span>
-                </button>
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-sp-surface">
                 <div
@@ -638,6 +730,12 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                   }}
                 />
               </div>
+              <p
+                data-testid="wsl2-install-waiting-notice"
+                className="text-xs text-sp-text-muted leading-relaxed"
+              >
+                {t("settings.remoteCompute.wsl2.installInFlightWaitingNotice")}
+              </p>
             </div>
           )}
 
@@ -656,20 +754,22 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                     id="wsl2-install-dir"
                     data-testid="wsl2-install-dir-input"
                     type="text"
+                    disabled={uninstalling}
                     value={installDir}
                     onChange={(e) => setInstallDir(e.target.value)}
                     placeholder="C:\EOStage\wsl2-isce3"
-                    className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
+                    className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs disabled:opacity-50"
                   />
                   <button
                     type="button"
                     data-testid="wsl2-browse-dir-btn"
+                    disabled={uninstalling}
                     onClick={() => {
                       void pickWsl2InstallDir().then((picked) => {
-                        if (picked) setInstallDir(picked);
+                        if (picked && isMountedRef.current) setInstallDir(picked);
                       });
                     }}
-                    className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
+                    className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0 disabled:opacity-50"
                   >
                     <FolderOpen className="h-3.5 w-3.5" />
                   </button>
@@ -701,19 +801,21 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                         id="wsl2-offline-archive"
                         data-testid="wsl2-offline-archive-input"
                         type="text"
+                        disabled={uninstalling}
                         value={offlineArchivePath}
                         onChange={(e) => setOfflineArchivePath(e.target.value)}
                         placeholder="C:\Downloads\eostage-isce3-rootfs.tar.zst"
-                        className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs"
+                        className="eo-settings-input h-7 flex-1 min-w-0 font-mono text-xs disabled:opacity-50"
                       />
                       <button
                         type="button"
+                        disabled={uninstalling}
                         onClick={() => {
                           void pickWsl2OfflineArchive().then((picked) => {
-                            if (picked) setOfflineArchivePath(picked);
+                            if (picked && isMountedRef.current) setOfflineArchivePath(picked);
                           });
                         }}
-                        className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
+                        className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0 disabled:opacity-50"
                       >
                         <FolderOpen className="h-3.5 w-3.5" />
                       </button>
@@ -730,10 +832,11 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                       id="wsl2-expected-sha256"
                       data-testid="wsl2-sha256-input"
                       type="text"
+                      disabled={uninstalling}
                       value={expectedSha256}
                       onChange={(e) => setExpectedSha256(e.target.value)}
                       placeholder="64-hex SHA-256"
-                      className="eo-settings-input h-7 w-full font-mono text-xs"
+                      className="eo-settings-input h-7 w-full font-mono text-xs disabled:opacity-50"
                     />
                   </div>
                 </div>
@@ -744,7 +847,7 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                   type="button"
                   data-testid="wsl2-install-btn"
                   disabled={!hostReadyForInstall || preflightLoading || uninstalling}
-                  onClick={() => void handleInstall()}
+                  onClick={handleInstall}
                   className="eo-settings-btn-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
                 >
                   <Download className="h-3.5 w-3.5" />
@@ -772,7 +875,7 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
           )}
 
           {/* Two-step Uninstall Confirmation */}
-          {uninstallConfirmArmed && (
+          {uninstallConfirmArmed && !installing && (
             <div
               data-testid="wsl2-uninstall-confirm-panel"
               className="rounded-lg border border-sp-line bg-sp-warning-bg p-3 space-y-2"

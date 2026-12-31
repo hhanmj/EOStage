@@ -17,9 +17,38 @@ import { InsarAssistantTrigger } from "./InsarAssistantTrigger";
 import { InsarRemoteComputePanel } from "./InsarRemoteComputePanel";
 import { NisarGslcStreamingControls } from "./NisarGslcStreamingControls";
 import {
+  isNisarGslcH5Path,
   NISAR_GSLC_STREAMING_DEFAULTS,
   type NisarGslcUnwrapperBackend,
 } from "@/lib/nisarGslcClient";
+
+export const NISAR_STREAMING_KEYS = [
+  "streaming_mode",
+  "ram_budget_mb",
+  "tile_size",
+  "tile_overlap",
+  "unwrapper_backend",
+] as const;
+
+export function isNisarGslcInputs(opts: {
+  burstInputs?: LocalBurstPairInputs | null;
+  sbasInputs?: LocalSbasStackInputs | null;
+  remoteBinding?: RemoteComputeProjectBinding | null;
+}): boolean {
+  if (opts.remoteBinding?.engine_kind === "isce3_compass_nisar") return true;
+  if (
+    isNisarGslcH5Path(opts.burstInputs?.master_tiff) ||
+    isNisarGslcH5Path(opts.burstInputs?.secondary_tiff)
+  ) {
+    return true;
+  }
+  if (
+    (opts.sbasInputs?.epochs ?? []).some((ep) => isNisarGslcH5Path(ep.tiff_path))
+  ) {
+    return true;
+  }
+  return false;
+}
 import type { RemotePullbackLandReceipt } from "@/shell/api/remoteCompute";
 import {
   formatPipelineDuration,
@@ -924,6 +953,12 @@ export function InsarNodeInspector({
     Object.prototype.hasOwnProperty.call(paramOverrides, key);
   const isParamLocked = (key: string): boolean => node.locked_params.includes(key);
 
+  const showNisarStreamingControls = isNisarGslcInputs({
+    burstInputs: burstDraft,
+    sbasInputs: sbasDraft,
+    remoteBinding: remoteComputeBinding,
+  });
+
   // [P1 #2] Attribute overrides strictly to THIS node's editable parameters.
   const nodeEditableKeys = new Set(
     (node.affected_param_keys.length > 0
@@ -931,6 +966,16 @@ export function InsarNodeInspector({
       : Object.keys(node.default_params)
     ).filter((k) => !isParamLocked(k)),
   );
+  if (
+    showNisarStreamingControls &&
+    (node.node_id === "l2_local_coreg_ifg" || node.node_id === "l2_local_ifg_stack")
+  ) {
+    for (const k of NISAR_STREAMING_KEYS) {
+      if (!isParamLocked(k)) {
+        nodeEditableKeys.add(k);
+      }
+    }
+  }
   const nodeOverridesCount = Object.keys(paramOverrides).filter((k) =>
     nodeEditableKeys.has(k),
   ).length;
@@ -1483,12 +1528,17 @@ export function InsarNodeInspector({
     }
 
     if (isSop01) {
-      const hasRequiredBurst = Boolean(
-        burstDraft.master_tiff?.trim() &&
-          burstDraft.master_xml?.trim() &&
-          burstDraft.secondary_tiff?.trim() &&
-          burstDraft.secondary_xml?.trim(),
-      );
+      const isNisarPair =
+        isNisarGslcH5Path(burstDraft.master_tiff) &&
+        isNisarGslcH5Path(burstDraft.secondary_tiff);
+      const hasRequiredBurst =
+        isNisarPair ||
+        Boolean(
+          burstDraft.master_tiff?.trim() &&
+            burstDraft.master_xml?.trim() &&
+            burstDraft.secondary_tiff?.trim() &&
+            burstDraft.secondary_xml?.trim(),
+        );
       const extraPairs = burstDraft.extra_burst_pairs ?? [];
       const hasTooManyExtraPairs = extraPairs.length > 8;
       const incompleteExtraPairIdx = extraPairs.findIndex((p) => {
@@ -2059,37 +2109,39 @@ export function InsarNodeInspector({
                 <span>{t("panels.insarWorkbench.burstEsdEnabledLabel")}</span>
               </label>
             )}
-            <NisarGslcStreamingControls
-              streamingMode={Boolean(
-                effectiveParams.streaming_mode ?? NISAR_GSLC_STREAMING_DEFAULTS.streaming_mode,
-              )}
-              ramBudgetMb={
-                typeof effectiveParams.ram_budget_mb === "number"
-                  ? effectiveParams.ram_budget_mb
-                  : NISAR_GSLC_STREAMING_DEFAULTS.ram_budget_mb
-              }
-              tileSize={
-                typeof effectiveParams.tile_size === "number"
-                  ? effectiveParams.tile_size
-                  : NISAR_GSLC_STREAMING_DEFAULTS.tile_size
-              }
-              tileOverlap={
-                typeof effectiveParams.tile_overlap === "number"
-                  ? effectiveParams.tile_overlap
-                  : NISAR_GSLC_STREAMING_DEFAULTS.tile_overlap
-              }
-              unwrapperBackend={
-                (typeof effectiveParams.unwrapper_backend === "string"
-                  ? effectiveParams.unwrapper_backend
-                  : NISAR_GSLC_STREAMING_DEFAULTS.unwrapper_backend) as NisarGslcUnwrapperBackend
-              }
-              disabled={localBurstRunning}
-              onChange={(patch) => {
-                for (const [k, v] of Object.entries(patch)) {
-                  onUpdateParam(k, v);
+            {showNisarStreamingControls && (
+              <NisarGslcStreamingControls
+                streamingMode={Boolean(
+                  effectiveParams.streaming_mode ?? NISAR_GSLC_STREAMING_DEFAULTS.streaming_mode,
+                )}
+                ramBudgetMb={
+                  typeof effectiveParams.ram_budget_mb === "number"
+                    ? effectiveParams.ram_budget_mb
+                    : NISAR_GSLC_STREAMING_DEFAULTS.ram_budget_mb
                 }
-              }}
-            />
+                tileSize={
+                  typeof effectiveParams.tile_size === "number"
+                    ? effectiveParams.tile_size
+                    : NISAR_GSLC_STREAMING_DEFAULTS.tile_size
+                }
+                tileOverlap={
+                  typeof effectiveParams.tile_overlap === "number"
+                    ? effectiveParams.tile_overlap
+                    : NISAR_GSLC_STREAMING_DEFAULTS.tile_overlap
+                }
+                unwrapperBackend={
+                  (typeof effectiveParams.unwrapper_backend === "string"
+                    ? effectiveParams.unwrapper_backend
+                    : NISAR_GSLC_STREAMING_DEFAULTS.unwrapper_backend) as NisarGslcUnwrapperBackend
+                }
+                disabled={localBurstRunning}
+                onChange={(patch) => {
+                  for (const [k, v] of Object.entries(patch)) {
+                    onUpdateParam(k, v);
+                  }
+                }}
+              />
+            )}
           </div>
         );
       }
@@ -2098,7 +2150,9 @@ export function InsarNodeInspector({
     if (isSop02) {
       const isCompleteEpoch = isCompleteLocalSbasEpoch;
       const isBlankEpoch = isBlankLocalSbasEpoch;
-      const validEpochs = sbasDraft.epochs.filter(isCompleteEpoch);
+      const validEpochs = sbasDraft.epochs.filter(
+        (ep) => isCompleteEpoch(ep) || isNisarGslcH5Path(ep.tiff_path),
+      );
       const canRunSbas = validEpochs.length >= 2;
       const updateSbasDraftLocal = (
         updater:
@@ -2667,7 +2721,7 @@ export function InsarNodeInspector({
                 </button>
               )}
             </div>
-            {node.node_id === "l2_local_ifg_stack" && (
+            {node.node_id === "l2_local_ifg_stack" && showNisarStreamingControls && (
               <NisarGslcStreamingControls
                 streamingMode={Boolean(
                   effectiveParams.streaming_mode ?? NISAR_GSLC_STREAMING_DEFAULTS.streaming_mode,

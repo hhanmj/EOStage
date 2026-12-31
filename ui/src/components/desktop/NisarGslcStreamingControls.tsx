@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Cpu, Layers } from "lucide-react";
 import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -23,6 +23,10 @@ export interface NisarGslcStreamingControlsProps {
   onChange: (patch: Partial<NisarGslcStreamingOptions>) => void;
 }
 
+const MIN_TILE_SIZE = 512;
+const MAX_TILE_SIZE = 4096;
+const MIN_TILE_OVERLAP = 16;
+
 export const NisarGslcStreamingControls: React.FC<NisarGslcStreamingControlsProps> = ({
   streamingMode = NISAR_GSLC_STREAMING_DEFAULTS.streaming_mode,
   ramBudgetMb = NISAR_GSLC_STREAMING_DEFAULTS.ram_budget_mb,
@@ -35,13 +39,70 @@ export const NisarGslcStreamingControls: React.FC<NisarGslcStreamingControlsProp
 }) => {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(defaultExpanded);
+  const [tileSizeDraft, setTileSizeDraft] = useState(String(tileSize));
+  const [tileOverlapDraft, setTileOverlapDraft] = useState(String(tileOverlap));
+
+  useEffect(() => {
+    setTileSizeDraft(String(tileSize));
+  }, [tileSize]);
+
+  useEffect(() => {
+    setTileOverlapDraft(String(tileOverlap));
+  }, [tileOverlap]);
 
   const workerCount = useMemo(
     () => computeTiledUnwrapWorkerCount(ramBudgetMb),
     [ramBudgetMb],
   );
 
+  const maxOverlap = Math.max(MIN_TILE_OVERLAP, Math.floor((tileSize - 1) / 2));
   const overlapTooLarge = tileOverlap * 2 >= tileSize;
+
+  const handleTileSizeChange = (raw: string) => {
+    setTileSizeDraft(raw);
+    if (!/^\d+$/.test(raw.trim())) return;
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (Number.isInteger(parsed) && parsed >= MIN_TILE_SIZE && parsed <= MAX_TILE_SIZE) {
+      onChange({ tile_size: parsed });
+    }
+  };
+
+  const handleTileSizeBlur = () => {
+    const trimmed = tileSizeDraft.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) {
+      setTileSizeDraft(String(tileSize));
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    const clamped = Math.max(MIN_TILE_SIZE, Math.min(MAX_TILE_SIZE, parsed));
+    setTileSizeDraft(String(clamped));
+    if (clamped !== tileSize) {
+      onChange({ tile_size: clamped });
+    }
+  };
+
+  const handleTileOverlapChange = (raw: string) => {
+    setTileOverlapDraft(raw);
+    if (!/^\d+$/.test(raw.trim())) return;
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (Number.isInteger(parsed) && parsed >= MIN_TILE_OVERLAP && parsed <= maxOverlap) {
+      onChange({ tile_overlap: parsed });
+    }
+  };
+
+  const handleTileOverlapBlur = () => {
+    const trimmed = tileOverlapDraft.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) {
+      setTileOverlapDraft(String(tileOverlap));
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    const clamped = Math.max(MIN_TILE_OVERLAP, Math.min(maxOverlap, parsed));
+    setTileOverlapDraft(String(clamped));
+    if (clamped !== tileOverlap) {
+      onChange({ tile_overlap: clamped });
+    }
+  };
 
   return (
     <div
@@ -186,17 +247,13 @@ export const NisarGslcStreamingControls: React.FC<NisarGslcStreamingControlsProp
               <input
                 type="number"
                 data-testid="nisar-tile-size-input"
-                min={512}
-                max={4096}
+                min={MIN_TILE_SIZE}
+                max={MAX_TILE_SIZE}
                 step={256}
                 disabled={disabled}
-                value={tileSize}
-                onChange={(e) => {
-                  const parsed = Number.parseInt(e.target.value, 10);
-                  if (Number.isFinite(parsed) && parsed >= 512 && parsed <= 4096) {
-                    onChange({ tile_size: parsed });
-                  }
-                }}
+                value={tileSizeDraft}
+                onChange={(e) => handleTileSizeChange(e.target.value)}
+                onBlur={handleTileSizeBlur}
                 className="eo-settings-input h-7 w-full font-mono text-xs tabular-nums"
               />
             </label>
@@ -208,17 +265,13 @@ export const NisarGslcStreamingControls: React.FC<NisarGslcStreamingControlsProp
               <input
                 type="number"
                 data-testid="nisar-tile-overlap-input"
-                min={16}
-                max={1024}
+                min={MIN_TILE_OVERLAP}
+                max={maxOverlap}
                 step={16}
                 disabled={disabled}
-                value={tileOverlap}
-                onChange={(e) => {
-                  const parsed = Number.parseInt(e.target.value, 10);
-                  if (Number.isFinite(parsed) && parsed >= 16 && parsed <= 1024) {
-                    onChange({ tile_overlap: parsed });
-                  }
-                }}
+                value={tileOverlapDraft}
+                onChange={(e) => handleTileOverlapChange(e.target.value)}
+                onBlur={handleTileOverlapBlur}
                 className="eo-settings-input h-7 w-full font-mono text-xs tabular-nums"
               />
             </label>

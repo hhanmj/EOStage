@@ -2,18 +2,26 @@ import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import React from "react";
-import { waitFor } from "@testing-library/react";
+import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { I18nProvider } from "../../i18n";
 import {
   DEFAULT_WSL2_DISTRO_NAME,
+  DEFAULT_WSL2_PROFILE_ID,
   setWsl2PlatformOverrideForTests,
   setWsl2RuntimeTestAdapterForTests,
   type Wsl2BootstrapPreflightReport,
   type Wsl2InstallReceipt,
   type Wsl2UninstallReceipt,
 } from "../../shell/api/wsl2Runtime";
-import { Wsl2SetupWizard } from "./Wsl2SetupWizard";
+import {
+  setRemoteComputeTestAdapterForTests,
+  type RemoteSshProfileRecord,
+} from "../../shell/api/remoteCompute";
+import {
+  resetWsl2InstallStateForTests,
+  Wsl2SetupWizard,
+} from "./Wsl2SetupWizard";
 
 function makePreflight(
   overrides: Partial<Wsl2BootstrapPreflightReport> = {},
@@ -67,8 +75,10 @@ function makePreflight(
 describe("Wsl2SetupWizard interaction tests", () => {
   afterEach(() => {
     cleanup();
+    resetWsl2InstallStateForTests();
     setWsl2RuntimeTestAdapterForTests(null);
     setWsl2PlatformOverrideForTests(null);
+    setRemoteComputeTestAdapterForTests(null);
   });
 
   it("shows graceful informational badge and hides Windows-only controls on non-Windows hosts", () => {
@@ -86,20 +96,30 @@ describe("Wsl2SetupWizard interaction tests", () => {
     assert.equal(queryByTestId("wsl2-preflight-checklist"), null);
   });
 
-  it("renders all 5 passing steps and ready badge on a ready Windows WSL2 host", async () => {
+  it("renders all 5 passing steps, ready badge, and auto-syncs local_wsl2 profile on ready Windows host", async () => {
     setWsl2PlatformOverrideForTests(true);
+    const upsertedProfiles: RemoteSshProfileRecord[] = [];
+    setRemoteComputeTestAdapterForTests({
+      listProfiles: async () => [],
+      upsertProfile: async (profile) => {
+        upsertedProfiles.push(profile);
+        return profile;
+      },
+    });
     setWsl2RuntimeTestAdapterForTests({
       preflight: async () => makePreflight(),
     });
 
+    const syncedIds: string[] = [];
     const { getByTestId } = render(
       <I18nProvider>
-        <Wsl2SetupWizard />
+        <Wsl2SetupWizard onProfileSynced={(p) => syncedIds.push(p.profile_id)} />
       </I18nProvider>,
     );
 
     await waitFor(() => {
       assert.ok(getByTestId("wsl2-ready-badge"));
+      assert.equal(upsertedProfiles.length, 1);
     });
 
     assert.equal(getByTestId("wsl2-step-host").getAttribute("data-state"), "pass");
@@ -108,6 +128,12 @@ describe("Wsl2SetupWizard interaction tests", () => {
     assert.equal(getByTestId("wsl2-step-sandbox").getAttribute("data-state"), "pass");
     assert.equal(getByTestId("wsl2-step-sha256").getAttribute("data-state"), "pass");
     assert.ok(getByTestId("wsl2-uninstall-btn"));
+
+    assert.equal(upsertedProfiles[0].profile_id, DEFAULT_WSL2_PROFILE_ID);
+    assert.equal(upsertedProfiles[0].target_kind, "local_wsl2");
+    assert.equal(upsertedProfiles[0].wsl2_target?.distro_name, DEFAULT_WSL2_DISTRO_NAME);
+    assert.equal(upsertedProfiles[0].wsl2_target?.network_policy, "deny");
+    assert.deepEqual(syncedIds, [DEFAULT_WSL2_PROFILE_ID]);
   });
 
   it("blocks installation and highlights failures when WSL2 is missing or kernel is too old", async () => {
@@ -157,31 +183,41 @@ describe("Wsl2SetupWizard interaction tests", () => {
     );
   });
 
-  it("supports 1-click install progress with non-blocking Cancel", async () => {
+  it("P1-1: keeps buttons locked without calling cancelWsl2Run during in-flight install, and re-attaches cleanly across unmount/remount", async () => {
     setWsl2PlatformOverrideForTests(true);
     const cancelledRunIds: string[] = [];
+    let installCallCount = 0;
+    let installed = false;
     let resolveInstall!: (receipt: Wsl2InstallReceipt) => void;
 
+    setRemoteComputeTestAdapterForTests({
+      listProfiles: async () => [],
+      upsertProfile: async (profile) => profile,
+    });
     setWsl2RuntimeTestAdapterForTests({
       preflight: async () =>
-        makePreflight({
-          available: false,
-          distro_state: "not_installed",
-          bwrap_ro_verified: false,
-          wsl_conf_hardened: false,
-          blockers: [],
-          host_report: {
-            ...makePreflight().host_report,
-            available: false,
-            distro_state: "not_installed",
-            installed_distros: [],
-            blockers: [],
-          },
-        }),
-      install: async () =>
-        new Promise<Wsl2InstallReceipt>((resolve) => {
+        installed
+          ? makePreflight()
+          : makePreflight({
+              available: false,
+              distro_state: "not_installed",
+              bwrap_ro_verified: false,
+              wsl_conf_hardened: false,
+              blockers: [],
+              host_report: {
+                ...makePreflight().host_report,
+                available: false,
+                distro_state: "not_installed",
+                installed_distros: [],
+                blockers: [],
+              },
+            }),
+      install: async () => {
+        installCallCount += 1;
+        return new Promise<Wsl2InstallReceipt>((resolve) => {
           resolveInstall = resolve;
-        }),
+        });
+      },
       cancelRun: async (req) => {
         cancelledRunIds.push(req.run_id);
         return {
@@ -196,7 +232,7 @@ describe("Wsl2SetupWizard interaction tests", () => {
       },
     });
 
-    const { getByTestId, queryByTestId } = render(
+    const firstRender = render(
       <I18nProvider>
         <Wsl2SetupWizard />
       </I18nProvider>,
@@ -204,35 +240,61 @@ describe("Wsl2SetupWizard interaction tests", () => {
 
     await waitFor(() => {
       assert.equal(
-        (getByTestId("wsl2-install-btn") as HTMLButtonElement).disabled,
+        (firstRender.getByTestId("wsl2-install-btn") as HTMLButtonElement).disabled,
         false,
       );
     });
 
-    fireEvent.click(getByTestId("wsl2-install-btn"));
+    fireEvent.click(firstRender.getByTestId("wsl2-install-btn"));
     await waitFor(() => {
-      assert.ok(getByTestId("wsl2-install-progress"));
+      assert.ok(firstRender.getByTestId("wsl2-install-progress"));
+      assert.ok(firstRender.getByTestId("wsl2-install-waiting-notice"));
     });
 
-    fireEvent.click(getByTestId("wsl2-install-cancel-btn"));
-    await waitFor(() => {
-      assert.equal(queryByTestId("wsl2-install-progress"), null);
-      assert.ok(getByTestId("wsl2-status-notice"));
-    });
-    assert.equal(cancelledRunIds.length, 1);
+    // Mutating buttons must stay locked/hidden and NO mismatched cancel button or cancelWsl2Run call
+    assert.equal(firstRender.queryByTestId("wsl2-install-cancel-btn"), null);
+    assert.equal(firstRender.queryByTestId("wsl2-install-btn"), null);
+    assert.equal(firstRender.queryByTestId("wsl2-uninstall-btn"), null);
+    assert.equal(cancelledRunIds.length, 0);
 
-    // Resolving stale install promise after cancel must not crash or overwrite notice
-    resolveInstall({
-      distro_name: DEFAULT_WSL2_DISTRO_NAME,
-      install_dir: "C:\\EOStage\\wsl2-isce3",
-      rootfs_version: "2026.04",
-      verified_sha256: "a".repeat(64),
-      archive_bytes: 1000,
-      offline_import: false,
-      reinstalled: false,
-      wsl_conf_hardened: true,
-      detected_packages: {},
+    // Unmount and remount while install is still in-flight -> must re-attach, NOT unlock buttons
+    firstRender.unmount();
+
+    const secondRender = render(
+      <I18nProvider>
+        <Wsl2SetupWizard />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(secondRender.getByTestId("wsl2-install-progress"));
+      assert.ok(secondRender.getByTestId("wsl2-install-waiting-notice"));
     });
+    assert.equal(secondRender.queryByTestId("wsl2-install-btn"), null);
+    assert.equal(secondRender.queryByTestId("wsl2-uninstall-btn"), null);
+    assert.equal(installCallCount, 1);
+
+    // Settle the in-flight install promise cleanly inside act()
+    installed = true;
+    await act(async () => {
+      resolveInstall({
+        distro_name: DEFAULT_WSL2_DISTRO_NAME,
+        install_dir: "C:\\EOStage\\wsl2-isce3",
+        rootfs_version: "2026.04",
+        verified_sha256: "a".repeat(64),
+        archive_bytes: 1000,
+        offline_import: false,
+        reinstalled: false,
+        wsl_conf_hardened: true,
+        detected_packages: {},
+      });
+    });
+
+    await waitFor(() => {
+      assert.equal(secondRender.queryByTestId("wsl2-install-progress"), null);
+      assert.ok(secondRender.getByTestId("wsl2-ready-badge"));
+    });
+    assert.equal(cancelledRunIds.length, 0);
   });
 
   it("completes two-step Uninstall confirmation and refreshes preflight", async () => {
@@ -240,6 +302,10 @@ describe("Wsl2SetupWizard interaction tests", () => {
     let installed = true;
     const uninstallCalls: string[] = [];
 
+    setRemoteComputeTestAdapterForTests({
+      listProfiles: async () => [],
+      upsertProfile: async (profile) => profile,
+    });
     setWsl2RuntimeTestAdapterForTests({
       preflight: async () =>
         installed

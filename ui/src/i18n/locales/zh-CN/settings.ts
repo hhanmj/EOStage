@@ -1038,6 +1038,7 @@ export const settings = {
       validationInstallDir: "请填写有效的 WSL2 安装目录路径",
       installSuccessNotice: "{distro} 安装完成（SHA-256: {sha}…）",
       installCancelledNotice: "已取消 WSL2 运行时安装",
+      installInFlightWaitingNotice: "正在等待当前 WSL2 导入步骤完成，完成前将锁定安装与卸载操作…",
       uninstallSuccessNotice: "已卸载 {distro}",
       stages: {
         preflight: "正在检查 WSL2 宿主与磁盘空间…",

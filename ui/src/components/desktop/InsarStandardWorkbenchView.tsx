@@ -61,6 +61,56 @@ import {
   buildInsarMapOverlayFromLocalBurst,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
+import {
+  cancelNisarGslcJob,
+  hasNisarGslcTestTransportForTests,
+  isNisarGslcH5Path,
+  NISAR_GSLC_STREAMING_DEFAULTS,
+  preflightNisarGslcPair,
+  runNisarGslcPair,
+  runNisarGslcSbas,
+  subscribeNisarGslcProgress,
+  type NisarGslcStreamingOptions,
+  type NisarGslcUnwrapperBackend,
+} from "@/lib/nisarGslcClient";
+
+function extractNisarStreamingOptions(
+  effectiveParams: Record<string, unknown>,
+  paramOverrides: Record<string, unknown>,
+): Required<NisarGslcStreamingOptions> {
+  const pick = (key: string): unknown =>
+    Object.prototype.hasOwnProperty.call(paramOverrides, key)
+      ? paramOverrides[key]
+      : effectiveParams[key];
+  const streamingRaw = pick("streaming_mode");
+  const ramRaw = pick("ram_budget_mb");
+  const tileSizeRaw = pick("tile_size");
+  const tileOverlapRaw = pick("tile_overlap");
+  const backendRaw = pick("unwrapper_backend");
+  return {
+    streaming_mode:
+      typeof streamingRaw === "boolean"
+        ? streamingRaw
+        : NISAR_GSLC_STREAMING_DEFAULTS.streaming_mode,
+    ram_budget_mb:
+      typeof ramRaw === "number" && Number.isFinite(ramRaw)
+        ? Math.trunc(ramRaw)
+        : NISAR_GSLC_STREAMING_DEFAULTS.ram_budget_mb,
+    tile_size:
+      typeof tileSizeRaw === "number" && Number.isFinite(tileSizeRaw)
+        ? Math.trunc(tileSizeRaw)
+        : NISAR_GSLC_STREAMING_DEFAULTS.tile_size,
+    tile_overlap:
+      typeof tileOverlapRaw === "number" && Number.isFinite(tileOverlapRaw)
+        ? Math.trunc(tileOverlapRaw)
+        : NISAR_GSLC_STREAMING_DEFAULTS.tile_overlap,
+    unwrapper_backend: (
+      typeof backendRaw === "string" && backendRaw.trim()
+        ? backendRaw
+        : NISAR_GSLC_STREAMING_DEFAULTS.unwrapper_backend
+    ) as NisarGslcUnwrapperBackend,
+  };
+}
 
 export interface InsarStandardWorkbenchViewProps {
   active: boolean;
@@ -286,6 +336,7 @@ export function InsarStandardWorkbenchView({
   const [burstRunningByProject, setBurstRunningByProject] = useState<Record<string, boolean>>({});
   const [burstLogsByProject, setBurstLogsByProject] = useState<Record<string, string[]>>({});
   const activeProjectIdRef = useRef<string | null>(null);
+  const activeNisarRunByProjectRef = useRef<Record<string, "pair" | "sbas" | null>>({});
   const sbasSaveReqIdByProjectRef = useRef<Record<string, number>>({});
   const sbasPreflightReqIdByProjectRef = useRef<Record<string, number>>({});
   const sbasPreflightGenByProjectRef = useRef<Record<string, number>>({});
@@ -674,6 +725,45 @@ export function InsarStandardWorkbenchView({
     };
   }, [canCallProjectApi]);
 
+  // Listen for live progress events from NISAR L2 GSLC pair/SBAS runs.
+  useEffect(() => {
+    if (!isTauriDesktopHost() && !hasNisarGslcTestTransportForTests()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void subscribeNisarGslcProgress((evt) => {
+      if (disposed) return;
+      const pid = activeProjectIdRef.current;
+      if (!pid) return;
+      const kind = activeNisarRunByProjectRef.current[pid];
+      if (!kind) return;
+      const pct = typeof evt.progress === "number" ? Math.round(evt.progress) : 0;
+      const line = `[${pct}%] ${evt.stage}: ${evt.message ?? ""}`.trim();
+      if (kind === "pair") {
+        setBurstLogsByProject((prevMap) => ({
+          ...prevMap,
+          [pid]: [...(prevMap[pid] ?? []).slice(-199), line],
+        }));
+      } else {
+        setSbasLogsByProject((prevMap) => ({
+          ...prevMap,
+          [pid]: [...(prevMap[pid] ?? []).slice(-299), line],
+        }));
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const burstSaveReqIdRef = useRef(0);
   const handleUpdateLocalBurstInputs = useCallback(
     async (inputs: LocalBurstPairInputs): Promise<boolean> => {
@@ -723,6 +813,44 @@ export function InsarStandardWorkbenchView({
   const handlePreflightLocalBurst = useCallback(
     async (inputs: LocalBurstPairInputs) => {
       if (!canCallProjectApi || !inspection) return;
+      const targetProjectId = inspection.manifest.project_id;
+      const isNisarPair =
+        isNisarGslcH5Path(inputs.master_tiff) && isNisarGslcH5Path(inputs.secondary_tiff);
+      if (isNisarPair) {
+        setBurstPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: true }));
+        setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+        setBurstPreflightResultByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+        try {
+          const nisarResp = await preflightNisarGslcPair({
+            project_id: targetProjectId,
+            root_dir: inspection.manifest.root_dir,
+            master_h5: inputs.master_tiff!.trim(),
+            secondary_h5: inputs.secondary_tiff!.trim(),
+            frequency: "A",
+            polarization: "HH",
+            aoi_wgs84_bbox: inspection.manifest.aoi_summary?.bbox_wgs84 ?? undefined,
+          });
+          setBurstPreflightResultByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: {
+              ok: nisarResp.ok,
+              plan: {
+                subswath: `NISAR-GSLC (EPSG:${nisarResp.epsg})`,
+                polarization: "HH",
+                output_height: nisarResp.overlap_height,
+                output_width: nisarResp.overlap_width,
+                temporal_baseline_days: nisarResp.temporal_baseline_days,
+              },
+            } as unknown as LocalBurstPreflightResponse,
+          }));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+        } finally {
+          setBurstPreflightBusyByProject((prev) => ({ ...prev, [targetProjectId]: false }));
+        }
+        return;
+      }
       if (
         !inputs.master_tiff?.trim() ||
         !inputs.master_xml?.trim() ||
@@ -731,7 +859,6 @@ export function InsarStandardWorkbenchView({
       ) {
         return;
       }
-      const targetProjectId = inspection.manifest.project_id;
       const rawExtra = inputs.extra_burst_pairs ?? [];
       if (rawExtra.length > 8) {
         setBurstPreflightErrorByProject((prev) => ({
@@ -862,6 +989,72 @@ export function InsarStandardWorkbenchView({
   const handleRunLocalBurst = useCallback(
     async (inputs: LocalBurstPairInputs) => {
       if (!canCallProjectApi || !inspection) return;
+      const targetProjectId = inspection.manifest.project_id;
+      const isNisarPair =
+        isNisarGslcH5Path(inputs.master_tiff) && isNisarGslcH5Path(inputs.secondary_tiff);
+      if (isNisarPair) {
+        const streamingOpts = extractNisarStreamingOptions(
+          inspection.effective_params,
+          inspection.manifest.param_overrides,
+        );
+        setBurstRunningByProject((prev) => ({ ...prev, [targetProjectId]: true }));
+        setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+        activeNisarRunByProjectRef.current[targetProjectId] = "pair";
+        setBurstLogsByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: ["[0%] start: Starting NISAR L2 GSLC interferogram pair"],
+        }));
+        try {
+          const updated = await updateInsarProjectRecipe({
+            project_id: targetProjectId,
+            local_burst_inputs: {
+              ...inputs,
+              master_tiff: inputs.master_tiff!.trim(),
+              secondary_tiff: inputs.secondary_tiff!.trim(),
+            },
+          });
+          if (activeProjectIdRef.current === targetProjectId) {
+            applyInspection(updated);
+          }
+          const runResp = await runNisarGslcPair({
+            project_id: targetProjectId,
+            root_dir: inspection.manifest.root_dir,
+            master_h5: inputs.master_tiff!.trim(),
+            secondary_h5: inputs.secondary_tiff!.trim(),
+            frequency: "A",
+            polarization: "HH",
+            aoi_wgs84_bbox: inspection.manifest.aoi_summary?.bbox_wgs84 ?? undefined,
+            ...streamingOpts,
+          });
+          const doneLine = `[100%] done: mean_coh=${runResp.qc_report.mean_coherence.toFixed(3)} (${(runResp.qc_report.total_elapsed_ms / 1000).toFixed(2)}s)`;
+          setBurstLogsByProject((prevMap) => ({
+            ...prevMap,
+            [targetProjectId]: [...(prevMap[targetProjectId] ?? []), doneLine],
+          }));
+          if (activeProjectIdRef.current === targetProjectId) {
+            const refreshed = await inspectInsarProject({ project_id: targetProjectId });
+            if (activeProjectIdRef.current === targetProjectId) {
+              applyInspection(refreshed);
+              setSelectedNodeId("l2_local_coreg_ifg");
+              setMobilePane("viewport");
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setBurstPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+          setBurstLogsByProject((prevMap) => ({
+            ...prevMap,
+            [targetProjectId]: [...(prevMap[targetProjectId] ?? []), `[error] ${msg}`],
+          }));
+          if (activeProjectIdRef.current === targetProjectId) {
+            emitTopToast({ tone: "danger", text: msg });
+          }
+        } finally {
+          activeNisarRunByProjectRef.current[targetProjectId] = null;
+          setBurstRunningByProject((prev) => ({ ...prev, [targetProjectId]: false }));
+        }
+        return;
+      }
       if (
         !inputs.master_tiff?.trim() ||
         !inputs.master_xml?.trim() ||
@@ -870,7 +1063,6 @@ export function InsarStandardWorkbenchView({
       ) {
         return;
       }
-      const targetProjectId = inspection.manifest.project_id;
       const rawExtra = inputs.extra_burst_pairs ?? [];
       if (rawExtra.length > 8) {
         setBurstPreflightErrorByProject((prev) => ({
@@ -1186,6 +1378,70 @@ export function InsarStandardWorkbenchView({
       if (!canCallProjectApi || !inspection) return;
       const targetProjectId = inspection.manifest.project_id;
       const ep = inspection.effective_params;
+      const nisarH5Paths = inputs.epochs
+        .map((row) => row.tiff_path.trim())
+        .filter((p) => isNisarGslcH5Path(p));
+      if (nisarH5Paths.length >= 2) {
+        const streamingOpts = extractNisarStreamingOptions(
+          inspection.effective_params,
+          inspection.manifest.param_overrides,
+        );
+        setSbasRunningByProject((prev) => ({ ...prev, [targetProjectId]: true }));
+        setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
+        activeNisarRunByProjectRef.current[targetProjectId] = "sbas";
+        setSbasLogsByProject((prev) => ({
+          ...prev,
+          [targetProjectId]: ["[0%] start: Starting NISAR L2 GSLC SBAS stack"],
+        }));
+        try {
+          await updateInsarProjectRecipe({
+            project_id: targetProjectId,
+            local_sbas_inputs: inputs,
+          });
+          const resp = await runNisarGslcSbas({
+            project_id: targetProjectId,
+            root_dir: inspection.manifest.root_dir,
+            epoch_h5_paths: nisarH5Paths,
+            frequency: "A",
+            polarization: "HH",
+            aoi_wgs84_bbox: inspection.manifest.aoi_summary?.bbox_wgs84 ?? undefined,
+            max_temporal_baseline_days:
+              typeof ep.max_temporal_baseline_days === "number" ? ep.max_temporal_baseline_days : 60,
+            k_nearest: typeof ep.k_nearest === "number" ? ep.k_nearest : 3,
+            resume_skip_valid: true,
+            ...streamingOpts,
+          });
+          setSbasLogsByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: [
+              ...(prev[targetProjectId] ?? []),
+              `[100%] done: ${resp.pair_count} pairs (completed=${resp.completed_pairs}, resumed=${resp.resumed_pairs})`,
+            ],
+          }));
+          if (activeProjectIdRef.current === targetProjectId) {
+            const refreshed = await inspectInsarProject({ project_id: targetProjectId });
+            if (activeProjectIdRef.current === targetProjectId) {
+              applyInspection(refreshed);
+              setSelectedNodeId("l2_local_ifg_stack");
+              setMobilePane("viewport");
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: msg }));
+          setSbasLogsByProject((prev) => ({
+            ...prev,
+            [targetProjectId]: [...(prev[targetProjectId] ?? []), `[error] ${msg}`],
+          }));
+          if (activeProjectIdRef.current === targetProjectId) {
+            emitTopToast({ tone: "danger", text: msg });
+          }
+        } finally {
+          activeNisarRunByProjectRef.current[targetProjectId] = null;
+          setSbasRunningByProject((prev) => ({ ...prev, [targetProjectId]: false }));
+        }
+        return;
+      }
       setSbasRunningByProject((prev) => ({ ...prev, [targetProjectId]: true }));
       setSbasPreflightErrorByProject((prev) => ({ ...prev, [targetProjectId]: null }));
       setSbasLogsByProject((prev) => ({
@@ -1250,10 +1506,30 @@ export function InsarStandardWorkbenchView({
     [applyInspection, canCallProjectApi, inspection],
   );
 
+  const handleCancelLocalBurst = useCallback(async () => {
+    if (!canCallProjectApi || !inspection) return;
+    if (activeNisarRunByProjectRef.current[inspection.manifest.project_id] !== "pair") return;
+    try {
+      await cancelNisarGslcJob({
+        project_id: inspection.manifest.project_id,
+        root_dir: inspection.manifest.root_dir,
+      });
+    } catch {
+      // Cooperative cancel; ignore race if run already ended.
+    }
+  }, [canCallProjectApi, inspection]);
+
   const handleCancelLocalSbas = useCallback(async () => {
     if (!canCallProjectApi || !inspection) return;
     try {
-      await insarCancelLocalSbasStack({ project_id: inspection.manifest.project_id });
+      if (activeNisarRunByProjectRef.current[inspection.manifest.project_id] === "sbas") {
+        await cancelNisarGslcJob({
+          project_id: inspection.manifest.project_id,
+          root_dir: inspection.manifest.root_dir,
+        });
+      } else {
+        await insarCancelLocalSbasStack({ project_id: inspection.manifest.project_id });
+      }
     } catch {
       // Cooperative cancel; ignore race if run already ended.
     }
@@ -1453,15 +1729,21 @@ export function InsarStandardWorkbenchView({
   const isSop01Local = inspection?.manifest.active_recipe_id === "sop_01_local_dinsar";
   const isSop02Local = inspection?.manifest.active_recipe_id === "sop_02_local_sbas";
   const isSop05Hyp3Dinsar = inspection?.manifest.active_recipe_id === "sop_05_hyp3_dinsar";
-  const hasBoundBurstInputs = Boolean(
-    inspection?.manifest.local_burst_inputs?.master_tiff?.trim() &&
-      inspection?.manifest.local_burst_inputs?.master_xml?.trim() &&
-      inspection?.manifest.local_burst_inputs?.secondary_tiff?.trim() &&
-      inspection?.manifest.local_burst_inputs?.secondary_xml?.trim(),
-  );
+  const isNisarBurstInputs =
+    isNisarGslcH5Path(inspection?.manifest.local_burst_inputs?.master_tiff) &&
+    isNisarGslcH5Path(inspection?.manifest.local_burst_inputs?.secondary_tiff);
+  const hasBoundBurstInputs =
+    isNisarBurstInputs ||
+    Boolean(
+      inspection?.manifest.local_burst_inputs?.master_tiff?.trim() &&
+        inspection?.manifest.local_burst_inputs?.master_xml?.trim() &&
+        inspection?.manifest.local_burst_inputs?.secondary_tiff?.trim() &&
+        inspection?.manifest.local_burst_inputs?.secondary_xml?.trim(),
+    );
   const hasBoundSbasInputs =
-    (inspection?.manifest.local_sbas_inputs?.epochs ?? []).filter(isCompleteLocalSbasEpoch)
-      .length >= 2;
+    (inspection?.manifest.local_sbas_inputs?.epochs ?? []).filter(
+      (ep) => isCompleteLocalSbasEpoch(ep) || isNisarGslcH5Path(ep.tiff_path),
+    ).length >= 2;
 
   const hasBoundSource = Boolean(
     inspection?.manifest.linked_manifest_id?.trim() ||
@@ -1822,7 +2104,7 @@ export function InsarStandardWorkbenchView({
               ? activeSbasRunning || pipelineState === "running"
               : pipelineState === "running"
         }
-        canCancelPipeline={!isSop01Local && !isSop05Hyp3Dinsar}
+        canCancelPipeline={(!isSop01Local || isNisarBurstInputs) && !isSop05Hyp3Dinsar}
         hideRunPipelineButton={isSop05Hyp3Dinsar}
         onRunPipeline={() => {
           if (!inspection || isSop05Hyp3Dinsar) return;
@@ -1852,7 +2134,12 @@ export function InsarStandardWorkbenchView({
           );
         }}
         onCancelPipeline={() => {
-          if (isSop01Local) return;
+          if (isSop01Local) {
+            if (activeBurstRunning) {
+              void handleCancelLocalBurst();
+            }
+            return;
+          }
           if (isSop02Local && activeSbasRunning) {
             void handleCancelLocalSbas();
             return;

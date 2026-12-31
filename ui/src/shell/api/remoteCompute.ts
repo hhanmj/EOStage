@@ -19,7 +19,7 @@ export type ComputeTargetKind =
   | "slurm_hpc"
   | "cloud_gee";
 
-export type Wsl2NetworkPolicy = "deny" | "allow_localhost";
+export type Wsl2NetworkPolicy = "deny";
 
 export interface LocalWsl2Target {
   id?: string;

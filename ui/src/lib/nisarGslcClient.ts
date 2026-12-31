@@ -283,6 +283,21 @@ function readTauriInternals(): Record<string, unknown> | null {
   return internals as Record<string, unknown>;
 }
 
+let nisarGslcTestTransport: NisarGslcTransport | null = null;
+
+export function setNisarGslcTestTransportForTests(transport: NisarGslcTransport | null): void {
+  nisarGslcTestTransport = transport;
+}
+
+export function hasNisarGslcTestTransportForTests(): boolean {
+  return nisarGslcTestTransport !== null;
+}
+
+export function isNisarGslcH5Path(path?: string | null): boolean {
+  if (typeof path !== "string") return false;
+  return /\.h(?:df)?5$/i.test(path.trim());
+}
+
 export function isTauriDesktopHost(): boolean {
   const internals = readTauriInternals();
   return Boolean(internals && typeof internals.invoke === "function");
@@ -290,6 +305,7 @@ export function isTauriDesktopHost(): boolean {
 
 async function resolveTransport(transport?: NisarGslcTransport): Promise<NisarGslcTransport> {
   if (transport) return transport;
+  if (nisarGslcTestTransport) return nisarGslcTestTransport;
   if (!isTauriDesktopHost()) {
     throw new Error("TAURI_DESKTOP_HOST_UNAVAILABLE: NISAR GSLC IPC requires the EOStage desktop host.");
   }
@@ -465,3 +481,5 @@ export async function listenNisarGslcProgress(
     rawUnlisten();
   };
 }
+
+export const subscribeNisarGslcProgress = listenNisarGslcProgress;

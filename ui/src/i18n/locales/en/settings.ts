@@ -901,6 +901,7 @@ export const settings: Messages["settings"] = {
       validationInstallDir: "Enter a valid WSL2 install directory path",
       installSuccessNotice: "Installed {distro} (SHA-256: {sha}…)",
       installCancelledNotice: "WSL2 runtime installation cancelled",
+      installInFlightWaitingNotice: "Waiting for the active WSL2 import step to finish; install and uninstall actions stay locked until it settles…",
       uninstallSuccessNotice: "Uninstalled {distro}",
       stages: {
         preflight: "Checking WSL2 host and disk space…",

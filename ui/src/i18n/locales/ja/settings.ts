@@ -902,6 +902,7 @@ export const settings: Messages["settings"] = {
       validationInstallDir: "WSL2 インストール先ディレクトリを入力してください",
       installSuccessNotice: "{distro} のインストールが完了しました（SHA-256: {sha}…）",
       installCancelledNotice: "WSL2 ランタイムのインストールをキャンセルしました",
+      installInFlightWaitingNotice: "実行中の WSL2 インポート処理の完了を待機しています。完了までインストール・アンインストール操作はロックされます…",
       uninstallSuccessNotice: "{distro} をアンインストールしました",
       stages: {
         preflight: "WSL2 ホスト環境を確認中…",

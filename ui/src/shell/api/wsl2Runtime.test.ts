@@ -68,11 +68,27 @@ function makeSamplePreflight(
   };
 }
 
-test("KNOWN_WSL2_ERROR_CODES contains all 20 backend error codes", () => {
-  assert.equal(KNOWN_WSL2_ERROR_CODES.size, 20);
-  assert.equal(KNOWN_WSL2_ERROR_CODES.has("WSL2_KERNEL_TOO_OLD"), true);
-  assert.equal(KNOWN_WSL2_ERROR_CODES.has("WSL2_ROOTFS_SHA256_MISMATCH"), true);
-  assert.equal(KNOWN_WSL2_ERROR_CODES.has("WSL2_REQUIRES_WINDOWS_HOST"), true);
+test("KNOWN_WSL2_ERROR_CODES contains all 27 backend error codes", () => {
+  assert.equal(KNOWN_WSL2_ERROR_CODES.size, 27);
+  for (const code of [
+    "WSL2_KERNEL_TOO_OLD",
+    "WSL2_ROOTFS_SHA256_MISMATCH",
+    "WSL2_REQUIRES_WINDOWS_HOST",
+    "WSL2_DOWNLOAD_FAILED",
+    "WSL2_POST_IMPORT_VERIFY_FAILED",
+    "WSL2_PACKAGE_MISSING",
+    "WSL2_INVALID_CONTRACT",
+    "WSL2_INVALID_REQUEST",
+    "WSL2_SECURITY_REJECTED",
+    "WSL2_ARCHIVE_TOO_LARGE",
+    "WSL2_COMMAND_FAILED",
+    "WSL2_IO_ERROR",
+    "WSL2_TASK_JOIN",
+    "WSL2_CANCELLED",
+    "WSL2_INSUFFICIENT_DISK_SPACE",
+  ]) {
+    assert.equal(KNOWN_WSL2_ERROR_CODES.has(code), true, `missing ${code}`);
+  }
 });
 
 test("hasWsl2KernelAtLeast enforces 5.15.0 minimum kernel semver", () => {

@@ -24,17 +24,22 @@ import {
   preflightRemoteCompute,
   REMOTE_ENGINE_OPTIONS,
   upsertRemoteProfile,
+  type ComputeTargetKind,
   type HostKeyPolicy,
   type InsarStackJobSpec,
+  type LocalWsl2Target,
   type RemoteInsarEngineKind,
   type RemotePreflightResponse,
   type RemoteSshProfileRecord,
 } from "../../shell/api/remoteCompute";
+import { DEFAULT_WSL2_DISTRO_NAME } from "../../shell/api/wsl2Runtime";
 import { Wsl2SetupWizard } from "./Wsl2SetupWizard";
 
 interface ProfileDraft {
   profile_id: string;
   display_name: string;
+  target_kind?: ComputeTargetKind;
+  wsl2_target?: LocalWsl2Target | null;
   host: string;
   port: string;
   user: string;
@@ -76,6 +81,8 @@ function recordToDraft(record: RemoteSshProfileRecord): ProfileDraft {
   return {
     profile_id: record.profile_id,
     display_name: record.display_name,
+    target_kind: record.target_kind,
+    wsl2_target: record.wsl2_target ?? null,
     host: record.host,
     port: String(record.port || 22),
     user: record.user,
@@ -234,21 +241,30 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     }
   };
 
+  const isSelectedLocalWsl2 = draft.target_kind === "local_wsl2";
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setNotice(null);
     const displayName = draft.display_name.trim();
     const host = draft.host.trim();
     const user = draft.user.trim();
-    if (!displayName || !host || !user) {
-      setNotice({ kind: "error", text: t("settings.remoteCompute.validationRequired") });
-      return;
-    }
-    if (draft.authMode === "identity_file") {
-      const identityErrKey = validateIdentityFilePath(draft.identity_file);
-      if (identityErrKey) {
-        setNotice({ kind: "error", text: t(identityErrKey) });
+    if (isSelectedLocalWsl2) {
+      if (!displayName) {
+        setNotice({ kind: "error", text: t("settings.remoteCompute.validationRequired") });
         return;
+      }
+    } else {
+      if (!displayName || !host || !user) {
+        setNotice({ kind: "error", text: t("settings.remoteCompute.validationRequired") });
+        return;
+      }
+      if (draft.authMode === "identity_file") {
+        const identityErrKey = validateIdentityFilePath(draft.identity_file);
+        if (identityErrKey) {
+          setNotice({ kind: "error", text: t(identityErrKey) });
+          return;
+        }
       }
     }
 
@@ -263,11 +279,13 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     const payload: RemoteSshProfileRecord = {
       profile_id: profileId,
       display_name: displayName,
+      ...(draft.target_kind ? { target_kind: draft.target_kind } : {}),
+      ...(draft.wsl2_target ? { wsl2_target: draft.wsl2_target } : {}),
       host,
       port: portNum,
       user,
       auth:
-        draft.authMode === "identity_file"
+        !isSelectedLocalWsl2 && draft.authMode === "identity_file"
           ? {
               mode: "identity_file",
               identity_file: draft.identity_file.trim(),
@@ -533,7 +551,9 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                         <span className="truncate">{profile.display_name}</span>
                       </div>
                       <div className="mt-0.5 text-xs text-sp-text-muted truncate font-mono">
-                        {profile.user}@{profile.host}:{profile.port}
+                        {profile.target_kind === "local_wsl2"
+                          ? `WSL2 · ${profile.wsl2_target?.distro_name ?? DEFAULT_WSL2_DISTRO_NAME}`
+                          : `${profile.user}@${profile.host}:${profile.port}`}
                       </div>
                     </button>
                   </li>
@@ -1074,7 +1094,16 @@ export const RemoteComputeSettingsSection: React.FC = () => {
         </div>
       </div>
 
-      <Wsl2SetupWizard />
+      <Wsl2SetupWizard
+        onProfileSynced={(saved) => {
+          setProfiles((prev) => {
+            const next = prev.filter((p) => p.profile_id !== saved.profile_id);
+            next.push(saved);
+            next.sort((a, b) => a.profile_id.localeCompare(b.profile_id));
+            return next;
+          });
+        }}
+      />
     </div>
   );
 };
