@@ -130,18 +130,16 @@ fn provider_attribution(provider_id: &str) -> Result<&'static str, ShellError> {
 }
 
 fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
-        false
+        meta.file_type().is_symlink()
     }
 }
 
@@ -1580,31 +1578,32 @@ struct GacosRscMeta {
 }
 
 fn parse_gacos_rsc_text(text: &str) -> Result<GacosRscMeta, ShellError> {
-    let mut width: Option<usize> = None;
-    let mut height: Option<usize> = None;
-    let mut x_first: Option<f64> = None;
-    let mut y_first: Option<f64> = None;
-    let mut x_step: Option<f64> = None;
-    let mut y_step: Option<f64> = None;
+    let header = insar_provider::gacos_artifact::parse_gacos_binary_header(text.as_bytes())
+        .map_err(|err| {
+            weather_err(
+                "WEATHER_GACOS_PARSE",
+                format!("invalid GACOS .ztd.rsc header: {err}"),
+            )
+        })?;
+
     let mut z_offset: f64 = 0.0;
     let mut z_scale: f64 = 1.0;
-
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let (Some(key), Some(val)) = (parts.next(), parts.next()) else {
+        let Some((key, val)) = trimmed
+            .split_once('=')
+            .map(|(k, v)| (k.trim(), v.trim()))
+            .or_else(|| {
+                let mut parts = trimmed.split_whitespace();
+                Some((parts.next()?, parts.next()?))
+            })
+        else {
             continue;
         };
         match key.to_ascii_uppercase().as_str() {
-            "WIDTH" => width = val.parse::<usize>().ok(),
-            "FILE_LENGTH" => height = val.parse::<usize>().ok(),
-            "X_FIRST" => x_first = val.parse::<f64>().ok(),
-            "Y_FIRST" => y_first = val.parse::<f64>().ok(),
-            "X_STEP" => x_step = val.parse::<f64>().ok(),
-            "Y_STEP" => y_step = val.parse::<f64>().ok(),
             "Z_OFFSET" => {
                 z_offset = val.parse::<f64>().map_err(|_| {
                     weather_err("WEATHER_GACOS_PARSE", "invalid Z_OFFSET in .ztd.rsc")
@@ -1628,53 +1627,31 @@ fn parse_gacos_rsc_text(text: &str) -> Result<GacosRscMeta, ShellError> {
         }
     }
 
-    let width =
-        width.ok_or_else(|| weather_err("WEATHER_GACOS_PARSE", "missing WIDTH in .ztd.rsc"))?;
-    let height = height
-        .ok_or_else(|| weather_err("WEATHER_GACOS_PARSE", "missing FILE_LENGTH in .ztd.rsc"))?;
-    let x_first =
-        x_first.ok_or_else(|| weather_err("WEATHER_GACOS_PARSE", "missing X_FIRST in .ztd.rsc"))?;
-    let y_first =
-        y_first.ok_or_else(|| weather_err("WEATHER_GACOS_PARSE", "missing Y_FIRST in .ztd.rsc"))?;
-    let x_step =
-        x_step.ok_or_else(|| weather_err("WEATHER_GACOS_PARSE", "missing X_STEP in .ztd.rsc"))?;
-    let y_step =
-        y_step.ok_or_else(|| weather_err("WEATHER_GACOS_PARSE", "missing Y_STEP in .ztd.rsc"))?;
-
-    if width == 0 || height == 0 {
+    if !(z_offset.is_finite() && z_scale.is_finite()) || z_scale <= 0.0 {
         return Err(weather_err(
             "WEATHER_GACOS_PARSE",
-            "GACOS raster dimensions must be positive",
+            "GACOS Z_OFFSET/Z_SCALE must be finite with positive Z_SCALE",
         ));
     }
-    if !(x_first.is_finite()
-        && y_first.is_finite()
-        && x_step.is_finite()
-        && y_step.is_finite()
-        && z_offset.is_finite()
-        && z_scale.is_finite())
-        || x_step == 0.0
-        || y_step == 0.0
-        || z_scale <= 0.0
-    {
-        return Err(weather_err(
+    let width = usize::try_from(header.width).map_err(|_| {
+        weather_err(
             "WEATHER_GACOS_PARSE",
-            "GACOS georeferencing/scaling values must be finite with non-zero steps and positive Z_SCALE",
-        ));
-    }
-    if !(-90.0..=90.0).contains(&y_first) || !(-360.0..=360.0).contains(&x_first) {
-        return Err(weather_err(
+            "GACOS WIDTH exceeds platform addressable size",
+        )
+    })?;
+    let height = usize::try_from(header.file_length).map_err(|_| {
+        weather_err(
             "WEATHER_GACOS_PARSE",
-            "GACOS X_FIRST/Y_FIRST outside valid geographic range",
-        ));
-    }
+            "GACOS FILE_LENGTH exceeds platform addressable size",
+        )
+    })?;
     Ok(GacosRscMeta {
         width,
         height,
-        x_first,
-        y_first,
-        x_step,
-        y_step,
+        x_first: header.x_first,
+        y_first: header.y_first,
+        x_step: header.x_step,
+        y_step: header.y_step,
         z_offset,
         z_scale,
     })
@@ -3208,5 +3185,18 @@ mod tests {
             resolve_crosscheck_attribution(&BTreeSet::new()),
             CALLER_SUPPLIED_ATTRIBUTION
         );
+    }
+
+    #[test]
+    fn parse_gacos_rsc_accepts_length_alias_and_key_equals_value_syntax() {
+        let rsc = "WIDTH=4\nLENGTH=3\nX_FIRST=-122.0\nY_FIRST=38.0\nX_STEP=0.25\nY_STEP=-0.25\nZ_OFFSET=0.0\nZ_SCALE=1.0\nDATA_TYPE=FLOAT32\n";
+        let meta = parse_gacos_rsc_text(rsc).expect("LENGTH alias and KEY=value parse");
+        assert_eq!(meta.width, 4);
+        assert_eq!(meta.height, 3);
+        assert!((meta.x_first - (-122.0)).abs() < 1e-9);
+        assert!((meta.y_first - 38.0).abs() < 1e-9);
+        assert!((meta.x_step - 0.25).abs() < 1e-9);
+        assert!((meta.y_step - (-0.25)).abs() < 1e-9);
+        assert!((meta.z_scale - 1.0).abs() < 1e-9);
     }
 }
