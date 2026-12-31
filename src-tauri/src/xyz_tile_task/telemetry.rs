@@ -131,8 +131,43 @@ impl TileProgressTracker {
             .store(estimated_bytes.max(1), Ordering::Release);
     }
 
+    /// Seed cumulative downloaded payload bytes before resuming or repairing so
+    /// finalized `network_bytes_received` never drops prior runs' HTTP traffic.
+    pub fn seed_bytes_downloaded(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.bytes_downloaded.fetch_max(bytes, Ordering::AcqRel);
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if bytes > st.last_bytes {
+            st.last_bytes = bytes;
+        }
+    }
+
     pub fn record_completed(&self, bytes: u64) {
         self.completed_tiles.fetch_add(1, Ordering::AcqRel);
+        self.bytes_downloaded.fetch_add(bytes, Ordering::AcqRel);
+        {
+            let mut st = match self.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if st.first_active_at.is_none() {
+                st.first_active_at = Some(Instant::now());
+            }
+        }
+        self.maybe_emit(false, None, None);
+    }
+
+    /// Record downloaded payload bytes for an auxiliary overlay tile without
+    /// altering base-tile `completed_tiles` or `repaired_tiles` counters.
+    pub fn record_overlay_network_bytes(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
         self.bytes_downloaded.fetch_add(bytes, Ordering::AcqRel);
         {
             let mut st = match self.state.lock() {

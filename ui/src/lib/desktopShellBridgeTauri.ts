@@ -702,6 +702,7 @@ type ApplicationCommand =
   | "application_xyz_tiles_submit_task"
   | "application_xyz_tiles_repair_missing"
   | "application_wayback_inspect_point_dates"
+  | "application_wayback_cancel_point_dates"
   | "application_task_action"
   | "application_task_overview"
   | "application_account_session_statuses"
@@ -4786,6 +4787,7 @@ export function createTauriDesktopShellBridge(
         lat: number;
         zoom: number;
         release_ids: number[];
+        request_id?: string | null;
       }): Promise<import("./waybackLogic.ts").WaybackReleaseCaptureInfo[]> => {
         const res = await dependencies.invoke("application_wayback_inspect_point_dates", {
           lon: request.lon,
@@ -4793,10 +4795,75 @@ export function createTauriDesktopShellBridge(
           zoom: request.zoom,
           releaseIds: request.release_ids,
           release_ids: request.release_ids,
+          requestId: request.request_id ?? null,
+          request_id: request.request_id ?? null,
         });
-        return Array.isArray(res)
-          ? (res as import("./waybackLogic.ts").WaybackReleaseCaptureInfo[])
-          : [];
+        if (Array.isArray(res)) {
+          return res as import("./waybackLogic.ts").WaybackReleaseCaptureInfo[];
+        }
+        if (res && typeof res === "object" && Array.isArray((res as { items?: unknown }).items)) {
+          return (res as { items: import("./waybackLogic.ts").WaybackReleaseCaptureInfo[] }).items;
+        }
+        return [];
+      },
+      waybackInspectPointDatesDetailed: async (request: {
+        lon: number;
+        lat: number;
+        zoom: number;
+        release_ids: number[];
+        request_id?: string | null;
+      }): Promise<import("./waybackLogic.ts").WaybackPointInspectResponse> => {
+        const res = await dependencies.invoke("application_wayback_inspect_point_dates", {
+          lon: request.lon,
+          lat: request.lat,
+          zoom: request.zoom,
+          releaseIds: request.release_ids,
+          release_ids: request.release_ids,
+          requestId: request.request_id ?? null,
+          request_id: request.request_id ?? null,
+        });
+        if (Array.isArray(res)) {
+          const items = res as import("./waybackLogic.ts").WaybackReleaseCaptureInfo[];
+          return {
+            items,
+            inspected_count: items.length,
+            total_count: request.release_ids.length,
+            failed_count: 0,
+            partial: false,
+            timed_out: false,
+            cancelled: false,
+          };
+        }
+        if (res && typeof res === "object") {
+          const obj = res as Partial<import("./waybackLogic.ts").WaybackPointInspectResponse>;
+          const items = Array.isArray(obj.items) ? obj.items : [];
+          return {
+            items,
+            inspected_count: typeof obj.inspected_count === "number" ? obj.inspected_count : items.length,
+            total_count: typeof obj.total_count === "number" ? obj.total_count : request.release_ids.length,
+            failed_count: typeof obj.failed_count === "number" ? obj.failed_count : 0,
+            partial: Boolean(obj.partial),
+            timed_out: Boolean(obj.timed_out),
+            cancelled: Boolean(obj.cancelled),
+            error: typeof obj.error === "string" ? obj.error : null,
+          };
+        }
+        return {
+          items: [],
+          inspected_count: 0,
+          total_count: request.release_ids.length,
+          failed_count: 0,
+          partial: false,
+          timed_out: false,
+          cancelled: false,
+        };
+      },
+      waybackCancelPointDates: async (requestId: string): Promise<boolean> => {
+        const res = await dependencies.invoke("application_wayback_cancel_point_dates", {
+          requestId,
+          request_id: requestId,
+        });
+        return Boolean(res);
       },
       nisarSubsetSubmitBackground: async (request: any): Promise<any> => {
         return dependencies.invoke("application_nisar_subset_submit_background", { request });

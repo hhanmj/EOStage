@@ -620,7 +620,7 @@ fn spawn_coordinator_with_reserved_slot(
                 &resolved,
                 &app_data_dir,
                 Arc::clone(&control),
-                tracker,
+                Arc::clone(&tracker),
                 min_free_disk_bytes,
             );
             let exited_paused = matches!(outcome, WorkerRunOutcome::Paused(_));
@@ -629,12 +629,14 @@ fn spawn_coordinator_with_reserved_slot(
             let elapsed_millis = started.elapsed().as_millis() as u64;
             match outcome {
                 WorkerRunOutcome::Completed(summary) => {
-                    let _ = service.finalize_pending_external_download_task(
+                    let network_bytes = tracker.snapshot().bytes_downloaded;
+                    let _ = service.finalize_pending_external_download_task_with_network_bytes(
                         &pending_req,
                         &tid_for_thread,
                         &summary.output_path,
                         summary.bytes_written,
                         elapsed_millis,
+                        Some(network_bytes),
                     );
                 }
                 WorkerRunOutcome::Paused(_reason) => {

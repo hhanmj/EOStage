@@ -365,6 +365,23 @@ impl TileCacheDb {
         }
     }
 
+    /// Sum raw downloaded tile payload bytes (`base` + `overlay` layers only,
+    /// excluding synthetic rectified layers) for cumulative resume/repair accounting.
+    pub fn cached_raw_bytes(&mut self) -> u64 {
+        let _ = self.flush_batch();
+        let Some(ref conn) = self.conn else {
+            return 0;
+        };
+        let bytes: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(bytes)), 0) FROM tiles WHERE status = ?1 AND layer IN (?2, ?3)",
+                params![TILE_STATUS_OK, TILE_LAYER_BASE, TILE_LAYER_OVERLAY],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        u64::try_from(bytes).unwrap_or(0)
+    }
+
     /// Count `(ok, failed, sparse_missing)` rows for `layer`.
     pub fn count_by_status(&mut self, layer: i64) -> Result<(u64, u64, u64), String> {
         self.flush_batch()?;

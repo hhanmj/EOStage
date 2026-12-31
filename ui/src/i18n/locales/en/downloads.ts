@@ -234,6 +234,7 @@ export const downloads: Messages["downloads"] = {
     auxiliaryData: "Auxiliary Data",
     atmosphericCorrection: "Atmospheric Correction",
     thematicProduct: "Thematic Products",
+    basemapTiles: "Basemap Tiles",
     other: "Other Data",
   },
   datasetNames: {

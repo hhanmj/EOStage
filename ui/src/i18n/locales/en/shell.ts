@@ -39,6 +39,7 @@ export const shell: Messages["shell"] = {
     statusPartial: "Partial",
     statusMissing: "Missing",
     installPath: "Install Path",
+    installPathBundled: "Built-in (bundled)",
     fileCount: "Files",
     size: "Disk Size",
     capabilities: "Capabilities",
