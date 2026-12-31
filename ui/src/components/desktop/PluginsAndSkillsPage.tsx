@@ -6416,7 +6416,9 @@ export function RuntimeToolsSettingsSection({
                           {t("shell.pluginsPage.installPath")}
                         </span>
                         <span className="font-mono text-sp-text truncate block">
-                          {comp.install_root}
+                          {!comp.install_root?.trim() || comp.install_root.trim() === "."
+                            ? t("shell.pluginsPage.installPathBundled")
+                            : comp.install_root}
                         </span>
                       </div>
                     </div>

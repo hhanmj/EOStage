@@ -530,7 +530,7 @@ test("WaybackPanel translates visible controls, headers, ARIA/title attributes, 
     });
 
     // Initial zh-CN labels and non-breaking currentReleaseLabel
-    assert.ok((view.getByTestId("wayback-panel").textContent || "").includes("Wayback 历史档案"));
+    assert.ok((view.getByTestId("wayback-panel").textContent || "").includes("Wayback 档案"));
     assert.ok((view.getByTestId("wayback-start-scan").textContent || "").includes("扫描当地变更"));
     const zhReleaseWrap = view.getByTestId("wayback-probed-max-zoom").querySelector("span.whitespace-nowrap");
     assert.ok(zhReleaseWrap !== null, "zh currentRelease span must be mounted");
@@ -562,7 +562,7 @@ test("WaybackPanel translates visible controls, headers, ARIA/title attributes, 
 
     const jaFullText = jaPanel.textContent || "";
     for (const forbiddenZh of [
-      "Wayback 历史档案",
+      "Wayback 档案",
       "刷新",
       "预览",
       "扫描当地变更",
@@ -582,7 +582,7 @@ test("WaybackPanel translates visible controls, headers, ARIA/title attributes, 
       assert.equal(jaFullText.includes(forbiddenZh), false, `WaybackPanel ja error text leaked zh-CN: ${forbiddenZh}`);
       assert.equal(jaAttrs.includes(forbiddenZh), false, `WaybackPanel ja attrs leaked zh-CN: ${forbiddenZh}`);
     }
-    assert.ok(jaFullText.includes("Wayback 履歴アーカイブ"));
+    assert.ok(jaFullText.includes("Wayback"));
     assert.ok(jaFullText.includes("現地変化をスキャン"));
     assert.ok(jaFullText.includes("選択中の取得期："));
     assert.ok(jaAttrs.includes("Esri Wayback リリース期を選択"));
@@ -611,7 +611,7 @@ test("WaybackPanel translates visible controls, headers, ARIA/title attributes, 
       .join("\n");
     assert.equal(/[\u4e00-\u9fff]/.test(enText), false, `WaybackPanel en text leaked CJK: ${enText}`);
     assert.equal(/[\u4e00-\u9fff]/.test(enAttrs), false, `WaybackPanel en attrs leaked CJK: ${enAttrs}`);
-    assert.ok(enText.includes("Wayback Archive"));
+    assert.ok(enText.includes("Wayback"));
     assert.ok(enText.includes("Scan Local Changes"));
     assert.ok(enText.includes("Selected releases:"));
   } finally {

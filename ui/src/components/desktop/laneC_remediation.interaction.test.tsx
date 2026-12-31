@@ -250,20 +250,20 @@ test("[XYZ-LIMITS] ManualConditionsPanel disables unsupported zoom buttons per s
 
     // 1. Switch source while opticalDraft is undefined (must NOT throw TypeError)
     fireEvent.click(view.getByRole("combobox", { name: "图源选择" }));
-    fireEvent.click(view.getByRole("option", { name: "天地图卫星影像 · 国家地理信息公共服务平台" }));
+    fireEvent.click(view.getByRole("option", { name: /天地图卫星影像.*国家地理信息公共服务平台/ }));
     assert.deepEqual(getWorkbenchToolOptions().xyzTileZooms, [18]);
 
     // 2. Switch back to Google, click Z14 & Z21 (populates opticalDraft.xyz_zooms + xyz_zoom="14"),
     //    then switch to Tianditu -> must preserve [14, 18] rather than collapsing to stale xyz_zoom=[14]
     fireEvent.click(view.getByRole("combobox", { name: "图源选择" }));
-    fireEvent.click(view.getByRole("option", { name: "Google Satellite · 全球高清卫星影像" }));
+    fireEvent.click(view.getByRole("option", { name: /Google Satellite.*全球高清卫星影像/ }));
     fireEvent.click(view.getByTestId("xyz-zoom-btn-14"));
     fireEvent.click(view.getByTestId("xyz-zoom-btn-21"));
     assert.ok(draftState && Array.isArray((draftState as any).xyz_zooms));
     assert.equal((draftState as any).xyz_zoom, "14");
 
     fireEvent.click(view.getByRole("combobox", { name: "图源选择" }));
-    fireEvent.click(view.getByRole("option", { name: "天地图卫星影像 · 国家地理信息公共服务平台" }));
+    fireEvent.click(view.getByRole("option", { name: /天地图卫星影像.*国家地理信息公共服务平台/ }));
     assert.deepEqual(getWorkbenchToolOptions().xyzTileZooms, [14, 18]);
     assert.equal((draftState as any).xyz_zoom, undefined);
     assert.equal((draftState as any).xyz_zooms, undefined);

@@ -322,6 +322,10 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     });
     const devCards = Array.from(devReportView.container.querySelectorAll('[data-testid^="runtime-card-"]'));
     assert.equal(devCards[0].getAttribute("data-testid"), "runtime-card-eostage-core", "核心可用组件应排在开发中组件之前");
+    assert.ok(
+      (devCards[0].textContent || "").includes("内置（随主程序）"),
+      "eostage-core install_root 为 '.' 时应显示友好的内置文案",
+    );
     for (const devId of ["whitebox-cli", "duckdb-cli", "rustgis-cli"]) {
       const devBadge = devReportView.getByTestId(`runtime-status-badge-${devId}`);
       assert.ok(devBadge.textContent?.includes("开发中"), `${devId} 应标注为开发中`);

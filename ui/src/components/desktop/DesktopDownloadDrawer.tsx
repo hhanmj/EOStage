@@ -2192,11 +2192,43 @@ export function TaskCard({
                       </span>
                     </>
                   )}
-                  {tileProgressVm.bytesDownloaded > 0 && (
-                    <>
-                      <span>·</span>
-                      <span>{formatBytes(tileProgressVm.bytesDownloaded)}</span>
-                    </>
+                  {(task.status === "completed" || tileProgressVm.effectivePhase === "completed") ? (
+                    (() => {
+                      const completedNetBytes =
+                        typeof task.network_bytes_received === "number" &&
+                        task.network_bytes_received > 0
+                          ? task.network_bytes_received
+                          : tileProgressVm.bytesDownloaded;
+                      return (
+                        <>
+                          {typeof task.done_bytes === "number" && task.done_bytes > 0 && (
+                            <>
+                              <span>·</span>
+                              <span data-testid="task-card-delivered-size">
+                                {formatBytes(task.done_bytes)}
+                              </span>
+                            </>
+                          )}
+                          {completedNetBytes > 0 && (
+                            <>
+                              <span>·</span>
+                              <span data-testid="task-card-network-received">
+                                {t("downloads.row.networkReceived", {
+                                  bytes: formatBytes(completedNetBytes),
+                                })}
+                              </span>
+                            </>
+                          )}
+                        </>
+                      );
+                    })()
+                  ) : (
+                    tileProgressVm.bytesDownloaded > 0 && (
+                      <>
+                        <span>·</span>
+                        <span>{formatBytes(tileProgressVm.bytesDownloaded)}</span>
+                      </>
+                    )
                   )}
                   <span>·</span>
                   <span className="inline-block min-w-[9ch] tabular-nums">
@@ -3515,13 +3547,25 @@ export function TaskDetailView({
           )}
           <div>
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.itemCounts")}</div>
-            <div className="text-xs font-semibold text-sp-text mt-1 tabular-nums">
+            <div
+              data-testid="detail-item-counts"
+              className="text-xs font-semibold text-sp-text mt-1 tabular-nums flex flex-wrap items-center gap-x-1 gap-y-1"
+            >
               {t("downloads.detail.itemCountsSummary", {
                 completed: itemCounts.completed,
                 failed: itemCounts.failed,
                 skipped: itemCounts.skipped,
                 total: itemCounts.total,
-              })}
+              })
+                .split(/\s*·\s*/)
+                .map((segment, segIdx) => (
+                  <React.Fragment key={segIdx}>
+                    {segIdx > 0 && (
+                      <span aria-hidden="true" className="text-sp-text-muted">·</span>
+                    )}
+                    <span className="whitespace-nowrap">{segment}</span>
+                  </React.Fragment>
+                ))}
             </div>
           </div>
           {!isGacos && (
@@ -4555,7 +4599,9 @@ export function TaskDetailView({
                         <div className="flex flex-wrap items-center justify-between gap-2 text-sp-text-muted">
                           <div className="flex flex-wrap items-center gap-2 min-w-0">
                             <span className="truncate font-mono">
-                              {formatAcquisitionTimestamp(entry.item.acquisition_datetime) || entry.item.provider_id}
+                              {formatAcquisitionTimestamp(entry.item.acquisition_datetime) ||
+                                normalizeTaskProviderLabel(entry.item.provider_id, task) ||
+                                resolvedProviderLabel}
                             </span>
                             {metaBadges.map((badge) => (
                               <span

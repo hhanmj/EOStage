@@ -8,6 +8,7 @@ export type TaskDomainClass =
   | "auxiliary_data"
   | "atmospheric_correction"
   | "thematic_product"
+  | "basemap_tiles"
   | "other";
 
 export interface TaskTaxonomyEntry {
@@ -23,7 +24,16 @@ export const DOMAIN_LABEL_KEYS: Readonly<Record<TaskDomainClass, MessageKey>> = 
   auxiliary_data: "downloads.domain.auxiliaryData",
   atmospheric_correction: "downloads.domain.atmosphericCorrection",
   thematic_product: "downloads.domain.thematicProduct",
+  basemap_tiles: "downloads.domain.basemapTiles",
   other: "downloads.domain.other",
+};
+
+/**
+ * Per-resource domain overrides where a catalog tab groups a resource with
+ * thematic products while Task Detail displays its dedicated download domain.
+ */
+const CATALOG_RESOURCE_DOMAIN_OVERRIDES: Readonly<Record<string, TaskDomainClass>> = {
+  "auxiliary.xyz-tiles.v1": "basemap_tiles",
 };
 
 /**
@@ -100,6 +110,9 @@ const RUNTIME_ID_TO_CATALOG_RESOURCE: Readonly<Record<string, string>> = {
   "gem_active_faults": "geodesy.gem.active-faults.v1",
   "swot_l2_hydrology": "science.swot.l2-hr.hydrology.v1",
   "nasa.podaac.earthdata": "science.swot.l2-hr.hydrology.v1",
+  "xyz_tiles": "auxiliary.xyz-tiles.v1",
+  "open_geodata.xyz_tiles": "auxiliary.xyz-tiles.v1",
+  "auxiliary.xyz-tiles.v1": "auxiliary.xyz-tiles.v1",
 };
 
 export interface TaskClassificationInput {
@@ -150,8 +163,11 @@ export function classifyTaskDomain(
       : [task.source_provider_id, task.dataset, task.provider];
   for (const candidate of lookupOrder) {
     const match = lookupCatalogRecord(candidate);
-    if (match?.record.category) {
-      const domain = CATALOG_CATEGORY_TO_DOMAIN[match.record.category];
+    if (match) {
+      const overrideDomain = CATALOG_RESOURCE_DOMAIN_OVERRIDES[match.resourceId];
+      const domain =
+        overrideDomain ??
+        (match.record.category ? CATALOG_CATEGORY_TO_DOMAIN[match.record.category] : undefined);
       if (domain) {
         return {
           domain,
@@ -223,6 +239,14 @@ export function classifyTaskDomain(
     dataset.includes("alos")
   ) {
     return { domain: "sar_imagery", labelKey: DOMAIN_LABEL_KEYS.sar_imagery };
+  }
+
+  if (
+    dataset === "xyz_tiles" ||
+    sourceProvider === "open_geodata.xyz_tiles" ||
+    sourceProvider === "auxiliary.xyz-tiles.v1"
+  ) {
+    return { domain: "basemap_tiles", labelKey: DOMAIN_LABEL_KEYS.basemap_tiles };
   }
 
   return { domain: "other", labelKey: DOMAIN_LABEL_KEYS.other };

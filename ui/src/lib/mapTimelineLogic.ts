@@ -212,7 +212,7 @@ export function computeTemporalBaselineDays(
 
 export function computeTimelineYearMarkers(
   items: readonly MapTimelineItem[],
-  minGapPct = 7,
+  minGapPct = 4.5,
 ): MapTimelineYearMarker[] {
   if (items.length === 0) return [];
   const total = items.length;

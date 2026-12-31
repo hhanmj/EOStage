@@ -3216,6 +3216,36 @@ export function ManualWorkbench({
             </div>
           ) : (() => {
             const isDemPlanningMode = scientificMode === "dem" || activeSourceFamily === "dem";
+            const isXyzDirectDownloadMode =
+              activeResourceId === "auxiliary.xyz-tiles.v1" && !waybackTimelineCtx;
+            if (isXyzDirectDownloadMode) {
+              return (
+                <div className="flex-1 flex items-center justify-center">
+                  <EmptyState
+                    kind="first-use"
+                    size="page"
+                    visual={<EmptyStateWireframe variant="scene-search" showAccentAction />}
+                    title={L.resultsExtra.xyzDirectTitle}
+                    description={
+                      workingAoi
+                        ? L.resultsExtra.xyzDirectDesc
+                        : L.resultsExtra.xyzDirectNoAoiDesc
+                    }
+                    primaryAction={
+                      workingAoi
+                        ? undefined
+                        : {
+                            label: L.resultsExtra.drawAoiBtn,
+                            onClick: () => {
+                              onDrawModeChange("rect");
+                              onDrawActiveChange(true);
+                            },
+                          }
+                    }
+                  />
+                </div>
+              );
+            }
             return (
               <div className="flex-1 flex items-center justify-center">
                 <EmptyState

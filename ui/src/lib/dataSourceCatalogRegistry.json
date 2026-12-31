@@ -1039,7 +1039,7 @@
   },
   "auxiliary.xyz-tiles.v1": {
     "name": "全球高清卫星与底图瓦片 (XYZ Tiles)",
-    "subtitle": "15 种内置图源 (含 Wayback 历史存档) + 自定义 URL · 瓦片拼接导出 · 免账号",
+    "subtitle": "29 种内置图源 (含 Wayback 历史存档) + 自定义 URL · 瓦片拼接导出 · 免账号",
     "band": "多图源底图、历史存档与卫星瓦片 (Z1–Z22)",
     "bandTag": "other",
     "era": "2014–至今历史存档 + 实时在线底图",
@@ -1052,13 +1052,13 @@
     ],
     "defaultStatus": "available",
     "supportsOnlineCropping": true,
-    "description": "聚合 Esri Wayback (2014–至今) 历史卫星影像存档、14 种实时高清底图（含高德 GCJ-02 自动坐标纠偏）及自定义 XYZ/TMS 模板，支持分期扫描、研究区最高层级自动探测，以及 GeoTIFF、COG、MBTiles 或配准栅格批量导出。",
+    "description": "聚合 Esri Wayback (2014–至今) 历史卫星影像存档、28 种实时高清底图（含高德 GCJ-02 自动坐标纠偏）及自定义 XYZ/TMS 模板，支持分期扫描、研究区最高层级自动探测，以及 GeoTIFF、COG、MBTiles 或配准栅格批量导出。",
     "satellites": "Esri · Esri Wayback · Google · 高德 · 天地图 · OpenTopoMap · OSM · Carto · 自定义 XYZ/TMS",
     "timeRange": "2014–至今 (Wayback) / 实时在线底图",
     "accountRequirement": "free",
     "accountText": "免账号",
     "filters": [
-      "内置 15 种图源 (含 Wayback 历史影像) + 自定义 URL",
+      "内置 29 种图源 (含 Wayback 历史影像) + 自定义 URL",
       "多级缩放 (Z1–Z22 · Wayback 按区动态探测上限)",
       "GeoTIFF / COG / MBTiles / PNG 导出",
       "压缩算法与金字塔 (Overviews)"

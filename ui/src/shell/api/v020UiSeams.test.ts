@@ -207,11 +207,19 @@ test("R1 P1-2: 6 scientific basemaps wired across locale, estimator, planner, IP
     path.resolve(__dirname, "../../../../src-tauri/src/xyz_tile_task/spec.rs"),
     "utf8",
   );
+  assert.ok(
+    panelSrc.includes("...XYZ_BUILTIN_SOURCE_IDS.map("),
+    "ManualConditionsPanel must offer options from XYZ_BUILTIN_SOURCE_IDS",
+  );
+  const idListStart = plannerSrc.indexOf("export const XYZ_BUILTIN_SOURCE_IDS = [");
+  const idListEnd = plannerSrc.indexOf("] as const;", idListStart);
+  assert.ok(idListStart >= 0 && idListEnd > idListStart, "XYZ_BUILTIN_SOURCE_IDS must be defined in xyzTileSubmitPlanner");
+  const idListBody = plannerSrc.slice(idListStart, idListEnd);
   for (const [key, maxZoom] of newBasemaps) {
     assert.ok(localeSrc.includes(`${key}:`), `manualWorkbenchLocale must include ${key}`);
     assert.ok(estimatorSrc.includes(`${key}: ${maxZoom}`), `xyzTileEstimator must set ${key} maxZoom=${maxZoom}`);
     assert.ok(plannerSrc.includes(`${key}:`), `xyzTileSubmitPlanner must label ${key}`);
-    assert.ok(panelSrc.includes(`"${key}"`), `ManualConditionsPanel must offer ${key}`);
+    assert.ok(idListBody.includes(`"${key}"`), `XYZ_BUILTIN_SOURCE_IDS must offer ${key}`);
     assert.ok(desktopSrc.includes(`${key}:`), `DesktopWorkbench IPC mapper must map ${key}`);
     assert.ok(specSrc.includes(`"${key}"`), `spec.rs must support ${key}`);
   }

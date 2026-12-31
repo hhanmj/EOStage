@@ -402,3 +402,189 @@ test("TaskCard and DownloadTaskRow render extended XYZ phases, cached/repaired c
     assert.equal((view.getByTestId("task-repair-missing-tiles-btn") as HTMLButtonElement).disabled, false);
   });
 });
+
+test("XYZ task domain resolves to basemap_tiles and TaskDetailView hides raw open_geodata.xyz_tiles ID and keeps item counts non-breaking", async () => {
+  const { classifyTaskDomain } = await import("./taskTaxonomy.ts");
+  const { resolveTaskDetailProviderLabel } = await import("./taskDetailLogic.ts");
+
+  assert.equal(
+    classifyTaskDomain({ source_provider_id: "open_geodata.xyz_tiles", dataset: "xyz_tiles" }).domain,
+    "basemap_tiles",
+  );
+  assert.equal(
+    classifyTaskDomain({ source_provider_id: "auxiliary.xyz-tiles.v1", dataset: "auxiliary.xyz-tiles.v1" }).domain,
+    "basemap_tiles",
+  );
+  const providerLabel = resolveTaskDetailProviderLabel(
+    {
+      provider: "open_geodata.xyz_tiles",
+      source_provider_id: "open_geodata.xyz_tiles",
+      data_channel: null,
+      dataset: "xyz_tiles",
+      category: "download",
+      name: "Esri World Imagery · Z12",
+    },
+    "imagery",
+    "未知",
+    "未知渠道",
+  );
+  assert.equal(providerLabel, "Esri World Imagery");
+  assert.equal(providerLabel.includes("open_geodata"), false);
+
+  const view = render(
+    <TaskDetailView
+      task={makeXyzTask({
+        task_id: "geodata-xyz_tiles-detail-001",
+        status: "completed",
+        name: "Esri World Imagery · Z12",
+        provider: "open_geodata.xyz_tiles",
+        source_provider_id: "open_geodata.xyz_tiles",
+        dataset: "xyz_tiles",
+        done_bytes: 23_834_948,
+        network_bytes_received: 2_726_297,
+      })}
+    />,
+  );
+  const detailText = view.container.textContent || "";
+  assert.ok(detailText.includes("瓦片底图"), `expected 瓦片底图 domain label, got: ${detailText}`);
+  assert.equal(detailText.includes("其他数据"), false, "XYZ task must not show 其他数据");
+  assert.equal(detailText.includes("open_geodata.xyz_tiles"), false, "raw provider ID must never appear in TaskDetailView");
+  const countsEl = view.getByTestId("detail-item-counts");
+  const statSpans = Array.from(countsEl.querySelectorAll("span")).filter((el) => el.getAttribute("aria-hidden") !== "true");
+  assert.ok(statSpans.length >= 4, `expected 4 non-wrapping stat tokens, got ${statSpans.length}`);
+  for (const span of statSpans) {
+    assert.ok(span.className.includes("whitespace-nowrap"), `stat token must have whitespace-nowrap: ${span.textContent}`);
+  }
+});
+
+test("Round-1 fixes: SpSelect portals to body, completed XYZ cards show delivered + labeled network bytes, and taskDataTypeKey returns canonical builtin:basemap_tiles", async () => {
+  const { SpSelect } = await import("../ui/SpSelect.tsx");
+  const { taskDataTypeKey, taskDataTypeLabel } = await import("./downloadFilterLogic.ts");
+  const { setCurrentLocale } = await import("../../i18n/index.ts");
+
+  // P2-C: canonical key across locales and empty dataset with open_geodata.xyz_tiles provider
+  assert.equal(
+    taskDataTypeKey({ dataset: "xyz_tiles", source_provider_id: "open_geodata.xyz_tiles" }),
+    "builtin:basemap_tiles",
+  );
+  assert.equal(
+    taskDataTypeKey({ dataset: "", source_provider_id: "open_geodata.xyz_tiles" }),
+    "builtin:basemap_tiles",
+  );
+  setCurrentLocale("zh-CN");
+  assert.equal(taskDataTypeLabel("builtin:basemap_tiles"), "瓦片底图");
+  setCurrentLocale("en");
+  assert.equal(taskDataTypeLabel("builtin:basemap_tiles"), "Basemap Tiles");
+  setCurrentLocale("ja");
+  assert.equal(taskDataTypeLabel("builtin:basemap_tiles"), "ベースマップタイル");
+  setCurrentLocale("zh-CN");
+
+  // P1-A: SpSelect listbox portals into document.body with position: fixed
+  let picked = "";
+  const selectView = render(
+    <div style={{ overflow: "hidden", width: 200 }}>
+      <SpSelect
+        value="a"
+        onChange={(v) => {
+          picked = v;
+        }}
+        options={[
+          { value: "a", label: "NASA MODIS Terra", description: "全球每日真彩色 (250m · Z9)" },
+          { value: "b", label: "NASA VIIRS Suomi NPP", description: "全球每日真彩色 (375m · Z9)" },
+        ]}
+        aria-label="图源选择"
+      />
+    </div>,
+  );
+  fireEvent.click(selectView.getByRole("combobox", { name: "图源选择" }));
+  const listbox = document.body.querySelector('[role="listbox"]') as HTMLElement | null;
+  assert.ok(listbox !== null, "SpSelect listbox must render via portal in document.body");
+  assert.equal(
+    selectView.container.contains(listbox),
+    false,
+    "SpSelect listbox must NOT be trapped inside overflow-hidden sidebar container",
+  );
+  assert.equal(listbox.style.position, "fixed");
+  const optB = Array.from(listbox.querySelectorAll('[role="option"]')).find((el) =>
+    el.textContent?.includes("NASA VIIRS"),
+  );
+  assert.ok(optB !== undefined);
+  fireEvent.click(optB);
+  assert.equal(picked, "b");
+  assert.equal(document.body.querySelector('[role="listbox"]'), null);
+
+  // P2-A: Same-session completed XYZ DownloadTaskRow & TaskCard show delivered size + labeled network bytes
+  const completedTask = makeXyzTask({
+    task_id: "geodata-xyz_tiles-done-r1",
+    status: "completed",
+    name: "Esri World Imagery · Z12",
+    done_bytes: 23_834_948,
+    total_bytes: 23_834_948,
+    network_bytes_received: 2_726_297,
+  });
+  act(() => {
+    ingestXyzTileProgress({
+      task_id: completedTask.task_id,
+      item_id: "item-done-r1",
+      total_tiles: 164,
+      completed_tiles: 164,
+      failed_tiles: 0,
+      skipped_tiles: 0,
+      bytes_downloaded: 2_726_297,
+      speed_bps: 0,
+      phase: "completed",
+    });
+  });
+  const cardView = render(<TaskCard task={completedTask} />);
+  const cardText = cardView.container.textContent || "";
+  assert.ok(cardText.includes("22.7 MB"), `TaskCard must show delivered size 22.7 MB, got: ${cardText}`);
+  assert.ok(
+    cardText.includes("网络已接收") && cardText.includes("2.6 MB"),
+    `TaskCard must label network bytes 2.6 MB, got: ${cardText}`,
+  );
+  const rowView = render(<DownloadTaskRow task={completedTask} compact={true} />);
+  const rowSummary = rowView.getByTestId("task-summary-line").textContent || "";
+  assert.ok(rowSummary.includes("22.7 MB"), `DownloadTaskRow must show delivered size 22.7 MB, got: ${rowSummary}`);
+  assert.equal(
+    rowSummary.includes("网络已接收") && rowSummary.includes("2.6 MB"),
+    true,
+    `DownloadTaskRow must label network bytes 2.6 MB, got: ${rowSummary}`,
+  );
+});
+
+test("SpSelect portal preserves sp-modern scope, uses z-[3000] above modals, and stops Escape propagation", async () => {
+  const { SpSelect } = await import("../ui/SpSelect.tsx");
+  let outerEscapeCount = 0;
+  const onWindowKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Escape") outerEscapeCount += 1;
+  };
+  window.addEventListener("keydown", onWindowKeyDown);
+  try {
+    const view = render(
+      <div className="sp-modern z-[2500]">
+        <SpSelect
+          value="a"
+          onChange={() => {}}
+          options={[
+            { value: "a", label: "Option A" },
+            { value: "b", label: "Option B" },
+          ]}
+          aria-label="模态内下拉"
+        />
+      </div>,
+    );
+    const trigger = view.getByRole("combobox", { name: "模态内下拉" });
+    fireEvent.click(trigger);
+    const listbox = document.body.querySelector('[role="listbox"]') as HTMLElement | null;
+    assert.ok(listbox !== null, "listbox must portal to document.body");
+    assert.ok(listbox.className.includes("z-[3000]"), `expected z-[3000], got: ${listbox.className}`);
+    assert.ok(listbox.className.includes("sp-modern"), `expected sp-modern scope on portal, got: ${listbox.className}`);
+
+    // Pressing Escape closes the open SpSelect and MUST NOT bubble to modal/window listeners.
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    assert.equal(document.body.querySelector('[role="listbox"]'), null);
+    assert.equal(outerEscapeCount, 0, "Escape inside open SpSelect must stopPropagation");
+  } finally {
+    window.removeEventListener("keydown", onWindowKeyDown);
+  }
+});

@@ -226,6 +226,25 @@ impl MbTilesDiskSession {
         })
     }
 
+    /// Sum staged tile payload bytes currently stored in SQLite plus pending batch buffer.
+    pub fn staged_tile_bytes(&self) -> u64 {
+        let db_bytes: u64 = self
+            .conn
+            .as_ref()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT COALESCE(SUM(LENGTH(tile_data)), 0) FROM tiles",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+            })
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(0);
+        let pending_bytes: u64 = self.pending.iter().map(|t| t.payload.len() as u64).sum();
+        db_bytes.saturating_add(pending_bytes)
+    }
+
     pub fn contains_tile(&self, z: u32, x: u32, y: u32) -> Result<bool, String> {
         if self.pending_keys.contains(&(z, x, y)) {
             return Ok(true);
@@ -895,7 +914,8 @@ impl XyzTileWriterSession {
     pub fn staging_bytes_written(&self) -> u64 {
         match &self.inner {
             WriterSessionInner::PmtilesV2(s) => s.data_cursor(),
-            WriterSessionInner::Mbtiles(_) | WriterSessionInner::RawFolder(_) => 0,
+            WriterSessionInner::Mbtiles(s) => s.staged_tile_bytes(),
+            WriterSessionInner::RawFolder(s) => s.bytes_written,
         }
     }
 
