@@ -1,6 +1,6 @@
 //! Control Plane execution target protocol (`ComputeTarget`), canonical
 //! `DataUri` data-gravity router, and pluggable target planners
-//! (`LocalHost`, `RemoteSsh`, `SlurmHpc`, `CloudGee`).
+//! (`LocalHost`, `LocalWsl2`, `RemoteSsh`, `SlurmHpc`, `CloudGee`).
 //!
 //! Defines both the synchronous execution boundary (`ComputeTarget`) used by
 //! local compute backends and the Phase 3 dry-run planning, security
@@ -18,6 +18,12 @@ use thiserror::Error;
 
 use crate::data_uri::{DataURI, DataUriError};
 use crate::geo_compute::is_blocked_env_key;
+use crate::wsl2_target::{
+    build_bwrap_sandbox_argv, is_valid_drvfs_subpath, paths_overlap, validate_bwrap_zone_r_source,
+    validate_ext4_dir_path, validate_wsl2_distro_name, BwrapSandboxSpec, BwrapZoneRMount,
+    Wsl2PathTranslator, DEFAULT_WSL2_CONDA_ENV_DIR, DEFAULT_WSL2_DISTRO_NAME,
+    DEFAULT_WSL2_TARGET_ID, DEFAULT_WSL2_USER, DEFAULT_WSL2_WORK_ROOT_POSIX,
+};
 
 const MAX_DATA_URI_BYTES: usize = 4096;
 const MAX_IDENTIFIER_LEN: usize = 64;
@@ -44,6 +50,7 @@ pub enum NetworkPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum ComputeTargetKind {
     LocalHost,
+    LocalWsl2,
     RemoteSsh,
     #[serde(alias = "remote_ssh_slurm")]
     SlurmHpc,
@@ -826,6 +833,9 @@ impl DataUri {
         match (self, target) {
             (Self::Local { .. }, ComputeTargetKind::LocalHost) => DataLocality::SameHostMount,
             (Self::Blob { .. }, ComputeTargetKind::LocalHost) => DataLocality::CoLocatedReadOnly,
+            (Self::Local { .. } | Self::Blob { .. }, ComputeTargetKind::LocalWsl2) => {
+                DataLocality::CoLocatedReadOnly
+            }
             (Self::Ssh { host, .. }, ComputeTargetKind::RemoteSsh) => match endpoint_id {
                 Some(ep) if !ep.eq_ignore_ascii_case(host) => DataLocality::RemoteFetchRequired,
                 _ => DataLocality::CoLocatedReadOnly,
@@ -1603,6 +1613,328 @@ impl LocalHostTarget {
             target_id: self.target_id.clone(),
             target_kind: ComputeTargetKind::LocalHost,
             working_dir: Some(work_dir.clone()),
+            argv,
+            batch_script: None,
+            env_vars,
+            data_localities: localities,
+            read_only_mount_checks: ro_checks,
+            warnings: Vec::new(),
+            estimated_transfer_required: transfer_required,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1b. LocalWsl2Target Planner (Dockerless Windows ISCE3 / Linux Sandbox)
+// ---------------------------------------------------------------------------
+
+fn default_wsl2_target_id() -> String {
+    DEFAULT_WSL2_TARGET_ID.to_owned()
+}
+
+fn default_wsl2_distro_name() -> String {
+    DEFAULT_WSL2_DISTRO_NAME.to_owned()
+}
+
+fn default_wsl2_work_root_posix() -> String {
+    DEFAULT_WSL2_WORK_ROOT_POSIX.to_owned()
+}
+
+fn default_wsl2_conda_env_dir() -> String {
+    DEFAULT_WSL2_CONDA_ENV_DIR.to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalWsl2Target {
+    #[serde(default = "default_wsl2_target_id")]
+    pub id: String,
+    #[serde(default = "default_wsl2_distro_name")]
+    pub distro_name: String,
+    pub install_dir_win: PathBuf,
+    #[serde(default = "default_wsl2_work_root_posix")]
+    pub work_root_posix: String,
+    #[serde(default = "default_wsl2_conda_env_dir")]
+    pub conda_env_dir: String,
+    #[serde(default)]
+    pub gpu_enabled: bool,
+    #[serde(default)]
+    pub network_policy: NetworkPolicy,
+}
+
+impl LocalWsl2Target {
+    pub const DEFAULT_MAX_CONCURRENCY: u32 = 2;
+    pub const DEFAULT_MAX_WALLTIME_SEC: u64 = 86_400;
+    pub const DEFAULT_MAX_CPUS: u32 = 16;
+    pub const DEFAULT_MAX_MEMORY_MB: u64 = 32_768;
+
+    pub fn validate(&self) -> Result<(), ComputeTargetError> {
+        if self.id.is_empty()
+            || self.id.len() > MAX_IDENTIFIER_LEN
+            || self.id.starts_with('-')
+            || !self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+        {
+            return Err(ComputeTargetError::InvalidRequest(
+                "local_wsl2 id must be 1..=64 safe ASCII characters".to_owned(),
+            ));
+        }
+        validate_wsl2_distro_name(&self.distro_name)
+            .map_err(|e| ComputeTargetError::SecurityRejected(e.to_string()))?;
+
+        let install_str = self.install_dir_win.to_str().ok_or_else(|| {
+            ComputeTargetError::SecurityRejected("install_dir_win must be valid UTF-8".to_owned())
+        })?;
+        let drvfs = Wsl2PathTranslator::windows_to_drvfs(install_str)
+            .map_err(|e| ComputeTargetError::SecurityRejected(e.to_string()))?;
+        if !is_valid_drvfs_subpath(&drvfs) {
+            return Err(ComputeTargetError::SecurityRejected(
+                "install_dir_win must be a concrete subdirectory beneath a Windows drive root"
+                    .to_owned(),
+            ));
+        }
+
+        validate_ext4_dir_path(&self.work_root_posix, "work_root_posix")
+            .map_err(|e| ComputeTargetError::SecurityRejected(e.to_string()))?;
+        validate_ext4_dir_path(&self.conda_env_dir, "conda_env_dir")
+            .map_err(|e| ComputeTargetError::SecurityRejected(e.to_string()))?;
+        if paths_overlap(&self.work_root_posix, &self.conda_env_dir) {
+            return Err(ComputeTargetError::SecurityRejected(
+                "work_root_posix and conda_env_dir must be disjoint directories".to_owned(),
+            ));
+        }
+        if self.network_policy != NetworkPolicy::Deny {
+            return Err(ComputeTargetError::SecurityRejected(
+                "LocalWsl2Target requires NetworkPolicy::Deny (--unshare-net); loopback-only network namespace isolation (AllowLocalhost) is not yet supported".to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub fn capabilities(&self) -> ComputeTargetCapabilities {
+        ComputeTargetCapabilities {
+            target_id: self.id.clone(),
+            kind: ComputeTargetKind::LocalWsl2,
+            max_concurrency: Self::DEFAULT_MAX_CONCURRENCY,
+            supports_read_only_mounts: true,
+            supports_gpu: self.gpu_enabled,
+            supports_network_isolation: true,
+            max_walltime_sec: Self::DEFAULT_MAX_WALLTIME_SEC,
+            max_cpus: Some(Self::DEFAULT_MAX_CPUS),
+            max_memory_mb: Some(Self::DEFAULT_MAX_MEMORY_MB),
+            supported_uri_schemes: vec!["local".to_owned(), "blob".to_owned()],
+            endpoint_id: Some(self.distro_name.clone()),
+        }
+    }
+
+    pub fn plan_job(
+        &self,
+        spec: &ComputeJobSpec,
+    ) -> Result<ComputeExecutionPlan, ComputeTargetError> {
+        self.validate()?;
+        validate_common_job_spec(spec)?;
+
+        if spec.walltime_sec > Self::DEFAULT_MAX_WALLTIME_SEC {
+            return Err(ComputeTargetError::InvalidRequest(format!(
+                "walltime_sec {} exceeds LocalWsl2 limit {}",
+                spec.walltime_sec,
+                Self::DEFAULT_MAX_WALLTIME_SEC
+            )));
+        }
+        if spec.cpus > Self::DEFAULT_MAX_CPUS {
+            return Err(ComputeTargetError::InvalidRequest(format!(
+                "requested cpus {} exceeds LocalWsl2 limit {}",
+                spec.cpus,
+                Self::DEFAULT_MAX_CPUS
+            )));
+        }
+        if spec.memory_mb > Self::DEFAULT_MAX_MEMORY_MB {
+            return Err(ComputeTargetError::InvalidRequest(format!(
+                "requested memory_mb {} exceeds LocalWsl2 limit {}",
+                spec.memory_mb,
+                Self::DEFAULT_MAX_MEMORY_MB
+            )));
+        }
+        if spec.gpus > 0 && !self.gpu_enabled {
+            return Err(ComputeTargetError::InvalidRequest(
+                "LocalWsl2 target does not have GPU passthrough enabled".to_owned(),
+            ));
+        }
+
+        let DataUri::Local { path: script_path } = &spec.script_uri else {
+            return Err(ComputeTargetError::UnsupportedUriScheme(
+                spec.script_uri.scheme().to_owned(),
+            ));
+        };
+        let DataUri::Local { path: work_dir } = &spec.working_dir_uri else {
+            return Err(ComputeTargetError::UnsupportedUriScheme(
+                spec.working_dir_uri.scheme().to_owned(),
+            ));
+        };
+        let DataUri::Local { path: out_dir } = &spec.output_dir_uri else {
+            return Err(ComputeTargetError::UnsupportedUriScheme(
+                spec.output_dir_uri.scheme().to_owned(),
+            ));
+        };
+        let work_roots = std::slice::from_ref(&self.work_root_posix);
+        if !posix_path_under_allowed_roots(script_path, work_roots)
+            || !posix_path_under_allowed_roots(work_dir, work_roots)
+            || !posix_path_under_allowed_roots(out_dir, work_roots)
+        {
+            return Err(ComputeTargetError::AccessDenied(
+                "script, working_dir, and output_dir must reside within LocalWsl2 work_root_posix"
+                    .to_owned(),
+            ));
+        }
+
+        let norm_root = self.work_root_posix.trim_end_matches('/');
+        let map_to_zone_w = |p: &str| -> String {
+            let rel = p
+                .strip_prefix(norm_root)
+                .unwrap_or("")
+                .trim_start_matches('/');
+            if rel.is_empty() {
+                "/zone_w".to_owned()
+            } else {
+                format!("/zone_w/{rel}")
+            }
+        };
+        let work_subdir_rel = work_dir
+            .strip_prefix(norm_root)
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .to_owned();
+        let sandbox_script = map_to_zone_w(script_path);
+        let sandbox_work = map_to_zone_w(work_dir);
+        let sandbox_out = map_to_zone_w(out_dir);
+
+        let user_env = validate_extra_env(&spec.env)?;
+        let mut mounts_map = BTreeMap::new();
+        let mut localities = Vec::new();
+        let mut ro_checks = Vec::new();
+        let mut zone_r_mounts = Vec::new();
+        let mut transfer_required = false;
+
+        for m in &spec.input_mounts {
+            let loc = match &m.uri {
+                DataUri::Local { path }
+                    if is_valid_drvfs_subpath(path)
+                        || posix_path_under_allowed_roots(path, work_roots) =>
+                {
+                    DataLocality::CoLocatedReadOnly
+                }
+                DataUri::Blob { .. } => DataLocality::CoLocatedReadOnly,
+                _ => DataLocality::RemoteFetchRequired,
+            };
+            if loc == DataLocality::RemoteFetchRequired {
+                transfer_required = true;
+            }
+            localities.push(DataLocalityEntry {
+                uri: m.uri.canonical_uri(),
+                locality: loc,
+            });
+            match &m.uri {
+                DataUri::Local { path } => {
+                    if !m.read_only {
+                        return Err(ComputeTargetError::SecurityRejected(format!(
+                            "LocalWsl2 input mount '{path}' must be read_only=true to enforce Zone-R immutability"
+                        )));
+                    }
+                    if paths_overlap(path, &self.work_root_posix) {
+                        return Err(ComputeTargetError::SecurityRejected(format!(
+                            "LocalWsl2 Zone-R input mount '{path}' must not overlap writable work_root_posix '{}'",
+                            self.work_root_posix
+                        )));
+                    }
+                    if paths_overlap(path, &self.conda_env_dir) {
+                        return Err(ComputeTargetError::SecurityRejected(format!(
+                            "LocalWsl2 Zone-R input mount '{path}' must not overlap conda_env_dir '{}'",
+                            self.conda_env_dir
+                        )));
+                    }
+                    validate_bwrap_zone_r_source(path)
+                        .map_err(|e| ComputeTargetError::SecurityRejected(e.to_string()))?;
+                    zone_r_mounts.push(BwrapZoneRMount {
+                        mount_id: m.alias.clone(),
+                        host_wsl_path: path.clone(),
+                    });
+                    ro_checks.push(format!(
+                        "bwrap_ro_bind:{}={}->/zone_r/{}",
+                        m.alias, path, m.alias
+                    ));
+                    mounts_map.insert(m.alias.clone(), format!("/zone_r/{}", m.alias));
+                }
+                DataUri::Blob { sha256 } => {
+                    mounts_map.insert(m.alias.clone(), format!("blob:sha256:{sha256}"));
+                    if m.read_only {
+                        ro_checks.push(format!("verify_ro_blob:{}={}", m.alias, sha256));
+                    }
+                }
+                other => {
+                    return Err(ComputeTargetError::UnsupportedUriScheme(
+                        other.scheme().to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let mounts_json = serde_json::to_string(&mounts_map)
+            .map_err(|e| ComputeTargetError::InvalidRequest(e.to_string()))?;
+
+        if spec.network_policy != NetworkPolicy::Deny {
+            return Err(ComputeTargetError::SecurityRejected(
+                "LocalWsl2Target requires NetworkPolicy::Deny (--unshare-net); loopback-only network namespace isolation (AllowLocalhost) is not yet supported".to_owned(),
+            ));
+        }
+
+        let python_bin = format!("{}/bin/python3", self.conda_env_dir.trim_end_matches('/'));
+        let mut command_argv = vec![python_bin, "-I".to_owned(), "-s".to_owned(), sandbox_script];
+        command_argv.extend(spec.args.iter().cloned());
+
+        let bwrap_argv = build_bwrap_sandbox_argv(&BwrapSandboxSpec {
+            zone_r_mounts,
+            zone_w_ext4_path: self.work_root_posix.clone(),
+            conda_env_dir: self.conda_env_dir.clone(),
+            work_subdir_rel,
+            gpu_enabled: self.gpu_enabled && spec.gpus > 0,
+            network_policy: NetworkPolicy::Deny,
+            workspace_scratch_dir: Some(sandbox_work.clone()),
+            outputs_dir: Some(sandbox_out.clone()),
+            mounts_json: Some(mounts_json.clone()),
+            extra_env: user_env.clone(),
+            command_argv,
+        })
+        .map_err(|e| ComputeTargetError::SecurityRejected(e.to_string()))?;
+
+        let mut argv = vec![
+            "wsl.exe".to_owned(),
+            "-d".to_owned(),
+            self.distro_name.clone(),
+            "-u".to_owned(),
+            DEFAULT_WSL2_USER.to_owned(),
+            "--exec".to_owned(),
+        ];
+        argv.extend(bwrap_argv);
+
+        let mut env_vars = user_env;
+        env_vars.insert("EOSTAGE_WORKSPACE_SCRATCH".to_owned(), sandbox_work.clone());
+        env_vars.insert("EOSTAGE_OUTPUTS_DIR".to_owned(), sandbox_out);
+        env_vars.insert("EOSTAGE_MOUNTS_JSON".to_owned(), mounts_json);
+        env_vars.insert("PROJ_NETWORK".to_owned(), "OFF".to_owned());
+        env_vars.insert("NO_PROXY".to_owned(), "*".to_owned());
+        env_vars.insert(
+            "CPL_VSIL_CURL_ALLOWED_EXTENSIONS".to_owned(),
+            "NONE".to_owned(),
+        );
+
+        Ok(ComputeExecutionPlan {
+            job_id: spec.job_id.clone(),
+            target_id: self.id.clone(),
+            target_kind: ComputeTargetKind::LocalWsl2,
+            working_dir: Some(sandbox_work),
             argv,
             batch_script: None,
             env_vars,
@@ -2698,6 +3030,7 @@ impl CloudGeeTarget {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RegisteredComputeTarget {
     LocalHost(LocalHostTarget),
+    LocalWsl2(LocalWsl2Target),
     RemoteSsh(RemoteSshTarget),
     SlurmHpc(SlurmTarget),
     CloudGee(CloudGeeTarget),
@@ -2707,6 +3040,7 @@ impl RegisteredComputeTarget {
     pub fn target_id(&self) -> &str {
         match self {
             Self::LocalHost(t) => &t.target_id,
+            Self::LocalWsl2(t) => &t.id,
             Self::RemoteSsh(t) => &t.target_id,
             Self::SlurmHpc(t) => &t.target_id,
             Self::CloudGee(t) => &t.target_id,
@@ -2716,6 +3050,7 @@ impl RegisteredComputeTarget {
     pub fn validate(&self) -> Result<(), ComputeTargetError> {
         match self {
             Self::LocalHost(t) => t.validate(),
+            Self::LocalWsl2(t) => t.validate(),
             Self::RemoteSsh(t) => t.validate(),
             Self::SlurmHpc(t) => t.validate(),
             Self::CloudGee(t) => t.validate(),
@@ -2725,6 +3060,7 @@ impl RegisteredComputeTarget {
     pub fn capabilities(&self) -> ComputeTargetCapabilities {
         match self {
             Self::LocalHost(t) => t.capabilities(),
+            Self::LocalWsl2(t) => t.capabilities(),
             Self::RemoteSsh(t) => t.capabilities(),
             Self::SlurmHpc(t) => t.capabilities(),
             Self::CloudGee(t) => t.capabilities(),
@@ -2737,6 +3073,7 @@ impl RegisteredComputeTarget {
     ) -> Result<ComputeExecutionPlan, ComputeTargetError> {
         match self {
             Self::LocalHost(t) => t.plan_job(spec),
+            Self::LocalWsl2(t) => t.plan_job(spec),
             Self::RemoteSsh(t) => t.plan_job(spec),
             Self::SlurmHpc(t) => t.plan_job(spec),
             Self::CloudGee(t) => t.plan_job(spec),
@@ -2755,6 +3092,19 @@ impl RegisteredComputeTarget {
                 }
             }
             (Self::LocalHost(_), DataUri::Blob { .. }) => DataLocality::CoLocatedReadOnly,
+            (Self::LocalWsl2(t), DataUri::Local { path }) => {
+                if is_valid_drvfs_subpath(path)
+                    || posix_path_under_allowed_roots(
+                        path,
+                        std::slice::from_ref(&t.work_root_posix),
+                    )
+                {
+                    DataLocality::CoLocatedReadOnly
+                } else {
+                    DataLocality::RemoteFetchRequired
+                }
+            }
+            (Self::LocalWsl2(_), DataUri::Blob { .. }) => DataLocality::CoLocatedReadOnly,
             (
                 Self::RemoteSsh(t),
                 DataUri::Ssh {
@@ -2860,6 +3210,41 @@ impl RegisteredComputeTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostOsKind {
+    Windows,
+    #[default]
+    Linux,
+    MacOs,
+}
+
+impl HostOsKind {
+    pub fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetSelectionContext {
+    #[serde(default)]
+    pub host_os: HostOsKind,
+    #[serde(default)]
+    pub requires_linux_engine: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetRecommendation {
     pub target_id: String,
@@ -2922,12 +3307,36 @@ impl ComputeTargetRegistry {
     /// Recommends the best registered compute target for a set of input URIs
     /// and job requirements, strictly respecting data gravity: weights archive
     /// schemes (`Slurm`/`Ssh`/`S3`/`Gee`/`Stac`) over small stageable `Local`/`Blob`
-    /// files, verifies allowed-root containment, and excludes `LocalHost` when
-    /// `estimated_data_bytes >= 100 GiB` would require pulling a remote archive.
+    /// files, verifies allowed-root containment, and excludes `LocalHost` /
+    /// `LocalWsl2` when `estimated_data_bytes >= 100 GiB` would require pulling
+    /// a remote archive.
     pub fn recommend_target(
         &self,
         uris: &[DataUri],
         requirements: &ComputeJobRequirements,
+    ) -> Result<TargetRecommendation, ComputeTargetError> {
+        self.select_target_inner(uris, requirements, None)
+    }
+
+    /// Selects the best registered compute target with platform & engine-OS
+    /// awareness (`TargetSelectionContext`), routing Windows Linux-engine jobs
+    /// with local NTFS/DrvFS inputs directly to `LocalWsl2` with
+    /// `DataLocality::CoLocatedReadOnly` (zero upload) while excluding
+    /// `LocalWsl2` on non-Windows hosts.
+    pub fn select_target(
+        &self,
+        uris: &[DataUri],
+        requirements: &ComputeJobRequirements,
+        context: &TargetSelectionContext,
+    ) -> Result<TargetRecommendation, ComputeTargetError> {
+        self.select_target_inner(uris, requirements, Some(context))
+    }
+
+    fn select_target_inner(
+        &self,
+        uris: &[DataUri],
+        requirements: &ComputeJobRequirements,
+        context: Option<&TargetSelectionContext>,
     ) -> Result<TargetRecommendation, ComputeTargetError> {
         if self.targets.is_empty() {
             return Err(ComputeTargetError::NoEligibleTarget(
@@ -2939,10 +3348,31 @@ impl ComputeTargetRegistry {
                 .map_err(|e| ComputeTargetError::SecurityRejected(e.to_string()))?;
         }
 
+        let effective_host_os = context.map_or_else(HostOsKind::current, |c| c.host_os);
+        let requires_linux_engine = context.is_some_and(|c| c.requires_linux_engine);
+
         let eligible: Vec<&RegisteredComputeTarget> = self
             .targets
             .values()
-            .filter(|t| t.satisfies_requirements(requirements))
+            .filter(|t| {
+                if !t.satisfies_requirements(requirements) {
+                    return false;
+                }
+                match t {
+                    RegisteredComputeTarget::LocalWsl2(_)
+                        if effective_host_os != HostOsKind::Windows =>
+                    {
+                        return false;
+                    }
+                    RegisteredComputeTarget::LocalHost(_)
+                        if requires_linux_engine && effective_host_os != HostOsKind::Linux =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+                true
+            })
             .collect();
         if eligible.is_empty() {
             return Err(ComputeTargetError::NoEligibleTarget(
@@ -2969,7 +3399,13 @@ impl ComputeTargetRegistry {
                 let loc = target.uri_locality(uri);
                 match loc {
                     DataLocality::CoLocatedReadOnly => {
-                        score += 120;
+                        // When a Linux engine is not requested, never let LocalWsl2
+                        // outscore an eligible co-located LocalHost (SameHostMount = +100).
+                        if caps.kind == ComputeTargetKind::LocalWsl2 && !requires_linux_engine {
+                            score += 95;
+                        } else {
+                            score += 120;
+                        }
                         colocated_count += 1;
                     }
                     DataLocality::CloudNative => {
@@ -2999,16 +3435,24 @@ impl ComputeTargetRegistry {
                 });
             }
 
-            // Never pull 100+ GiB remote/cloud archives onto a local laptop.
+            // Never pull 100+ GiB remote/cloud archives onto a local laptop or WSL2 VM.
             if is_large_dataset
-                && caps.kind == ComputeTargetKind::LocalHost
+                && matches!(
+                    caps.kind,
+                    ComputeTargetKind::LocalHost | ComputeTargetKind::LocalWsl2
+                )
                 && remote_archive_fetch_count > 0
             {
                 continue;
             }
 
-            // Tie-breaker: when no URIs are provided, prefer local host for low latency.
-            if uris.is_empty() && caps.kind == ComputeTargetKind::LocalHost {
+            // Tie-breaker: when no URIs are provided, prefer local host (or LocalWsl2 on
+            // Windows Linux-engine runs) for low latency.
+            if uris.is_empty()
+                && (caps.kind == ComputeTargetKind::LocalHost
+                    || (caps.kind == ComputeTargetKind::LocalWsl2
+                        && context.is_some_and(|c| c.requires_linux_engine)))
+            {
                 score += 10;
             }
 
@@ -4267,5 +4711,297 @@ mod tests {
             ssh.extract_authorized_remote_path(&wrong_user),
             Err(ComputeTargetError::AccessDenied(_))
         ));
+    }
+
+    fn sample_wsl2_target() -> LocalWsl2Target {
+        LocalWsl2Target {
+            id: DEFAULT_WSL2_TARGET_ID.to_owned(),
+            distro_name: DEFAULT_WSL2_DISTRO_NAME.to_owned(),
+            install_dir_win: PathBuf::from(r"D:\EOStage-WSL2\EOStage-ISCE3"),
+            work_root_posix: DEFAULT_WSL2_WORK_ROOT_POSIX.to_owned(),
+            conda_env_dir: DEFAULT_WSL2_CONDA_ENV_DIR.to_owned(),
+            gpu_enabled: true,
+            network_policy: NetworkPolicy::Deny,
+        }
+    }
+
+    #[test]
+    fn local_wsl2_target_serde_roundtrip_deny_unknown_fields_and_validation() {
+        let target = sample_wsl2_target();
+        assert!(target.validate().is_ok());
+
+        // Serde roundtrip for ComputeTargetKind::LocalWsl2, LocalWsl2Target, RegisteredComputeTarget
+        assert_eq!(
+            serde_json::to_string(&ComputeTargetKind::LocalWsl2).unwrap(),
+            "\"local_wsl2\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ComputeTargetKind>("\"local_wsl2\"").unwrap(),
+            ComputeTargetKind::LocalWsl2
+        );
+
+        let encoded = serde_json::to_string(&target).unwrap();
+        let decoded: LocalWsl2Target = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, target);
+
+        let reg_val = RegisteredComputeTarget::LocalWsl2(target.clone());
+        let reg_json = serde_json::to_string(&reg_val).unwrap();
+        assert!(reg_json.contains("\"type\":\"local_wsl2\""));
+        let reg_decoded: RegisteredComputeTarget = serde_json::from_str(&reg_json).unwrap();
+        assert_eq!(reg_decoded, reg_val);
+
+        // Defaults populate network_policy=Deny, distro_name, work_root_posix, conda_env_dir
+        let minimal: LocalWsl2Target =
+            serde_json::from_str(r#"{"install_dir_win":"D:\\EOStage-WSL2\\EOStage-ISCE3"}"#)
+                .unwrap();
+        assert_eq!(minimal.id, DEFAULT_WSL2_TARGET_ID);
+        assert_eq!(minimal.distro_name, DEFAULT_WSL2_DISTRO_NAME);
+        assert_eq!(minimal.work_root_posix, DEFAULT_WSL2_WORK_ROOT_POSIX);
+        assert_eq!(minimal.conda_env_dir, DEFAULT_WSL2_CONDA_ENV_DIR);
+        assert_eq!(minimal.network_policy, NetworkPolicy::Deny);
+        assert!(!minimal.gpu_enabled);
+
+        // deny_unknown_fields rejects unexpected keys
+        assert!(serde_json::from_str::<LocalWsl2Target>(
+            r#"{"install_dir_win":"D:\\EOStage-WSL2\\EOStage-ISCE3","extra_flag":true}"#
+        )
+        .is_err());
+
+        // Distro name validation
+        for bad_distro in [
+            "",
+            "-d",
+            "..",
+            "EOStage/ISCE3",
+            "bad distro",
+            &"a".repeat(65),
+        ] {
+            let mut bad = target.clone();
+            bad.distro_name = bad_distro.to_owned();
+            assert!(
+                matches!(bad.validate(), Err(ComputeTargetError::SecurityRejected(_))),
+                "expected distro rejection for '{bad_distro}'"
+            );
+        }
+
+        // install_dir_win rejects UNC, traversal, drive root
+        for bad_dir in [
+            r"\\evil\share\wsl",
+            r"D:\EOStage\..\escape",
+            r"D:\",
+            "relative/path",
+        ] {
+            let mut bad = target.clone();
+            bad.install_dir_win = PathBuf::from(bad_dir);
+            assert!(
+                matches!(bad.validate(), Err(ComputeTargetError::SecurityRejected(_))),
+                "expected install_dir_win rejection for '{bad_dir}'"
+            );
+        }
+
+        // work_root_posix and conda_env_dir must live on ext4 outside /mnt, /tmp, system & sandbox roots, and be disjoint
+        for bad_work in ["/mnt/d/work", "/tmp/work", "/etc", "/zone_w", "/zone_r/x"] {
+            let mut bad = target.clone();
+            bad.work_root_posix = bad_work.to_owned();
+            assert!(
+                matches!(bad.validate(), Err(ComputeTargetError::SecurityRejected(_))),
+                "expected work_root_posix rejection for '{bad_work}'"
+            );
+        }
+        let mut overlapping_conda = target.clone();
+        overlapping_conda.conda_env_dir = "/var/eostage/conda".to_owned();
+        assert!(matches!(
+            overlapping_conda.validate(),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+
+        // PR #304 P2: AllowLocalhost fails closed on LocalWsl2Target::validate()
+        let mut allow_localhost_target = target;
+        allow_localhost_target.network_policy = NetworkPolicy::AllowLocalhost;
+        assert!(matches!(
+            allow_localhost_target.validate(),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+    }
+
+    #[test]
+    fn local_wsl2_registry_select_target_data_gravity_and_plan_job() {
+        let mut reg = ComputeTargetRegistry::new();
+        reg.register(RegisteredComputeTarget::LocalHost(sample_local_target()))
+            .unwrap();
+        reg.register(RegisteredComputeTarget::LocalWsl2(sample_wsl2_target()))
+            .unwrap();
+        reg.register(RegisteredComputeTarget::RemoteSsh(sample_ssh_target()))
+            .unwrap();
+        reg.register(RegisteredComputeTarget::SlurmHpc(sample_slurm_target()))
+            .unwrap();
+        reg.register(RegisteredComputeTarget::CloudGee(sample_gee_target()))
+            .unwrap();
+
+        // Windows + Linux scientific engine + local NTFS DrvFS data -> routes to LocalWsl2 with zero upload!
+        let drvfs_uris = vec![DataUri::parse("local:///mnt/d/SAR/NISAR_RSLC/frame_042").unwrap()];
+        let win_linux_ctx = TargetSelectionContext {
+            host_os: HostOsKind::Windows,
+            requires_linux_engine: true,
+        };
+        let rec = reg
+            .select_target(
+                &drvfs_uris,
+                &ComputeJobRequirements {
+                    requires_gpu: true,
+                    require_network_isolation: true,
+                    require_read_only_mounts: true,
+                    ..Default::default()
+                },
+                &win_linux_ctx,
+            )
+            .unwrap();
+        assert_eq!(rec.target_id, DEFAULT_WSL2_TARGET_ID);
+        assert_eq!(rec.target_kind, ComputeTargetKind::LocalWsl2);
+        assert!(!rec.estimated_transfer_required);
+        assert_eq!(rec.localities[0].locality, DataLocality::CoLocatedReadOnly);
+
+        // macOS + Linux engine -> excludes LocalWsl2 and LocalHost, routes to RemoteSsh/SlurmHpc
+        let mac_linux_ctx = TargetSelectionContext {
+            host_os: HostOsKind::MacOs,
+            requires_linux_engine: true,
+        };
+        let slurm_uris = vec![DataUri::parse("slurm://earth-hpc/gpfs/sar_archive/s1").unwrap()];
+        let mac_rec = reg
+            .select_target(
+                &slurm_uris,
+                &ComputeJobRequirements::default(),
+                &mac_linux_ctx,
+            )
+            .unwrap();
+        assert_eq!(mac_rec.target_kind, ComputeTargetKind::SlurmHpc);
+
+        // 2 TiB remote SLURM archive on Windows still routes to SlurmHpc, never pulling to LocalWsl2!
+        let tb_rec = reg
+            .select_target(
+                &slurm_uris,
+                &ComputeJobRequirements {
+                    estimated_data_bytes: Some(2 * 1024 * 1024 * 1024 * 1024),
+                    ..Default::default()
+                },
+                &win_linux_ctx,
+            )
+            .unwrap();
+        assert_eq!(tb_rec.target_kind, ComputeTargetKind::SlurmHpc);
+
+        // LocalWsl2Target::plan_job builds a bwrap-wrapped wsl.exe argv with RO Zone-R bind
+        let wsl_spec = ComputeJobSpec {
+            job_id: "job-wsl2-01".to_owned(),
+            workspace_id: "ws-nisar".to_owned(),
+            job_name: "isce3_nisar".to_owned(),
+            script_uri: DataUri::parse("local:///var/eostage/runs/r01/scripts/run.py").unwrap(),
+            working_dir_uri: DataUri::parse("local:///var/eostage/runs/r01/work").unwrap(),
+            output_dir_uri: DataUri::parse("local:///var/eostage/runs/r01/qc").unwrap(),
+            input_mounts: vec![DataMountSpec {
+                alias: "slc".to_owned(),
+                uri: DataUri::parse("local:///mnt/d/SAR/NISAR_RSLC/frame_042").unwrap(),
+                read_only: true,
+            }],
+            args: vec!["--freq".to_owned(), "A".to_owned()],
+            env: BTreeMap::new(),
+            env_profile: None,
+            network_policy: NetworkPolicy::Deny,
+            walltime_sec: 3_600,
+            cpus: 4,
+            memory_mb: 8_192,
+            gpus: 1,
+        };
+        let plan = reg.plan_job(DEFAULT_WSL2_TARGET_ID, &wsl_spec).unwrap();
+        assert_eq!(plan.target_kind, ComputeTargetKind::LocalWsl2);
+        assert_eq!(plan.argv[0], "wsl.exe");
+        assert!(plan.argv.contains(&"bwrap".to_owned()));
+        assert!(plan.argv.contains(&"--unshare-net".to_owned()));
+        assert!(plan.argv.contains(&"/dev/dxg".to_owned()));
+        assert!(!plan.argv.iter().any(|a| a == "/mnt"));
+        assert!(!plan.estimated_transfer_required);
+
+        // Non-read-only DrvFS Zone-R mount MUST be rejected (Zone-R immutability).
+        let mut rw_drvfs = wsl_spec.clone();
+        rw_drvfs.input_mounts[0].read_only = false;
+        assert!(matches!(
+            reg.plan_job(DEFAULT_WSL2_TARGET_ID, &rw_drvfs),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+
+        // P1-1: read_only: true input mount overlapping writable work_root_posix MUST be rejected
+        // rather than silently mapped into writable /zone_w.
+        let mut zone_w_input = wsl_spec.clone();
+        zone_w_input.input_mounts = vec![DataMountSpec {
+            alias: "ro_in_work".to_owned(),
+            uri: DataUri::parse("local:///var/eostage/runs/r01/inputs/scene.h5").unwrap(),
+            read_only: true,
+        }];
+        assert!(matches!(
+            reg.plan_job(DEFAULT_WSL2_TARGET_ID, &zone_w_input),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+
+        // PR #304 P2: AllowLocalhost in ComputeJobSpec MUST fail closed on LocalWsl2Target::plan_job
+        let mut allow_localhost_spec = wsl_spec.clone();
+        allow_localhost_spec.network_policy = NetworkPolicy::AllowLocalhost;
+        assert!(matches!(
+            reg.plan_job(DEFAULT_WSL2_TARGET_ID, &allow_localhost_spec),
+            Err(ComputeTargetError::SecurityRejected(_))
+        ));
+
+        // Script outside work_root_posix MUST be rejected as AccessDenied.
+        let mut outside_script = wsl_spec;
+        outside_script.script_uri = DataUri::parse("local:///etc/evil.py").unwrap();
+        assert!(matches!(
+            reg.plan_job(DEFAULT_WSL2_TARGET_ID, &outside_script),
+            Err(ComputeTargetError::AccessDenied(_))
+        ));
+
+        // Linux host + Linux engine still selects LocalHost (excludes LocalWsl2).
+        let linux_ctx = TargetSelectionContext {
+            host_os: HostOsKind::Linux,
+            requires_linux_engine: true,
+        };
+        let linux_local = vec![DataUri::parse("local:///work/insar-ws/raw/scene.tif").unwrap()];
+        let linux_rec = reg
+            .select_target(&linux_local, &ComputeJobRequirements::default(), &linux_ctx)
+            .unwrap();
+        assert_eq!(linux_rec.target_kind, ComputeTargetKind::LocalHost);
+
+        // P2-3: On Windows with !requires_linux_engine, eligible co-located LocalHost beats LocalWsl2.
+        let mut co_reg = ComputeTargetRegistry::new();
+        let mut win_local = sample_local_target();
+        win_local.workspace_root = "/mnt/d/SAR".to_owned();
+        co_reg
+            .register(RegisteredComputeTarget::LocalHost(win_local))
+            .unwrap();
+        co_reg
+            .register(RegisteredComputeTarget::LocalWsl2(sample_wsl2_target()))
+            .unwrap();
+        let win_non_linux_ctx = TargetSelectionContext {
+            host_os: HostOsKind::Windows,
+            requires_linux_engine: false,
+        };
+        let win_non_linux_rec = co_reg
+            .select_target(
+                &drvfs_uris,
+                &ComputeJobRequirements::default(),
+                &win_non_linux_ctx,
+            )
+            .unwrap();
+        assert_eq!(win_non_linux_rec.target_kind, ComputeTargetKind::LocalHost);
+
+        // P2-3: recommend_target excludes LocalWsl2 on non-Windows hosts even when co-registered.
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut wsl_only_reg = ComputeTargetRegistry::new();
+            wsl_only_reg
+                .register(RegisteredComputeTarget::LocalWsl2(sample_wsl2_target()))
+                .unwrap();
+            assert!(matches!(
+                wsl_only_reg.recommend_target(&drvfs_uris, &ComputeJobRequirements::default()),
+                Err(ComputeTargetError::NoEligibleTarget(_))
+            ));
+        }
     }
 }

@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::geodata_tools::{check_no_symlink_ancestors_io, preflight_safe_output_file};
+use crate::xyz_tile_task::writers::XyzTargetLockGuard;
 
 pub const TILE_LAYER_BASE: i64 = 0;
 pub const TILE_LAYER_OVERLAY: i64 = 1;
@@ -53,6 +54,9 @@ pub struct TileCacheDb {
     db_path: PathBuf,
     conn: Option<Connection>,
     pending: Vec<PendingCacheRow>,
+    // Field order matters: `conn` drops before `_cache_lock` so all SQLite
+    // handles close before the exclusive lock file is unlinked (Windows safe).
+    _cache_lock: Option<XyzTargetLockGuard>,
 }
 
 impl TileCacheDb {
@@ -60,8 +64,9 @@ impl TileCacheDb {
         cache_dir.join(TILE_CACHE_FILENAME)
     }
 
-    /// Open or resume `<cache_dir>/tiles.sqlite`, verifying symlink safety and
-    /// matching `resume_fingerprint`.
+    /// Open or resume `<cache_dir>/tiles.sqlite`, verifying symlink safety,
+    /// acquiring an exclusive per-cache-dir lock before any destructive reset,
+    /// and matching `resume_fingerprint`.
     pub fn open_or_resume(
         cache_dir: &Path,
         resume_fingerprint: &str,
@@ -80,7 +85,13 @@ impl TileCacheDb {
             if !meta.is_dir() {
                 return Err("XYZ_TILE_CACHE_NOT_DIR: tile cache path is not a directory".to_owned());
             }
-        } else {
+        }
+
+        // Hold an exclusive in-process + OS advisory lock on `cache_dir` before
+        // creating directories, removing stale SQLite files, or opening WAL.
+        let cache_lock = XyzTargetLockGuard::acquire(cache_dir)?;
+
+        if !cache_dir.exists() {
             fs::create_dir_all(cache_dir)
                 .map_err(|e| format!("XYZ_TILE_CACHE_MKDIR_FAILED: {e}"))?;
         }
@@ -119,6 +130,7 @@ impl TileCacheDb {
             db_path,
             conn: Some(conn),
             pending: Vec::with_capacity(CACHE_BATCH_SIZE),
+            _cache_lock: Some(cache_lock),
         })
     }
 
@@ -409,14 +421,18 @@ impl TileCacheDb {
 
     /// Checkpoint WAL, drop the SQLite handle FIRST (required on Windows before
     /// unlinking open files), and remove `tiles.sqlite` (+ `-wal`/`-shm`) and
-    /// empty cache directories.
+    /// empty cache directories while holding the exclusive cache lock.
     pub fn close_and_delete(mut self) {
         self.pending.clear();
         if let Some(ref conn) = self.conn {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
         drop(self.conn.take());
-        cleanup_tile_cache_dir(&self.cache_dir);
+        remove_cache_sqlite_files(&self.db_path);
+        let _ = fs::remove_dir(&self.cache_dir);
+        // Release and unlink `<cache_dir>.lock` before pruning the parent dir.
+        drop(self._cache_lock.take());
+        prune_empty_cache_parent(&self.cache_dir);
     }
 }
 
@@ -424,14 +440,32 @@ impl Drop for TileCacheDb {
     fn drop(&mut self) {
         let _ = self.flush_batch();
         drop(self.conn.take());
+        drop(self._cache_lock.take());
     }
 }
 
 /// Remove `tiles.sqlite` sidecars inside `cache_dir` and prune empty cache directories.
+/// Acquires the exclusive per-cache-dir lock first so offline cleanup never races
+/// with a live worker holding the same cache directory.
 pub fn cleanup_tile_cache_dir(cache_dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(cache_dir) else {
+        prune_empty_cache_parent(cache_dir);
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let Ok(lock) = XyzTargetLockGuard::acquire(cache_dir) else {
+        return;
+    };
     let db_path = TileCacheDb::db_path_in(cache_dir);
     remove_cache_sqlite_files(&db_path);
     let _ = fs::remove_dir(cache_dir);
+    drop(lock);
+    prune_empty_cache_parent(cache_dir);
+}
+
+fn prune_empty_cache_parent(cache_dir: &Path) {
     if let Some(parent) = cache_dir.parent() {
         if parent
             .file_name()

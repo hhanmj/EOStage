@@ -99,6 +99,7 @@ import {
 import {
   burstExtensionSummary,
   computeBurstDisplayCounts,
+  computePartialPausedBadge,
   eligibleMemberIdsForAction,
   groupBurstCompanionItems,
   isNisarRadarTask,
@@ -680,7 +681,7 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
     task.status === "queued" ||
     task.status === "running" ||
     (task.status as string) === "planning";
-  const liveProgressKey = `${task.done_bytes}:${task.network_bytes_received ?? ""}:${task.bytes_per_second ?? ""}:${task.updated_at ?? ""}:${task.completed_items_count ?? ""}:${task.failed_items_count ?? ""}`;
+  const liveProgressKey = `${task.done_bytes}:${task.network_bytes_received ?? ""}:${task.bytes_per_second ?? ""}:${task.updated_at ?? ""}:${task.completed_items_count ?? ""}:${task.failed_items_count ?? ""}:${task.paused_items_count ?? ""}:${task.skipped_items_count ?? ""}:${task.cancelled_items_count ?? ""}`;
   const liveRefreshInFlightRef = useRef(false);
   const livePendingFollowupRef = useRef(false);
   const liveNextTimerRef = useRef<number | null>(null);
@@ -1750,6 +1751,21 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
     !hasActiveSpeed &&
     ((hasTotalBytes && task.done_bytes >= effectiveTotalBytes!) || allRunningItemsFinalizing);
 
+  const partialPausedBadge = useMemo(
+    () =>
+      isGacosWebform
+        ? null
+        : computePartialPausedBadge(
+            task,
+            currentScenePage?.items ?? task.scene_items ?? null,
+            {
+              isPageTruncated: Boolean(currentScenePage && currentScenePage.hiddenCount > 0),
+              isBurstTask,
+            },
+          ),
+    [isGacosWebform, task, currentScenePage, isBurstTask],
+  );
+
   const progressFillClass =
     task.status === "completed"
       ? "bg-sp-success-text"
@@ -2436,6 +2452,24 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
             />
           )}
 
+          {partialPausedBadge && (
+            <span
+              data-testid="partial-paused-badge"
+              data-unit={partialPausedBadge.unit}
+              className="inline-flex h-6 items-center gap-1 rounded-full border border-sp-warning-text/25 bg-sp-warning-bg/70 px-2 text-xs font-semibold text-sp-warning-text whitespace-nowrap shrink-0 tabular-nums"
+            >
+              <Pause aria-hidden="true" className="h-3 w-3 shrink-0" />
+              <span>
+                {t(
+                  partialPausedBadge.unit === "files"
+                    ? "downloads.row.partialPausedFiles"
+                    : "downloads.row.partialPausedScenes",
+                  { count: partialPausedBadge.count },
+                )}
+              </span>
+            </span>
+          )}
+
           {!compact && isTaskInQueue(task.status) && !isHistoryRow && onTogglePriority && (
               <button
                 type="button"
@@ -2845,25 +2879,31 @@ export const DownloadTaskRow = React.memo(function DownloadTaskRow({
                                 {canPauseItem && (
                                   <button
                                     type="button"
+                                    data-testid={`scene-pause-btn-${item.item_id}`}
+                                    data-action-scope="scene"
                                     disabled={itemBusyKey !== null}
                                     onClick={() => void runSceneItemAction(sourceItem, "pause", { parentPaused: parentPausedTask })}
                                     aria-label={t("downloads.row.pauseSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.pauseSceneTooltip")}
-                                    className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-surface hover:text-sp-text disabled:opacity-50 cursor-pointer"
+                                    className="inline-flex h-6 items-center gap-1 rounded-full border border-sp-line bg-sp-canvas px-2 text-xs font-medium text-sp-text-muted hover:bg-sp-surface hover:text-sp-text hover:border-sp-text-muted/40 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0 transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
                                   >
-                                    <Pause className="h-3 w-3" />
+                                    <Pause aria-hidden="true" className="h-3 w-3 shrink-0" />
+                                    <span className="hidden sm:inline">{t("downloads.row.pauseSceneLabel")}</span>
                                   </button>
                                 )}
                                 {canResumeItem && (
                                   <button
                                     type="button"
+                                    data-testid={`scene-resume-btn-${item.item_id}`}
+                                    data-action-scope="scene"
                                     disabled={itemBusyKey !== null}
                                     onClick={() => void runSceneItemAction(sourceItem, "resume", { parentPaused: parentPausedTask })}
                                     aria-label={t("downloads.row.resumeSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.resumeSceneTooltip")}
-                                    className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
+                                    className="inline-flex h-6 items-center gap-1 rounded-full border border-sp-accent/35 bg-sp-canvas px-2 text-xs font-medium text-sp-accent-strong hover:bg-sp-surface hover:border-sp-accent/60 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0 transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
                                   >
-                                    <Play className="h-3 w-3" />
+                                    <Play aria-hidden="true" className="h-3 w-3 shrink-0" />
+                                    <span className="hidden sm:inline">{t("downloads.row.resumeSceneLabel")}</span>
                                   </button>
                                 )}
                                 {canRetryItem && (

@@ -14,6 +14,7 @@ pub mod goldstein;
 pub mod interferogram;
 pub mod mcf;
 pub mod nisar_gslc;
+pub mod nisar_gslc_stream;
 pub mod orbit;
 pub mod preview;
 pub mod resample;
@@ -21,6 +22,7 @@ pub mod sbas;
 pub mod stitch;
 pub mod subswath_merge;
 pub mod tiff_out;
+pub mod tiled_unwrap;
 pub mod tops_ramp;
 pub mod types;
 pub mod unwrap;
@@ -64,15 +66,24 @@ pub use interferogram::{
 };
 pub use mcf::{McfConfig, McfUnwrapper, MCF_FALLBACK_WARNING};
 pub use nisar_gslc::{
-    compute_overlap_window, preflight_nisar_gslc_pair, preflight_nisar_gslc_sbas,
-    run_nisar_gslc_pair, run_nisar_gslc_sbas, validate_gslc_grid_pair,
-    write_nisar_mintpy_compat_pair, GslcExtractedLayer, GslcGridMeta, GslcOverlapWindow,
-    GslcValidationError, NisarGslcEpochInput, NisarGslcErrorCode, NisarGslcIfgRequest,
-    NisarGslcPairResult, NisarGslcPreflightReport, NisarGslcQcReport, NisarGslcSbasPairPlan,
-    NisarGslcSbasPairSummary, NisarGslcSbasPlan, NisarGslcSbasReport, NisarGslcSbasRequest,
-    NISAR_GSLC_MIN_OVERLAP_RATIO, NISAR_GSLC_ORIGIN_REL_TOL, NISAR_GSLC_PAIR_DONE_FILENAME,
-    NISAR_GSLC_QC_FILENAME, NISAR_GSLC_SBAS_QC_FILENAME, NISAR_GSLC_SCHEMA_VERSION,
-    NISAR_GSLC_SPACING_TOL, NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
+    compute_overlap_window, compute_overlap_window_streaming, preflight_nisar_gslc_pair,
+    preflight_nisar_gslc_sbas, run_nisar_gslc_pair, run_nisar_gslc_pair_streaming_with_readers,
+    run_nisar_gslc_sbas, stage_mintpy_pair_atomic, validate_gslc_grid_pair,
+    validate_gslc_grid_pair_streaming, verify_completed_sbas_pair, write_atomic_file_synced,
+    write_nisar_mintpy_compat_pair, write_nisar_mintpy_compat_pair_streaming, GslcExtractedLayer,
+    GslcGridMeta, GslcOverlapWindow, GslcValidationError, NisarGslcEpochInput, NisarGslcErrorCode,
+    NisarGslcIfgRequest, NisarGslcPairResult, NisarGslcPreflightReport, NisarGslcQcReport,
+    NisarGslcSbasPairPlan, NisarGslcSbasPairSummary, NisarGslcSbasPlan, NisarGslcSbasReport,
+    NisarGslcSbasRequest, NisarGslcStreamingParams, NISAR_GSLC_MIN_OVERLAP_RATIO,
+    NISAR_GSLC_ORIGIN_REL_TOL, NISAR_GSLC_PAIR_DONE_FILENAME, NISAR_GSLC_QC_FILENAME,
+    NISAR_GSLC_SBAS_QC_FILENAME, NISAR_GSLC_SCHEMA_VERSION, NISAR_GSLC_SPACING_TOL,
+    NISAR_GSLC_STREAM_SCHEMA_VERSION, NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
+};
+pub use nisar_gslc_stream::{
+    stream_stage1_ifg_and_goldstein, write_decimated_utm_mercator_pngs, ComplexGridReader,
+    EmittedIfgRow, FileSeekComplexReader, Hdf5StripStreamReader, InMemoryComplexReader,
+    Stage1OutputPaths, Stage1StreamSummary, StreamingCoherenceRing, StreamingGoldsteinFilter,
+    HDF5_STRIP_STREAM_MAGIC, MAX_DECIMATED_PREVIEW_EDGE,
 };
 pub use orbit::{OrbitInterpolator, OrbitSample, OrbitStateVector, ORBIT_INTERP_ORDER};
 pub use preview::{
@@ -103,8 +114,21 @@ pub use subswath_merge::{
     SubswathBurstPairInput, SubswathMergeConfig, SubswathMergeQcReport, SubswathSeamQc,
 };
 pub use tiff_out::{
-    is_valid_utm_epsg, write_float32_geotiff, write_projected_float32_geotiff,
-    write_projected_u8_geotiff, write_wgs84_float32_geotiff, write_wgs84_u8_geotiff, GeoGcp,
+    is_valid_utm_epsg, plan_projected_geotiff_layout, write_float32_geotiff,
+    write_projected_float32_geotiff, write_projected_u8_geotiff, write_wgs84_float32_geotiff,
+    write_wgs84_u8_geotiff, GeoGcp, ProjectedGeoTiffLayout, ProjectedGeoTiffReader,
+    StreamingProjectedGeoTiffWriter, StreamingTiffOptions, StreamingTiffSummary, TiffSampleType,
+    BIGTIFF_AUTO_THRESHOLD_BYTES, DEFAULT_STREAMING_ROWS_PER_STRIP,
+};
+pub use tiled_unwrap::{
+    build_tile_grid, compute_effective_tile_fingerprint, compute_tiled_worker_count,
+    create_default_backend, hash_file_sha256, run_tiled_unwrap_to_geotiffs, solve_seam_graph,
+    tile_checkpoint_paths, validate_tile_checkpoint, Isce3IcuTileBackend, RustMcfTileBackend,
+    SeamEdge, SeamSolveResult, SnaphuTileBackend, TileBounds, TileCheckpointManifest,
+    TileCheckpointPaths, TileUnwrapOutput, TiledUnwrapConfig, TiledUnwrapOutputPaths,
+    TiledUnwrapSummary, TiledUnwrapperBackend, TiledUnwrapperKind, DEFAULT_RAM_BUDGET_MB,
+    DEFAULT_TILE_OVERLAP, DEFAULT_TILE_SIZE, TILE_CHECKPOINT_DIR_NAME,
+    TILE_SEAM_CLOSURE_RESIDUAL_WARNING,
 };
 pub use tops_ramp::TopsRampParams;
 pub use types::{

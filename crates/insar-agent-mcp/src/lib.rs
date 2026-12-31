@@ -1,8 +1,14 @@
 //! MCP boundary; explicit, reviewed servers only; no credential or Store ownership.
 use std::{future::Future, pin::Pin, time::Duration};
 
+pub mod catalog_protocol;
+pub mod output_confinement;
+pub mod recoverable_error;
 pub mod replay;
 pub mod rmcp_client;
+pub mod session_jobs;
+
+pub use catalog_protocol::{CatalogMcpClient, LegacyMcpCatalogAdapter};
 
 use insar_agent_model::{privacy, ErrorKind, ModelError};
 use serde_json::Value;
@@ -135,6 +141,28 @@ impl<C: McpClient> ApprovedTools<C> {
             () = cancel.cancelled() => Err(ModelError::new(ErrorKind::Cancelled, None)),
             result = tokio::time::timeout(self.timeout, async { work().await }) => result.map_err(|_| ModelError::new(ErrorKind::Transient, None))?,
         }
+    }
+}
+
+impl<C: McpClient + Send> McpClient for ApprovedTools<C> {
+    fn list_tools<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RemoteTool>, ModelError>> + Send + 'a>> {
+        Box::pin(async move { ApprovedTools::list_tools(self, cancel).await })
+    }
+
+    fn call_tool<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: &'a Value,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
+        Box::pin(async move { ApprovedTools::call_tool(self, name, arguments, cancel).await })
+    }
+
+    fn shutdown<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), ModelError>> + Send + 'a>> {
+        Box::pin(async move { ApprovedTools::shutdown(self).await })
     }
 }
 
@@ -546,4 +574,65 @@ fn truncate_serialized_result(text: &str, max_bytes: usize) -> String {
         }
     }
     format!("{}{}", &text[..boundaries[low]], SUFFIX)
+}
+
+pub(crate) fn is_safe_boundary_value(
+    value: &Value,
+    arguments: bool,
+    limited: bool,
+    allow_redacted: bool,
+) -> bool {
+    safe_boundary_value(value, arguments, limited, allow_redacted)
+}
+
+pub(crate) fn is_safe_boundary_text(text: &str) -> bool {
+    safe_boundary_text(text)
+}
+
+pub(crate) fn is_plain_key_name(key: &str) -> bool {
+    plain_key_name(key)
+}
+
+pub(crate) fn is_sensitive_boundary_key(key: &str) -> bool {
+    sensitive_boundary_key(key) && !is_pagination_cursor(key)
+}
+
+/// Scrubs and verifies an MCP result value against the 1 MiB raw boundary cap
+/// without applying legacy 16 KiB chat-reply truncation.
+pub(crate) fn scrub_boundary_value_untruncated(
+    value: &Value,
+) -> Result<Value, recoverable_error::StructuredMcpError> {
+    const MAX_RAW_RESULT_BYTES: usize = 1024 * 1024;
+    if serde_json::to_vec(value).map_or(true, |raw| raw.len() > MAX_RAW_RESULT_BYTES) {
+        return Err(recoverable_error::StructuredMcpError::quota_exceeded(
+            "MCP result payload exceeds maximum 1 MiB boundary limit.",
+        ));
+    }
+    let scrubbed = if safe_boundary_value(value, false, false, false) {
+        value.clone()
+    } else {
+        privacy::scrub(value)
+    };
+    if !safe_boundary_value(&scrubbed, false, false, true) {
+        return Err(recoverable_error::StructuredMcpError::permission_denied(
+            "MCP result payload contains unsafe boundary content that cannot be redacted.",
+        ));
+    }
+    Ok(scrubbed)
+}
+
+/// Scrubs and bounds an inline chat-visible MCP tool response to 16 KiB.
+pub(crate) fn scrub_boundary_result_value(
+    value: &Value,
+) -> Result<Value, recoverable_error::StructuredMcpError> {
+    let scrubbed = scrub_boundary_value_untruncated(value)?;
+    const MAX_RESULT_CHARS: usize = 16_384;
+    let json = scrubbed.to_string();
+    if json.len() > MAX_RESULT_CHARS {
+        return Ok(Value::String(truncate_serialized_result(
+            &json,
+            MAX_RESULT_CHARS,
+        )));
+    }
+    Ok(scrubbed)
 }

@@ -7,21 +7,30 @@
 
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use insar_burst_l2::error::BurstL2Error;
 use insar_burst_l2::goldstein::GoldsteinConfig;
 use insar_burst_l2::nisar_gslc::{
     run_nisar_gslc_pair_cancellable as engine_run_pair_cancellable,
-    run_nisar_gslc_sbas_cancellable as engine_run_sbas_cancellable, validate_gslc_grid_pair,
-    GslcGridMeta, NisarGslcEpochInput, NisarGslcIfgRequest, NisarGslcPairResult,
-    NisarGslcQcReport as EngineQcReport, NisarGslcSbasRequest as EngineSbasRequest,
-    NISAR_GSLC_SBAS_QC_FILENAME, NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
+    run_nisar_gslc_pair_streaming_with_readers as engine_run_pair_streaming_with_readers,
+    run_nisar_gslc_sbas_cancellable as engine_run_sbas_cancellable, stage_mintpy_pair_atomic,
+    validate_gslc_grid_pair, validate_gslc_grid_pair_streaming, verify_completed_sbas_pair,
+    write_atomic_file_synced, GslcGridMeta, GslcOverlapWindow, NisarGslcEpochInput,
+    NisarGslcIfgRequest, NisarGslcPairResult, NisarGslcQcReport as EngineQcReport,
+    NisarGslcSbasPairSummary, NisarGslcSbasReport, NisarGslcSbasRequest as EngineSbasRequest,
+    NisarGslcStreamingParams, MAX_GSLC_PIXELS, NISAR_GSLC_MIN_OVERLAP_RATIO,
+    NISAR_GSLC_PAIR_DONE_FILENAME, NISAR_GSLC_SBAS_QC_FILENAME, NISAR_GSLC_STREAM_SCHEMA_VERSION,
+    NISAR_L_BAND_DEFAULT_WAVELENGTH_M,
 };
+use insar_burst_l2::nisar_gslc_stream::{Complex32, ComplexGridReader, Hdf5StripStreamReader};
+use insar_burst_l2::tiff_out::StreamingTiffOptions;
+use insar_burst_l2::tiled_unwrap::{create_default_backend, TiledUnwrapConfig, TiledUnwrapperKind};
 use insar_burst_l2::types::{ArtifactEntry as EngineArtifactEntry, StageProgress};
 use insar_burst_l2::unwrap::{UnwrapConfig, UnwrapMethod};
 use insar_gis::process_tree::{run_command_in_process_tree, ProcessTreeController};
@@ -53,8 +62,10 @@ const EXTRACT_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_SBAS_EPOCHS: usize = 256;
 const SBAS_SIGNATURE_FILENAME: &str = ".eostage_sbas_signature.json";
 const SCRATCH_DIR_PREFIX: &str = ".nisar_gslc_scratch_";
+const MAX_STREAM_STDERR_BYTES: usize = 16 * 1024;
 
 static SCRATCH_NONCE: AtomicU64 = AtomicU64::new(0);
+static STREAM_CHILD_SEQ: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_JOBS: OnceLock<Mutex<HashMap<String, ActiveNisarJob>>> = OnceLock::new();
 
 fn err(code: impl Into<String>, msg: impl Into<String>) -> ShellError {
@@ -93,16 +104,169 @@ async fn run_blocking<T: Send + 'static>(
         .map_err(|e| err("NISAR_GSLC_WORKER_PANIC", e.to_string()))?
 }
 
+#[cfg(windows)]
+struct WindowsStreamJobGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+// SAFETY: Windows Job Object handles are kernel handles safe to terminate/close from another thread
+// when access is synchronized through `Mutex` / `Arc`.
+unsafe impl Send for WindowsStreamJobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for WindowsStreamJobGuard {}
+
+#[cfg(windows)]
+impl WindowsStreamJobGuard {
+    fn create_and_assign(child: &Child) -> Result<Self, ShellError> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(err(
+                    "NISAR_GSLC_EXTRACT_SPAWN_FAILED",
+                    "CreateJobObjectW failed.",
+                ));
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return Err(err(
+                    "NISAR_GSLC_EXTRACT_SPAWN_FAILED",
+                    "SetInformationJobObject failed.",
+                ));
+            }
+            if AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+                CloseHandle(job);
+                return Err(err(
+                    "NISAR_GSLC_EXTRACT_SPAWN_FAILED",
+                    "AssignProcessToJobObject failed.",
+                ));
+            }
+            Ok(Self { handle: job })
+        }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if !self.handle.is_null() {
+            unsafe {
+                TerminateJobObject(self.handle, 1);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsStreamJobGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum StreamChildTarget {
+    #[cfg(unix)]
+    UnixPgid(i32),
+    #[cfg(windows)]
+    WindowsJob(Arc<WindowsStreamJobGuard>),
+    #[cfg(not(any(unix, windows)))]
+    Unsupported,
+}
+
+impl StreamChildTarget {
+    fn terminate(&self) {
+        match self {
+            #[cfg(unix)]
+            Self::UnixPgid(pgid) => {
+                if *pgid > 0 {
+                    // SAFETY: `pgid` was validated `> 0` and spawned with `process_group(0)`
+                    // so `-pgid` signals only the strip-stream child process group.
+                    unsafe {
+                        libc::kill(-(*pgid as libc::pid_t), libc::SIGTERM);
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                    unsafe {
+                        libc::kill(-(*pgid as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Self::WindowsJob(job) => job.terminate(),
+            #[cfg(not(any(unix, windows)))]
+            Self::Unsupported => {}
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct StreamChildRegistry {
+    children: Arc<Mutex<Vec<(u64, StreamChildTarget)>>>,
+}
+
+impl StreamChildRegistry {
+    fn register(&self, target: StreamChildTarget) -> u64 {
+        let id = STREAM_CHILD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push((id, target));
+        id
+    }
+
+    fn unregister(&self, id: u64) {
+        let mut guard = self
+            .children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|(eid, _)| *eid != id);
+    }
+
+    fn terminate_all(&self) {
+        let targets: Vec<StreamChildTarget> = {
+            let guard = self
+                .children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.iter().map(|(_, t)| t.clone()).collect()
+        };
+        for target in targets {
+            target.terminate();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ActiveNisarJob {
     cancel_flag: Arc<AtomicBool>,
     process_ctrl: ProcessTreeController,
+    stream_registry: StreamChildRegistry,
 }
 
 impl ActiveNisarJob {
     fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
         self.process_ctrl.terminate_now();
+        self.stream_registry.terminate_all();
     }
 }
 
@@ -147,6 +311,7 @@ fn try_claim_job(key: &str) -> Result<(ActiveNisarJob, JobGuard), ShellError> {
             let job = ActiveNisarJob {
                 cancel_flag: Arc::clone(&flag),
                 process_ctrl: ProcessTreeController::new(),
+                stream_registry: StreamChildRegistry::default(),
             };
             slot.insert(job.clone());
             Ok((
@@ -223,6 +388,11 @@ pub struct NisarGslcProcessingOpts {
     pub goldstein_enabled: Option<bool>,
     pub unwrap_method: Option<String>,
     pub coherence_threshold: Option<f64>,
+    pub streaming_mode: Option<bool>,
+    pub tile_size: Option<usize>,
+    pub tile_overlap: Option<usize>,
+    pub ram_budget_mb: Option<usize>,
+    pub unwrapper_backend: Option<String>,
 }
 
 // Note: Wire request structs declare flat fields directly instead of using
@@ -272,6 +442,16 @@ pub struct NisarGslcPairRequest {
     pub master_h5: String,
     pub secondary_h5: String,
     pub export_mintpy_compat: Option<bool>,
+    #[serde(default)]
+    pub streaming_mode: Option<bool>,
+    #[serde(default)]
+    pub tile_size: Option<usize>,
+    #[serde(default)]
+    pub tile_overlap: Option<usize>,
+    #[serde(default)]
+    pub ram_budget_mb: Option<usize>,
+    #[serde(default)]
+    pub unwrapper_backend: Option<String>,
 }
 
 impl NisarGslcPairRequest {
@@ -292,6 +472,11 @@ impl NisarGslcPairRequest {
             goldstein_enabled: self.goldstein_enabled,
             unwrap_method: self.unwrap_method.clone(),
             coherence_threshold: self.coherence_threshold,
+            streaming_mode: self.streaming_mode,
+            tile_size: self.tile_size,
+            tile_overlap: self.tile_overlap,
+            ram_budget_mb: self.ram_budget_mb,
+            unwrapper_backend: self.unwrapper_backend.clone(),
         }
     }
 }
@@ -352,6 +537,16 @@ pub struct NisarGslcSbasRequest {
     pub max_temporal_baseline_days: Option<f64>,
     pub k_nearest: Option<usize>,
     pub resume_skip_valid: Option<bool>,
+    #[serde(default)]
+    pub streaming_mode: Option<bool>,
+    #[serde(default)]
+    pub tile_size: Option<usize>,
+    #[serde(default)]
+    pub tile_overlap: Option<usize>,
+    #[serde(default)]
+    pub ram_budget_mb: Option<usize>,
+    #[serde(default)]
+    pub unwrapper_backend: Option<String>,
 }
 
 impl NisarGslcSbasRequest {
@@ -372,6 +567,11 @@ impl NisarGslcSbasRequest {
             goldstein_enabled: self.goldstein_enabled,
             unwrap_method: self.unwrap_method.clone(),
             coherence_threshold: self.coherence_threshold,
+            streaming_mode: self.streaming_mode,
+            tile_size: self.tile_size,
+            tile_overlap: self.tile_overlap,
+            ram_budget_mb: self.ram_budget_mb,
+            unwrapper_backend: self.unwrapper_backend.clone(),
         }
     }
 }
@@ -453,6 +653,8 @@ struct ValidatedRunParams {
     ml_y: usize,
     goldstein: GoldsteinConfig,
     unwrap: UnwrapConfig,
+    streaming_mode: Option<bool>,
+    tiled_unwrap: TiledUnwrapConfig,
 }
 
 fn validate_frequency(raw: &str) -> Result<&'static str, ShellError> {
@@ -506,6 +708,36 @@ fn validate_run_params(
     }
     let method = UnwrapMethod::parse(p.unwrap_method.as_deref().unwrap_or("mcf").trim())
         .map_err(|e| err("NISAR_GSLC_INVALID_INPUT", e.to_string()))?;
+    let backend = match p.unwrapper_backend.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => TiledUnwrapperKind::parse(raw)
+            .map_err(|e| err("NISAR_GSLC_INVALID_INPUT", e.to_string()))?,
+        _ => TiledUnwrapperKind::RustMcfTile,
+    };
+    let unwrap = UnwrapConfig {
+        method,
+        coherence_threshold: coh,
+        ..Default::default()
+    };
+    let mut tiled_unwrap = TiledUnwrapConfig {
+        unwrap,
+        backend,
+        ..Default::default()
+    };
+    if let Some(ts) = p.tile_size {
+        tiled_unwrap.tile_size = ts;
+    }
+    if let Some(ov) = p.tile_overlap {
+        tiled_unwrap.tile_overlap = ov;
+    }
+    if let Some(ram) = p.ram_budget_mb {
+        if ram < 512 {
+            return Err(err("NISAR_GSLC_INVALID_INPUT", "ram_budget_mb >= 512."));
+        }
+        tiled_unwrap.ram_budget_mb = ram;
+    }
+    tiled_unwrap
+        .validate()
+        .map_err(|e| err("NISAR_GSLC_INVALID_INPUT", e.to_string()))?;
     Ok(ValidatedRunParams {
         freq: validate_frequency(&c.frequency)?,
         pol: validate_polarization(&c.polarization)?,
@@ -516,11 +748,9 @@ fn validate_run_params(
             enabled: p.goldstein_enabled.unwrap_or(true),
             ..Default::default()
         },
-        unwrap: UnwrapConfig {
-            method,
-            coherence_threshold: coh,
-            ..Default::default()
-        },
+        unwrap,
+        streaming_mode: p.streaming_mode,
+        tiled_unwrap,
     })
 }
 
@@ -529,6 +759,7 @@ fn compute_sbas_signature(
     p: &ValidatedRunParams,
     max_dt: f64,
     k_nearest: usize,
+    effective_streaming: bool,
 ) -> String {
     let mut entries: Vec<String> = h5s
         .iter()
@@ -551,7 +782,7 @@ fn compute_sbas_signature(
         .collect();
     entries.sort();
     let mut hasher = Sha256::new();
-    hasher.update(b"eostage-nisar-gslc-sbas-sig-v1|");
+    hasher.update(b"eostage-nisar-gslc-sbas-sig-v2|");
     for e in &entries {
         hasher.update(e.as_bytes());
         hasher.update(b";");
@@ -560,8 +791,24 @@ fn compute_sbas_signature(
         .aoi_bbox
         .map(|[w, s, e, n]| format!("{w:.6},{s:.6},{e:.6},{n:.6}"))
         .unwrap_or_else(|| "none".to_owned());
+    let tiled_str = if effective_streaming {
+        let mut tc = p.tiled_unwrap.clone();
+        tc.unwrap = p.unwrap;
+        tc.resume_skip_valid = true;
+        tc.ram_budget_mb = insar_burst_l2::tiled_unwrap::DEFAULT_RAM_BUDGET_MB;
+        serde_json::to_string(&tc).unwrap_or_else(|_| {
+            format!(
+                "{}x{}|{}",
+                tc.tile_size,
+                tc.tile_overlap,
+                tc.backend.as_str()
+            )
+        })
+    } else {
+        "none".to_owned()
+    };
     let params = format!(
-        "f={}|pol={}|aoi={aoi_str}|ml={}x{}|g={}|u={}|coh={:.6}|dt={:.6}|k={k_nearest}",
+        "f={}|pol={}|aoi={aoi_str}|ml={}x{}|g={}|u={}|coh={:.6}|dt={:.6}|k={k_nearest}|st={effective_streaming}|tiled={tiled_str}",
         p.freq,
         p.pol,
         p.ml_x,
@@ -904,6 +1151,255 @@ fn parse_extractor_json_line(stdout: &str) -> Option<&str> {
         .find(|l| l.starts_with('{') && l.ends_with('}'))
 }
 
+#[derive(Debug, Clone)]
+struct InspectedGslc {
+    meta: GslcGridMeta,
+    slice_row_start: usize,
+    slice_col_start: usize,
+}
+
+#[cfg(unix)]
+fn configure_stream_child_platform(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(windows)]
+fn configure_stream_child_platform(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn configure_stream_child_platform(_cmd: &mut Command) {}
+
+/// Child-process-backed HDF5 chunk-aligned strip stream reader (`--mode stream-strips`).
+///
+/// Maintains a bounded background `stderr` drain thread (preventing mid-stream `SIGPIPE` /
+/// `BrokenPipeError` and 64 KiB pipe deadlocks) and registers its OS process group /
+/// Windows Job Object with [`StreamChildRegistry`] so job cancellation immediately unblocks
+/// stalled `stdout` reads without leaking orphan Python workers.
+struct Hdf5StripChildReader {
+    child: Child,
+    stream: Hdf5StripStreamReader<BufReader<ChildStdout>>,
+    stderr_thread: Option<std::thread::JoinHandle<String>>,
+    registry: Option<(StreamChildRegistry, u64)>,
+    target: StreamChildTarget,
+    reaped: bool,
+}
+
+impl Hdf5StripChildReader {
+    fn spawn_from_command(
+        cmd: &mut Command,
+        registry: Option<&StreamChildRegistry>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, ShellError> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+        }
+        configure_stream_child_platform(cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| err("NISAR_GSLC_EXTRACT_SPAWN_FAILED", e.to_string()))?;
+
+        #[cfg(unix)]
+        let target = {
+            let raw_pid = child.id();
+            if raw_pid > 0 && raw_pid <= i32::MAX as u32 {
+                StreamChildTarget::UnixPgid(raw_pid as i32)
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err(
+                    "NISAR_GSLC_EXTRACT_SPAWN_FAILED",
+                    "Invalid stream-strips child PID.",
+                ));
+            }
+        };
+        #[cfg(windows)]
+        let target = match WindowsStreamJobGuard::create_and_assign(&child) {
+            Ok(job) => StreamChildTarget::WindowsJob(Arc::new(job)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        #[cfg(not(any(unix, windows)))]
+        let target = StreamChildTarget::Unsupported;
+
+        let reg_entry = registry.map(|r| (r.clone(), r.register(target.clone())));
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            target.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some((ref r, id)) = reg_entry {
+                r.unregister(id);
+            }
+            return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+        }
+
+        let Some(stdout) = child.stdout.take() else {
+            target.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some((ref r, id)) = reg_entry {
+                r.unregister(id);
+            }
+            return Err(err(
+                "NISAR_GSLC_EXTRACT_SPAWN_FAILED",
+                "Missing piped stdout from stream-strips child.",
+            ));
+        };
+
+        // Drain child stderr continuously on a bounded background thread (retaining up to 16 KiB
+        // for diagnostics and discarding excess bytes) so `fd 2` never hits EPIPE/SIGPIPE or fills.
+        let stderr_thread = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut captured = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if captured.len() < MAX_STREAM_STDERR_BYTES {
+                                let take = (MAX_STREAM_STDERR_BYTES - captured.len()).min(n);
+                                captured.extend_from_slice(&buf[..take]);
+                            }
+                        }
+                    }
+                }
+                String::from_utf8_lossy(&captured).into_owned()
+            })
+        });
+
+        match Hdf5StripStreamReader::open(BufReader::with_capacity(256 * 1024, stdout)) {
+            Ok(stream) => Ok(Self {
+                child,
+                stream,
+                stderr_thread,
+                registry: reg_entry,
+                target,
+                reaped: false,
+            }),
+            Err(open_err) => {
+                target.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some((ref r, id)) = reg_entry {
+                    r.unregister(id);
+                }
+                let stderr_buf = stderr_thread
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+                }
+                if let Some(line) = parse_extractor_json_line(&stderr_buf) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        if v["ok"] == false {
+                            let c = v["error_code"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("NISAR_GSLC_EXTRACT_FAILED");
+                            let m = v["message"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("HDF5 stream-strips failed.");
+                            return Err(err(c, m));
+                        }
+                    }
+                }
+                Err(map_engine_err(open_err))
+            }
+        }
+    }
+
+    fn finish_stream(&mut self) -> Result<(), ShellError> {
+        let eof_res = self.stream.finish_and_verify_eof().map_err(map_engine_err);
+        let status = self.child.wait().map_err(io_err)?;
+        self.reaped = true;
+        if let Some((ref r, id)) = self.registry.take() {
+            r.unregister(id);
+        }
+        let stderr_buf = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        eof_res?;
+        if !status.success() {
+            if let Some(line) = parse_extractor_json_line(&stderr_buf) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    if v["ok"] == false {
+                        let c = v["error_code"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("NISAR_GSLC_EXTRACT_FAILED");
+                        let m = v["message"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("HDF5 stream-strips failed.");
+                        return Err(err(c, m));
+                    }
+                }
+            }
+            let tail: String = stderr_buf
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("unknown")
+                .chars()
+                .take(300)
+                .collect();
+            return Err(err(
+                "NISAR_GSLC_EXTRACT_FAILED",
+                format!("stream-strips exited with {:?}: {tail}", status.code()),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Hdf5StripChildReader {
+    fn drop(&mut self) {
+        if let Some((ref r, id)) = self.registry.take() {
+            r.unregister(id);
+        }
+        if !self.reaped {
+            self.target.terminate();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl ComplexGridReader for Hdf5StripChildReader {
+    fn meta(&self) -> &GslcGridMeta {
+        self.stream.meta()
+    }
+
+    fn read_window(
+        &mut self,
+        row_start: usize,
+        nrows: usize,
+        col_start: usize,
+        ncols: usize,
+        out: &mut Vec<Complex32>,
+    ) -> Result<(), BurstL2Error> {
+        self.stream
+            .read_window(row_start, nrows, col_start, ncols, out)
+    }
+}
+
 struct ExtractorCtx<'a> {
     env_prefix: &'a Path,
     python_exe: &'a Path,
@@ -912,40 +1408,13 @@ struct ExtractorCtx<'a> {
     pol: &'static str,
     aoi_bbox: Option<[f64; 4]>,
     ctrl: &'a ProcessTreeController,
+    stream_registry: Option<&'a StreamChildRegistry>,
 }
 
 impl ExtractorCtx<'_> {
-    fn run(
-        &self,
-        mode: &str,
-        h5: &Path,
-        out: Option<&Path>,
-        timeout: Duration,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<GslcGridMeta, ShellError> {
-        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
-        }
-        let mut cmd = Command::new(self.python_exe);
-        cmd.arg("-s").arg(self.script).args([
-            "--mode",
-            mode,
-            "--frequency",
-            self.freq,
-            "--polarization",
-            self.pol,
-        ]);
-        let h5_arg = normalize_windows_verbatim_path(h5);
-        cmd.arg("--input").arg(&h5_arg);
-        if let Some(d) = out {
-            let out_arg = normalize_windows_verbatim_path(d);
-            cmd.arg("--output-dir").arg(&out_arg);
-        }
-        if let Some([w, s, e, n]) = self.aoi_bbox {
-            cmd.arg(format!("--aoi-wgs84={w},{s},{e},{n}"));
-        }
-        apply_sanitized_subprocess_env(&mut cmd, Some(self.python_exe));
-        prepend_conda_env_path(&mut cmd, self.env_prefix);
+    fn configure_python_env(&self, cmd: &mut Command) {
+        apply_sanitized_subprocess_env(cmd, Some(self.python_exe));
+        prepend_conda_env_path(cmd, self.env_prefix);
         for v in [
             "HDF5_PLUGIN_PATH",
             "HDF5_VOL_CONNECTOR",
@@ -972,6 +1441,62 @@ impl ExtractorCtx<'_> {
         if let Some(d) = sub("share/gdal", "Library/share/gdal") {
             cmd.env("GDAL_DATA", &d);
         }
+    }
+
+    fn inspect_allow_large(
+        &self,
+        h5: &Path,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<InspectedGslc, ShellError> {
+        self.run_inner("inspect", h5, None, timeout, true, cancel)
+    }
+
+    fn run(
+        &self,
+        mode: &str,
+        h5: &Path,
+        out: Option<&Path>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<GslcGridMeta, ShellError> {
+        Ok(self.run_inner(mode, h5, out, timeout, false, cancel)?.meta)
+    }
+
+    fn run_inner(
+        &self,
+        mode: &str,
+        h5: &Path,
+        out: Option<&Path>,
+        timeout: Duration,
+        allow_large: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<InspectedGslc, ShellError> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+        }
+        let mut cmd = Command::new(self.python_exe);
+        cmd.arg("-s").arg(self.script).args([
+            "--mode",
+            mode,
+            "--frequency",
+            self.freq,
+            "--polarization",
+            self.pol,
+        ]);
+        if allow_large {
+            cmd.arg("--allow-large");
+        }
+        let h5_arg = normalize_windows_verbatim_path(h5);
+        cmd.arg("--input").arg(&h5_arg);
+        if let Some(d) = out {
+            let out_arg = normalize_windows_verbatim_path(d);
+            cmd.arg("--output-dir").arg(&out_arg);
+        }
+        if let Some([w, s, e, n]) = self.aoi_bbox {
+            cmd.arg(format!("--aoi-wgs84={w},{s},{e},{n}"));
+        }
+        self.configure_python_env(&mut cmd);
         let o = run_command_in_process_tree(&mut cmd, self.ctrl, timeout, None)
             .map_err(|e| err("NISAR_GSLC_EXTRACT_SPAWN_FAILED", e))?;
         if o.cancelled || cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
@@ -1010,8 +1535,63 @@ impl ExtractorCtx<'_> {
                 format!("{mode} ({:?}): {tail}", o.status_code),
             ));
         }
-        serde_json::from_str(line.ok_or_else(|| err("NISAR_GSLC_EXTRACT_FAILED", "No JSON."))?)
-            .map_err(|e| err("NISAR_GSLC_INVALID_META", e.to_string()))
+        let json_line = line.ok_or_else(|| err("NISAR_GSLC_EXTRACT_FAILED", "No JSON."))?;
+        let raw_val: serde_json::Value = serde_json::from_str(json_line)
+            .map_err(|e| err("NISAR_GSLC_INVALID_META", e.to_string()))?;
+        let slice_row_start = raw_val["slice_row_start"].as_u64().unwrap_or(0) as usize;
+        let slice_col_start = raw_val["slice_col_start"].as_u64().unwrap_or(0) as usize;
+        let meta: GslcGridMeta = serde_json::from_value(raw_val)
+            .map_err(|e| err("NISAR_GSLC_INVALID_META", e.to_string()))?;
+        Ok(InspectedGslc {
+            meta,
+            slice_row_start,
+            slice_col_start,
+        })
+    }
+
+    /// Spawns a chunk-aligned HDF5 strip streamer (`--mode stream-strips`) directly over
+    /// Zone-R HDF5 without materializing monolithic `complex_f32.bin` on disk.
+    fn spawn_strip_reader(
+        &self,
+        h5: &Path,
+        window: Option<[usize; 4]>,
+        multilook_y: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Hdf5StripChildReader, ShellError> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+        }
+        let mut cmd = Command::new(self.python_exe);
+        cmd.arg("-s")
+            .arg(self.script)
+            .args([
+                "--mode",
+                "stream-strips",
+                "--frequency",
+                self.freq,
+                "--polarization",
+                self.pol,
+                "--multilook-y",
+            ])
+            .arg(multilook_y.max(1).to_string());
+        let h5_arg = normalize_windows_verbatim_path(h5);
+        cmd.arg("--input").arg(&h5_arg);
+        if let Some([r0, r1, c0, c1]) = window {
+            cmd.args([
+                "--row-start",
+                &r0.to_string(),
+                "--row-end",
+                &r1.to_string(),
+                "--col-start",
+                &c0.to_string(),
+                "--col-end",
+                &c1.to_string(),
+            ]);
+        } else if let Some([w, s, e, n]) = self.aoi_bbox {
+            cmd.arg(format!("--aoi-wgs84={w},{s},{e},{n}"));
+        }
+        self.configure_python_env(&mut cmd);
+        Hdf5StripChildReader::spawn_from_command(&mut cmd, self.stream_registry, cancel)
     }
 }
 
@@ -1074,6 +1654,7 @@ impl JobRuntime {
             pol: p.pol,
             aoi_bbox: p.aoi_bbox,
             ctrl: &self.job.process_ctrl,
+            stream_registry: Some(&self.job.stream_registry),
         }
     }
     fn extract(
@@ -1189,10 +1770,12 @@ pub async fn preflight_nisar_gslc_pair(
             pol: validate_polarization(&request.polarization)?,
             aoi_bbox: validate_aoi_bbox(request.aoi_wgs84_bbox)?,
             ctrl: &ctrl,
+            stream_registry: None,
         };
-        let m = ctx.run("inspect", &m_h5, None, INSPECT_TIMEOUT, None)?;
-        let s = ctx.run("inspect", &s_h5, None, INSPECT_TIMEOUT, None)?;
-        let ov = validate_gslc_grid_pair(&m, &s).map_err(|e| err(e.code.as_str(), e.message))?;
+        let m = ctx.inspect_allow_large(&m_h5, INSPECT_TIMEOUT, None)?.meta;
+        let s = ctx.inspect_allow_large(&s_h5, INSPECT_TIMEOUT, None)?.meta;
+        let ov = validate_gslc_grid_pair_streaming(&m, &s)
+            .map_err(|e| err(e.code.as_str(), e.message))?;
         let dt = (parse_iso8601_epoch_secs(&s.acq_time_utc)?
             - parse_iso8601_epoch_secs(&m.acq_time_utc)?) as f64
             / 86_400.0;
@@ -1203,9 +1786,16 @@ pub async fn preflight_nisar_gslc_pair(
             .into_iter()
             .find(|v| *v > 0.0 && v.is_finite());
         let wavelength_m = w.unwrap_or(NISAR_L_BAND_DEFAULT_WAVELENGTH_M);
-        let warn = (ov.overlap_ratio < 0.80)
-            .then(|| format!("PARTIAL_GSLC_OVERLAP ({:.1}%)", ov.overlap_ratio * 100.0));
-        let warnings = warn.into_iter().collect();
+        let mut warnings = Vec::new();
+        if ov.overlap_ratio < 0.80 {
+            warnings.push(format!(
+                "PARTIAL_GSLC_OVERLAP ({:.1}%)",
+                ov.overlap_ratio * 100.0
+            ));
+        }
+        if ov.width.saturating_mul(ov.height) > MAX_GSLC_PIXELS {
+            warnings.push("STREAMING_TILED_MODE_REQUIRED".to_owned());
+        }
         Ok(NisarGslcPreflightResponse {
             ok: true,
             epsg: ov.epsg,
@@ -1221,6 +1811,98 @@ pub async fn preflight_nisar_gslc_pair(
         })
     })
     .await
+}
+
+/// Cleans up a freshly created timestamped single-pair output directory on ANY failure
+/// (both cancellation and non-cancel errors) so `.tile_checkpoints/` never leaks in `03_Ifg_Stacks/`.
+fn finalize_fresh_pair_run<T>(
+    out_dir: &Path,
+    cancelled: bool,
+    res: Result<T, ShellError>,
+) -> Result<T, ShellError> {
+    match res {
+        Ok(v) if !cancelled => Ok(v),
+        Ok(_) => {
+            remove_non_symlink_subdir(out_dir);
+            Err(err("NISAR_GSLC_CANCELLED", "Cancelled."))
+        }
+        Err(e) => {
+            remove_non_symlink_subdir(out_dir);
+            if cancelled {
+                Err(err("NISAR_GSLC_CANCELLED", "Cancelled."))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Computes the congruent N-epoch global overlap window for streaming SBAS and enforces the
+/// mandatory 20% minimum overlap ratio (`NISAR_GSLC_MIN_OVERLAP_RATIO`) and non-zero multilook dims.
+fn compute_streaming_sbas_global_overlap(
+    metas: &[&GslcGridMeta],
+    ml_x: usize,
+    ml_y: usize,
+) -> Result<GslcOverlapWindow, ShellError> {
+    let Some(ref_m) = metas.first().copied() else {
+        return Err(err("NISAR_GSLC_INVALID_INPUT", "Need >= 2 epochs."));
+    };
+    let (ref_x, ref_y, dx, dy) = (ref_m.origin_x, ref_m.origin_y, ref_m.dx, -ref_m.dy);
+    let mut gc0 = 0_i64;
+    let mut gr0 = 0_i64;
+    let mut gc1 = ref_m.width as i64;
+    let mut gr1 = ref_m.height as i64;
+    for g in metas.iter().skip(1) {
+        let sx = ((g.origin_x - ref_x) / dx).round() as i64;
+        let sy = ((ref_y - g.origin_y) / dy).round() as i64;
+        gc0 = gc0.max(sx);
+        gr0 = gr0.max(sy);
+        gc1 = gc1.min(sx.saturating_add(g.width as i64));
+        gr1 = gr1.min(sy.saturating_add(g.height as i64));
+    }
+    if gc1 <= gc0 || gr1 <= gr0 {
+        return Err(err(
+            "NISAR_GSLC_LOW_OVERLAP",
+            "Global multi-epoch intersection is empty.",
+        ));
+    }
+    let gw = (gc1 - gc0) as usize;
+    let gh = (gr1 - gr0) as usize;
+    let area = (gw as f64) * (gh as f64);
+    let mut min_ratio = f64::INFINITY;
+    for g in metas {
+        let r = area / ((g.width as f64) * (g.height as f64));
+        min_ratio = min_ratio.min(r);
+    }
+    if !min_ratio.is_finite() || min_ratio < NISAR_GSLC_MIN_OVERLAP_RATIO {
+        return Err(err(
+            "NISAR_GSLC_LOW_OVERLAP",
+            format!(
+                "Global multi-epoch overlap ratio {:.3} below {:.2} minimum.",
+                min_ratio, NISAR_GSLC_MIN_OVERLAP_RATIO
+            ),
+        ));
+    }
+    if ml_x == 0 || ml_y == 0 || gw / ml_x == 0 || gh / ml_y == 0 {
+        return Err(err(
+            "NISAR_GSLC_LOW_OVERLAP",
+            "Multilooked global multi-epoch intersection has zero dimension.",
+        ));
+    }
+    Ok(GslcOverlapWindow {
+        epsg: ref_m.epsg,
+        origin_x: ref_x + (gc0 as f64) * dx,
+        origin_y: ref_y - (gr0 as f64) * dy,
+        dx,
+        dy_abs: dy,
+        width: gw,
+        height: gh,
+        master_col_offset: 0,
+        master_row_offset: 0,
+        secondary_col_offset: 0,
+        secondary_row_offset: 0,
+        overlap_ratio: min_ratio,
+    })
 }
 
 #[tauri::command]
@@ -1243,55 +1925,124 @@ pub async fn run_nisar_gslc_pair(
         let p = validate_run_params(&common, &proc_opts)?;
         let export_mintpy = request.export_mintpy_compat.unwrap_or(true);
         let rt = JobRuntime::open(&proj, &data_dir, &common, "pair")?;
-        let (m_dir, s_dir, ctx) = (
-            rt.scratch.0.join("master"),
-            rt.scratch.0.join("secondary"),
-            rt.ctx(&p),
+        let ctx = rt.ctx(&p);
+        emit_progress(
+            &app,
+            "validate_grid",
+            0.05,
+            "Inspecting GSLC HDF5 metadata...",
         );
-        emit_progress(&app, "extract_h5", 0.05, "Extracting master GSLC...");
-        let m = rt.extract(&ctx, &m_h5, &m_dir)?;
-        emit_progress(&app, "extract_h5", 0.20, "Extracting secondary GSLC...");
-        let s = rt.extract(&ctx, &s_h5, &s_dir)?;
-        emit_progress(&app, "validate_grid", 0.30, "Validating UTM grid...");
-        let _ = validate_gslc_grid_pair(&m, &s).map_err(|e| err(e.code.as_str(), e.message))?;
+        let m_insp = ctx.inspect_allow_large(&m_h5, INSPECT_TIMEOUT, Some(&rt.job.cancel_flag))?;
+        let s_insp = ctx.inspect_allow_large(&s_h5, INSPECT_TIMEOUT, Some(&rt.job.cancel_flag))?;
+        let ov = validate_gslc_grid_pair_streaming(&m_insp.meta, &s_insp.meta)
+            .map_err(|e| err(e.code.as_str(), e.message))?;
+        let m_px = m_insp.meta.width.saturating_mul(m_insp.meta.height);
+        let s_px = s_insp.meta.width.saturating_mul(s_insp.meta.height);
+        let use_streaming =
+            p.streaming_mode.unwrap_or(false) || m_px > MAX_GSLC_PIXELS || s_px > MAX_GSLC_PIXELS;
+
         let d = |g: &GslcGridMeta| {
             g.compact_date()
                 .map_err(|e| err("NISAR_GSLC_INVALID_META", e.to_string()))
         };
         let ts = chrono::Utc::now().format("%Y%m%dT%H%M%S");
-        let slug = format!("nisar_gslc_{}_{}_{}_{}_{ts}", d(&m)?, d(&s)?, p.freq, p.pol);
+        let slug = format!(
+            "nisar_gslc_{}_{}_{}_{}_{ts}",
+            d(&m_insp.meta)?,
+            d(&s_insp.meta)?,
+            p.freq,
+            p.pol
+        );
         let out_dir = rt.out_dir(&slug)?;
-        let engine_req = NisarGslcIfgRequest {
-            master_meta_json: m_dir.join("meta.json"),
-            master_complex_bin: m_dir.join("complex_f32.bin"),
-            secondary_meta_json: s_dir.join("meta.json"),
-            secondary_complex_bin: s_dir.join("complex_f32.bin"),
-            output_dir: out_dir.clone(),
-            multilook_x: p.ml_x,
-            multilook_y: p.ml_y,
-            coherence_window: [5, 5],
-            goldstein: p.goldstein,
-            unwrap: p.unwrap,
-            export_mintpy_compat: export_mintpy,
-            overwrite: true,
-            target_window: None,
-        };
         let app_cb = app.clone();
         let cb = move |st: StageProgress| {
-            let pct = (0.30 + st.fraction.clamp(0.0, 1.0) * 0.70).clamp(0.0, 1.0);
+            let pct = (0.15 + st.fraction.clamp(0.0, 1.0) * 0.85).clamp(0.0, 1.0);
             emit_progress(&app_cb, &st.stage, pct, st.message);
         };
-        let res =
-            match engine_run_pair_cancellable(&engine_req, Some(&cb), Some(&rt.job.cancel_flag)) {
-                Ok(r) => r,
-                Err(e) => {
-                    if rt.is_cancelled() {
-                        remove_non_symlink_subdir(&out_dir);
-                        return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
-                    }
-                    return Err(map_engine_err(e));
-                }
+
+        let res = if use_streaming {
+            emit_progress(
+                &app,
+                "extract_h5",
+                0.10,
+                "Streaming chunk-aligned HDF5 strips...",
+            );
+            let m_win = [
+                m_insp.slice_row_start + ov.master_row_offset,
+                m_insp.slice_row_start + ov.master_row_offset + ov.height,
+                m_insp.slice_col_start + ov.master_col_offset,
+                m_insp.slice_col_start + ov.master_col_offset + ov.width,
+            ];
+            let s_win = [
+                s_insp.slice_row_start + ov.secondary_row_offset,
+                s_insp.slice_row_start + ov.secondary_row_offset + ov.height,
+                s_insp.slice_col_start + ov.secondary_col_offset,
+                s_insp.slice_col_start + ov.secondary_col_offset + ov.width,
+            ];
+            let mut m_stream =
+                ctx.spawn_strip_reader(&m_h5, Some(m_win), p.ml_y, Some(&rt.job.cancel_flag))?;
+            let mut s_stream =
+                ctx.spawn_strip_reader(&s_h5, Some(s_win), p.ml_y, Some(&rt.job.cancel_flag))?;
+            let backend = create_default_backend(p.tiled_unwrap.backend);
+            let params = NisarGslcStreamingParams {
+                output_dir: out_dir.clone(),
+                protected_inputs: vec![m_h5.clone(), s_h5.clone()],
+                multilook_x: p.ml_x,
+                multilook_y: p.ml_y,
+                coherence_window: [5, 5],
+                goldstein: p.goldstein,
+                tiled_unwrap: p.tiled_unwrap.clone(),
+                export_mintpy_compat: export_mintpy,
+                overwrite: true,
+                target_window: None,
+                tiff_options: StreamingTiffOptions::default(),
+                overlap_ratio_override: Some(ov.overlap_ratio),
             };
+            let run_res = engine_run_pair_streaming_with_readers(
+                &mut m_stream,
+                &mut s_stream,
+                &params,
+                backend.as_ref(),
+                Some(&cb),
+                Some(&rt.job.cancel_flag),
+            )
+            .map_err(map_engine_err)
+            .and_then(|r| {
+                m_stream.finish_stream()?;
+                s_stream.finish_stream()?;
+                Ok(r)
+            });
+            finalize_fresh_pair_run(&out_dir, rt.is_cancelled(), run_res)?
+        } else {
+            let (m_dir, s_dir) = (rt.scratch.0.join("master"), rt.scratch.0.join("secondary"));
+            emit_progress(&app, "extract_h5", 0.08, "Extracting master GSLC...");
+            let m = rt.extract(&ctx, &m_h5, &m_dir)?;
+            emit_progress(&app, "extract_h5", 0.20, "Extracting secondary GSLC...");
+            let s = rt.extract(&ctx, &s_h5, &s_dir)?;
+            emit_progress(&app, "validate_grid", 0.30, "Validating UTM grid...");
+            let _ = validate_gslc_grid_pair(&m, &s).map_err(|e| err(e.code.as_str(), e.message))?;
+            let engine_req = NisarGslcIfgRequest {
+                master_meta_json: m_dir.join("meta.json"),
+                master_complex_bin: m_dir.join("complex_f32.bin"),
+                secondary_meta_json: s_dir.join("meta.json"),
+                secondary_complex_bin: s_dir.join("complex_f32.bin"),
+                output_dir: out_dir.clone(),
+                multilook_x: p.ml_x,
+                multilook_y: p.ml_y,
+                coherence_window: [5, 5],
+                goldstein: p.goldstein,
+                unwrap: p.unwrap,
+                export_mintpy_compat: export_mintpy,
+                overwrite: true,
+                target_window: None,
+                streaming_mode: false,
+                tiled_unwrap: None,
+            };
+            let run_res =
+                engine_run_pair_cancellable(&engine_req, Some(&cb), Some(&rt.job.cancel_flag))
+                    .map_err(map_engine_err);
+            finalize_fresh_pair_run(&out_dir, rt.is_cancelled(), run_res)?
+        };
         if rt.is_cancelled() {
             remove_non_symlink_subdir(&out_dir);
             return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
@@ -1350,69 +2101,106 @@ pub async fn run_nisar_gslc_sbas(
             ));
         }
         let resume = request.resume_skip_valid.unwrap_or(true);
-        let sig = compute_sbas_signature(&h5s, &p, max_dt, k_nearest);
         let rt = JobRuntime::open(&proj, &data_dir, &common, "sbas")?;
         let ctx = rt.ctx(&p);
-        let mut epochs = Vec::with_capacity(h5s.len());
+        let mut inspected = Vec::with_capacity(h5s.len());
+        let mut any_exceeds_64m = false;
         for (i, h5) in h5s.iter().enumerate() {
-            let pct = (i as f64 / h5s.len() as f64) * 0.40;
+            let pct = (i as f64 / h5s.len() as f64) * 0.15;
             emit_progress(
                 &app,
-                "extract_h5",
+                "validate_grid",
                 pct,
-                format!("Epoch {}/{}...", i + 1, h5s.len()),
+                format!("Inspecting epoch {}/{}...", i + 1, h5s.len()),
             );
-            let ep = rt.scratch.0.join(format!("epoch_{i:03}"));
-            let _ = rt.extract(&ctx, h5, &ep)?;
-            epochs.push(NisarGslcEpochInput {
-                meta_json: ep.join("meta.json"),
-                complex_bin: ep.join("complex_f32.bin"),
-            });
+            let info = ctx.inspect_allow_large(h5, INSPECT_TIMEOUT, Some(&rt.job.cancel_flag))?;
+            if info.meta.width.saturating_mul(info.meta.height) > MAX_GSLC_PIXELS {
+                any_exceeds_64m = true;
+            }
+            let secs = parse_iso8601_epoch_secs(&info.meta.acq_time_utc)?;
+            inspected.push((h5.clone(), info, secs));
         }
+        let use_streaming = p.streaming_mode.unwrap_or(false) || any_exceeds_64m;
+        let sig = compute_sbas_signature(&h5s, &p, max_dt, k_nearest, use_streaming);
         let slug = format!("nisar_gslc_sbas_{}_{}", p.freq, p.pol);
         let out_dir = rt.out_dir(&slug)?;
         let effective_resume = prepare_sbas_output_dir(&out_dir, &sig, resume)?;
-        let engine_req = EngineSbasRequest {
-            epochs,
-            output_dir: out_dir.clone(),
-            max_temporal_baseline_days: max_dt,
-            k_nearest,
-            multilook_x: p.ml_x,
-            multilook_y: p.ml_y,
-            coherence_window: [5, 5],
-            goldstein: p.goldstein,
-            unwrap: p.unwrap,
-            export_mintpy_compat: true,
-            resume_skip_valid: effective_resume,
-            overwrite: !effective_resume,
-        };
-        let app_cb = app.clone();
-        let cb = move |st: StageProgress| {
-            let is_pair_step = matches!(st.stage.as_str(), "sbas_pair_done" | "sbas_resume_skip");
-            let stage = if is_pair_step {
-                "export_geotiff"
-            } else {
-                st.stage.as_str()
+
+        let rep = if use_streaming {
+            // Streaming SBAS: zero upfront N * 2.3 GB complex_f32.bin staging!
+            // Stream each required pair on demand directly from Zone-R HDF5 files.
+            run_streaming_h5_sbas(
+                &inspected,
+                &ctx,
+                &p,
+                max_dt,
+                k_nearest,
+                &out_dir,
+                &sig,
+                effective_resume,
+                &app,
+                Some(&rt.job.cancel_flag),
+            )?
+        } else {
+            let mut epochs = Vec::with_capacity(h5s.len());
+            for (i, h5) in h5s.iter().enumerate() {
+                let pct = 0.15 + (i as f64 / h5s.len() as f64) * 0.25;
+                emit_progress(
+                    &app,
+                    "extract_h5",
+                    pct,
+                    format!("Epoch {}/{}...", i + 1, h5s.len()),
+                );
+                let ep = rt.scratch.0.join(format!("epoch_{i:03}"));
+                let _ = rt.extract(&ctx, h5, &ep)?;
+                epochs.push(NisarGslcEpochInput {
+                    meta_json: ep.join("meta.json"),
+                    complex_bin: ep.join("complex_f32.bin"),
+                });
+            }
+            let engine_req = EngineSbasRequest {
+                epochs,
+                output_dir: out_dir.clone(),
+                max_temporal_baseline_days: max_dt,
+                k_nearest,
+                multilook_x: p.ml_x,
+                multilook_y: p.ml_y,
+                coherence_window: [5, 5],
+                goldstein: p.goldstein,
+                unwrap: p.unwrap,
+                export_mintpy_compat: true,
+                resume_skip_valid: effective_resume,
+                overwrite: !effective_resume,
+                streaming_mode: false,
+                tiled_unwrap: None,
             };
-            let pct = (0.40 + st.fraction.clamp(0.0, 1.0) * 0.60).clamp(0.0, 1.0);
-            let (pair_stem, completed_pairs, total_pairs) = if is_pair_step {
-                parse_sbas_progress_message(&st.message)
-            } else {
-                (None, None, None)
+            let app_cb = app.clone();
+            let cb = move |st: StageProgress| {
+                let is_pair_step =
+                    matches!(st.stage.as_str(), "sbas_pair_done" | "sbas_resume_skip");
+                let stage = if is_pair_step {
+                    "export_geotiff"
+                } else {
+                    st.stage.as_str()
+                };
+                let pct = (0.40 + st.fraction.clamp(0.0, 1.0) * 0.60).clamp(0.0, 1.0);
+                let (pair_stem, completed_pairs, total_pairs) = if is_pair_step {
+                    parse_sbas_progress_message(&st.message)
+                } else {
+                    (None, None, None)
+                };
+                emit_evt(
+                    &app_cb,
+                    NisarGslcProgressEvent {
+                        stage: stage.to_owned(),
+                        progress: Some(pct),
+                        message: Some(st.message),
+                        pair_stem,
+                        completed_pairs,
+                        total_pairs,
+                    },
+                );
             };
-            emit_evt(
-                &app_cb,
-                NisarGslcProgressEvent {
-                    stage: stage.to_owned(),
-                    progress: Some(pct),
-                    message: Some(st.message),
-                    pair_stem,
-                    completed_pairs,
-                    total_pairs,
-                },
-            );
-        };
-        let rep =
             match engine_run_sbas_cancellable(&engine_req, Some(&cb), Some(&rt.job.cancel_flag)) {
                 Ok(r) => r,
                 Err(e) => {
@@ -1421,7 +2209,8 @@ pub async fn run_nisar_gslc_sbas(
                     }
                     return Err(map_engine_err(e));
                 }
-            };
+            }
+        };
         if rt.is_cancelled() {
             return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
         }
@@ -1467,6 +2256,195 @@ pub async fn run_nisar_gslc_sbas(
         })
     })
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_streaming_h5_sbas(
+    raw_epochs: &[(PathBuf, InspectedGslc, i64)],
+    ctx: &ExtractorCtx<'_>,
+    p: &ValidatedRunParams,
+    max_dt: f64,
+    k_nearest: usize,
+    out_dir: &Path,
+    sbas_sig: &str,
+    resume_skip_valid: bool,
+    app: &tauri::AppHandle,
+    cancel: Option<&AtomicBool>,
+) -> Result<NisarGslcSbasReport, ShellError> {
+    let t0 = Instant::now();
+    let mut epochs: Vec<(PathBuf, InspectedGslc, i64)> = raw_epochs.to_vec();
+    epochs.sort_by_key(|e| e.2);
+    for ep in epochs.iter().skip(1) {
+        validate_gslc_grid_pair_streaming(&epochs[0].1.meta, &ep.1.meta)
+            .map_err(|e| err(e.code.as_str(), e.message))?;
+    }
+    // Compute congruent global multi-epoch intersection enforcing >=20% min overlap ratio.
+    let meta_refs: Vec<&GslcGridMeta> = epochs.iter().map(|e| &e.1.meta).collect();
+    let global_ov = compute_streaming_sbas_global_overlap(&meta_refs, p.ml_x, p.ml_y)?;
+    let (dx, dy, gw, gh) = (
+        global_ov.dx,
+        global_ov.dy_abs,
+        global_ov.width,
+        global_ov.height,
+    );
+
+    let mut pairs = Vec::new();
+    let mut seen_stems = HashSet::new();
+    for i in 0..epochs.len() {
+        let mut conn = 0usize;
+        for j in (i + 1)..epochs.len() {
+            let dt = (epochs[j].2 - epochs[i].2) as f64 / 86_400.0;
+            if conn < k_nearest && dt > 0.0 && dt <= max_dt {
+                validate_gslc_grid_pair_streaming(&epochs[i].1.meta, &epochs[j].1.meta)
+                    .map_err(|e| err(e.code.as_str(), e.message))?;
+                let mt = epochs[i]
+                    .1
+                    .meta
+                    .compact_timestamp()
+                    .map_err(map_engine_err)?;
+                let st = epochs[j]
+                    .1
+                    .meta
+                    .compact_timestamp()
+                    .map_err(map_engine_err)?;
+                let d_days = dt.abs().round().clamp(0.0, 999.0) as u32;
+                let pair_stem = format!("NISAR_{mt}_{st}_{}_{}P{d_days:03}", p.freq, p.pol);
+                if !seen_stems.insert(pair_stem.clone()) {
+                    return Err(err(
+                        "NISAR_GSLC_INVALID_INPUT",
+                        format!("Duplicate SBAS pair_stem '{pair_stem}'."),
+                    ));
+                }
+                pairs.push((i, j, dt, pair_stem));
+                conn += 1;
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return Err(err("NISAR_GSLC_INVALID_INPUT", "No SBAS pairs formed."));
+    }
+
+    fs::create_dir_all(out_dir).map_err(io_err)?;
+    let mp_root = out_dir.join("mintpy_ready");
+    fs::create_dir_all(&mp_root).map_err(io_err)?;
+    let backend = create_default_backend(p.tiled_unwrap.backend);
+
+    let mut summaries = Vec::with_capacity(pairs.len());
+    let mut completed_pairs = 0usize;
+    let mut resumed_pairs = 0usize;
+    let mut warnings = Vec::new();
+    let total_pairs = pairs.len();
+
+    for (idx, (mi, si, dt, pair_stem)) in pairs.into_iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(err("NISAR_GSLC_CANCELLED", "Cancelled."));
+        }
+        let pdir = out_dir.join(&pair_stem);
+        let done_p = pdir.join(NISAR_GSLC_PAIR_DONE_FILENAME);
+        let marker = format!("{pair_stem}|{sbas_sig}");
+        let cached_qc = if resume_skip_valid {
+            verify_completed_sbas_pair(&pdir, &mp_root, &pair_stem, &marker, true)
+        } else {
+            None
+        };
+
+        let (qc, was_resumed) = if let Some(qc) = cached_qc {
+            resumed_pairs += 1;
+            (qc, true)
+        } else {
+            let (m_h5, m_insp, _) = &epochs[mi];
+            let (s_h5, s_insp, _) = &epochs[si];
+            let m_c0 = ((global_ov.origin_x - m_insp.meta.origin_x) / dx).round() as usize;
+            let m_r0 = ((m_insp.meta.origin_y - global_ov.origin_y) / dy).round() as usize;
+            let s_c0 = ((global_ov.origin_x - s_insp.meta.origin_x) / dx).round() as usize;
+            let s_r0 = ((s_insp.meta.origin_y - global_ov.origin_y) / dy).round() as usize;
+            let m_win = [
+                m_insp.slice_row_start + m_r0,
+                m_insp.slice_row_start + m_r0 + gh,
+                m_insp.slice_col_start + m_c0,
+                m_insp.slice_col_start + m_c0 + gw,
+            ];
+            let s_win = [
+                s_insp.slice_row_start + s_r0,
+                s_insp.slice_row_start + s_r0 + gh,
+                s_insp.slice_col_start + s_c0,
+                s_insp.slice_col_start + s_c0 + gw,
+            ];
+            let mut m_stream = ctx.spawn_strip_reader(m_h5, Some(m_win), p.ml_y, cancel)?;
+            let mut s_stream = ctx.spawn_strip_reader(s_h5, Some(s_win), p.ml_y, cancel)?;
+            let params = NisarGslcStreamingParams {
+                output_dir: pdir.clone(),
+                protected_inputs: vec![m_h5.clone(), s_h5.clone()],
+                multilook_x: p.ml_x,
+                multilook_y: p.ml_y,
+                coherence_window: [5, 5],
+                goldstein: p.goldstein,
+                tiled_unwrap: p.tiled_unwrap.clone(),
+                export_mintpy_compat: true,
+                overwrite: true,
+                target_window: None,
+                tiff_options: StreamingTiffOptions::default(),
+                overlap_ratio_override: Some(global_ov.overlap_ratio),
+            };
+            let res = engine_run_pair_streaming_with_readers(
+                &mut m_stream,
+                &mut s_stream,
+                &params,
+                backend.as_ref(),
+                None,
+                cancel,
+            )
+            .map_err(map_engine_err)?;
+            m_stream.finish_stream()?;
+            s_stream.finish_stream()?;
+            if let Some(ref mp) = res.mintpy_pair_dir {
+                let dst = mp_root.join(&pair_stem);
+                stage_mintpy_pair_atomic(mp, &dst).map_err(map_engine_err)?;
+            }
+            write_atomic_file_synced(&done_p, marker.as_bytes()).map_err(map_engine_err)?;
+            completed_pairs += 1;
+            warnings.extend(res.qc_report.warnings.clone());
+            (res.qc_report, false)
+        };
+
+        let pct = (0.15 + ((idx + 1) as f64 / total_pairs.max(1) as f64) * 0.85).clamp(0.0, 1.0);
+        emit_evt(
+            app,
+            NisarGslcProgressEvent {
+                stage: "export_geotiff".into(),
+                progress: Some(pct),
+                message: Some(format!("{pair_stem}|{}|{total_pairs}", idx + 1)),
+                pair_stem: Some(pair_stem.clone()),
+                completed_pairs: Some(idx + 1),
+                total_pairs: Some(total_pairs),
+            },
+        );
+        summaries.push(NisarGslcSbasPairSummary {
+            pair_stem,
+            temporal_baseline_days: dt,
+            resumed: was_resumed,
+            mean_coherence: qc.mean_coherence,
+            unwrapped_valid_ratio: qc.unwrap_qc.unwrapped_valid_ratio,
+            pair_dir: pdir.display().to_string(),
+        });
+    }
+
+    let report = NisarGslcSbasReport {
+        schema_version: NISAR_GSLC_STREAM_SCHEMA_VERSION,
+        output_dir: out_dir.display().to_string(),
+        mintpy_ready_dir: mp_root.display().to_string(),
+        epoch_count: epochs.len(),
+        pair_count: total_pairs,
+        completed_pairs,
+        resumed_pairs,
+        pairs: summaries,
+        warnings,
+        total_elapsed_ms: t0.elapsed().as_millis() as u64,
+    };
+    let jb = serde_json::to_vec_pretty(&report).map_err(io_err)?;
+    write_atomic_file_synced(&out_dir.join(NISAR_GSLC_SBAS_QC_FILENAME), &jb)
+        .map_err(map_engine_err)?;
+    Ok(report)
 }
 
 #[tauri::command]
@@ -1763,6 +2741,8 @@ mod tests {
             export_mintpy_compat: true,
             overwrite: true,
             target_window: None,
+            streaming_mode: false,
+            tiled_unwrap: None,
         };
         // Cooperative cancellation before pair starts must abort cleanly.
         let cancel_now = AtomicBool::new(true);
@@ -1952,6 +2932,359 @@ mod tests {
         assert!(
             out_user_notes.is_dir(),
             "user subdir in out_dir must survive"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn streaming_request_wire_options_and_v2_qc_report_serialization() {
+        let pair: NisarGslcPairRequest = serde_json::from_str(
+            r#"{"master_h5":"/tmp/m.h5","secondary_h5":"/tmp/s.h5","frequency":"A","polarization":"HH","streaming_mode":true,"tile_size":1024,"tile_overlap":128,"ram_budget_mb":2048,"unwrapper_backend":"rust_mcf_tile"}"#,
+        )
+        .expect("pair streaming");
+        let common = pair.common_opts();
+        let proc_opts = pair.proc_opts();
+        let validated = validate_run_params(&common, &proc_opts).expect("validate streaming");
+        assert_eq!(validated.streaming_mode, Some(true));
+        assert_eq!(validated.tiled_unwrap.tile_size, 1024);
+        assert_eq!(validated.tiled_unwrap.tile_overlap, 128);
+        assert_eq!(validated.tiled_unwrap.ram_budget_mb, 2048);
+
+        // Invalid tile_overlap (2*overlap >= tile_size) must fail closed.
+        let bad_pair: NisarGslcPairRequest = serde_json::from_str(
+            r#"{"master_h5":"/tmp/m.h5","secondary_h5":"/tmp/s.h5","frequency":"A","polarization":"HH","streaming_mode":true,"tile_size":512,"tile_overlap":256}"#,
+        )
+        .expect("bad pair");
+        assert!(validate_run_params(&bad_pair.common_opts(), &bad_pair.proc_opts()).is_err());
+
+        // End-to-end streaming pair with tiled unwrap populates v2 QC fields on wire response.
+        let base = temp_test_dir("synth_stream_pair");
+        let canon = fs::canonicalize(&base).expect("canon");
+        let (w, h) = (128usize, 128usize);
+        let stage = |name: &str, acq: &str, slope: f64| -> (PathBuf, PathBuf) {
+            let meta = format!(
+                r#"{{"epsg":32645,"origin_x":500000,"origin_y":3400000,"dx":20,"dy":-20,"width":{w},"height":{h},"wavelength_m":{NISAR_L_BAND_DEFAULT_WAVELENGTH_M},"pass_direction":"ASCENDING","track":128,"frame":42,"frequency":"A","polarization":"HH","acq_time_utc":"{acq}","incidence_deg":38,"heading_deg":-12}}"#
+            );
+            let (mp, bp) = (
+                canon.join(format!("{name}.json")),
+                canon.join(format!("{name}.bin")),
+            );
+            fs::write(&mp, meta).expect("write");
+            let mut raw = Vec::with_capacity(w * h * 8);
+            for r in 0..h {
+                for c in 0..w {
+                    let phi = slope * (r + c) as f64;
+                    raw.extend_from_slice(&(phi.cos() as f32).to_le_bytes());
+                    raw.extend_from_slice(&(phi.sin() as f32).to_le_bytes());
+                }
+            }
+            fs::write(&bp, raw).expect("write bin");
+            (mp, bp)
+        };
+        let (m_meta, m_bin) = stage("master", "2026-01-12T01:00:00Z", 0.0);
+        let (s_meta, s_bin) = stage("secondary", "2026-01-24T01:00:00Z", -0.08);
+        let mut tiled = TiledUnwrapConfig::for_small_grid_test(64, 16);
+        tiled.unwrap.min_component_pixels = 32;
+        let req = NisarGslcIfgRequest {
+            master_meta_json: m_meta,
+            master_complex_bin: m_bin,
+            secondary_meta_json: s_meta,
+            secondary_complex_bin: s_bin,
+            output_dir: canon.join("out_stream_pair"),
+            multilook_x: 1,
+            multilook_y: 1,
+            coherence_window: [5, 5],
+            goldstein: GoldsteinConfig {
+                enabled: true,
+                patch_size: 32,
+                overlap: 16,
+                ..Default::default()
+            },
+            unwrap: tiled.unwrap,
+            export_mintpy_compat: true,
+            overwrite: true,
+            target_window: None,
+            streaming_mode: true,
+            tiled_unwrap: Some(tiled),
+        };
+        let res = engine_run_pair_cancellable(&req, None, None).expect("streaming pair");
+        let resp = build_pair_response(res, &canon);
+        let wire = serde_json::to_value(&resp).expect("ser");
+        assert_eq!(wire["qc_report"]["schema_version"], 2);
+        assert_eq!(wire["qc_report"]["streaming_mode"], true);
+        assert_eq!(wire["qc_report"]["tile_grid"], serde_json::json!([2, 2]));
+        assert_eq!(wire["qc_report"]["seam_closure_residuals"], 0);
+        assert!(
+            wire["qc_report"]["seam_closure_loops_checked"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+        assert!(resp
+            .map_overlay_los_3857_data_url
+            .as_deref()
+            .is_some_and(|s| s.starts_with("data:image/png;base64,")));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f03_strip_child_drains_large_stderr_without_sigpipe_and_unblocks_on_cancel() {
+        let py = if Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+
+        // 1. Mid-stream >80 KiB stderr spam between valid EOGSLC01 strips must NOT SIGPIPE or deadlock.
+        let spam_script = r#"
+import json, struct, sys
+meta = json.dumps({
+    "epsg": 32645, "origin_x": 500000.0, "origin_y": 3400000.0, "dx": 20.0, "dy": -20.0,
+    "width": 4, "height": 4, "wavelength_m": 0.2384035, "pass_direction": "ASCENDING",
+    "track": 1, "frame": 1, "frequency": "A", "polarization": "HH",
+    "acq_time_utc": "2026-01-12T00:00:00Z"
+}).encode("utf-8")
+out = sys.stdout.buffer
+out.write(b"EOGSLC01")
+out.write(struct.pack("<BI", 1, len(meta)))
+out.write(meta)
+out.flush()
+# Write 96 KiB (> 64 KiB OS pipe buffer) to stderr mid-stream.
+for i in range(1536):
+    sys.stderr.write(f"UserWarning: hdf5 strip warning line {i:04d} padding_padding_123456\n")
+sys.stderr.flush()
+payload = struct.pack("<ff", 1.5, -0.5) * 16
+out.write(struct.pack("<BIIII", 2, 0, 4, 4, len(payload)))
+out.write(payload)
+out.write(struct.pack("<BIQ", 3, 4, len(payload)))
+out.flush()
+"#;
+        let reg = StreamChildRegistry::default();
+        let cancel = AtomicBool::new(false);
+        let mut cmd = Command::new(py);
+        cmd.args(["-c", spam_script]);
+        let mut reader =
+            Hdf5StripChildReader::spawn_from_command(&mut cmd, Some(&reg), Some(&cancel))
+                .expect("spawn spam strip child");
+        let mut px = Vec::new();
+        reader.read_window(0, 4, 0, 4, &mut px).expect("read strip");
+        reader.finish_stream().expect("finish without SIGPIPE");
+        assert_eq!(px.len(), 16);
+        assert_eq!(px[0], Complex32::new(1.5, -0.5));
+
+        // 2. Stalled child blocked after META_JSON must be killed immediately by cancel_job_by_key.
+        let stall_script = r#"
+import json, struct, sys, time
+meta = json.dumps({
+    "epsg": 32645, "origin_x": 500000.0, "origin_y": 3400000.0, "dx": 20.0, "dy": -20.0,
+    "width": 4, "height": 4, "wavelength_m": 0.2384035, "pass_direction": "ASCENDING",
+    "track": 1, "frame": 1, "frequency": "A", "polarization": "HH",
+    "acq_time_utc": "2026-01-12T00:00:00Z"
+}).encode("utf-8")
+out = sys.stdout.buffer
+out.write(b"EOGSLC01")
+out.write(struct.pack("<BI", 1, len(meta)))
+out.write(meta)
+out.flush()
+time.sleep(60)
+"#;
+        let key = format!("test_f03_cancel_{}", std::process::id());
+        let (job, _guard) = try_claim_job(&key).expect("claim job");
+        let mut stall_cmd = Command::new(py);
+        stall_cmd.args(["-c", stall_script]);
+        let mut stall_reader = Hdf5StripChildReader::spawn_from_command(
+            &mut stall_cmd,
+            Some(&job.stream_registry),
+            Some(&job.cancel_flag),
+        )
+        .expect("spawn stalled strip child");
+
+        let key_bg = key.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(cancel_job_by_key(&key_bg));
+        });
+        let started = Instant::now();
+        let mut out_px = Vec::new();
+        let read_res = stall_reader.read_window(0, 4, 0, 4, &mut out_px);
+        canceller.join().expect("join canceller");
+        assert!(read_res.is_err(), "cancelled stream read must error out");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancel took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn f04_streaming_sbas_global_overlap_gate_and_corrupt_mintpy_resume_rejection() {
+        let mk_meta = |ox: f64, oy: f64, w: usize, h: usize| -> GslcGridMeta {
+            serde_json::from_str(&format!(
+                r#"{{"epsg":32645,"origin_x":{ox},"origin_y":{oy},"dx":20,"dy":-20,"width":{w},"height":{h},"pass_direction":"ASCENDING","track":128,"frame":42,"frequency":"A","polarization":"HH","acq_time_utc":"2026-01-12T00:00:00Z"}}"#
+            ))
+            .expect("meta")
+        };
+
+        // 1. 3-epoch global overlap sliver (< 20%) MUST fail closed with NISAR_GSLC_LOW_OVERLAP.
+        let m0 = mk_meta(500_000.0, 3_400_000.0, 100, 100);
+        let m1 = mk_meta(501_200.0, 3_400_000.0, 100, 100); // shifted +60 cols -> 40% pairwise
+        let m2 = mk_meta(501_200.0, 3_398_400.0, 100, 100); // shifted +60 cols, +80 rows -> 40x20 = 8% global!
+        let err = compute_streaming_sbas_global_overlap(&[&m0, &m1, &m2], 2, 2)
+            .expect_err("8% global overlap must fail closed");
+        assert_eq!(err.code, "NISAR_GSLC_LOW_OVERLAP");
+
+        // 2. Legitimate 35% overlap succeeds with real `overlap_ratio = 0.35` (NOT 1.0!).
+        let m_ok = mk_meta(501_000.0, 3_399_400.0, 100, 100); // shifted +50 cols, +30 rows -> 50x70 = 35%
+        let ov_ok = compute_streaming_sbas_global_overlap(&[&m0, &m_ok], 2, 2).expect("35% ok");
+        assert!((ov_ok.overlap_ratio - 0.35).abs() < 1e-9);
+
+        // 3. Shared `verify_completed_sbas_pair` rejects truncated/corrupted mintpy_ready artifacts!
+        let base = temp_test_dir("f04_resume_verify");
+        let canon = fs::canonicalize(&base).expect("canon");
+        let (w, h) = (64usize, 64usize);
+        let stage = |name: &str, acq: &str, slope: f64| -> (PathBuf, PathBuf) {
+            let meta = format!(
+                r#"{{"epsg":32645,"origin_x":500000,"origin_y":3400000,"dx":20,"dy":-20,"width":{w},"height":{h},"wavelength_m":{NISAR_L_BAND_DEFAULT_WAVELENGTH_M},"pass_direction":"ASCENDING","track":128,"frame":42,"frequency":"A","polarization":"HH","acq_time_utc":"{acq}","incidence_deg":38,"heading_deg":-12}}"#
+            );
+            let (mp, bp) = (
+                canon.join(format!("{name}.json")),
+                canon.join(format!("{name}.bin")),
+            );
+            fs::write(&mp, meta).expect("write");
+            let mut raw = Vec::with_capacity(w * h * 8);
+            for r in 0..h {
+                for c in 0..w {
+                    let phi = slope * (r + c) as f64;
+                    raw.extend_from_slice(&(phi.cos() as f32).to_le_bytes());
+                    raw.extend_from_slice(&(phi.sin() as f32).to_le_bytes());
+                }
+            }
+            fs::write(&bp, raw).expect("write bin");
+            (mp, bp)
+        };
+        let (m_meta, m_bin) = stage("m", "2026-01-12T01:00:00Z", 0.0);
+        let (s_meta, s_bin) = stage("s", "2026-01-24T01:00:00Z", -0.04);
+        let sbas_root = canon.join("sbas_out");
+        let mp_root = sbas_root.join("mintpy_ready");
+        fs::create_dir_all(&mp_root).expect("mk mp_root");
+        let pair_stem = "NISAR_20260112T010000_20260124T010000_A_HHP012";
+        let pdir = sbas_root.join(pair_stem);
+        let req = NisarGslcIfgRequest {
+            master_meta_json: m_meta,
+            master_complex_bin: m_bin,
+            secondary_meta_json: s_meta,
+            secondary_complex_bin: s_bin,
+            output_dir: pdir.clone(),
+            multilook_x: 1,
+            multilook_y: 1,
+            coherence_window: [3, 3],
+            goldstein: GoldsteinConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            unwrap: UnwrapConfig {
+                method: UnwrapMethod::Mcf,
+                coherence_threshold: 0.25,
+                min_component_pixels: 16,
+                ..Default::default()
+            },
+            export_mintpy_compat: true,
+            overwrite: true,
+            target_window: None,
+            streaming_mode: false,
+            tiled_unwrap: None,
+        };
+        let res = engine_run_pair_cancellable(&req, None, None).expect("run pair");
+        let mp_dst = mp_root.join(pair_stem);
+        stage_mintpy_pair_atomic(res.mintpy_pair_dir.as_deref().expect("mp"), &mp_dst)
+            .expect("atomic stage mp");
+        let marker = format!("{pair_stem}|sig123");
+        write_atomic_file_synced(&pdir.join(NISAR_GSLC_PAIR_DONE_FILENAME), marker.as_bytes())
+            .expect("write done");
+
+        // Intact pair passes SHA-256 verification.
+        assert!(verify_completed_sbas_pair(&pdir, &mp_root, pair_stem, &marker, true).is_some());
+
+        // Truncating a mintpy_ready *_clip.tif MUST reject resume (return None)!
+        let unw_clip = mp_dst.join(format!("{pair_stem}_unw_phase_clip.tif"));
+        fs::write(&unw_clip, b"truncated").expect("corrupt");
+        assert!(
+            verify_completed_sbas_pair(&pdir, &mp_root, pair_stem, &marker, true).is_none(),
+            "corrupted mintpy_ready artifact must fail resume verification"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f07_non_cancel_single_pair_error_cleans_up_fresh_timestamped_out_dir() {
+        let base = temp_test_dir("f07_cleanup");
+        let out_dir = base.join("nisar_gslc_20260112_20260124_A_HH_20261230T120000");
+        let ckpt_dir = out_dir.join(".tile_checkpoints");
+        fs::create_dir_all(&ckpt_dir).expect("mk ckpt");
+        fs::write(ckpt_dir.join("tile_r000_c000.done.json"), b"{}").expect("w");
+
+        // Non-cancel backend error MUST still remove the newly created timestamped out_dir!
+        let res: Result<(), ShellError> = finalize_fresh_pair_run(
+            &out_dir,
+            false,
+            Err(err(
+                "NISAR_GSLC_BACKEND_UNAVAILABLE",
+                "snaphu_tile unavailable",
+            )),
+        );
+        let e = res.expect_err("must preserve backend error");
+        assert_eq!(e.code, "NISAR_GSLC_BACKEND_UNAVAILABLE");
+        assert!(
+            !out_dir.exists(),
+            "orphaned timestamped out_dir with .tile_checkpoints must be removed on non-cancel error"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sbas_signature_tracks_effective_streaming_and_full_tiled_unwrap_config() {
+        let base = temp_test_dir("sbas_sig_tiled");
+        let h5_a = base.join("a.h5");
+        let h5_b = base.join("b.h5");
+        fs::write(&h5_a, b"h5a").expect("w a");
+        fs::write(&h5_b, b"h5b").expect("w b");
+        let h5s = [h5_a, h5_b];
+
+        let mut p = ValidatedRunParams {
+            freq: "A",
+            pol: "HH",
+            aoi_bbox: None,
+            ml_x: 2,
+            ml_y: 2,
+            goldstein: GoldsteinConfig::default(),
+            unwrap: UnwrapConfig::default(),
+            streaming_mode: None,
+            tiled_unwrap: TiledUnwrapConfig::default(),
+        };
+        let sig_mono = compute_sbas_signature(&h5s, &p, 36.0, 3, false);
+        let sig_stream = compute_sbas_signature(&h5s, &p, 36.0, 3, true);
+        assert_ne!(
+            sig_mono, sig_stream,
+            "effective_streaming flip must change SBAS signature"
+        );
+
+        p.tiled_unwrap.seam_coherence_min = 0.55;
+        let sig_seam = compute_sbas_signature(&h5s, &p, 36.0, 3, true);
+        assert_ne!(
+            sig_stream, sig_seam,
+            "seam_coherence_min change must change SBAS signature"
+        );
+
+        p.tiled_unwrap.seam_coherence_min = TiledUnwrapConfig::default().seam_coherence_min;
+        p.tiled_unwrap.tile_size = 1024;
+        let sig_tile = compute_sbas_signature(&h5s, &p, 36.0, 3, true);
+        assert_ne!(
+            sig_stream, sig_tile,
+            "tile_size change must change SBAS signature"
         );
 
         let _ = fs::remove_dir_all(&base);

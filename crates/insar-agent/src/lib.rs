@@ -38,12 +38,17 @@ pub mod remote_job_ledger;
 pub mod remote_transport;
 pub mod run;
 pub mod script_artifact;
+pub mod semver_gate;
 pub mod session;
+pub mod skill_catalog;
+pub mod skill_pack;
 pub mod slurm_controller;
 pub mod steer;
 pub mod subagent_verify;
 pub mod turn_guard;
 pub mod web;
+pub mod wsl2_target;
+pub mod wsl2_transport;
 
 pub use insar_store::{
     read_workspace_manifest, sha256_hex_of_str, write_workspace_manifest_atomic, AgentApprovalRow,

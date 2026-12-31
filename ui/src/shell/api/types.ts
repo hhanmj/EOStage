@@ -514,6 +514,9 @@ export interface ApplicationTask {
   items_unit?: "scenes" | "files";
   completed_items_count?: number;
   failed_items_count?: number;
+  paused_items_count?: number;
+  skipped_items_count?: number;
+  cancelled_items_count?: number;
   scene_ids?: string[];
   /**
    * 分景级任务进度详情（可选），后端未下发时前端退回至 scene_ids。
