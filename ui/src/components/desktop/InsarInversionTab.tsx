@@ -617,7 +617,10 @@ export function InsarInversionTab({
   const activeBatchNameRef = useRef<string | null>(selectedBatchName);
   activeBatchNameRef.current = selectedBatchName;
   const activeStackIdRef = useRef<string>("");
-  const prevBatchKeyRef = useRef<string | null>(null);
+  const prevSelectedBatchRef = useRef<string | null>(null);
+  const prevDeploymentRef = useRef<string | null>(null);
+  const workbenchBoundRef = useRef<boolean>(false);
+  const prepareOpRef = useRef<number>(0);
   const normalizeWsPath = (s: string | null | undefined): string =>
     (s ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
   const setOverviewData = useCallback(
@@ -763,6 +766,7 @@ export function InsarInversionTab({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      prepareOpRef.current += 1;
       unsubPipelineRef.current?.();
       unsubPipelineRef.current = null;
       if (fallbackPollTimerRef.current) {
@@ -844,12 +848,31 @@ export function InsarInversionTab({
   }, [hasLoadedManifestOnce, loadingManifest, manifestStacks, onSelectBatchName, selectedBatchName]);
 
   useEffect(() => {
+    const prevBatch = prevSelectedBatchRef.current;
+    const prevDep = prevDeploymentRef.current;
+    prevSelectedBatchRef.current = selectedBatchName;
+    prevDeploymentRef.current = deployment;
+    const deploymentChanged = prevDep !== null && prevDep !== deployment;
+    // Initial Classic auto-select (null -> A) after manifest loading must NOT wipe
+    // an active or hydrating Workbench workspace.
+    const isClassicNullToStack =
+      !deploymentChanged &&
+      prevBatch === null &&
+      selectedBatchName !== null &&
+      (workbenchBoundRef.current ||
+        activeWorkspaceRef.current !== "" ||
+        overviewMetaRef.current?.batchName === null);
+    if (isClassicNullToStack) {
+      return;
+    }
     setWorkspaceDir("");
-    const batchKey = `${deployment}|${selectedBatchName ?? ""}`;
-    const batchChanged = prevBatchKeyRef.current !== null && prevBatchKeyRef.current !== batchKey;
+    const batchChanged =
+      deploymentChanged || (prevBatch !== null && prevBatch !== selectedBatchName);
     if (batchChanged) {
+      workbenchBoundRef.current = false;
       hydrateGenRef.current += 1;
       pipelineRunOpRef.current += 1;
+      prepareOpRef.current += 1;
       activePipelineRunRef.current = null;
       unsubPipelineRef.current?.();
       unsubPipelineRef.current = null;
@@ -858,8 +881,8 @@ export function InsarInversionTab({
         fallbackPollTimerRef.current = null;
       }
       setRunningPipeline(false);
+      setPreparingWorkspace(false);
     }
-    prevBatchKeyRef.current = batchKey;
     activeWorkspaceRef.current = "";
     setActivePipelineWs("");
     setPipelineStatus(null);
@@ -930,13 +953,14 @@ export function InsarInversionTab({
     : activeStack;
   const effectiveStackOwnsCurrentWs = Boolean(
     effectiveStack &&
-      (!activeWsNorm ||
-        normalizeWsPath(effectiveStack.workspace_dir) === activeWsNorm ||
-        Boolean(
-          workspaceResult &&
-            workspaceResult.stack_id === effectiveStack.stack_id &&
-            normalizeWsPath(workspaceResult.workspace_dir) === activeWsNorm,
-        )),
+      (!activeWsNorm
+        ? !workspaceResult || workspaceResult.stack_id === effectiveStack.stack_id
+        : normalizeWsPath(effectiveStack.workspace_dir) === activeWsNorm ||
+          Boolean(
+            workspaceResult &&
+              workspaceResult.stack_id === effectiveStack.stack_id &&
+              normalizeWsPath(workspaceResult.workspace_dir) === activeWsNorm,
+          )),
   );
   const overviewData =
     overviewMeta &&
@@ -1142,7 +1166,7 @@ export function InsarInversionTab({
         (hasMintpy ? t("panels.hyp3.inversionEnvReady") : t("panels.hyp3.inversionEnvMissing")),
       probing: probingEnv,
       stackCount: hasLoadedManifestOnce ? manifestStacks.length : null,
-      activeStackName: activeStack?.name ?? null,
+      activeStackName: effectiveStack?.name ?? null,
       pipelineState: effectiveState === "idle" ? null : effectiveState,
       hasResults: Boolean(overviewData && activePipelineWs),
       resultMeta: resultMetaText,
@@ -1438,11 +1462,22 @@ export function InsarInversionTab({
   const handlePrepareWorkspace = async (explicitStack?: IfgStackSummary | null) => {
     const targetStack = explicitStack ?? activeStack;
     if (!targetStack) return;
+    const opId = ++prepareOpRef.current;
+    const prepareGen = hydrateGenRef.current;
+    const prepareBatch = selectedBatchName;
+    const prepareActiveStackId = activeStackIdRef.current;
+    const isPrepareCurrent = () =>
+      mountedRef.current &&
+      hydrateGenRef.current === prepareGen &&
+      prepareOpRef.current === opId &&
+      activeBatchNameRef.current === prepareBatch &&
+      activeStackIdRef.current === prepareActiveStackId;
     setPreparingWorkspace(true);
     setWorkspaceError(null);
     setWorkspaceErrorCode(null);
     try {
       const res = await prepareActiveStackWorkspace(targetStack);
+      if (!isPrepareCurrent()) return;
       setWorkspaceResult(res);
       setPipelinePrepDone(true);
       onStackOrWorkspaceBound?.({
@@ -1457,10 +1492,13 @@ export function InsarInversionTab({
         }),
       });
     } catch (err) {
+      if (!isPrepareCurrent()) return;
       setWorkspaceErrorCode(extractInsarErrorCode(err));
       setWorkspaceError(extractHyp3ErrorMessage(err));
     } finally {
-      setPreparingWorkspace(false);
+      if (mountedRef.current && prepareOpRef.current === opId) {
+        setPreparingWorkspace(false);
+      }
     }
   };
 
@@ -1742,6 +1780,9 @@ export function InsarInversionTab({
       return;
     }
 
+    if (invokedFromWorkbench) {
+      workbenchBoundRef.current = true;
+    }
     const pipelineOpId = ++pipelineRunOpRef.current;
     setRunningPipeline(true);
     setPipelineError(null);
@@ -2467,12 +2508,15 @@ export function InsarInversionTab({
           return;
         }
         activePipelineRunRef.current = null;
+        workbenchBoundRef.current = trimmed.length > 0;
         const gen = ++hydrateGenRef.current;
         const dGen = ++velocityDisplayGenRef.current;
         applyingCorrectionsOpRef.current += 1;
         pipelineRunOpRef.current += 1;
+        prepareOpRef.current += 1;
         weatherOpRef.current += 1;
         era5StageOpRef.current += 1;
+        setPreparingWorkspace(false);
         stagedLoadGenRef.current += 1;
         gacosCrosscheckOpRef.current += 1;
         exportOpRef.current += 1;
@@ -2682,6 +2726,7 @@ export function InsarInversionTab({
         if (!trimmed) return;
         // [R4-1 / R5-1] Bump hydrateGenRef and guard every await + final push so
         // switching projects/workspaces or unmounting mid-flight cancels stale run A.
+        workbenchBoundRef.current = true;
         const gen = ++hydrateGenRef.current;
         const dGen = ++velocityDisplayGenRef.current;
         activeWorkspaceRef.current = trimmed;
@@ -5454,9 +5499,9 @@ export function InsarInversionTab({
               requestedVelocityVmaxOverride={requestedDisplayState.vmaxOverrideMmYr}
               onChangeVelocityDisplay={handleStep05VelocityDisplayChange}
               condaEnvPath={effectiveCondaPrefix}
-              stackId={activeStack?.stack_id ?? null}
-              stackName={activeStack?.name ?? null}
-              sourceKind={activeStack?.source_kind ?? "hyp3"}
+              stackId={effectiveStack?.stack_id ?? null}
+              stackName={effectiveStack?.name ?? null}
+              sourceKind={effectiveStack?.source_kind ?? "hyp3"}
               deformationTifPath={
                 lastExportInfo?.format === "geotiff"
                   ? lastExportInfo.output_path
@@ -5469,9 +5514,9 @@ export function InsarInversionTab({
                         overview: overviewData,
                         workspaceDir: activePipelineWs,
                         condaEnvPath: effectiveCondaPrefix,
-                        stackId: activeStack?.stack_id ?? null,
-                        stackName: activeStack?.name ?? null,
-                        sourceKind: activeStack?.source_kind ?? "hyp3",
+                        stackId: effectiveStack?.stack_id ?? null,
+                        stackName: effectiveStack?.name ?? null,
+                        sourceKind: effectiveStack?.source_kind ?? "hyp3",
                         pipelineStatus,
                         deramp: corrDeramp,
                         troposphere: tropoMethod,
@@ -5747,13 +5792,13 @@ export function InsarInversionTab({
         className="h-7 shrink-0 border-t border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 text-xs text-sp-text-secondary"
       >
         <div className="flex items-center gap-3 min-w-0 truncate">
-          {(activeStack?.name || linkedWorkspaceName) && (
+          {(effectiveStack?.name || linkedWorkspaceName) && (
             <span className="truncate text-sp-text-secondary">
-              {activeStack ? activeStack.name : linkedWorkspaceName}
+              {effectiveStack ? effectiveStack.name : linkedWorkspaceName}
             </span>
           )}
-          {(overviewData?.crs_epsg ?? activeStack?.crs_epsg) && (
-            <span>EPSG:{overviewData?.crs_epsg ?? activeStack?.crs_epsg}</span>
+          {(overviewData?.crs_epsg ?? effectiveStack?.crs_epsg) && (
+            <span>EPSG:{overviewData?.crs_epsg ?? effectiveStack?.crs_epsg}</span>
           )}
           {overviewData?.shape && overviewData.shape.length >= 2 && (
             <span>

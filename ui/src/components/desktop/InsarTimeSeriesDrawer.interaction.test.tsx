@@ -1748,9 +1748,14 @@ test("InsarInversionTab blocks late Stack A pipeline completion from contaminati
   }
 });
 
-test("InsarInversionTab preserves Workbench-hydrated Stack B overview and map push while Classic selects Stack A", async () => {
+test("InsarInversionTab preserves Workbench-hydrated Stack B overview and result-panel Push-to-Map while Classic selects Stack A", async () => {
   window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
-  let pushedOverlay: { stackId?: string | null; title?: string | null; workspaceDir?: string | null } | null = null;
+  let pushedOverlay: {
+    stackId?: string | null;
+    title?: string | null;
+    provenance?: { sourceKind?: string | null } | null;
+    workspaceDir?: string | null;
+  } | null = null;
   let lastRuntimeHasResults = false;
   const controllerRef: { current: { hydrateWorkspace: (ws: string | null) => Promise<void>; pushOverviewToMap: () => void } | null } = {
     current: null,
@@ -1762,7 +1767,7 @@ test("InsarInversionTab preserves Workbench-hydrated Stack B overview and map pu
         {
           stack_id: "local:stack-a",
           name: "stack-a",
-          source_kind: "local",
+          source_kind: "hyp3",
           source_deployment: null,
           root_dir: "/ws/stack-a",
           workspace_dir: "/ws/stack-a",
@@ -1892,13 +1897,337 @@ test("InsarInversionTab preserves Workbench-hydrated Stack B overview and map pu
     await waitFor(() => {
       assert.equal(lastRuntimeHasResults, true);
     });
-    controllerRef.current!.pushOverviewToMap();
+    // Click actual Step 05 <InsarMintpyResultPanel> Push-to-Map button (not just controller).
+    fireEvent.click(view.getByTestId("insar-push-to-map-btn"));
     assert.ok(pushedOverlay !== null);
     assert.equal(pushedOverlay!.stackId, "local:stack-b");
     assert.equal(pushedOverlay!.title, "stack-b");
+    assert.equal(pushedOverlay!.provenance?.sourceKind, "local");
     assert.ok(view.queryByTestId("insar-result-qgis-export-btn"));
   } finally {
     setInsarMintpyTestAdapterForTests(null);
+    setIfgManifestTestAdapterForTests(null);
+  }
+});
+
+test("InsarInversionTab keeps hydrating Workbench Stack B when Classic auto-select fires null -> Stack A", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  let resolveRunStatusB: ((val: unknown) => void) | null = null;
+  let resolveManifests: ((val: unknown) => void) | null = null;
+  let lastRuntimeHasResults = false;
+  const controllerRef: { current: { hydrateWorkspace: (ws: string | null) => Promise<void> } | null } = {
+    current: null,
+  };
+
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () =>
+      new Promise((resolve) => {
+        resolveManifests = resolve;
+      }) as Promise<never>,
+    prepareWorkspace: async () => {
+      throw new Error("unused");
+    },
+  });
+
+  setInsarMintpyTestAdapterForTests({
+    getRunStatus: async () =>
+      new Promise((resolve) => {
+        resolveRunStatusB = resolve;
+      }) as Promise<never>,
+    runPipeline: async () => {
+      throw new Error("unused");
+    },
+    applyCorrections: async () => {
+      throw new Error("unused");
+    },
+    queryResult: async () => ({
+      ok: true,
+      preview_png_data_url: "data:image/png;base64,iVBORw0KGgo=",
+      shape: [8, 8],
+      crs_epsg: 4326,
+      bounds_latlon: [19.0, -100.0, 20.0, -98.0],
+      dates: ["20250801", "20250813"],
+      stats: { min_mm_yr: -8, max_mm_yr: 8, mean_mm_yr: 0, p98_abs_mm_yr: 7 },
+    }),
+    queryPixel: async () => ({ ok: true, status: "masked_nodata", row: 0, col: 0 }),
+    exportResult: async () => ({ ok: true, format: "csv", output_path: "/ws/b.csv", size_bytes: 1 }),
+  });
+
+  function AutoSelectHarness() {
+    const [batch, setBatch] = useState<string | null>(null);
+    return (
+      <I18nProvider initialLocale="en">
+        <InsarInversionTab
+          active
+          pageActive
+          controlledByParent
+          activeSubStep="05"
+          onSelectSubStep={() => {}}
+          deployment="basic"
+          jobs={[]}
+          selectedBatchName={batch}
+          onSelectBatchName={setBatch}
+          onOpenRuntimeSettings={() => {}}
+          workbenchControllerRef={controllerRef as never}
+          onRuntimeStatusChange={(st) => {
+            lastRuntimeHasResults = st.hasResults;
+          }}
+          inspectExternalGisOverride={async () => ({
+            installed: true,
+            conda_environments: [
+              { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
+            ],
+          })}
+        />
+      </I18nProvider>
+    );
+  }
+
+  try {
+    const view = render(<AutoSelectHarness />);
+    await waitFor(() => {
+      assert.ok(controllerRef.current !== null);
+      assert.ok(resolveManifests !== null);
+    });
+    // Start hydrating Workbench Stack B while selectedBatchName is still null.
+    let hydratePromise: Promise<void> | null = null;
+    await act(async () => {
+      hydratePromise = controllerRef.current!.hydrateWorkspace("/ws/stack-b");
+    });
+    await waitFor(() => {
+      assert.ok(resolveRunStatusB !== null);
+    });
+    // Resolve manifests -> triggers Classic auto-select null -> local:stack-a.
+    await act(async () => {
+      resolveManifests?.({
+        stacks: [
+          {
+            stack_id: "local:stack-a",
+            name: "stack-a",
+            source_kind: "local",
+            source_deployment: null,
+            root_dir: "/ws/stack-a",
+            workspace_dir: "/ws/stack-a",
+            product_count: 2,
+            ready_product_count: 2,
+            missing_path_count: 0,
+            incomplete_layer_count: 0,
+            corrupt_count: 0,
+            total_bytes: 1024,
+            has_conncomp_all: true,
+            has_lv_phi_any: true,
+            epoch_dates: ["20250714", "20250726"],
+            crs_epsg: 4326,
+            common_bounds: [116.0, 39.0, 117.0, 40.0],
+            duplicate_pair_warnings: [],
+            job_types: ["INSAR_ISCE_BURST"],
+            geometry_status: "ready",
+            geometry_detail: null,
+            mintpy_ready: true,
+            mintpy_blocker: null,
+            warnings: [],
+            products: [],
+          },
+          {
+            stack_id: "local:stack-b",
+            name: "stack-b",
+            source_kind: "local",
+            source_deployment: null,
+            root_dir: "/ws/stack-b",
+            workspace_dir: "/ws/stack-b",
+            product_count: 2,
+            ready_product_count: 2,
+            missing_path_count: 0,
+            incomplete_layer_count: 0,
+            corrupt_count: 0,
+            total_bytes: 1024,
+            has_conncomp_all: true,
+            has_lv_phi_any: true,
+            epoch_dates: ["20250801", "20250813"],
+            crs_epsg: 4326,
+            common_bounds: [-100.0, 19.0, -98.0, 20.0],
+            duplicate_pair_warnings: [],
+            job_types: ["INSAR_ISCE_BURST"],
+            geometry_status: "ready",
+            geometry_detail: null,
+            mintpy_ready: true,
+            mintpy_blocker: null,
+            warnings: [],
+            products: [],
+          },
+        ],
+        manifest_path: "/tmp/ifg_product_manifest.v1.json",
+        reconciled_hyp3_count: 0,
+      });
+    });
+    // Now finish B's runStatus -> B overviewData must commit and stay visible!
+    await act(async () => {
+      resolveRunStatusB?.({
+        run_id: "run-b",
+        workspace_dir: "/ws/stack-b",
+        mintpy_dir: "/ws/stack-b/mintpy",
+        state: "completed",
+        stages: [{ step: "load_data", status: "completed", fingerprint: "fb", duration_ms: 10, skipped_cached: false, finished_at: "2026-12-27T00:00:00Z" }],
+        cfg_path: "/ws/stack-b/mintpy/smallbaselineApp.cfg",
+        updated_at: "2026-12-27T00:00:00Z",
+        logs_tail: [],
+      });
+      await hydratePromise;
+    });
+    await waitFor(() => {
+      assert.equal(lastRuntimeHasResults, true);
+    });
+    assert.ok(view.queryByTestId("insar-result-qgis-export-btn"));
+  } finally {
+    setInsarMintpyTestAdapterForTests(null);
+    setIfgManifestTestAdapterForTests(null);
+  }
+});
+
+test("InsarInversionTab discards late prepareWorkspace completion for Stack A after switching to Stack B", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  let resolvePrepA: ((val: unknown) => void) | null = null;
+  const boundCalls: Array<{ stackId?: string | null; workspaceDir?: string | null }> = [];
+  const controllerRef: { current: { prepareWorkspace: (stackId: string) => Promise<void> } | null } = {
+    current: null,
+  };
+
+  setIfgManifestTestAdapterForTests({
+    listManifests: async () => ({
+      stacks: [
+        {
+          stack_id: "local:stack-a",
+          name: "stack-a",
+          source_kind: "local",
+          source_deployment: null,
+          root_dir: "/ws/stack-a",
+          workspace_dir: null,
+          product_count: 2,
+          ready_product_count: 2,
+          missing_path_count: 0,
+          incomplete_layer_count: 0,
+          corrupt_count: 0,
+          total_bytes: 1024,
+          has_conncomp_all: true,
+          has_lv_phi_any: true,
+          epoch_dates: ["20250714", "20250726"],
+          crs_epsg: 4326,
+          common_bounds: [116.0, 39.0, 117.0, 40.0],
+          duplicate_pair_warnings: [],
+          job_types: ["INSAR_ISCE_BURST"],
+          geometry_status: "ready",
+          geometry_detail: null,
+          mintpy_ready: true,
+          mintpy_blocker: null,
+          warnings: [],
+          products: [],
+        } as unknown as IfgStackSummary,
+        {
+          stack_id: "local:stack-b",
+          name: "stack-b",
+          source_kind: "local",
+          source_deployment: null,
+          root_dir: "/ws/stack-b",
+          workspace_dir: null,
+          product_count: 2,
+          ready_product_count: 2,
+          missing_path_count: 0,
+          incomplete_layer_count: 0,
+          corrupt_count: 0,
+          total_bytes: 1024,
+          has_conncomp_all: true,
+          has_lv_phi_any: true,
+          epoch_dates: ["20250801", "20250813"],
+          crs_epsg: 4326,
+          common_bounds: [-100.0, 19.0, -98.0, 20.0],
+          duplicate_pair_warnings: [],
+          job_types: ["INSAR_ISCE_BURST"],
+          geometry_status: "ready",
+          geometry_detail: null,
+          mintpy_ready: true,
+          mintpy_blocker: null,
+          warnings: [],
+          products: [],
+        } as unknown as IfgStackSummary,
+      ],
+      manifest_path: "/tmp/ifg_product_manifest.v1.json",
+      reconciled_hyp3_count: 0,
+    }),
+    prepareWorkspace: async () =>
+      new Promise((resolve) => {
+        resolvePrepA = resolve;
+      }) as Promise<never>,
+  });
+
+  let switchToB: (() => void) | null = null;
+  function PrepHarness() {
+    const [batch, setBatch] = useState<string | null>("stack-a");
+    switchToB = () => setBatch("stack-b");
+    return (
+      <I18nProvider initialLocale="en">
+        <InsarInversionTab
+          active
+          pageActive
+          controlledByParent
+          activeSubStep="04"
+          onSelectSubStep={() => {}}
+          deployment="basic"
+          jobs={[]}
+          selectedBatchName={batch}
+          onSelectBatchName={setBatch}
+          onOpenRuntimeSettings={() => {}}
+          workbenchControllerRef={controllerRef as never}
+          onStackOrWorkspaceBound={(b) => {
+            boundCalls.push(b);
+          }}
+          inspectExternalGisOverride={async () => ({
+            installed: true,
+            conda_environments: [
+              { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
+            ],
+          })}
+        />
+      </I18nProvider>
+    );
+  }
+
+  try {
+    render(<PrepHarness />);
+    await waitFor(() => {
+      assert.ok(controllerRef.current !== null);
+    });
+    let prepPromise: Promise<void> | null = null;
+    await act(async () => {
+      prepPromise = controllerRef.current!.prepareWorkspace("local:stack-a");
+    });
+    await waitFor(() => {
+      assert.ok(resolvePrepA !== null);
+    });
+    // Switch to Stack B while prepare A is in flight.
+    await act(async () => {
+      switchToB?.();
+    });
+    // Complete prepare A late -> must be discarded!
+    await act(async () => {
+      resolvePrepA?.({
+        stack_id: "local:stack-a",
+        effective_input_dir: "/ws/stack-a",
+        workspace_dir: "/ws/stack-a",
+        unpacked_pair_count: 2,
+        total_pair_count: 2,
+        valid_bperp_count: 2,
+        cfg_path: "/ws/stack-a/mintpy/smallbaselineApp.cfg",
+        prep_script_path: "/ws/stack-a/prepare_hyp3_for_mintpy.py",
+        bperp_file_path: "/ws/stack-a/bperp_file.txt",
+        plot_script_path: "/ws/stack-a/plot_baseline_network.py",
+        run_script_sh_path: "/ws/stack-a/run_mintpy.sh",
+        run_script_ps1_path: "/ws/stack-a/run_mintpy.ps1",
+        generated_files: ["smallbaselineApp.cfg"],
+      });
+      await prepPromise;
+    });
+    assert.deepEqual(boundCalls, []);
+  } finally {
     setIfgManifestTestAdapterForTests(null);
   }
 });

@@ -531,6 +531,48 @@ describe("weather API & PR #332 IPC contracts", () => {
       }),
       { ok: false, reason: "ambiguous_days", ambiguousDayCount: 1 },
     );
+    // Preserve valid POSIX whitespace inside gacosRelDir verbatim (strip ONLY trailing '/').
+    const spaced = buildGacosCrosscheckPayload({
+      workspaceDir: "/ws",
+      gacosRelDir: "mintpy/folder ",
+      rawDates: ["2025-07-14T13:00:00Z"],
+      stagedFiles: [f13],
+      sampleLat: 19.43,
+      sampleLon: -99.13,
+    });
+    assert.equal(spaced.ok, true);
+    if (spaced.ok) {
+      assert.equal(
+        spaced.request.gacos_samples[0].gacos_ztd_rel_path,
+        "mintpy/folder /20250714.ztd",
+      );
+      assert.equal(
+        spaced.request.gacos_samples[0].gacos_rsc_rel_path,
+        "mintpy/folder /20250714.ztd.rsc",
+      );
+    }
+    assert.deepEqual(
+      buildGacosCrosscheckPayload({
+        workspaceDir: "/ws",
+        gacosRelDir: "   ",
+        rawDates: ["2025-07-14T13:00:00Z"],
+        stagedFiles: [f13],
+        sampleLat: 19.43,
+        sampleLon: -99.13,
+      }),
+      { ok: false, reason: "invalid_gacos_dir" },
+    );
+    assert.deepEqual(
+      buildGacosCrosscheckPayload({
+        workspaceDir: "/ws",
+        gacosRelDir: "mintpy/bad\ndir",
+        rawDates: ["2025-07-14T13:00:00Z"],
+        stagedFiles: [f13],
+        sampleLat: 19.43,
+        sampleLon: -99.13,
+      }),
+      { ok: false, reason: "invalid_gacos_dir" },
+    );
   });
 
   it("serializes CDS save and clear mutations through a FIFO queue with zero unhandledRejection on failure", async () => {

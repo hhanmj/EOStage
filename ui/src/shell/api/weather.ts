@@ -579,9 +579,11 @@ export function buildGacosCrosscheckPayload(params: {
     } {
   const ws = params.workspaceDir.trim();
   if (!ws) return { ok: false, reason: "no_workspace" };
-  const rawGacosDir = params.gacosRelDir.trim();
+  const rawGacosDir = params.gacosRelDir;
   if (
-    !rawGacosDir ||
+    rawGacosDir.length === 0 ||
+    rawGacosDir.trim().length === 0 ||
+    /[\0\r\n]/.test(rawGacosDir) ||
     rawGacosDir.includes("\\") ||
     rawGacosDir.startsWith("/") ||
     /^[a-zA-Z]:/.test(rawGacosDir) ||
@@ -589,7 +591,7 @@ export function buildGacosCrosscheckPayload(params: {
   ) {
     return { ok: false, reason: "invalid_gacos_dir" };
   }
-  const cleanDir = rawGacosDir.replace(/\/+$/, "");
+  const cleanDir = rawGacosDir.replace(/\/+$/g, "");
   if (
     params.sampleLat === null ||
     params.sampleLon === null ||
