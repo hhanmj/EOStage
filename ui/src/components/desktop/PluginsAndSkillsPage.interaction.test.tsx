@@ -73,8 +73,8 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
 
     const { getByTestId, queryByTestId } = render(<PluginsAndSkillsPage />);
 
-    // 1) 验证内置全部 39 个权威地学技能展示，且已下线的薄工作流/核心规则不再作为用户技能暴露
-    assert.equal(BUILTIN_SKILLS.length, 39);
+    // 1) 验证内置全部 40 个权威地学技能展示，且已下线的薄工作流/核心规则不再作为用户技能暴露
+    assert.equal(BUILTIN_SKILLS.length, 40);
     assert.ok(queryByTestId("skill-card-builtin-insar-copilot-core") === null);
     assert.ok(queryByTestId("skill-card-builtin-s1-insar-pair-workflow") === null);
     for (const builtin of BUILTIN_SKILLS) {
@@ -786,8 +786,8 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
   });
 
   await t.test("7. 技能来源与协议准确归属、多源插件市场定位与自定义插件 Popconfirm 移除", async () => {
-    // 1) 全量校验 39 个内置地球科学技能包作者与协议归属，杜绝 OpenAI / Google / ScenePort 与无协议技能包
-    assert.equal(GEOSCIENCE_SKILL_PACKAGES.length, 39);
+    // 1) 全量校验 40 个内置地球科学技能包作者与协议归属，杜绝 OpenAI / Google / ScenePort 与无协议技能包
+    assert.equal(GEOSCIENCE_SKILL_PACKAGES.length, 40);
     for (const bundledId of [
       "eo-analysis-recipes",
       "eo-agent-capability-routing",
@@ -802,6 +802,7 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
       "eo-raster-change",
       "publication-cartography",
       "geodetic-qa-units",
+      "ecmwf-era5-atmospheric-analysis",
       "zarr-dask-datacube",
       "uncertainty-and-units",
     ]) {

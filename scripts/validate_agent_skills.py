@@ -318,9 +318,13 @@ UNSAFE_RMTREE_LITERALS = frozenset(
 )
 
 # Host-reviewed repository allowlist for skill manifests that explicitly request
-# `allow_network: true`. Empty by default (fail-closed): unreviewed skill-local
-# manifests cannot self-grant network access in CI.
-REVIEWED_NETWORK_SKILL_MANIFESTS: frozenset[str] = frozenset()
+# `allow_network: true` (fail-closed: unreviewed skill-local manifests cannot
+# self-grant network access in CI).
+REVIEWED_NETWORK_SKILL_MANIFESTS: frozenset[str] = frozenset(
+    {
+        "ui/public/skills/ecmwf-era5-atmospheric-analysis/skill.json",
+    }
+)
 
 # Reviewed, narrowly-scoped module exemptions for pre-existing legacy scripts
 # bundled under ui/public/skills/. Dynamic execution, ctypes, pickle, os.system,
