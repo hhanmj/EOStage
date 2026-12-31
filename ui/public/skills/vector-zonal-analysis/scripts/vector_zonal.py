@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -38,10 +39,8 @@ except ImportError:
 
 try:
     import shapely
-    from shapely.geometry import shape as _shapely_shape
 except ImportError:
     shapely = None  # type: ignore[assignment]
-    _shapely_shape = None  # type: ignore[assignment]
 
 try:
     import geopandas as gpd
@@ -61,7 +60,7 @@ SIDECAR_SCHEMA = "eostage.worker-lineage-sidecar.v1"
 SIDECAR_FILENAME = ".eostage_lineage_sidecar.json"
 MAX_SIDECAR_BYTES = 512 * 1024
 
-REMOTE_URI_PREFIXES = (
+REMOTE_URI_MARKERS = (
     "/vsi",
     "http://",
     "https://",
@@ -69,10 +68,15 @@ REMOTE_URI_PREFIXES = (
     "s3://",
     "gs://",
     "az://",
+    "file://",
+    "ssh://",
+    "vrt://",
 )
 
-KNOWN_GEOGRAPHIC_EPSG = frozenset({4326, 4269, 4490, 4612, 4258, 4322, 4019, 4030})
-EARTH_RADIUS_M = 6378137.0
+KNOWN_GEOGRAPHIC_EPSG = frozenset({4326, 4269, 4490, 4612, 4258, 4322, 4019, 4030, 4979})
+KNOWN_PROJECTED_EPSG = frozenset({3857, 3395, 6933, 3413, 3031, 5070, 2154, 27700, 3995, 3035})
+_EPSG_CODE_RE = re.compile(r"(?i)\bepsg(?::[0-9.]+)?:{1,2}\s*(\d+)\b")
+_GEOGRAPHIC_NAME_RE = re.compile(r"(?i)(?:^|[\s,;:/])(crs:?84|wgs\s*84|nad\s*83)(?:$|[\s,;:/])")
 
 
 class VectorZonalError(RuntimeError):
@@ -95,26 +99,144 @@ def configure_utf8_io() -> None:
 
 def assert_offline_environment() -> dict[str, str]:
     if _common is not None and hasattr(_common, "assert_offline_environment"):
-        return dict(_common.assert_offline_environment())
+        try:
+            return dict(_common.assert_offline_environment())
+        except Exception as exc:
+            raise VectorZonalError("PHY-VDATUM-003", str(exc)) from exc
     proj_net = os.environ.get("PROJ_NETWORK", "OFF").strip().upper()
-    if proj_net == "ON":
+    if proj_net in {"ON", "1", "TRUE", "YES"}:
         raise VectorZonalError(
             "PHY-VDATUM-003",
-            "PROJ_NETWORK=ON violates the offline execution contract; set PROJ_NETWORK=OFF.",
+            "PROJ_NETWORK must be OFF for deterministic offline execution.",
         )
-    return {"PROJ_NETWORK": proj_net}
+    curl_exts = os.environ.get("CPL_VSIL_CURL_ALLOWED_EXTENSIONS", "NONE").strip().upper()
+    if curl_exts not in {"", "NONE"}:
+        raise VectorZonalError(
+            "PHY-VDATUM-003",
+            "CPL_VSIL_CURL_ALLOWED_EXTENSIONS must be NONE or empty for offline execution.",
+        )
+    return {"PROJ_NETWORK": proj_net, "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": curl_exts or "NONE"}
 
 
 def _reject_remote_uri(raw: str | Path) -> str:
     text = str(raw).strip()
+    if any(ord(ch) < 32 for ch in text):
+        raise VectorZonalError("OFFLINE_REMOTE_URI", "Input path contains forbidden control characters.")
     lowered = text.lower()
-    for prefix in REMOTE_URI_PREFIXES:
-        if lowered.startswith(prefix):
+    for marker in REMOTE_URI_MARKERS:
+        if marker in lowered:
             raise VectorZonalError(
                 "OFFLINE_REMOTE_URI",
                 f"Remote or VSI URI is forbidden in offline mode: {text}",
             )
     return text
+
+
+def _is_forbidden_zone_f(path: Path) -> bool:
+    parts_lower = [p.lower() for p in path.parts]
+    if ".eostage" in parts_lower:
+        return True
+    for i in range(len(parts_lower) - 1):
+        if parts_lower[i] == "scratch" and parts_lower[i + 1] == ".runs":
+            return True
+    return False
+
+
+def _load_mounts_map() -> dict[str, Path]:
+    raw = os.environ.get("EOSTAGE_MOUNTS_JSON", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    mounts: dict[str, Path] = {}
+    for key, val in parsed.items():
+        if isinstance(key, str) and isinstance(val, str) and val.strip():
+            mounts[key.strip()] = Path(val.strip())
+    return mounts
+
+
+def resolve_input_path(raw: str | Path) -> Path:
+    text = _reject_remote_uri(raw)
+    if _common is not None and hasattr(_common, "resolve_zone_r_input"):
+        try:
+            return Path(_common.resolve_zone_r_input(text))
+        except Exception as exc:
+            raise VectorZonalError("ZONE_VIOLATION", str(exc)) from exc
+    mounts = _load_mounts_map()
+    parts = Path(text).parts
+    if parts and parts[0] in mounts:
+        base = mounts[parts[0]]
+        rel_tail = Path(*parts[1:]) if len(parts) > 1 else Path(".")
+        if ".." in rel_tail.parts:
+            raise VectorZonalError("ZONE_VIOLATION", f"Path traversal is forbidden: {text}")
+        candidate = base / rel_tail
+    else:
+        candidate = Path(text)
+    if _is_forbidden_zone_f(candidate):
+        raise VectorZonalError("ZONE_VIOLATION", f"Reading from forbidden Zone-F path is denied: {text}")
+    return candidate
+
+
+def resolve_output_dir(raw: str | Path) -> Path:
+    text = _reject_remote_uri(raw)
+    p = Path(text)
+    if ".." in p.parts:
+        raise VectorZonalError("ZONE_VIOLATION", f"Output directory traversal is forbidden: {text}")
+    parts = p.parts
+    if parts and parts[0] == "Zone-W":
+        rel_tail = Path(*parts[1:]) if len(parts) > 1 else Path(".")
+        if _common is not None and hasattr(_common, "resolve_zone_w_output"):
+            try:
+                resolved_dir = Path(_common.resolve_zone_w_output(rel_tail))
+                resolved_dir.mkdir(parents=True, exist_ok=True)
+                return resolved_dir
+            except Exception as exc:
+                raise VectorZonalError("ZONE_VIOLATION", str(exc)) from exc
+        out_base = Path(os.environ.get("EOSTAGE_OUTPUTS_DIR", str(Path.cwd() / "outputs")))
+        out_dir = out_base / rel_tail
+    else:
+        out_dir = p
+    if _is_forbidden_zone_f(out_dir):
+        raise VectorZonalError("ZONE_VIOLATION", f"Writing inside forbidden Zone-F directory is denied: {text}")
+    if out_dir.is_symlink():
+        raise VectorZonalError("ZONE_VIOLATION", f"Refusing symlinked output directory: {text}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_resolved = out_dir.resolve()
+    if _is_forbidden_zone_f(out_resolved):
+        raise VectorZonalError("ZONE_VIOLATION", f"Resolved output directory enters Zone-F: {text}")
+    return out_resolved
+
+
+def _resolve_output(out_dir: Path, rel_name: str) -> Path:
+    _reject_remote_uri(rel_name)
+    rel_path = Path(rel_name)
+    if ".." in rel_path.parts or rel_path.is_absolute():
+        raise VectorZonalError(
+            "ZONE_VIOLATION",
+            f"Output path must be relative inside output directory: {rel_name}",
+        )
+    if _is_forbidden_zone_f(rel_path):
+        raise VectorZonalError(
+            "ZONE_VIOLATION",
+            f"Writing inside forbidden Zone-F directory is denied: {rel_name}",
+        )
+    out_resolved = out_dir.resolve()
+    if _is_forbidden_zone_f(out_resolved):
+        raise VectorZonalError("ZONE_VIOLATION", "Output directory is inside forbidden Zone-F.")
+    if out_dir.is_symlink():
+        raise VectorZonalError("ZONE_VIOLATION", "Refusing symlinked output directory.")
+    cursor = out_resolved
+    for part in rel_path.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise VectorZonalError("ZONE_VIOLATION", f"Refusing symlink target or ancestor: {rel_name}")
+    target = out_resolved / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
 
 
 def _safe_rel_path(path: Path, base: Path | None = None) -> str:
@@ -124,26 +246,6 @@ def _safe_rel_path(path: Path, base: Path | None = None) -> str:
         except ValueError:
             pass
     return path.name
-
-
-def _resolve_output(out_dir: Path, rel_name: str) -> Path:
-    if ".." in Path(rel_name).parts or Path(rel_name).is_absolute():
-        raise VectorZonalError(
-            "ZONE_VIOLATION",
-            f"Output path must be relative inside output directory: {rel_name}",
-        )
-    parts_lower = [p.lower() for p in Path(rel_name).parts]
-    if ".eostage" in parts_lower:
-        raise VectorZonalError(
-            "ZONE_VIOLATION",
-            f"Writing inside forbidden .eostage directory is denied: {rel_name}",
-        )
-    out_resolved = out_dir.resolve()
-    target = out_resolved / rel_name
-    if target.is_symlink():
-        raise VectorZonalError("ZONE_VIOLATION", f"Refusing symlink target: {rel_name}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    return target
 
 
 def _sha256_file(path: Path) -> str:
@@ -174,6 +276,10 @@ def atomic_write_json(target: Path, payload: dict[str, Any]) -> Path:
     return atomic_write_bytes(target, encoded)
 
 
+def _utc_now_z() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def emit_lineage_sidecar(
     out_dir: Path,
     parameters: dict[str, Any],
@@ -202,11 +308,31 @@ def emit_lineage_sidecar(
             recorder.record_check(str(chk["rule_id"]), str(chk["status"]), str(chk["detail"]))
         return Path(recorder.flush_sidecar(out_dir))
 
+    out_entries: list[dict[str, Any]] = []
+    for item in outputs:
+        p = Path(item["path"])
+        health = item.get("health") if isinstance(item.get("health"), dict) else {}
+        entry: dict[str, Any] = {
+            "rel_path": _safe_rel_path(p, out_dir),
+            "role": item.get("role", "artifact"),
+            "sha256": _sha256_file(p) if p.is_file() else None,
+            "size_bytes": p.stat().st_size if p.is_file() else None,
+            "crs": item.get("crs"),
+            "unit": item.get("unit"),
+        }
+        vf = item.get("valid_fraction", health.get("valid_fraction"))
+        if vf is not None:
+            entry["valid_fraction"] = vf
+        st = item.get("stats", health.get("stats"))
+        if st is not None:
+            entry["stats"] = st
+        out_entries.append(entry)
+
     payload: dict[str, Any] = {
         "schema_version": SIDECAR_SCHEMA,
         "skill_id": SKILL_ID,
         "skill_version": SKILL_VERSION,
-        "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "generated_at_utc": _utc_now_z(),
         "parameters": parameters,
         "inputs": [
             {
@@ -219,18 +345,7 @@ def emit_lineage_sidecar(
             }
             for item in inputs
         ],
-        "outputs": [
-            {
-                "rel_path": _safe_rel_path(Path(item["path"]), out_dir),
-                "role": item.get("role", "artifact"),
-                "sha256": _sha256_file(Path(item["path"])) if Path(item["path"]).is_file() else None,
-                "size_bytes": Path(item["path"]).stat().st_size if Path(item["path"]).is_file() else None,
-                "crs": item.get("crs"),
-                "unit": item.get("unit"),
-                "health": item.get("health"),
-            }
-            for item in outputs
-        ],
+        "outputs": out_entries,
         "qa_checks": checks,
     }
     raw = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False).encode("utf-8") + b"\n"
@@ -240,9 +355,13 @@ def emit_lineage_sidecar(
 
 
 def recommend_metric_epsg(centroid_lon: float, centroid_lat: float, lon_span_deg: float = 0.0) -> str:
-    """Match EOStage physics_guard.rs metric/equal-area EPSG recommendation."""
-    if _common is not None and hasattr(_common, "recommend_metric_epsg"):
-        return str(_common.recommend_metric_epsg(centroid_lon, centroid_lat, lon_span_deg))
+    """Match EOStage physics_guard.rs metric/equal-area EPSG recommendation.
+
+    - Normalizes longitude into ``[-180, 180)``.
+    - Uses ``EPSG:3413`` (``lat >= 84``) and ``EPSG:3031`` (``lat <= -80``).
+    - Uses ``EPSG:6933`` when ``|lon_span_deg| > 12`` or non-finite centroid.
+    - Otherwise computes exact UTM zone ``EPSG:32601..32660`` / ``32701..32760``.
+    """
     if not (math.isfinite(centroid_lon) and math.isfinite(centroid_lat)):
         return "EPSG:6933"
     lat = max(-90.0, min(90.0, float(centroid_lat)))
@@ -272,7 +391,7 @@ def parse_crs_string(crs_obj: Any) -> str:
 
 
 def is_geographic_crs(crs_obj: Any) -> bool:
-    """Return True if CRS uses geographic angular degrees (e.g., EPSG:4326)."""
+    """Return True if CRS uses geographic angular degrees (e.g., EPSG:4326, EPSG:4979)."""
     if crs_obj is None:
         raise VectorZonalError("PHY-CRS-003", "Missing CRS on geospatial dataset.")
     if hasattr(crs_obj, "is_geographic") and not isinstance(crs_obj, (str, dict)):
@@ -287,17 +406,29 @@ def is_geographic_crs(crs_obj: Any) -> bool:
         except Exception:
             pass
     upper = text.upper()
-    if "CRS84" in upper or "CRS:84" in upper or "OGC:CRS84" in upper:
-        return True
-    if "GEOGCS[" in upper or "GEOGCRS[" in upper:
-        return True
-    for epsg in KNOWN_GEOGRAPHIC_EPSG:
-        if f"EPSG:{epsg}" in upper or f"EPSG::{epsg}" in upper:
-            return True
-    if "UNIT[\"DEGREE\"" in upper or "UNIT[\"ANGLEUNIT\"" in upper:
-        return True
-    if upper.startswith("EPSG:") and upper.split(":")[-1].isdigit():
+    # Projected WKT definitions embed GEOGCS[/BASEGEOGCRS[ for the base datum, so
+    # check PROJCS[/PROJCRS[ BEFORE GEOGCS[/GEOGCRS[ to avoid false positives.
+    if "PROJCS[" in upper or "PROJCRS[" in upper or "PROJECTEDCRS[" in upper:
         return False
+    if "GEOGCS[" in upper or "GEOGCRS[" in upper or "GEOGRAPHICCRS[" in upper:
+        return True
+    lower = text.lower()
+    if "+proj=longlat" in lower or "+proj=latlong" in lower:
+        return True
+    if "CRS84" in upper or "CRS:84" in upper:
+        return True
+    epsg_match = _EPSG_CODE_RE.search(text)
+    if epsg_match:
+        code = int(epsg_match.group(1))
+        if code in KNOWN_GEOGRAPHIC_EPSG or 4000 <= code <= 4999:
+            return True
+        if code in KNOWN_PROJECTED_EPSG or 32601 <= code <= 32660 or 32701 <= code <= 32760:
+            return False
+        raise VectorZonalError("PHY-CRS-003", f"Unrecognized EPSG code in offline mode: EPSG:{code}")
+    if _GEOGRAPHIC_NAME_RE.search(text):
+        return True
+    if 'UNIT["DEGREE"' in upper or 'UNIT["ANGLEUNIT"' in upper:
+        return True
     raise VectorZonalError("PHY-CRS-003", f"Unrecognized CRS definition: {text}")
 
 
@@ -350,6 +481,21 @@ def _percentile_sorted(sorted_vals: Sequence[float], pct: float) -> float:
     return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
 
 
+def _validate_integer_codes(values: Sequence[float]) -> list[int]:
+    codes: list[int] = []
+    for v in values:
+        fv = float(v)
+        rv = round(fv)
+        if abs(fv - rv) > 1e-6:
+            raise VectorZonalError(
+                "PHY-CRS-005",
+                f"Non-integer continuous value {fv} passed with categorical=True; "
+                "refusing silent rounding of continuous data into class codes.",
+            )
+        codes.append(int(rv))
+    return codes
+
+
 def compute_zonal_stats(
     values: Sequence[float] | Any,
     *,
@@ -360,7 +506,8 @@ def compute_zonal_stats(
 
     - Physical 0.0 is ALWAYS counted as valid (tracked in ``zero_count``).
     - Explicit ``nodata``, ``NaN``, and ``+/-Inf`` are excluded.
-    - When ``categorical=True``, continuous mean/std/sum are omitted (PHY-CRS-005).
+    - When ``categorical=True``, continuous mean/std/sum are omitted and
+      fractional floats are rejected (PHY-CRS-005).
     """
     if np is not None:
         arr = np.asarray(values, dtype=np.float64).ravel()
@@ -376,13 +523,9 @@ def compute_zonal_stats(
         if valid_count == 0:
             return _empty_zonal_result(total_count, nodata_count, categorical)
         if categorical:
+            codes = _validate_integer_codes(valid_arr.tolist())
             return _categorical_zonal_result(
-                [int(round(float(v))) for v in valid_arr.tolist()],
-                total_count,
-                valid_count,
-                nodata_count,
-                zero_count,
-                valid_fraction,
+                codes, total_count, valid_count, nodata_count, zero_count, valid_fraction
             )
         mean_val = float(np.mean(valid_arr))
         std_val = float(np.std(valid_arr, ddof=1)) if valid_count > 1 else 0.0
@@ -404,7 +547,6 @@ def compute_zonal_stats(
             "sum": float(np.sum(valid_arr)),
         }
 
-    # Pure-Python fallback
     raw_list = [float(v) for v in values]
     total_count = len(raw_list)
     valid_vals = [v for v in raw_list if not _is_nodata_value(v, nodata)]
@@ -415,13 +557,9 @@ def compute_zonal_stats(
     if valid_count == 0:
         return _empty_zonal_result(total_count, nodata_count, categorical)
     if categorical:
+        codes = _validate_integer_codes(valid_vals)
         return _categorical_zonal_result(
-            [int(round(v)) for v in valid_vals],
-            total_count,
-            valid_count,
-            nodata_count,
-            zero_count,
-            valid_fraction,
+            codes, total_count, valid_count, nodata_count, zero_count, valid_fraction
         )
     valid_vals.sort()
     mean_val = sum(valid_vals) / valid_count
@@ -493,7 +631,6 @@ def _categorical_zonal_result(
     counts: dict[int, int] = {}
     for code in codes:
         counts[code] = counts.get(code, 0) + 1
-    # Deterministic tie-break: highest count, then smallest class code.
     mode_code = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
     ordered_keys = sorted(counts.keys())
     return {
@@ -563,35 +700,15 @@ def _geometry_contains_point(geom: dict[str, Any], x: float, y: float) -> bool:
     return False
 
 
-def _geojson_bbox(geojson: dict[str, Any]) -> tuple[float, float, float, float] | None:
-    xs: list[float] = []
-    ys: list[float] = []
-
-    def _visit(obj: Any) -> None:
-        if isinstance(obj, (list, tuple)) and len(obj) >= 2 and isinstance(obj[0], (int, float)) and isinstance(obj[1], (int, float)):
-            xs.append(float(obj[0]))
-            ys.append(float(obj[1]))
-            return
-        if isinstance(obj, (list, tuple)):
-            for child in obj:
-                _visit(child)
-
-    for feat in geojson.get("features", []):
-        geom = feat.get("geometry") or {}
-        _visit(geom.get("coordinates", []))
-    if not xs or not ys:
-        return None
-    return (min(xs), min(ys), max(xs), max(ys))
-
-
 def _ring_area_planar(ring: Sequence[Sequence[float]]) -> float:
     n = len(ring)
     if n < 3:
         return 0.0
     total = 0.0
-    for i in range(n - 1):
+    for i in range(n):
         x1, y1 = float(ring[i][0]), float(ring[i][1])
-        x2, y2 = float(ring[i + 1][0]), float(ring[i + 1][1])
+        j = (i + 1) % n
+        x2, y2 = float(ring[j][0]), float(ring[j][1])
         total += x1 * y2 - x2 * y1
     return abs(total) * 0.5
 
@@ -681,17 +798,24 @@ def _require_rasterio() -> Any:
     return rasterio
 
 
+def _atomic_write_geojson(gdf: Any, target: Path) -> Path:
+    tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}")
+    gdf.to_file(tmp, driver="GeoJSON")
+    os.replace(tmp, target)
+    return target
+
+
 def _cmd_zonal(args: argparse.Namespace) -> int:
-    zones_path = Path(_reject_remote_uri(args.zones))
-    raster_path = Path(_reject_remote_uri(args.raster))
-    out_dir = Path(_reject_remote_uri(args.out_dir))
-    out_dir.mkdir(parents=True, exist_ok=True)
+    zones_path = resolve_input_path(args.zones)
+    raster_path = resolve_input_path(args.raster)
+    out_dir = resolve_output_dir(args.out_dir)
     gp = _require_geopandas()
     rio = _require_rasterio()
 
     zones = gp.read_file(zones_path)
     if zones.crs is None:
         raise VectorZonalError("PHY-CRS-003", f"Zones dataset has no CRS: {zones_path.name}")
+    orig_zones_crs = parse_crs_string(zones.crs)
     invalid_before = int((~zones.geometry.is_valid).sum())
     invalid_repaired = 0
     if invalid_before > 0 and args.repair_invalid:
@@ -702,6 +826,11 @@ def _cmd_zonal(args: argparse.Namespace) -> int:
     with rio.open(raster_path) as src:
         if src.crs is None:
             raise VectorZonalError("PHY-CRS-003", f"Raster has no CRS: {raster_path.name}")
+        if not (1 <= args.band <= src.count):
+            raise VectorZonalError(
+                "INVALID_BAND",
+                f"Band index {args.band} is out of range [1, {src.count}] for {raster_path.name}.",
+            )
         if zones.crs != src.crs:
             zones = zones.to_crs(src.crs)
         nodata = src.nodata
@@ -712,12 +841,19 @@ def _cmd_zonal(args: argparse.Namespace) -> int:
             if geom is None or geom.is_empty:
                 stats = _empty_zonal_result(0, 0, args.categorical)
             else:
-                clipped, _ = _rio_mask(src, [geom.__geo_interface__], crop=True, filled=False)
-                band = clipped[args.band - 1]
-                valid_raw = np.asarray(band.data, dtype=np.float64)
-                mask = np.asarray(band.mask, dtype=bool)
-                inside = valid_raw[~mask]
-                stats = compute_zonal_stats(inside, nodata=nodata, categorical=args.categorical)
+                try:
+                    clipped, _ = _rio_mask(src, [geom.__geo_interface__], crop=True, filled=False)
+                except ValueError as exc:
+                    if "do not overlap" in str(exc).lower():
+                        stats = _empty_zonal_result(0, 0, args.categorical)
+                    else:
+                        raise
+                else:
+                    band = clipped[args.band - 1]
+                    valid_raw = np.asarray(band.data, dtype=np.float64)
+                    mask = np.asarray(band.mask, dtype=bool)
+                    inside = valid_raw[~mask]
+                    stats = compute_zonal_stats(inside, nodata=nodata, categorical=args.categorical)
             rec: dict[str, Any] = {"zone_id": str(zone_id), "unit": args.unit}
             rec.update(stats)
             records.append(rec)
@@ -729,6 +865,7 @@ def _cmd_zonal(args: argparse.Namespace) -> int:
         "categorical": bool(args.categorical),
         "unit": args.unit,
         "crs": raster_crs_str,
+        "zones_input_crs": orig_zones_crs,
         "invalid_geometries_before": invalid_before,
         "invalid_geometries_repaired": invalid_repaired,
         "zone_count": len(records),
@@ -751,7 +888,7 @@ def _cmd_zonal(args: argparse.Namespace) -> int:
         out_dir,
         parameters={"mode": "zonal", "band": args.band, "categorical": bool(args.categorical), "unit": args.unit},
         inputs=[
-            {"path": str(zones_path), "crs": parse_crs_string(zones.crs)},
+            {"path": str(zones_path), "crs": orig_zones_crs},
             {"path": str(raster_path), "crs": raster_crs_str, "unit": args.unit},
         ],
         outputs=[
@@ -772,9 +909,8 @@ def _cmd_zonal(args: argparse.Namespace) -> int:
 
 
 def _cmd_buffer(args: argparse.Namespace) -> int:
-    in_path = Path(_reject_remote_uri(args.input))
-    out_dir = Path(_reject_remote_uri(args.out_dir))
-    out_dir.mkdir(parents=True, exist_ok=True)
+    in_path = resolve_input_path(args.input)
+    out_dir = resolve_output_dir(args.out_dir)
     gp = _require_geopandas()
     gdf = gp.read_file(in_path)
     if gdf.crs is None:
@@ -794,8 +930,7 @@ def _cmd_buffer(args: argparse.Namespace) -> int:
     used_crs = parse_crs_string(gdf.crs)
     gdf["geometry"] = gdf.geometry.buffer(float(args.distance_m))
     gdf["buffer_area_m2"] = gdf.geometry.area
-    out_vec = _resolve_output(out_dir, "buffered.geojson")
-    gdf.to_file(out_vec, driver="GeoJSON")
+    out_vec = _atomic_write_geojson(gdf, _resolve_output(out_dir, "buffered.geojson"))
     meta_path = atomic_write_json(
         _resolve_output(out_dir, "buffer_meta.json"),
         {
@@ -824,15 +959,15 @@ def _cmd_buffer(args: argparse.Namespace) -> int:
 
 
 def _cmd_sjoin(args: argparse.Namespace) -> int:
-    left_path = Path(_reject_remote_uri(args.left))
-    right_path = Path(_reject_remote_uri(args.right))
-    out_dir = Path(_reject_remote_uri(args.out_dir))
-    out_dir.mkdir(parents=True, exist_ok=True)
+    left_path = resolve_input_path(args.left)
+    right_path = resolve_input_path(args.right)
+    out_dir = resolve_output_dir(args.out_dir)
     gp = _require_geopandas()
     left = gp.read_file(left_path)
     right = gp.read_file(right_path)
     if left.crs is None or right.crs is None:
         raise VectorZonalError("PHY-CRS-003", "Both spatial join inputs must declare a CRS.")
+    orig_right_crs = parse_crs_string(right.crs)
     invalid_left = int((~left.geometry.is_valid).sum())
     invalid_right = int((~right.geometry.is_valid).sum())
     if args.repair_invalid:
@@ -848,8 +983,7 @@ def _cmd_sjoin(args: argparse.Namespace) -> int:
     counts_by_left = joined.groupby("_eo_left_idx")["index_right"].apply(lambda s: int(s.notna().sum()))
     cardinality = compute_join_cardinality(len(left), [int(counts_by_left.get(i, 0)) for i in range(len(left))])
     joined = joined.drop(columns=["_eo_left_idx"])
-    out_vec = _resolve_output(out_dir, "sjoin_result.geojson")
-    joined.to_file(out_vec, driver="GeoJSON")
+    out_vec = _atomic_write_geojson(joined, _resolve_output(out_dir, "sjoin_result.geojson"))
     meta_path = atomic_write_json(
         _resolve_output(out_dir, "sjoin_meta.json"),
         {
@@ -858,6 +992,7 @@ def _cmd_sjoin(args: argparse.Namespace) -> int:
             "mode": "sjoin",
             "predicate": args.predicate,
             "crs": parse_crs_string(left.crs),
+            "right_input_crs": orig_right_crs,
             "invalid_left_before": invalid_left,
             "invalid_right_before": invalid_right,
             "repaired": bool(args.repair_invalid),
@@ -869,7 +1004,7 @@ def _cmd_sjoin(args: argparse.Namespace) -> int:
         parameters={"mode": "sjoin", "predicate": args.predicate, "repair_invalid": bool(args.repair_invalid)},
         inputs=[
             {"path": str(left_path), "crs": parse_crs_string(left.crs)},
-            {"path": str(right_path), "crs": parse_crs_string(right.crs)},
+            {"path": str(right_path), "crs": orig_right_crs},
         ],
         outputs=[
             {"path": str(out_vec), "role": "sjoin_vector", "crs": parse_crs_string(left.crs)},

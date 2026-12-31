@@ -16,10 +16,14 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import eo_raster_change as erc
 
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+
 
 class TestEoRasterChangeCore(unittest.TestCase):
     def test_sentinel2_pb04_calibration_exact_and_no_double_apply(self) -> None:
-        # DN 1000 -> 0.0, DN 3500 -> 0.25, DN 6000 -> 0.50
         dn = [1000.0, 3500.0, 6000.0, 0.0]
         refl = erc.calibrate_reflectance_array(dn, sensor="sentinel2_l2a_pb04", nodata=0.0)
         vals = refl.tolist() if hasattr(refl, "tolist") else refl
@@ -28,13 +32,19 @@ class TestEoRasterChangeCore(unittest.TestCase):
         self.assertAlmostEqual(vals[2], 0.50, places=6)
         self.assertTrue(math.isnan(vals[3]))
 
-        # Passing already-calibrated reflectance back into sentinel2_l2a_pb04 must fail closed.
+        # Float reflectance passed to DN preset must fail closed.
         with self.assertRaises(erc.RasterChangeError) as ctx:
             erc.calibrate_reflectance_array([0.05, 0.25, 0.75], sensor="sentinel2_l2a_pb04")
         self.assertEqual(ctx.exception.rule_id, "PHY-OPT-001")
 
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_integer_dn_low_shadow_block_does_not_false_positive(self) -> None:
+        dark_block = np.array([[0, 1], [1, 0]], dtype=np.uint16)
+        cal = erc.calibrate_reflectance_array(dark_block, sensor="sentinel2_l2a_pb04", nodata=0)
+        self.assertTrue(np.isnan(cal[0, 0]))
+        self.assertAlmostEqual(float(cal[0, 1]), (1.0 - 1000.0) / 10000.0, places=6)
+
     def test_landsat_c2_l2_calibration_exact(self) -> None:
-        # DN = 10000 -> 10000 * 0.0000275 - 0.2 = 0.075
         refl = erc.calibrate_reflectance_array([10000.0, 20000.0], sensor="landsat_c2_l2")
         vals = refl.tolist() if hasattr(refl, "tolist") else refl
         self.assertAlmostEqual(vals[0], 0.075, places=6)
@@ -55,9 +65,7 @@ class TestEoRasterChangeCore(unittest.TestCase):
         ndvi = erc.compute_normalized_difference(nir, red, nodata_out=-9999.0)
         vals = ndvi.tolist() if hasattr(ndvi, "tolist") else ndvi
         self.assertAlmostEqual(vals[0], 0.5, places=6)
-        # Valid physical 0.0 when nir == red != 0
         self.assertAlmostEqual(vals[1], 0.0, places=6)
-        # Zero denominator -> nodata (-9999.0), NEVER 0.0
         self.assertEqual(vals[2], -9999.0)
         self.assertEqual(vals[3], -9999.0)
 
@@ -78,33 +86,77 @@ class TestEoRasterChangeCore(unittest.TestCase):
             erc.verify_grid_alignment("EPSG:32650", tf, (100, 100), "EPSG:32650", tf_shift, (100, 100))
         self.assertEqual(c3.exception.rule_id, "PHY-CRS-004")
 
-    def test_change_summary_otsu_sensitivity_and_sidecar(self) -> None:
-        deltas = [-0.4, -0.35, -0.3, -0.38, 0.0, 0.01, -0.01, 0.02, -9999.0]
-        summary = erc.summarize_change_array(deltas, k_sigma=2.0, nodata=-9999.0)
+    def test_streaming_change_stats_exact_mutual_valid_fraction(self) -> None:
+        w1 = [-0.4, -0.35, -9999.0, -9999.0, 0.0]
+        w2 = [-9999.0, -9999.0, 0.02, -0.01, -9999.0]
+        w3 = [-0.38, -0.3, 0.01, float("nan"), -9999.0]
+        summary = erc.summarize_change_streaming([w1, w2, w3], k_sigma=2.0, nodata=-9999.0)
+        self.assertEqual(summary["total_pixels"], 15)
         self.assertEqual(summary["valid_pixels"], 8)
+        self.assertAlmostEqual(summary["mutual_valid_fraction"], 8 / 15, places=5)
         self.assertEqual(summary["zero_count"], 1)
         self.assertIsNotNone(summary["otsu_threshold"])
         self.assertTrue(-0.35 < summary["otsu_threshold"] < 0.05)
         self.assertEqual(len(summary["threshold_sensitivity"]), 3)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            out_dir = Path(tmp)
-            stats_path = erc.atomic_write_json(out_dir / "change_stats.json", summary)
-            sidecar = erc.emit_lineage_sidecar(
-                out_dir,
-                parameters={"mode": "change", "index": "ndvi"},
-                inputs=[{"path": str(stats_path), "crs": "EPSG:32650"}],
-                outputs=[{"path": str(stats_path), "role": "change_stats_json", "crs": "EPSG:32650"}],
-                checks=[{"rule_id": "PHY-OPT-001", "status": "passed", "detail": "ok"}],
-            )
-            payload = json.loads(sidecar.read_text(encoding="utf-8"))
-            self.assertEqual(payload["schema_version"], "eostage.worker-lineage-sidecar.v1")
-            self.assertEqual(payload["skill_id"], "eo-raster-change")
+        # Must match single-pass flat computation identically
+        flat = erc.summarize_change_array(w1 + w2 + w3, k_sigma=2.0, nodata=-9999.0)
+        self.assertAlmostEqual(summary["mean"], flat["mean"], places=7)
+        self.assertAlmostEqual(summary["std"], flat["std"], places=7)
 
-    def test_all_nodata_change_raises_phy_opt_003(self) -> None:
+    def test_cli_parser_accepts_mask_flags(self) -> None:
+        parser = erc.build_parser()
+        a_idx = parser.parse_args(["index", "--band-a", "a.tif", "--band-b", "b.tif", "--mask", "m.tif", "--out-dir", "out"])
+        self.assertEqual(a_idx.mask, "m.tif")
+        a_chg = parser.parse_args([
+            "change",
+            "--t1-a", "a1.tif", "--t1-b", "b1.tif", "--t1-mask", "m1.tif",
+            "--t2-a", "a2.tif", "--t2-b", "b2.tif", "--t2-mask", "m2.tif",
+            "--out-dir", "out",
+        ])
+        self.assertEqual(a_chg.t1_mask, "m1.tif")
+        self.assertEqual(a_chg.t2_mask, "m2.tif")
+
+    def test_window_list_subdivides_oversized_strip_window(self) -> None:
+        class _FakeWin:
+            def __init__(self, col_off: int, row_off: int, width: int, height: int) -> None:
+                self.col_off = col_off
+                self.row_off = row_off
+                self.width = width
+                self.height = height
+
+        class _FakeSrc:
+            def block_windows(self, _band: int):
+                return [((0, 0), _FakeWin(0, 0, 100, 1000))]
+
+        old_win = erc.Window
+        try:
+            erc.Window = _FakeWin
+            # Budget allows 100 * 250 * 32 bytes = 800,000 bytes -> 4 sub-windows of 250 rows
+            wins = erc._window_list(_FakeSrc(), bytes_per_pixel=32, max_chunk_bytes=800_000)
+            self.assertEqual(len(wins), 4)
+            self.assertEqual(sum(w.height for w in wins), 1000)
+        finally:
+            erc.Window = old_win
+
+    def test_sidecar_schema_and_all_nodata_error(self) -> None:
         with self.assertRaises(erc.RasterChangeError) as ctx:
             erc.summarize_change_array([-9999.0, float("nan")], nodata=-9999.0)
         self.assertEqual(ctx.exception.rule_id, "PHY-OPT-003")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            p = erc.atomic_write_json(out_dir / "change_stats.json", {"ok": True})
+            sc = erc.emit_lineage_sidecar(
+                out_dir,
+                parameters={"mode": "change"},
+                inputs=[{"path": str(p), "crs": "EPSG:32650"}],
+                outputs=[{"path": str(p), "role": "change_stats_json", "crs": "EPSG:32650", "valid_fraction": 0.5}],
+                checks=[{"rule_id": "PHY-OPT-001", "status": "passed", "detail": "ok"}],
+            )
+            data = json.loads(sc.read_text(encoding="utf-8"))
+            self.assertIn("generated_at_utc", data)
+            self.assertEqual(data["outputs"][0]["valid_fraction"], 0.5)
 
 
 if __name__ == "__main__":
