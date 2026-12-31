@@ -228,7 +228,9 @@ export function ClmsEgmsCredentialCard({
 
   const handleClearConfirmed = useCallback(async () => {
     setClearConfirmOpen(false);
-    // Advance generation unconditionally so any in-flight file.text() or save is invalidated.
+    // Serialize against an in-flight Save IPC mutation.
+    if (saving || clearing) return;
+    // Advance generation unconditionally so any pending deferred file.text() is invalidated.
     const gen = ++generationRef.current;
     operationLockRef.current = true;
     clearTransientDraft();
@@ -239,7 +241,11 @@ export function ClmsEgmsCredentialCard({
       const res = await egmsCredentialClear();
       if (!mountedRef.current || gen !== generationRef.current) return;
       applyStatusResponse(res);
-      setFeedback({ tone: "success", message: t("settings.egms.clearedNotice") });
+      if (res.status === "none") {
+        setFeedback({ tone: "success", message: t("settings.egms.clearedNotice") });
+      } else {
+        setFeedback({ tone: "error", message: t("settings.egms.errorClear") });
+      }
     } catch {
       if (!mountedRef.current || gen !== generationRef.current) return;
       setFeedback({ tone: "error", message: t("settings.egms.errorClear") });
@@ -252,7 +258,7 @@ export function ClmsEgmsCredentialCard({
         }
       }
     }
-  }, [applyStatusResponse, clearTransientDraft, t]);
+  }, [applyStatusResponse, clearTransientDraft, clearing, saving, t]);
 
   const handleOpenPortal = useCallback(
     async (event: React.MouseEvent<HTMLAnchorElement>) => {
@@ -395,7 +401,7 @@ export function ClmsEgmsCredentialCard({
           data-testid="clms-egms-clear-btn"
           loading={clearing}
           loadingLabel={t("settings.egms.clearingBtn")}
-          disabled={clearing || status !== "set"}
+          disabled={busy || status !== "set"}
           onClick={() => setClearConfirmOpen(true)}
         >
           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />

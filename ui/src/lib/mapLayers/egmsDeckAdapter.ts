@@ -160,6 +160,15 @@ function normalizeSignedZero(value: number): number {
   return value === 0 ? 0 : value;
 }
 
+function fnv1aHex8(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
 function sanitizeLayerIdSegment(raw: string): string {
   const cleaned = raw
     .trim()
@@ -336,8 +345,12 @@ export function filterAndColorEgmsSamples(
   const colormapId = resolveEgmsVelocityColormapId(options?.colormapId);
   const maxAbsVelocityMmYr = normalizeMaxAbsVelocity(options?.maxAbsVelocityMmYr);
   const temporalCoherenceMin = normalizeTemporalCoherenceMin(options?.temporalCoherenceMin);
-  const coherenceFilterActive =
-    (options?.requireTemporalCoherence ?? false) || temporalCoherenceMin > 0;
+  const requireMissingCoherence =
+    options?.requireTemporalCoherence === true
+      ? true
+      : options?.requireTemporalCoherence === false
+        ? false
+        : temporalCoherenceMin > 0;
 
   const data: EgmsDeckFeatureDatum[] = [];
   let west = Infinity;
@@ -368,7 +381,7 @@ export function filterAndColorEgmsSamples(
 
     const coh = rec.temporalCoherence;
     if (coh === null || coh === undefined) {
-      if (coherenceFilterActive) {
+      if (requireMissingCoherence) {
         filteredOutLowCoherence += 1;
         continue;
       }
@@ -455,17 +468,16 @@ export function buildEgmsLayerId(
   },
   explicitLayerId?: string,
 ): string {
-  if (explicitLayerId && explicitLayerId.trim()) {
-    return sanitizeLayerIdSegment(explicitLayerId);
-  }
   const sourceTag = dataset.sourceMode === "community_preview" ? "mirror" : "official";
   const releaseTag = sanitizeLayerIdSegment(dataset.release);
   const compTag =
     dataset.level === "L3" && dataset.orthoComponent
       ? `-${dataset.orthoComponent.toLowerCase()}`
       : "";
-  const baseId = sanitizeLayerIdSegment(dataset.id);
-  return `egms-${dataset.level.toLowerCase()}-${sourceTag}-${releaseTag}${compTag}-${baseId}`;
+  const rawKey = (explicitLayerId?.trim() || dataset.id).trim();
+  const baseId = sanitizeLayerIdSegment(rawKey);
+  const caseHash = fnv1aHex8(rawKey);
+  return `egms-${dataset.level.toLowerCase()}-${sourceTag}-${releaseTag}${compTag}-${baseId}-${caseHash}`;
 }
 
 /**
@@ -565,7 +577,7 @@ export function buildEgmsDeckLayerInput(
       };
 
   const cleanFilePath = dataset.filePath?.trim() || undefined;
-  const ephemeral = options?.ephemeral ?? !cleanFilePath;
+  const ephemeral = !cleanFilePath || Boolean(options?.ephemeral);
 
   const now = options?.updatedAt ?? options?.createdAt ?? Date.now();
   return {

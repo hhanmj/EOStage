@@ -163,6 +163,7 @@ export function EgmsCatalogPanel({
   const [south, setSouth] = useState(defaultBbox ? String(defaultBbox[1]) : "");
   const [east, setEast] = useState(defaultBbox ? String(defaultBbox[2]) : "");
   const [north, setNorth] = useState(defaultBbox ? String(defaultBbox[3]) : "");
+  const [aoiDetached, setAoiDetached] = useState(false);
   const [includeMirror, setIncludeMirror] = useState(false);
   const [countryCode, setCountryCode] = useState("");
 
@@ -213,6 +214,16 @@ export function EgmsCatalogPanel({
     }
   }, [aoiGeojson]);
 
+  const lastAoiFingerprintRef = useRef(aoiFingerprint);
+  useEffect(() => {
+    if (aoiFingerprint === lastAoiFingerprintRef.current) return;
+    lastAoiFingerprintRef.current = aoiFingerprint;
+    setAoiDetached(false);
+  }, [aoiFingerprint]);
+
+  const effectiveAoiGeojson = aoiDetached ? null : aoiGeojson;
+  const effectiveAoiFingerprint = aoiDetached ? "" : aoiFingerprint;
+
   const scopeKey = useMemo(
     () =>
       [
@@ -227,13 +238,13 @@ export function EgmsCatalogPanel({
         north.trim(),
         includeMirror ? "mirror" : "official",
         includeMirror ? countryCode.trim().toUpperCase() : "",
-        aoiFingerprint,
+        effectiveAoiFingerprint,
       ].join("|"),
     [
-      aoiFingerprint,
       countryCode,
       downloadWorkspaceId,
       east,
+      effectiveAoiFingerprint,
       includeMirror,
       level,
       mapWorkspaceId,
@@ -244,6 +255,29 @@ export function EgmsCatalogPanel({
       west,
     ],
   );
+
+  const activeScopeRef = useRef(scopeKey);
+  activeScopeRef.current = scopeKey;
+
+  const handleManualBboxChange = useCallback(
+    (setter: React.Dispatch<React.SetStateAction<string>>, value: string) => {
+      setter(value);
+      if (aoiGeojson) {
+        setAoiDetached(true);
+      }
+    },
+    [aoiGeojson],
+  );
+
+  const handleResetToAoi = useCallback(() => {
+    setAoiDetached(false);
+    if (defaultBbox) {
+      setWest(String(defaultBbox[0]));
+      setSouth(String(defaultBbox[1]));
+      setEast(String(defaultBbox[2]));
+      setNorth(String(defaultBbox[3]));
+    }
+  }, [defaultBbox]);
 
   // Invalidate stale search results and bump sequence on any query scope change.
   const prevScopeRef = useRef(scopeKey);
@@ -276,18 +310,20 @@ export function EgmsCatalogPanel({
       setSearchError(t("panels.egms.bboxInvalid"));
       return;
     }
-    if (parsed.kind === "empty" && !aoiGeojson) {
+    if (parsed.kind === "empty" && !effectiveAoiGeojson) {
       setSearchError(t("panels.egms.bboxRequired"));
       return;
     }
 
     const seq = ++searchSeqRef.current;
+    // Clear stale results immediately on re-search.
+    setResponse(null);
     setSearching(true);
     try {
       const cleanCc = countryCode.trim().toUpperCase();
       const res = await egmsSearchTiles({
         ...(parsed.kind === "valid" ? { bbox: parsed.bbox } : {}),
-        ...(aoiGeojson ? { aoi_geojson: aoiGeojson } : {}),
+        ...(effectiveAoiGeojson ? { aoi_geojson: effectiveAoiGeojson } : {}),
         level,
         release,
         ...(level === "L3" ? { ortho_component: orthoComponent } : {}),
@@ -306,9 +342,9 @@ export function EgmsCatalogPanel({
       }
     }
   }, [
-    aoiGeojson,
     countryCode,
     east,
+    effectiveAoiGeojson,
     includeMirror,
     level,
     north,
@@ -322,7 +358,8 @@ export function EgmsCatalogPanel({
 
   const handleDownload = useCallback(
     async (tile: EgmsTileHit) => {
-      const dlKey = `${scopeKey}::${tile.id}`;
+      const dlScopeKey = scopeKey;
+      const dlKey = `${dlScopeKey}::${tile.id}`;
       const fallbackName = `${tile.id}.zip`;
       const filename = tile.filename?.trim() || fallbackName;
       const cleanDownloadWs = downloadWorkspaceId?.trim() || "";
@@ -344,11 +381,11 @@ export function EgmsCatalogPanel({
           ...(cleanDownloadWs ? { workspace_id: cleanDownloadWs } : {}),
         };
         const result = await egmsDownloadTile(request);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || activeScopeRef.current !== dlScopeKey) return;
         setDownloadedPaths((prev) => ({ ...prev, [dlKey]: result.relative_path }));
         onTileDownloaded?.(result, tile);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || activeScopeRef.current !== dlScopeKey) return;
         setDownloadErrors((prev) => ({
           ...prev,
           [dlKey]: t("panels.egms.errorDownload", { error: resolveErrorMessage(err) }),
@@ -412,7 +449,7 @@ export function EgmsCatalogPanel({
             "shrink-0 border-transparent",
             includeMirror
               ? "bg-sp-warning-bg text-sp-warning-text"
-              : "bg-primary/12 text-primary",
+              : "bg-sp-accent-strong text-sp-accent-ink",
           )}
         >
           {includeMirror ? (
@@ -516,7 +553,7 @@ export function EgmsCatalogPanel({
             <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{t("panels.egms.bboxLabel")}</span>
           </span>
-          {aoiGeojson && (
+          {effectiveAoiGeojson && (
             <Badge
               variant="neutral"
               data-testid="egms-aoi-polygon-badge"
@@ -525,13 +562,25 @@ export function EgmsCatalogPanel({
               {t("panels.egms.aoiPolygonActiveBadge")}
             </Badge>
           )}
+          {aoiGeojson && aoiDetached && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              data-testid="egms-reset-aoi-btn"
+              className="h-6 px-2 text-xs"
+              onClick={handleResetToAoi}
+            >
+              {t("panels.egms.resetToAoiBtn")}
+            </Button>
+          )}
         </div>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <Input
             aria-label={t("panels.egms.bboxWest")}
             data-testid="egms-bbox-west"
             value={west}
-            onChange={(e) => setWest(e.target.value)}
+            onChange={(e) => handleManualBboxChange(setWest, e.target.value)}
             placeholder={t("panels.egms.bboxWest")}
             inputMode="decimal"
           />
@@ -539,7 +588,7 @@ export function EgmsCatalogPanel({
             aria-label={t("panels.egms.bboxSouth")}
             data-testid="egms-bbox-south"
             value={south}
-            onChange={(e) => setSouth(e.target.value)}
+            onChange={(e) => handleManualBboxChange(setSouth, e.target.value)}
             placeholder={t("panels.egms.bboxSouth")}
             inputMode="decimal"
           />
@@ -547,7 +596,7 @@ export function EgmsCatalogPanel({
             aria-label={t("panels.egms.bboxEast")}
             data-testid="egms-bbox-east"
             value={east}
-            onChange={(e) => setEast(e.target.value)}
+            onChange={(e) => handleManualBboxChange(setEast, e.target.value)}
             placeholder={t("panels.egms.bboxEast")}
             inputMode="decimal"
           />
@@ -555,7 +604,7 @@ export function EgmsCatalogPanel({
             aria-label={t("panels.egms.bboxNorth")}
             data-testid="egms-bbox-north"
             value={north}
-            onChange={(e) => setNorth(e.target.value)}
+            onChange={(e) => handleManualBboxChange(setNorth, e.target.value)}
             placeholder={t("panels.egms.bboxNorth")}
             inputMode="decimal"
           />
@@ -651,7 +700,7 @@ export function EgmsCatalogPanel({
               className={cn(
                 "border-transparent",
                 resultIsOfficial
-                  ? "bg-primary/12 text-primary"
+                  ? "bg-sp-accent-strong text-sp-accent-ink"
                   : "bg-sp-warning-bg text-sp-warning-text",
               )}
             >

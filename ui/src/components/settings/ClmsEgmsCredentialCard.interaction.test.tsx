@@ -89,11 +89,13 @@ describe("ClmsEgmsCredentialCard", () => {
       fireEvent.change(textarea, { target: { value: makeSyntheticKeyJson() } });
       fireEvent.click(view.getByTestId("clms-egms-save-btn"));
 
-      // Textarea MUST be cleared immediately on dispatch while save IPC is still pending.
+      // Textarea MUST be cleared immediately on dispatch while save IPC is still pending,
+      // and Clear button MUST be disabled while Save IPC is in flight.
       await waitFor(() => {
         assert.equal(textarea.value, "");
         assert.equal(savedPayloads.length, 1);
       });
+      assert.equal((view.getByTestId("clms-egms-clear-btn") as HTMLButtonElement).disabled, true);
       assert.ok(!view.container.innerHTML.includes(SYNTHETIC_MARKER));
 
       resolveSave?.();
@@ -312,5 +314,45 @@ describe("ClmsEgmsCredentialCard", () => {
     assert.ok(card, "expected #clms-egms-settings-card mounted in AccountsSettingsTab");
     assert.equal(card.querySelector('[role="alert"]'), null);
     assert.equal(card.getAttribute("data-egms-credential-status"), "none");
+  });
+
+  it("shows an error instead of cleared-success when clear returns status still set or unavailable", async () => {
+    setEgmsInvokerForTest(async <T,>(command: string) => {
+      if (command === "egms_credential_status") {
+        return {
+          status: "set",
+          configured: true,
+          keyring_service: CLMS_EGMS_KEYRING_SERVICE,
+        } as T;
+      }
+      if (command === "egms_credential_clear") {
+        return {
+          status: "set",
+          configured: true,
+          keyring_service: CLMS_EGMS_KEYRING_SERVICE,
+        } as T;
+      }
+      throw new Error(`unexpected ${command}`);
+    });
+
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+    const view = render(
+      <I18nProvider>
+        <ClmsEgmsCredentialCard />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.equal(view.getByTestId("clms-egms-status-badge").textContent?.trim(), "Ready");
+    });
+
+    fireEvent.click(view.getByTestId("clms-egms-clear-btn"));
+    const confirmDialog = await waitFor(() => view.getByTestId("clms-egms-clear-confirm"));
+    fireEvent.click(confirmDialog.querySelectorAll("button")[1] as HTMLButtonElement);
+
+    await waitFor(() => {
+      assert.equal(view.getByTestId("clms-egms-feedback").getAttribute("role"), "alert");
+      assert.equal(view.getByTestId("clms-egms-status-badge").textContent?.trim(), "Ready");
+    });
   });
 });

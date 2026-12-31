@@ -110,6 +110,18 @@ describe("egmsDeckAdapter", () => {
     assert.equal(resDefault.data[0].meanVelocityMmYr, 0);
     assert.deepEqual(resDefault.bbox, [11.1, 43.1, 11.2, 43.2]);
 
+    // When requireTemporalCoherence is explicitly false (e.g. L3 Ortho without coherence column),
+    // missing coherence is allowed while present values are still strictly validated against [min, 1.0].
+    const resOptionalCoh = filterAndColorEgmsSamples(dataset, {
+      temporalCoherenceMin: 0.7,
+      requireTemporalCoherence: false,
+      nodataValue: -9999,
+    });
+    assert.deepEqual(
+      resOptionalCoh.data.map((d) => d.id),
+      ["p-zero", "p-edge", "p-coh-missing"],
+    );
+
     // When temporalCoherenceMin is 0.0, finite coherence 0.0 and missing coherence are kept,
     // while out-of-range (1.5, -0.1) and NaN coherence are still rejected.
     const resAllCoh = filterAndColorEgmsSamples(dataset, {
@@ -199,6 +211,25 @@ describe("egmsDeckAdapter", () => {
     };
     assert.equal(isValidCommunityMirrorDataset(invalidL3Mirror), false);
     assert.throws(() => buildEgmsDeckLayerInput(invalidL3Mirror), /EGMS_MIRROR_PROVENANCE_INVALID/);
+
+    // Explicit layerId still namespaces by provenance, and tile-A vs tile-a NEVER collide!
+    const caseUpper = buildEgmsDeckLayerInput(
+      { ...l2aOfficial, id: "tile-A" },
+      { ephemeral: false },
+    );
+    const caseLower = buildEgmsDeckLayerInput({ ...l2aOfficial, id: "tile-a" });
+    assert.notEqual(caseUpper.id, caseLower.id);
+    assert.equal(caseUpper.metadata?.ephemeral, true, "ephemeral:false without filePath must stay ephemeral");
+
+    const explicitOfficial = buildEgmsDeckLayerInput(l2aOfficial, { layerId: "shared-id" });
+    const explicitMirror = buildEgmsDeckLayerInput(
+      { ...l2aMirror, filePath: undefined },
+      { layerId: "shared-id" },
+    );
+    assert.notEqual(explicitOfficial.id, explicitMirror.id);
+    assert.ok(explicitOfficial.id.includes("official"));
+    assert.ok(explicitMirror.id.includes("mirror"));
+    assert.equal(explicitMirror.metadata?.ephemeral, true);
 
     // Official L3 100 m grid builds cleanly with GridCellLayer + component in ID
     const l3Official: EgmsGridDatasetPayload = {

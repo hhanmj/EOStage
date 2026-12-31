@@ -804,7 +804,7 @@ export function DataSourceCatalogModal({
         return;
       }
 
-      if (isOpenScienceMode || isCompareOpen) return;
+      if (isSpecialDiscoveryMode || isCompareOpen) return;
 
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -830,7 +830,7 @@ export function DataSourceCatalogModal({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, isCompareOpen, isOpenScienceMode, filteredItems, highlightedId, currentItem]);
+  }, [isOpen, isCompareOpen, isSpecialDiscoveryMode, filteredItems, highlightedId, currentItem]);
 
   if (!isOpen) return null;
 
@@ -2217,7 +2217,7 @@ export function DataSourceCatalogModal({
         </div>
 
         {/* 底部多数据源对比栏 */}
-        {!lockedToGee && !isOpenScienceMode && !isCompareOpen && comparedItems.length > 0 && (
+        {!lockedToGee && !isSpecialDiscoveryMode && !isCompareOpen && comparedItems.length > 0 && (
           <div
             data-testid="catalog-comparison-bar"
             className="shrink-0 h-11 px-3 border-t border-sp-line bg-sp-surface-muted flex items-center justify-between gap-2 text-xs"

@@ -339,4 +339,54 @@ describe("EgmsCatalogPanel", () => {
     assert.equal(/脚印|足迹/.test(zhStrings), false, "zh-CN EGMS strings must use 范围 only");
     assert.ok(zhStrings.includes("范围"));
   });
+
+  it("detaches parent aoiGeojson when bbox is manually edited and restores it on Reset to AOI", async () => {
+    const requests: EgmsSearchTilesRequest[] = [];
+    setEgmsInvokerForTest(async <T,>(command: string, args?: Record<string, unknown>) => {
+      if (command === "egms_search_tiles") {
+        requests.push(args?.request as EgmsSearchTilesRequest);
+        return {
+          ok: true,
+          credential_status: "set",
+          query_ids: ["q1"],
+          tile_count: 0,
+          tiles: [],
+          remote_bboxes_queried: [],
+          filtered_out_count: 0,
+          release: "2020-2025",
+          provenance: OFFICIAL_EGMS_PROVENANCE,
+          attribution: EGMS_ATTRIBUTION,
+        } as T;
+      }
+      throw new Error(`unexpected ${command}`);
+    });
+
+    const parentPoly = {
+      type: "Polygon",
+      coordinates: [[[11, 43], [12, 43], [12, 44], [11, 44], [11, 43]]],
+    };
+
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+    const view = render(
+      <I18nProvider>
+        <EgmsCatalogPanel defaultBbox={[11, 43, 12, 44]} aoiGeojson={parentPoly} />
+      </I18nProvider>,
+    );
+
+    assert.ok(view.getByTestId("egms-aoi-polygon-badge"));
+    fireEvent.change(view.getByTestId("egms-bbox-west"), { target: { value: "10" } });
+    assert.equal(view.queryByTestId("egms-aoi-polygon-badge"), null);
+    assert.ok(view.getByTestId("egms-reset-aoi-btn"));
+
+    fireEvent.click(view.getByTestId("egms-search-btn"));
+    await waitFor(() => {
+      assert.equal(requests.length, 1);
+    });
+    assert.equal("aoi_geojson" in requests[0], false);
+    assert.deepEqual(requests[0].bbox, [10, 43, 12, 44]);
+
+    fireEvent.click(view.getByTestId("egms-reset-aoi-btn"));
+    assert.ok(view.getByTestId("egms-aoi-polygon-badge"));
+    assert.equal((view.getByTestId("egms-bbox-west") as HTMLInputElement).value, "11");
+  });
 });
