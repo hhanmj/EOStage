@@ -197,14 +197,27 @@ pub(crate) fn current_cds_env_digest() -> [u8; 32] {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
     for var in ["CDSAPI_KEY", "ECMWF_DATASTORES_KEY"] {
-        let present = std::env::var(var).is_ok_and(|v| !v.trim().is_empty());
-        hasher.update([u8::from(present)]);
+        let state_byte = match std::env::var(var).map(zeroize::Zeroizing::new) {
+            Ok(raw) => {
+                let valid = !raw.chars().any(char::is_control)
+                    && raw.encode_utf16().count() <= 1280
+                    && !raw.trim().is_empty()
+                    && !raw.trim().chars().any(char::is_whitespace);
+                if valid {
+                    2_u8
+                } else {
+                    1_u8
+                }
+            }
+            Err(_) => 0_u8,
+        };
+        hasher.update([state_byte]);
     }
     let rc_path = std::env::var("CDSAPI_RC")
         .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+        .map(zeroize::Zeroizing::new)
+        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+        .map(|s| PathBuf::from(s.trim()))
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())

@@ -3379,11 +3379,13 @@ pub fn with_desktop_clms_egms_service_key<T>(
 fn validate_cds_api_key(
     raw_key: &str,
 ) -> Result<zeroize::Zeroizing<String>, DesktopCredentialError> {
-    let key = zeroize::Zeroizing::new(raw_key.trim().to_owned());
-    if key.is_empty()
-        || key.encode_utf16().count() > MAX_CDS_KEY_UTF16_UNITS
-        || key.chars().any(|c| c.is_control() || c.is_whitespace())
+    if raw_key.encode_utf16().count() > MAX_CDS_KEY_UTF16_UNITS
+        || raw_key.chars().any(char::is_control)
     {
+        return Err(DesktopCredentialError::InvalidInput);
+    }
+    let key = zeroize::Zeroizing::new(raw_key.trim().to_owned());
+    if key.is_empty() || key.chars().any(char::is_whitespace) {
         return Err(DesktopCredentialError::InvalidInput);
     }
     Ok(key)
@@ -3440,10 +3442,14 @@ fn resolve_cds_rc_candidate_path(
         return Some(explicit.to_path_buf());
     }
     if let Some(from_env) = env_lookup(CDS_API_RC_ENV)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .map(zeroize::Zeroizing::new)
+        .filter(|s| !s.trim().is_empty())
     {
-        return Some(PathBuf::from(from_env));
+        let trimmed = from_env.trim();
+        if trimmed.chars().any(char::is_control) {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
     }
     home_dir.map(|h| h.join(".cdsapirc"))
 }
@@ -3479,8 +3485,11 @@ fn desktop_cds_status_with(
 ) -> String {
     let keyring_unavailable = match keyring_get(CDS_API_KEYRING_SERVICE, CDS_API_KEY_FIELD) {
         Ok(Some(raw)) => {
-            let _zeroized = zeroize::Zeroizing::new(raw);
-            return "keychain".to_owned();
+            let raw = zeroize::Zeroizing::new(raw);
+            if validate_cds_api_key(raw.as_str()).is_ok() {
+                return "keychain".to_owned();
+            }
+            false
         }
         Ok(None) => false,
         Err(_) => true,
@@ -6842,6 +6851,9 @@ mod credential_presence_tests {
             "",
             "   ",
             "abc\ndef",
+            "leading\nabc",
+            "trailing\n",
+            "trailing\r\n",
             "abc\rdef",
             "abc\tdef",
             "has space",
@@ -6856,6 +6868,16 @@ mod credential_presence_tests {
                 "expected InvalidInput for invalid CDS key"
             );
         }
+
+        // Corrupted keyring entry is NOT falsely reported as configured "keychain".
+        let _ = keyring_set(CDS_API_KEYRING_SERVICE, CDS_API_KEY_FIELD, "bad\nkey");
+        let no_env_check = |_: &str| None::<String>;
+        assert_eq!(
+            desktop_cds_status_with(no_env_check, None, None),
+            "none",
+            "corrupted keyring entry must not report configured keychain"
+        );
+        let _ = keyring_delete(CDS_API_KEYRING_SERVICE, CDS_API_KEY_FIELD);
 
         let tmp_home = std::env::temp_dir().join(format!(
             "eostage-cds-cred-test-{}-{}",
