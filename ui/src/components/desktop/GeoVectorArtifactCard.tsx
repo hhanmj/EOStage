@@ -15,7 +15,7 @@ import {
   type GeoVectorArtifactRecord,
   type GeoVectorFeatureCounts,
 } from "@/lib/geoVectorClient";
-import type { MapWorkspaceId } from "@/lib/mapLayerStore";
+import type { MapWorkspaceId } from "@/lib/mapLayers/unifiedTypes";
 
 export interface GeoVectorArtifactCardProps {
   toolId: string;

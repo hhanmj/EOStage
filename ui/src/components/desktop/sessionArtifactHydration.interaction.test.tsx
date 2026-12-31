@@ -7,12 +7,10 @@ import {
   resetSessionArtifactHydrationStateForTest,
 } from "../../lib/sessionArtifactHydration";
 import {
-  getGeeLayerStoreSnapshot,
   pushGeeArtifactToMap,
-  resetGeeLayerStoreForTest,
   type GeeArtifactRecord,
 } from "../../lib/geeCloudSuiteClient";
-import { getWorkspaceCloudSnapshot } from "../../lib/mapLayerStore";
+import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 
 function artifactRecord(artifactId: string, extra: Partial<GeeArtifactRecord> = {}): GeeArtifactRecord {
   return {
@@ -33,7 +31,7 @@ function artifactRecord(artifactId: string, extra: Partial<GeeArtifactRecord> = 
 }
 
 beforeEach(() => {
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   resetSessionArtifactHydrationStateForTest();
 });
 
@@ -68,11 +66,15 @@ test("history replay hydrates agent:<sessionId> once per artifact id + event seq
   assert.deepEqual(readCalls, [["sess-a", "gee-art-history-1"]]);
   assert.equal(hasHydratedSessionArtifact("agent:sess-a", "gee-art-history-1", 12), true);
 
-  const layers = getGeeLayerStoreSnapshot("agent:sess-a").layers;
-  assert.equal(layers.length, 1);
-  assert.equal(layers[0].id, "gee-art-history-1");
-  assert.equal(layers[0].createdAtEventSeq, 12);
-  assert.equal(getGeeLayerStoreSnapshot("manual").layers.length, 0, "history replay must stay workspace-isolated");
+  const ws = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-a");
+  assert.equal(ws.orderedLayerIds.length, 1);
+  assert.equal(ws.orderedLayerIds[0], "gee-art-history-1");
+  assert.equal(ws.layersById["gee-art-history-1"]?.provenance.agentTurnSeq, 12);
+  assert.equal(
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds.length,
+    0,
+    "history replay must stay workspace-isolated",
+  );
   assert.equal(JSON.stringify(events), eventsSnapshot, "replay must not re-emit/mutate chat events");
 
   // Idempotent: a second reload of the same session adds no duplicate layer and skips the IPC read.
@@ -86,7 +88,7 @@ test("history replay hydrates agent:<sessionId> once per artifact id + event seq
   });
   assert.equal(second, 0);
   assert.deepEqual(readCalls, [["sess-a", "gee-art-history-1"]]);
-  assert.equal(getGeeLayerStoreSnapshot("agent:sess-a").layers.length, 1);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-a").orderedLayerIds.length, 1);
 });
 
 test("card-driven artifact registrations use created_at_event_seq for dedupe, rollback and dual-swipe hydration", async () => {
@@ -121,18 +123,19 @@ test("card-driven artifact registrations use created_at_event_seq for dedupe, ro
     readArtifact: async () => record,
   });
   assert.equal(hydrated, 1);
-  const layers = getGeeLayerStoreSnapshot("agent:sess-card").layers;
+  const ws = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-card");
   assert.deepEqual(
-    layers.map((layer) => layer.id).sort(),
+    [...ws.orderedLayerIds].sort(),
     ["gee-art-change-1-after", "gee-art-change-1-before"],
   );
-  assert.ok(layers.every((layer) => layer.createdAtEventSeq === 12));
-  const cloudSwipe = getWorkspaceCloudSnapshot("agent:sess-card").swipe;
-  assert.equal(cloudSwipe.enabled, true);
-  assert.equal(cloudSwipe.leftLayerId, "gee-art-change-1-before");
-  assert.equal(cloudSwipe.rightLayerId, "gee-art-change-1-after");
+  assert.ok(
+    ws.orderedLayerIds.every((id) => ws.layersById[id]?.provenance.agentTurnSeq === 12),
+  );
+  assert.equal(ws.swipe.active, true);
+  assert.equal(ws.swipe.leftLayerId, "gee-art-change-1-before");
+  assert.equal(ws.swipe.rightLayerId, "gee-art-change-1-after");
   assert.equal(
-    getGeeLayerStoreSnapshot("agent:sess-card").zoomTarget,
+    ws.viewportCommand,
     null,
     "silent history hydration of a swipe artifact must not create a zoom target",
   );
@@ -147,7 +150,7 @@ test("silent swipe history hydration preserves the existing zoom target when aut
     createdAtEventSeq: 1,
     autoZoom: true,
   });
-  const beforeZoom = getGeeLayerStoreSnapshot("agent:sess-swipe-zoom").zoomTarget;
+  const beforeZoom = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-swipe-zoom").viewportCommand;
   assert.ok(beforeZoom, "anchor layer should set an initial zoom target");
 
   const changeRecord = artifactRecord("gee-art-change-zoom", {
@@ -177,10 +180,10 @@ test("silent swipe history hydration preserves the existing zoom target when aut
     autoZoom: false,
   });
   assert.equal(hydrated, 1);
-  const snapshot = getGeeLayerStoreSnapshot("agent:sess-swipe-zoom");
-  assert.equal(snapshot.swipe.enabled, true);
+  const snapshot = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-swipe-zoom");
+  assert.equal(snapshot.swipe.active, true);
   assert.deepEqual(
-    snapshot.zoomTarget,
+    snapshot.viewportCommand,
     beforeZoom,
     "autoZoom:false swipe restoration must preserve the existing viewport target",
   );
@@ -226,7 +229,7 @@ test("history replay falls back to legacy gee_artifact events and skips artifact
   });
   assert.equal(hydrated, 1);
   assert.deepEqual(
-    getGeeLayerStoreSnapshot("agent:sess-old").layers.map((layer) => layer.id),
+    unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-old").orderedLayerIds,
     ["gee-art-legacy-1"],
   );
 });

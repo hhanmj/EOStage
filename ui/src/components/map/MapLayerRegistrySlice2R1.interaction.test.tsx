@@ -8,15 +8,7 @@ import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { waitFor } from "@testing-library/react";
 import { createMapLibreRuntime } from "../../test-utils/mapLibreRuntime";
 import { LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
-import {
-  pushWorkspaceCloudLayer,
-  registerExternalMapLayer,
-  reorderLayer,
-  resetMapLayerStoreForTest,
-  syncDerivedMapLayers,
-} from "../../lib/mapLayerStore";
-import { pushGeeMapLayer, resetGeeLayerStoreForTest } from "../../lib/geeCloudSuiteClient";
-import { resetMapLayerRegistryForTest } from "../../lib/mapLayers/mapLayerRegistry";
+import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 import { makeReconcilerBaseLayerId } from "../../lib/spatial/mapLayerReconciler";
 import { VECTOR_FEATURE_INDEX_PROP } from "../../lib/spatial/vectorHitResolver";
 import { WorkbenchGlobeMap } from "../WorkbenchGlobeMap";
@@ -27,16 +19,12 @@ const SRC_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "
 beforeEach(() => {
   window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
   setCurrentLocale("zh-CN");
-  resetMapLayerStoreForTest();
-  resetMapLayerRegistryForTest();
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
 });
 
 afterEach(() => {
   cleanup();
-  resetMapLayerStoreForTest();
-  resetMapLayerRegistryForTest();
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
 });
 
 test("R1 P0-1: DesktopAgentWorkbench wires workspace-scoped onVectorAoiImported and WorkbenchMap fails closed on non-manual workspaces", () => {
@@ -61,7 +49,6 @@ test("R1 P0-1: DesktopAgentWorkbench wires workspace-scoped onVectorAoiImported 
     /const\s+singleRing\s*=\s*extractEditableSingleRingAoi\(geom as Json\);\s*if\s*\(singleRing\)\s*\{\s*onPolygonDraw\(singleRing\);/,
   );
   // drawDisabled must gate onSetLayerAsAoi and onSetFeatureAsAoi
-  assert.match(mapSrc, /onSetLayerAsAoi=\{drawDisabled \? undefined : handleSetLayerAsAoi\}/);
   assert.match(mapSrc, /onSetLayerAsAoi=\{drawDisabled \? undefined : handleSetGisLayerAsAoi\}/);
   assert.match(mapSrc, /onSetFeatureAsAoi=\{drawDisabled \? undefined : handleSetVectorFeatureAsAoi\}/);
 });
@@ -79,82 +66,51 @@ test("R1 P1-2: WorkbenchGlobeMap imports makeReconcilerBaseLayerId, matches exac
 });
 
 test("R1 P1-3 & P2-2: WorkbenchMap rasterLegendEntries follow top-to-bottom store order, clean titles, and offset above panel bottom-left dock", () => {
-  pushWorkspaceCloudLayer(
+  unifiedMapLayerStore.upsertLayer(
+    "manual",
     {
       id: "ndvi-top",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
       title: "GEE::COPERNICUS/S2::NDVI Top",
-      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
-      operation: "ndvi",
       bbox: [110, 30, 111, 31],
-      visible: true,
-      opacity: 0.9,
       pinned: true,
-      tileUrlTemplate: "https://example.com/top/{z}/{x}/{y}.png",
-      visMin: -1,
-      visMax: 1,
-      palette: ["#d73027", "#1a9850"],
-      unit: "NDVI",
+      style: {
+        visible: true,
+        opacity: 0.9,
+        legend: { min: -1, max: 1, palette: ["#d73027", "#1a9850"], unit: "NDVI" },
+      },
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://example.com/top/{z}/{x}/{y}.png",
+        bounds: [110, 30, 111, 31],
+      },
     },
-    false,
-    "manual",
+    { autoZoom: false, placeOnTop: true },
   );
-  pushWorkspaceCloudLayer(
+  unifiedMapLayerStore.upsertLayer(
+    "manual",
     {
       id: "ndwi-second",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
       title: "NDWI Second",
-      datasetId: "COPERNICUS/S2_SR_HARMONIZED",
-      operation: "ndwi",
       bbox: [110, 30, 111, 31],
-      visible: true,
-      opacity: 0.9,
       pinned: true,
-      tileUrlTemplate: "https://example.com/second/{z}/{x}/{y}.png",
-      visMin: -0.5,
-      visMax: 0.5,
-      palette: ["#ffffff", "#0000ff"],
-      unit: "NDWI",
+      style: {
+        visible: true,
+        opacity: 0.9,
+        legend: { min: -0.5, max: 0.5, palette: ["#ffffff", "#0000ff"], unit: "NDWI" },
+      },
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://example.com/second/{z}/{x}/{y}.png",
+        bounds: [110, 30, 111, 31],
+      },
     },
-    false,
-    "manual",
+    { autoZoom: false, placeOnTop: false },
   );
-  syncDerivedMapLayers("manual", [
-    {
-      id: "gee:ndvi-top",
-      kind: "gee_raster",
-      group: "overlay",
-      origin: "gee",
-      title: "GEE::COPERNICUS/S2::NDVI Top",
-      persistence: "ephemeral",
-      visible: true,
-      opacity: 0.9,
-      pinned: true,
-      removable: true,
-      reorderable: true,
-      swipeEligible: true,
-      status: "ready",
-      capabilities: { flat: true, globe: true },
-      legend: { continuous: { min: -1, max: 1, palette: ["#d73027", "#1a9850"], unit: "NDVI" } },
-      source: { geeLayerId: "ndvi-top", bbox: { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" } },
-    },
-    {
-      id: "gee:ndwi-second",
-      kind: "gee_raster",
-      group: "overlay",
-      origin: "gee",
-      title: "NDWI Second",
-      persistence: "ephemeral",
-      visible: true,
-      opacity: 0.9,
-      pinned: true,
-      removable: true,
-      reorderable: true,
-      swipeEligible: true,
-      status: "ready",
-      capabilities: { flat: true, globe: true },
-      legend: { continuous: { min: -0.5, max: 0.5, palette: ["#ffffff", "#0000ff"], unit: "NDWI" } },
-      source: { geeLayerId: "ndwi-second", bbox: { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" } },
-    },
-  ]);
+  // Both layers are already in unifiedMapLayerStore in top-to-bottom order.
 
   const view = render(
     <WorkbenchMap
@@ -257,16 +213,16 @@ test("Codex P1: Set as AOI preserves full unclipped source polygon even when que
     ],
   };
 
-  registerExternalMapLayer("manual", {
+  unifiedMapLayerStore.upsertLayer("manual", {
     id: "study:wide-basin",
-    providerId: "study-plugin",
-    kind: "external_vector",
+    origin: "local_file",
+    renderKind: "geojson_vector",
     title: "Wide Study Basin",
-    persistence: "persistent",
-    opacity: 0.9,
-    source: {
-      bbox: { west: 100, south: 20, east: 120, north: 40, crs: "EPSG:4326" },
-      geojson: {
+    bbox: [100, 20, 120, 40],
+    style: { visible: true, opacity: 0.9 },
+    payload: {
+      renderKind: "geojson_vector",
+      data: {
         type: "FeatureCollection",
         features: [
           {
@@ -349,16 +305,16 @@ test("Codex P1: Set as AOI preserves full unclipped source polygon even when que
 });
 
 test("Codex P2: clicking -outline layer hits on external and GEE vectors resolves to the real layer ID and keeps the inspector open", async () => {
-  registerExternalMapLayer("manual", {
+  unifiedMapLayerStore.upsertLayer("manual", {
     id: "insar:coherence",
-    providerId: "insar-plugin",
-    kind: "external_vector",
+    origin: "insar_product",
+    renderKind: "geojson_vector",
     title: "InSAR Coherence Boundary",
-    persistence: "persistent",
-    opacity: 0.9,
-    source: {
-      bbox: { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" },
-      geojson: {
+    bbox: [110, 30, 111, 31],
+    style: { visible: true, opacity: 0.9 },
+    payload: {
+      renderKind: "geojson_vector",
+      data: {
         type: "FeatureCollection",
         features: [
           {
@@ -377,31 +333,31 @@ test("Codex P2: clicking -outline layer hits on external and GEE vectors resolve
     },
   });
 
-  pushGeeMapLayer({
+  unifiedMapLayerStore.upsertLayer("manual", {
     id: "gee-boundary",
+    origin: "gee_cloud",
+    renderKind: "geojson_vector",
     title: "GEE Watershed Outline",
-    datasetId: "WWF/HydroSHEDS",
-    operation: "vector",
     bbox: [110, 30, 111, 31],
-    visible: true,
-    opacity: 0.85,
-    pinned: false,
-    tileUrlTemplate: null,
-    vectorGeoJson: {
-      type: "FeatureCollection",
-      features: [
-        {
-          type: "Feature",
-          properties: { watershed_id: "WS-09" },
-          geometry: {
-            type: "LineString",
-            coordinates: [
-              [110.2, 30.3],
-              [110.8, 30.7],
-            ],
+    style: { visible: true, opacity: 0.85 },
+    payload: {
+      renderKind: "geojson_vector",
+      data: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: { watershed_id: "WS-09" },
+            geometry: {
+              type: "LineString",
+              coordinates: [
+                [110.2, 30.3],
+                [110.8, 30.7],
+              ],
+            },
           },
-        },
-      ],
+        ],
+      },
     },
   });
 

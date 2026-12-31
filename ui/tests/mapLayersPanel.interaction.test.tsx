@@ -10,11 +10,11 @@ import { createMapLibreRuntime } from "../src/test-utils/mapLibreRuntime";
 import { act, waitFor } from "@testing-library/react";
 import { LOCALE_STORAGE_KEY } from "../src/i18n";
 import {
-  getMapLayerStoreSnapshot,
-  registerExternalMapLayer,
-  resetMapLayerStoreForTest,
-  setGroupVisibility,
-} from "../src/lib/mapLayerStore";
+  getUnifiedTestSnapshot as getMapLayerStoreSnapshot,
+  registerExternalUnifiedTestLayer as registerExternalMapLayer,
+  resetUnifiedTestStore as resetMapLayerStoreForTest,
+  setUnifiedTestGroupVisibility as setGroupVisibility,
+} from "../src/test-utils/unifiedLayerTestHelper";
 import {
   ANCHOR_AOI_TOP,
   ANCHOR_RASTER_TOP,

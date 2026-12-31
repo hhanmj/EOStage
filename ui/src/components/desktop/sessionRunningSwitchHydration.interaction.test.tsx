@@ -14,11 +14,8 @@ import {
 } from "@/lib/desktopShellBridge";
 import { createWorkbenchTestDesktopShellBridge } from "@/test-utils/workbenchDesktopBridge";
 import { emitLocalDesktopHostEvent } from "@/lib/desktopHostEvents";
-import {
-  getGeeLayerStoreSnapshot,
-  resetGeeLayerStoreForTest,
-  type GeeArtifactRecord,
-} from "@/lib/geeCloudSuiteClient";
+import type { GeeArtifactRecord } from "@/lib/geeCloudSuiteClient";
+import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
 import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
 
 function artifact(artifactId: string): GeeArtifactRecord {
@@ -231,11 +228,11 @@ function createRunningSessionBridge(
 test.afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
 });
 
 test("high-seq → running low-seq session switch hydrates history and processes only seq > cursor live", async () => {
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   const { DesktopAgentWorkbench } = await loadDesktopAgentWorkbench();
   const { pollCalls } = createRunningSessionBridge({
     "sess-high": {
@@ -265,8 +262,8 @@ test("high-seq → running low-seq session switch hydrates history and processes
   // First load a high-seq session (max seq 40) so its cursor would otherwise poison the switch.
   await waitFor(() =>
     assert.ok(
-      getGeeLayerStoreSnapshot("agent:sess-high").layers.some(
-        (layer) => layer.id === "gee-art-high-40",
+      unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-high").orderedLayerIds.includes(
+        "gee-art-high-40",
       ),
     ),
   );
@@ -284,17 +281,16 @@ test("high-seq → running low-seq session switch hydrates history and processes
 
   await waitFor(() =>
     assert.ok(
-      getGeeLayerStoreSnapshot("agent:sess-low").layers.some(
-        (layer) => layer.id === "gee-art-low-6",
+      unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-low").orderedLayerIds.includes(
+        "gee-art-low-6",
       ),
     ),
   );
-  const hydratedLayer = getGeeLayerStoreSnapshot("agent:sess-low").layers.find(
-    (layer) => layer.id === "gee-art-low-6",
-  );
-  assert.equal(hydratedLayer?.createdAtEventSeq, 6, "historical artifact keeps its originating seq");
+  const hydratedLayer =
+    unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-low").layersById["gee-art-low-6"];
+  assert.equal(hydratedLayer?.provenance.agentTurnSeq, 6, "historical artifact keeps its originating seq");
   assert.equal(
-    getGeeLayerStoreSnapshot("agent:sess-low").zoomTarget,
+    unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-low").viewportCommand,
     null,
     "history replay must not autoZoom",
   );
@@ -311,15 +307,14 @@ test("high-seq → running low-seq session switch hydrates history and processes
   });
   await waitFor(() =>
     assert.ok(
-      getGeeLayerStoreSnapshot("agent:sess-low").layers.some(
-        (layer) => layer.id === "gee-art-live-13" && layer.createdAtEventSeq === 13,
-      ),
+      unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-low").layersById["gee-art-live-13"]
+        ?.provenance.agentTurnSeq === 13,
     ),
   );
 });
 
 test("zero-seq → multi-turn running session switch replays old turns silently without panel open or autoZoom", async () => {
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   const { DesktopAgentWorkbench } = await loadDesktopAgentWorkbench();
   createRunningSessionBridge({
     "sess-multi": {
@@ -353,21 +348,15 @@ test("zero-seq → multi-turn running session switch replays old turns silently 
   );
 
   await waitFor(() => {
-    const layers = getGeeLayerStoreSnapshot("agent:sess-multi").layers;
-    assert.ok(layers.some((layer) => layer.id === "gee-art-turn1-4"));
-    assert.ok(layers.some((layer) => layer.id === "gee-art-turn1-8"));
+    const ws = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-multi");
+    assert.ok(ws.orderedLayerIds.includes("gee-art-turn1-4"));
+    assert.ok(ws.orderedLayerIds.includes("gee-art-turn1-8"));
   });
-  const layers = getGeeLayerStoreSnapshot("agent:sess-multi").layers;
+  const ws = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-multi");
+  assert.equal(ws.layersById["gee-art-turn1-4"]?.provenance.agentTurnSeq, 4);
+  assert.equal(ws.layersById["gee-art-turn1-8"]?.provenance.agentTurnSeq, 8);
   assert.equal(
-    layers.find((layer) => layer.id === "gee-art-turn1-4")?.createdAtEventSeq,
-    4,
-  );
-  assert.equal(
-    layers.find((layer) => layer.id === "gee-art-turn1-8")?.createdAtEventSeq,
-    8,
-  );
-  assert.equal(
-    getGeeLayerStoreSnapshot("agent:sess-multi").zoomTarget,
+    ws.viewportCommand,
     null,
     "multi-turn running history must not autoZoom old turns",
   );
@@ -379,7 +368,7 @@ test("zero-seq → multi-turn running session switch replays old turns silently 
 });
 
 test("running current-turn plan/aoi events still auto-expand the split map and sync AOI", async () => {
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   const { DesktopAgentWorkbench } = await loadDesktopAgentWorkbench();
   createRunningSessionBridge({
     "sess-live": {
@@ -442,7 +431,7 @@ test("running current-turn plan/aoi events still auto-expand the split map and s
 });
 
 test("pending artifact hydration dropped when its turn is reverted before the read resolves", async () => {
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   const { DesktopAgentWorkbench } = await loadDesktopAgentWorkbench();
   let resolveArtifactRead: ((record: Record<string, unknown>) => void) | null = null;
   let readStartedResolve: (() => void) | null = null;
@@ -510,7 +499,7 @@ test("pending artifact hydration dropped when its turn is reverted before the re
     await new Promise((resolve) => setTimeout(resolve, 40));
   });
   assert.equal(
-    getGeeLayerStoreSnapshot("agent:sess-late-revert").layers.length,
+    unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-late-revert").orderedLayerIds.length,
     0,
     "late artifact hydration for a reverted turn must not reinsert its layer",
   );

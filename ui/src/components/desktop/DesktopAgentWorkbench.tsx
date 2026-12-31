@@ -67,10 +67,10 @@ import {
   subscribeGlobalCodeRunnerArtifactUpdated,
 } from "./codeRunner/codeRunnerSessionStore";
 import {
-  getMapLayerRegistrySnapshot,
-  registerLayer,
-  selectWorkspaceBucket,
-} from "@/lib/mapLayers/mapLayerRegistry";
+  unifiedMapLayerStore,
+} from "@/lib/mapLayers/unifiedMapLayerStore";
+import { useUnifiedMapLayerWorkspace } from "@/lib/mapLayers/useUnifiedMapLayerStore";
+import type { MapWorkspaceId } from "@/lib/mapLayers/unifiedTypes";
 import type { InlineCodeRunnerScriptOverride } from "./artifacts/ArtifactFilesPanel";
 
 /**
@@ -179,15 +179,9 @@ import {
 } from "@/shell/api/workbenchAgentHandoff";
 import {
   geeArtifactGet,
-  getGeeLayerStoreSnapshot,
   pushGeeArtifactToMap,
-  subscribeGeeLayerStore,
-  truncateWorkspaceGeeLayersFromSeq,
-  updateGeeMapLayer,
   type GeeArtifactRecord,
-  type GeeLayerStoreSnapshot,
 } from "@/lib/geeCloudSuiteClient";
-import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 import {
   hasHydratedSessionArtifact,
   hydrateSessionArtifactsOnLoad,
@@ -3022,16 +3016,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const agentMapWorkspaceId: MapWorkspaceId = activeSessionId
     ? `agent:${activeSessionId}`
     : "agent:draft";
-  const [agentGeeLayerSnap, setAgentGeeLayerSnap] = useState<GeeLayerStoreSnapshot>(() =>
-    getGeeLayerStoreSnapshot(agentMapWorkspaceId)
-  );
-  useEffect(() => {
-    setAgentGeeLayerSnap(getGeeLayerStoreSnapshot(agentMapWorkspaceId));
-    return subscribeGeeLayerStore(() => {
-      setAgentGeeLayerSnap(getGeeLayerStoreSnapshot(agentMapWorkspaceId));
-    });
-  }, [agentMapWorkspaceId]);
-  const hasAgentGeeLayers = agentGeeLayerSnap.layers.length > 0;
+  const agentUnifiedWorkspace = useUnifiedMapLayerWorkspace(agentMapWorkspaceId);
+  const agentGeeLayerCount = agentUnifiedWorkspace.orderedLayerIds.filter(
+    (id) => agentUnifiedWorkspace.layersById[id]?.origin === "gee_cloud",
+  ).length;
+  const hasAgentGeeLayers = agentGeeLayerCount > 0;
 
   const fitScenesOrAoiBounds = useCallback(
     (poolScenes: readonly SceneRow[]) => {
@@ -3054,13 +3043,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
         triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
         return;
       }
-      const topGeeBbox = getGeeLayerStoreSnapshot(agentMapWorkspaceId).layers[0]?.bbox;
-      if (topGeeBbox && topGeeBbox.every(Number.isFinite)) {
+      const ws = unifiedMapLayerStore.getWorkspaceSnapshot(agentMapWorkspaceId);
+      const topLayerBbox = ws.orderedLayerIds
+        .map((id) => ws.layersById[id]?.bbox)
+        .find((b) => Array.isArray(b) && b.length === 4 && b.every(Number.isFinite));
+      if (topLayerBbox) {
         triggerFocusBounds({
-          west: topGeeBbox[0],
-          south: topGeeBbox[1],
-          east: topGeeBbox[2],
-          north: topGeeBbox[3],
+          west: topLayerBbox[0],
+          south: topLayerBbox[1],
+          east: topLayerBbox[2],
+          north: topLayerBbox[3],
           crs: "EPSG:4326",
         });
         return;
@@ -3125,36 +3117,28 @@ function saveStoredSessionDraft(key: string, value: string): void {
           triggerFocusBounds(opts.bbox);
           return;
         }
-        const registryBucket = selectWorkspaceBucket(
-          getMapLayerRegistrySnapshot(),
-          agentMapWorkspaceId
-        );
-        let registryBbox: [number, number, number, number] | null = null;
-        for (const layerId of registryBucket.order) {
-          const layer = registryBucket.layersById[layerId];
+        const ws = unifiedMapLayerStore.getWorkspaceSnapshot(agentMapWorkspaceId);
+        let targetBbox: [number, number, number, number] | null = null;
+        for (const layerId of ws.orderedLayerIds) {
+          const layer = ws.layersById[layerId];
           if (
             !layer ||
-            (layer.sourceKind !== "geo_compute" && layer.sourceKind !== "gee_cloud")
+            (layer.origin !== "geo_compute" &&
+              layer.origin !== "gee_cloud" &&
+              layer.origin !== "local_file" &&
+              layer.origin !== "open_science" &&
+              layer.origin !== "insar_product")
           ) {
             continue;
           }
-          const candidate =
-            layer.bbox ??
-            (layer.renderSpec.renderKind === "raster_image" ||
-            layer.renderSpec.renderKind === "raster_tiles"
-              ? layer.renderSpec.bounds
-              : null);
-          if (candidate && candidate.every(Number.isFinite)) {
-            registryBbox = candidate;
+          if (layer.bbox && layer.bbox.length === 4 && layer.bbox.every(Number.isFinite)) {
+            targetBbox = layer.bbox;
             break;
           }
         }
-        if (!registryBbox && registryBucket.zoomCommand?.bbox?.every(Number.isFinite)) {
-          registryBbox = registryBucket.zoomCommand.bbox;
+        if (!targetBbox && ws.viewportCommand?.bbox?.every(Number.isFinite)) {
+          targetBbox = ws.viewportCommand.bbox;
         }
-        const geeSnap = getGeeLayerStoreSnapshot(agentMapWorkspaceId);
-        const targetBbox =
-          registryBbox ?? geeSnap.zoomTarget?.bbox ?? geeSnap.layers[0]?.bbox;
         if (targetBbox && targetBbox.every(Number.isFinite)) {
           triggerFocusBounds({
             west: targetBbox[0],
@@ -4948,8 +4932,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
           return;
         }
         openSplitPanel("map");
-        const [west, south, east, north] = pushed.layer.bbox;
-        triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
+        if (pushed.layer.bbox) {
+          const [west, south, east, north] = pushed.layer.bbox;
+          triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
+        }
       } catch (err) {
         if (!isCurrent()) return;
         setAttachmentError(
@@ -7319,15 +7305,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       if (!isBoundAcpSessionActive()) return;
                       const pushed = pushLocalGisResultToMapLayer(inspected, targetWorkspace);
                       if (pushed.ok) {
-                        const layerPatch: { title?: string; opacity?: number } = {};
                         if (layer.title && layer.title.trim() && layer.title.trim() !== pushed.layer.title) {
-                          layerPatch.title = layer.title.trim();
+                          unifiedMapLayerStore.updateLayerMeta(targetWorkspace, pushed.layer.id, {
+                            title: layer.title.trim(),
+                          });
                         }
                         if (typeof layer.opacity === "number" && Number.isFinite(layer.opacity)) {
-                          layerPatch.opacity = Math.max(0, Math.min(1, layer.opacity));
-                        }
-                        if (Object.keys(layerPatch).length > 0) {
-                          updateGeeMapLayer(pushed.layer.id, layerPatch, targetWorkspace);
+                          unifiedMapLayerStore.setLayerOpacity(
+                            targetWorkspace,
+                            pushed.layer.id,
+                            Math.max(0, Math.min(1, layer.opacity)),
+                          );
                         }
                         if (layer.flyTo && !validBbox && pushed.layer.bbox) {
                           const [west, south, east, north] = pushed.layer.bbox;
@@ -7371,10 +7359,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
       onSyncWorkingAoi,
       onUpdateWorkbenchAoi,
       openSplitPanel,
-      registerLayer,
       t,
       triggerFocusBounds,
-      updateGeeMapLayer,
     ]
   );
 
@@ -8483,7 +8469,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
-      truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq);
+      unifiedMapLayerStore.truncateWorkspaceFromSeq(agentMapWorkspaceId, beforeSeq);
       await handleSendText(trimmed, {
         attachments: fromWireAttachments(originalAttachments),
       });
@@ -8520,7 +8506,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
-      truncateWorkspaceGeeLayersFromSeq(`agent:${activeSessionId}`, beforeSeq);
+      unifiedMapLayerStore.truncateWorkspaceFromSeq(`agent:${activeSessionId}`, beforeSeq);
       await onAgentSessionTruncated?.({
         sessionId: activeSessionId,
         beforeSeq,
@@ -8566,7 +8552,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
-      truncateWorkspaceGeeLayersFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
+      unifiedMapLayerStore.truncateWorkspaceFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
       await onAgentSessionTruncated?.({
         sessionId: turnToken.sessionId!,
         beforeSeq,
@@ -8626,7 +8612,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
-        truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq);
+        unifiedMapLayerStore.truncateWorkspaceFromSeq(agentMapWorkspaceId, beforeSeq);
       }
       await onAgentSessionTruncated?.({
         sessionId: activeSessionId || "demo-session",
@@ -8676,7 +8662,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
-        truncateWorkspaceGeeLayersFromSeq(`agent:${activeSessionId}`, beforeSeq);
+        unifiedMapLayerStore.truncateWorkspaceFromSeq(`agent:${activeSessionId}`, beforeSeq);
       }
       await onAgentSessionTruncated?.({
         sessionId: activeSessionId,
@@ -8723,7 +8709,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
-        truncateWorkspaceGeeLayersFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
+        unifiedMapLayerStore.truncateWorkspaceFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
       }
       if (res?.aoi_restored) {
         void onSyncWorkingAoi?.();
@@ -9627,7 +9613,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         <span>
                           {hasAgentGeeLayers
                             ? t("agent.workbench.mapProvenanceLayers", {
-                                count: agentGeeLayerSnap.layers.length,
+                                count: agentGeeLayerCount,
                               })
                             : t("agent.workbench.mapProvenanceStudyArea")}
                         </span>

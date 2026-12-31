@@ -5,7 +5,7 @@ import { cloneElement, createElement } from "react";
 import { act, render, waitFor } from "@testing-library/react";
 import { WorkbenchMap } from "../src/components/WorkbenchMap";
 import { createMapLibreRuntime } from "../src/test-utils/mapLibreRuntime";
-import { resetMapLayerStoreForTest } from "../src/lib/mapLayerStore";
+import { resetUnifiedTestStore as resetMapLayerStoreForTest } from "../src/test-utils/unifiedLayerTestHelper";
 
 type Boundary = ReturnType<typeof createMapLibreRuntime>;
 type RenderedMap = { container: HTMLElement; globe: Boundary; rerender: (ui: ReturnType<typeof createElement>) => Promise<void> };

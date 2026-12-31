@@ -10,13 +10,7 @@ import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { WorkbenchMap } from "../WorkbenchMap";
 import { GisLayerManagerPanel } from "../map/GisLayerManagerPanel";
-import {
-  clearEphemeralLayers,
-  getMapLayerStoreSnapshot,
-  resetMapLayerStoreForTest,
-  setLayerOpacity,
-  setLayerVisibility,
-} from "../../lib/mapLayerStore";
+import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 import { computeXyzTileCoverageBbox } from "../../lib/xyzTileEstimator";
 import {
   LAST_DOWNLOAD_DIR_STORAGE_KEY,
@@ -73,7 +67,7 @@ const fakeImageLoader = async (url: string) =>
   ({ src: url, crossOrigin: "" }) as HTMLImageElement;
 
 test.beforeEach(() => {
-  resetMapLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   resetLastDownloadDirCacheForTests();
 });
 
@@ -174,7 +168,7 @@ test("AOI renders white outer casing directly beneath yellow outline with hollow
 
     // Adjust AOI opacity slider -> BOTH white casing and yellow outline update together.
     await act(async () => {
-      setLayerOpacity(workspaceId, "aoi:active", 0.4);
+      unifiedMapLayerStore.setLayerOpacity(workspaceId, "aoi:active", 0.4);
     });
     await waitFor(() => {
       const outlineOp = globe.state.paints.get("globe-aoi-fill-outline:line-opacity");
@@ -184,7 +178,7 @@ test("AOI renders white outer casing directly beneath yellow outline with hollow
 
     // Toggle AOI visibility off -> both casing and outline hide (no AOI features / visibility none).
     await act(async () => {
-      setLayerVisibility(workspaceId, "aoi:active", false);
+      unifiedMapLayerStore.setLayerVisibility(workspaceId, "aoi:active", false);
     });
     await waitFor(() => {
       assert.equal(globe.state.layouts["globe-aoi-fill-casing:visibility"], "none");
@@ -193,8 +187,8 @@ test("AOI renders white outer casing directly beneath yellow outline with hollow
 
     // Restore AOI visibility and switch 2D -> 3D globe -> identical SSOT casing + outline stack.
     await act(async () => {
-      setLayerVisibility(workspaceId, "aoi:active", true);
-      setLayerOpacity(workspaceId, "aoi:active", 0.8);
+      unifiedMapLayerStore.setLayerVisibility(workspaceId, "aoi:active", true);
+      unifiedMapLayerStore.setLayerOpacity(workspaceId, "aoi:active", 0.8);
     });
     fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
     await waitFor(() =>
@@ -331,10 +325,10 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
     assert.ok(globe.layers.has("globe-extra-xyz-tile-coverage-extent-fill"));
   });
 
-  // System persistence & pinned: must NOT be deleted by clearEphemeralLayers or enable Clear Temporary Layers
-  const layerRecord = getMapLayerStoreSnapshot().workspaces.manual?.layersById["xyz:tile-coverage-extent"];
-  assert.ok(layerRecord, "xyz:tile-coverage-extent must be registered in mapLayerStore");
-  assert.equal(layerRecord.persistence, "system");
+  // System persistence & pinned: must NOT be deleted by clearUnpinnedLayers or enable Clear Temporary Layers
+  const layerRecord =
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["xyz:tile-coverage-extent"];
+  assert.ok(layerRecord, "xyz:tile-coverage-extent must be registered in unifiedMapLayerStore");
   assert.equal(layerRecord.pinned, true);
   assert.equal(layerRecord.removable, false);
 
@@ -344,14 +338,14 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
     null,
     "xyz:tile-coverage-extent must NOT enable Clear Temporary Layers",
   );
-  // Calling clearEphemeralLayers directly must NOT remove xyz:tile-coverage-extent
+  // Calling clearUnpinnedLayers directly must NOT remove xyz:tile-coverage-extent
   await act(async () => {
-    const cleared = clearEphemeralLayers("manual");
+    const cleared = unifiedMapLayerStore.clearUnpinnedLayers("manual");
     assert.equal(cleared.includes("xyz:tile-coverage-extent"), false);
   });
   assert.ok(
-    getMapLayerStoreSnapshot().workspaces.manual?.layersById["xyz:tile-coverage-extent"],
-    "clearEphemeralLayers must preserve xyz:tile-coverage-extent",
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["xyz:tile-coverage-extent"],
+    "clearUnpinnedLayers must preserve xyz:tile-coverage-extent",
   );
 
   // GisLayerManagerPanel must NOT render "Set as AOI" button on xyz:tile-coverage-extent
@@ -381,7 +375,7 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
 
   // Hiding xyz:tile-coverage-extent via Eye toggle MUST hide BOTH map overlay AND legend badge
   await act(async () => {
-    setLayerVisibility("manual", "xyz:tile-coverage-extent", false);
+    unifiedMapLayerStore.setLayerVisibility("manual", "xyz:tile-coverage-extent", false);
   });
   await waitFor(() => {
     assert.equal(globe.layers.has("globe-extra-xyz-tile-coverage-extent-line"), false);
@@ -395,7 +389,7 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
     assert.equal(dockGrid.textContent?.includes("瓦片覆盖范围"), false);
   });
   await act(async () => {
-    setLayerVisibility("manual", "xyz:tile-coverage-extent", true);
+    unifiedMapLayerStore.setLayerVisibility("manual", "xyz:tile-coverage-extent", true);
   });
   await waitFor(() => {
     assert.ok(globe.layers.has("globe-extra-xyz-tile-coverage-extent-line"));

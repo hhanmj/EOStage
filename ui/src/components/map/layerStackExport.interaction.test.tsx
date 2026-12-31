@@ -5,11 +5,12 @@ import React from "react";
 import { act } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
+import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 import {
-  resetMapLayerStoreForTest,
-  syncDerivedMapLayers,
-  type DerivedMapLayerInput,
-} from "../../lib/mapLayerStore";
+  resetUnifiedTestStore as resetMapLayerStoreForTest,
+  syncTestDerivedLayers as syncDerivedMapLayers,
+} from "../../test-utils/unifiedLayerTestHelper";
+type DerivedMapLayerInput = Record<string, unknown>;
 import type {
   ExportWorkbenchVectorResult,
   SpatialVectorExportFormat,
@@ -81,7 +82,7 @@ function seedExportTestLayers(): DerivedMapLayerInput[] {
       source: { bbox: BBOX, geojson: densePolygon },
     },
     {
-      id: "gee:local-vec-1",
+      id: "local-vec-1",
       kind: "gee_vector",
       group: "vector",
       origin: "local",
@@ -100,7 +101,7 @@ function seedExportTestLayers(): DerivedMapLayerInput[] {
       source: { bbox: BBOX, geojson: localVectorFc, geeLayerId: "local-vec-1" },
     },
     {
-      id: "gee:ndvi-raster",
+      id: "ndvi-raster",
       kind: "gee_raster",
       group: "overlay",
       origin: "gee",
@@ -196,15 +197,15 @@ test("AOI and local vector rows render Export dropdown; raster and scene footpri
     "AOI row must display vector Export trigger",
   );
 
-  expandLayerRow(view, "gee:local-vec-1");
+  expandLayerRow(view, "local-vec-1");
   assert.ok(
-    view.getByTestId("gis-layer-export-trigger-gee:local-vec-1"),
+    view.getByTestId("gis-layer-export-trigger-local-vec-1"),
     "Local vector row must display vector Export trigger",
   );
 
-  expandLayerRow(view, "gee:ndvi-raster");
+  expandLayerRow(view, "ndvi-raster");
   assert.equal(
-    view.queryByTestId("gis-layer-export-trigger-gee:ndvi-raster"),
+    view.queryByTestId("gis-layer-export-trigger-ndvi-raster"),
     null,
     "GEE NDVI raster row must NOT display vector Export trigger",
   );
@@ -376,22 +377,25 @@ test("vector export helpers sanitize filenames and fall back to AOI bbox polygon
   const bboxOnlyAoi = {
     id: "aoi:active",
     workspaceId: "manual",
-    kind: "aoi" as const,
-    group: "vector" as const,
-    origin: "aoi" as const,
+    origin: "aoi_boundary" as const,
+    renderKind: "aoi_outline" as const,
+    groupId: "aoi" as const,
+    zSlot: "eostage-anchor-aoi" as const,
     title: "BBox AOI",
-    persistence: "system" as const,
-    visible: true,
-    opacity: 1,
-    zIndex: 0,
     pinned: true,
     removable: false,
     reorderable: false,
     swipeEligible: false,
-    status: "ready" as const,
-    capabilities: { flat: true, globe: true },
-    legend: {},
-    source: { bbox: BBOX },
+    hydrationStatus: "ready" as const,
+    bbox: [BBOX.west, BBOX.south, BBOX.east, BBOX.north] as [number, number, number, number],
+    style: { visible: true, opacity: 1, blendMode: "normal" as const },
+    provenance: {},
+    payload: {
+      renderKind: "aoi_outline" as const,
+      bbox: [BBOX.west, BBOX.south, BBOX.east, BBOX.north] as [number, number, number, number],
+    },
+    createdAt: 0,
+    updatedAt: 0,
   };
   assert.equal(isVectorLayerExportable(bboxOnlyAoi), true);
   const features = buildExportableVectorFeatures(bboxOnlyAoi);
@@ -517,29 +521,29 @@ test("P1-4: deriveVectorExportFilenameStem preserves non-extension dots and enfo
 
 test("P2-1: GeometryCollection flattens to base features and unsupported/empty geometries are not exportable", () => {
   const baseLayer = {
-    id: "gee:gc-test",
+    id: "gc-test",
     workspaceId: "manual",
-    kind: "gee_vector" as const,
-    group: "vector" as const,
-    origin: "local" as const,
+    origin: "local_file" as const,
+    renderKind: "geojson_vector" as const,
+    groupId: "vectors_top" as const,
+    zSlot: "eostage-anchor-vector-top" as const,
     title: "Mixed Collection",
-    persistence: "ephemeral" as const,
-    visible: true,
-    opacity: 1,
-    zIndex: 0,
     pinned: false,
     removable: true,
     reorderable: true,
     swipeEligible: false,
-    status: "ready" as const,
-    capabilities: { flat: true, globe: true },
-    legend: {},
+    hydrationStatus: "ready" as const,
+    style: { visible: true, opacity: 1, blendMode: "normal" as const },
+    provenance: {},
+    createdAt: 0,
+    updatedAt: 0,
   };
 
   const validGcLayer = {
     ...baseLayer,
-    source: {
-      geojson: {
+    payload: {
+      renderKind: "geojson_vector" as const,
+      data: {
         type: "GeometryCollection",
         geometries: [
           { type: "Point", coordinates: [102.5, 23.2] },
@@ -562,19 +566,28 @@ test("P2-1: GeometryCollection flattens to base features and unsupported/empty g
 
   const emptyGcLayer = {
     ...baseLayer,
-    source: { geojson: { type: "GeometryCollection", geometries: [] } },
+    payload: {
+      renderKind: "geojson_vector" as const,
+      data: { type: "GeometryCollection", geometries: [] },
+    },
   };
   assert.equal(isVectorLayerExportable(emptyGcLayer), false);
 
   const emptyCoordsLayer = {
     ...baseLayer,
-    source: { geojson: { type: "Polygon", coordinates: [] } },
+    payload: {
+      renderKind: "geojson_vector" as const,
+      data: { type: "Polygon", coordinates: [] },
+    },
   };
   assert.equal(isVectorLayerExportable(emptyCoordsLayer), false);
 
   const unsupportedTypeLayer = {
     ...baseLayer,
-    source: { geojson: { type: "Circle", coordinates: [102.5, 23.2] } },
+    payload: {
+      renderKind: "geojson_vector" as const,
+      data: { type: "Circle", coordinates: [102.5, 23.2] },
+    },
   };
   assert.equal(isVectorLayerExportable(unsupportedTypeLayer), false);
 });
@@ -602,15 +615,15 @@ test("P2-2: per-layer busy state is independent, stale workspace completions are
   );
 
   // Switch expanded row to local vector layer and start a concurrent export; it must NOT be blocked by AOI
-  expandLayerRow(view, "gee:local-vec-1");
+  expandLayerRow(view, "local-vec-1");
   assert.equal(
-    (view.getByTestId("gis-layer-export-trigger-gee:local-vec-1") as HTMLButtonElement).disabled,
+    (view.getByTestId("gis-layer-export-trigger-local-vec-1") as HTMLButtonElement).disabled,
     false,
   );
-  fireEvent.click(view.getByTestId("gis-layer-export-trigger-gee:local-vec-1"));
-  fireEvent.click(view.getByTestId("gis-layer-export-format-gee:local-vec-1-kml"));
+  fireEvent.click(view.getByTestId("gis-layer-export-trigger-local-vec-1"));
+  fireEvent.click(view.getByTestId("gis-layer-export-format-local-vec-1-kml"));
   assert.equal(
-    (view.getByTestId("gis-layer-export-trigger-gee:local-vec-1") as HTMLButtonElement).disabled,
+    (view.getByTestId("gis-layer-export-trigger-local-vec-1") as HTMLButtonElement).disabled,
     true,
   );
 
@@ -618,7 +631,7 @@ test("P2-2: per-layer busy state is independent, stale workspace completions are
   resolvers["aoi:active"](makeExportOk("/tmp/aoi.geojson", "geojson"));
   await flushAsync();
   assert.equal(
-    (view.getByTestId("gis-layer-export-trigger-gee:local-vec-1") as HTMLButtonElement).disabled,
+    (view.getByTestId("gis-layer-export-trigger-local-vec-1") as HTMLButtonElement).disabled,
     true,
   );
   expandLayerRow(view, "aoi:active");
@@ -646,10 +659,10 @@ test("P2-2: per-layer busy state is independent, stale workspace completions are
   view.rerender(
     <GisLayerManagerPanel workspaceId="session:ws-2" onExportVectorLayer={onExportVectorLayer} />,
   );
-  resolvers["gee:local-vec-1"](makeExportOk("/tmp/stale.kml", "kml"));
+  resolvers["local-vec-1"](makeExportOk("/tmp/stale.kml", "kml"));
   await flushAsync();
-  expandLayerRow(view, "gee:local-vec-1");
-  assert.equal(view.queryByTestId("gis-layer-export-feedback-gee:local-vec-1"), null);
+  expandLayerRow(view, "local-vec-1");
+  assert.equal(view.queryByTestId("gis-layer-export-feedback-local-vec-1"), null);
 });
 
 test("R2-P1-2: portal export menu mounts at zIndex 1600 with measured coordinates (never 8px,8px fallback)", () => {
@@ -755,7 +768,7 @@ test("R2-P1-2: collapsing row, collapsing group, or removing layer clears export
   // Case 2: Collapse the target layer's group without pointerdown
   fireEvent.click(view.getByTestId("gis-layer-export-trigger-aoi:active"));
   assert.ok(view.getByTestId("gis-layer-export-menu-aoi:active"));
-  const aoiGroup = view.getByTestId("gis-layer-group-study_area_vector");
+  const aoiGroup = view.getByTestId("gis-layer-group-aoi");
   const groupToggleBtn = aoiGroup.querySelector("button[aria-expanded]");
   assert.ok(groupToggleBtn);
   fireEvent.click(groupToggleBtn);
@@ -770,14 +783,13 @@ test("R2-P1-2: collapsing row, collapsing group, or removing layer clears export
   assert.equal(view.queryByTestId("gis-layer-export-menu-aoi:active"), null);
 
   // Case 3: External store update removes the target layer while its export menu is open
-  expandLayerRow(view, "gee:local-vec-1");
-  fireEvent.click(view.getByTestId("gis-layer-export-trigger-gee:local-vec-1"));
-  assert.ok(view.getByTestId("gis-layer-export-menu-gee:local-vec-1"));
-  const remainingLayers = seedExportTestLayers().filter((item) => item.id !== "gee:local-vec-1");
+  expandLayerRow(view, "local-vec-1");
+  fireEvent.click(view.getByTestId("gis-layer-export-trigger-local-vec-1"));
+  assert.ok(view.getByTestId("gis-layer-export-menu-local-vec-1"));
   act(() => {
-    syncDerivedMapLayers("manual", remainingLayers);
+    unifiedMapLayerStore.removeLayer("manual", "local-vec-1");
   });
-  assert.equal(view.queryByTestId("gis-layer-export-menu-gee:local-vec-1"), null);
+  assert.equal(view.queryByTestId("gis-layer-export-menu-local-vec-1"), null);
   assert.equal(
     dispatchEscape().defaultPrevented,
     false,

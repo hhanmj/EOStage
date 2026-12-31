@@ -14,10 +14,7 @@ import {
   registerTestDesktopShellBridge,
 } from "@/lib/desktopShellBridge";
 import { createWorkbenchTestDesktopShellBridge } from "@/test-utils/workbenchDesktopBridge";
-import {
-  getGeeLayerStoreSnapshot,
-  resetGeeLayerStoreForTest,
-} from "@/lib/geeCloudSuiteClient";
+import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
 import { WaybackPanel } from "./WaybackPanel";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 
@@ -33,9 +30,9 @@ import {
   extractGeodataRasterOverlayFromResponse,
 } from "@/components/WorkbenchMap";
 import {
-  GeeLayerStackHud,
   formatCleanSwipeLayerTitle,
-} from "./GeeLayerStackAndSwipe";
+} from "@/lib/mapLayers/layerInputHelpers";
+import { MapSwipeCompareHud } from "../map/MapSwipeCompareHud";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import {
   clearAllTopToastsForTest,
@@ -534,7 +531,7 @@ test("[SLICE-A] GeeLayerStackHud cleans PROVIDER:: raw IDs, avoids toolbar/legen
     <aside>
       <div data-testid="agent-split-panel-header" />
       <div className="relative">
-        <GeeLayerStackHud
+        <MapSwipeCompareHud
           swipeLeftLayer={{
             id: "s2-left",
             title:
@@ -1974,7 +1971,7 @@ test("[REDLINE-4] GeoVectorArtifactCard clears previous job artifact and map-pus
     await waitFor(() => assert.ok((view.container.textContent || "").includes("EPSG:32650")));
   } finally {
     cleanup();
-    resetGeeLayerStoreForTest();
+    unifiedMapLayerStore.resetForTest();
     clearTestDesktopShellBridge();
   }
 });
@@ -2123,7 +2120,7 @@ test("[REDLINE-4] DesktopWorkbench GEE preview isolates concurrent preview A->B 
   });
 
   try {
-    resetGeeLayerStoreForTest();
+    unifiedMapLayerStore.resetForTest();
     window.location.hash = "#/workbench";
     const view = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
 
@@ -2168,7 +2165,8 @@ test("[REDLINE-4] DesktopWorkbench GEE preview isolates concurrent preview A->B 
       await new Promise((r) => setTimeout(r, 20));
     });
     await waitFor(() => {
-      const ids = getGeeLayerStoreSnapshot().layers.map((l) => l.id);
+      const ws = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+      const ids = ws.orderedLayerIds.filter((id) => ws.layersById[id]?.origin === "gee_cloud");
       const notice = view.container.textContent?.match(/已将「[^」]+」在线图层叠加到地图|GEE 图层预览失败：[^\n]+/)?.[0];
       assert.deepEqual(ids, ["art-race-b"], `expected art-race-b; notice=${notice ?? "none"}`);
     });
@@ -2182,11 +2180,11 @@ test("[REDLINE-4] DesktopWorkbench GEE preview isolates concurrent preview A->B 
       });
       await new Promise((r) => setTimeout(r, 20));
     });
-    assert.deepEqual(
-      getGeeLayerStoreSnapshot().layers.map((l) => l.id),
-      ["art-race-b"],
-      "late Preview A must NOT overwrite newer Preview B layer",
-    );
+    {
+      const ws = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+      const ids = ws.orderedLayerIds.filter((id) => ws.layersById[id]?.origin === "gee_cloud");
+      assert.deepEqual(ids, ["art-race-b"], "late Preview A must NOT overwrite newer Preview B layer");
+    }
 
     // 2. Start another Preview A, switch scientific mode to Convert before A resolves/rejects
     pendingAnalyze.clear();
@@ -2244,7 +2242,7 @@ test("[REDLINE-4] DesktopWorkbench GEE preview isolates concurrent preview A->B 
     });
     await waitFor(() => assert.ok(pendingAnalyze.has("COPERNICUS/S2_RACE_A")));
     viewUnmounted.unmount();
-    resetGeeLayerStoreForTest();
+    unifiedMapLayerStore.resetForTest();
     await act(async () => {
       pendingAnalyze.get("COPERNICUS/S2_RACE_A")?.resolve({
         ok: true,
@@ -2255,13 +2253,13 @@ test("[REDLINE-4] DesktopWorkbench GEE preview isolates concurrent preview A->B 
       await new Promise((r) => setTimeout(r, 20));
     });
     assert.deepEqual(
-      getGeeLayerStoreSnapshot().layers,
+      unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds,
       [],
       "late GEE preview completion after DesktopWorkbench unmount must not mutate shared layer store",
     );
   } finally {
     cleanup();
-    resetGeeLayerStoreForTest();
+    unifiedMapLayerStore.resetForTest();
     clearTestDesktopShellBridge();
     window.localStorage.clear();
     window.location.hash = "";
@@ -2359,7 +2357,7 @@ test("[REDLINE-4] GeoVectorArtifactCard re-fetches updated revision when summary
     });
   } finally {
     cleanup();
-    resetGeeLayerStoreForTest();
+    unifiedMapLayerStore.resetForTest();
     clearTestDesktopShellBridge();
   }
 });
@@ -2624,7 +2622,7 @@ test("[REDLINE-4] WorkbenchMap invalidates late inspectLocalPmTiles callback aft
 });
 
 test("[REDLINE-4] GeoVectorArtifactCard rejects mismatched prepare_revision response and refuses map push", async () => {
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   const base = createWorkbenchTestDesktopShellBridge();
   registerTestDesktopShellBridge({
     ...base,
@@ -2686,9 +2684,9 @@ test("[REDLINE-4] GeoVectorArtifactCard rejects mismatched prepare_revision resp
     assert.ok(!countsText.includes("99"), `must not display mismatched rev-B counts: ${countsText}`);
     const pushBtn = view.getByTestId("geo-vector-push-map-btn") as HTMLButtonElement;
     assert.equal(pushBtn.disabled, true, "mismatched revision must keep map push disabled");
-    assert.equal(getGeeLayerStoreSnapshot().layers.length, 0);
+    assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds.length, 0);
   } finally {
-    resetGeeLayerStoreForTest();
+    unifiedMapLayerStore.resetForTest();
     cleanup();
     clearTestDesktopShellBridge();
   }

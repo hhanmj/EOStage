@@ -14,7 +14,7 @@ import {
   baseTileOnLoadEvent,
   type BaseTileRuntime,
 } from "@/shell/api/mapTileStatus";
-import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -82,11 +82,44 @@ import {
   ASF_SENTINEL1_GRD_GEOGRAPHIC_PREVIEW_PROFILE,
   type PreviewRuntimeState,
 } from "@/lib/catalogPreview";
-import {
-  effectiveAnnotationOverlays,
-  mapSummaryBbox,
-  type AnnotationOverlayPreference,
-} from "@/lib/mapLayerOrder";
+type AnnotationOverlayPreference = {
+  image: boolean;
+  vector: boolean;
+  terrain: boolean;
+  boundary?: boolean;
+};
+
+function effectiveAnnotationOverlays(
+  preference: AnnotationOverlayPreference,
+  baseLayerContainsLabels: boolean,
+): AnnotationOverlayPreference {
+  if (!baseLayerContainsLabels) return { ...preference };
+  return {
+    image: false,
+    vector: false,
+    terrain: false,
+    ...(preference.boundary !== undefined ? { boundary: preference.boundary } : {}),
+  };
+}
+
+function mapSummaryBbox<
+  T extends { west: number; east: number; south: number; north: number; crs?: string },
+>(mapFocus: T, aoiBbox: T | null | undefined): T {
+  return aoiBbox &&
+    Number.isFinite(aoiBbox.west) &&
+    Number.isFinite(aoiBbox.east) &&
+    Number.isFinite(aoiBbox.south) &&
+    Number.isFinite(aoiBbox.north) &&
+    aoiBbox.west < aoiBbox.east &&
+    aoiBbox.south < aoiBbox.north
+    ? aoiBbox
+    : mapFocus;
+}
+
+let workbenchFocusSequence = 1;
+function nextFocusSequence(): number {
+  return workbenchFocusSequence++;
+}
 import {
   DEFAULT_MAP_PROVIDER,
   MAP_PROVIDERS,
@@ -94,14 +127,8 @@ import {
   type MapProviderKey,
 } from "@/lib/mapProviders";
 import {
-  clearUnpinnedGeeMapLayers,
-  getGeeLayerStoreSnapshot,
-  removeGeeMapLayer,
-  setGeeSwipeState,
-  subscribeGeeLayerStore,
-  updateGeeMapLayer,
-  zoomToGeeBbox,
-  type GeeMapLayerItem,
+  geeProbePixel,
+  resolveSessionIdFromWorkspaceId,
 } from "@/lib/geeCloudSuiteClient";
 import {
   MAP_ANNOTATION_PROVIDERS,
@@ -143,9 +170,9 @@ import { t as translateNow, useI18n } from "@/i18n";
 import type { PinnedMapPreviewEntry } from "@/hooks/useWorkbenchMapPreview";
 import {
   formatCleanSwipeLayerTitle,
-  GeeLayerStackHud,
+  MapSwipeCompareHud,
   type MapSwipeLayerSpec,
-} from "./desktop/GeeLayerStackAndSwipe";
+} from "./map/MapSwipeCompareHud";
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import {
@@ -167,16 +194,26 @@ import {
 } from "@/lib/spatial/globeLayers";
 import { shouldShow3dCompass } from "@/lib/spatial/maplibreGuardrails";
 import { useIsSceneHovered, type SceneHoverStore } from "@/lib/sceneHoverStore";
+import type {
+  DeckOverlayDescriptor,
+  DeckOverlaySink,
+} from "@/lib/spatial/deckOverlayBridge";
+import type { UnifiedRasterStyleMeta } from "@/lib/spatial/unifiedMapLibreRenderer";
 import {
-  getMapLayerRegistrySnapshot,
-  resolveSourceKindFromLegacy,
-  selectRegistryOrderedLayers,
-  selectRegistryRenderableLayersBottomUp,
-  selectWorkspaceBucket,
-  setSwipeState as setRegistrySwipeState,
-  subscribeMapLayerRegistry,
-  type MapLayerRecord as RegistryMapLayerRecord,
-} from "@/lib/mapLayers";
+  bboxLikeToTuple,
+  bboxTupleToLike,
+  getUnifiedLayerGeoJson,
+  getUnifiedLayerImageUrl,
+  getUnifiedLayerTileUrl,
+  isValidBboxTuple,
+} from "@/lib/mapLayers/layerInputHelpers";
+import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
+import { useUnifiedMapLayerWorkspace } from "@/lib/mapLayers/useUnifiedMapLayerStore";
+import { isLayerEffectivelyVisible } from "@/lib/mapLayers/unifiedZOrder";
+import type {
+  MapWorkspaceId,
+  UnifiedMapLayer,
+} from "@/lib/mapLayers/unifiedTypes";
 
 function isPointerCoordEqual(
   a: [number, number] | null | undefined,
@@ -264,23 +301,6 @@ import {
   VectorFeatureInspectorPopover,
   type VectorFeatureInspectorPayload,
 } from "@/components/map/VectorFeatureInspectorPopover";
-import {
-  clearSwipe,
-  getMapLayerStoreSnapshot,
-  isLayerEffectivelyVisible,
-  selectOrderedLayers,
-  selectRenderableLayersBottomUp,
-  selectWorkspaceState,
-  setLayerVisibility,
-  setSwipePosition,
-  subscribeMapLayerStore,
-  syncDerivedMapLayers,
-  type DerivedMapLayerInput,
-  type MapLayerGroup,
-  type MapLayerRecord,
-  type MapWorkspaceId,
-  nextFocusSequence,
-} from "@/lib/mapLayerStore";
 
 export { MAP_ASC_COLOR, MAP_DESC_COLOR, MAP_GENERAL_FOOTPRINT_COLOR };
 
@@ -2144,6 +2164,12 @@ export function formatPixelProbeMetricValue(
   return `${formatted} ${cleanUnit}`;
 }
 
+const EMPTY_BBOX_LIST: Bbox[] = [];
+const EMPTY_SCENE_LIST: SceneRow[] = [];
+const EMPTY_SUBSET_GEOMETRY_LIST: readonly Json[] = [];
+const EMPTY_EXTRA_FOOTPRINT_LAYERS: readonly SyncedAgentMapLayer[] = [];
+const EMPTY_MULTISOURCE_OVERLAY_LAYERS: readonly MultiSourceMapOverlayLayer[] = [];
+
 function WorkbenchMapComponent({
   bbox,
   aoiBbox,
@@ -2154,8 +2180,8 @@ function WorkbenchMapComponent({
   xyzTileCoverageBbox = null,
   aoiDisplayAuthority = null,
   sceneBbox,
-  candidateBboxes = [],
-  scenes = [],
+  candidateBboxes = EMPTY_BBOX_LIST,
+  scenes = EMPTY_SCENE_LIST,
   selectedSceneId = null,
   hoveredSceneId = null,
   hoverStore = null,
@@ -2207,11 +2233,11 @@ function WorkbenchMapComponent({
   localPmTiles,
   onLocalPmTilesChange,
   lockViewportOnSceneChange = false,
-  subsetFootprintGeometries = [],
+  subsetFootprintGeometries = EMPTY_SUBSET_GEOMETRY_LIST,
   subsetPreviewGeometry = null,
   subsetPreviewImageBbox = null,
   subsetPreviewImageUrl = null,
-  subsetEffectiveGeometries = [],
+  subsetEffectiveGeometries = EMPTY_SUBSET_GEOMETRY_LIST,
   focusBoundsRequest = null,
   swipeLeftLayer = null,
   swipeRightLayer = null,
@@ -2233,8 +2259,8 @@ function WorkbenchMapComponent({
   onWorldBoundaryEnabledChange,
   stackPopoverTopClass = "top-2",
   resizeSuspended = false,
-  extraFootprintLayers = [],
-  multiSourceOverlayLayers = [],
+  extraFootprintLayers = EMPTY_EXTRA_FOOTPRINT_LAYERS,
+  multiSourceOverlayLayers = EMPTY_MULTISOURCE_OVERLAY_LAYERS,
   multiSourceActiveLegend = null,
   insarMapBinding = null,
   mapWorkspaceId = "manual",
@@ -2356,10 +2382,11 @@ function WorkbenchMapComponent({
     void importPreview(preview, name, undefined, undefined, token);
   }, [importPreview]);
 
-  const handleSetLayerAsAoi = useCallback(
-    (layer: GeeMapLayerItem) => {
+  const handleSetGisLayerAsAoi = useCallback(
+    (layer: UnifiedMapLayer) => {
       if (requiresDeferredVectorAoiResolution(layer)) {
-        if (!isTauriDesktopHost() || !layer.localPath) {
+        const localPath = layer.provenance.filePath;
+        if (!isTauriDesktopHost() || !localPath) {
           setVectorDropError(t("mapWorkbench.conditions.vectorImportFailed"));
           return;
         }
@@ -2369,7 +2396,7 @@ function WorkbenchMapComponent({
           version === vectorImportVersionRef.current &&
           epoch === captureWorkingAoiMutationEpoch();
         setVectorImportBusy(true);
-        void previewAoiFile(layer.localPath)
+        void previewAoiFile(localPath)
           .then((preview) => {
             if (!isCurrent()) return;
             if (!preview.ok) {
@@ -2399,26 +2426,146 @@ function WorkbenchMapComponent({
           });
         return;
       }
-      const [west, south, east, north] = layer.bbox;
-      const bbox: Bbox = { west, south, east, north, crs: "EPSG:4326" };
+      const rawGeoJson = getUnifiedLayerGeoJson(layer);
+      const extracted = extractPolygonGeometryFromGeoJson(rawGeoJson);
+      const layerBbox = bboxTupleToLike(layer.bbox);
+      if (extracted) {
+        const effectiveBbox = extracted.bbox ?? layerBbox;
+        if (
+          effectiveBbox &&
+          effectiveBbox.west < effectiveBbox.east &&
+          effectiveBbox.south < effectiveBbox.north
+        ) {
+          const applyExtractedLocally = () => {
+            if (onVectorAoiImported) {
+              onVectorAoiImported(extracted.geometry, effectiveBbox, layer.title);
+              return;
+            }
+            onRectDraw(effectiveBbox);
+          };
+          const hasAoiNormalizeBridge =
+            isTauriDesktopHost() &&
+            typeof getDesktopShellBridge().application.aoiNormalize === "function";
+          const buildFeatureCollection = (): Json => {
+            const polygonFeatures =
+              extracted.geometry.type === "MultiPolygon" &&
+              Array.isArray(extracted.geometry.coordinates)
+                ? (extracted.geometry.coordinates as unknown[]).map((coords, idx) => ({
+                    type: "Feature",
+                    properties: { _fid: String(idx) },
+                    geometry: { type: "Polygon", coordinates: coords },
+                  }))
+                : [
+                    {
+                      type: "Feature",
+                      properties: { _fid: "0" },
+                      geometry: extracted.geometry,
+                    },
+                  ];
+            return {
+              type: "FeatureCollection",
+              features: polygonFeatures,
+            };
+          };
+          if (mapWorkspaceId === "manual" && hasAoiNormalizeBridge) {
+            const version = ++vectorImportVersionRef.current;
+            const epoch = advanceWorkingAoiMutationEpoch();
+            const isCurrent = () =>
+              version === vectorImportVersionRef.current &&
+              epoch === captureWorkingAoiMutationEpoch();
+            const featureCollection = buildFeatureCollection();
+            void setWorkingAoiGeojsonFeatures(
+              featureCollection,
+              [],
+              "",
+              "merge",
+              layer.title,
+              { shouldCommit: isCurrent },
+            )
+              .then((res) => {
+                if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
+                if (res.ok && res.geometry && typeof res.geometry === "object") {
+                  const normalizedBbox =
+                    parseTupleOrObjectBbox(res.bbox) ?? effectiveBbox;
+                  if (onVectorAoiImported) {
+                    onVectorAoiImported(
+                      res.geometry as Record<string, unknown>,
+                      normalizedBbox,
+                      layer.title,
+                    );
+                    return;
+                  }
+                  onRectDraw(normalizedBbox);
+                  return;
+                }
+                applyExtractedLocally();
+              })
+              .catch(() => {
+                if (!isCurrent()) return;
+                applyExtractedLocally();
+              });
+            return;
+          }
+          if (
+            mapWorkspaceId !== "manual" &&
+            hasAoiNormalizeBridge &&
+            extracted.geometry.type === "MultiPolygon"
+          ) {
+            const version = ++vectorImportVersionRef.current;
+            const isCurrent = () => version === vectorImportVersionRef.current;
+            const featureCollection = buildFeatureCollection();
+            void normalizeMergedAoiGeometry(featureCollection, extracted.geometry)
+              .then((res) => {
+                if (!isCurrent()) return;
+                if (res.ok && res.geometry && typeof res.geometry === "object") {
+                  const normalizedBbox =
+                    parseTupleOrObjectBbox(res.bbox) ?? effectiveBbox;
+                  if (onVectorAoiImported) {
+                    onVectorAoiImported(
+                      res.geometry as Record<string, unknown>,
+                      normalizedBbox,
+                      layer.title,
+                    );
+                    return;
+                  }
+                  onRectDraw(normalizedBbox);
+                  return;
+                }
+                applyExtractedLocally();
+              })
+              .catch(() => {
+                if (!isCurrent()) return;
+                applyExtractedLocally();
+              });
+            return;
+          }
+          applyExtractedLocally();
+          return;
+        }
+      }
+      const aoiGeomOverride =
+        layer.payload.renderKind === "geojson_vector" ? layer.payload.aoiGeometry : null;
+      const effectiveBbox = layerBbox;
+      if (!effectiveBbox || effectiveBbox.west >= effectiveBbox.east || effectiveBbox.south >= effectiveBbox.north) {
+        return;
+      }
       const rectGeometry: Record<string, unknown> = {
         type: "Polygon",
         coordinates: [
           [
-            [west, south],
-            [east, south],
-            [east, north],
-            [west, north],
-            [west, south],
+            [effectiveBbox.west, effectiveBbox.south],
+            [effectiveBbox.east, effectiveBbox.south],
+            [effectiveBbox.east, effectiveBbox.north],
+            [effectiveBbox.west, effectiveBbox.north],
+            [effectiveBbox.west, effectiveBbox.south],
           ],
         ],
       };
       const candidateGeometry =
-        layer.aoiGeometry && typeof layer.aoiGeometry === "object"
-          ? layer.aoiGeometry
-          : rectGeometry;
+        (aoiGeomOverride && typeof aoiGeomOverride === "object" ? aoiGeomOverride : null) ??
+        rectGeometry;
       if (onVectorAoiImported) {
-        onVectorAoiImported(candidateGeometry, bbox, layer.title);
+        onVectorAoiImported(candidateGeometry, effectiveBbox, layer.title);
         return;
       }
       if (mapWorkspaceId !== "manual") {
@@ -2426,7 +2573,7 @@ function WorkbenchMapComponent({
         if (singleRing) {
           onPolygonDraw(singleRing);
         } else {
-          onRectDraw(bbox);
+          onRectDraw(effectiveBbox);
         }
         return;
       }
@@ -3102,20 +3249,30 @@ function WorkbenchMapComponent({
     };
   }, [editingVertices, drawDisabled, handleCancelEditVertices]);
   const effectiveGeodataOverlay = localGeodataRasterOverlay ?? geodataRasterOverlay ?? null;
-  const getWorkspaceGeeSnapshot = useCallback(
-    () => getGeeLayerStoreSnapshot(mapWorkspaceId),
-    [mapWorkspaceId],
+
+  // ------------------------------------------------------------------
+  // Single SSOT Unified Map Layer Store Subscription
+  // ------------------------------------------------------------------
+  const unifiedWorkspace = useUnifiedMapLayerWorkspace(mapWorkspaceId);
+  const lastDeckDescriptorsRef = useRef<DeckOverlayDescriptor[] | null>(null);
+  const deckSink = useMemo<DeckOverlaySink>(
+    () => ({
+      setLayers(layers) {
+        if (lastDeckDescriptorsRef.current === layers) return;
+        lastDeckDescriptorsRef.current = layers;
+      },
+      clear() {
+        if (lastDeckDescriptorsRef.current === null) return;
+        lastDeckDescriptorsRef.current = null;
+      },
+    }),
+    [],
   );
-  const geeLayerSnap = useSyncExternalStore(
-    subscribeGeeLayerStore,
-    getWorkspaceGeeSnapshot,
-    getWorkspaceGeeSnapshot,
-  );
-  const registrySnap = useSyncExternalStore(
-    subscribeMapLayerRegistry,
-    getMapLayerRegistrySnapshot,
-    getMapLayerRegistrySnapshot,
-  );
+  const lastRasterStyleMetaRef = useRef<UnifiedRasterStyleMeta | null>(null);
+  const handleRasterStyleChange = useCallback((meta: UnifiedRasterStyleMeta) => {
+    lastRasterStyleMetaRef.current = meta;
+  }, []);
+
   const [geeProbeMode, setGeeProbeMode] = useState(false);
   const geeProbeReqSeqRef = useRef(0);
   const [vectorInspectorFeature, setVectorInspectorFeature] =
@@ -3169,85 +3326,36 @@ function WorkbenchMapComponent({
     });
   }, [drawActive, editingVertices, onDrawActiveChange, handleCancelEditVertices]);
   useEffect(() => {
-    if (
-      geeProbeState?.artifactId &&
-      !geeLayerSnap.layers.some(
-        (l) => l.visible && l.artifactId === geeProbeState.artifactId
-      )
-    ) {
+    if (!geeProbeState?.artifactId) return;
+    const stillVisible = unifiedWorkspace.orderedLayerIds.some((id) => {
+      const layer = unifiedWorkspace.layersById[id];
+      return (
+        layer &&
+        layer.provenance.artifactId === geeProbeState.artifactId &&
+        isLayerEffectivelyVisible(unifiedWorkspace, layer)
+      );
+    });
+    if (!stillVisible) {
       geeProbeReqSeqRef.current += 1;
       setGeeProbeState(null);
     }
-  }, [geeLayerSnap.layers, geeProbeState?.artifactId]);
-  // PR2 unified WebGL scissor swipe + MapLibre GEE layers work in both 2D and 3D.
-  const hasGlobeGeeConflict = false;
+  }, [unifiedWorkspace, geeProbeState?.artifactId]);
 
-  // ------------------------------------------------------------------
-  // Unified GIS Layer Store (production Variant A backing model)
-  // ------------------------------------------------------------------
-  const layerStoreSnapshot = useSyncExternalStore(
-    subscribeMapLayerStore,
-    getMapLayerStoreSnapshot,
-    getMapLayerStoreSnapshot,
-  );
-  const gisWorkspace = selectWorkspaceState(layerStoreSnapshot, mapWorkspaceId);
-  const gisRenderable = useMemo(
-    () => selectRenderableLayersBottomUp(layerStoreSnapshot, mapWorkspaceId),
-    [layerStoreSnapshot, mapWorkspaceId],
-  );
-  const gisRenderZIndexById = useMemo(() => {
-    const byId: Record<string, number> = {};
-    for (const layer of gisRenderable) byId[layer.id] = layer.renderRank;
-    return byId;
-  }, [gisRenderable]);
-  const gisLayerById = useMemo(() => {
-    const byId: Record<string, MapLayerRecord> = {};
-    for (const id of gisWorkspace.orderedLayerIds) {
-      const layer = gisWorkspace.layersById[id];
-      if (layer) byId[id] = layer;
-    }
-    return byId;
-  }, [gisWorkspace.orderedLayerIds, gisWorkspace.layersById]);
   const gisEffectiveVisible = useCallback(
     (layerId: string | null | undefined): boolean => {
       if (!layerId) return true;
-      const layer = gisLayerById[layerId];
-      return layer ? isLayerEffectivelyVisible(gisWorkspace, layer) : true;
+      const layer = unifiedWorkspace.layersById[layerId];
+      return layer ? isLayerEffectivelyVisible(unifiedWorkspace, layer) : true;
     },
-    [gisLayerById, gisWorkspace],
+    [unifiedWorkspace],
   );
   const gisLayerOpacity = useCallback(
     (layerId: string | null | undefined, fallback: number): number => {
-      const layer = layerId ? gisLayerById[layerId] : null;
-      return layer ? layer.opacity : fallback;
+      const layer = layerId ? unifiedWorkspace.layersById[layerId] : null;
+      return layer ? layer.style.opacity : fallback;
     },
-    [gisLayerById],
+    [unifiedWorkspace.layersById],
   );
-  // Store-driven overrides handed to the GEE overlay renderer (visibility,
-  // opacity, z-order and group hide), plus strict workspace isolation.
-  // Built from ALL workspace GEE layers (including hidden groups/layers) so
-  // hidden GEE groups explicitly pass visible=false / groupHidden=true.
-  const geeStoreBridge = useMemo(() => {
-    const layers: Record<string, { visible: boolean; opacity: number; zIndex: number | null; group?: MapLayerGroup }> = {};
-    for (const id of gisWorkspace.orderedLayerIds) {
-      const layer = gisWorkspace.layersById[id];
-      if (!layer || !layer.id.startsWith("gee:")) continue;
-      layers[layer.source.geeLayerId ?? layer.id] = {
-        visible: isLayerEffectivelyVisible(gisWorkspace, layer),
-        opacity: layer.opacity,
-        zIndex: gisRenderZIndexById[layer.id] ?? null,
-        group: layer.group,
-      };
-    }
-    return {
-      enabled: true,
-      layers,
-      groupHidden: {
-        overlay: !gisWorkspace.groupVisible.overlay,
-        vector: !gisWorkspace.groupVisible.vector,
-      },
-    };
-  }, [gisWorkspace, gisRenderZIndexById]);
 
   const handleGeeMapProbeClick = useCallback(
     (coord: {
@@ -3260,13 +3368,9 @@ function WorkbenchMapComponent({
         properties: Record<string, unknown>;
       }>;
     }) => {
-      const orderedLayers = selectOrderedLayers(layerStoreSnapshot, mapWorkspaceId);
-      const geeById = new Map(geeLayerSnap.layers.map((item) => [item.id, item]));
-      const containsPoint = (bbox: Bbox | [number, number, number, number] | null | undefined) => {
-        if (!bbox) return false;
-        const [w, s, e, n] = Array.isArray(bbox)
-          ? bbox
-          : [bbox.west, bbox.south, bbox.east, bbox.north];
+      const containsPoint = (bboxRaw: [number, number, number, number] | null | undefined) => {
+        if (!bboxRaw || bboxRaw.length !== 4) return false;
+        const [w, s, e, n] = bboxRaw;
         if (![w, s, e, n].every((v) => typeof v === "number" && Number.isFinite(v))) return false;
         return (
           coord.lon >= Math.min(w, e) &&
@@ -3276,24 +3380,24 @@ function WorkbenchMapComponent({
         );
       };
 
-      let visibleProbeable: (typeof geeLayerSnap.layers)[number] | null = null;
-      for (const layer of orderedLayers) {
-        if (!isLayerEffectivelyVisible(gisWorkspace, layer)) continue;
-        const geeLayer = layer.source.geeLayerId ? geeById.get(layer.source.geeLayerId) : undefined;
+      let visibleProbeable: UnifiedMapLayer | null = null;
+      for (const id of unifiedWorkspace.orderedLayerIds) {
+        const layer = unifiedWorkspace.layersById[id];
+        if (!layer || !isLayerEffectivelyVisible(unifiedWorkspace, layer)) continue;
+        const op = layer.provenance.operation;
         if (
-          geeLayer &&
-          geeLayer.visible &&
-          Boolean(geeLayer.artifactId) &&
-          geeLayer.operation !== "before" &&
-          geeLayer.operation !== "after" &&
-          containsPoint(geeLayer.bbox)
+          layer.origin === "gee_cloud" &&
+          Boolean(layer.provenance.artifactId) &&
+          op !== "before" &&
+          op !== "after" &&
+          containsPoint(layer.bbox)
         ) {
-          visibleProbeable = geeLayer;
+          visibleProbeable = layer;
           break;
         }
       }
 
-      if (!visibleProbeable || !visibleProbeable.artifactId) {
+      if (!visibleProbeable || !visibleProbeable.provenance.artifactId) {
         geeProbeReqSeqRef.current += 1;
         const localMatches: Array<{
           id: string;
@@ -3302,33 +3406,24 @@ function WorkbenchMapComponent({
           max?: number;
           unit?: string;
         }> = [];
-        for (const layer of orderedLayers) {
-          if (!isLayerEffectivelyVisible(gisWorkspace, layer)) continue;
-          const geeLayer = layer.source.geeLayerId ? geeById.get(layer.source.geeLayerId) : undefined;
-          if (geeLayer) {
-            if (!geeLayer.visible || !containsPoint(geeLayer.bbox)) continue;
-            localMatches.push({
-              id: geeLayer.id,
-              title: formatCleanSwipeLayerTitle(geeLayer.title),
-              min: Number.isFinite(geeLayer.visMin) ? geeLayer.visMin : undefined,
-              max: Number.isFinite(geeLayer.visMax) ? geeLayer.visMax : undefined,
-              unit: geeLayer.unit || undefined,
-            });
-            continue;
-          }
+        for (const id of unifiedWorkspace.orderedLayerIds) {
+          const layer = unifiedWorkspace.layersById[id];
+          if (!layer || !isLayerEffectivelyVisible(unifiedWorkspace, layer)) continue;
           if (
-            (layer.kind === "external_raster" ||
-              layer.kind === "dem_geodata" ||
-              layer.kind === "local_artifact") &&
-            containsPoint(layer.source.bbox)
+            layer.origin !== "aoi_boundary" &&
+            layer.origin !== "xyz_basemap" &&
+            layer.origin !== "search_footprint" &&
+            (layer.renderKind === "cog_image" ||
+              layer.renderKind === "xyz_tile" ||
+              layer.renderKind === "hillshade_mdow") &&
+            containsPoint(layer.bbox)
           ) {
-            const cont = layer.legend.continuous;
             localMatches.push({
               id: layer.id,
               title: formatCleanSwipeLayerTitle(layer.title),
-              min: cont && Number.isFinite(cont.min) ? cont.min : undefined,
-              max: cont && Number.isFinite(cont.max) ? cont.max : undefined,
-              unit: cont?.unit || undefined,
+              min: Number.isFinite(layer.style.stretchVmin) ? layer.style.stretchVmin : undefined,
+              max: Number.isFinite(layer.style.stretchVmax) ? layer.style.stretchVmax : undefined,
+              unit: layer.style.legend?.unit || undefined,
             });
           }
         }
@@ -3347,7 +3442,7 @@ function WorkbenchMapComponent({
         return;
       }
       const reqSeq = ++geeProbeReqSeqRef.current;
-      const targetArtifactId = visibleProbeable.artifactId;
+      const targetArtifactId = visibleProbeable.provenance.artifactId;
       setGeeProbeState({
         loading: true,
         artifactId: targetArtifactId,
@@ -3356,38 +3451,37 @@ function WorkbenchMapComponent({
         result: null,
         error: null,
       });
-      void import("@/lib/geeCloudSuiteClient").then(({ geeProbePixel, resolveSessionIdFromWorkspaceId }) =>
-        geeProbePixel({
-          artifactId: targetArtifactId,
-          sessionId: resolveSessionIdFromWorkspaceId(mapWorkspaceId),
-          lon: coord.lon,
-          lat: coord.lat,
+      void geeProbePixel({
+        artifactId: targetArtifactId,
+        sessionId: resolveSessionIdFromWorkspaceId(mapWorkspaceId),
+        lon: coord.lon,
+        lat: coord.lat,
+      })
+        .then((res) => {
+          if (geeProbeReqSeqRef.current !== reqSeq) return;
+          setGeeProbeState({
+            loading: false,
+            artifactId: targetArtifactId,
+            lon: res.lon,
+            lat: res.lat,
+            result: res,
+            error: null,
+          });
         })
-          .then((res) => {
-            if (geeProbeReqSeqRef.current !== reqSeq) return;
-            setGeeProbeState({
-              loading: false,
-              artifactId: targetArtifactId,
-              lon: res.lon,
-              lat: res.lat,
-              result: res,
-              error: null,
-            });
-          })
-          .catch((err: any) => {
-            if (geeProbeReqSeqRef.current !== reqSeq) return;
-            setGeeProbeState({
-              loading: false,
-              artifactId: targetArtifactId,
-              lon: coord.lon,
-              lat: coord.lat,
-              result: null,
-              error: err?.message || t("mapWorkbench.gee.errorCallFailed"),
-            });
-          })
-      );
+        .catch((err: unknown) => {
+          if (geeProbeReqSeqRef.current !== reqSeq) return;
+          const msg = err instanceof Error ? err.message : "";
+          setGeeProbeState({
+            loading: false,
+            artifactId: targetArtifactId,
+            lon: coord.lon,
+            lat: coord.lat,
+            result: null,
+            error: msg || t("mapWorkbench.gee.errorCallFailed"),
+          });
+        });
     },
-    [layerStoreSnapshot, gisWorkspace, geeLayerSnap.layers, mapWorkspaceId, t],
+    [unifiedWorkspace, mapWorkspaceId, t],
   );
 
   const [gisFocusRequest, setGisFocusRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
@@ -3437,197 +3531,16 @@ function WorkbenchMapComponent({
   }, [focusBoundsRequest]);
   // Newer Zoom-to-Layer request always wins: merge parent, panel and store
   // requests by the shared sequence counter (ties prefer the later source).
-  const gisViewportCommand = gisWorkspace.viewportCommand;
-  // Use the sequence assigned when the command was issued. Re-rendering
-  // an older GEE snapshot must not supersede a newer workspace request.
-  const geeZoomTarget = geeLayerSnap.zoomTarget;
-  const geeFocusRequest = useMemo(() => {
-    if (!geeZoomTarget) return null;
-    const { sourceKind, nonce } = geeZoomTarget;
-    if (!geeStoreBridge.enabled && sourceKind !== "local_raster" && sourceKind !== "local_vector") return null;
-    const [west, south, east, north] = geeZoomTarget.bbox;
-    const target = { west, south, east, north, crs: "EPSG:4326" };
-    return isValidBbox(target) ? { bbox: target, nonce } : null;
-  }, [geeStoreBridge.enabled, geeZoomTarget]);
-  const effectiveFocusBoundsRequest = resolveEffectiveFocusRequest([
-    stampedParentFocus,
-    gisFocusRequest,
-    gisViewportCommand,
-    geeFocusRequest,
-  ].filter((request): request is { bbox: Bbox; nonce: number } => request !== null));
-
-  const handleGisToggleGeeLayer = useCallback((geeLayerId: string, visible: boolean) => {
-    updateGeeMapLayer(geeLayerId, { visible }, mapWorkspaceId);
-  }, [mapWorkspaceId]);
-  const handleGisOpacityGeeLayer = useCallback((geeLayerId: string, opacity: number) => {
-    updateGeeMapLayer(geeLayerId, { opacity }, mapWorkspaceId);
-  }, [mapWorkspaceId]);
-  const handleGisPinGeeLayer = useCallback((geeLayerId: string, pinned: boolean) => {
-    updateGeeMapLayer(geeLayerId, { pinned }, mapWorkspaceId);
-  }, [mapWorkspaceId]);
-  const handleGisRemoveGeeLayer = useCallback((geeLayerId: string) => {
-    removeGeeMapLayer(geeLayerId, mapWorkspaceId);
-  }, [mapWorkspaceId]);
-  const handleGisClearUnpinnedGeeLayers = useCallback(() => {
-    clearUnpinnedGeeMapLayers(mapWorkspaceId);
-  }, [mapWorkspaceId]);
-  const handleGisSwipeGeeChange = useCallback((patch: {
-    enabled: boolean;
-    leftLayerId: string | null;
-    rightLayerId: string | null;
-    positionPct: number;
-  }) => {
-    setGeeSwipeState(patch, mapWorkspaceId);
-  }, [mapWorkspaceId]);
-  const handleGisZoomGeeBbox = useCallback((bbox: Bbox) => {
-    zoomToGeeBbox([bbox.west, bbox.south, bbox.east, bbox.north], mapWorkspaceId);
-  }, [mapWorkspaceId]);
-
-  const handleSetGisLayerAsAoi = useCallback(
-    (layer: import("@/lib/mapLayerStore").MapLayerRecord) => {
-      if (layer.source.geeLayerId) {
-        const match = geeLayerSnap.layers.find((item) => item.id === layer.source.geeLayerId);
-        if (match) {
-          handleSetLayerAsAoi(match);
-          return;
-        }
-      }
-      const extracted = extractPolygonGeometryFromGeoJson(layer.source.geojson);
-      if (extracted) {
-        const effectiveBbox = extracted.bbox ?? layer.source.bbox;
-        if (
-          effectiveBbox &&
-          effectiveBbox.west < effectiveBbox.east &&
-          effectiveBbox.south < effectiveBbox.north
-        ) {
-          const applyExtractedLocally = () => {
-            if (onVectorAoiImported) {
-              onVectorAoiImported(extracted.geometry, effectiveBbox, layer.title);
-              return;
-            }
-            onRectDraw(effectiveBbox);
-          };
-          const hasAoiNormalizeBridge =
-            isTauriDesktopHost() &&
-            typeof getDesktopShellBridge().application.aoiNormalize === "function";
-          const buildFeatureCollection = (): Json => {
-            const polygonFeatures =
-              extracted.geometry.type === "MultiPolygon" &&
-              Array.isArray(extracted.geometry.coordinates)
-                ? (extracted.geometry.coordinates as unknown[]).map((coords, idx) => ({
-                    type: "Feature",
-                    properties: { _fid: String(idx) },
-                    geometry: { type: "Polygon", coordinates: coords },
-                  }))
-                : [
-                    {
-                      type: "Feature",
-                      properties: { _fid: "0" },
-                      geometry: extracted.geometry,
-                    },
-                  ];
-            return {
-              type: "FeatureCollection",
-              features: polygonFeatures,
-            };
-          };
-          if (mapWorkspaceId === "manual" && hasAoiNormalizeBridge) {
-            const version = ++vectorImportVersionRef.current;
-            const epoch = advanceWorkingAoiMutationEpoch();
-            const isCurrent = () =>
-              version === vectorImportVersionRef.current &&
-              epoch === captureWorkingAoiMutationEpoch();
-            const featureCollection = buildFeatureCollection();
-            void setWorkingAoiGeojsonFeatures(
-              featureCollection,
-              [],
-              "",
-              "merge",
-              layer.title,
-              { shouldCommit: isCurrent },
-            )
-              .then((res) => {
-                if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
-                if (res.ok && res.geometry && typeof res.geometry === "object") {
-                  const normalizedBbox =
-                    parseTupleOrObjectBbox(res.bbox) ?? effectiveBbox;
-                  if (onVectorAoiImported) {
-                    onVectorAoiImported(
-                      res.geometry as Record<string, unknown>,
-                      normalizedBbox,
-                      layer.title,
-                    );
-                    return;
-                  }
-                  onRectDraw(normalizedBbox);
-                  return;
-                }
-                applyExtractedLocally();
-              })
-              .catch(() => {
-                if (!isCurrent()) return;
-                applyExtractedLocally();
-              });
-            return;
-          }
-          if (
-            mapWorkspaceId !== "manual" &&
-            hasAoiNormalizeBridge &&
-            extracted.geometry.type === "MultiPolygon"
-          ) {
-            const version = ++vectorImportVersionRef.current;
-            const isCurrent = () => version === vectorImportVersionRef.current;
-            const featureCollection = buildFeatureCollection();
-            void normalizeMergedAoiGeometry(featureCollection, extracted.geometry)
-              .then((res) => {
-                if (!isCurrent()) return;
-                if (res.ok && res.geometry && typeof res.geometry === "object") {
-                  const normalizedBbox =
-                    parseTupleOrObjectBbox(res.bbox) ?? effectiveBbox;
-                  if (onVectorAoiImported) {
-                    onVectorAoiImported(
-                      res.geometry as Record<string, unknown>,
-                      normalizedBbox,
-                      layer.title,
-                    );
-                    return;
-                  }
-                  onRectDraw(normalizedBbox);
-                  return;
-                }
-                applyExtractedLocally();
-              })
-              .catch(() => {
-                if (!isCurrent()) return;
-                applyExtractedLocally();
-              });
-            return;
-          }
-          applyExtractedLocally();
-          return;
-        }
-      }
-      const bbox = layer.source.bbox;
-      if (!bbox || bbox.west >= bbox.east || bbox.south >= bbox.north) return;
-      const rectGeometry: Record<string, unknown> = {
-        type: "Polygon",
-        coordinates: [
-          [
-            [bbox.west, bbox.south],
-            [bbox.east, bbox.south],
-            [bbox.east, bbox.north],
-            [bbox.west, bbox.north],
-            [bbox.west, bbox.south],
-          ],
-        ],
-      };
-      if (onVectorAoiImported) {
-        onVectorAoiImported(rectGeometry, bbox, layer.title);
-        return;
-      }
-      onRectDraw(bbox);
-    },
-    [geeLayerSnap.layers, handleSetLayerAsAoi, mapWorkspaceId, onVectorAoiImported, onRectDraw],
+  const gisViewportCommand = useMemo(() => {
+    const cmd = unifiedWorkspace.viewportCommand;
+    if (!cmd) return null;
+    const bboxObj = bboxTupleToLike(cmd.bbox);
+    return bboxObj ? { bbox: bboxObj, nonce: cmd.nonce } : null;
+  }, [unifiedWorkspace.viewportCommand]);
+  const effectiveFocusBoundsRequest = resolveEffectiveFocusRequest(
+    [stampedParentFocus, gisFocusRequest, gisViewportCommand].filter(
+      (request): request is { bbox: Bbox; nonce: number } => request !== null,
+    ),
   );
 
   const handleSetVectorFeatureAsAoi = useCallback(
@@ -3675,54 +3588,37 @@ function WorkbenchMapComponent({
 
   const rasterLegendEntries = useMemo<RasterColorbarLegendEntry[]>(() => {
     const entries: RasterColorbarLegendEntry[] = [];
-    const orderedLayers = selectOrderedLayers(layerStoreSnapshot, mapWorkspaceId);
-    const geeById = new Map(geeLayerSnap.layers.map((item) => [item.id, item]));
     const isValidPalette = (palette: unknown): palette is string[] =>
       Array.isArray(palette) &&
       palette.length >= 2 &&
       palette.every((c) => typeof c === "string" && c.trim().length > 0);
 
-    for (const layer of orderedLayers) {
-      if (!isLayerEffectivelyVisible(gisWorkspace, layer)) continue;
-      const cont = layer.legend.continuous;
-      if (cont && isValidPalette(cont.palette) && Number.isFinite(cont.min) && Number.isFinite(cont.max)) {
-        const geeFallback = layer.source.geeLayerId ? geeById.get(layer.source.geeLayerId) : undefined;
+    for (const id of unifiedWorkspace.orderedLayerIds) {
+      const layer = unifiedWorkspace.layersById[id];
+      if (!layer || !isLayerEffectivelyVisible(unifiedWorkspace, layer)) continue;
+      const legend = layer.style.legend;
+      if (
+        legend &&
+        isValidPalette(legend.palette) &&
+        typeof legend.min === "number" &&
+        Number.isFinite(legend.min) &&
+        typeof legend.max === "number" &&
+        Number.isFinite(legend.max)
+      ) {
         entries.push({
-          id: layer.source.geeLayerId ?? layer.id,
+          id: layer.id,
           title: formatCleanSwipeLayerTitle(layer.title),
-          palette: cont.palette,
-          min: cont.min,
-          max: cont.max,
-          unit: cont.unit || undefined,
-          colormapId: cont.colormapId ?? geeFallback?.colormapId ?? undefined,
-          zeroAnchored: cont.zeroAnchored ?? geeFallback?.zeroAnchored ?? undefined,
+          palette: legend.palette,
+          min: legend.min,
+          max: legend.max,
+          unit: legend.unit || undefined,
+          colormapId: layer.style.colormapId ?? undefined,
+          zeroAnchored: legend.zeroAnchored ?? undefined,
         });
-        continue;
-      }
-      if (layer.source.geeLayerId) {
-        const geeLayer = geeById.get(layer.source.geeLayerId);
-        if (
-          geeLayer &&
-          geeLayer.visible &&
-          isValidPalette(geeLayer.palette) &&
-          Number.isFinite(geeLayer.visMin) &&
-          Number.isFinite(geeLayer.visMax)
-        ) {
-          entries.push({
-            id: geeLayer.id,
-            title: formatCleanSwipeLayerTitle(geeLayer.title),
-            palette: geeLayer.palette,
-            min: geeLayer.visMin,
-            max: geeLayer.visMax,
-            unit: geeLayer.unit || undefined,
-            colormapId: geeLayer.colormapId ?? undefined,
-            zeroAnchored: geeLayer.zeroAnchored ?? undefined,
-          });
-        }
       }
     }
     return entries;
-  }, [layerStoreSnapshot, mapWorkspaceId, gisWorkspace, geeLayerSnap.layers]);
+  }, [unifiedWorkspace]);
   const renderedGeodataOverlayBbox = useMemo(() => {
     const rawBbox = effectiveGeodataOverlay?.bbox ?? null;
     if (!isValidBbox(rawBbox)) return null;
@@ -3744,13 +3640,18 @@ function WorkbenchMapComponent({
     if (!effectiveGeodataOverlay.id.startsWith("gee-composite::")) return false;
     const overlayAssetId = effectiveGeodataOverlay.id.slice("gee-composite::".length).trim();
     const overlayUrl = effectiveGeodataOverlay.previewDataUrl?.trim() || "";
-    return geeLayerSnap.layers.some(
-      (layer) =>
-        Boolean(layer.tileUrlTemplate) &&
-        ((overlayAssetId.length > 0 && layer.datasetId === overlayAssetId) ||
-          (overlayUrl.length > 0 && layer.previewDataUrl?.trim() === overlayUrl)),
-    );
-  }, [effectiveGeodataOverlay, geeLayerSnap.layers]);
+    return unifiedWorkspace.orderedLayerIds.some((id) => {
+      const layer = unifiedWorkspace.layersById[id];
+      if (!layer || layer.origin !== "gee_cloud") return false;
+      const tileUrl = getUnifiedLayerTileUrl(layer);
+      const previewUrl = getUnifiedLayerImageUrl(layer)?.trim() || "";
+      return (
+        Boolean(tileUrl) &&
+        ((overlayAssetId.length > 0 && layer.provenance.datasetId === overlayAssetId) ||
+          (overlayUrl.length > 0 && previewUrl === overlayUrl))
+      );
+    });
+  }, [effectiveGeodataOverlay, unifiedWorkspace]);
   const isGeodataOverlayNonGeoSwotChart = useMemo(() => {
     if (!effectiveGeodataOverlay || effectiveGeodataOverlay.tileUrlTemplate) return false;
     const id = effectiveGeodataOverlay.id || "";
@@ -3789,338 +3690,428 @@ function WorkbenchMapComponent({
     void revealLocalFile(path);
   }, []);
 
-  const derivedMapLayerInputs = useMemo<DerivedMapLayerInput[]>(() => {
-    const inputs: DerivedMapLayerInput[] = [];
+  const prevDerivedIdsRef = useRef<{
+    workspaceId: MapWorkspaceId;
+    ids: Set<string>;
+    sigs: Map<string, string>;
+  }>({
+    workspaceId: mapWorkspaceId,
+    ids: new Set(),
+    sigs: new Map(),
+  });
+
+  useEffect(() => {
+    const nextIds = new Set<string>();
+    const nextSigs = new Map<string, string>();
+    const sameWorkspace = prevDerivedIdsRef.current.workspaceId === mapWorkspaceId;
+    const prevSigs = sameWorkspace ? prevDerivedIdsRef.current.sigs : new Map<string, string>();
+    const currentLayersById =
+      unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById;
+    const upsertDerived = (input: Parameters<typeof unifiedMapLayerStore.upsertLayer>[1]) => {
+      nextIds.add(input.id);
+      let sig: string;
+      try {
+        sig = JSON.stringify(input);
+      } catch {
+        sig = `${input.id}:${input.title}:${Date.now()}`;
+      }
+      nextSigs.set(input.id, sig);
+      if (currentLayersById[input.id] && prevSigs.get(input.id) === sig) {
+        return;
+      }
+      unifiedMapLayerStore.upsertLayer(mapWorkspaceId, input, {
+        autoZoom: false,
+        placeOnTop: false,
+        preserveExistingStyle: true,
+      });
+    };
+
     if (isValidBbox(aoiBbox)) {
-      inputs.push({
+      const aoiTuple = bboxLikeToTuple(aoiBbox);
+      upsertDerived({
         id: "aoi:active",
-        kind: "aoi",
-        group: "vector",
-        origin: "aoi",
+        origin: "aoi_boundary",
+        renderKind: "aoi_outline",
         title: aoiName,
         subtitle: aoiKind,
-        persistence: "system",
-        visible: true,
-        opacity: 1,
+        bbox: aoiTuple,
         pinned: true,
         removable: false,
         reorderable: false,
         swipeEligible: false,
-        status: "ready",
-        capabilities: { flat: true, globe: true },
-        legend: { items: [{ label: translateNow("panels.map.customAoi"), color: "#ffffff", ringColor: "#0f172a" }] },
-        source: { bbox: aoiBbox, geojson: aoiGeometry ?? null },
+        style: {
+          visible: true,
+          opacity: 1,
+          blendMode: "normal",
+          fillOpacity: 0,
+          legend: { items: undefined, entries: [{ label: translateNow("panels.map.customAoi"), color: MAP_GENERAL_FOOTPRINT_COLOR }] } as never,
+        },
+        payload: {
+          renderKind: "aoi_outline",
+          geojson: (aoiGeometry as Record<string, unknown> | null | undefined) ?? null,
+          bbox: aoiTuple,
+        },
       });
     }
+
     if (isValidBbox(xyzTileCoverageBbox)) {
-      inputs.push({
+      const covTuple = bboxLikeToTuple(xyzTileCoverageBbox)!;
+      const [w, s, e, n] = covTuple;
+      upsertDerived({
         id: "xyz:tile-coverage-extent",
-        kind: "external_vector",
-        group: "vector",
-        origin: "workbench",
+        origin: "search_footprint",
+        renderKind: "geojson_vector",
+        groupId: "vectors_top",
+        zSlot: "eostage-anchor-vector-top",
         title: t("panels.map.legendXyzTileCoverageExtent"),
-        persistence: "system",
-        visible: true,
-        opacity: 1,
+        bbox: covTuple,
         pinned: true,
         removable: false,
         reorderable: false,
         swipeEligible: false,
-        status: "ready",
-        capabilities: { flat: true, globe: true },
-        legend: { items: [{ label: t("panels.map.legendXyzTileCoverageExtent"), color: MAP_GENERAL_FOOTPRINT_COLOR }] },
-        source: { bbox: xyzTileCoverageBbox },
+        style: {
+          visible: true,
+          opacity: 1,
+          blendMode: "normal",
+          strokeColor: MAP_GENERAL_FOOTPRINT_COLOR,
+          strokeWidth: 2,
+          fillOpacity: 0,
+          legend: {
+            entries: [{ label: t("panels.map.legendXyzTileCoverageExtent"), color: MAP_GENERAL_FOOTPRINT_COLOR }],
+          },
+        },
+        payload: {
+          renderKind: "geojson_vector",
+          data: {
+            type: "FeatureCollection",
+            features: [
+              {
+                type: "Feature",
+                properties: { id: "xyz-tile-coverage-extent", name: t("panels.map.legendXyzTileCoverageExtent") },
+                geometry: {
+                  type: "Polygon",
+                  coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]],
+                },
+              },
+            ],
+          },
+        },
       });
     }
+
     if (scenes.length > 0) {
       const footprintBboxes = scenes
         .map((scene) => scene.footprint_bbox)
         .filter((value): value is NonNullable<SceneRow["footprint_bbox"]> => isValidBbox(value));
-      const unionBbox = footprintBboxes.length > 0
-        ? footprintBboxes.reduce(
-            (acc, b) => ({
-              west: Math.min(acc.west, b.west),
-              south: Math.min(acc.south, b.south),
-              east: Math.max(acc.east, b.east),
-              north: Math.max(acc.north, b.north),
-              crs: b.crs ?? "EPSG:4326",
-            }),
-            { west: Infinity, south: Infinity, east: -Infinity, north: -Infinity, crs: "EPSG:4326" } as Bbox,
-          )
-        : null;
-      inputs.push({
+      const unionBbox =
+        footprintBboxes.length > 0
+          ? footprintBboxes.reduce(
+              (acc, b) => ({
+                west: Math.min(acc.west, b.west),
+                south: Math.min(acc.south, b.south),
+                east: Math.max(acc.east, b.east),
+                north: Math.max(acc.north, b.north),
+                crs: b.crs ?? "EPSG:4326",
+              }),
+              { west: Infinity, south: Infinity, east: -Infinity, north: -Infinity, crs: "EPSG:4326" } as Bbox,
+            )
+          : null;
+      const footprintFeatures = scenes
+        .map((scene) => {
+          const geom = scene.footprint_geojson;
+          if (!geom || typeof geom !== "object") return null;
+          return {
+            type: "Feature",
+            properties: {
+              sceneId: sceneIdentity(scene),
+              orbitDirection: scene.orbit_direction ?? "",
+              selected: selectedSceneId !== null && sceneIdentity(scene) === selectedSceneId,
+            },
+            geometry: geom,
+          };
+        })
+        .filter((f): f is NonNullable<typeof f> => f !== null);
+      upsertDerived({
         id: "workbench:scene-footprints",
-        kind: "scene_footprint",
-        group: "vector",
-        origin: "workbench",
+        origin: "search_footprint",
+        renderKind: "geojson_vector",
         title: t("panels.map.layerManagerDefaultFootprintsTitle"),
         subtitle: `${scenes.length}`,
-        persistence: "system",
-        visible: true,
-        opacity: 1,
+        bbox: bboxLikeToTuple(unionBbox ?? sceneBbox ?? null),
         pinned: true,
         removable: false,
         reorderable: true,
         swipeEligible: false,
-        status: "ready",
-        capabilities: { flat: true, globe: true },
-        legend: {
-          items: [
-            { label: orbitLabels?.ascending ?? t("panels.map.layerManagerLegendAscending"), color: MAP_ASC_COLOR },
-            { label: orbitLabels?.descending ?? t("panels.map.layerManagerLegendDescending"), color: MAP_DESC_COLOR },
-          ],
-        },
-        source: { bbox: unionBbox ?? sceneBbox ?? null },
-      });
-    }
-    // Strict per-workspace isolation: `geeLayerSnap` is scoped by `mapWorkspaceId`
-    // (`"manual"` vs `"agent:${sessionId}"`), so each workspace renders only its own GEE/GIS layers.
-    // Listed before pinned catalog previews so imported local rasters / GEE layers
-    // default above quicklooks while still allowing drag-reordering in the Layer Manager.
-    for (const geeLayer of geeLayerSnap.layers) {
-      const isVector = Boolean(geeLayer.vectorGeoJson);
-      const resolvedSourceKind = resolveSourceKindFromLegacy(geeLayer);
-      const layerOrigin =
-        resolvedSourceKind === "insar_deck"
-          ? "insar"
-          : resolvedSourceKind === "local_file"
-            ? "local"
-            : resolvedSourceKind === "geo_compute"
-              ? "geo_compute"
-              : "gee";
-      const layerKind =
-        resolvedSourceKind === "insar_deck"
-          ? "insar_deck"
-          : resolvedSourceKind === "local_file"
-            ? (isVector ? "local_vector" : "local_raster")
-            : resolvedSourceKind === "geo_compute"
-              ? (isVector ? "external_vector" : "external_raster")
-              : (isVector ? "gee_vector" : "gee_raster");
-      inputs.push({
-          id: `gee:${geeLayer.id}`,
-          kind: layerKind,
-          group: isVector ? "vector" : "overlay",
-          origin: layerOrigin,
-          title: geeLayer.title,
-          subtitle: geeLayer.subtitle || geeLayer.datasetId,
-          persistence: "ephemeral",
-          visible: geeLayer.visible,
-          opacity: geeLayer.opacity,
-          pinned: geeLayer.pinned,
-          removable: true,
-          reorderable: true,
-          swipeEligible: !isVector,
-          status: "ready",
-          capabilities: { flat: true, globe: true },
+        style: {
+          visible: true,
+          opacity: 1,
+          blendMode: "normal",
           legend: {
-            continuous: {
-              min: geeLayer.visMin,
-              max: geeLayer.visMax,
-              unit: geeLayer.unit,
-              palette: geeLayer.palette,
-              ...(geeLayer.colormapId ? { colormapId: geeLayer.colormapId } : {}),
-              ...(geeLayer.zeroAnchored !== undefined ? { zeroAnchored: geeLayer.zeroAnchored } : {}),
-            },
+            entries: [
+              { label: orbitLabels?.ascending ?? t("panels.map.layerManagerLegendAscending"), color: MAP_ASC_COLOR },
+              { label: orbitLabels?.descending ?? t("panels.map.layerManagerLegendDescending"), color: MAP_DESC_COLOR },
+            ],
           },
-          source: {
-            bbox: {
-              west: geeLayer.bbox[0],
-              south: geeLayer.bbox[1],
-              east: geeLayer.bbox[2],
-              north: geeLayer.bbox[3],
-              crs: "EPSG:4326",
-            } as Bbox,
-            imageUrl: geeLayer.previewDataUrl,
-            tileUrlTemplate: geeLayer.tileUrlTemplate,
-            geojson: isVector ? (geeLayer.vectorGeoJson ?? null) : null,
-            geeLayerId: geeLayer.id,
+        },
+        payload: {
+          renderKind: "geojson_vector",
+          data: { type: "FeatureCollection", features: footprintFeatures },
+          featureCount: footprintFeatures.length,
         },
       });
     }
+
     if (pinnedPreviews !== undefined) {
       for (const entry of pinnedPreviews) {
-        inputs.push({
+        const entryTuple = bboxLikeToTuple(entry.bbox);
+        if (!entryTuple) continue;
+        const tileUrl = entry.tileLayer?.urlTemplate?.trim() || "";
+        upsertDerived({
           id: `preview:${entry.identity}`,
-          kind: "preview",
-          group: "overlay",
-          origin: "preview",
+          origin: "search_footprint",
+          renderKind: tileUrl ? "xyz_tile" : "cog_image",
+          groupId: "rasters",
+          zSlot: "eostage-anchor-raster-top",
           title: entry.productKey || entry.sceneId,
           subtitle: entry.sceneId,
-          persistence: "ephemeral",
-          visible: true,
-          opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
+          bbox: entryTuple,
           pinned: false,
-          removable: false,
+          removable: true,
           reorderable: true,
           swipeEligible: true,
-          status: "ready",
-          capabilities: { flat: true, globe: true },
-          legend: { items: [{ label: translateNow("panels.map.rasterLayerDefault"), color: "#0284c7" }] },
-          source: {
-            bbox: entry.bbox,
-            imageUrl: entry.url,
-            tileUrlTemplate: entry.tileLayer?.urlTemplate ?? null,
-            sceneId: entry.sceneId,
+          style: {
+            visible: true,
+            opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
+            blendMode: "normal",
           },
+          provenance: { sceneId: entry.sceneId },
+          payload: tileUrl
+            ? { renderKind: "xyz_tile", tileUrlTemplate: tileUrl, bounds: entryTuple, previewDataUrl: entry.url || undefined }
+            : { renderKind: "cog_image", imageUrl: entry.url || undefined, bounds: entryTuple },
         });
       }
     }
+
     for (const agentLayer of extraFootprintLayers) {
-      inputs.push({
+      const agentTuple = bboxLikeToTuple(agentLayer.aoiBbox ?? null);
+      const agentGeom = agentTuple
+        ? {
+            type: "FeatureCollection",
+            features: [
+              {
+                type: "Feature",
+                properties: { id: agentLayer.id, name: agentLayer.sourceLabel || agentLayer.aoiLabel },
+                geometry: {
+                  type: "Polygon",
+                  coordinates: [
+                    [
+                      [agentTuple[0], agentTuple[1]],
+                      [agentTuple[2], agentTuple[1]],
+                      [agentTuple[2], agentTuple[3]],
+                      [agentTuple[0], agentTuple[3]],
+                      [agentTuple[0], agentTuple[1]],
+                    ],
+                  ],
+                },
+              },
+            ],
+          }
+        : null;
+      upsertDerived({
         id: `agent:${agentLayer.id}`,
-        kind: "agent_synced",
-        group: "vector",
-        origin: "agent",
+        origin: "search_footprint",
+        renderKind: "geojson_vector",
+        groupId: "vectors_top",
+        zSlot: "eostage-anchor-vector-top",
         title: agentLayer.sourceLabel || agentLayer.aoiLabel,
         subtitle: agentLayer.sessionTitle ?? undefined,
-        persistence: "persistent",
-        visible: agentLayer.visible,
-        opacity: 1,
+        bbox: agentTuple,
         pinned: true,
         removable: true,
         reorderable: true,
         swipeEligible: false,
-        status: "ready",
-        capabilities: { flat: true, globe: true },
-        legend: { items: [{ label: t("panels.map.layerManagerLegendAgentSynced"), color: "#8b5cf6" }] },
-        source: { bbox: agentLayer.aoiBbox ?? null, agentLayerId: agentLayer.id },
-      });
-    }
-    if (hasGeodataOverlayAvailable && effectiveGeodataOverlay) {
-      inputs.push({
-        id: "geodata:active",
-        kind: "dem_geodata",
-        group: "overlay",
-        origin: "geodata",
-        title: effectiveGeodataOverlay.label || t("panels.map.layerManagerDefaultGeodataTitle"),
-        subtitle: effectiveGeodataOverlay.tileUrlTemplate ? t("panels.map.layerManagerGeodataMosaic") : t("panels.map.rasterOverlayFallback"),
-        persistence: "ephemeral",
-        visible: geodataOverlayVisible,
-        opacity: 0.88,
-        pinned: false,
-        removable: true,
-        reorderable: true,
-        swipeEligible: true,
-        status: "ready",
-        capabilities: { flat: true, globe: true },
-        legend: { items: [{ label: effectiveGeodataOverlay.label || translateNow("panels.map.rasterLayerDefault"), color: "#d97706" }] },
-        source: {
-          bbox: effectiveGeodataOverlay.bbox ?? null,
-          imageUrl: effectiveGeodataOverlay.previewDataUrl,
-          tileUrlTemplate: effectiveGeodataOverlay.tileUrlTemplate,
+        style: {
+          visible: agentLayer.visible,
+          opacity: 1,
+          blendMode: "normal",
+        },
+        payload: {
+          renderKind: "geojson_vector",
+          data: agentGeom,
         },
       });
     }
+
+    if (hasGeodataOverlayAvailable && effectiveGeodataOverlay) {
+      const geoTuple = bboxLikeToTuple(effectiveGeodataOverlay.bbox ?? null);
+      const tileUrl = effectiveGeodataOverlay.tileUrlTemplate?.trim() || "";
+      if (tileUrl || geoTuple) {
+        upsertDerived({
+          id: "geodata:active",
+          origin: "open_science",
+          renderKind: tileUrl ? "xyz_tile" : "cog_image",
+          title: effectiveGeodataOverlay.label || t("panels.map.layerManagerDefaultGeodataTitle"),
+          subtitle: tileUrl
+            ? t("panels.map.layerManagerGeodataMosaic")
+            : t("panels.map.rasterOverlayFallback"),
+          bbox: geoTuple,
+          pinned: false,
+          removable: true,
+          reorderable: true,
+          swipeEligible: true,
+          style: {
+            visible: geodataOverlayVisible,
+            opacity: 0.88,
+            blendMode: "normal",
+          },
+          payload: tileUrl
+            ? {
+                renderKind: "xyz_tile",
+                tileUrlTemplate: tileUrl,
+                ...(geoTuple ? { bounds: geoTuple } : {}),
+                ...(effectiveGeodataOverlay.previewDataUrl
+                  ? { previewDataUrl: effectiveGeodataOverlay.previewDataUrl }
+                  : {}),
+              }
+            : {
+                renderKind: "cog_image",
+                imageUrl: effectiveGeodataOverlay.previewDataUrl ?? undefined,
+                bounds: geoTuple!,
+              },
+        });
+      }
+    }
+
     if (activeLocalPmTiles) {
       const [w, s, e, n] = activeLocalPmTiles.bounds;
-      inputs.push({
-        id: "local:pmtiles",
-        kind: "local_artifact",
-        group: "overlay",
-        origin: "local",
-        title: activeLocalPmTiles.name,
-        subtitle: activeLocalPmTiles.path,
-        persistence: "ephemeral",
-        visible: localPmTilesVisible,
-        opacity: 1,
-        pinned: false,
-        removable: true,
-        reorderable: true,
-        swipeEligible: false,
-        status: "ready",
-        capabilities: { flat: true, globe: true },
-        legend: { items: [{ label: t("panels.map.loadLocalPmTiles"), color: "#64748b" }] },
-        source: {
-          bbox: {
-            west: w,
-            south: s,
-            east: e,
-            north: n,
-            crs: "EPSG:4326",
-          } as Bbox,
-        },
-      });
+      if ([w, s, e, n].every(Number.isFinite) && w < e && s < n) {
+        upsertDerived({
+          id: "local:pmtiles",
+          origin: "local_file",
+          renderKind: "pmtiles_vector",
+          title: activeLocalPmTiles.name,
+          subtitle: activeLocalPmTiles.path,
+          bbox: [w, s, e, n],
+          pinned: false,
+          removable: true,
+          reorderable: true,
+          swipeEligible: false,
+          style: {
+            visible: localPmTilesVisible,
+            opacity: 1,
+            blendMode: "normal",
+          },
+          provenance: {
+            filePath: activeLocalPmTiles.path,
+            fileFormat: "pmtiles",
+          },
+          payload: {
+            renderKind: "pmtiles_vector",
+            pmtilesUrl: activeLocalPmTiles.path,
+            bounds: [w, s, e, n],
+            minZoom: activeLocalPmTiles.min_zoom,
+            maxZoom: activeLocalPmTiles.max_zoom,
+          },
+        });
+      }
     }
-    inputs.push({
+
+    upsertDerived({
       id: "system:basemap",
-      kind: "basemap",
-      group: "overlay",
-      origin: "workbench",
+      origin: "xyz_basemap",
+      renderKind: "xyz_tile",
       title: t("panels.map.basemap"),
       subtitle: MAP_LAYERS[effectiveLayerKey]?.label ?? undefined,
-      persistence: "system",
-      visible: true,
-      opacity: 1,
       pinned: true,
       removable: false,
       reorderable: false,
       swipeEligible: false,
-      status: "ready",
-      capabilities: { flat: true, globe: true },
-      legend: {},
-      source: {},
+      style: { visible: true, opacity: 1, blendMode: "normal" },
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "" },
     });
+
     const labelsOn = MAP_ANNOTATION_PROVIDERS.some((annotation) => {
       const prefKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
       return Boolean(prefKey && effectiveAnnotations[prefKey]);
     });
-    inputs.push({
+    upsertDerived({
       id: "system:place-labels",
-      kind: "place_labels",
-      group: "vector",
-      origin: "workbench",
+      origin: "xyz_basemap",
+      renderKind: "xyz_tile",
       title: t("panels.map.annotation"),
-      subtitle: labelsOn ? translateNow("panels.map.annotationShown") : translateNow("panels.map.annotationHidden"),
-      persistence: "system",
-      visible: labelsOn && hasTiandituToken && effectiveLayerKey !== "googleHybrid",
-      authoritativeVisible: true,
-      opacity: 1,
+      subtitle: labelsOn
+        ? translateNow("panels.map.annotationShown")
+        : translateNow("panels.map.annotationHidden"),
       pinned: true,
       removable: false,
       reorderable: false,
       swipeEligible: false,
-      status: "ready",
-      capabilities: { flat: true, globe: true },
-      legend: {},
-      source: {},
+      style: {
+        visible: labelsOn && hasTiandituToken && effectiveLayerKey !== "googleHybrid",
+        opacity: 1,
+        blendMode: "normal",
+      },
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "", isPlaceLabels: true },
     });
-    inputs.push({
+
+    upsertDerived({
       id: "system:terrain",
-      kind: "terrain",
-      group: "overlay",
-      origin: "workbench",
+      origin: "xyz_basemap",
+      renderKind: "terrain_dem",
       title: t("panels.map.terrain3d"),
-      subtitle: undefined,
-      persistence: "system",
-      visible: terrainEnabled,
-      opacity: 1,
       pinned: true,
       removable: false,
       reorderable: false,
       swipeEligible: false,
-      status: "ready",
-      capabilities: { flat: false, globe: true },
-      legend: {},
-      source: {},
+      style: { visible: terrainEnabled, opacity: 1, blendMode: "normal" },
+      payload: { renderKind: "terrain_dem", demUrlTemplate: "" },
     });
-    return inputs;
+
+    // Remove derived layers that are no longer present in the same workspace.
+    if (prevDerivedIdsRef.current.workspaceId === mapWorkspaceId) {
+      for (const oldId of prevDerivedIdsRef.current.ids) {
+        if (nextIds.has(oldId)) continue;
+        const current = unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById[oldId];
+        if (!current) continue;
+        if (!current.removable) {
+          unifiedMapLayerStore.updateLayerMeta(mapWorkspaceId, oldId, { removable: true });
+        }
+        unifiedMapLayerStore.removeLayer(mapWorkspaceId, oldId);
+      }
+    }
+    prevDerivedIdsRef.current = { workspaceId: mapWorkspaceId, ids: nextIds, sigs: nextSigs };
   }, [
     mapWorkspaceId,
-    aoiBbox, aoiGeometry, aoiName, aoiKind, xyzTileCoverageBbox, scenes, sceneBbox, orbitLabels, pinnedPreviews,
-    geeLayerSnap.layers, extraFootprintLayers, hasGeodataOverlayAvailable,
-    effectiveGeodataOverlay, geodataOverlayVisible, activeLocalPmTiles, localPmTilesVisible,
-    effectiveLayerKey, effectiveAnnotations, hasTiandituToken, terrainEnabled, t,
+    aoiBbox,
+    aoiGeometry,
+    aoiName,
+    aoiKind,
+    xyzTileCoverageBbox,
+    scenes,
+    sceneBbox,
+    selectedSceneId,
+    orbitLabels,
+    pinnedPreviews,
+    extraFootprintLayers,
+    hasGeodataOverlayAvailable,
+    effectiveGeodataOverlay,
+    geodataOverlayVisible,
+    activeLocalPmTiles,
+    localPmTilesVisible,
+    effectiveLayerKey,
+    effectiveAnnotations,
+    hasTiandituToken,
+    terrainEnabled,
+    t,
   ]);
 
-  useEffect(() => {
-    syncDerivedMapLayers(mapWorkspaceId, derivedMapLayerInputs);
-  }, [mapWorkspaceId, derivedMapLayerInputs]);
-
   // Panel-driven terrain toggle feeds the globe terrain state (store -> renderer).
-  const gisTerrainRecord = gisLayerById["system:terrain"];
+  const gisTerrainRecord = unifiedWorkspace.layersById["system:terrain"];
   useEffect(() => {
     if (!gisTerrainRecord) return;
-    setTerrainEnabled((current) => (current === gisTerrainRecord.visible ? current : gisTerrainRecord.visible));
+    setTerrainEnabled((current) =>
+      current === gisTerrainRecord.style.visible ? current : gisTerrainRecord.style.visible,
+    );
   }, [gisTerrainRecord]);
 
   const geodataOverlayToggleChip = hasGeodataOverlayAvailable ? (
@@ -5075,7 +5066,7 @@ function WorkbenchMapComponent({
     const ro = new ResizeObserver(updateOffset);
     ro.observe(dockEl);
     return () => ro.disconnect();
-  }, [declutter, topControls, geodataOverlayToggleChip, mapStatus, globeMode, globeBasemapFallback, hasGlobeGeeConflict, hideDefaultLegend, declutterLegendItems.length]);
+  }, [declutter, topControls, geodataOverlayToggleChip, mapStatus, globeMode, globeBasemapFallback, hideDefaultLegend, declutterLegendItems.length]);
 
   const isShortHeight = containerHeight > 0 && containerHeight < 340;
   const isNarrowMap = containerWidth > 0 && containerWidth < 420;
@@ -5139,251 +5130,67 @@ function WorkbenchMapComponent({
   suppressHorizontalDockForPopoverRef.current = suppressHorizontalDockForPopover;
   const wrappedDockTopPx = suppressHorizontalDockForPopover ? null : rawWrappedDockTopPx;
   const unifiedSwipeState = useMemo(() => {
-    const registryBucket = selectWorkspaceBucket(registrySnap, mapWorkspaceId);
-    const registryAllById = new Map<string, RegistryMapLayerRecord>();
-    for (const rec of selectRegistryOrderedLayers(registrySnap, mapWorkspaceId)) {
-      registryAllById.set(rec.id, rec);
-    }
-
-    const tupleToBbox = (raw: [number, number, number, number] | null | undefined): Bbox | null => {
-      if (!raw || raw.length !== 4) return null;
-      const candidate: Bbox = {
-        west: raw[0],
-        south: raw[1],
-        east: raw[2],
-        north: raw[3],
-        crs: "EPSG:4326",
-      };
-      return isValidBbox(candidate) ? candidate : null;
-    };
-
     const hasControlledPair = Boolean(
       swipeLeftLayer && swipeRightLayer && swipeLeftLayer.id !== swipeRightLayer.id,
     );
     if (hasControlledPair && swipeLeftLayer && swipeRightLayer) {
-      const swipedIds = new Set<string>([swipeLeftLayer.id, swipeRightLayer.id]);
       return {
         isControlled: true,
         active: true,
         leftSpec: swipeLeftLayer,
         rightSpec: swipeRightLayer,
         positionPct: typeof swipePosition === "number" ? swipePosition : 50,
-        swipedIds,
+        swipedIds: new Set<string>([swipeLeftLayer.id, swipeRightLayer.id]),
       };
     }
 
     const fallbackSwipeBbox: Bbox | [number, number, number, number] = bbox ?? [-180, -85, 180, 85];
-    const resolveUnifiedSlot = (
-      rawId: string | null | undefined,
-    ): { spec: MapSwipeLayerSpec; aliasIds: string[] } | null => {
-      if (!rawId) return null;
-      const strippedId = rawId.startsWith("gee:") ? rawId.slice("gee:".length) : rawId;
-      const storeLayer =
-        gisWorkspace.layersById[rawId] ??
-        gisWorkspace.layersById[`gee:${strippedId}`] ??
-        null;
-
-      if (storeLayer && !isLayerEffectivelyVisible(gisWorkspace, storeLayer)) {
+    const resolveSlot = (layerId: string | null | undefined): MapSwipeLayerSpec | null => {
+      if (!layerId) return null;
+      const layer = unifiedWorkspace.layersById[layerId];
+      if (!layer || !layer.swipeEligible || !isLayerEffectivelyVisible(unifiedWorkspace, layer)) {
         return null;
       }
-
-      if (storeLayer?.kind === "dem_geodata" && storeLayer.id === "geodata:active") {
-        if (!hasGeodataOverlayAvailable || !effectiveGeodataOverlay) return null;
-        const tileUrl = effectiveGeodataOverlay.tileUrlTemplate || undefined;
-        const imgUrl = effectiveGeodataOverlay.previewDataUrl || undefined;
-        const demBbox = effectiveGeodataOverlay.bbox ?? null;
-        if (!tileUrl && !(imgUrl && demBbox)) return null;
-        return {
-          spec: {
-            id: storeLayer.id,
-            title: storeLayer.title,
-            tileUrlTemplate: tileUrl,
-            previewDataUrl: imgUrl,
-            bbox: demBbox ?? fallbackSwipeBbox,
-            opacity: gisLayerOpacity("geodata:active", 0.88),
-          },
-          aliasIds: [rawId, storeLayer.id, effectiveGeodataOverlay.id],
-        };
-      }
-
-      if (storeLayer?.kind === "preview") {
-        const matchingPinned = pinnedPreviews?.find((entry) => `preview:${entry.identity}` === storeLayer.id);
-        const tileUrl = storeLayer.source.tileUrlTemplate ?? matchingPinned?.tileLayer?.urlTemplate ?? undefined;
-        const imgUrl = storeLayer.source.imageUrl ?? matchingPinned?.url ?? undefined;
-        const previewBbox = storeLayer.source.bbox ?? matchingPinned?.bbox ?? null;
-        if (!tileUrl && !(imgUrl && previewBbox && isSafeQuicklookOverlayBbox(previewBbox))) {
-          return null;
-        }
-        return {
-          spec: {
-            id: storeLayer.id,
-            title: storeLayer.title,
-            tileUrlTemplate: tileUrl,
-            previewDataUrl: imgUrl,
-            bbox: previewBbox ?? fallbackSwipeBbox,
-            opacity: storeLayer.opacity,
-          },
-          aliasIds: [rawId, storeLayer.id],
-        };
-      }
-
-      if (storeLayer?.kind === "external_raster") {
-        const tileUrl = storeLayer.source.tileUrlTemplate ?? undefined;
-        const imgUrl = storeLayer.source.imageUrl ?? undefined;
-        const extBbox = storeLayer.source.bbox ?? null;
-        if (!tileUrl && !(imgUrl && extBbox)) return null;
-        return {
-          spec: {
-            id: storeLayer.id,
-            title: storeLayer.title,
-            tileUrlTemplate: tileUrl,
-            previewDataUrl: imgUrl,
-            bbox: extBbox ?? fallbackSwipeBbox,
-            opacity: storeLayer.opacity,
-          },
-          aliasIds: [rawId, storeLayer.id],
-        };
-      }
-
-      const backendId = storeLayer?.source.geeLayerId ?? strippedId;
-      const regRec = registryAllById.get(backendId);
-      if (
-        regRec &&
-        (regRec.renderKind === "raster_tiles" ||
-          regRec.renderKind === "raster_image" ||
-          regRec.renderKind === "hillshade_mdow")
-      ) {
-        const admitted =
-          geeStoreBridge.enabled ||
-          regRec.sourceKind === "local_file" ||
-          regRec.sourceKind === "insar_deck" ||
-          regRec.sourceKind === "catalog_overlay" ||
-          regRec.sourceKind === "geo_compute";
-        const bridgeEntry = geeStoreBridge.layers[regRec.id];
-        const isVisible = bridgeEntry
-          ? bridgeEntry.visible
-          : regRec.visible && !geeStoreBridge.groupHidden.overlay;
-        if (admitted && isVisible) {
-          const spec = regRec.renderSpec;
-          const tileUrl = spec.renderKind === "raster_tiles" ? spec.tileUrlTemplate : undefined;
-          const imgUrl =
-            spec.renderKind === "raster_image" || spec.renderKind === "hillshade_mdow"
-              ? spec.imageUrl
-              : spec.renderKind === "raster_tiles"
-                ? (spec.previewDataUrl ?? undefined)
-                : undefined;
-          const regBbox =
-            spec.renderKind === "raster_image" || spec.renderKind === "hillshade_mdow"
-              ? tupleToBbox(spec.bounds ?? regRec.bbox)
-              : spec.renderKind === "raster_tiles"
-                ? tupleToBbox(spec.bounds ?? regRec.bbox)
-                : tupleToBbox(regRec.bbox);
-          if (tileUrl || (imgUrl && regBbox)) {
-            return {
-              spec: {
-                id: regRec.id,
-                title: regRec.title,
-                tileUrlTemplate: tileUrl,
-                previewDataUrl: imgUrl,
-                bbox: regBbox ?? fallbackSwipeBbox,
-                opacity: bridgeEntry?.opacity ?? gisLayerOpacity(`gee:${regRec.id}`, regRec.opacity ?? 0.9),
-              },
-              aliasIds: [rawId, regRec.id, `gee:${regRec.id}`, `gee-preview-${regRec.id}`],
-            };
-          }
-        }
-      }
-
-      const geeFound = geeLayerSnap.layers.find((layer) => layer.id === backendId) ?? null;
-      if (geeFound) {
-        const admitted =
-          geeStoreBridge.enabled ||
-          geeFound.sourceKind === "local_raster" ||
-          geeFound.sourceKind === "geo_compute";
-        const bridgeEntry = geeStoreBridge.layers[geeFound.id];
-        const isVisible = bridgeEntry
-          ? bridgeEntry.visible
-          : geeFound.visible && !geeStoreBridge.groupHidden.overlay;
-        if (admitted && isVisible && (geeFound.tileUrlTemplate || geeFound.previewDataUrl)) {
-          return {
-            spec: {
-              id: geeFound.id,
-              title: geeFound.title,
-              tileUrlTemplate: geeFound.tileUrlTemplate ?? undefined,
-              previewDataUrl: geeFound.previewDataUrl ?? undefined,
-              bbox: geeFound.bbox ?? fallbackSwipeBbox,
-              opacity: bridgeEntry?.opacity ?? gisLayerOpacity(`gee:${geeFound.id}`, geeFound.opacity ?? 0.9),
-            },
-            aliasIds: [rawId, geeFound.id, `gee:${geeFound.id}`, `gee-preview-${geeFound.id}`],
-          };
-        }
-      }
-
-      return null;
+      const tileUrl = getUnifiedLayerTileUrl(layer) ?? undefined;
+      const imgUrl = getUnifiedLayerImageUrl(layer) ?? undefined;
+      const layerBbox = bboxTupleToLike(layer.bbox);
+      if (!tileUrl && !(imgUrl && layerBbox)) return null;
+      return {
+        id: layer.id,
+        title: layer.title,
+        origin: layer.origin,
+        tileUrlTemplate: tileUrl,
+        previewDataUrl: imgUrl,
+        bbox: layerBbox ?? fallbackSwipeBbox,
+        opacity: layer.style.opacity,
+      };
     };
 
-    const rawLeftId =
-      gisWorkspace.swipe.leftLayerId ??
-      registryBucket.swipe.leftLayerId ??
-      (geeLayerSnap.swipe.enabled ? geeLayerSnap.swipe.leftLayerId : null);
-    const rawRightId =
-      gisWorkspace.swipe.rightLayerId ??
-      registryBucket.swipe.rightLayerId ??
-      (geeLayerSnap.swipe.enabled ? geeLayerSnap.swipe.rightLayerId : null);
-
-    const resolvedLeft = resolveUnifiedSlot(rawLeftId);
-    const resolvedRight = resolveUnifiedSlot(rawRightId);
-    const hasPairedUnified = Boolean(
-      resolvedLeft && resolvedRight && resolvedLeft.spec.id !== resolvedRight.spec.id,
+    const resolvedLeft = unifiedWorkspace.swipe.active
+      ? resolveSlot(unifiedWorkspace.swipe.leftLayerId)
+      : null;
+    const resolvedRight = unifiedWorkspace.swipe.active
+      ? resolveSlot(unifiedWorkspace.swipe.rightLayerId)
+      : null;
+    const active = Boolean(
+      resolvedLeft && resolvedRight && resolvedLeft.id !== resolvedRight.id,
     );
-    const legacySingleGeeSwipe = Boolean(
-      !hasPairedUnified &&
-        geeStoreBridge.enabled &&
-        geeLayerSnap.swipe.enabled &&
-        !geeStoreBridge.groupHidden.overlay &&
-        (resolvedLeft || resolvedRight),
-    );
-    const active = hasPairedUnified || legacySingleGeeSwipe;
     const swipedIds = new Set<string>();
-    if (active) {
-      for (const alias of resolvedLeft?.aliasIds ?? []) swipedIds.add(alias);
-      for (const alias of resolvedRight?.aliasIds ?? []) swipedIds.add(alias);
+    if (active && resolvedLeft && resolvedRight) {
+      swipedIds.add(resolvedLeft.id);
+      swipedIds.add(resolvedRight.id);
     }
-
-    const positionPct =
-      gisWorkspace.swipe.leftLayerId || gisWorkspace.swipe.rightLayerId
-        ? gisWorkspace.swipe.positionPct
-        : registryBucket.swipe.leftLayerId || registryBucket.swipe.rightLayerId
-          ? registryBucket.swipe.positionPct
-          : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50);
+    const positionPct = Math.min(98, Math.max(2, Math.round(unifiedWorkspace.swipe.splitRatio * 100)));
 
     return {
       isControlled: false,
       active,
-      leftSpec: active ? (resolvedLeft?.spec ?? null) : null,
-      rightSpec: active ? (resolvedRight?.spec ?? null) : null,
+      leftSpec: active ? resolvedLeft : null,
+      rightSpec: active ? resolvedRight : null,
       positionPct,
       swipedIds,
     };
-  }, [
-    registrySnap,
-    mapWorkspaceId,
-    swipeLeftLayer,
-    swipeRightLayer,
-    swipePosition,
-    gisWorkspace,
-    hasGeodataOverlayAvailable,
-    effectiveGeodataOverlay,
-    gisLayerOpacity,
-    pinnedPreviews,
-    geeStoreBridge,
-    geeLayerSnap.layers,
-    geeLayerSnap.swipe.enabled,
-    geeLayerSnap.swipe.leftLayerId,
-    geeLayerSnap.swipe.rightLayerId,
-    geeLayerSnap.swipe.positionPct,
-    bbox,
-  ]);
+  }, [unifiedWorkspace, swipeLeftLayer, swipeRightLayer, swipePosition, bbox]);
 
   const handleUnifiedSwipePositionChange = useCallback(
     (nextPct: number) => {
@@ -5392,23 +5199,9 @@ function WorkbenchMapComponent({
         return;
       }
       const clamped = Math.min(98, Math.max(2, nextPct));
-      // Capture registry swipe BEFORE setSwipePosition because setSwipePosition
-      // mirrors workspace.swipe to the registry and would clear registry-native
-      // slots that do not exist inside workspace.swipe.
-      const prevRegSwipe = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), mapWorkspaceId).swipe;
-      setSwipePosition(mapWorkspaceId, clamped);
-      if (prevRegSwipe.leftLayerId || prevRegSwipe.rightLayerId) {
-        setRegistrySwipeState(mapWorkspaceId, {
-          ...prevRegSwipe,
-          positionPct: clamped,
-        });
-      }
+      unifiedMapLayerStore.setSwipeState(mapWorkspaceId, { splitRatio: clamped / 100 });
     },
-    [
-      unifiedSwipeState.isControlled,
-      onSwipePositionChange,
-      mapWorkspaceId,
-    ],
+    [unifiedSwipeState.isControlled, onSwipePositionChange, mapWorkspaceId],
   );
 
   const handleUnifiedClearSwipe = useCallback(() => {
@@ -5416,17 +5209,7 @@ function WorkbenchMapComponent({
       onClearSwipe();
       return;
     }
-    clearSwipe(mapWorkspaceId);
-    setRegistrySwipeState(mapWorkspaceId, {
-      enabled: false,
-      leftLayerId: null,
-      rightLayerId: null,
-      positionPct: 50,
-    });
-    setGeeSwipeState(
-      { enabled: false, leftLayerId: null, rightLayerId: null, positionPct: 50 },
-      mapWorkspaceId,
-    );
+    unifiedMapLayerStore.clearSwipe(mapWorkspaceId);
   }, [unifiedSwipeState.isControlled, onClearSwipe, mapWorkspaceId]);
 
   const globeLayers = useMemo(() => {
@@ -5435,46 +5218,31 @@ function WorkbenchMapComponent({
     const effectiveSwipeRight = unifiedSwipeState.rightSpec;
     const activeSwipeEnabled = unifiedSwipeState.active;
 
-    // Store-ordered 3D overlays: external rasters, geodata and previews follow
-    // the live mapLayerStore z-order instead of a hardcoded array.
+    // Store-ordered overlays derived from `unifiedWorkspace` (no legacy registry/gee duplication).
     const images: GlobeRasterOverlay[] = [];
     const externalVectors: GlobeExternalVectorLayer[] = [];
     const storeOverlayIds = new Set<string>();
-    for (const layer of gisRenderable) {
-      if (layer.kind === "external_raster") {
-        if (swipedLayerIds.has(layer.id)) continue;
-        if (!layer.source.bbox) continue;
-        images.push({
-          id: layer.id,
-          bbox: layer.source.bbox,
-          url: layer.source.imageUrl ?? undefined,
-          tileUrlTemplate: layer.source.tileUrlTemplate ?? undefined,
-          maxZoom: layer.source.maxZoom,
-          opacity: layer.opacity,
-          zIndex: layer.renderRank,
-        });
-      } else if (layer.kind === "external_vector" && layer.source.geojson) {
-        externalVectors.push({
-          id: layer.id,
-          title: layer.title,
-          geojson: layer.source.geojson,
-          opacity: layer.opacity,
-        });
-      } else if (layer.kind === "preview" && layer.source.bbox && (layer.source.tileUrlTemplate || isSafeQuicklookOverlayBbox(layer.source.bbox))) {
+    for (let i = unifiedWorkspace.orderedLayerIds.length - 1; i >= 0; i -= 1) {
+      const layer = unifiedWorkspace.layersById[unifiedWorkspace.orderedLayerIds[i]];
+      if (!layer || !isLayerEffectivelyVisible(unifiedWorkspace, layer)) continue;
+      if (layer.id.startsWith("preview:") && layer.bbox) {
+        const previewBbox = bboxTupleToLike(layer.bbox);
+        const tileUrl = getUnifiedLayerTileUrl(layer) ?? undefined;
+        const imgUrl = getUnifiedLayerImageUrl(layer) ?? undefined;
+        if (!previewBbox || (!tileUrl && !isSafeQuicklookOverlayBbox(previewBbox))) continue;
         storeOverlayIds.add(layer.id);
         if (swipedLayerIds.has(layer.id)) continue;
         const matchingPinned = pinnedPreviews?.find((entry) => `preview:${entry.identity}` === layer.id);
         images.push({
           id: layer.id,
-          bbox: layer.source.bbox,
-          url: layer.source.imageUrl ?? undefined,
-          tileUrlTemplate: layer.source.tileUrlTemplate ?? undefined,
-          maxZoom: layer.source.tileUrlTemplate ? 15 : undefined,
+          bbox: previewBbox,
+          url: imgUrl,
+          tileUrlTemplate: tileUrl,
+          maxZoom: tileUrl ? 15 : undefined,
           attribution: matchingPinned?.tileLayer?.attribution,
-          opacity: layer.opacity,
-          zIndex: layer.renderRank,
+          opacity: layer.style.opacity,
         });
-      } else if (layer.kind === "dem_geodata" && layer.id === "geodata:active" && hasGeodataOverlayAvailable && effectiveGeodataOverlay?.bbox) {
+      } else if (layer.id === "geodata:active" && hasGeodataOverlayAvailable && effectiveGeodataOverlay?.bbox) {
         storeOverlayIds.add("geodata:active");
         if (swipedLayerIds.has("geodata:active") || swipedLayerIds.has(effectiveGeodataOverlay.id)) {
           continue;
@@ -5487,7 +5255,6 @@ function WorkbenchMapComponent({
           maxZoom: effectiveGeodataOverlay.maxZoom,
           attribution: effectiveGeodataOverlay.attribution,
           opacity: gisLayerOpacity("geodata:active", 0.88),
-          zIndex: layer.renderRank,
         });
       }
     }
@@ -5551,69 +5318,8 @@ function WorkbenchMapComponent({
       }
     }
 
-    const registryAllById = new Map<string, RegistryMapLayerRecord>();
-    for (const rec of selectRegistryOrderedLayers(registrySnap, mapWorkspaceId)) {
-      registryAllById.set(rec.id, rec);
-    }
     const geeRasterLayers: Array<{ id: string; urlTemplate: string; opacity: number; maxZoom?: number }> = [];
     const geeVectorLayers: Array<{ id: string; title?: string; geojson: unknown; opacity: number }> = [];
-    const admittedGeeLayers = geeLayerSnap.layers
-      .map((layer, index) => ({ layer, index }))
-      .filter(({ layer }) =>
-        geeStoreBridge.enabled
-          || layer.sourceKind === "local_raster"
-          || layer.sourceKind === "local_vector"
-          || layer.sourceKind === "geo_compute",
-      )
-      .sort((a, b) => {
-        const za = geeStoreBridge.layers[a.layer.id]?.zIndex;
-        const zb = geeStoreBridge.layers[b.layer.id]?.zIndex;
-        if (typeof za === "number" && typeof zb === "number" && za !== zb) return za - zb;
-        return a.index - b.index;
-      });
-    for (const { layer: geeLayer } of admittedGeeLayers) {
-      const storeEntry = geeStoreBridge.layers[geeLayer.id];
-      const isVector = Boolean(geeLayer.vectorGeoJson);
-      const isVisible = storeEntry
-        ? storeEntry.visible
-        : geeLayer.visible && !(isVector ? geeStoreBridge.groupHidden.vector : geeStoreBridge.groupHidden.overlay);
-      if (!isVisible) continue;
-      const opacity = storeEntry?.opacity ?? gisLayerOpacity(`gee:${geeLayer.id}`, geeLayer.opacity ?? 0.9);
-      const regRecord = registryAllById.get(geeLayer.id);
-      const registryOwnsRaster =
-        regRecord !== undefined && (regRecord.renderKind === "raster_tiles" || regRecord.renderKind === "raster_image");
-      const registryOwnsVector =
-        regRecord !== undefined && regRecord.renderKind === "vector_geojson";
-      if (!swipedLayerIds.has(geeLayer.id) && !registryOwnsRaster) {
-        if (geeLayer.tileUrlTemplate) {
-          geeRasterLayers.push({
-            id: geeLayer.id,
-            urlTemplate: geeLayer.tileUrlTemplate,
-            opacity,
-            maxZoom: 18,
-          });
-        } else if (geeLayer.previewDataUrl && Array.isArray(geeLayer.bbox) && geeLayer.bbox.length === 4) {
-          const [west, south, east, north] = geeLayer.bbox;
-          const previewBboxObj: Bbox = { west, south, east, north, crs: "EPSG:4326" };
-          if (isValidBbox(previewBboxObj)) {
-            images.push({
-              id: `gee-preview-${geeLayer.id}`,
-              bbox: previewBboxObj,
-              url: geeLayer.previewDataUrl,
-              opacity,
-            });
-          }
-        }
-      }
-      if (geeLayer.vectorGeoJson && !registryOwnsVector) {
-        geeVectorLayers.push({
-          id: geeLayer.id,
-          title: geeLayer.title,
-          geojson: geeLayer.vectorGeoJson,
-          opacity,
-        });
-      }
-    }
 
     const extraVectorLayers: Array<{
       id: string;
@@ -5926,13 +5632,13 @@ function WorkbenchMapComponent({
       aoiOpacity: gisLayerOpacity("aoi:active", 1),
       scenesOpacity: gisLayerOpacity("workbench:scene-footprints", 1),
     });
-  }, [gisRenderable, gisEffectiveVisible, gisLayerOpacity, gisWorkspace.revision,
+  }, [unifiedWorkspace, gisEffectiveVisible, gisLayerOpacity,
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
     previewTileLayerVisible, previewTileStatus, previewTileLayer, displayPreviewBbox, previewMapVisible, preview?.url,
     globeMode, displayAoi, admittedSceneEntries, visibleScenes,
     swotSelectedSceneId, swotHoveredSceneId,
     aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes,
-    adminPreviewGeometry, adminPreviewIsBboxFallback, geeStoreBridge, geeLayerSnap.layers, registrySnap, mapWorkspaceId,
+    adminPreviewGeometry, adminPreviewIsBboxFallback, mapWorkspaceId,
     unifiedSwipeState,
     renderedDemEnvelopeBbox, renderedXyzTileCoverageBbox, renderedCandidateBboxes, extraFootprintLayers, multiSourceOverlayLayers,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
@@ -5940,49 +5646,6 @@ function WorkbenchMapComponent({
     insarMapBinding?.layer,
     insarMapBinding?.pixelData,
     insarMapBinding?.dinsarPixelData,
-  ]);
-
-  const registryRenderLayers = useMemo<RegistryMapLayerRecord[]>(() => {
-    const swipedIds = unifiedSwipeState.swipedIds;
-    const bottomUp = selectRegistryRenderableLayersBottomUp(registrySnap, mapWorkspaceId);
-    const filtered: Array<{ record: RegistryMapLayerRecord; index: number }> = [];
-    bottomUp.forEach((record, index) => {
-      const admitted =
-        geeStoreBridge.enabled ||
-        record.sourceKind === "local_file" ||
-        record.sourceKind === "insar_deck" ||
-        record.sourceKind === "catalog_overlay" ||
-        record.sourceKind === "geo_compute";
-      if (!admitted) return;
-      const storeEntry = geeStoreBridge.layers[record.id];
-      const isVector = record.renderKind === "vector_geojson";
-      const isVisible = storeEntry
-        ? storeEntry.visible
-        : record.visible && !(isVector ? geeStoreBridge.groupHidden.vector : geeStoreBridge.groupHidden.overlay);
-      if (!isVisible) return;
-      if (!isVector && (swipedIds.has(record.id) || swipedIds.has(`gee:${record.id}`))) return;
-      const opacity = storeEntry?.opacity ?? gisLayerOpacity(`gee:${record.id}`, record.opacity ?? 0.9);
-      const effectiveZIndex =
-        typeof storeEntry?.zIndex === "number" ? storeEntry.zIndex : record.zIndex;
-      const effectiveRecord =
-        opacity !== record.opacity || effectiveZIndex !== record.zIndex
-          ? { ...record, opacity, zIndex: effectiveZIndex, style: { ...record.style, opacity } }
-          : record;
-      filtered.push({ record: effectiveRecord, index });
-    });
-    filtered.sort((a, b) => {
-      const za = geeStoreBridge.layers[a.record.id]?.zIndex;
-      const zb = geeStoreBridge.layers[b.record.id]?.zIndex;
-      if (typeof za === "number" && typeof zb === "number" && za !== zb) return za - zb;
-      return a.index - b.index;
-    });
-    return filtered.map((item) => item.record);
-  }, [
-    registrySnap,
-    mapWorkspaceId,
-    geeStoreBridge,
-    gisLayerOpacity,
-    unifiedSwipeState.swipedIds,
   ]);
 
   useEffect(() => {
@@ -6007,19 +5670,11 @@ function WorkbenchMapComponent({
   useEffect(() => {
     if (!vectorInspectorFeature) return;
     const targetId = vectorInspectorFeature.layerId;
-    const storeRecord = gisLayerById[targetId] ?? gisLayerById[`gee:${targetId}`];
-    if (storeRecord) {
-      if (!isLayerEffectivelyVisible(gisWorkspace, storeRecord)) {
-        setVectorInspectorFeature(null);
-      }
-      return;
-    }
-    const inRegistry = registryRenderLayers.some((rec) => rec.id === targetId);
-    const inGee = geeLayerSnap.layers.some((layer) => layer.id === targetId && layer.visible);
-    if (!inRegistry && !inGee) {
+    const storeRecord = unifiedWorkspace.layersById[targetId];
+    if (!storeRecord || !isLayerEffectivelyVisible(unifiedWorkspace, storeRecord)) {
       setVectorInspectorFeature(null);
     }
-  }, [vectorInspectorFeature, gisLayerById, gisWorkspace, registryRenderLayers, geeLayerSnap.layers]);
+  }, [vectorInspectorFeature, unifiedWorkspace]);
 
   return (
     <div
@@ -6104,7 +5759,9 @@ function WorkbenchMapComponent({
         fitBbox={displayFitBbox}
         fitResetEpoch={cameraFitResetEpoch}
         layers={globeLayers}
-        registryLayers={registryRenderLayers}
+        unifiedWorkspace={unifiedWorkspace}
+        deckSink={deckSink}
+        onRasterStyleChange={handleRasterStyleChange}
         selectedSceneId={selectedSceneId}
         hoveredSceneId={effectiveHoveredSceneId}
         hoverStore={hoverStore}
@@ -6229,14 +5886,7 @@ function WorkbenchMapComponent({
         </div>
       )}
 
-      {hasGlobeGeeConflict && !declutter && (
-        <div role="status" data-testid="globe-gee-2d-hint" className="pointer-events-none absolute bottom-[8.5rem] left-3 z-[700] max-w-[min(26rem,calc(100%-1.5rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
-          {t("panels.map.globeGee2dOnlyHint")}
-        </div>
-      )}
-
-      {!hasGlobeGeeConflict && (
-      <GeeLayerStackHud
+      <MapSwipeCompareHud
         workspaceId={mapWorkspaceId}
         swipeLeftLayer={
           unifiedSwipeState.isControlled
@@ -6255,19 +5905,9 @@ function WorkbenchMapComponent({
         swipePosition={unifiedSwipeState.positionPct}
         onSwipePositionChange={handleUnifiedSwipePositionChange}
         onClearSwipe={handleUnifiedClearSwipe}
-        onSetLayerAsAoi={drawDisabled ? undefined : handleSetLayerAsAoi}
-        probeModeActive={geeProbeMode}
-        onToggleProbeMode={handleToggleProbeMode}
         suppressExpandedStack={layersOpen && !layerManagerCollapsed}
-        hideFloatingStack={true}
-        onRequestExpandStack={() => setLayersOpen(false)}
         hasExternalTopRightToolbar={hasExternalTopRightToolbar}
-        bottomOffsetPx={Math.max(
-          geeBottomDockOffsetPx,
-          declutter ? (geodataOverlayToggleChip || topControls ? 120 : 84) : 36,
-        )}
       />
-      )}
 
       {insarMapBinding && (
         <InsarMapHudAndInspector
@@ -6687,7 +6327,7 @@ function WorkbenchMapComponent({
       )}
 
       {declutter ? (
-        (!hideDefaultLegend && declutterLegendItems.length > 0) || topControls || geodataOverlayToggleChip || mapStatus !== "external_tiles_ready" || (globeMode && globeBasemapFallback) || hasGlobeGeeConflict ? (
+        (!hideDefaultLegend && declutterLegendItems.length > 0) || topControls || geodataOverlayToggleChip || mapStatus !== "external_tiles_ready" || (globeMode && globeBasemapFallback) ? (
           <div
             ref={topRightDockRef}
             data-testid="map-bottom-left-dock"
@@ -6850,11 +6490,6 @@ function WorkbenchMapComponent({
                 {t("panels.map.globeGcj02FallbackHint")}
               </div>
             )}
-            {hasGlobeGeeConflict && (
-              <div role="status" data-testid="globe-gee-2d-hint" className="pointer-events-none max-w-[min(26rem,calc(100vw-1.5rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
-                {t("panels.map.globeGee2dOnlyHint")}
-              </div>
-            )}
             {geodataOverlayToggleChip}
             {topControls}
           </div>
@@ -6973,7 +6608,7 @@ function WorkbenchMapComponent({
               onClick={() => {
                 const next = !terrainEnabled;
                 setTerrainEnabled(next);
-                setLayerVisibility(mapWorkspaceId, "system:terrain", next);
+                unifiedMapLayerStore.setLayerVisibility(mapWorkspaceId, "system:terrain", next);
               }}
               className={cn(
                 "flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer",
@@ -7335,19 +6970,11 @@ function WorkbenchMapComponent({
             onSetLayerAsAoi={drawDisabled ? undefined : handleSetGisLayerAsAoi}
             probeModeActive={geeProbeMode}
             onToggleProbeMode={handleToggleProbeMode}
-            onToggleGeeLayer={handleGisToggleGeeLayer}
-            onOpacityGeeLayer={handleGisOpacityGeeLayer}
-            onPinGeeLayer={handleGisPinGeeLayer}
-            onRemoveGeeLayer={handleGisRemoveGeeLayer}
-            onClearUnpinnedGeeLayers={handleGisClearUnpinnedGeeLayers}
-            onSwipeGeeChange={handleGisSwipeGeeChange}
-            onZoomGeeBbox={handleGisZoomGeeBbox}
             onToggleAgentLayer={onToggleAgentLayer}
             onRemoveAgentLayer={onRemoveAgentLayer}
             onToggleGeodataVisible={(visible) => setGeodataOverlayVisible(visible)}
             onClearGeodataOverlay={onClearGeodataOverlay}
             onClearLocalPmTiles={() => updateActiveLocalPmTiles(null)}
-            onClearPinnedPreviews={onClearPinnedPreviews}
             onRemovePinnedPreview={onRemovePinnedPreview}
             onExportVectorLayer={handleExportGisLayerVector}
             onRevealExportedFile={handleRevealExportedFile}

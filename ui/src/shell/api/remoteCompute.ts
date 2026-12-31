@@ -1,10 +1,6 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import {
-  getMapLayerRegistrySnapshot,
-  registerLayer,
-  selectWorkspaceBucket,
-} from "../../lib/mapLayers/mapLayerRegistry";
-import type { BboxTuple, MapLayerRecord } from "../../lib/mapLayers/types";
+import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
+import type { BboxTuple, UnifiedMapLayer } from "../../lib/mapLayers/unifiedTypes";
 
 export type RemoteAuthMode =
   | { mode: "ssh_agent" }
@@ -717,7 +713,7 @@ export interface RegisterRemotePullbackLayerParams {
 
 export function registerRemotePullbackLayer(
   params: RegisterRemotePullbackLayerParams,
-): MapLayerRecord | null {
+): UnifiedMapLayer | null {
   const quicklookPath = params.quicklookPath?.trim() || "";
   if (!quicklookPath) return null;
   const bounds: BboxTuple =
@@ -735,11 +731,8 @@ export function registerRemotePullbackLayer(
 
   const registerIntoWorkspace = (
     workspaceId: `insar:${string}` | "manual",
-  ): MapLayerRecord => {
-    const existing = selectWorkspaceBucket(
-      getMapLayerRegistrySnapshot(),
-      workspaceId,
-    ).layersById[layerId];
+  ): UnifiedMapLayer => {
+    const existing = unifiedMapLayerStore.getWorkspaceSnapshot(workspaceId).layersById[layerId];
     const preserveRichMetadata = Boolean(existing && isLightweightCall);
     const existingMeta = (existing?.metadata ?? {}) as Record<string, unknown>;
     const subtitle = preserveRichMetadata
@@ -763,29 +756,33 @@ export function registerRemotePullbackLayer(
             params.verifiedFilesCount ?? existingMeta.verified_files_count ?? null,
         };
 
-    return registerLayer(
+    return unifiedMapLayerStore.upsertLayer(
       workspaceId,
       {
         id: layerId,
-        sourceKind: "insar_deck" as const,
-        insarProjectId: params.projectId,
-        productKind,
+        origin: "insar_product",
+        renderKind: "cog_image",
         title: params.title ?? existing?.title ?? `Remote HPC · ${params.stackId}`,
         subtitle,
-        renderKind: "raster_image" as const,
-        renderSpec: {
-          renderKind: "raster_image" as const,
+        bbox: bounds,
+        pinned: true,
+        removable: true,
+        reorderable: true,
+        payload: {
+          renderKind: "cog_image",
           imageUrl,
           bounds,
         },
-        bbox: bounds,
         provenance: {
           insarProjectId: params.projectId,
-          localPath: quicklookPath,
+          filePath: quicklookPath,
           operation: "remote_hpc_pullback",
-          createdAt: existing?.provenance.createdAt ?? Date.now(),
+          fileFormat: "insar",
         },
-        metadata,
+        metadata: {
+          ...metadata,
+          productKind,
+        },
       },
       {
         autoZoom: preserveRichMetadata ? false : autoZoom,

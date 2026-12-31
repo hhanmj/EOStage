@@ -8,13 +8,7 @@ import type { AgentExportCard } from "@/lib/generated/v3-contracts";
 import type { FilePreviewPayloadResult } from "@/lib/bridge";
 import { emitLocalCodeRunnerEvent, setCodeRunnerInvokerForTest } from "@/lib/codeRunnerClient";
 import { setGeeQueryInvokerForTest } from "@/lib/geeCloudSuiteClient";
-import {
-  getMapLayerRegistrySnapshot,
-  registerLayer,
-  resetWorkspace,
-  selectWorkspaceBucket,
-  updateLayer,
-} from "@/lib/mapLayers/mapLayerRegistry";
+import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
 import {
   resolveCloudGeeRegistrationBbox,
   type CodeRunnerFixContext,
@@ -66,7 +60,7 @@ afterEach(() => {
   setCodeRunnerInvokerForTest(null);
   setGeeQueryInvokerForTest(null);
   resetCodeRunnerSessionStoreForTest();
-  resetWorkspace("agent:int-test");
+  unifiedMapLayerStore.resetWorkspace("agent:int-test");
 });
 
 test("switching between a running script and a non-script artifact preserves and restores live run state and logs", async () => {
@@ -263,22 +257,33 @@ test("successful run inspects all genuine spatial outputs, skips non-spatial PNG
 
   const expectedRasterId = "geo-compute:scr_ndvi_local:outputs_code_runs_scr_ndvi_local_ndvi.tif";
   const expectedVectorId = "geo-compute:scr_ndvi_local:outputs_code_runs_scr_ndvi_local_zones.geojson";
-  const bucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), wsId);
-  const rasterLayer = bucket.layersById[expectedRasterId];
-  const vectorLayer = bucket.layersById[expectedVectorId];
+  const ws = unifiedMapLayerStore.getWorkspaceSnapshot(wsId);
+  const rasterLayer = ws.layersById[expectedRasterId];
+  const vectorLayer = ws.layersById[expectedVectorId];
 
   assert.ok(rasterLayer);
-  assert.equal(rasterLayer.sourceKind, "geo_compute");
+  assert.equal(rasterLayer.origin, "geo_compute");
   assert.equal(rasterLayer.id.startsWith("gee:"), false);
-  assert.equal(rasterLayer.renderSpec.renderKind, "raster_image");
-  assert.equal(rasterLayer.renderSpec.imageUrl, "data:image/png;base64,iVBORw0KGgo=");
-  assert.deepEqual(rasterLayer.renderSpec.bounds, [120.1, 30.2, 121.3, 31.4]);
+  assert.equal(rasterLayer.payload.renderKind, "cog_image");
+  assert.equal(
+    rasterLayer.payload.renderKind === "cog_image" ? rasterLayer.payload.imageUrl : undefined,
+    "data:image/png;base64,iVBORw0KGgo=",
+  );
+  assert.deepEqual(
+    rasterLayer.payload.renderKind === "cog_image" ? rasterLayer.payload.bounds : undefined,
+    [120.1, 30.2, 121.3, 31.4],
+  );
 
   assert.ok(vectorLayer);
-  assert.equal(vectorLayer.renderSpec.renderKind, "vector_geojson");
-  assert.equal((vectorLayer.renderSpec.data.features as unknown[]).length, 1);
+  assert.equal(vectorLayer.payload.renderKind, "geojson_vector");
+  assert.equal(
+    vectorLayer.payload.renderKind === "geojson_vector"
+      ? (vectorLayer.payload.data?.features as unknown[]).length
+      : 0,
+    1,
+  );
 
-  updateLayer(wsId, expectedRasterId, { opacity: 0.45 });
+  unifiedMapLayerStore.setLayerOpacity(wsId, expectedRasterId, 0.45);
   await upsertCodeRunnerArtifactsToMapLayerRegistry(
     wsId,
     LOCAL_SCRIPT,
@@ -292,7 +297,10 @@ test("successful run inspects all genuine spatial outputs, skips non-spatial PNG
     },
     { workspaceRootDir: "/tmp/ws_root", inspectLocalFile: mockInspectLocalFile as any },
   );
-  assert.equal(selectWorkspaceBucket(getMapLayerRegistrySnapshot(), wsId).layersById[expectedRasterId]?.opacity, 0.45);
+  assert.equal(
+    unifiedMapLayerStore.getWorkspaceSnapshot(wsId).layersById[expectedRasterId]?.style.opacity,
+    0.45,
+  );
 
   const geeRes = await upsertCodeRunnerArtifactsToMapLayerRegistry(wsId, GEE_SCRIPT, {
     run_id: "run_gee_ok", script_id: GEE_SCRIPT.script_id, source_kind: "gee_cloud",
@@ -305,10 +313,11 @@ test("successful run inspects all genuine spatial outputs, skips non-spatial PNG
     lineage_entry_id: "lin_gee_1",
   });
   assert.equal(geeRes.count, 1);
-  const geeLayer = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), wsId).layersById["gee-cloud:scr_gee_water:water_ndwi"];
+  const geeLayer =
+    unifiedMapLayerStore.getWorkspaceSnapshot(wsId).layersById["gee-cloud:scr_gee_water:water_ndwi"];
   assert.ok(geeLayer);
-  assert.equal(geeLayer.sourceKind, "gee_cloud");
-  assert.equal(geeLayer.renderKind, "raster_tiles");
+  assert.equal(geeLayer.origin, "gee_cloud");
+  assert.equal(geeLayer.renderKind, "xyz_tile");
 });
 
 test("GeeScriptConfirmCard bridges inline CloudGee script via code_runner_inspect_inline_gee and never calls gee_script_inspect query", async () => {
@@ -662,27 +671,26 @@ test("resolveWorkspaceRootDir resolves parent directory of scratch_root when roo
 
 test("goto-map button forwards current script registeredLayerBounds so stale zoomCommand from region A never hijacks region B", async () => {
   const wsId = "agent:int-test";
-  // Register region A with autoZoom=true so registryBucket.zoomCommand points to region A
-  registerLayer(
+  // Register region A with autoZoom=true so viewportCommand points to region A
+  unifiedMapLayerStore.upsertLayer(
     wsId,
     {
       id: "gee-cloud:region-a:layer",
       title: "Region A",
-      sourceKind: "gee_cloud",
-      renderKind: "raster_tiles",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
       bbox: [10.0, 10.0, 11.0, 11.0],
-      renderSpec: {
-        renderKind: "raster_tiles",
+      payload: {
+        renderKind: "xyz_tile",
         tileUrlTemplate: "https://tiles.example.test/region-a/{z}/{x}/{y}",
         bounds: [10.0, 10.0, 11.0, 11.0],
       },
-      visible: true,
-      opacity: 0.9,
+      style: { visible: true, opacity: 0.9 },
     },
     { autoZoom: true },
   );
   assert.deepEqual(
-    selectWorkspaceBucket(getMapLayerRegistrySnapshot(), wsId).zoomCommand?.bbox,
+    unifiedMapLayerStore.getWorkspaceSnapshot(wsId).viewportCommand?.bbox,
     [10.0, 10.0, 11.0, 11.0],
   );
 
@@ -968,10 +976,10 @@ test("resolveCloudGeeRegistrationBbox defers omitted bbox to [0,0,0,0] and Cloud
   );
   assert.equal(res.count, 1);
   assert.deepEqual(res.bounds, [116.2, 39.8, 116.6, 40.1]);
-  const bucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), "agent:int-test");
-  const layer = bucket.layersById["gee-cloud:gee_deferred_aoi:gee_preview_0"];
+  const layer =
+    unifiedMapLayerStore.getWorkspaceSnapshot("agent:int-test").layersById["gee-cloud:gee_deferred_aoi:gee_preview_0"];
   assert.ok(layer !== undefined);
-  assert.equal(layer?.renderSpec.renderKind, "raster_image");
+  assert.equal(layer?.payload.renderKind, "cog_image");
   assert.deepEqual(layer?.bbox, [116.2, 39.8, 116.6, 40.1]);
 });
 
@@ -1153,7 +1161,7 @@ test("ArtifactFilesPanel disables registration for truncated script previews so 
 
 test("Cross-workspace geo_compute completion resolves originating workspace root instead of active workspace root", async () => {
   const mapWsId = "agent:cross-ws-root-test" as const;
-  resetWorkspace(mapWsId);
+  unifiedMapLayerStore.resetWorkspace(mapWsId);
 
   const workspaceRootById = new Map<string, string | null>([
     ["ws_a", "/tmp/ws_a"],
@@ -1233,9 +1241,11 @@ test("Cross-workspace geo_compute completion resolves originating workspace root
     "/tmp/ws_a/outputs/code_runs/native_ws_a_run/ndvi.tif",
   ]);
   const expectedId = "geo-compute:native_ws_a_run:outputs_code_runs_native_ws_a_run_ndvi.tif";
-  const bucket = selectWorkspaceBucket(getMapLayerRegistrySnapshot(), mapWsId);
-  const layer = bucket.layersById[expectedId];
+  const layer = unifiedMapLayerStore.getWorkspaceSnapshot(mapWsId).layersById[expectedId];
   assert.ok(layer);
-  assert.equal(layer.sourceKind, "geo_compute");
-  assert.deepEqual(layer.renderSpec.bounds, [120.1, 30.2, 121.3, 31.4]);
+  assert.equal(layer.origin, "geo_compute");
+  assert.deepEqual(
+    layer.payload.renderKind === "cog_image" ? layer.payload.bounds : undefined,
+    [120.1, 30.2, 121.3, 31.4],
+  );
 });

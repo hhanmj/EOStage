@@ -9,29 +9,57 @@ import { fileURLToPath } from "node:url";
 import type { PlaceLabelMode } from "../lib/mapPlaceLabels";
 import type { MapLayerKey } from "./WorkbenchMap";
 import {
-  registerLayer,
-  resetMapLayerRegistryForTest,
-} from "../lib/mapLayers";
-import {
-  getMapLayerStoreSnapshot,
-  registerExternalMapLayer,
-  resetMapLayerStoreForTest,
-  reorderLayer,
-  moveLayerByDelta,
-  requestZoomToLayer,
-  requestZoomToBbox,
-  setGroupVisibility,
-  setLayerOpacity,
-  setLayerVisibility,
-  syncDerivedMapLayers,
-} from "../lib/mapLayerStore";
-import {
-  pushGeeMapLayer,
-  updateGeeMapLayer,
-  zoomToGeeBbox,
-  resetGeeLayerStoreForTest,
-  setGeeSwipeState,
-} from "../lib/geeCloudSuiteClient";
+  moveTestLayerByDelta as moveLayerByDelta,
+  reorderTestLayer as reorderLayer,
+  requestTestZoomToBbox as requestZoomToBbox,
+  requestTestZoomToLayer as requestZoomToLayer,
+  resetUnifiedTestStore as resetMapLayerStoreForTest,
+  setTestGroupVisible as setGroupVisibility,
+  setTestLayerOpacity as setLayerOpacity,
+  setTestLayerVisibility as setLayerVisibility,
+  setTestSwipeState,
+  syncTestDerivedLayers as syncDerivedMapLayers,
+  upsertTestLayerFromLegacy,
+  getTestWorkspace,
+} from "../test-utils/unifiedLayerTestHelper";
+const resetMapLayerRegistryForTest = () => {};
+const resetGeeLayerStoreForTest = () => resetMapLayerStoreForTest();
+const registerLayer = (ws: string, raw: Record<string, unknown>, opts?: { autoZoom?: boolean }) =>
+  upsertTestLayerFromLegacy(ws, raw, opts);
+const registerExternalMapLayer = (ws: string, raw: Record<string, unknown>) =>
+  upsertTestLayerFromLegacy(ws, raw);
+const pushCloudTestLayer = (
+  raw: Record<string, unknown>,
+  autoZoomOrWs: boolean | string = true,
+  wsArg = "manual",
+) => {
+  const autoZoom = typeof autoZoomOrWs === "boolean" ? autoZoomOrWs : true;
+  const ws = typeof autoZoomOrWs === "string" ? autoZoomOrWs : wsArg;
+  return upsertTestLayerFromLegacy(ws, raw, { autoZoom });
+};
+const updateCloudTestLayer = (
+  id: string,
+  patch: { tileUrlTemplate?: string; visible?: boolean; opacity?: number },
+  ws = "manual",
+) => {
+  const existing = getTestWorkspace(ws).layersById[id];
+  if (!existing) return;
+  if (patch.visible !== undefined) setLayerVisibility(ws, id, patch.visible);
+  if (patch.opacity !== undefined) setLayerOpacity(ws, id, patch.opacity);
+  if (patch.tileUrlTemplate !== undefined) {
+    upsertTestLayerFromLegacy(ws, {
+      id,
+      origin: existing.origin,
+      title: existing.title,
+      bbox: existing.bbox,
+      tileUrlTemplate: patch.tileUrlTemplate,
+      visible: existing.style.visible,
+      opacity: existing.style.opacity,
+    });
+  }
+};
+const zoomTestBbox = (bboxTuple: [number, number, number, number], ws = "manual") =>
+  requestZoomToBbox(ws, bboxTuple);
 import { configureUiSmoke, isUiSmokeMode, uiSmokeReportForTest } from "../lib/uiSmoke";
 import { SWIPE_LEFT_LAYER_ID, SWIPE_RIGHT_LAYER_ID } from "../lib/spatial/maplibreSwipeLayers";
 import { makeReconcilerBaseLayerId, makeReconcilerSourceId } from "../lib/spatial/mapLayerReconciler";
@@ -1763,7 +1791,7 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
   resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
   try {
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "local-tif-agent-1",
         title: "Agent Local Elevation TIF",
@@ -1777,7 +1805,7 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
       },
       "agent",
     );
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "agent-cloud-gee-1",
         title: "Agent Flood Diff",
@@ -1791,7 +1819,7 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
       },
       "agent",
     );
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "local-tif-1",
         title: "Manual Local Elevation TIF",
@@ -1805,7 +1833,7 @@ test("Local raster previewDataUrl and workspace-scoped GEE layers render per wor
       },
       "manual",
     );
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "cloud-gee-1",
         title: "Cloud NDVI",
@@ -1924,7 +1952,7 @@ test("GEE store swipe resolves left/right layers and suppresses them from unclip
   resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
   try {
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "swipe-left-id",
       title: "Before",
       datasetId: "S2_BEFORE",
@@ -1934,7 +1962,7 @@ test("GEE store swipe resolves left/right layers and suppresses them from unclip
       opacity: 0.9,
       pinned: false,
     });
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "swipe-right-id",
       title: "After",
       datasetId: "S2_AFTER",
@@ -1944,7 +1972,7 @@ test("GEE store swipe resolves left/right layers and suppresses them from unclip
       opacity: 0.9,
       pinned: false,
     });
-    setGeeSwipeState({ enabled: true, leftLayerId: "swipe-left-id", rightLayerId: "swipe-right-id", positionPct: 45 });
+    setTestSwipeState({ enabled: true, leftLayerId: "swipe-left-id", rightLayerId: "swipe-right-id", positionPct: 45 });
 
     const globe = fakeRuntime();
     render(
@@ -2321,7 +2349,7 @@ test("Hidden GEE swipe layer is not rendered in MapLibreSwipeController", async 
   resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
   try {
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "swipe-hidden-left",
       title: "Hidden Left",
       datasetId: "S2_HIDDEN",
@@ -2331,7 +2359,7 @@ test("Hidden GEE swipe layer is not rendered in MapLibreSwipeController", async 
       opacity: 0.9,
       pinned: false,
     });
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "swipe-visible-right",
       title: "Visible Right",
       datasetId: "S2_VISIBLE",
@@ -2341,7 +2369,7 @@ test("Hidden GEE swipe layer is not rendered in MapLibreSwipeController", async 
       opacity: 0.9,
       pinned: false,
     });
-    setGeeSwipeState({ enabled: true, leftLayerId: "swipe-hidden-left", rightLayerId: "swipe-visible-right", positionPct: 45 });
+    setTestSwipeState({ enabled: true, leftLayerId: "swipe-hidden-left", rightLayerId: "swipe-visible-right", positionPct: 45 });
 
     const globe = fakeRuntime();
     render(
@@ -2385,7 +2413,7 @@ test("Single-side controlled swipe prop does not override store swipe or desync 
     return fakeImageLoader(url);
   };
   try {
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "store-left-id",
       title: "Store Left",
       datasetId: "S2_LEFT",
@@ -2395,7 +2423,7 @@ test("Single-side controlled swipe prop does not override store swipe or desync 
       opacity: 0.9,
       pinned: false,
     });
-    pushGeeMapLayer({
+    pushCloudTestLayer({
       id: "store-right-id",
       title: "Store Right",
       datasetId: "S2_RIGHT",
@@ -2405,7 +2433,7 @@ test("Single-side controlled swipe prop does not override store swipe or desync 
       opacity: 0.9,
       pinned: false,
     });
-    setGeeSwipeState({ enabled: true, leftLayerId: "store-left-id", rightLayerId: "store-right-id", positionPct: 33 });
+    setTestSwipeState({ enabled: true, leftLayerId: "store-left-id", rightLayerId: "store-right-id", positionPct: 33 });
 
     const globe = fakeRuntime();
     const view = render(
@@ -2876,21 +2904,21 @@ test("manual GEE zoom requests refocus on repeated bounds and expire button zoom
     await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
     const plus = view.getByTestId("map-tool-btn-zoom-in");
     act(() => {
-      pushGeeMapLayer({
+      pushCloudTestLayer({
         id: "local-focus", title: "Local raster", datasetId: "local_raster", operation: "raster",
         sourceKind: "local_raster", bbox: [20, 21, 22, 23], visMin: 0, visMax: 1, palette: [], unit: "",
       });
     });
     await waitFor(() => assert.deepEqual(globe.state.fits.at(-1).bounds, [[20, 21], [22, 23]]));
     act(() => {
-      zoomToGeeBbox([11, 20, 15, 22]);
+      zoomTestBbox([11, 20, 15, 22]);
       requestZoomToBbox("manual", bbox);
     });
     assert.deepEqual(globe.state.fits.at(-1).bounds, [[110, 30], [111, 31]]);
     fireEvent.click(plus);
     for (let i = 0; i < 2; i++) {
       const before = globe.state.fits.length;
-      act(() => zoomToGeeBbox([12, 30, 14, 32]));
+      act(() => zoomTestBbox([12, 30, 14, 32]));
       await waitFor(() => assert.ok(globe.state.fits.length > before));
       assert.deepEqual(globe.state.fits.at(-1).bounds, [[12, 30], [14, 32]]);
       fireEvent.click(plus);
@@ -3637,7 +3665,7 @@ test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTempl
   const globe = fakeRuntime(true);
   resetGeeLayerStoreForTest();
   try {
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "restyle-map-1",
         artifactId: "restyle-map-1",
@@ -3666,7 +3694,7 @@ test("P1-1: syncGeeRasterLayers reloads MapLibre raster source when tileUrlTempl
     });
 
     await act(async () => {
-      updateGeeMapLayer(
+      updateCloudTestLayer(
         "restyle-map-1",
         {
           tileUrlTemplate:
@@ -3692,7 +3720,7 @@ test("Real-E2E: duplicate static gee-composite geodataRasterOverlay is suppresse
   const globe = fakeRuntime(true);
   resetGeeLayerStoreForTest();
   try {
-    pushGeeMapLayer(
+    pushCloudTestLayer(
       {
         id: "live-s2-ndvi",
         artifactId: "live-s2-ndvi",
@@ -4399,7 +4427,7 @@ test("SWOT geodataRasterOverlay fallback is blocked and continental-pass dblclic
 test("opening top-left GisLayerManagerPanel collapses bottom-left GeeLayerStackHud (zero dual panels), localizes local_vector, and tames Set-as-AOI focus ring", async () => {
   const globe = fakeRuntime();
   resetGeeLayerStoreForTest();
-  pushGeeMapLayer(
+  pushCloudTestLayer(
     {
       id: "local-vec-mutual-excl",
       title: "study_boundary.geojson",
@@ -4488,7 +4516,7 @@ test("local GeoTIFF registry raster renders above legacy catalog quicklook and h
   const globe = fakeRuntime();
   resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
-  pushGeeMapLayer(
+  pushCloudTestLayer(
     {
       id: "local-gis:/data/sample_dem.tif",
       title: "sample_dem.tif",

@@ -126,17 +126,11 @@ import {
   type InsarVelocityColormap,
 } from "@/lib/insarMintpyPlot";
 import {
-  getMapLayerRegistrySnapshot,
-  registerLayer,
-  removeLayer as removeRegistryLayer,
-  selectWorkspaceBucket as selectRegistryWorkspaceBucket,
-  setOpacity as setRegistryLayerOpacity,
-  setVisibility as setRegistryLayerVisibility,
-  subscribeMapLayerRegistry,
-  syncInsarOverlayToMapLayerRegistry,
-  upsertInsarOverlayInMapLayerRegistry,
-} from "@/lib/mapLayers/mapLayerRegistry";
-import type { MapWorkspaceId } from "@/lib/mapLayerStore";
+  syncInsarOverlayToUnifiedStore,
+  upsertInsarOverlayInUnifiedStore,
+} from "@/lib/mapLayers/layerInputHelpers";
+import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
+import type { MapWorkspaceId } from "@/lib/mapLayers/unifiedTypes";
 import {
   buildInsarMapOverlayFromResult,
   createInsarMapGenerationTracker,
@@ -163,7 +157,6 @@ import type {
   MintpyPixelData,
 } from "./InsarMintpyResultPanel";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
-import { resetWorkspaceLayers } from "@/lib/mapLayerStore";
 import {
   recommendedPlaceLabelModeForBasemap,
   type PlaceLabelMode,
@@ -798,15 +791,9 @@ import { validateConditions } from "@/shell/api/manualConditionsLogic";
 import { mergeRowStates } from "@/shell/api/rowStateSync";
 import { withCreatePending, withoutCreatePending } from "@/shell/api/creatingFeedback";
 import {
-  clearUnpinnedGeeMapLayers,
-  copyWorkspaceGeeLayersToManual,
   geeCloudAnalyze,
   geeChunkedDownload,
-  migrateWorkspaceGeeLayers,
   pushGeeArtifactToMap,
-  resetWorkspaceGeeLayers,
-  truncateWorkspaceGeeLayersFromSeq,
-  updateGeeMapLayer,
   type GeeArtifactRecord,
 } from "@/lib/geeCloudSuiteClient";
 import { subscribeExternalMcpMapLayerLoad } from "@/shell/api/acpEventBridge";
@@ -2607,7 +2594,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const hasLiveGeeTiles =
       typeof meta.tile_url_template === "string" && meta.tile_url_template.trim().length > 0;
     if (activeScene.scene_id.startsWith("gee-composite::") && hasLiveGeeTiles) {
-      // Live GEE XYZ tiles are owned by `GeeLayerStackHud` / `mapLayerStore`; never mount a
+      // Live GEE XYZ tiles are owned by `unifiedMapLayerStore`; never mount a
       // duplicate static PNG `geodataRasterOverlay` on top (which would hide dynamic restyles).
       setGeodataRasterOverlay((prev) =>
         prev && prev.id.startsWith("gee-composite::") ? null : prev,
@@ -3013,7 +3000,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   useLayoutEffect(() => {
     if (newChatNonce > 0) {
       handoffOrchestrator.newChat();
-      resetWorkspaceGeeLayers("agent:draft");
+      unifiedMapLayerStore.resetWorkspace("agent:draft");
       setScopedPendingHandoff(null);
       setAgentSessionWorkspace(null);
       setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
@@ -4789,7 +4776,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setPath(cleaned.path ? String(cleaned.path) : "");
       setFrame(cleaned.frame ? String(cleaned.frame) : "");
 
-      clearUnpinnedGeeMapLayers();
+      unifiedMapLayerStore.clearUnpinnedLayers("manual");
       setActiveResourceId(newResourceId);
       setSensor(newResourceId);
       if (!newResourceId.startsWith("dem.")) {
@@ -4823,7 +4810,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         let newResourceId = rawResourceId;
         let companionNotice: TaskOutcomeNotice | null = null;
         if (rawResourceId === "atmospheric.gacos.ztd.v1") {
-          clearUnpinnedGeeMapLayers();
+          unifiedMapLayerStore.clearUnpinnedLayers("manual");
           newResourceId = "atmospheric.gacos.ztd.v1";
           companionNotice = {
             tone: "neutral",
@@ -4838,7 +4825,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           rawResourceId === "orbit.sentinel1.poeorb.v1" ||
           rawResourceId === "orbit.sentinel-1.poeorb.v1"
         ) {
-          clearUnpinnedGeeMapLayers();
+          unifiedMapLayerStore.clearUnpinnedLayers("manual");
           newResourceId = "orbit.sentinel-1.poeorb.v1";
           companionNotice = {
             tone: "neutral",
@@ -4854,7 +4841,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           if (!activeResourceIdRef.current.startsWith("dem.")) {
             lastImageResourceIdRef.current = activeResourceIdRef.current;
           }
-          clearUnpinnedGeeMapLayers();
+          unifiedMapLayerStore.clearUnpinnedLayers("manual");
           beginResultTransition();
           setSourceViewLoading(false);
           setBatchTotalCount(null);
@@ -4893,7 +4880,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           const afterOpts = getWorkbenchToolOptions();
           const hasSpecificGeeAsset = Boolean(afterOpts.geeAssetId && afterOpts.geeAssetId !== "ALL");
           if (scientificMode === "gee") {
-            clearUnpinnedGeeMapLayers();
+            unifiedMapLayerStore.clearUnpinnedLayers("manual");
             if (activeResourceIdRef.current !== newResourceId) {
               activeResourceIdRef.current = newResourceId;
               setActiveResourceId(newResourceId);
@@ -5060,7 +5047,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setSourceViewLoading(false);
       }
     },
-    [activeResourceId, scientificMode, productType, clearUnpinnedGeeMapLayers, applyResourceSwitchFilters, sourceViews, applyFirstBatchPage, batchFor, beginResultTransition, locale, translate]
+    [activeResourceId, scientificMode, productType, applyResourceSwitchFilters, sourceViews, applyFirstBatchPage, batchFor, beginResultTransition, locale, translate]
   );
 
   // Source views can arrive after the user switches away from the startup
@@ -5238,12 +5225,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           });
           return;
         }
-        const [west, south, east, north] = pushed.layer.bbox;
-        if ([west, south, east, north].every((v) => Number.isFinite(v))) {
-          setInsarMapFocusRequest((prev) => ({
-            bbox: { west, south, east, north, crs: "EPSG:4326" },
-            nonce: (prev?.nonce ?? 0) + 1,
-          }));
+        if (pushed.layer.bbox) {
+          const [west, south, east, north] = pushed.layer.bbox;
+          if ([west, south, east, north].every((v) => Number.isFinite(v))) {
+            setInsarMapFocusRequest((prev) => ({
+              bbox: { west, south, east, north, crs: "EPSG:4326" },
+              nonce: (prev?.nonce ?? 0) + 1,
+            }));
+          }
         }
         setDownloadDrawerOpen(false);
         navigate("workbench");
@@ -5271,7 +5260,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const prevActiveId = insarMapOverlayActiveIdRef.current;
       const wasRegistered = insarMapOverlayRegisteredRef.current;
       if (wasRegistered && prevActiveId && prevActiveId !== layer.id) {
-        removeRegistryLayer("manual", prevActiveId);
+        unifiedMapLayerStore.removeLayer("manual", prevActiveId);
       }
       insarMapOverlayActiveIdRef.current = layer.id;
       insarMapOverlayRegisteredRef.current = true;
@@ -5287,7 +5276,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         vmaxOverrideMmYr: layer.vmaxMmYr ?? null,
       };
       setInsarMapOverlay(layer);
-      upsertInsarOverlayInMapLayerRegistry("manual", {
+      upsertInsarOverlayInUnifiedStore("manual", {
         id: layer.id,
         title: layer.title,
         subtitle: layer.provenance.engine
@@ -5401,7 +5390,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               : prev,
           );
           if (insarMapOverlayActiveIdRef.current === snapshotLayer.id) {
-            upsertInsarOverlayInMapLayerRegistry("manual", {
+            upsertInsarOverlayInUnifiedStore("manual", {
               id: mergedRefOverlay.id,
               title: mergedRefOverlay.title,
               subtitle: `${mergedRefOverlay.provenance.engine} · ${mergedRefOverlay.unit || "mm"}`,
@@ -5508,7 +5497,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               : prev,
           );
           if (insarMapOverlayActiveIdRef.current === snapshotLayer.id) {
-            syncInsarOverlayToMapLayerRegistry("manual", {
+            syncInsarOverlayToUnifiedStore("manual", {
               ...mergedRefOverlay,
               colormap: normalizeVelocityColormap(mergedRefOverlay.colormap),
               referenceLat: mergedRefOverlay.referenceLat,
@@ -5711,7 +5700,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               ? { ...mergedOverlay, visible: prev.visible, opacity: prev.opacity }
               : prev,
           );
-          upsertInsarOverlayInMapLayerRegistry("manual", {
+          upsertInsarOverlayInUnifiedStore("manual", {
             id: mergedOverlay.id,
             title: mergedOverlay.title,
             subtitle: `${mergedOverlay.provenance.engine} · ${mergedOverlay.unit || "mm"}`,
@@ -5882,7 +5871,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             : prev,
         );
         // Sync Crameri colormap & stretch metadata into MapLayerRegistry if tracked.
-        syncInsarOverlayToMapLayerRegistry("manual", {
+        syncInsarOverlayToUnifiedStore("manual", {
           ...mergedOverlay,
           colormap: normalizeVelocityColormap(mergedOverlay.colormap),
         });
@@ -5894,14 +5883,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   useEffect(() => {
-    return subscribeMapLayerRegistry(() => {
+    return unifiedMapLayerStore.subscribe(() => {
       if (!insarMapOverlayRegisteredRef.current) return;
       const activeId = insarMapOverlayActiveIdRef.current;
       if (!activeId) return;
-      const record = selectRegistryWorkspaceBucket(
-        getMapLayerRegistrySnapshot(),
-        "manual",
-      ).layersById[activeId];
+      const record = unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById[activeId];
       if (!record) {
         cancelInsarMapDisplayDebounce();
         insarMapDisplayGenRef.current += 1;
@@ -5921,10 +5907,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       setInsarMapOverlay((prev) => {
         if (!prev || prev.id !== activeId) return prev;
-        if (prev.visible === record.visible && Math.abs(prev.opacity - record.opacity) < 1e-6) {
+        if (
+          prev.visible === record.style.visible &&
+          Math.abs(prev.opacity - record.style.opacity) < 1e-6
+        ) {
           return prev;
         }
-        return { ...prev, visible: record.visible, opacity: record.opacity };
+        return { ...prev, visible: record.style.visible, opacity: record.style.opacity };
       });
     });
   }, [cancelInsarMapDisplayDebounce]);
@@ -5948,13 +5937,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           prev ? { ...prev, visible: nextVisible } : null,
         );
         if (insarMapOverlayRegisteredRef.current) {
-          setRegistryLayerVisibility("manual", insarMapOverlay.id, nextVisible);
+          unifiedMapLayerStore.setLayerVisibility("manual", insarMapOverlay.id, nextVisible);
         }
       },
       onChangeOpacity: (opacity) => {
         setInsarMapOverlay((prev) => (prev ? { ...prev, opacity } : null));
         if (insarMapOverlayRegisteredRef.current) {
-          setRegistryLayerOpacity("manual", insarMapOverlay.id, opacity);
+          unifiedMapLayerStore.setLayerOpacity("manual", insarMapOverlay.id, opacity);
         }
       },
       onChangeInspectMode: setInsarMapInspectMode,
@@ -5982,7 +5971,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setInsarMapQueryingPixel(false);
         setInsarMapApplyingRef(false);
         if (wasRegistered && removedId) {
-          removeRegistryLayer("manual", removedId);
+          unifiedMapLayerStore.removeLayer("manual", removedId);
         }
       },
       onChangeFitModel: (m) => {
@@ -6121,7 +6110,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const sid = info.sessionId;
       if (info.restoreWorkspace) {
         if (typeof info.beforeSeq === "number" && info.beforeSeq > 0) {
-          truncateWorkspaceGeeLayersFromSeq(`agent:${sid}`, info.beforeSeq);
+          unifiedMapLayerStore.truncateWorkspaceFromSeq(`agent:${sid}`, info.beforeSeq);
         }
         agentSessionClearGenerationsRef.current.bump(sid);
         const remote = await getAgentSessionWorkspaceState(sid).catch(() => null);
@@ -6268,7 +6257,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         syncedBatchIdsBySessionRef.current.delete("draft");
       }
       setSmartRefEpoch((v) => v + 1);
-      migrateWorkspaceGeeLayers("agent:draft", `agent:${newSessionId}`);
+      unifiedMapLayerStore.migrateWorkspace("agent:draft", `agent:${newSessionId}`);
       setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
       setScopedPendingHandoff((prev) =>
         imported && prev?.scopeSessionId === null
@@ -6580,10 +6569,37 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           inspected as Parameters<typeof pushLocalGisResultToMapLayer>[0],
           workspace as MapWorkspaceId,
         ),
-      updateMapLayer: (layerId, patch, workspace) =>
-        updateGeeMapLayer(layerId, patch, workspace as MapWorkspaceId),
-      registerVectorFallbackLayer: (workspace, layer, options) =>
-        registerLayer(workspace as MapWorkspaceId, layer, options),
+      updateMapLayer: (layerId, patch, workspace) => {
+        if (patch.title !== undefined) {
+          unifiedMapLayerStore.updateLayerMeta(workspace as MapWorkspaceId, layerId, {
+            title: patch.title,
+          });
+        }
+        if (patch.opacity !== undefined) {
+          unifiedMapLayerStore.setLayerOpacity(workspace as MapWorkspaceId, layerId, patch.opacity);
+        }
+      },
+      registerVectorFallbackLayer: (workspace, layer, options) => {
+        unifiedMapLayerStore.upsertLayer(
+          workspace as MapWorkspaceId,
+          {
+            id: layer.id,
+            origin: "local_file",
+            renderKind: "geojson_vector",
+            title: layer.title,
+            bbox: layer.bbox ?? undefined,
+            pinned: false,
+            removable: true,
+            reorderable: true,
+            style: { visible: true, opacity: 0.95, blendMode: "normal" },
+            payload: {
+              renderKind: "geojson_vector",
+              data: (layer.renderSpec?.data as Record<string, unknown> | undefined) ?? null,
+            },
+          },
+          options,
+        );
+      },
       onOpenMap: () => {
         setDownloadDrawerOpen(false);
         externalMcpNavigateRef.current("workbench");
@@ -16130,7 +16146,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const geeWorkspaceKey: `agent:${string}` = sid ? `agent:${sid}` : "agent:draft";
 
       if (!hasAoiOrScenes) {
-        copyWorkspaceGeeLayersToManual(geeWorkspaceKey);
+        unifiedMapLayerStore.copyWorkspaceTo(geeWorkspaceKey, "manual");
         navigate("workbench");
         return;
       }
@@ -16141,7 +16157,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         ? activeMultiEntry.resourceId
         : normalizeReverseSyncResourceId(resolvedResourceId, syncedScenes, registeredIds);
       const nextResourceId = normalizedResolvedResourceId ?? prevResourceId;
-      clearUnpinnedGeeMapLayers();
+      unifiedMapLayerStore.clearUnpinnedLayers("manual");
       setGeodataRasterOverlay(null);
       lastCompletedGeodataSearchRef.current = null;
       const inferred = applyWorkbenchSourceFormForBatch(nextResourceId, syncedScenes, {
@@ -16451,7 +16467,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setSyncedAgentLayers((prev) => prev.filter((l) => l.sessionId !== ownerSessionId));
 
       // 6. Copy GEE layers AFTER applyResourceSwitchFilters (which clears unpinned GEE layers).
-      copyWorkspaceGeeLayersToManual(geeWorkspaceKey);
+      unifiedMapLayerStore.copyWorkspaceTo(geeWorkspaceKey, "manual");
 
       // 7. Smoothly fit the Map Workbench viewport to the synced AOI & scenes.
       const allSyncedScenesForFocus =
@@ -17831,11 +17847,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                         agentSessionMemory.clear();
                         setHasActiveAgentSession(false);
                       }
-                      // Release mapLayerStore and per-session caches for the deleted session.
+                      // Release unifiedMapLayerStore and per-session caches for the deleted session.
                       // Only remove this Agent session's namespaced view-state keys so Map Workbench
                       // state is never wiped and `agent-all:${deletedId}` never leaks.
-                      resetWorkspaceGeeLayers(`agent:${deletedId}`);
-                      resetWorkspaceLayers(`agent:${deletedId}`);
+                      unifiedMapLayerStore.resetWorkspace(`agent:${deletedId}`);
                       dropAgentSessionWorkspaceCache(deletedId);
                       removeResultBatchViewStatesByPrefix(`agent:${deletedId}:`);
                       removeResultBatchViewState(agentMergedBatchViewKey(deletedId));
@@ -17933,7 +17948,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   geePreviewGenerationRef.current += 1;
                   sourceSwitchGenerationRef.current += 1;
                   geodataResultVersionRef.current += 1;
-                  clearUnpinnedGeeMapLayers();
+                  unifiedMapLayerStore.clearUnpinnedLayers("manual");
                 }
                 if (nextMode === "dem") {
                   if (!activeResourceIdRef.current.startsWith("dem.")) {

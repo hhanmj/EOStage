@@ -22,18 +22,12 @@ import {
   type SubmittedJobHandle,
 } from "@/shell/api/remoteCompute";
 import type { InsarSopNode, InsarSopRecipe } from "@/shell/api/insarProject";
-import {
-  getMapLayerRegistrySnapshot,
-  resetMapLayerRegistryForTest,
-  selectRegistryOrderedLayers,
-  setOpacity,
-  setVisibility,
-} from "@/lib/mapLayers/mapLayerRegistry";
+import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
 
 test.afterEach(() => {
   cleanup();
   setRemoteComputeTestAdapterForTests(null);
-  resetMapLayerRegistryForTest();
+  unifiedMapLayerStore.resetForTest();
   if (typeof window !== "undefined" && window.localStorage) {
     window.localStorage.removeItem(REMOTE_JOB_SPECS_STORAGE_KEY);
   }
@@ -358,11 +352,10 @@ test("InsarRemoteComputePanel: restart auto-reconcile preserves saved opera_dolp
   assert.equal(capturedPullbackReq?.spec.slurm_partition, "gpu-a100");
   assert.equal(capturedPullbackReq?.project_root, "/tmp/proj-1");
 
-  const snapshot = getMapLayerRegistrySnapshot();
-  const projectLayers = selectRegistryOrderedLayers(snapshot, "insar:proj-1");
-  const manualLayers = selectRegistryOrderedLayers(snapshot, "manual");
-  assert.equal(projectLayers.some((l) => l.id === "remote-hpc-remote-stack-099"), true);
-  assert.equal(manualLayers.some((l) => l.id === "remote-hpc-remote-stack-099"), true);
+  const projectWs = unifiedMapLayerStore.getWorkspaceSnapshot("insar:proj-1");
+  const manualWs = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+  assert.equal(projectWs.orderedLayerIds.includes("remote-hpc-remote-stack-099"), true);
+  assert.equal(manualWs.orderedLayerIds.includes("remote-hpc-remote-stack-099"), true);
 });
 
 test("InsarRemoteComputePanel: disables pullback when projectRoot is missing (never passes '.') and parses ShellError cleanly", async () => {
@@ -449,8 +442,8 @@ test("registerRemotePullbackLayer converges event + receipt registrations idempo
 
   // Simulate user customizing layer style before a late lightweight event arrives
   const layerId = `remote-hpc-${stackId}`;
-  setOpacity("insar:proj-event-test", layerId, 0.55);
-  setVisibility("insar:proj-event-test", layerId, false);
+  unifiedMapLayerStore.setLayerOpacity("insar:proj-event-test", layerId, 0.55);
+  unifiedMapLayerStore.setLayerVisibility("insar:proj-event-test", layerId, false);
 
   // Order 2: late lightweight event must NOT duplicate layer, downgrade metadata, or clobber style
   registerRemotePullbackLayer({
@@ -462,18 +455,19 @@ test("registerRemotePullbackLayer converges event + receipt registrations idempo
     productKind: "velocity",
   });
 
-  const snap = getMapLayerRegistrySnapshot();
-  const projLayers = selectRegistryOrderedLayers(snap, "insar:proj-event-test");
-  const manualLayers = selectRegistryOrderedLayers(snap, "manual");
-  assert.equal(projLayers.length, 1);
-  assert.equal(manualLayers.length, 1);
-  assert.equal(projLayers[0].id, layerId);
-  assert.equal(projLayers[0].subtitle, "12.0 MB");
-  assert.equal(projLayers[0].metadata?.total_bytes, 12_582_912);
-  assert.equal(projLayers[0].metadata?.qc_summary_path, "/tmp/qc_summary.json");
-  assert.equal(projLayers[0].metadata?.verified_files_count, 3);
-  assert.equal(projLayers[0].opacity, 0.55);
-  assert.equal(projLayers[0].visible, false);
+  const projWs = unifiedMapLayerStore.getWorkspaceSnapshot("insar:proj-event-test");
+  const manualWs = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+  assert.equal(projWs.orderedLayerIds.length, 1);
+  assert.equal(manualWs.orderedLayerIds.length, 1);
+  const projLayer = projWs.layersById[layerId];
+  assert.ok(projLayer);
+  assert.equal(projLayer.origin, "insar_product");
+  assert.equal(projLayer.subtitle, "12.0 MB");
+  assert.equal(projLayer.metadata?.total_bytes, 12_582_912);
+  assert.equal(projLayer.metadata?.qc_summary_path, "/tmp/qc_summary.json");
+  assert.equal(projLayer.metadata?.verified_files_count, 3);
+  assert.equal(projLayer.style.opacity, 0.55);
+  assert.equal(projLayer.style.visible, false);
 });
 
 test("InsarRemoteComputePanel hydrates engine_kind slug and remote_work_root from backend RemoteComputeProjectBinding without localStorage", async () => {

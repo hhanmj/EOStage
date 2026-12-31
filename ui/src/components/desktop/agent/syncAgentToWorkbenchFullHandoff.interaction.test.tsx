@@ -17,8 +17,7 @@ import {
   clearAgentSessionWorkspaceCache,
   setAgentSessionWorkspaceState,
 } from "@/shell/api/agentSessionWorkspace";
-import { resetGeeLayerStoreForTest } from "@/lib/geeCloudSuiteClient";
-import { resetMapLayerStoreForTest } from "@/lib/mapLayerStore";
+import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
 import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale } from "@/i18n";
 import type { Bbox, SceneRow } from "@/lib/bridge";
 import type { SourceDescriptor, SourceView } from "@/shell/api/types";
@@ -360,8 +359,8 @@ test.afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
   clearAgentSessionWorkspaceCache();
-  resetGeeLayerStoreForTest();
-  resetMapLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
+  unifiedMapLayerStore.resetForTest();
   window.localStorage.clear();
   window.location.hash = "";
   setCurrentLocale("zh-CN");

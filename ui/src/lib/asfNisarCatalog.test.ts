@@ -21,7 +21,12 @@ import {
   type PreviewRuntimeState,
 } from "./catalogPreview.ts";
 import { catalogProductInfoText } from "./catalogProductInfo.ts";
-import { MAP_TILE_Z_INDEX } from "./mapLayerOrder.ts";
+import {
+  UNIFIED_ANCHOR_BASEMAP,
+  UNIFIED_ANCHOR_PLACE_LABELS,
+  UNIFIED_ANCHOR_RASTER_TOP,
+} from "./mapLayers/unifiedTypes.ts";
+import { ANCHOR_RANK_MAP } from "./mapLayers/unifiedZOrder.ts";
 
 const PROVIDER_ID = "asf.nasa.earthdata";
 const COLLECTION_ID = "C2853145197-ASF";
@@ -558,9 +563,12 @@ test("NISAR Preview host is exact while Workbench, Preview state, and map z-orde
 
   const mapSource = readFileSync(new URL("../components/WorkbenchMap.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(mapSource, /NISAR.*ImageOverlay|nisar.*render_profile/i);
-  assert.ok(MAP_TILE_Z_INDEX.base < MAP_TILE_Z_INDEX.imageAnnotation);
-  assert.ok(MAP_TILE_Z_INDEX.imageAnnotation < MAP_TILE_Z_INDEX.vectorAnnotation);
-  assert.ok(MAP_TILE_Z_INDEX.vectorAnnotation < MAP_TILE_Z_INDEX.preview);
+  assert.ok(
+    ANCHOR_RANK_MAP[UNIFIED_ANCHOR_BASEMAP] < ANCHOR_RANK_MAP[UNIFIED_ANCHOR_RASTER_TOP],
+  );
+  assert.ok(
+    ANCHOR_RANK_MAP[UNIFIED_ANCHOR_RASTER_TOP] < ANCHOR_RANK_MAP[UNIFIED_ANCHOR_PLACE_LABELS],
+  );
 });
 
 test("Validated NISAR L-band RSLC (P05036 / C3622236985-ASF) projects cleanly and rejects cross-tier mismatches", () => {

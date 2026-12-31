@@ -22,18 +22,13 @@ import {
 } from "./downloadFilterLogic";
 import {
   formatCleanSwipeLayerTitle,
-  GeeLayerStackHud,
-} from "./GeeLayerStackAndSwipe";
+} from "../../lib/mapLayers/layerInputHelpers";
+import { MapSwipeCompareHud } from "../map/MapSwipeCompareHud";
 import { AgentComposerEyebrow } from "./agent/AgentComposerEyebrow";
 import { DataSourceCatalogModal } from "./DataSourceCatalogModal";
 import { AdminBoundaryModal } from "./AdminBoundaryModal";
 import { GisLayerManagerPanel } from "../map/GisLayerManagerPanel";
-import {
-  resetMapLayerStoreForTest,
-  syncDerivedMapLayers,
-  type DerivedMapLayerInput,
-} from "../../lib/mapLayerStore";
-import { resetMapLayerRegistryForTest } from "../../lib/mapLayers/mapLayerRegistry";
+import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 import { CatalogResultRow } from "./CatalogResultRow";
 import { InsarProcessingPage } from "./InsarProcessingPage";
 import { setHyp3TestAdapter } from "../../shell/api/hyp3";
@@ -44,70 +39,46 @@ test.afterEach(() => {
   cleanup();
   setCurrentLocale("zh-CN");
   setHyp3TestAdapter(null);
-  resetMapLayerStoreForTest("manual");
-  resetMapLayerRegistryForTest("manual");
+  unifiedMapLayerStore.resetForTest();
 });
 
 const SAMPLE_BBOX = { west: 102, south: 29, east: 103, north: 30, crs: "EPSG:4326" as const };
 
-test("P1-2: GisLayerManagerPanel labels non-DEM geodata overlays as Raster instead of stale DEM", () => {
+test("P1-2: GisLayerManagerPanel shows distinct open_science and local_file origin badges", () => {
   setCurrentLocale("zh-CN");
-  const layers: DerivedMapLayerInput[] = [
-    {
-      id: "geodata:active",
-      kind: "dem_geodata",
-      group: "overlay",
-      origin: "geodata",
-      title: "COMET-LiCSAR 全球干涉图与相干图",
-      persistence: "ephemeral",
-      visible: true,
-      opacity: 0.88,
-      pinned: false,
-      removable: true,
-      reorderable: true,
-      swipeEligible: true,
-      status: "ready",
-      capabilities: { flat: true, globe: true },
-      legend: { items: [{ label: "COMET-LiCSAR", color: "#d97706" }] },
-      source: { bbox: SAMPLE_BBOX, imageUrl: "data:image/png;base64,AA==" },
+  unifiedMapLayerStore.upsertLayer("manual", {
+    id: "geodata:active",
+    origin: "open_science",
+    renderKind: "cog_image",
+    title: "COMET-LiCSAR 全球干涉图与相干图",
+    bbox: [SAMPLE_BBOX.west, SAMPLE_BBOX.south, SAMPLE_BBOX.east, SAMPLE_BBOX.north],
+    payload: {
+      renderKind: "cog_image",
+      imageUrl: "data:image/png;base64,AA==",
+      bounds: [SAMPLE_BBOX.west, SAMPLE_BBOX.south, SAMPLE_BBOX.east, SAMPLE_BBOX.north],
     },
-    {
-      id: "geodata:cop30",
-      kind: "dem_geodata",
-      group: "overlay",
-      origin: "geodata",
-      title: "Copernicus DEM GLO-30",
-      persistence: "ephemeral",
-      visible: true,
-      opacity: 0.88,
-      pinned: false,
-      removable: true,
-      reorderable: true,
-      swipeEligible: true,
-      status: "ready",
-      capabilities: { flat: true, globe: true },
-      legend: { items: [{ label: "Copernicus DEM GLO-30", color: "#d97706" }] },
-      source: { bbox: SAMPLE_BBOX, imageUrl: "data:image/png;base64,AA==" },
+  });
+  unifiedMapLayerStore.upsertLayer("manual", {
+    id: "geodata:cop30",
+    origin: "local_file",
+    renderKind: "cog_image",
+    title: "Copernicus DEM GLO-30",
+    bbox: [SAMPLE_BBOX.west, SAMPLE_BBOX.south, SAMPLE_BBOX.east, SAMPLE_BBOX.north],
+    payload: {
+      renderKind: "cog_image",
+      imageUrl: "data:image/png;base64,AA==",
+      bounds: [SAMPLE_BBOX.west, SAMPLE_BBOX.south, SAMPLE_BBOX.east, SAMPLE_BBOX.north],
     },
-  ];
-  syncDerivedMapLayers("manual", layers);
+  });
 
-  const view = render(
-    <GisLayerManagerPanel
-      workspaceId="manual"
-      open={true}
-      onClose={() => {}}
-      mapLayerKey="arcgisHillshade"
-      onSelectBasemap={() => {}}
-      labelLayerMode="img"
-      onSelectLabelLayerMode={() => {}}
-    />,
-  );
+  const view = render(<GisLayerManagerPanel workspaceId="manual" />);
 
   const licsarBadge = view.getByTestId("gis-layer-origin-badge-geodata:active");
   const demBadge = view.getByTestId("gis-layer-origin-badge-geodata:cop30");
-  assert.equal(licsarBadge.textContent?.trim(), "栅格");
-  assert.equal(demBadge.textContent?.trim(), "DEM");
+  assert.equal(licsarBadge.getAttribute("data-origin"), "open_science");
+  assert.equal(demBadge.getAttribute("data-origin"), "local_file");
+  assert.equal(licsarBadge.textContent?.trim(), "开放科学");
+  assert.equal(demBadge.textContent?.trim(), "本地文件");
 });
 
 test("P1-3: InsarProcessingPage does not claim unlimited credits when Earthdata is unconfigured", async () => {
@@ -247,22 +218,21 @@ test("P2-6 & Visual QA R2 Shot 07: deduplicated top-center swipe bar avoids Laye
   };
 
   const view = render(
-    <GeeLayerStackHud
+    <MapSwipeCompareHud
       workspaceId="manual"
       swipeLeftLayer={leftLayer}
       swipeRightLayer={rightLayer}
       swipePosition={50}
       onClearSwipe={() => {}}
       suppressExpandedStack={true}
-      hideFloatingStack={true}
     />,
   );
 
   // Redundant floating map-edge L/R pills are suppressed whenever the top-center swipe bar is active
   // so nothing can ever sit occluded behind an open Layer Stack drawer.
-  assert.equal(view.queryByTestId("gee-swipe-left-badge") === null, true);
-  assert.equal(view.queryByTestId("gee-swipe-right-badge") === null, true);
-  assert.ok(view.queryByTestId("gee-swipe-divider") !== null);
+  assert.equal(view.queryByTestId("map-swipe-left-badge") === null, true);
+  assert.equal(view.queryByTestId("map-swipe-right-badge") === null, true);
+  assert.ok(view.queryByTestId("map-swipe-divider") !== null);
 
   const statusBar = view.getByTestId("scene-swipe-status-bar");
   const statusCorridor = statusBar.parentElement as HTMLElement;
@@ -279,14 +249,13 @@ test("P2-6 & Visual QA R2 Shot 07: deduplicated top-center swipe bar avoids Laye
   // When an external top-right toolbar shifts the swipe bar down into the Layer Stack vertical zone,
   // its left bound must clear the 60px + 348px = 408px open Layer Stack drawer cleanly.
   view.rerender(
-    <GeeLayerStackHud
+    <MapSwipeCompareHud
       workspaceId="manual"
       swipeLeftLayer={leftLayer}
       swipeRightLayer={rightLayer}
       swipePosition={50}
       onClearSwipe={() => {}}
       suppressExpandedStack={true}
-      hideFloatingStack={true}
       hasExternalTopRightToolbar={true}
     />,
   );
