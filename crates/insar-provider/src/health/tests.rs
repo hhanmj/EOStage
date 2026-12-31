@@ -559,16 +559,55 @@ fn reqwest_transport_blocks_production_loopback_and_enforces_redirect_and_body_g
         .expect_err("production transport must reject loopback");
     assert_eq!(prod_err.kind, TransportErrorKind::RedirectBlocked);
 
-    // Test-only loopback transport succeeds and caps body snippet safely.
+    // Test-only loopback transport skips reading the body on expected 200 OK (P2-2).
     let test_transport = ReqwestProbeTransport::with_loopback_for_tests();
     let ok = test_transport
         .execute(&spec, Duration::from_secs(3), ProxyPolicy::Direct)
         .expect("loopback probe should succeed");
     assert_eq!(ok.http_status, 200);
-    let snippet = ok.body_snippet.expect("snippet expected");
-    assert!(snippet.chars().count() <= MAX_DIAGNOSTIC_SNIPPET_CHARS);
+    assert!(
+        ok.body_snippet.is_none(),
+        "expected healthy 200 response to skip body read"
+    );
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
+
+    // Unexpected 503 with large body IS read and capped safely.
+    let (large_err_addr, _stop_large, large_err_handle) = spawn_loopback_server(vec![format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n{}",
+        "A".repeat(8192)
+    )]);
+    let large_err_spec = sample_spec("loop_503", &format!("http://{large_err_addr}/err"));
+    let large_err_resp = test_transport
+        .execute(&large_err_spec, Duration::from_secs(3), ProxyPolicy::Direct)
+        .expect("503 response should return ProbeResponse");
+    assert_eq!(large_err_resp.http_status, 503);
+    let snippet = large_err_resp
+        .body_snippet
+        .expect("snippet expected on 503");
+    assert!(snippet.chars().count() <= MAX_DIAGNOSTIC_SNIPPET_CHARS);
+    let _ = large_err_handle.join();
+
+    // Mid-body read timeout on an error status propagates TransportErrorKind::Timeout (P2-2).
+    let stall_listener = TcpListener::bind("127.0.0.1:0").expect("bind stall listener");
+    let stall_addr = stall_listener.local_addr().expect("stall addr");
+    let stall_handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = stall_listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\nConnection: close\r\n\r\npart",
+            );
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(600));
+        }
+    });
+    let stall_spec = sample_spec("loop_stall", &format!("http://{stall_addr}/stall"));
+    let stall_err = test_transport
+        .execute(&stall_spec, Duration::from_millis(250), ProxyPolicy::Direct)
+        .expect_err("mid-body timeout must not be swallowed");
+    assert_eq!(stall_err.kind, TransportErrorKind::Timeout);
+    let _ = stall_handle.join();
 
     // Redirect to link-local metadata IP MUST be blocked.
     let (redir_addr, _stop2, redir_handle) = spawn_loopback_server(vec![
@@ -646,4 +685,306 @@ fn reqwest_transport_blocks_production_loopback_and_enforces_redirect_and_body_g
     assert!(!serialized.contains("raw_upstream_secret_value"));
     assert!(serialized.contains("[REDACTED]"));
     let _ = status_handle.join();
+}
+
+#[test]
+fn p1_1_redact_upstream_snippet_handles_quotes_json_suffixed_keys_jwts_and_debug_impls() {
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMzQ1In0.signaturePayload99";
+    let raw = format!(
+        "api_key=\"synth_api_key_val\" key='synth_key_val' password=\"synth_pw_val\"\n\
+         {{\"access_token\":\"synth_acc_tok\",\"refresh_token\":\"synth_ref_tok\",\"api_key\":\"synth_json_key\",\"client_secret\":\"synth_cli_sec\",\"password\":\"synth_json_pw\"}}\n\
+         {{\\\"token\\\":\\\"synth_esc_tok\\\"}}\n\
+         Bearer \"synth_bearer_quoted\" Basic 'synth_basic_quoted' Token \"synth_tok_quoted\" Token opaque_tok_123456\n\
+         ?access_key=synth_ak&session_id=synth_sid&jsessionid=synth_jsid&phpsessid=synth_psid&awsaccesskeyid=synth_aws\n\
+         access_key%3Dsynth_pct_ak&session_id%3Dsynth_pct_sid\n\
+         leaked {jwt}"
+    );
+    let cleaned = redact_upstream_snippet(&raw);
+    for forbidden in [
+        "synth_api_key_val",
+        "synth_key_val",
+        "synth_pw_val",
+        "synth_acc_tok",
+        "synth_ref_tok",
+        "synth_json_key",
+        "synth_cli_sec",
+        "synth_json_pw",
+        "synth_esc_tok",
+        "synth_bearer_quoted",
+        "synth_basic_quoted",
+        "synth_tok_quoted",
+        "opaque_tok_123456",
+        "synth_ak",
+        "synth_sid",
+        "synth_jsid",
+        "synth_psid",
+        "synth_aws",
+        "synth_pct_ak",
+        "synth_pct_sid",
+        jwt,
+    ] {
+        assert!(
+            !cleaned.contains(forbidden),
+            "secret fragment '{forbidden}' leaked in: {cleaned}"
+        );
+    }
+
+    // Verify no malformed `=[REDACTED]"[REDACTED]"` double-marker artifacts.
+    assert!(
+        !cleaned.contains("[REDACTED]\"[REDACTED]\""),
+        "unexpected double-marker artifact in: {cleaned}"
+    );
+
+    // Custom Debug impls on ProbeResponse and ProbeTransportError MUST scrub secrets.
+    let resp = ProbeResponse {
+        http_status: 401,
+        retry_after_secs: None,
+        body_snippet: Some(format!("{{\"access_token\":\"synth_resp_tok\"}} {jwt}")),
+        latency_ms: 10,
+    };
+    let resp_dbg = format!("{resp:?}");
+    assert!(!resp_dbg.contains("synth_resp_tok"));
+    assert!(!resp_dbg.contains(jwt));
+    assert!(resp_dbg.contains("[REDACTED]"));
+
+    let err = ProbeTransportError {
+        kind: TransportErrorKind::Other,
+        message: "api_key=\"synth_err_key\" Bearer \"synth_err_bearer\"".to_owned(),
+        latency_ms: 15,
+    };
+    let err_dbg = format!("{err:?}");
+    assert!(!err_dbg.contains("synth_err_key"));
+    assert!(!err_dbg.contains("synth_err_bearer"));
+    assert!(err_dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn p1_2_tokio_current_thread_execute_and_run_async_never_panic_or_deadlock() {
+    let (addr, stop, handle) = spawn_loopback_server(vec![
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+    ]);
+    let spec_direct = sample_spec("tokio_direct", &format!("http://{addr}/direct"));
+    let spec_async = sample_spec("tokio_async", &format!("http://{addr}/async"));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current_thread runtime");
+
+    rt.block_on(async {
+        let transport = ReqwestProbeTransport::with_loopback_for_tests();
+        // Direct execute inside active Tokio runtime must NOT panic.
+        let direct_resp = transport
+            .execute(&spec_direct, Duration::from_secs(3), ProxyPolicy::Direct)
+            .expect("direct execute inside tokio runtime should succeed");
+        assert_eq!(direct_resp.http_status, 200);
+
+        // Concurrent task alongside run_async proves zero deadlock/starvation.
+        let ticker = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            42usize
+        });
+
+        let runner = HealthProbeRunner::new(ReqwestProbeTransport::with_loopback_for_tests())
+            .with_max_concurrency(2)
+            .with_loopback_validation_for_tests();
+        let report = runner.run_async(vec![spec_async]).await;
+        assert_eq!(report.summary.healthy, 1);
+        assert_eq!(ticker.await.expect("ticker task completed"), 42);
+    });
+
+    // Empty specs slice returns cleanly without spawning threads.
+    let empty_runner = HealthProbeRunner::new(MockProbeTransport::new());
+    let empty_report = empty_runner.run(&[]);
+    assert_eq!(empty_report.summary.total, 0);
+    assert!(empty_report.results.is_empty());
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
+
+#[test]
+fn p1_3_ssrf_blocks_single_label_home_arpa_non_public_dns_and_cross_host_manual_proxy() {
+    for blocked in [
+        "https://intranet-host/",
+        "https://service/",
+        "https://./",
+        "https://router.home.arpa/",
+        "https://home.arpa/",
+    ] {
+        let err = validate_endpoint_url("p", blocked).expect_err(blocked);
+        assert!(
+            matches!(err, HealthRegistryError::BlockedHost { .. }),
+            "expected BlockedHost for {blocked}, got {err:?}"
+        );
+    }
+
+    let prod = ReqwestProbeTransport::new();
+    let manual_proxy = ProxyPolicy::Manual(
+        insar_core::ManualProxy::new("127.0.0.1", 8080).expect("valid manual proxy"),
+    );
+
+    // Non-public DNS resolution maps to RedirectBlocked (NOT DnsFailure).
+    let (kind, msg) = prod
+        .validate_and_resolve_with_lookup(
+            "p",
+            "https://rebind.example.org/",
+            ProxyPolicy::Direct,
+            None,
+            false,
+            |_host, _port| Ok(vec!["169.254.169.254:443".parse().expect("ip")]),
+        )
+        .expect_err("metadata IP resolution must fail");
+    assert_eq!(kind, TransportErrorKind::RedirectBlocked);
+    assert!(msg.contains("non-public IP"));
+
+    // Actual DNS lookup error maps to DnsFailure with accurate message.
+    let (kind_dns, msg_dns) = prod
+        .validate_and_resolve_with_lookup(
+            "p",
+            "https://nxdomain.example.org/",
+            ProxyPolicy::Direct,
+            None,
+            false,
+            |_host, _port| Err("no such host".to_owned()),
+        )
+        .expect_err("lookup failure must fail");
+    assert_eq!(kind_dns, TransportErrorKind::DnsFailure);
+    assert!(msg_dns.contains("DNS resolution failed"));
+
+    // Cross-host redirect under Manual proxy disables allow_unresolved_for_proxy.
+    let (kind_cross, _) = prod
+        .validate_and_resolve_with_lookup(
+            "p",
+            "https://internal-redirect.example.org/",
+            manual_proxy,
+            Some(false),
+            true,
+            |_host, _port| Err("unresolved".to_owned()),
+        )
+        .expect_err("cross-host unresolved redirect must fail under manual proxy");
+    assert_eq!(kind_cross, TransportErrorKind::DnsFailure);
+
+    // Initial hop under Manual proxy still permits proxy delegation on unresolved DNS.
+    let (_, addrs) = prod
+        .validate_and_resolve_with_lookup(
+            "p",
+            "https://public.example.org/",
+            manual_proxy,
+            None,
+            false,
+            |_host, _port| Err("no local dns".to_owned()),
+        )
+        .expect("hop 0 manual proxy may delegate unresolved DNS");
+    assert!(addrs.is_empty());
+
+    // Test-mode localhost resolving to a non-loopback IP is blocked.
+    let test_transport = ReqwestProbeTransport::with_loopback_for_tests();
+    let (kind_local, _) = test_transport
+        .validate_and_resolve_with_lookup(
+            "t",
+            "http://localhost:8080/health",
+            ProxyPolicy::Direct,
+            None,
+            false,
+            |_host, _port| Ok(vec!["10.0.0.5:8080".parse().expect("ip")]),
+        )
+        .expect_err("localhost resolving to RFC1918 must fail");
+    assert_eq!(kind_local, TransportErrorKind::RedirectBlocked);
+}
+
+#[test]
+fn p2_1_proxy_override_optional_api_key_and_missing_aliases() {
+    use super::registry::canonical_health_provider_id;
+    use super::runner::macos_proxy_debug_indicates_enabled;
+
+    // Five missing aliases from contracts/v3/provider-endpoints.v1.json and core.
+    assert_eq!(
+        canonical_health_provider_id("isro_bhoonidhi_stac"),
+        "bhoonidhi_stac"
+    );
+    assert_eq!(
+        canonical_health_provider_id("gdacs_geojson_api"),
+        "gdacs_events"
+    );
+    assert_eq!(
+        canonical_health_provider_id("microsoft.planetary-computer"),
+        "planetary_computer_stac"
+    );
+    assert_eq!(
+        canonical_health_provider_id("element84.earth-search"),
+        "earth_search_stac"
+    );
+    assert_eq!(
+        canonical_health_provider_id("copernicus.dataspace.odata"),
+        "cdse_odata_products"
+    );
+
+    // OptionalApiKey provider (opentopography_dem) reports MissingCredentials on 401/403 when unset.
+    let diag = diagnose_provider_failure(
+        "opentopography_dem",
+        &FailureObservation {
+            http_status: Some(401),
+            ..Default::default()
+        },
+        &CredentialPresenceSnapshot::default(),
+    );
+    assert_eq!(diag.kind, FailureDiagnosticKind::MissingCredentials);
+    assert!(diag
+        .next_steps
+        .iter()
+        .any(|s| s.contains("OPENTOPOGRAPHY_API_KEY")));
+
+    // Proxy override accurately updates EndpointHealthResult.proxy_policy_used.
+    let bhoonidhi = find_endpoint_spec("bhoonidhi_stac").expect("bhoonidhi spec");
+    let direct_ep = sample_spec("direct_ep", "https://direct.example.org/");
+    let mock = MockProbeTransport::new();
+    mock.register_error(
+        "bhoonidhi_stac",
+        ProbeTransportError {
+            kind: TransportErrorKind::DnsFailure,
+            message: "unreachable".to_owned(),
+            latency_ms: 5,
+        },
+    );
+    mock.register_response(
+        "direct_ep",
+        ProbeResponse {
+            http_status: 200,
+            retry_after_secs: None,
+            body_snippet: None,
+            latency_ms: 5,
+        },
+    );
+    let manual = ProxyPolicy::Manual(
+        insar_core::ManualProxy::new("127.0.0.1", 8080).expect("valid manual proxy"),
+    );
+    let runner = HealthProbeRunner::new(mock)
+        .with_proxy_override("bhoonidhi_stac", ProxyPolicy::Direct)
+        .with_proxy_override("direct_ep", manual);
+    let report = runner.run(&[bhoonidhi, direct_ep]);
+    assert_eq!(
+        report.results[0].proxy_policy_used,
+        DefaultProxyPolicy::Direct
+    );
+    assert_eq!(
+        report.results[0].diagnostic.as_ref().map(|d| d.kind),
+        Some(FailureDiagnosticKind::ProxyRequiredOrBlocked)
+    );
+    assert_eq!(
+        report.results[1].proxy_policy_used,
+        DefaultProxyPolicy::ProxyRecommended
+    );
+
+    // Ambient macOS proxy parser checks enabled vs disabled flags.
+    assert!(macos_proxy_debug_indicates_enabled(
+        "{ HTTPEnable : 1, HTTPSEnable : 0 }"
+    ));
+    assert!(macos_proxy_debug_indicates_enabled(
+        "{ ProxyAutoConfigEnable = 1 }"
+    ));
+    assert!(!macos_proxy_debug_indicates_enabled(
+        "{ HTTPEnable : 0, HTTPSEnable : 0 }"
+    ));
 }

@@ -241,7 +241,12 @@ pub(crate) fn validate_endpoint_url_inner(
         Some(Host::Domain(domain)) => {
             let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
             let is_localhost = normalized == "localhost" || normalized.ends_with(".localhost");
-            let is_local_tld = normalized.ends_with(".local") || normalized.ends_with(".internal");
+            let is_single_label =
+                normalized.is_empty() || (!is_localhost && !normalized.contains('.'));
+            let is_local_tld = normalized == "home.arpa"
+                || normalized.ends_with(".home.arpa")
+                || normalized.ends_with(".local")
+                || normalized.ends_with(".internal");
             if is_localhost {
                 if !allow_loopback {
                     return Err(HealthRegistryError::BlockedHost {
@@ -249,7 +254,7 @@ pub(crate) fn validate_endpoint_url_inner(
                         host: domain.to_owned(),
                     });
                 }
-            } else if is_local_tld {
+            } else if is_single_label || is_local_tld {
                 return Err(HealthRegistryError::BlockedHost {
                     provider_id: provider_id.to_owned(),
                     host: domain.to_owned(),
@@ -368,18 +373,25 @@ pub fn canonical_health_provider_id(provider_id: &str) -> &str {
         "earthdata" | "asf_earthdata" | "nasa_cmr" | "cmr" => "nasa_cmr_granules",
         "hyp3" | "asf_hyp3" | "asf_hyp3_api" => "asf_hyp3_api",
         "asf_orbits" | "asf_s1_orbits" | "s1_orbits" => "asf_s1_orbits",
-        "cdse" | "cdse_odata" | "cdse_odata_products" => "cdse_odata_products",
+        "cdse" | "cdse_odata" | "cdse_odata_products" | "copernicus.dataspace.odata" => {
+            "cdse_odata_products"
+        }
         "cdse_stac" | "cdse_stac_root" => "cdse_stac_root",
         "usgs" | "usgs_m2m" | "usgs_m2m_stable" | "earthexplorer" => "usgs_m2m_stable",
-        "mpc" | "planetary_computer" | "planetary_computer_stac" => "planetary_computer_stac",
-        "earth_search" | "earth_search_stac" => "earth_search_stac",
+        "mpc"
+        | "planetary_computer"
+        | "planetary_computer_stac"
+        | "microsoft.planetary-computer" => "planetary_computer_stac",
+        "earth_search" | "earth_search_stac" | "element84.earth-search" => "earth_search_stac",
         "dlr" | "dlr_eoc" | "dlr_eoc_stac" => "dlr_eoc_stac",
-        "bhoonidhi" | "isro_bhoonidhi" | "bhoonidhi_stac" => "bhoonidhi_stac",
+        "bhoonidhi" | "isro_bhoonidhi" | "isro_bhoonidhi_stac" | "bhoonidhi_stac" => {
+            "bhoonidhi_stac"
+        }
         "gee" | "google_earth_engine" | "gee_api" => "gee_api",
         "comet_licsar" | "licsar" => "comet_licsar",
         "opentopo" | "opentopography" | "opentopography_dem" => "opentopography_dem",
         "gacos" | "gacos_root" => "gacos_root",
-        "gdacs" | "gdacs_events" => "gdacs_events",
+        "gdacs" | "gdacs_events" | "gdacs_geojson_api" => "gdacs_events",
         "openalex" | "openalex_works" => "openalex_works",
         "crossref" | "crossref_works" => "crossref_works",
         "datacite" | "datacite_dois" => "datacite_dois",
