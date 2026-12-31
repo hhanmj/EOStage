@@ -516,6 +516,12 @@ pub struct InsarApplyCorrectionsRequest {
     #[serde(default)]
     pub signal_mask: Option<String>,
     #[serde(default)]
+    pub time_func_polynomial: Option<u8>,
+    #[serde(default)]
+    pub time_func_periodic: Option<String>,
+    #[serde(default)]
+    pub time_func_log: Option<String>,
+    #[serde(default)]
     pub allow_temp_for_test: bool,
 }
 
@@ -3079,9 +3085,10 @@ pub fn evaluate_pipeline_physical_warnings(
     crate::insar_presets::evaluate_preset_physical_warnings(&input)
 }
 
-/// Guarded unwrap-error resolution that automatically downgrades `bridging+phase_closure` to
-/// `phase_closure` when `HYP3_GAMMA` stacks omit `_conncomp*.tif`, returning a structured warning,
-/// while keeping pure `bridging` strict (`Err(INSAR_UNWRAP_CONNCOMP_MISSING)`) when `conncomp` is absent.
+/// Guarded unwrap-error resolution that automatically disables (`no`) `bridging+phase_closure`
+/// when `HYP3_GAMMA` stacks omit `_conncomp*.tif` (since MintPy's `bridging` and `phase_closure`
+/// both read `connectComponent`), returning a structured warning, while keeping explicit
+/// `bridging` and `phase_closure` strict (`Err(INSAR_UNWRAP_CONNCOMP_MISSING)`).
 pub fn resolve_unwrap_error_method_with_guard(
     raw: Option<&str>,
     has_conncomp_all: bool,
@@ -3103,10 +3110,10 @@ pub fn resolve_unwrap_error_method_with_guard(
             severity: crate::insar_presets::InsarPhysicalWarningSeverity::Warning,
             preset_id,
             field: "unwrap_error_method".to_owned(),
-            message: "SNAPHU _conncomp layers are absent in this stack; automatically downgraded bridging+phase_closure to phase_closure.".to_owned(),
-            mitigation: "Regenerate HyP3 pairs with SNAPHU connected components if bridging is required.".to_owned(),
+            message: "SNAPHU _conncomp layers are absent in this stack; MintPy unwrap-error correction (bridging and phase_closure) requires connected components, so unwrap-error correction was automatically disabled (no) instead of failing.".to_owned(),
+            mitigation: "Regenerate HyP3 pairs with SNAPHU connected components (_conncomp*.tif) to enable bridging or phase_closure unwrap-error correction.".to_owned(),
         };
-        return Ok(("phase_closure".to_owned(), Some(warning)));
+        return Ok(("no".to_owned(), Some(warning)));
     }
     let resolved = resolve_unwrap_error_method(raw, has_conncomp_all)?;
     Ok((resolved, None))
@@ -3229,12 +3236,11 @@ pub fn resolve_unwrap_error_method(
     }
     match norm.as_str() {
         "no" => Ok("no".to_owned()),
-        "phase_closure" => Ok("phase_closure".to_owned()),
-        "bridging" | "bridging+phase_closure" | "bridging_phase_closure" => {
+        "bridging" | "phase_closure" | "bridging+phase_closure" | "bridging_phase_closure" => {
             if !has_conncomp_all {
                 return Err(insar_err(
                     "INSAR_UNWRAP_CONNCOMP_MISSING",
-                    "所选解缠误差改正需要全部干涉对具备 SNAPHU `_conncomp*.tif` 连通域图层；当前栈存在缺失，请改选 `no`、`phase_closure` 或补全图层。",
+                    "所选解缠误差改正需要全部干涉对具备 SNAPHU `_conncomp*.tif` 连通域图层（MintPy 的 bridging 与 phase_closure 均依赖 connectComponent）；当前栈存在缺失，请改选 `no` 或补全图层。",
                 ));
             }
             Ok(if norm == "bridging_phase_closure" {
@@ -6298,6 +6304,8 @@ pub fn validate_apply_corrections_params(
     reject_cfg_control_chars("reference_lalo", req.reference_lalo.as_deref())?;
     reject_cfg_control_chars("reference_date", req.reference_date.as_deref())?;
     reject_cfg_control_chars("study_area_preset_id", req.study_area_preset_id.as_deref())?;
+    reject_cfg_control_chars("time_func_periodic", req.time_func_periodic.as_deref())?;
+    reject_cfg_control_chars("time_func_log", req.time_func_log.as_deref())?;
     let deramp = normalize_lowercase_field("deramp", req.deramp.as_deref())?;
     let tropo = normalize_lowercase_field("troposphere", req.troposphere.as_deref())?;
     let step_func_date = normalize_step_func_date_for_mintpy(req.step_func_date.as_deref())?;
@@ -6307,10 +6315,29 @@ pub fn validate_apply_corrections_params(
         unwrap_error_method: None,
         tropo_method: tropo.clone(),
         step_func_date,
-        time_func_periodic: None,
+        time_func_periodic: req.time_func_periodic.clone(),
     };
     crate::insar_presets::validate_preset_config_whitelist(&input)
         .map_err(|msg| insar_err("INSAR_PRESET_CONFIG_INVALID", &msg))?;
+    crate::insar_presets::validate_extended_cfg_fields(
+        None,
+        req.time_func_log.as_deref(),
+        None,
+        None,
+        None,
+        None,
+        req.time_func_polynomial.map(u32::from),
+        None,
+    )
+    .map_err(|msg| insar_err("INSAR_PRESET_CONFIG_INVALID", &msg))?;
+    if let Some(poly) = req.time_func_polynomial {
+        if !(1..=3).contains(&poly) {
+            return Err(insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!("Invalid time_func_polynomial '{poly}': expected 1..=3"),
+            ));
+        }
+    }
     let effective_deramp = deramp.unwrap_or_else(|| {
         resolve_default_deramp_for_preset(req.study_area_preset_id.as_deref(), "linear")
     });
@@ -6319,6 +6346,55 @@ pub fn validate_apply_corrections_params(
         &effective_deramp,
         tropo.as_deref(),
     )
+}
+
+fn resolve_apply_corrections_time_func(
+    req: &InsarApplyCorrectionsRequest,
+    mintpy_dir: &Path,
+    normalized_step_func_date: Option<String>,
+) -> (Option<u8>, Option<String>, Option<String>, Option<String>) {
+    let cfg_text = fs::read_to_string(mintpy_dir.join("smallbaselineApp.cfg")).ok();
+    let read_cfg_non_no = |key: &str| -> Option<String> {
+        let text = cfg_text.as_deref()?;
+        let val = parse_cfg_key_value(text, key)?;
+        let trimmed = val.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("no")
+            || trimmed.eq_ignore_ascii_case("auto")
+        {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    };
+
+    let poly = req.time_func_polynomial.or_else(|| {
+        read_cfg_non_no("mintpy.timeFunc.polynomial")
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|v| (1..=3).contains(v))
+    });
+    let periodic = req
+        .time_func_periodic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("no"))
+        .map(str::to_owned)
+        .or_else(|| read_cfg_non_no("mintpy.timeFunc.periodic"));
+    let log_spec = req
+        .time_func_log
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("no"))
+        .map(str::to_owned)
+        .or_else(|| read_cfg_non_no("mintpy.timeFunc.log"));
+    let step_date = normalized_step_func_date.or_else(|| {
+        read_cfg_non_no("mintpy.topographicResidual.stepFuncDate").and_then(|raw| {
+            normalize_step_func_date_for_mintpy(Some(&raw))
+                .ok()
+                .flatten()
+        })
+    });
+    (poly, periodic, log_spec, step_date)
 }
 
 pub fn apply_corrections(
@@ -6341,6 +6417,8 @@ pub fn apply_corrections(
     let ws = validate_insar_dir(&req.workspace_dir, cfg!(test), "工作区目录")?;
     let mintpy_dir = ws.join("mintpy");
     check_mintpy_post_corrections_disk_budget(&mintpy_dir, &ws)?;
+    let (time_func_poly, time_func_periodic, time_func_log, effective_step_func_date) =
+        resolve_apply_corrections_time_func(req, &mintpy_dir, normalized_step_func_date);
 
     let controller = Arc::new(ProcessTreeController::new());
     let ws_norm = normalize_run_key(&ws.to_string_lossy());
@@ -6356,7 +6434,10 @@ pub fn apply_corrections(
         "deramp": effective_deramp,
         "troposphere": req.troposphere.as_deref().unwrap_or("no"),
         "topographic_residual": req.topographic_residual,
-        "step_func_date": normalized_step_func_date,
+        "step_func_date": effective_step_func_date,
+        "time_func_polynomial": time_func_poly,
+        "time_func_periodic": time_func_periodic,
+        "time_func_log": time_func_log,
         "temporal_coherence_threshold": req.temporal_coherence_threshold.unwrap_or(0.7),
         "memory_budget_mb": req.memory_budget_mb.unwrap_or(3072.0),
         "signal_mask": req.signal_mask,
@@ -7675,8 +7756,14 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
             resolve_unwrap_error_method(Some("bridging_phase_closure"), true).unwrap(),
             "bridging+phase_closure"
         );
+        assert_eq!(
+            resolve_unwrap_error_method(Some("phase_closure"), true).unwrap(),
+            "phase_closure"
+        );
         let missing_cc = resolve_unwrap_error_method(Some("bridging"), false).unwrap_err();
         assert_eq!(missing_cc.code, "INSAR_UNWRAP_CONNCOMP_MISSING");
+        let missing_cc_pc = resolve_unwrap_error_method(Some("phase_closure"), false).unwrap_err();
+        assert_eq!(missing_cc_pc.code, "INSAR_UNWRAP_CONNCOMP_MISSING");
         let invalid = resolve_unwrap_error_method(Some("bad_algo"), true).unwrap_err();
         assert_eq!(invalid.code, "INSAR_INVALID_UNWRAP_METHOD");
 
@@ -8505,6 +8592,9 @@ except module.WorkerError as we:
                     temporal_coherence_threshold: Some(0.6),
                     memory_budget_mb: Some(1.0), // forces row_block_streaming path on real data!
                     signal_mask: None,
+                    time_func_polynomial: None,
+                    time_func_periodic: None,
+                    time_func_log: None,
                     allow_temp_for_test: true,
                 },
             )
@@ -9593,6 +9683,68 @@ assert mod.build_dem_error_bp_weights(t4, bp4, d4, "20230206,20230315") is None
 # 4. Collinear Bperp with coseismic step (12 epochs pure +250 mm step -> 0 mis-subtraction).
 bp_collinear = -40.0 + 15.0 * t_c + 120.0 * step_vec
 assert mod.build_dem_error_bp_weights(t_years, bp_collinear, dates, "20230206") is None
+
+# 5. Verify fit_timeseries_velocity_block applies timeFunc (periodic, step, log, polynomial)
+#    and recovers true linear secular velocity when strong seasonal or postseismic signals exist.
+dates_seas = [
+    "20220101", "20220201", "20220301", "20220401", "20220501", "20220601",
+    "20220701", "20220801", "20220901", "20221001", "20221101", "20221201",
+    "20230101", "20230201", "20230301",
+]
+t_seas = np.array(mod.dates_to_decimal_years(dates_seas), dtype=np.float64)
+t_seas_c = t_seas - float(np.mean(t_seas))
+true_vel_seas = -0.015  # -15 mm/yr
+y_seas = (
+    0.004
+    + true_vel_seas * t_seas_c
+    + 0.045 * np.sin(2.0 * np.pi * t_seas_c)
+    + 0.025 * np.cos(2.0 * np.pi * t_seas_c)
+    + 0.012 * np.sin(4.0 * np.pi * t_seas_c)
+)
+blk_seas = y_seas[:, None, None]
+v_lin, _, terms_lin = mod.fit_timeseries_velocity_block(blk_seas, t_seas, dates_seas)
+assert terms_lin == ["const", "linear"]
+assert abs(float(v_lin[0, 0]) - true_vel_seas) > 0.005, "unmodeled seasonality should bias plain linear fit"
+v_per, std_per, terms_per = mod.fit_timeseries_velocity_block(
+    blk_seas, t_seas, dates_seas, poly_order=1, periodic="1.0,0.5"
+)
+assert abs(float(v_per[0, 0]) - true_vel_seas) < 1e-9, f"periodic recovery failed: {v_per[0, 0]}"
+assert float(std_per[0, 0]) < 1e-9
+assert "periodic:1" in terms_per and "periodic:0.5" in terms_per
+
+# Postseismic step + logarithmic decay recovery
+dates_eq = [
+    "20220101", "20220301", "20220501", "20220701", "20220901", "20221101",
+    "20230101", "20230201", "20230215", "20230301", "20230401", "20230515",
+    "20230701", "20230901", "20231101", "20240101", "20240301", "20240601",
+]
+t_eq_arr = np.array(mod.dates_to_decimal_years(dates_eq), dtype=np.float64)
+t_eq_c = t_eq_arr - float(np.mean(t_eq_arr))
+t_mainshock = float(mod.dates_to_decimal_years(["20230206"])[0])
+step_eq = (t_eq_arr >= t_mainshock).astype(np.float64)
+log_eq = np.log(1.0 + np.maximum(0.0, t_eq_arr - t_mainshock) / (30.0 / 365.25))
+true_vel_eq = -0.012  # -12 mm/yr
+y_eq = 0.002 + true_vel_eq * t_eq_c + 0.180 * step_eq + 0.055 * log_eq
+v_eq, std_eq, terms_eq = mod.fit_timeseries_velocity_block(
+    y_eq[:, None, None],
+    t_eq_arr,
+    dates_eq,
+    poly_order=1,
+    step_func_date="20230206",
+    log_spec="20230206,30.0",
+)
+assert abs(float(v_eq[0, 0]) - true_vel_eq) < 1e-9, f"postseismic log recovery failed: {v_eq[0, 0]}"
+assert float(std_eq[0, 0]) < 1e-9
+assert "step:20230206" in terms_eq and "log:20230206,30" in terms_eq
+
+# Quadratic polynomial recovery (mining acceleration)
+y_quad = 0.001 + true_vel_eq * t_eq_c + 0.5 * (-0.040) * (t_eq_c ** 2)
+v_quad, std_quad, terms_quad = mod.fit_timeseries_velocity_block(
+    y_quad[:, None, None], t_eq_arr, dates_eq, poly_order=2
+)
+assert abs(float(v_quad[0, 0]) - true_vel_eq) < 1e-9, f"quadratic recovery failed: {v_quad[0, 0]}"
+assert float(std_quad[0, 0]) < 1e-9
+assert "poly2" in terms_quad
 
 print("OK")
 "#;
@@ -11266,7 +11418,7 @@ with tempfile.TemporaryDirectory() as tmp:
             Some(2.0),
             None,
         );
-        assert!(cfg.contains("mintpy.unwrapError.method     = phase_closure"));
+        assert!(cfg.contains("mintpy.unwrapError.method     = no"));
         assert!(warnings
             .iter()
             .any(|w| w.code == "INSAR_WARN_CONNCOMP_MISSING_DOWNGRADE"));
@@ -11464,14 +11616,14 @@ with tempfile.TemporaryDirectory() as tmp:
     }
 
     #[test]
-    fn resolve_unwrap_error_method_with_guard_downgrades_hybrid_and_blocks_pure_bridging() {
+    fn resolve_unwrap_error_method_with_guard_downgrades_hybrid_and_blocks_explicit_methods() {
         let (downgraded, warn) = resolve_unwrap_error_method_with_guard(
             Some("bridging+phase_closure"),
             false,
             Some(crate::insar_presets::InsarStudyAreaPresetId::VolcanicDeformation),
         )
-        .expect("hybrid should downgrade cleanly");
-        assert_eq!(downgraded, "phase_closure");
+        .expect("hybrid should downgrade cleanly to no");
+        assert_eq!(downgraded, "no");
         assert_eq!(
             warn.expect("downgrade warning").code,
             "INSAR_WARN_CONNCOMP_MISSING_DOWNGRADE"
@@ -11480,5 +11632,42 @@ with tempfile.TemporaryDirectory() as tmp:
         let pure_err = resolve_unwrap_error_method_with_guard(Some("bridging"), false, None)
             .expect_err("pure bridging without conncomp must fail");
         assert_eq!(pure_err.code, "INSAR_UNWRAP_CONNCOMP_MISSING");
+
+        let pc_err = resolve_unwrap_error_method_with_guard(Some("phase_closure"), false, None)
+            .expect_err("explicit phase_closure without conncomp must fail");
+        assert_eq!(pc_err.code, "INSAR_UNWRAP_CONNCOMP_MISSING");
+    }
+
+    #[test]
+    fn apply_corrections_time_func_validation_and_cfg_fallback() {
+        let ws = temp_test_dir("apply_time_func_cfg");
+        let mintpy_dir = ws.join("mintpy");
+        fs::create_dir_all(&mintpy_dir).expect("create mintpy_dir");
+        fs::write(
+            mintpy_dir.join("smallbaselineApp.cfg"),
+            "mintpy.timeFunc.polynomial = 2\nmintpy.timeFunc.periodic = 1.0,0.5\nmintpy.timeFunc.log = 20210501,30.0\nmintpy.topographicResidual.stepFuncDate = 20210501\n",
+        )
+        .expect("write cfg");
+
+        let req = InsarApplyCorrectionsRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            ..InsarApplyCorrectionsRequest::default()
+        };
+        assert!(validate_apply_corrections_params(&req).is_ok());
+        let (poly, periodic, log_spec, step_date) =
+            resolve_apply_corrections_time_func(&req, &mintpy_dir, None);
+        assert_eq!(poly, Some(2));
+        assert_eq!(periodic.as_deref(), Some("1.0,0.5"));
+        assert_eq!(log_spec.as_deref(), Some("20210501,30.0"));
+        assert_eq!(step_date.as_deref(), Some("20210501"));
+
+        let bad_req = InsarApplyCorrectionsRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            time_func_polynomial: Some(4),
+            ..InsarApplyCorrectionsRequest::default()
+        };
+        assert!(validate_apply_corrections_params(&bad_req).is_err());
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

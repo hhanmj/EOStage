@@ -793,8 +793,8 @@ pub fn evaluate_preset_physical_warnings(
             severity: InsarPhysicalWarningSeverity::Warning,
             preset_id: input.preset_id,
             field: "unwrap_error_method".to_owned(),
-            message: "SNAPHU _conncomp layers are absent in this stack; bridging+phase_closure requires connected components and should be downgraded to phase_closure.".to_owned(),
-            mitigation: "Downgrade mintpy.unwrapError.method to phase_closure (or regenerate HyP3 pairs with SNAPHU conncomp enabled).".to_owned(),
+            message: "SNAPHU _conncomp layers are absent in this stack; MintPy bridging and phase_closure both require connected components, so bridging+phase_closure should be disabled (no).".to_owned(),
+            mitigation: "Set mintpy.unwrapError.method = no (or regenerate HyP3 pairs with SNAPHU _conncomp layers enabled).".to_owned(),
         });
     }
 

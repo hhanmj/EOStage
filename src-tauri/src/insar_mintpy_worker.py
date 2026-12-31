@@ -3254,6 +3254,162 @@ def build_dem_error_bp_weights(
     if resid_ss <= 1e-6 or resid_ss <= 1e-3 * bp_ss:
         return None
     return bp_centered, bp_resid / resid_ss
+
+
+def _parse_non_no_str(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.lower() in ("no", "auto", "none"):
+        return None
+    return text
+
+
+def _parse_poly_order(raw: Any) -> int:
+    if raw is None:
+        return 1
+    try:
+        order = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 1
+    return max(1, min(3, order))
+
+
+def build_time_func_design_matrix(
+    t_years: Any,
+    dates: list[str],
+    poly_order: int = 1,
+    periodic: str | None = None,
+    step_func_date: str | None = None,
+    log_spec: str | None = None,
+) -> tuple[Any, list[str]]:
+    """Build MintPy-compatible timeFunc design matrix A with linear velocity in column 1."""
+    import numpy as np
+
+    t_arr = np.asarray(t_years, dtype=np.float64)
+    n_dates = int(t_arr.shape[0])
+    t_c = t_arr - float(np.mean(t_arr))
+    cols: list[Any] = [np.ones(n_dates, dtype=np.float64), t_c]
+    terms: list[str] = ["const", "linear"]
+
+    order = _parse_poly_order(poly_order)
+    if order >= 2:
+        cols.append(0.5 * (t_c ** 2))
+        terms.append("poly2")
+    if order >= 3:
+        cols.append((t_c ** 3) / 6.0)
+        terms.append("poly3")
+
+    periodic_clean = _parse_non_no_str(periodic)
+    if periodic_clean:
+        for tok in periodic_clean.split(","):
+            tok_s = tok.strip()
+            if not tok_s:
+                continue
+            try:
+                period_yr = float(tok_s)
+            except ValueError:
+                continue
+            if not np.isfinite(period_yr) or period_yr <= 0.0:
+                continue
+            omega = (2.0 * np.pi) / period_yr
+            cols.append(np.sin(omega * t_c))
+            cols.append(np.cos(omega * t_c))
+            terms.append(f"periodic:{period_yr:g}")
+
+    step_clean = _parse_non_no_str(step_func_date)
+    if step_clean and n_dates >= 2:
+        parsed_steps: list[str] = []
+        for tok in step_clean.split(","):
+            clean = tok.strip().split("T")[0].replace("-", "")
+            if len(clean) == 8 and clean.isdigit():
+                parsed_steps.append(clean)
+        if parsed_steps:
+            step_years = dates_to_decimal_years(parsed_steps)
+            t_min, t_max = float(np.min(t_arr)), float(np.max(t_arr))
+            for raw_d, sy in zip(parsed_steps, step_years):
+                if t_min < sy <= t_max:
+                    step_col = (t_arr >= sy).astype(np.float64)
+                    if 0.0 < float(np.sum(step_col)) < float(n_dates):
+                        cols.append(step_col)
+                        terms.append(f"step:{raw_d}")
+
+    log_clean = _parse_non_no_str(log_spec)
+    if log_clean and n_dates >= 2:
+        for clause in log_clean.split(";"):
+            parts = [p.strip() for p in clause.split(",") if p.strip()]
+            if len(parts) < 2:
+                continue
+            ev_clean = parts[0].split("T")[0].replace("-", "")
+            if len(ev_clean) != 8 or not ev_clean.isdigit():
+                continue
+            t_eq = float(dates_to_decimal_years([ev_clean])[0])
+            dt_pos = np.maximum(0.0, t_arr - t_eq)
+            for tau_tok in parts[1:]:
+                try:
+                    tau_days = float(tau_tok)
+                except ValueError:
+                    continue
+                if not np.isfinite(tau_days) or tau_days <= 0.0:
+                    continue
+                tau_yr = tau_days / 365.25
+                log_col = np.log(1.0 + dt_pos / tau_yr)
+                if float(np.max(log_col)) > 0.0:
+                    cols.append(log_col)
+                    terms.append(f"log:{ev_clean},{tau_days:g}")
+
+    return np.column_stack(cols), terms
+
+
+def fit_timeseries_velocity_block(
+    blk: Any,
+    t_years: Any,
+    dates: list[str],
+    poly_order: int = 1,
+    periodic: str | None = None,
+    step_func_date: str | None = None,
+    log_spec: str | None = None,
+) -> tuple[Any, Any, list[str]]:
+    """Fit secular linear velocity (m/yr) and velocityStd for a (n_dates, h, w) block."""
+    import numpy as np
+
+    t_arr = np.asarray(t_years, dtype=np.float64)
+    n_dates = int(t_arr.shape[0])
+    t_centered = t_arr - float(np.mean(t_arr))
+    t_denom = float(np.sum(t_centered ** 2)) if n_dates >= 2 else 0.0
+    A, terms = build_time_func_design_matrix(
+        t_arr,
+        dates,
+        poly_order=poly_order,
+        periodic=periodic,
+        step_func_date=step_func_date,
+        log_spec=log_spec,
+    )
+    n_params = int(A.shape[1])
+
+    if n_params == 2 or n_dates <= n_params:
+        blk_mean = np.mean(blk, axis=0)
+        slope_t = np.tensordot(t_centered, blk - blk_mean[None, :, :], axes=(0, 0)) / t_denom
+        pred = blk_mean[None, :, :] + t_centered[:, None, None] * slope_t[None, :, :]
+        resid = blk - pred
+        dof = max(1, n_dates - 2)
+        rss = np.sum(np.square(resid), axis=0)
+        vstd = np.sqrt(np.maximum(0.0, rss / (dof * t_denom)))
+        return slope_t, vstd, ["const", "linear"]
+
+    pinv_a = np.linalg.pinv(A)
+    params = np.tensordot(pinv_a, blk, axes=(1, 0))
+    slope_t = params[1]
+    pred = np.tensordot(A, params, axes=(1, 0))
+    resid = blk - pred
+    rank_a = int(np.linalg.matrix_rank(A))
+    dof = max(1, n_dates - rank_a)
+    rss = np.sum(np.square(resid), axis=0)
+    cov_11 = float((pinv_a @ pinv_a.T)[1, 1])
+    vstd = np.sqrt(np.maximum(0.0, (rss / dof) * cov_11))
+    return slope_t, vstd, terms
+
+
 PIPELINE_TROPO_MARKER = ".eostage_pipeline_tropo"
 MODE_QUALITY_CONTEXT_FILENAME = "mode_quality_context.json"
 NO_BASELINE_SOURCE = ".eostage/no_timeseries_source.h5"
@@ -6949,10 +7105,25 @@ def _mode_apply_corrections_core(cfg: dict[str, Any]) -> dict[str, Any]:
 
                 ds_corr[ti, :, :] = epoch.astype(np.float32)
 
-            # Row-block topographic residual correction (joint OLS A=[1, t, H(t-t_k), Bperp]) + linear velocity
+            # Row-block topographic residual correction (joint OLS A=[1, t, H(t-t_k), Bperp]) + timeFunc velocity
             vel_arr = np.full((n_rows, n_cols), np.nan, dtype=np.float32)
             vstd_arr = np.full((n_rows, n_cols), np.nan, dtype=np.float32)
-            step_func_date = str(cfg.get("step_func_date") or "").strip() or None
+            cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+            step_func_date = _parse_non_no_str(cfg.get("step_func_date")) or _parse_non_no_str(
+                read_cfg_option(cfg_path, "mintpy.topographicResidual.stepFuncDate")
+            )
+            time_func_poly = _parse_poly_order(
+                cfg.get("time_func_polynomial")
+                if cfg.get("time_func_polynomial") is not None
+                else read_cfg_option(cfg_path, "mintpy.timeFunc.polynomial")
+            )
+            time_func_periodic = _parse_non_no_str(cfg.get("time_func_periodic")) or _parse_non_no_str(
+                read_cfg_option(cfg_path, "mintpy.timeFunc.periodic")
+            )
+            time_func_log = _parse_non_no_str(cfg.get("time_func_log")) or _parse_non_no_str(
+                read_cfg_option(cfg_path, "mintpy.timeFunc.log")
+            )
+            used_time_func_terms: list[str] = ["const", "linear"]
             bp_proj = (
                 build_dem_error_bp_weights(t_years, bperp, dates, step_func_date)
                 if topo_res_enabled
@@ -6972,13 +7143,15 @@ def _mode_apply_corrections_core(cfg: dict[str, Any]) -> dict[str, Any]:
                     ds_corr[:, r0:r1, :] = blk.astype(np.float32)
 
                 if n_dates >= 2 and t_denom > 0:
-                    blk_mean = np.mean(blk, axis=0)
-                    slope_t = np.tensordot(t_centered, blk - blk_mean[None, :, :], axes=(0, 0)) / t_denom
-                    pred = blk_mean[None, :, :] + t_centered[:, None, None] * slope_t[None, :, :]
-                    resid = blk - pred
-                    dof = max(1, n_dates - 2)
-                    rss = np.sum(np.square(resid), axis=0)
-                    vstd = np.sqrt(rss / (dof * t_denom))
+                    slope_t, vstd, used_time_func_terms = fit_timeseries_velocity_block(
+                        blk,
+                        t_years,
+                        dates,
+                        poly_order=time_func_poly,
+                        periodic=time_func_periodic,
+                        step_func_date=step_func_date,
+                        log_spec=time_func_log,
+                    )
                     blk_mask = valid_mask[r0:r1, :]
                     vel_arr[r0:r1, :] = np.where(blk_mask, slope_t, np.nan).astype(np.float32)
                     vstd_arr[r0:r1, :] = np.where(blk_mask, vstd, np.nan).astype(np.float32)
@@ -6996,6 +7169,10 @@ def _mode_apply_corrections_core(cfg: dict[str, Any]) -> dict[str, Any]:
         f_vel.attrs["EOSTAGE_TROPO"] = tropo_mode
         f_vel.attrs["EOSTAGE_DERAMP"] = deramp_mode
         f_vel.attrs["EOSTAGE_TOPO_RES"] = str(topo_res_enabled).lower()
+        f_vel.attrs["EOSTAGE_TIMEFUNC_POLY"] = int(time_func_poly)
+        f_vel.attrs["EOSTAGE_TIMEFUNC_PERIODIC"] = time_func_periodic or "no"
+        f_vel.attrs["EOSTAGE_TIMEFUNC_LOG"] = time_func_log or "no"
+        f_vel.attrs["EOSTAGE_TIMEFUNC_TERMS"] = ",".join(used_time_func_terms)
         f_vel.attrs["REF_Y"] = int(ref_y)
         f_vel.attrs["REF_X"] = int(ref_x)
         f_vel.attrs["REF_LAT"] = float(ref_lat)
