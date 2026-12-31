@@ -6,9 +6,40 @@ export type InsarStudyAreaPresetId =
   | 'permafrost_seasonal_freeze_thaw'
   | 'earthquake_co_postseismic';
 
+export type InsarRadarBand = 'c_band' | 'l_band';
+
+export type InsarWorkflowMode =
+  | 'mintpy_sbas'
+  | 'dinsar_single_pair_or_mintpy_postseismic';
+
 export interface InsarPresetCitation {
   label: string;
   url: string;
+}
+
+export interface InsarDinsarPresetParams {
+  recommendedLooks: string;
+  phaseFilterParameter: number;
+  unwrapMethod: string;
+  escalateToPotAboveGradientCmPerPx: number;
+  notes: string;
+}
+
+export interface InsarValidityBoundary {
+  code: string;
+  metric: string;
+  cBandLimit: string;
+  lBandLimit: string;
+  action: string;
+  rationale: string;
+}
+
+export interface InsarFailureWarning {
+  code: string;
+  severity: 'critical' | 'warning';
+  triggerCondition: string;
+  message: string;
+  mitigation: string;
 }
 
 export interface InsarPresetMintPyParams {
@@ -66,17 +97,23 @@ export interface InsarEmpiricalPresetSpec {
   id: InsarStudyAreaPresetId;
   labelZh: string;
   labelEn: string;
+  labelJa: string;
   summary: string;
   recommendedSop: string;
+  workflowMode: InsarWorkflowMode;
   recommendedSensors: string[];
   typicalRegions: string[];
   mintpy: InsarPresetMintPyParams;
   hyp3: InsarPresetHyp3Params;
+  dinsarPreset: InsarDinsarPresetParams | null;
   cBandAdaptation: InsarPresetBandAdaptation;
   lBandAdaptation: InsarPresetBandAdaptation;
+  validityBoundaries: InsarValidityBoundary[];
+  failureWarnings: InsarFailureWarning[];
   forbiddenConfigs: string[];
   physicsRationale: string;
   citations: InsarPresetCitation[];
+  additionalCitations?: InsarPresetCitation[];
 }
 
 export const C_BAND_WAVELENGTH_M = 0.05546576;
@@ -89,8 +126,10 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
     id: "urban_subsidence",
     labelZh: "城市/平原地面沉降",
     labelEn: "Urban & Alluvial Plain Subsidence",
+    labelJa: "都市・沖積平野の地盤沈下",
     summary: "High-coherence urban basins and alluvial plains with groundwater-driven subsidence and seasonal aquifer rebound.",
     recommendedSop: "sop_03_hyp3_mintpy_sbas",
+    workflowMode: "mintpy_sbas",
     recommendedSensors: [
       "Sentinel-1 IW VV",
       "NISAR L-band GUNW (suburban/farmland)"
@@ -135,6 +174,7 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       applyWaterMask: true,
       phaseFilterParameter: 0.5
     },
+    dinsarPreset: null,
     cBandAdaptation: {
       band: "C-band",
       sensorExamples: [
@@ -167,6 +207,48 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       ionosphericDelayMethod: "split_spectrum",
       notes: "L-band improves coherence in vegetated suburbs/farmland; enable split_spectrum ionosphere removal, unwrap_error_ramp=linear, and scale connCompMinArea down to 400 px for 80 m GUNW."
     },
+    validityBoundaries: [
+      {
+        code: "VB_URBAN_GRADIENT_LIMIT",
+        metric: "max_phase_gradient_cm_per_px",
+        cBandLimit: "<= 1.38 cm/px",
+        lBandLimit: "<= 5.96 cm/px",
+        action: "escalate_to_pot_or_shorter_baseline",
+        rationale: "Exceeding one quarter-wavelength per pixel causes wrapped phase aliasing in localized rapid subsidence bowls."
+      },
+      {
+        code: "VB_URBAN_NO_HEIGHT_CORRELATION",
+        metric: "tropo_method",
+        cBandLimit: "pyaps | gacos | opera (never height_correlation)",
+        lBandLimit: "pyaps | gacos | opera (never height_correlation)",
+        action: "switch_to_weather_model",
+        rationale: "Flat alluvial basins lack elevation dynamic range so empirical DEM phase regression aliases subsidence into troposphere."
+      },
+      {
+        code: "VB_URBAN_LBAND_IONO",
+        metric: "ionospheric_delay_method",
+        cBandLimit: "no (optional)",
+        lBandLimit: "split_spectrum",
+        action: "enable_split_spectrum_for_l_band",
+        rationale: "L-band ionospheric delay scales as wavelength squared (~18.5x stronger than C-band)."
+      }
+    ],
+    failureWarnings: [
+      {
+        code: "INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN",
+        severity: "critical",
+        triggerCondition: "tropo_method == height_correlation",
+        message: "Empirical height_correlation troposphere correction is ill-conditioned on flat urban basins and can bias subsidence estimates.",
+        mitigation: "Switch mintpy.troposphericDelay.method to pyaps (ERA5), gacos, or opera."
+      },
+      {
+        code: "INSAR_WARN_FRINGE_ALIASING_POT_REQUIRED",
+        severity: "critical",
+        triggerCondition: "estimated_gradient_cm_per_px > band_max_gradient",
+        message: "Estimated displacement gradient exceeds the half-cycle/pixel phase aliasing ceiling for this radar band.",
+        mitigation: "Shorten temporal baselines, switch to L-band, or escalate to Pixel Offset Tracking (POT)."
+      }
+    ],
     forbiddenConfigs: [
       "tropo_method = height_correlation (flat basins lack elevation dynamic range and alias basin subsidence into DEM regression)"
     ],
@@ -180,14 +262,22 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
         label: "EarthScope 2026 MintPy ARIA Error Analysis",
         url: "https://github.com/isceplus/2026-earthscope_isceplus_course/blob/main/5.1_TSAnalysis_with_MintPy_ErrorAnalysis/smallbaselineApp_aria.ipynb"
       }
+    ],
+    additionalCitations: [
+      {
+        label: "Yunjun et al. (2019) MintPy CAGEO",
+        url: "https://doi.org/10.1016/j.cageo.2019.104331"
+      }
     ]
   },
   {
     id: "alpine_vegetated_landslide",
     labelZh: "高山峡谷/植被滑坡",
     labelEn: "Alpine Canyon & Vegetated Landslide",
+    labelJa: "高山渓谷・植生域の地すべり",
     summary: "Steep vegetated canyons with strong topographic stratification, radar layover/shadow, and localized slope creep.",
     recommendedSop: "sop_03_hyp3_mintpy_sbas",
+    workflowMode: "mintpy_sbas",
     recommendedSensors: [
       "NISAR L-band GSLC/GUNW",
       "Sentinel-1 IW Asc+Desc"
@@ -231,6 +321,7 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       applyWaterMask: true,
       phaseFilterParameter: 0.65
     },
+    dinsarPreset: null,
     cBandAdaptation: {
       band: "C-band",
       sensorExamples: [
@@ -263,6 +354,55 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       ionosphericDelayMethod: "split_spectrum",
       notes: "L-band penetrates forest canopy, supporting up to 96 d baselines and minTempCoh=0.60; scale connCompMinArea to 150 px on 80 m GUNW."
     },
+    validityBoundaries: [
+      {
+        code: "VB_ALPINE_SHADOW_MASK",
+        metric: "shadow_mask",
+        cBandLimit: "true (mandatory)",
+        lBandLimit: "true (mandatory)",
+        action: "enable_shadow_mask",
+        rationale: "Canyon walls exhibit severe radar layover and shadow; unmasked distortion corrupts slope velocity fields."
+      },
+      {
+        code: "VB_ALPINE_STRATIFIED_TROPO",
+        metric: "tropo_method",
+        cBandLimit: "gacos | pyaps | opera",
+        lBandLimit: "gacos | pyaps | opera",
+        action: "enable_stratified_tropo_model",
+        rationale: "High relief (>1000 m) creates strong stratified tropospheric delay that mimics elevation-dependent slope creep."
+      },
+      {
+        code: "VB_ALPINE_CONNCOMP_AREA",
+        metric: "unwrap_conn_comp_min_area",
+        cBandLimit: "<= 1000 px (recommended 500 px at 40 m)",
+        lBandLimit: "<= 400 px (recommended 150 px at 80 m)",
+        action: "reduce_conncomp_min_area",
+        rationale: "Oversized connected-component area thresholds discard valid localized landslide blocks."
+      }
+    ],
+    failureWarnings: [
+      {
+        code: "INSAR_WARN_SHADOW_MASK_DISABLED",
+        severity: "warning",
+        triggerCondition: "shadow_mask == false",
+        message: "Disabling mintpy.networkInversion.shadowMask on steep alpine canyons retains layover/shadow artifacts.",
+        mitigation: "Enable mintpy.networkInversion.shadowMask = yes and verify ascending/descending visibility."
+      },
+      {
+        code: "INSAR_WARN_STRATIFIED_TROPO_MISSING",
+        severity: "warning",
+        triggerCondition: "tropo_method == no",
+        message: "Stratified tropospheric delay correction is disabled on steep alpine terrain.",
+        mitigation: "Enable mintpy.troposphericDelay.method = gacos or pyaps (ERA5)."
+      },
+      {
+        code: "INSAR_WARN_CONNCOMP_MIN_AREA_TOO_LARGE",
+        severity: "warning",
+        triggerCondition: "unwrap_conn_comp_min_area >= 2000",
+        message: "Large unwrap_conn_comp_min_area (>=2000 px) may drop localized alpine landslide blocks.",
+        mitigation: "Lower mintpy.unwrapError.connCompMinArea to 500 px (40 m) or 150 px (80 m GUNW)."
+      }
+    ],
     forbiddenConfigs: [
       "shadow_mask = false (retains layover/shadow geometric distortion artifacts on canyon walls)",
       "unwrap_conn_comp_min_area = 2500 on small rock slopes (discards valid localized landslide blocks)",
@@ -278,14 +418,22 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
         label: "COMET-LiCSBAS Masking Thresholds",
         url: "https://github.com/comet-licsar/LiCSBAS/blob/main/bin/LiCSBAS15_mask_ts.py"
       }
+    ],
+    additionalCitations: [
+      {
+        label: "Morishita et al. (2020) LiCSBAS Remote Sensing",
+        url: "https://doi.org/10.3390/rs12030424"
+      }
     ]
   },
   {
     id: "mining_large_gradient_collapse",
     labelZh: "矿区大梯度塌陷",
     labelEn: "Mining Large-Gradient Subsidence & Collapse",
+    labelJa: "鉱山大勾配沈下・陥没",
     summary: "Rapid high-gradient underground mining bowls where steep fringe rates approach the InSAR phase aliasing limit.",
     recommendedSop: "sop_02_local_sbas",
+    workflowMode: "mintpy_sbas",
     recommendedSensors: [
       "NISAR L-band GSLC",
       "Sentinel-1 IW 6/12-day + POT"
@@ -329,6 +477,13 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       applyWaterMask: true,
       phaseFilterParameter: 0.3
     },
+    dinsarPreset: {
+      recommendedLooks: "5x1",
+      phaseFilterParameter: 0.3,
+      unwrapMethod: "bridging",
+      escalateToPotAboveGradientCmPerPx: 1.38,
+      notes: "For single-pair active longwall panels, use shortest 6/12-day C-band or 12/24-day L-band pair and switch to Pixel Offset Tracking (POT) inside aliased collapse centers."
+    },
     cBandAdaptation: {
       band: "C-band",
       sensorExamples: [
@@ -361,6 +516,55 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       ionosphericDelayMethod: "split_spectrum",
       notes: "4.3x longer wavelength raises the aliasing ceiling to 5.96 cm/px before POT is required; keep connNumMax=2 and disable phase_closure on low-redundancy chains."
     },
+    validityBoundaries: [
+      {
+        code: "VB_MINING_FRINGE_ALIASING",
+        metric: "max_phase_gradient_cm_per_px",
+        cBandLimit: "<= 1.38 cm/px",
+        lBandLimit: "<= 5.96 cm/px",
+        action: "escalate_to_pot",
+        rationale: "Active mining collapse exceeds lambda/4 per pixel and physically aliases phase unwrapping."
+      },
+      {
+        code: "VB_MINING_TEMP_BASELINE",
+        metric: "network_temp_base_max_days",
+        cBandLimit: "<= 24 days",
+        lBandLimit: "<= 48 days",
+        action: "cap_temporal_baseline",
+        rationale: "Long temporal baselines accumulate multiple unresolvable fringes inside active extraction bowls."
+      },
+      {
+        code: "VB_MINING_LOW_REDUNDANCY_CLOSURE",
+        metric: "unwrap_error_method",
+        cBandLimit: "bridging (avoid phase_closure when connNumMax <= 2)",
+        lBandLimit: "bridging (avoid phase_closure when connNumMax <= 2)",
+        action: "use_bridging_only",
+        rationale: "Shortest-neighbor chains (connNumMax=2) lack closed triangle redundancy required by phase_closure."
+      }
+    ],
+    failureWarnings: [
+      {
+        code: "INSAR_WARN_FRINGE_ALIASING_POT_REQUIRED",
+        severity: "critical",
+        triggerCondition: "estimated_gradient_cm_per_px > band_max_gradient",
+        message: "Mining collapse gradient exceeds the radar phase aliasing limit; phase-only InSAR will underestimate subsidence.",
+        mitigation: "Escalate to Pixel Offset Tracking (POT) or L-band NISAR/ALOS-2 with shortest baselines."
+      },
+      {
+        code: "INSAR_WARN_MINING_TEMPORAL_BASELINE_TOO_LONG",
+        severity: "warning",
+        triggerCondition: "network_temp_base_max > 24d (C-band) or > 48d (L-band)",
+        message: "Temporal baseline exceeds recommended limit for rapid mining collapse.",
+        mitigation: "Cap mintpy.network.tempBaseMax to <=24 d (C-band) or <=48 d (L-band) with connNumMax=2."
+      },
+      {
+        code: "INSAR_WARN_PHASE_CLOSURE_LOW_REDUNDANCY",
+        severity: "warning",
+        triggerCondition: "unwrap_error_method includes phase_closure and network_conn_num_max <= 2",
+        message: "phase_closure is unreliable on low-redundancy nearest-neighbor mining networks (connNumMax <= 2).",
+        mitigation: "Use mintpy.unwrapError.method = bridging (with conncomp) or increase network redundancy where coherence permits."
+      }
+    ],
     forbiddenConfigs: [
       "long temporal baselines (>36 d C-band) causing complete fringe aliasing inside active collapse bowls",
       "phase_closure on low-redundancy connNumMax=2 chains (lacks closed triangle redundancy)",
@@ -382,8 +586,10 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
     id: "volcanic_deformation",
     labelZh: "火山充排形变与喷发",
     labelEn: "Volcanic Inflation, Deflation & Eruption",
+    labelJa: "火山の膨張・収縮および噴火",
     summary: "High-relief volcanic edifices where summit inflation/deflation correlates strongly with elevation and can include eruptive steps.",
     recommendedSop: "sop_03_hyp3_mintpy_sbas",
+    workflowMode: "mintpy_sbas",
     recommendedSensors: [
       "Sentinel-1 IW Asc+Desc",
       "NISAR L-band GUNW"
@@ -428,6 +634,7 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       applyWaterMask: true,
       phaseFilterParameter: 0.55
     },
+    dinsarPreset: null,
     cBandAdaptation: {
       band: "C-band",
       sensorExamples: [
@@ -460,6 +667,48 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       ionosphericDelayMethod: "split_spectrum",
       notes: "L-band preserves coherence over vegetated volcano flanks and tolerates steeper magma-chamber inflation gradients; enable split_spectrum ionosphere correction and 250 px min area at 80 m."
     },
+    validityBoundaries: [
+      {
+        code: "VB_VOLCANO_NO_HEIGHT_CORRELATION",
+        metric: "tropo_method",
+        cBandLimit: "pyaps | gacos | opera (never height_correlation)",
+        lBandLimit: "pyaps | gacos | opera (never height_correlation)",
+        action: "use_weather_model_tropo",
+        rationale: "Volcanic summit inflation is strongly collinear with edifice topography; height_correlation erases true magmatic deformation."
+      },
+      {
+        code: "VB_VOLCANO_STRATIFIED_TROPO",
+        metric: "tropo_method",
+        cBandLimit: "pyaps | gacos | opera (not no)",
+        lBandLimit: "pyaps | gacos | opera (not no)",
+        action: "enable_stratified_tropo",
+        rationale: "Steep volcanic cones produce large stratified tropospheric delays easily mistaken for magma inflation."
+      },
+      {
+        code: "VB_VOLCANO_SHADOW_MASK",
+        metric: "shadow_mask",
+        cBandLimit: "true",
+        lBandLimit: "true",
+        action: "enable_shadow_mask",
+        rationale: "Caldera rims and steep flanks experience radar layover/shadow."
+      }
+    ],
+    failureWarnings: [
+      {
+        code: "INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN",
+        severity: "critical",
+        triggerCondition: "tropo_method == height_correlation",
+        message: "height_correlation removes genuine volcanic inflation/deflation that correlates with summit elevation.",
+        mitigation: "Switch mintpy.troposphericDelay.method to pyaps (ERA5) or gacos."
+      },
+      {
+        code: "INSAR_WARN_STRATIFIED_TROPO_MISSING",
+        severity: "warning",
+        triggerCondition: "tropo_method == no",
+        message: "Tropospheric delay correction is disabled on a high-relief volcanic edifice.",
+        mitigation: "Enable mintpy.troposphericDelay.method = pyaps or gacos to separate stratified atmosphere from magma inflation."
+      }
+    ],
     forbiddenConfigs: [
       "tropo_method = height_correlation (volcanic inflation/deflation correlates spatially with edifice elevation and will be erased by DEM regression)"
     ],
@@ -479,8 +728,10 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
     id: "permafrost_seasonal_freeze_thaw",
     labelZh: "高寒冻土季节冻融",
     labelEn: "Alpine & Arctic Permafrost Freeze-Thaw",
+    labelJa: "高山・極域永久凍土の季節凍融",
     summary: "Wide-area permafrost basins with strong annual/semi-annual freeze-thaw heave-subsidence and winter-to-winter bridging pairs.",
     recommendedSop: "sop_03_hyp3_mintpy_sbas",
+    workflowMode: "mintpy_sbas",
     recommendedSensors: [
       "NISAR L-band GUNW",
       "Sentinel-1 IW 6/12-day + Annual Winter Bridge"
@@ -523,6 +774,7 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       applyWaterMask: true,
       phaseFilterParameter: 0.65
     },
+    dinsarPreset: null,
     cBandAdaptation: {
       band: "C-band",
       sensorExamples: [
@@ -555,6 +807,48 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       ionosphericDelayMethod: "split_spectrum",
       notes: "L-band retains stronger coherence across wet active-layer thaw and tundra vegetation, raising minTempCoh to 0.55; enable split_spectrum ionosphere removal at high latitudes."
     },
+    validityBoundaries: [
+      {
+        code: "VB_PERMAFROST_NO_DERAMP",
+        metric: "deramp",
+        cBandLimit: "no",
+        lBandLimit: "no",
+        action: "disable_deramp",
+        rationale: "Regional permafrost thaw subsidence spans wide basins and is removed by frame-wide deramping."
+      },
+      {
+        code: "VB_PERMAFROST_MIN_TIME_SPAN",
+        metric: "stack_span_years",
+        cBandLimit: ">= 1.5 years (recommended >= 2.0 years)",
+        lBandLimit: ">= 1.5 years (recommended >= 2.0 years)",
+        action: "extend_time_series_span",
+        rationale: "Short spans (<1.5 yr) cannot separate multi-year permafrost degradation from seasonal freeze-thaw oscillation."
+      },
+      {
+        code: "VB_PERMAFROST_WINTER_BRIDGE",
+        metric: "network_temp_base_max_days",
+        cBandLimit: "unrestricted (allow ~365 d winter-to-winter pairs)",
+        lBandLimit: "unrestricted (allow ~365 d winter-to-winter pairs)",
+        action: "allow_annual_winter_bridge",
+        rationale: "Winter-to-winter pairs mitigate summer soil-moisture fading-signal closure bias."
+      }
+    ],
+    failureWarnings: [
+      {
+        code: "INSAR_WARN_DERAMP_REMOVES_REGIONAL_SIGNAL",
+        severity: "critical",
+        triggerCondition: "deramp != no",
+        message: "Enabling deramp on permafrost basins removes genuine regional thaw subsidence and seasonal heave gradients.",
+        mitigation: "Set mintpy.deramp = no and enable mintpy.solidEarthTides = yes."
+      },
+      {
+        code: "INSAR_WARN_PERMAFROST_SHORT_TIME_SPAN",
+        severity: "warning",
+        triggerCondition: "stack_span_years < 1.5",
+        message: "Time-series span is shorter than 1.5 years, making secular permafrost trend inseparable from seasonal freeze-thaw.",
+        mitigation: "Extend stack to >=2.0 years with annual winter-to-winter bridging pairs and timeFunc.periodic = 1.0,0.5."
+      }
+    ],
     forbiddenConfigs: [
       "deramp != no (removes broad regional permafrost subsidence and seasonal heave gradients)",
       "ignoring fading-signal closure phase bias when avg_phase_bias_rad > 1.0",
@@ -576,8 +870,10 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
     id: "earthquake_co_postseismic",
     labelZh: "地震同震与震后形变",
     labelEn: "Coseismic & Postseismic Deformation",
+    labelJa: "地震の地震時・余効変動",
     summary: "Wide-swath tectonic fault rupture with coseismic step offsets and logarithmic postseismic afterslip/relaxation.",
     recommendedSop: "sop_03_hyp3_mintpy_sbas",
+    workflowMode: "dinsar_single_pair_or_mintpy_postseismic",
     recommendedSensors: [
       "Sentinel-1 IW Asc+Desc",
       "NISAR L-band GUNW + POT"
@@ -621,6 +917,13 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       applyWaterMask: true,
       phaseFilterParameter: 0.45
     },
+    dinsarPreset: {
+      recommendedLooks: "20x4",
+      phaseFilterParameter: 0.45,
+      unwrapMethod: "bridging",
+      escalateToPotAboveGradientCmPerPx: 1.38,
+      notes: "For rapid coseismic mapping (Mw >= 6.0), run single-pair D-InSAR bracketing the mainshock with ascending+descending tracks and add Pixel Offset Tracking across near-field surface rupture."
+    },
     cBandAdaptation: {
       band: "C-band",
       sensorExamples: [
@@ -653,6 +956,48 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       ionosphericDelayMethod: "split_spectrum",
       notes: "L-band tracks steeper near-fault deformation (up to 5.96 cm/px before POT) and requires split_spectrum ionospheric correction plus 400 px connCompMinArea at 80 m GUNW."
     },
+    validityBoundaries: [
+      {
+        code: "VB_QUAKE_NO_DERAMP",
+        metric: "deramp",
+        cBandLimit: "no (mandatory)",
+        lBandLimit: "no (mandatory)",
+        action: "disable_deramp",
+        rationale: "Elastic coseismic deformation spans the entire radar frame and is destroyed by linear/quadratic deramp."
+      },
+      {
+        code: "VB_QUAKE_STEP_FUNC_DATE",
+        metric: "topographic_residual_step_func_date",
+        cBandLimit: "mainshock YYYYMMDD or YYYYMMDDTHHMM",
+        lBandLimit: "mainshock YYYYMMDD or YYYYMMDDTHHMM",
+        action: "configure_step_func_date",
+        rationale: "Without stepFuncDate, topographic residual estimation absorbs the coseismic discontinuity."
+      },
+      {
+        code: "VB_QUAKE_NEAR_FIELD_ALIASING",
+        metric: "max_phase_gradient_cm_per_px",
+        cBandLimit: "<= 1.38 cm/px",
+        lBandLimit: "<= 5.96 cm/px",
+        action: "escalate_to_pot_for_near_field",
+        rationale: "Surface-rupturing faults decorrelate and alias phase near the fault trace; combine InSAR with POT."
+      }
+    ],
+    failureWarnings: [
+      {
+        code: "INSAR_WARN_DERAMP_REMOVES_REGIONAL_SIGNAL",
+        severity: "critical",
+        triggerCondition: "deramp != no",
+        message: "Enabling deramp on coseismic/postseismic stacks removes the genuine elastic tectonic deformation field.",
+        mitigation: "Keep mintpy.deramp = no and rely on solidEarthTides + split_spectrum + PyAPS."
+      },
+      {
+        code: "INSAR_WARN_COSEISMIC_STEP_DATE_MISSING",
+        severity: "warning",
+        triggerCondition: "topographic_residual_step_func_date is empty",
+        message: "Mainshock stepFuncDate is not set for a coseismic/postseismic scenario.",
+        mitigation: "Set mintpy.topographicResidual.stepFuncDate to the mainshock date (YYYYMMDD or YYYYMMDDTHHMM) and configure mintpy.timeFunc.log for postseismic relaxation."
+      }
+    ],
     forbiddenConfigs: [
       "deramp != no (fits and removes the genuine long-wavelength elastic coseismic deformation field)",
       "blind phase_closure across a surface-rupturing fault without stepFuncDate"
@@ -667,6 +1012,12 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
         label: "EarthScope 2026 MintPy NISAR Notebook",
         url: "https://github.com/isceplus/2026-earthscope_isceplus_course/blob/main/4.4_Intro_to_MintPy/smallbaselineApp_nisar.ipynb"
       }
+    ],
+    additionalCitations: [
+      {
+        label: "Staniewicz et al. (2024) Dolphin JOSS",
+        url: "https://doi.org/10.21105/joss.06997"
+      }
     ]
   }
 ];
@@ -680,6 +1031,7 @@ function cloneFallbackPresets(): InsarEmpiricalPresetSpec[] {
     typicalRegions: [...preset.typicalRegions],
     mintpy: { ...preset.mintpy },
     hyp3: { ...preset.hyp3 },
+    dinsarPreset: preset.dinsarPreset ? { ...preset.dinsarPreset } : null,
     cBandAdaptation: {
       ...preset.cBandAdaptation,
       sensorExamples: [...preset.cBandAdaptation.sensorExamples],
@@ -688,9 +1040,56 @@ function cloneFallbackPresets(): InsarEmpiricalPresetSpec[] {
       ...preset.lBandAdaptation,
       sensorExamples: [...preset.lBandAdaptation.sensorExamples],
     },
+    validityBoundaries: preset.validityBoundaries.map((vb) => ({ ...vb })),
+    failureWarnings: preset.failureWarnings.map((fw) => ({ ...fw })),
     forbiddenConfigs: [...preset.forbiddenConfigs],
     citations: preset.citations.map((c) => ({ ...c })),
+    additionalCitations: preset.additionalCitations
+      ? preset.additionalCitations.map((c) => ({ ...c }))
+      : undefined,
   }));
+}
+
+export function getBandAdaptation(
+  preset: InsarEmpiricalPresetSpec,
+  band: InsarRadarBand,
+): InsarPresetBandAdaptation {
+  return band === 'l_band' ? preset.lBandAdaptation : preset.cBandAdaptation;
+}
+
+export function getAllPresetCitations(
+  preset: InsarEmpiricalPresetSpec,
+): InsarPresetCitation[] {
+  const seen = new Set<string>();
+  const merged: InsarPresetCitation[] = [];
+  for (const c of [...preset.citations, ...(preset.additionalCitations ?? [])]) {
+    if (!seen.has(c.url)) {
+      seen.add(c.url);
+      merged.push(c);
+    }
+  }
+  return merged;
+}
+
+export function getEffectivePresetMintPyForBand(
+  preset: InsarEmpiricalPresetSpec,
+  band: InsarRadarBand,
+): InsarPresetMintPyParams {
+  const adaptation = getBandAdaptation(preset, band);
+  return {
+    ...preset.mintpy,
+    networkTempBaseMax: adaptation.networkTempBaseMaxDays,
+    networkPerpBaseMax: adaptation.networkPerpBaseMaxM,
+    unwrapConnCompMinArea:
+      band === 'l_band'
+        ? adaptation.unwrapConnCompMinArea80m
+        : preset.mintpy.unwrapConnCompMinArea,
+    unwrapErrorRamp: adaptation.unwrapErrorRamp,
+    inversionMaskDataset:
+      band === 'l_band' ? 'avgSpatialCoh' : preset.mintpy.inversionMaskDataset,
+    minTempCoh: adaptation.minTempCoh,
+    ionosphericDelayMethod: adaptation.ionosphericDelayMethod,
+  };
 }
 
 export async function listInsarStudyAreaPresets(
@@ -948,4 +1347,644 @@ export function evaluateInsarPresetRedlines(
     out.push({ code: 'coseismic_missing_step_date', severity: 'info', field: 'topographicResidualStepFuncDate' });
   }
   return out;
+}
+
+export type InsarPresetDiffSeverity = 'info' | 'guardrail';
+
+export type InsarPresetDiffParameterKey =
+  | 'networkMinCoherence'
+  | 'networkTempBaseMax'
+  | 'networkPerpBaseMax'
+  | 'networkConnNumMax'
+  | 'referenceMinCoherence'
+  | 'unwrapErrorMethod'
+  | 'unwrapConnCompMinArea'
+  | 'unwrapErrorBridgePtsRadius'
+  | 'unwrapErrorRamp'
+  | 'inversionWeightFunc'
+  | 'inversionMaskDataset'
+  | 'inversionMaskThreshold'
+  | 'minTempCoh'
+  | 'shadowMask'
+  | 'solidEarthTides'
+  | 'ionosphericDelayMethod'
+  | 'tropoMethod'
+  | 'deramp'
+  | 'topographicResidual'
+  | 'topographicResidualPolyOrder'
+  | 'residualRmsCutoff'
+  | 'timeFuncPolynomial'
+  | 'timeFuncPeriodic'
+  | 'stepFuncDate'
+  | 'hyp3Looks'
+  | 'hyp3PhaseFilter';
+
+export type InsarDiffRationaleKey =
+  | 'defaultMatch'
+  | 'alignToPreset'
+  | 'bandTempBase'
+  | 'bandPerpBase'
+  | 'bandConnCompArea'
+  | 'bandIonoSplitSpectrum'
+  | 'bandMinTempCoh'
+  | 'coseismicDerampGuard'
+  | 'volcanoDerampGuard'
+  | 'permafrostDerampGuard'
+  | 'tropoHeightCorrGuard'
+  | 'volcanoTropoWeatherRequired'
+  | 'alpineShadowMaskRequired'
+  | 'miningPhaseClosureGuard'
+  | 'miningAliasingGuard'
+  | 'coseismicStepDateRequired'
+  | 'permafrostWinterBridgeInfo'
+  | 'nisarAvgSpatialCohInfo';
+
+export interface InsarPresetCurrentConfig extends Partial<InsarPresetMintPyParams> {
+  stepFuncDate?: string | null;
+  hyp3Looks?: string | null;
+  hyp3PhaseFilter?: number | null;
+  nisarApplyIonosphere?: boolean;
+}
+
+export interface InsarPresetDiffRow {
+  parameter: InsarPresetDiffParameterKey;
+  currentValue: string;
+  presetValue: string;
+  changed: boolean;
+  severity: InsarPresetDiffSeverity;
+  rationale: string;
+  rationaleKey: InsarDiffRationaleKey;
+  rationaleValues?: Record<string, string | number>;
+  rawCurrent: unknown;
+  rawPreset: unknown;
+}
+
+export interface InsarPresetDiffResult {
+  presetId: InsarStudyAreaPresetId;
+  band: InsarRadarBand;
+  rows: InsarPresetDiffRow[];
+  changedCount: number;
+  guardrailCount: number;
+  hasGuardrailChanges: boolean;
+}
+
+function formatDiffScalar(
+  value: unknown,
+  nullLabel: 'unrestricted' | 'auto' | 'none' = 'none',
+  unitSuffix = '',
+): string {
+  if (value === null || value === undefined || value === '') {
+    return nullLabel;
+  }
+  if (typeof value === 'boolean') {
+    return value ? 'yes' : 'no';
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return '—';
+    const clean = Number.isInteger(value) ? String(value) : String(Number(value.toFixed(4)));
+    return unitSuffix ? `${clean} ${unitSuffix}` : clean;
+  }
+  return unitSuffix ? `${String(value)} ${unitSuffix}` : String(value);
+}
+
+/**
+ * Computes a deterministic pre-apply parameter diff between the user's current
+ * configuration and a scenario preset adapted for the selected radar band.
+ * Explicitly flags physical redlines (`severity: 'guardrail'`).
+ */
+export function computePresetParameterDiff(
+  currentConfig: InsarPresetCurrentConfig,
+  preset: InsarEmpiricalPresetSpec,
+  band: InsarRadarBand = 'c_band',
+): InsarPresetDiffResult {
+  const adaptation = getBandAdaptation(preset, band);
+  const target = getEffectivePresetMintPyForBand(preset, band);
+  const isLBand = band === 'l_band';
+  const rows: InsarPresetDiffRow[] = [];
+
+  const pushRow = (spec: {
+    parameter: InsarPresetDiffParameterKey;
+    rawCurrent: unknown;
+    rawPreset: unknown;
+    currentValue: string;
+    presetValue: string;
+    changed: boolean;
+    severity?: InsarPresetDiffSeverity;
+    rationale: string;
+    rationaleKey: InsarDiffRationaleKey;
+    rationaleValues?: Record<string, string | number>;
+  }) => {
+    rows.push({
+      parameter: spec.parameter,
+      rawCurrent: spec.rawCurrent,
+      rawPreset: spec.rawPreset,
+      currentValue: spec.currentValue,
+      presetValue: spec.presetValue,
+      changed: spec.changed,
+      severity: spec.severity ?? 'info',
+      rationale: spec.rationale,
+      rationaleKey: spec.rationaleKey,
+      rationaleValues: spec.rationaleValues,
+    });
+  };
+
+  const numEqual = (a: unknown, b: unknown): boolean => {
+    if (a === null || a === undefined) return b === null || b === undefined;
+    if (b === null || b === undefined) return false;
+    return typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Math.abs(a - b) < 1e-9;
+  };
+
+  const strEqual = (a: unknown, b: unknown): boolean =>
+    String(a ?? '').trim().toLowerCase() === String(b ?? '').trim().toLowerCase();
+
+  // 1. networkMinCoherence
+  if (currentConfig.networkMinCoherence !== undefined) {
+    const changed = !numEqual(currentConfig.networkMinCoherence, target.networkMinCoherence);
+    pushRow({
+      parameter: 'networkMinCoherence',
+      rawCurrent: currentConfig.networkMinCoherence,
+      rawPreset: target.networkMinCoherence,
+      currentValue: formatDiffScalar(currentConfig.networkMinCoherence),
+      presetValue: formatDiffScalar(target.networkMinCoherence),
+      changed,
+      rationale: changed ? 'Align with recommended network coherence threshold.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 2. networkTempBaseMax (band-adapted; mining lambda/4 guardrail)
+  {
+    const cur = currentConfig.networkTempBaseMax;
+    const pre = target.networkTempBaseMax;
+    const changed = cur !== undefined && !numEqual(cur, pre);
+    const isMining = preset.id === 'mining_large_gradient_collapse';
+    const isPermafrost = preset.id === 'permafrost_seasonal_freeze_thaw';
+    const miningLimitExceeded =
+      isMining &&
+      typeof cur === 'number' &&
+      Number.isFinite(cur) &&
+      pre !== null &&
+      cur > pre;
+    const permafrostCapped = isPermafrost && cur !== undefined && cur !== null;
+    if (cur !== undefined || isMining || isPermafrost) {
+      let severity: InsarPresetDiffSeverity = 'info';
+      let rationaleKey: InsarDiffRationaleKey = changed ? 'bandTempBase' : 'defaultMatch';
+      let rationale = changed
+        ? `Adapted for ${adaptation.band} max temporal baseline.`
+        : 'Matches recommended baseline.';
+      let rationaleValues: Record<string, string | number> | undefined =
+        changed && pre !== null ? { days: pre } : undefined;
+      if (isMining) {
+        severity = miningLimitExceeded || changed ? 'guardrail' : 'info';
+        rationaleKey = 'miningAliasingGuard';
+        rationale = `Watch λ/4 aliasing ceiling (${adaptation.maxPhaseGradientCmPerPx} cm/px); escalate to POT when exceeded.`;
+        rationaleValues = { limit: adaptation.maxPhaseGradientCmPerPx };
+      } else if (permafrostCapped) {
+        severity = 'guardrail';
+        rationaleKey = 'permafrostWinterBridgeInfo';
+        rationale = 'Leave temporal baseline unrestricted so winter pairs bridge summer thaw decorrelation.';
+        rationaleValues = undefined;
+      } else if (isPermafrost && pre === null) {
+        rationaleKey = 'permafrostWinterBridgeInfo';
+        rationale = 'Leave temporal baseline unrestricted so winter pairs bridge summer thaw decorrelation.';
+        rationaleValues = undefined;
+      }
+      pushRow({
+        parameter: 'networkTempBaseMax',
+        rawCurrent: cur ?? null,
+        rawPreset: pre,
+        currentValue: cur === undefined ? '—' : formatDiffScalar(cur, 'unrestricted', 'd'),
+        presetValue: formatDiffScalar(pre, 'unrestricted', 'd'),
+        changed,
+        severity,
+        rationale,
+        rationaleKey,
+        rationaleValues,
+      });
+    }
+  }
+
+  // 3. networkPerpBaseMax (band-adapted)
+  if (currentConfig.networkPerpBaseMax !== undefined) {
+    const changed = !numEqual(currentConfig.networkPerpBaseMax, target.networkPerpBaseMax);
+    pushRow({
+      parameter: 'networkPerpBaseMax',
+      rawCurrent: currentConfig.networkPerpBaseMax,
+      rawPreset: target.networkPerpBaseMax,
+      currentValue: formatDiffScalar(currentConfig.networkPerpBaseMax, 'unrestricted', 'm'),
+      presetValue: formatDiffScalar(target.networkPerpBaseMax, 'unrestricted', 'm'),
+      changed,
+      rationale: changed
+        ? `Adapted for ${adaptation.band} max perpendicular baseline.`
+        : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'bandPerpBase' : 'defaultMatch',
+      rationaleValues: changed ? { meters: target.networkPerpBaseMax } : undefined,
+    });
+  }
+
+  // 4. networkConnNumMax
+  if (currentConfig.networkConnNumMax !== undefined) {
+    const changed = !numEqual(currentConfig.networkConnNumMax, target.networkConnNumMax);
+    pushRow({
+      parameter: 'networkConnNumMax',
+      rawCurrent: currentConfig.networkConnNumMax,
+      rawPreset: target.networkConnNumMax,
+      currentValue: formatDiffScalar(currentConfig.networkConnNumMax, 'auto'),
+      presetValue: formatDiffScalar(target.networkConnNumMax, 'auto'),
+      changed,
+      rationale: changed ? 'Align with recommended network connectivity.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 5. unwrapErrorMethod (mining phase_closure guardrail)
+  if (currentConfig.unwrapErrorMethod !== undefined) {
+    const normCur = normalizeUnwrapMethodAlias(currentConfig.unwrapErrorMethod);
+    const normPre = normalizeUnwrapMethodAlias(target.unwrapErrorMethod);
+    const changed = normCur !== normPre;
+    const isMiningClosure =
+      preset.id === 'mining_large_gradient_collapse' && normCur.includes('phase_closure');
+    pushRow({
+      parameter: 'unwrapErrorMethod',
+      rawCurrent: currentConfig.unwrapErrorMethod,
+      rawPreset: target.unwrapErrorMethod,
+      currentValue: formatDiffScalar(currentConfig.unwrapErrorMethod, 'none'),
+      presetValue: formatDiffScalar(target.unwrapErrorMethod, 'none'),
+      changed,
+      severity: isMiningClosure ? 'guardrail' : 'info',
+      rationale: isMiningClosure
+        ? 'Avoid blind phase_closure on low-redundancy mining chains; prefer bridging.'
+        : changed
+          ? 'Align with recommended unwrapping error correction.'
+          : 'Matches recommended baseline.',
+      rationaleKey: isMiningClosure
+        ? 'miningPhaseClosureGuard'
+        : changed
+          ? 'alignToPreset'
+          : 'defaultMatch',
+    });
+  }
+
+  // 6. unwrapConnCompMinArea (band-adapted 40m vs 80m GUNW)
+  if (currentConfig.unwrapConnCompMinArea !== undefined) {
+    const changed = !numEqual(currentConfig.unwrapConnCompMinArea, target.unwrapConnCompMinArea);
+    pushRow({
+      parameter: 'unwrapConnCompMinArea',
+      rawCurrent: currentConfig.unwrapConnCompMinArea,
+      rawPreset: target.unwrapConnCompMinArea,
+      currentValue: formatDiffScalar(currentConfig.unwrapConnCompMinArea, 'none', 'px'),
+      presetValue: formatDiffScalar(target.unwrapConnCompMinArea, 'none', 'px'),
+      changed,
+      rationale: changed
+        ? `Scaled for pixel spacing and ${adaptation.band} (${target.unwrapConnCompMinArea} px).`
+        : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'bandConnCompArea' : 'defaultMatch',
+      rationaleValues: changed ? { area: target.unwrapConnCompMinArea } : undefined,
+    });
+  }
+
+  // 7. unwrapErrorBridgePtsRadius
+  if (currentConfig.unwrapErrorBridgePtsRadius !== undefined) {
+    const changed = !numEqual(currentConfig.unwrapErrorBridgePtsRadius, target.unwrapErrorBridgePtsRadius);
+    pushRow({
+      parameter: 'unwrapErrorBridgePtsRadius',
+      rawCurrent: currentConfig.unwrapErrorBridgePtsRadius,
+      rawPreset: target.unwrapErrorBridgePtsRadius,
+      currentValue: formatDiffScalar(currentConfig.unwrapErrorBridgePtsRadius, 'none', 'px'),
+      presetValue: formatDiffScalar(target.unwrapErrorBridgePtsRadius, 'none', 'px'),
+      changed,
+      rationale: changed ? 'Align with recommended bridge radius.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 8. unwrapErrorRamp (band-adapted)
+  if (currentConfig.unwrapErrorRamp !== undefined) {
+    const changed = !strEqual(currentConfig.unwrapErrorRamp, target.unwrapErrorRamp);
+    pushRow({
+      parameter: 'unwrapErrorRamp',
+      rawCurrent: currentConfig.unwrapErrorRamp,
+      rawPreset: target.unwrapErrorRamp,
+      currentValue: formatDiffScalar(currentConfig.unwrapErrorRamp, 'none'),
+      presetValue: formatDiffScalar(target.unwrapErrorRamp, 'none'),
+      changed,
+      rationale: changed ? 'Align unwrap error ramp with selected band.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 9. inversionWeightFunc
+  if (currentConfig.inversionWeightFunc !== undefined) {
+    const changed = !strEqual(currentConfig.inversionWeightFunc, target.inversionWeightFunc);
+    pushRow({
+      parameter: 'inversionWeightFunc',
+      rawCurrent: currentConfig.inversionWeightFunc,
+      rawPreset: target.inversionWeightFunc,
+      currentValue: formatDiffScalar(currentConfig.inversionWeightFunc, 'none'),
+      presetValue: formatDiffScalar(target.inversionWeightFunc, 'none'),
+      changed,
+      rationale: changed ? 'Align with recommended inversion weighting.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 10. inversionMaskDataset (band-adapted avgSpatialCoh for L-band)
+  if (currentConfig.inversionMaskDataset !== undefined) {
+    const changed = currentConfig.inversionMaskDataset !== target.inversionMaskDataset;
+    const isNisarHint = isLBand && changed;
+    pushRow({
+      parameter: 'inversionMaskDataset',
+      rawCurrent: currentConfig.inversionMaskDataset,
+      rawPreset: target.inversionMaskDataset,
+      currentValue: formatDiffScalar(currentConfig.inversionMaskDataset, 'none'),
+      presetValue: formatDiffScalar(target.inversionMaskDataset, 'none'),
+      changed,
+      rationale: isNisarHint
+        ? 'Use avgSpatialCoh instead of temporalCoherence on zero-redundancy L-band stacks.'
+        : changed
+          ? 'Align with recommended mask dataset.'
+          : 'Matches recommended baseline.',
+      rationaleKey: isNisarHint ? 'nisarAvgSpatialCohInfo' : changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 11. inversionMaskThreshold
+  if (currentConfig.inversionMaskThreshold !== undefined) {
+    const changed = !numEqual(currentConfig.inversionMaskThreshold, target.inversionMaskThreshold);
+    pushRow({
+      parameter: 'inversionMaskThreshold',
+      rawCurrent: currentConfig.inversionMaskThreshold,
+      rawPreset: target.inversionMaskThreshold,
+      currentValue: formatDiffScalar(currentConfig.inversionMaskThreshold),
+      presetValue: formatDiffScalar(target.inversionMaskThreshold),
+      changed,
+      rationale: changed ? 'Align with recommended mask threshold.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 12. minTempCoh (band-adapted)
+  if (currentConfig.minTempCoh !== undefined) {
+    const changed = !numEqual(currentConfig.minTempCoh, target.minTempCoh);
+    pushRow({
+      parameter: 'minTempCoh',
+      rawCurrent: currentConfig.minTempCoh,
+      rawPreset: target.minTempCoh,
+      currentValue: formatDiffScalar(currentConfig.minTempCoh),
+      presetValue: formatDiffScalar(target.minTempCoh),
+      changed,
+      rationale: changed
+        ? `Adjusted for coherence behavior at ${adaptation.band}.`
+        : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'bandMinTempCoh' : 'defaultMatch',
+    });
+  }
+
+  // 13. shadowMask (alpine mandatory guardrail)
+  if (currentConfig.shadowMask !== undefined || preset.id === 'alpine_vegetated_landslide') {
+    const cur = currentConfig.shadowMask;
+    const changed = cur !== undefined && cur !== target.shadowMask;
+    const isAlpineGuard =
+      preset.id === 'alpine_vegetated_landslide' && cur === false;
+    pushRow({
+      parameter: 'shadowMask',
+      rawCurrent: cur ?? null,
+      rawPreset: target.shadowMask,
+      currentValue: cur === undefined ? '—' : formatDiffScalar(cur),
+      presetValue: formatDiffScalar(target.shadowMask),
+      changed,
+      severity: isAlpineGuard ? 'guardrail' : 'info',
+      rationale: isAlpineGuard
+        ? 'Enable layover/shadow masking on steep canyons to reject geometric artifacts.'
+        : changed
+          ? 'Align with recommended layover/shadow mask setting.'
+          : 'Matches recommended baseline.',
+      rationaleKey: isAlpineGuard ? 'alpineShadowMaskRequired' : changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 14. solidEarthTides
+  if (currentConfig.solidEarthTides !== undefined) {
+    const changed = currentConfig.solidEarthTides !== target.solidEarthTides;
+    pushRow({
+      parameter: 'solidEarthTides',
+      rawCurrent: currentConfig.solidEarthTides,
+      rawPreset: target.solidEarthTides,
+      currentValue: formatDiffScalar(currentConfig.solidEarthTides),
+      presetValue: formatDiffScalar(target.solidEarthTides),
+      changed,
+      rationale: changed ? 'Align with recommended solid Earth tides setting.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 15. ionosphericDelayMethod (L-band split_spectrum guardrail)
+  {
+    const curMethod =
+      currentConfig.ionosphericDelayMethod !== undefined
+        ? currentConfig.ionosphericDelayMethod
+        : currentConfig.nisarApplyIonosphere !== undefined
+          ? currentConfig.nisarApplyIonosphere
+            ? 'split_spectrum'
+            : 'no'
+          : undefined;
+    if (curMethod !== undefined || isLBand) {
+      const changed = curMethod !== undefined && !strEqual(curMethod, target.ionosphericDelayMethod);
+      const isIonoGuard =
+        isLBand &&
+        target.ionosphericDelayMethod === 'split_spectrum' &&
+        (curMethod === undefined || strEqual(curMethod, 'no'));
+      pushRow({
+        parameter: 'ionosphericDelayMethod',
+        rawCurrent: curMethod ?? null,
+        rawPreset: target.ionosphericDelayMethod,
+        currentValue: curMethod === undefined ? '—' : formatDiffScalar(curMethod, 'none'),
+        presetValue: formatDiffScalar(target.ionosphericDelayMethod, 'none'),
+        changed: curMethod !== undefined ? changed : isIonoGuard,
+        severity: isIonoGuard ? 'guardrail' : 'info',
+        rationale: isIonoGuard
+          ? 'L-band ionospheric delay is ~18.5x stronger; enable split_spectrum.'
+          : changed
+            ? 'Align ionospheric delay method with selected band.'
+            : 'Matches recommended baseline.',
+        rationaleKey: isIonoGuard
+          ? 'bandIonoSplitSpectrum'
+          : changed
+            ? 'alignToPreset'
+            : 'defaultMatch',
+      });
+    }
+  }
+
+  // 16. tropoMethod (urban/volcanic height_correlation prohibition guardrail)
+  if (currentConfig.tropoMethod !== undefined) {
+    const cur = currentConfig.tropoMethod;
+    const changed = !strEqual(cur, target.tropoMethod);
+    const curLower = cur.trim().toLowerCase();
+    const isHeightCorrForbidden =
+      (preset.id === 'urban_subsidence' || preset.id === 'volcanic_deformation') &&
+      curLower === 'height_correlation';
+    const isVolcanoTropoOff =
+      preset.id === 'volcanic_deformation' && curLower === 'no';
+    let severity: InsarPresetDiffSeverity = 'info';
+    let rationaleKey: InsarDiffRationaleKey = changed ? 'alignToPreset' : 'defaultMatch';
+    let rationale = changed ? 'Align with recommended tropospheric delay model.' : 'Matches recommended baseline.';
+    if (isHeightCorrForbidden) {
+      severity = 'guardrail';
+      rationaleKey = 'tropoHeightCorrGuard';
+      rationale = 'Forbid height_correlation on flat basins or volcanoes to avoid absorbing deformation.';
+    } else if (isVolcanoTropoOff) {
+      severity = 'guardrail';
+      rationaleKey = 'volcanoTropoWeatherRequired';
+      rationale = 'Weather-model troposphere correction (PyAPS/GACOS/OPERA) is required on volcanoes.';
+    }
+    pushRow({
+      parameter: 'tropoMethod',
+      rawCurrent: cur,
+      rawPreset: target.tropoMethod,
+      currentValue: formatDiffScalar(cur, 'none'),
+      presetValue: formatDiffScalar(target.tropoMethod, 'none'),
+      changed,
+      severity,
+      rationale,
+      rationaleKey,
+    });
+  }
+
+  // 17. deramp (coseismic / volcano / permafrost guardrails)
+  if (currentConfig.deramp !== undefined) {
+    const cur = currentConfig.deramp;
+    const changed = !strEqual(cur, target.deramp);
+    const curNonNo = cur.trim().toLowerCase() !== 'no';
+    let severity: InsarPresetDiffSeverity = 'info';
+    let rationaleKey: InsarDiffRationaleKey = changed ? 'alignToPreset' : 'defaultMatch';
+    let rationale = changed ? 'Align with recommended orbital deramp setting.' : 'Matches recommended baseline.';
+    if (preset.id === 'earthquake_co_postseismic' && curNonNo) {
+      severity = 'guardrail';
+      rationaleKey = 'coseismicDerampGuard';
+      rationale = 'Forbid deramp on coseismic/postseismic stacks to preserve far-field elastic signal.';
+    } else if (preset.id === 'volcanic_deformation' && curNonNo) {
+      severity = 'guardrail';
+      rationaleKey = 'volcanoDerampGuard';
+      rationale = 'Avoid deramp on volcanoes so long-wavelength magma-chamber signals remain intact.';
+    } else if (preset.id === 'permafrost_seasonal_freeze_thaw' && curNonNo) {
+      severity = 'guardrail';
+      rationaleKey = 'permafrostDerampGuard';
+      rationale = 'Disable deramp on permafrost basins to retain regional thaw subsidence gradients.';
+    }
+    pushRow({
+      parameter: 'deramp',
+      rawCurrent: cur,
+      rawPreset: target.deramp,
+      currentValue: formatDiffScalar(cur, 'none'),
+      presetValue: formatDiffScalar(target.deramp, 'none'),
+      changed,
+      severity,
+      rationale,
+      rationaleKey,
+    });
+  }
+
+  // 18. topographicResidual
+  if (currentConfig.topographicResidual !== undefined) {
+    const changed = currentConfig.topographicResidual !== target.topographicResidual;
+    pushRow({
+      parameter: 'topographicResidual',
+      rawCurrent: currentConfig.topographicResidual,
+      rawPreset: target.topographicResidual,
+      currentValue: formatDiffScalar(currentConfig.topographicResidual),
+      presetValue: formatDiffScalar(target.topographicResidual),
+      changed,
+      rationale: changed ? 'Align with recommended DEM error correction setting.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 19. timeFuncPolynomial
+  if (currentConfig.timeFuncPolynomial !== undefined) {
+    const changed = !numEqual(currentConfig.timeFuncPolynomial, target.timeFuncPolynomial);
+    pushRow({
+      parameter: 'timeFuncPolynomial',
+      rawCurrent: currentConfig.timeFuncPolynomial,
+      rawPreset: target.timeFuncPolynomial,
+      currentValue: formatDiffScalar(currentConfig.timeFuncPolynomial),
+      presetValue: formatDiffScalar(target.timeFuncPolynomial),
+      changed,
+      rationale: changed ? 'Align with recommended time-function polynomial order.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 20. timeFuncPeriodic
+  if (currentConfig.timeFuncPeriodic !== undefined) {
+    const changed = !strEqual(currentConfig.timeFuncPeriodic ?? 'no', target.timeFuncPeriodic ?? 'no');
+    pushRow({
+      parameter: 'timeFuncPeriodic',
+      rawCurrent: currentConfig.timeFuncPeriodic,
+      rawPreset: target.timeFuncPeriodic,
+      currentValue: formatDiffScalar(currentConfig.timeFuncPeriodic, 'none'),
+      presetValue: formatDiffScalar(target.timeFuncPeriodic, 'none'),
+      changed,
+      rationale: changed ? 'Align with recommended periodic term.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  // 21. stepFuncDate prompt (for coseismic/volcanic)
+  if (
+    preset.mintpy.promptStepFuncDate &&
+    (currentConfig.topographicResidual ?? target.topographicResidual) &&
+    !(currentConfig.stepFuncDate ?? '').trim()
+  ) {
+    pushRow({
+      parameter: 'stepFuncDate',
+      rawCurrent: currentConfig.stepFuncDate ?? '',
+      rawPreset: 'YYYYMMDD',
+      currentValue: '—',
+      presetValue: 'YYYYMMDD',
+      changed: true,
+      severity: 'guardrail',
+      rationale: 'Set the mainshock date (YYYYMMDD) so step offset does not bias DEM residual fit.',
+      rationaleKey: 'coseismicStepDateRequired',
+    });
+  }
+
+  // 22. Optional HyP3 parameters
+  if (currentConfig.hyp3Looks !== undefined && currentConfig.hyp3Looks !== null) {
+    const changed = !strEqual(currentConfig.hyp3Looks, preset.hyp3.looks);
+    pushRow({
+      parameter: 'hyp3Looks',
+      rawCurrent: currentConfig.hyp3Looks,
+      rawPreset: preset.hyp3.looks,
+      currentValue: formatDiffScalar(currentConfig.hyp3Looks, 'auto'),
+      presetValue: formatDiffScalar(preset.hyp3.looks, 'auto'),
+      changed,
+      rationale: changed ? 'Align with recommended multilook factor.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+  if (currentConfig.hyp3PhaseFilter !== undefined && currentConfig.hyp3PhaseFilter !== null) {
+    const changed = !numEqual(currentConfig.hyp3PhaseFilter, preset.hyp3.phaseFilterParameter);
+    pushRow({
+      parameter: 'hyp3PhaseFilter',
+      rawCurrent: currentConfig.hyp3PhaseFilter,
+      rawPreset: preset.hyp3.phaseFilterParameter,
+      currentValue: formatDiffScalar(currentConfig.hyp3PhaseFilter),
+      presetValue: formatDiffScalar(preset.hyp3.phaseFilterParameter),
+      changed,
+      rationale: changed ? 'Align with recommended Goldstein phase filter parameter.' : 'Matches recommended baseline.',
+      rationaleKey: changed ? 'alignToPreset' : 'defaultMatch',
+    });
+  }
+
+  const changedCount = rows.filter((r) => r.changed).length;
+  const guardrailCount = rows.filter((r) => r.severity === 'guardrail').length;
+  return {
+    presetId: preset.id,
+    band,
+    rows,
+    changedCount,
+    guardrailCount,
+    hasGuardrailChanges: guardrailCount > 0,
+  };
 }

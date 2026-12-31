@@ -8,15 +8,21 @@ import {
   C_BAND_MAX_GRADIENT_CM_PER_PX,
   INSAR_STUDY_AREA_PRESETS_FALLBACK,
   L_BAND_MAX_GRADIENT_CM_PER_PX,
+  computePresetParameterDiff,
   evaluateInsarPresetRedlines,
   evaluatePresetDrift,
   formatPresetOverrideLabel,
+  getAllPresetCitations,
+  getBandAdaptation,
+  getEffectivePresetMintPyForBand,
   getInsarStudyAreaPresetById,
   isValidStepFuncDateInput,
   listInsarStudyAreaPresets,
   normalizeStepFuncDateForMintpy,
+  type InsarRadarBand,
   type InsarStudyAreaPresetId,
 } from './insarEmpiricalPresets.ts';
+import { MESSAGES } from '../i18n/locales.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -318,5 +324,143 @@ test('evaluatePresetDrift aligns inversionMaskDataset baseline to avgSpatialCoh 
     );
     assert.equal(modifiedNisar.hasOverrides, true);
     assert.deepEqual(modifiedNisar.overriddenKeys, ['inversionMaskDataset']);
+  }
+});
+
+test('all 6 presets include Slice 1 metadata (labelJa, workflowMode, validityBoundaries, failureWarnings, citations)', () => {
+  for (const preset of INSAR_STUDY_AREA_PRESETS_FALLBACK) {
+    assert.ok(preset.labelJa.trim().length > 0, `${preset.id} missing labelJa`);
+    assert.ok(
+      preset.workflowMode === 'mintpy_sbas' ||
+        preset.workflowMode === 'dinsar_single_pair_or_mintpy_postseismic',
+      `${preset.id} unexpected workflowMode ${preset.workflowMode}`,
+    );
+    assert.ok(preset.validityBoundaries.length >= 2, `${preset.id} needs validityBoundaries`);
+    assert.ok(preset.failureWarnings.length >= 2, `${preset.id} needs failureWarnings`);
+    const allCitations = getAllPresetCitations(preset);
+    assert.ok(allCitations.length >= preset.citations.length);
+    assert.equal(new Set(allCitations.map((c) => c.url)).size, allCitations.length);
+  }
+  const quake = getInsarStudyAreaPresetById('earthquake_co_postseismic')!;
+  assert.equal(quake.workflowMode, 'dinsar_single_pair_or_mintpy_postseismic');
+  assert.ok(quake.dinsarPreset !== null);
+  const mining = getInsarStudyAreaPresetById('mining_large_gradient_collapse')!;
+  assert.ok(mining.dinsarPreset !== null);
+});
+
+test('computePresetParameterDiff produces deterministic diffs across all 6 scenarios x C/L-band', () => {
+  const bands: InsarRadarBand[] = ['c_band', 'l_band'];
+  for (const preset of INSAR_STUDY_AREA_PRESETS_FALLBACK) {
+    for (const band of bands) {
+      const target = getEffectivePresetMintPyForBand(preset, band);
+      const adaptation = getBandAdaptation(preset, band);
+      assert.equal(target.networkTempBaseMax, adaptation.networkTempBaseMaxDays);
+      assert.equal(target.networkPerpBaseMax, adaptation.networkPerpBaseMaxM);
+      assert.equal(target.ionosphericDelayMethod, adaptation.ionosphericDelayMethod);
+      assert.equal(target.minTempCoh, adaptation.minTempCoh);
+
+      const cleanDiff = computePresetParameterDiff(
+        {
+          ...target,
+          stepFuncDate: preset.mintpy.promptStepFuncDate ? '20250107' : '',
+          hyp3Looks: preset.hyp3.looks,
+          hyp3PhaseFilter: preset.hyp3.phaseFilterParameter,
+        },
+        preset,
+        band,
+      );
+      assert.equal(cleanDiff.presetId, preset.id);
+      assert.equal(cleanDiff.band, band);
+      assert.equal(
+        cleanDiff.changedCount,
+        0,
+        `expected 0 changes for aligned ${preset.id}/${band}, got ${JSON.stringify(cleanDiff.rows.filter((r) => r.changed))}`,
+      );
+    }
+  }
+});
+
+test('computePresetParameterDiff highlights physical redline guardrails accurately', () => {
+  // 1. Volcanic height_correlation prohibition + deramp warning
+  const volcano = getInsarStudyAreaPresetById('volcanic_deformation')!;
+  const volcanoDiff = computePresetParameterDiff(
+    { tropoMethod: 'height_correlation', deramp: 'quadratic', topographicResidual: true, stepFuncDate: '' },
+    volcano,
+    'c_band',
+  );
+  const vTropo = volcanoDiff.rows.find((r) => r.parameter === 'tropoMethod');
+  assert.ok(vTropo && vTropo.changed && vTropo.severity === 'guardrail' && vTropo.rationaleKey === 'tropoHeightCorrGuard');
+  const vDeramp = volcanoDiff.rows.find((r) => r.parameter === 'deramp');
+  assert.ok(vDeramp && vDeramp.severity === 'guardrail' && vDeramp.rationaleKey === 'volcanoDerampGuard');
+  assert.ok(volcanoDiff.rows.some((r) => r.parameter === 'stepFuncDate' && r.severity === 'guardrail'));
+
+  // 2. Urban height_correlation prohibition
+  const urban = getInsarStudyAreaPresetById('urban_subsidence')!;
+  const urbanDiff = computePresetParameterDiff({ tropoMethod: 'height_correlation' }, urban, 'c_band');
+  assert.ok(urbanDiff.rows.some((r) => r.parameter === 'tropoMethod' && r.severity === 'guardrail' && r.rationaleKey === 'tropoHeightCorrGuard'));
+
+  // 3. Coseismic deramp=linear prohibition + L-band split_spectrum ionosphere guardrail
+  const quake = getInsarStudyAreaPresetById('earthquake_co_postseismic')!;
+  const quakeDiff = computePresetParameterDiff(
+    { deramp: 'linear', ionosphericDelayMethod: 'no', topographicResidual: true, stepFuncDate: '' },
+    quake,
+    'l_band',
+  );
+  assert.ok(quakeDiff.rows.some((r) => r.parameter === 'deramp' && r.severity === 'guardrail' && r.rationaleKey === 'coseismicDerampGuard'));
+  assert.ok(quakeDiff.rows.some((r) => r.parameter === 'ionosphericDelayMethod' && r.severity === 'guardrail' && r.rationaleKey === 'bandIonoSplitSpectrum'));
+  assert.ok(quakeDiff.hasGuardrailChanges);
+
+  // 4. Mining lambda/4 gradient aliasing warning + phase_closure low-redundancy guardrail
+  const mining = getInsarStudyAreaPresetById('mining_large_gradient_collapse')!;
+  const miningCDiff = computePresetParameterDiff(
+    { networkTempBaseMax: 48, unwrapErrorMethod: 'bridging+phase_closure' },
+    mining,
+    'c_band',
+  );
+  const mTempC = miningCDiff.rows.find((r) => r.parameter === 'networkTempBaseMax');
+  assert.ok(mTempC && mTempC.changed && mTempC.severity === 'guardrail' && mTempC.rationaleValues?.limit === 1.38);
+  assert.ok(miningCDiff.rows.some((r) => r.parameter === 'unwrapErrorMethod' && r.severity === 'guardrail' && r.rationaleKey === 'miningPhaseClosureGuard'));
+  const miningLDiff = computePresetParameterDiff({ networkTempBaseMax: 60 }, mining, 'l_band');
+  const mTempL = miningLDiff.rows.find((r) => r.parameter === 'networkTempBaseMax');
+  assert.ok(mTempL && mTempL.rationaleValues?.limit === 5.96);
+
+  // 5. Alpine shadowMask=false guardrail
+  const alpine = getInsarStudyAreaPresetById('alpine_vegetated_landslide')!;
+  const alpineDiff = computePresetParameterDiff({ shadowMask: false }, alpine, 'c_band');
+  assert.ok(alpineDiff.rows.some((r) => r.parameter === 'shadowMask' && r.severity === 'guardrail' && r.rationaleKey === 'alpineShadowMaskRequired'));
+
+  // 6. Permafrost deramp & winter-bridge cap guardrails
+  const permafrost = getInsarStudyAreaPresetById('permafrost_seasonal_freeze_thaw')!;
+  const permafrostDiff = computePresetParameterDiff({ deramp: 'linear', networkTempBaseMax: 60 }, permafrost, 'c_band');
+  assert.ok(permafrostDiff.rows.some((r) => r.parameter === 'deramp' && r.severity === 'guardrail' && r.rationaleKey === 'permafrostDerampGuard'));
+  assert.ok(permafrostDiff.rows.some((r) => r.parameter === 'networkTempBaseMax' && r.severity === 'guardrail' && r.rationaleKey === 'permafrostWinterBridgeInfo'));
+
+  // 7. Unwrap alias normalization yields changed=false
+  const aliasDiff = computePresetParameterDiff({ unwrapErrorMethod: 'bridging_phase_closure' }, urban, 'c_band');
+  const unwrapRow = aliasDiff.rows.find((r) => r.parameter === 'unwrapErrorMethod');
+  assert.ok(unwrapRow && unwrapRow.changed === false);
+});
+
+test('insarPresets i18n namespace has 3-locale parity across all scenarios, boundaries, warnings, and diff keys', () => {
+  for (const locale of ['zh-CN', 'en', 'ja'] as const) {
+    const ns = MESSAGES[locale].insarPresets;
+    assert.ok(ns, `missing insarPresets namespace for ${locale}`);
+    for (const preset of INSAR_STUDY_AREA_PRESETS_FALLBACK) {
+      const scenarioCopy = ns.scenarios[preset.id];
+      assert.ok(scenarioCopy.label.trim().length > 0, `${locale} missing scenario label ${preset.id}`);
+      assert.ok(scenarioCopy.summary.trim().length > 0, `${locale} missing scenario summary ${preset.id}`);
+      assert.ok(scenarioCopy.rationale.trim().length > 0, `${locale} missing scenario rationale ${preset.id}`);
+      for (const vb of preset.validityBoundaries) {
+        const text = (ns.validity.boundaries as Record<string, string>)[vb.code];
+        assert.ok(text && text.trim().length > 0, `${locale} missing boundary copy for ${vb.code}`);
+      }
+      for (const fw of preset.failureWarnings) {
+        const entry = (ns.validity.warnings as Record<string, { message: string; mitigation: string }>)[fw.code];
+        assert.ok(entry?.message?.trim(), `${locale} missing warning message for ${fw.code}`);
+        assert.ok(entry?.mitigation?.trim(), `${locale} missing warning mitigation for ${fw.code}`);
+      }
+    }
+    const serialized = JSON.stringify(ns);
+    assert.ok(!serialized.includes('脚印') && !serialized.includes('足迹'), `${locale} contains banned wording`);
   }
 });
