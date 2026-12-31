@@ -928,6 +928,22 @@ impl McpHostBackend for DynamicWorkspaceMcpHostBackend {
         self.active_backend().insar_qc_diagnose(args)
     }
 
+    fn insar_ts_query_point(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        self.active_backend().insar_ts_query_point(args)
+    }
+
+    fn insar_ts_query_profile(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        self.active_backend().insar_ts_query_profile(args)
+    }
+
+    fn insar_ts_workspace_summary(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        self.active_backend().insar_ts_workspace_summary(args)
+    }
+
+    fn insar_ts_audit_invariants(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        self.active_backend().insar_ts_audit_invariants(args)
+    }
+
     fn create_download_task(&self, args: &Map<String, Value>) -> Result<Value, String> {
         self.active_backend().create_download_task(args)
     }
@@ -3991,10 +4007,14 @@ for raw in sys.stdin:
         }
         ok = (
             init_res["result"]["protocolVersion"] == "2025-03-26"
-            and len(list_res["result"]["tools"]) == 15
+            and len(list_res["result"]["tools"]) == 19
             and expected_meta.issubset(tool_names)
             and "eostage_get_workspace_state" in tool_names
             and "eostage_code_runner_run" in tool_names
+            and "eostage_insar_ts_query_point" in tool_names
+            and "eostage_insar_ts_query_profile" in tool_names
+            and "eostage_insar_ts_workspace_summary" in tool_names
+            and "eostage_insar_ts_audit_invariants" in tool_names
             and read_res["result"]["isError"] is False
             and confirm_res["result"]["isError"] is False
         )
@@ -4509,7 +4529,7 @@ for raw in sys.stdin:
         let resp: Value = serde_json::from_str(out_str.trim()).unwrap();
         assert_eq!(resp["id"], json!(1));
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 19);
         for meta in [
             "eostage_catalog",
             "eostage_schema",
