@@ -311,6 +311,32 @@ pub struct InsarPipelineConfigParams {
     pub unwrap_error_bridge_pts_radius: Option<u32>,
     #[serde(default)]
     pub study_area_preset_id: Option<String>,
+    #[serde(default)]
+    pub network_temp_base_max: Option<f64>,
+    #[serde(default)]
+    pub network_perp_base_max: Option<f64>,
+    #[serde(default)]
+    pub network_conn_num_max: Option<u32>,
+    #[serde(default)]
+    pub reference_min_coherence: Option<f64>,
+    #[serde(default)]
+    pub min_temp_coh: Option<f64>,
+    #[serde(default)]
+    pub shadow_mask: Option<bool>,
+    #[serde(default)]
+    pub ionospheric_delay_method: Option<String>,
+    #[serde(default)]
+    pub topographic_residual_poly_order: Option<u32>,
+    #[serde(default)]
+    pub residual_rms_cutoff: Option<f64>,
+    #[serde(default)]
+    pub time_func_polynomial: Option<u32>,
+    #[serde(default)]
+    pub time_func_periodic: Option<String>,
+    #[serde(default)]
+    pub time_func_log: Option<String>,
+    #[serde(default)]
+    pub sensor_band: Option<String>,
 }
 
 pub type InsarPipelineEventSink = Arc<dyn Fn(InsarPipelineEvent) + Send + Sync>;
@@ -489,6 +515,12 @@ pub struct InsarApplyCorrectionsRequest {
     pub memory_budget_mb: Option<f64>,
     #[serde(default)]
     pub signal_mask: Option<String>,
+    #[serde(default)]
+    pub time_func_polynomial: Option<u8>,
+    #[serde(default)]
+    pub time_func_periodic: Option<String>,
+    #[serde(default)]
+    pub time_func_log: Option<String>,
     #[serde(default)]
     pub allow_temp_for_test: bool,
 }
@@ -2833,23 +2865,56 @@ fn normalize_lowercase_field(field: &str, raw: Option<&str>) -> Result<Option<St
         .map(str::to_ascii_lowercase))
 }
 
-fn enforce_coseismic_deramp_redline(
+fn resolve_default_deramp_for_preset(preset_id: Option<&str>, fallback: &str) -> String {
+    if let Some(pid) = preset_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if matches!(
+            pid,
+            "earthquake_co_postseismic" | "permafrost_seasonal_freeze_thaw"
+        ) {
+            return "no".to_owned();
+        }
+    }
+    fallback.to_owned()
+}
+
+fn enforce_preset_critical_redlines(
     preset_id: Option<&str>,
     deramp: &str,
+    tropo: Option<&str>,
 ) -> Result<(), ShellError> {
-    if let Some(pid) = preset_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if pid == "earthquake_co_postseismic" && deramp != "no" {
-            return Err(insar_err(
-                "INSAR_PRESET_REDLINE_VIOLATION",
-                "Coseismic/postseismic preset forbids deramp != no because linear/quadratic ramp removal destroys the far-field elastic tectonic signal.",
-            ));
-        }
+    let Some(pid) = preset_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if matches!(
+        pid,
+        "earthquake_co_postseismic" | "permafrost_seasonal_freeze_thaw"
+    ) && deramp != "no"
+    {
+        return Err(insar_err(
+            "INSAR_PRESET_REDLINE_VIOLATION",
+            &format!(
+                "Preset '{pid}' forbids deramp != no because linear/quadratic ramp removal destroys the genuine long-wavelength regional deformation signal."
+            ),
+        ));
+    }
+    if matches!(
+        pid,
+        "volcanic_deformation" | "urban_subsidence" | "alpine_vegetated_landslide"
+    ) && matches!(tropo, Some("height_correlation"))
+    {
+        return Err(insar_err(
+            "INSAR_PRESET_REDLINE_VIOLATION",
+            &format!(
+                "Preset '{pid}' forbids tropo_method = height_correlation because empirical phase-elevation regression absorbs or biases genuine deformation. Use pyaps (ERA5), gacos, or opera."
+            ),
+        ));
     }
     Ok(())
 }
 
 /// Validates preset-driven MintPy config parameters against the strict SSOT whitelist
-/// and enforces physical redlines (e.g., blocking `deramp != no` on coseismic presets).
+/// and enforces physical redlines (e.g., blocking `deramp != no` on coseismic/permafrost presets
+/// and `height_correlation` on volcanic/urban/alpine presets).
 pub fn validate_pipeline_preset_params(
     params: &InsarPipelineConfigParams,
 ) -> Result<(), ShellError> {
@@ -2882,21 +2947,176 @@ pub fn validate_pipeline_preset_params(
     let unwrap_method = normalize_unwrap_for_whitelist(params.unwrap_error_method.as_deref())?;
     let step_func_date =
         normalize_step_func_date_for_mintpy(params.topographic_residual_step_func_date.as_deref())?;
+    let iono = normalize_lowercase_field(
+        "ionospheric_delay_method",
+        params.ionospheric_delay_method.as_deref(),
+    )?;
+    reject_cfg_control_chars("time_func_periodic", params.time_func_periodic.as_deref())?;
+    reject_cfg_control_chars("time_func_log", params.time_func_log.as_deref())?;
+    reject_cfg_control_chars("sensor_band", params.sensor_band.as_deref())?;
     let input = crate::insar_presets::PresetConfigWhitelistInput {
         deramp: deramp.clone(),
         unwrap_error_ramp: unwrap_ramp,
         unwrap_error_method: unwrap_method,
-        tropo_method: tropo,
+        tropo_method: tropo.clone(),
         step_func_date,
-        time_func_periodic: None,
+        time_func_periodic: params.time_func_periodic.clone(),
     };
     crate::insar_presets::validate_preset_config_whitelist(&input)
         .map_err(|msg| insar_err("INSAR_PRESET_CONFIG_INVALID", &msg))?;
+    crate::insar_presets::validate_inversion_config_whitelist(
+        params.inversion_weight_func.as_deref(),
+        params.inversion_mask_dataset.as_deref(),
+    )
+    .map_err(|msg| insar_err("INSAR_PRESET_CONFIG_INVALID", &msg))?;
+    crate::insar_presets::validate_extended_cfg_fields(
+        iono.as_deref(),
+        params.time_func_log.as_deref(),
+        params.residual_rms_cutoff,
+        params.min_temp_coh,
+        params.reference_min_coherence,
+        params.topographic_residual_poly_order,
+        params.time_func_polynomial,
+        params.sensor_band.as_deref(),
+    )
+    .map_err(|msg| insar_err("INSAR_PRESET_CONFIG_INVALID", &msg))?;
 
-    enforce_coseismic_deramp_redline(
+    enforce_preset_critical_redlines(
         params.study_area_preset_id.as_deref(),
         deramp.as_deref().unwrap_or("no"),
+        tropo.as_deref(),
     )
+}
+
+/// Construct band-aware `InsarPipelineConfigParams` from the declarative SSOT preset registry.
+// Wired into Tauri IPC / MCP commands in Slice 2/3.
+#[allow(dead_code)]
+pub fn build_pipeline_params_from_preset(
+    preset_id: crate::insar_presets::InsarStudyAreaPresetId,
+    band: crate::insar_presets::InsarSensorBand,
+) -> InsarPipelineConfigParams {
+    let spec = crate::insar_presets::get_insar_study_area_preset(preset_id);
+    let adapt = spec.adaptation_for_band(band);
+    let min_area = match band {
+        crate::insar_presets::InsarSensorBand::CBand => adapt.unwrap_conn_comp_min_area_40m,
+        crate::insar_presets::InsarSensorBand::LBand => adapt.unwrap_conn_comp_min_area_80m,
+    };
+    InsarPipelineConfigParams {
+        network_coherence_based: Some(spec.mintpy.network_coherence_based),
+        network_min_coherence: Some(spec.mintpy.network_min_coherence),
+        network_keep_min_span_tree: Some(spec.mintpy.network_keep_min_span_tree),
+        network_temp_base_max: adapt.network_temp_base_max_days,
+        network_perp_base_max: Some(adapt.network_perp_base_max_m),
+        network_conn_num_max: spec.mintpy.network_conn_num_max,
+        reference_min_coherence: Some(spec.mintpy.reference_min_coherence),
+        unwrap_error_method: Some(spec.mintpy.unwrap_error_method.clone()),
+        unwrap_conn_comp_min_area: Some(min_area),
+        unwrap_error_bridge_pts_radius: Some(spec.mintpy.unwrap_error_bridge_pts_radius),
+        unwrap_error_ramp: Some(adapt.unwrap_error_ramp.clone()),
+        inversion_weight_func: Some(spec.mintpy.inversion_weight_func.clone()),
+        inversion_mask_dataset: Some(spec.mintpy.inversion_mask_dataset.clone()),
+        inversion_mask_threshold: Some(spec.mintpy.inversion_mask_threshold),
+        min_temp_coh: Some(adapt.min_temp_coh),
+        shadow_mask: Some(spec.mintpy.shadow_mask),
+        solid_earth_tides: Some(spec.mintpy.solid_earth_tides),
+        ionospheric_delay_method: Some(adapt.ionospheric_delay_method.clone()),
+        tropo_method: Some(spec.mintpy.tropo_method.clone()),
+        deramp: Some(spec.mintpy.deramp.clone()),
+        topographic_residual: Some(spec.mintpy.topographic_residual),
+        topographic_residual_poly_order: Some(spec.mintpy.topographic_residual_poly_order),
+        residual_rms_cutoff: Some(spec.mintpy.residual_rms_cutoff),
+        time_func_polynomial: Some(spec.mintpy.time_func_polynomial),
+        time_func_periodic: spec.mintpy.time_func_periodic.clone(),
+        nisar_apply_ionosphere_correction: Some(
+            band == crate::insar_presets::InsarSensorBand::LBand
+                && adapt.ionospheric_delay_method != "no",
+        ),
+        study_area_preset_id: Some(preset_id.as_str().to_owned()),
+        sensor_band: Some(band.as_str().to_owned()),
+        ..InsarPipelineConfigParams::default()
+    }
+}
+
+/// Evaluate physical validity-boundary warnings for a pipeline configuration.
+// Wired into Tauri IPC / MCP commands in Slice 2/3.
+#[allow(dead_code)]
+pub fn evaluate_pipeline_physical_warnings(
+    params: &InsarPipelineConfigParams,
+    estimated_gradient_cm_per_px: Option<f64>,
+    stack_span_years: Option<f64>,
+    has_conncomp_all: Option<bool>,
+) -> Vec<crate::insar_presets::InsarPhysicalWarning> {
+    let preset_id = params
+        .study_area_preset_id
+        .as_deref()
+        .and_then(crate::insar_presets::InsarStudyAreaPresetId::from_str_id);
+    let band = params
+        .sensor_band
+        .as_deref()
+        .and_then(crate::insar_presets::InsarSensorBand::from_str_band)
+        .or_else(|| {
+            if params.nisar_frequency.is_some()
+                || params.nisar_apply_ionosphere_correction == Some(true)
+            {
+                Some(crate::insar_presets::InsarSensorBand::LBand)
+            } else {
+                Some(crate::insar_presets::InsarSensorBand::CBand)
+            }
+        });
+    let input = crate::insar_presets::InsarPhysicalWarningCheckInput {
+        preset_id,
+        band,
+        tropo_method: params
+            .tropo_method
+            .clone()
+            .or_else(|| params.troposphere.clone()),
+        deramp: params.deramp.clone(),
+        shadow_mask: params.shadow_mask,
+        network_temp_base_max_days: params.network_temp_base_max,
+        network_conn_num_max: params.network_conn_num_max,
+        unwrap_error_method: params.unwrap_error_method.clone(),
+        unwrap_conn_comp_min_area: params.unwrap_conn_comp_min_area,
+        ionospheric_delay_method: params.ionospheric_delay_method.clone(),
+        topographic_residual_step_func_date: params.topographic_residual_step_func_date.clone(),
+        estimated_gradient_cm_per_px,
+        stack_span_years,
+        has_conncomp_all,
+    };
+    crate::insar_presets::evaluate_preset_physical_warnings(&input)
+}
+
+/// Guarded unwrap-error resolution that automatically disables (`no`) `bridging+phase_closure`
+/// when `HYP3_GAMMA` stacks omit `_conncomp*.tif` (since MintPy's `bridging` and `phase_closure`
+/// both read `connectComponent`), returning a structured warning, while keeping explicit
+/// `bridging` and `phase_closure` strict (`Err(INSAR_UNWRAP_CONNCOMP_MISSING)`).
+pub fn resolve_unwrap_error_method_with_guard(
+    raw: Option<&str>,
+    has_conncomp_all: bool,
+    preset_id: Option<crate::insar_presets::InsarStudyAreaPresetId>,
+) -> Result<(String, Option<crate::insar_presets::InsarPhysicalWarning>), ShellError> {
+    let norm = raw
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    if !has_conncomp_all
+        && matches!(
+            norm.as_str(),
+            "bridging+phase_closure" | "bridging_phase_closure"
+        )
+    {
+        let warning = crate::insar_presets::InsarPhysicalWarning {
+            code: "INSAR_WARN_CONNCOMP_MISSING_DOWNGRADE".to_owned(),
+            severity: crate::insar_presets::InsarPhysicalWarningSeverity::Warning,
+            preset_id,
+            field: "unwrap_error_method".to_owned(),
+            message: "SNAPHU _conncomp layers are absent in this stack; MintPy unwrap-error correction (bridging and phase_closure) requires connected components, so unwrap-error correction was automatically disabled (no) instead of failing.".to_owned(),
+            mitigation: "Regenerate HyP3 pairs with SNAPHU connected components (_conncomp*.tif) to enable bridging or phase_closure unwrap-error correction.".to_owned(),
+        };
+        return Ok(("no".to_owned(), Some(warning)));
+    }
+    let resolved = resolve_unwrap_error_method(raw, has_conncomp_all)?;
+    Ok((resolved, None))
 }
 
 fn parse_cfg_key_value(cfg_text: &str, target_key: &str) -> Option<String> {
@@ -3020,7 +3240,7 @@ pub fn resolve_unwrap_error_method(
             if !has_conncomp_all {
                 return Err(insar_err(
                     "INSAR_UNWRAP_CONNCOMP_MISSING",
-                    "所选解缠误差改正需要全部干涉对具备 SNAPHU `_conncomp*.tif` 连通域图层；当前栈存在缺失，请改选 `no` 或补全图层。",
+                    "所选解缠误差改正需要全部干涉对具备 SNAPHU `_conncomp*.tif` 连通域图层（MintPy 的 bridging 与 phase_closure 均依赖 connectComponent）；当前栈存在缺失，请改选 `no` 或补全图层。",
                 ));
             }
             Ok(if norm == "bridging_phase_closure" {
@@ -3118,9 +3338,16 @@ pub fn generate_hyp3_mintpy_cfg(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("auto");
-    let unwrap_method =
-        resolve_unwrap_error_method(params.unwrap_error_method.as_deref(), has_conncomp_all)
-            .unwrap_or_else(|_| "no".to_owned());
+    let unwrap_method = resolve_unwrap_error_method_with_guard(
+        params.unwrap_error_method.as_deref(),
+        has_conncomp_all,
+        params
+            .study_area_preset_id
+            .as_deref()
+            .and_then(crate::insar_presets::InsarStudyAreaPresetId::from_str_id),
+    )
+    .map(|(m, _)| m)
+    .unwrap_or_else(|_| "no".to_owned());
     let weight_func = params
         .inversion_weight_func
         .as_deref()
@@ -3167,9 +3394,30 @@ pub fn generate_hyp3_mintpy_cfg(
             "mintpy.network.keepMinSpanTree = {}",
             if keep_mst { "yes" } else { "no" }
         ),
-        format!("mintpy.reference.lalo         = {ref_lalo}"),
-        format!("mintpy.unwrapError.method     = {unwrap_method}"),
     ];
+    if let Some(temp_max) = params
+        .network_temp_base_max
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        lines.push(format!("mintpy.network.tempBaseMax    = {temp_max:.1}"));
+    }
+    if let Some(perp_max) = params
+        .network_perp_base_max
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        lines.push(format!("mintpy.network.perpBaseMax    = {perp_max:.1}"));
+    }
+    if let Some(conn_max) = params.network_conn_num_max.filter(|v| *v > 0) {
+        lines.push(format!("mintpy.network.connNumMax     = {conn_max}"));
+    }
+    lines.push(format!("mintpy.reference.lalo         = {ref_lalo}"));
+    if let Some(ref_coh) = params
+        .reference_min_coherence
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    {
+        lines.push(format!("mintpy.reference.minCoherence = {ref_coh:.3}"));
+    }
+    lines.push(format!("mintpy.unwrapError.method     = {unwrap_method}"));
     if unwrap_method.starts_with("bridging") {
         lines.push(format!(
             "mintpy.unwrapError.connCompMinArea = {:.0}",
@@ -3217,21 +3465,119 @@ pub fn generate_hyp3_mintpy_cfg(
         "mintpy.networkInversion.minNormVelocity = yes".to_owned(),
         format!("mintpy.networkInversion.maskDataset = {mask_dataset}"),
         format!("mintpy.networkInversion.maskThreshold = {:.3}", mask_thresh),
-        format!("mintpy.solidEarthTides        = {solid_earth_tides}"),
     ]);
+    if let Some(min_temp_coh) = params
+        .min_temp_coh
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    {
+        lines.push(format!(
+            "mintpy.networkInversion.minTempCoh = {min_temp_coh:.3}"
+        ));
+    }
+    if let Some(shadow_mask) = params.shadow_mask {
+        lines.push(format!(
+            "mintpy.networkInversion.shadowMask = {}",
+            if shadow_mask { "yes" } else { "no" }
+        ));
+    }
+    lines.push(format!(
+        "mintpy.solidEarthTides        = {solid_earth_tides}"
+    ));
+    if let Some(iono) = params
+        .ionospheric_delay_method
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if iono.eq_ignore_ascii_case("split_spectrum") {
+            lines.push(
+                "# Note: split_spectrum ionospheric correction requires ISCE2 topsStack ionStack.h5 and is unavailable for processor = hyp3; set to no."
+                    .to_owned(),
+            );
+            lines.push("mintpy.ionosphericDelay.method = no".to_owned());
+        } else {
+            lines.push(format!("mintpy.ionosphericDelay.method = {iono}"));
+        }
+    }
     lines.extend(tropo_lines);
     lines.extend([
         format!("mintpy.deramp                 = {deramp}"),
         format!("mintpy.topographicResidual    = {topo_residual}"),
     ]);
     if topo_residual_enabled {
+        if let Some(poly_order) = params.topographic_residual_poly_order.filter(|v| *v > 0) {
+            lines.push(format!(
+                "mintpy.topographicResidual.polyOrder = {poly_order}"
+            ));
+        }
         if let Some(step_dates) = resolve_topographic_residual_step_func_date(params) {
             lines.push(format!(
                 "mintpy.topographicResidual.stepFuncDate = {step_dates}"
             ));
         }
     }
+    if let Some(cutoff) = params
+        .residual_rms_cutoff
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        lines.push(format!("mintpy.residualRMS.cutoff     = {cutoff:.2}"));
+    }
+    if let Some(tf_poly) = params.time_func_polynomial.filter(|v| *v > 0) {
+        lines.push(format!("mintpy.timeFunc.polynomial    = {tf_poly}"));
+    }
+    if let Some(periodic) = params
+        .time_func_periodic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("no"))
+    {
+        lines.push(format!("mintpy.timeFunc.periodic      = {periodic}"));
+    }
+    if let Some(log_spec) = params
+        .time_func_log
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("no"))
+    {
+        lines.push(format!("mintpy.timeFunc.log           = {log_spec}"));
+    }
     lines.join("\n") + "\n"
+}
+
+/// Generate a band-aware MintPy `smallbaselineApp.cfg` directly from a declarative scenario preset,
+/// applying automatic `HYP3_GAMMA` `conncomp`-absent downgrade and returning structured physical warnings.
+// Wired into Tauri IPC / MCP commands in Slice 2/3.
+#[allow(dead_code)]
+pub fn generate_preset_mintpy_cfg(
+    mintpy_dir: &Path,
+    effective_input: &Path,
+    preset_id: crate::insar_presets::InsarStudyAreaPresetId,
+    band: crate::insar_presets::InsarSensorBand,
+    estimated_gradient_cm_per_px: Option<f64>,
+    stack_span_years: Option<f64>,
+) -> (String, Vec<crate::insar_presets::InsarPhysicalWarning>) {
+    let mut params = build_pipeline_params_from_preset(preset_id, band);
+    let has_conncomp_all = all_pairs_have_layer(effective_input, CONNCOMP_SUFFIXES);
+    let (guarded_unwrap, downgrade_warn) = resolve_unwrap_error_method_with_guard(
+        params.unwrap_error_method.as_deref(),
+        has_conncomp_all,
+        Some(preset_id),
+    )
+    .unwrap_or_else(|_| ("no".to_owned(), None));
+    params.unwrap_error_method = Some(guarded_unwrap);
+    let mut warnings = evaluate_pipeline_physical_warnings(
+        &params,
+        estimated_gradient_cm_per_px,
+        stack_span_years,
+        Some(has_conncomp_all),
+    );
+    if let Some(dw) = downgrade_warn {
+        if !warnings.iter().any(|w| w.code == dw.code) {
+            warnings.push(dw);
+        }
+    }
+    let cfg = generate_hyp3_mintpy_cfg(mintpy_dir, effective_input, None, &params);
+    (cfg, warnings)
 }
 
 fn has_any_clipped_layer(root: &Path) -> bool {
@@ -3399,6 +3745,21 @@ pub fn compute_portable_stage_fingerprint(
             let min_coh = params.network_min_coherence.unwrap_or(0.45);
             let keep_mst = params.network_keep_min_span_tree.unwrap_or(true);
             hasher.update(format!("|coh={coh_based}|min={min_coh:.4}|mst={keep_mst}").as_bytes());
+            if let Some(tb) = params
+                .network_temp_base_max
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                hasher.update(format!("|tbmax={tb:.1}").as_bytes());
+            }
+            if let Some(pb) = params
+                .network_perp_base_max
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                hasher.update(format!("|pbmax={pb:.1}").as_bytes());
+            }
+            if let Some(cn) = params.network_conn_num_max.filter(|v| *v > 0) {
+                hasher.update(format!("|cmax={cn}").as_bytes());
+            }
         }
         "reference_point" => {
             let ref_lalo = params
@@ -3408,6 +3769,12 @@ pub fn compute_portable_stage_fingerprint(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("auto");
             hasher.update(format!("|ref={ref_lalo}").as_bytes());
+            if let Some(rc) = params
+                .reference_min_coherence
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            {
+                hasher.update(format!("|refcoh={rc:.4}").as_bytes());
+            }
         }
         "correct_unwrap_error" => {
             let norm_method = params
@@ -3449,6 +3816,15 @@ pub fn compute_portable_stage_fingerprint(
                 resolve_inversion_mask_dataset(params.inversion_mask_dataset.as_deref(), w);
             let mt = params.inversion_mask_threshold.unwrap_or(0.4);
             hasher.update(format!("|w={w}|mask={mask_ds}|mt={mt:.4}").as_bytes());
+            if let Some(mtc) = params
+                .min_temp_coh
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            {
+                hasher.update(format!("|mtc={mtc:.4}").as_bytes());
+            }
+            if let Some(sm) = params.shadow_mask {
+                hasher.update(format!("|smask={sm}").as_bytes());
+            }
         }
         "correct_SET" => {
             let solid_earth_tides = resolve_solid_earth_tides(params);
@@ -5230,10 +5606,15 @@ pub fn run_pipeline_with_events(
                 .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
                 .unwrap_or_else(|| "no".to_owned())
         } else {
-            resolve_unwrap_error_method(
+            resolve_unwrap_error_method_with_guard(
                 req.params.unwrap_error_method.as_deref(),
                 has_conncomp_all,
+                req.params
+                    .study_area_preset_id
+                    .as_deref()
+                    .and_then(crate::insar_presets::InsarStudyAreaPresetId::from_str_id),
             )?
+            .0
         };
 
         let coh_table = workspace_dir.join("coherenceSpatialAvg.txt");
@@ -5295,7 +5676,11 @@ pub fn run_pipeline_with_events(
                     coh_based,
                     min_coh,
                     keep_mst,
+                    network_temp_base_max: req.params.network_temp_base_max,
+                    network_perp_base_max: req.params.network_perp_base_max,
+                    network_conn_num_max: req.params.network_conn_num_max,
                     ref_lalo,
+                    reference_min_coherence: req.params.reference_min_coherence,
                     unwrap_method: &resolved_unwrap_method,
                     unwrap_conn_comp_min_area: req.params.unwrap_conn_comp_min_area,
                     unwrap_error_bridge_pts_radius: req.params.unwrap_error_bridge_pts_radius,
@@ -5303,12 +5688,20 @@ pub fn run_pipeline_with_events(
                     weight_func,
                     mask_dataset: &mask_dataset,
                     mask_thresh,
+                    min_temp_coh: req.params.min_temp_coh,
+                    shadow_mask: req.params.shadow_mask,
                     tropo_method: &tropo_method,
                     is_gslc: is_nisar_gslc_input,
                     solid_earth_tides,
+                    ionospheric_delay_method: req.params.ionospheric_delay_method.as_deref(),
                     deramp: &deramp,
                     topographic_residual,
+                    topographic_residual_poly_order: req.params.topographic_residual_poly_order,
                     topographic_residual_step_func_date: step_func_date.as_deref(),
+                    residual_rms_cutoff: req.params.residual_rms_cutoff,
+                    time_func_polynomial: req.params.time_func_polynomial,
+                    time_func_periodic: req.params.time_func_periodic.as_deref(),
+                    time_func_log: req.params.time_func_log.as_deref(),
                 },
             );
             write_atomic_bytes(&cfg_path, cfg_text.as_bytes())?;
@@ -5911,6 +6304,8 @@ pub fn validate_apply_corrections_params(
     reject_cfg_control_chars("reference_lalo", req.reference_lalo.as_deref())?;
     reject_cfg_control_chars("reference_date", req.reference_date.as_deref())?;
     reject_cfg_control_chars("study_area_preset_id", req.study_area_preset_id.as_deref())?;
+    reject_cfg_control_chars("time_func_periodic", req.time_func_periodic.as_deref())?;
+    reject_cfg_control_chars("time_func_log", req.time_func_log.as_deref())?;
     let deramp = normalize_lowercase_field("deramp", req.deramp.as_deref())?;
     let tropo = normalize_lowercase_field("troposphere", req.troposphere.as_deref())?;
     let step_func_date = normalize_step_func_date_for_mintpy(req.step_func_date.as_deref())?;
@@ -5918,16 +6313,88 @@ pub fn validate_apply_corrections_params(
         deramp: deramp.clone(),
         unwrap_error_ramp: None,
         unwrap_error_method: None,
-        tropo_method: tropo,
+        tropo_method: tropo.clone(),
         step_func_date,
-        time_func_periodic: None,
+        time_func_periodic: req.time_func_periodic.clone(),
     };
     crate::insar_presets::validate_preset_config_whitelist(&input)
         .map_err(|msg| insar_err("INSAR_PRESET_CONFIG_INVALID", &msg))?;
-    enforce_coseismic_deramp_redline(
-        req.study_area_preset_id.as_deref(),
-        deramp.as_deref().unwrap_or("linear"),
+    crate::insar_presets::validate_extended_cfg_fields(
+        None,
+        req.time_func_log.as_deref(),
+        None,
+        None,
+        None,
+        None,
+        req.time_func_polynomial.map(u32::from),
+        None,
     )
+    .map_err(|msg| insar_err("INSAR_PRESET_CONFIG_INVALID", &msg))?;
+    if let Some(poly) = req.time_func_polynomial {
+        if !(1..=3).contains(&poly) {
+            return Err(insar_err(
+                "INSAR_PRESET_CONFIG_INVALID",
+                &format!("Invalid time_func_polynomial '{poly}': expected 1..=3"),
+            ));
+        }
+    }
+    let effective_deramp = deramp.unwrap_or_else(|| {
+        resolve_default_deramp_for_preset(req.study_area_preset_id.as_deref(), "linear")
+    });
+    enforce_preset_critical_redlines(
+        req.study_area_preset_id.as_deref(),
+        &effective_deramp,
+        tropo.as_deref(),
+    )
+}
+
+fn resolve_apply_corrections_time_func(
+    req: &InsarApplyCorrectionsRequest,
+    mintpy_dir: &Path,
+    normalized_step_func_date: Option<String>,
+) -> (Option<u8>, Option<String>, Option<String>, Option<String>) {
+    let cfg_text = fs::read_to_string(mintpy_dir.join("smallbaselineApp.cfg")).ok();
+    let read_cfg_non_no = |key: &str| -> Option<String> {
+        let text = cfg_text.as_deref()?;
+        let val = parse_cfg_key_value(text, key)?;
+        let trimmed = val.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("no")
+            || trimmed.eq_ignore_ascii_case("auto")
+        {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    };
+
+    let poly = req.time_func_polynomial.or_else(|| {
+        read_cfg_non_no("mintpy.timeFunc.polynomial")
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|v| (1..=3).contains(v))
+    });
+    let periodic = req
+        .time_func_periodic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("no"))
+        .map(str::to_owned)
+        .or_else(|| read_cfg_non_no("mintpy.timeFunc.periodic"));
+    let log_spec = req
+        .time_func_log
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("no"))
+        .map(str::to_owned)
+        .or_else(|| read_cfg_non_no("mintpy.timeFunc.log"));
+    let step_date = normalized_step_func_date.or_else(|| {
+        read_cfg_non_no("mintpy.topographicResidual.stepFuncDate").and_then(|raw| {
+            normalize_step_func_date_for_mintpy(Some(&raw))
+                .ok()
+                .flatten()
+        })
+    });
+    (poly, periodic, log_spec, step_date)
 }
 
 pub fn apply_corrections(
@@ -5938,9 +6405,20 @@ pub fn apply_corrections(
     validate_apply_corrections_params(req)?;
     let normalized_step_func_date =
         normalize_step_func_date_for_mintpy(req.step_func_date.as_deref())?;
+    let effective_deramp = req
+        .deramp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| {
+            resolve_default_deramp_for_preset(req.study_area_preset_id.as_deref(), "linear")
+        });
     let ws = validate_insar_dir(&req.workspace_dir, cfg!(test), "工作区目录")?;
     let mintpy_dir = ws.join("mintpy");
     check_mintpy_post_corrections_disk_budget(&mintpy_dir, &ws)?;
+    let (time_func_poly, time_func_periodic, time_func_log, effective_step_func_date) =
+        resolve_apply_corrections_time_func(req, &mintpy_dir, normalized_step_func_date);
 
     let controller = Arc::new(ProcessTreeController::new());
     let ws_norm = normalize_run_key(&ws.to_string_lossy());
@@ -5953,10 +6431,13 @@ pub fn apply_corrections(
         "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
         "reference_lalo": req.reference_lalo,
         "reference_date": req.reference_date,
-        "deramp": req.deramp.as_deref().unwrap_or("linear"),
+        "deramp": effective_deramp,
         "troposphere": req.troposphere.as_deref().unwrap_or("no"),
         "topographic_residual": req.topographic_residual,
-        "step_func_date": normalized_step_func_date,
+        "step_func_date": effective_step_func_date,
+        "time_func_polynomial": time_func_poly,
+        "time_func_periodic": time_func_periodic,
+        "time_func_log": time_func_log,
         "temporal_coherence_threshold": req.temporal_coherence_threshold.unwrap_or(0.7),
         "memory_budget_mb": req.memory_budget_mb.unwrap_or(3072.0),
         "signal_mask": req.signal_mask,
@@ -7275,8 +7756,14 @@ print(hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True, separator
             resolve_unwrap_error_method(Some("bridging_phase_closure"), true).unwrap(),
             "bridging+phase_closure"
         );
+        assert_eq!(
+            resolve_unwrap_error_method(Some("phase_closure"), true).unwrap(),
+            "phase_closure"
+        );
         let missing_cc = resolve_unwrap_error_method(Some("bridging"), false).unwrap_err();
         assert_eq!(missing_cc.code, "INSAR_UNWRAP_CONNCOMP_MISSING");
+        let missing_cc_pc = resolve_unwrap_error_method(Some("phase_closure"), false).unwrap_err();
+        assert_eq!(missing_cc_pc.code, "INSAR_UNWRAP_CONNCOMP_MISSING");
         let invalid = resolve_unwrap_error_method(Some("bad_algo"), true).unwrap_err();
         assert_eq!(invalid.code, "INSAR_INVALID_UNWRAP_METHOD");
 
@@ -8105,6 +8592,9 @@ except module.WorkerError as we:
                     temporal_coherence_threshold: Some(0.6),
                     memory_budget_mb: Some(1.0), // forces row_block_streaming path on real data!
                     signal_mask: None,
+                    time_func_polynomial: None,
+                    time_func_periodic: None,
+                    time_func_log: None,
                     allow_temp_for_test: true,
                 },
             )
@@ -8867,6 +9357,7 @@ with h5py.File(d / "velocity.h5", "w") as f:
                 deramp: "no",
                 topographic_residual: false,
                 topographic_residual_step_func_date: None,
+                ..Default::default()
             },
         );
         assert!(cfg.contains("# EOStage-Source: nisar_l2_gslc"));
@@ -9192,6 +9683,68 @@ assert mod.build_dem_error_bp_weights(t4, bp4, d4, "20230206,20230315") is None
 # 4. Collinear Bperp with coseismic step (12 epochs pure +250 mm step -> 0 mis-subtraction).
 bp_collinear = -40.0 + 15.0 * t_c + 120.0 * step_vec
 assert mod.build_dem_error_bp_weights(t_years, bp_collinear, dates, "20230206") is None
+
+# 5. Verify fit_timeseries_velocity_block applies timeFunc (periodic, step, log, polynomial)
+#    and recovers true linear secular velocity when strong seasonal or postseismic signals exist.
+dates_seas = [
+    "20220101", "20220201", "20220301", "20220401", "20220501", "20220601",
+    "20220701", "20220801", "20220901", "20221001", "20221101", "20221201",
+    "20230101", "20230201", "20230301",
+]
+t_seas = np.array(mod.dates_to_decimal_years(dates_seas), dtype=np.float64)
+t_seas_c = t_seas - float(np.mean(t_seas))
+true_vel_seas = -0.015  # -15 mm/yr
+y_seas = (
+    0.004
+    + true_vel_seas * t_seas_c
+    + 0.045 * np.sin(2.0 * np.pi * t_seas_c)
+    + 0.025 * np.cos(2.0 * np.pi * t_seas_c)
+    + 0.012 * np.sin(4.0 * np.pi * t_seas_c)
+)
+blk_seas = y_seas[:, None, None]
+v_lin, _, terms_lin = mod.fit_timeseries_velocity_block(blk_seas, t_seas, dates_seas)
+assert terms_lin == ["const", "linear"]
+assert abs(float(v_lin[0, 0]) - true_vel_seas) > 0.005, "unmodeled seasonality should bias plain linear fit"
+v_per, std_per, terms_per = mod.fit_timeseries_velocity_block(
+    blk_seas, t_seas, dates_seas, poly_order=1, periodic="1.0,0.5"
+)
+assert abs(float(v_per[0, 0]) - true_vel_seas) < 1e-9, f"periodic recovery failed: {v_per[0, 0]}"
+assert float(std_per[0, 0]) < 1e-9
+assert "periodic:1" in terms_per and "periodic:0.5" in terms_per
+
+# Postseismic step + logarithmic decay recovery
+dates_eq = [
+    "20220101", "20220301", "20220501", "20220701", "20220901", "20221101",
+    "20230101", "20230201", "20230215", "20230301", "20230401", "20230515",
+    "20230701", "20230901", "20231101", "20240101", "20240301", "20240601",
+]
+t_eq_arr = np.array(mod.dates_to_decimal_years(dates_eq), dtype=np.float64)
+t_eq_c = t_eq_arr - float(np.mean(t_eq_arr))
+t_mainshock = float(mod.dates_to_decimal_years(["20230206"])[0])
+step_eq = (t_eq_arr >= t_mainshock).astype(np.float64)
+log_eq = np.log(1.0 + np.maximum(0.0, t_eq_arr - t_mainshock) / (30.0 / 365.25))
+true_vel_eq = -0.012  # -12 mm/yr
+y_eq = 0.002 + true_vel_eq * t_eq_c + 0.180 * step_eq + 0.055 * log_eq
+v_eq, std_eq, terms_eq = mod.fit_timeseries_velocity_block(
+    y_eq[:, None, None],
+    t_eq_arr,
+    dates_eq,
+    poly_order=1,
+    step_func_date="20230206",
+    log_spec="20230206,30.0",
+)
+assert abs(float(v_eq[0, 0]) - true_vel_eq) < 1e-9, f"postseismic log recovery failed: {v_eq[0, 0]}"
+assert float(std_eq[0, 0]) < 1e-9
+assert "step:20230206" in terms_eq and "log:20230206,30" in terms_eq
+
+# Quadratic polynomial recovery (mining acceleration)
+y_quad = 0.001 + true_vel_eq * t_eq_c + 0.5 * (-0.040) * (t_eq_c ** 2)
+v_quad, std_quad, terms_quad = mod.fit_timeseries_velocity_block(
+    y_quad[:, None, None], t_eq_arr, dates_eq, poly_order=2
+)
+assert abs(float(v_quad[0, 0]) - true_vel_eq) < 1e-9, f"quadratic recovery failed: {v_quad[0, 0]}"
+assert float(std_quad[0, 0]) < 1e-9
+assert "poly2" in terms_quad
 
 print("OK")
 "#;
@@ -10759,5 +11312,362 @@ with tempfile.TemporaryDirectory() as tmp:
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn generate_preset_mintpy_cfg_emits_band_aware_keys_for_all_six_scenarios() {
+        use crate::insar_presets::{InsarSensorBand, InsarStudyAreaPresetId};
+
+        let ws = temp_test_dir("preset_cfg_all_six");
+        let mintpy_dir = ws.join("mintpy");
+        let input_dir = ws.join("aligned");
+        let pair_dir = input_dir.join("pair_01");
+        fs::create_dir_all(&mintpy_dir).unwrap();
+        fs::create_dir_all(&pair_dir).unwrap();
+        fs::write(pair_dir.join("pair_01_unw_phase.tif"), b"stub").unwrap();
+        fs::write(pair_dir.join("pair_01_conncomp.tif"), b"stub").unwrap();
+
+        for preset_id in InsarStudyAreaPresetId::ALL {
+            for band in [InsarSensorBand::CBand, InsarSensorBand::LBand] {
+                let params = build_pipeline_params_from_preset(preset_id, band);
+                assert!(
+                    validate_pipeline_preset_params(&params).is_ok(),
+                    "preset {:?} ({:?}) must pass whitelist validation",
+                    preset_id,
+                    band
+                );
+                let (cfg, _warnings) = generate_preset_mintpy_cfg(
+                    &mintpy_dir,
+                    &input_dir,
+                    preset_id,
+                    band,
+                    None,
+                    Some(2.5),
+                );
+                assert!(cfg.contains("mintpy.network.perpBaseMax"));
+                assert!(cfg.contains("mintpy.reference.minCoherence"));
+                assert!(cfg.contains("mintpy.networkInversion.minTempCoh"));
+                assert!(cfg.contains("mintpy.networkInversion.shadowMask"));
+                assert!(cfg.contains("mintpy.ionosphericDelay.method"));
+                assert!(cfg.contains("mintpy.topographicResidual.polyOrder"));
+                assert!(cfg.contains("mintpy.residualRMS.cutoff"));
+                assert!(cfg.contains("mintpy.timeFunc.polynomial"));
+                assert!(!cfg.contains("mintpy.ionosphericDelay.method = split_spectrum"));
+                assert!(cfg.contains("mintpy.ionosphericDelay.method = no"));
+            }
+        }
+
+        let (urban_c, urban_w) = generate_preset_mintpy_cfg(
+            &mintpy_dir,
+            &input_dir,
+            InsarStudyAreaPresetId::UrbanSubsidence,
+            InsarSensorBand::CBand,
+            None,
+            Some(2.5),
+        );
+        assert!(urban_c.contains("mintpy.timeFunc.periodic      = 1.0"));
+        assert!(urban_c.contains("mintpy.network.tempBaseMax    = 72.0"));
+        assert!(urban_w.is_empty());
+
+        let (mining_c, _) = generate_preset_mintpy_cfg(
+            &mintpy_dir,
+            &input_dir,
+            InsarStudyAreaPresetId::MiningLargeGradientCollapse,
+            InsarSensorBand::CBand,
+            None,
+            None,
+        );
+        assert!(mining_c.contains("mintpy.network.connNumMax     = 2"));
+        assert!(mining_c.contains("mintpy.residualRMS.cutoff     = 4.00"));
+        assert!(mining_c.contains("mintpy.timeFunc.polynomial    = 2"));
+
+        let (perm_c, _) = generate_preset_mintpy_cfg(
+            &mintpy_dir,
+            &input_dir,
+            InsarStudyAreaPresetId::PermafrostSeasonalFreezeThaw,
+            InsarSensorBand::CBand,
+            None,
+            Some(2.5),
+        );
+        assert!(!perm_c.contains("mintpy.network.tempBaseMax"));
+        assert!(perm_c.contains("mintpy.timeFunc.periodic      = 1.0,0.5"));
+        assert!(perm_c.contains("mintpy.deramp                 = no"));
+        assert!(perm_c.contains("mintpy.solidEarthTides        = yes"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn generate_preset_mintpy_cfg_downgrades_bridging_phase_closure_when_conncomp_absent() {
+        use crate::insar_presets::{InsarSensorBand, InsarStudyAreaPresetId};
+
+        let ws = temp_test_dir("preset_cfg_conncomp_downgrade");
+        let mintpy_dir = ws.join("mintpy");
+        let input_dir = ws.join("aligned");
+        let pair_dir = input_dir.join("pair_01");
+        fs::create_dir_all(&mintpy_dir).unwrap();
+        fs::create_dir_all(&pair_dir).unwrap();
+        // Intentionally omit `_conncomp.tif` (simulating HYP3_GAMMA stack without conncomp)
+        fs::write(pair_dir.join("pair_01_unw_phase.tif"), b"stub").unwrap();
+
+        let (cfg, warnings) = generate_preset_mintpy_cfg(
+            &mintpy_dir,
+            &input_dir,
+            InsarStudyAreaPresetId::UrbanSubsidence,
+            InsarSensorBand::CBand,
+            Some(2.0),
+            None,
+        );
+        assert!(cfg.contains("mintpy.unwrapError.method     = no"));
+        assert!(warnings
+            .iter()
+            .any(|w| w.code == "INSAR_WARN_CONNCOMP_MISSING_DOWNGRADE"));
+        assert!(warnings
+            .iter()
+            .any(|w| w.code == "INSAR_WARN_FRINGE_ALIASING_POT_REQUIRED"));
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn validate_pipeline_preset_params_validates_extended_slice1_fields_and_emits_log_term() {
+        let ok = InsarPipelineConfigParams {
+            study_area_preset_id: Some("earthquake_co_postseismic".to_owned()),
+            deramp: Some("no".to_owned()),
+            ionospheric_delay_method: Some("split_spectrum".to_owned()),
+            time_func_periodic: Some("1.0,0.5".to_owned()),
+            time_func_log: Some("20190705,30.0".to_owned()),
+            residual_rms_cutoff: Some(3.0),
+            min_temp_coh: Some(0.65),
+            reference_min_coherence: Some(0.85),
+            topographic_residual: Some(true),
+            topographic_residual_poly_order: Some(2),
+            topographic_residual_step_func_date: Some("20190705".to_owned()),
+            time_func_polynomial: Some(1),
+            sensor_band: Some("l_band".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        assert!(validate_pipeline_preset_params(&ok).is_ok());
+        let warnings = evaluate_pipeline_physical_warnings(&ok, Some(3.0), Some(2.0), Some(true));
+        assert!(warnings.is_empty());
+
+        let bad_iono = InsarPipelineConfigParams {
+            ionospheric_delay_method: Some("split_spectrum\nevil=1".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        assert_eq!(
+            validate_pipeline_preset_params(&bad_iono).unwrap_err().code,
+            "INSAR_PRESET_CONFIG_INVALID"
+        );
+
+        let bad_log = InsarPipelineConfigParams {
+            time_func_log: Some("20190705\nevil=1".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        assert_eq!(
+            validate_pipeline_preset_params(&bad_log).unwrap_err().code,
+            "INSAR_PRESET_CONFIG_INVALID"
+        );
+
+        let bad_wf = InsarPipelineConfigParams {
+            inversion_weight_func: Some("invalid_wf".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        assert_eq!(
+            validate_pipeline_preset_params(&bad_wf).unwrap_err().code,
+            "INSAR_PRESET_CONFIG_INVALID"
+        );
+
+        let bad_mask_ds = InsarPipelineConfigParams {
+            inversion_mask_dataset: Some("bogus_ds".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        assert_eq!(
+            validate_pipeline_preset_params(&bad_mask_ds)
+                .unwrap_err()
+                .code,
+            "INSAR_PRESET_CONFIG_INVALID"
+        );
+    }
+
+    #[test]
+    fn stage_fingerprint_invalidates_on_extended_fields_and_preserves_none_compatibility() {
+        let sigs = vec!["pair_a".to_owned()];
+        let base = InsarPipelineConfigParams::default();
+        let mod_base = compute_portable_stage_fingerprint("modify_network", "p0", &sigs, &base);
+        let ref_base = compute_portable_stage_fingerprint("reference_point", "p1", &sigs, &base);
+        let inv_base = compute_portable_stage_fingerprint("invert_network", "p2", &sigs, &base);
+
+        // Identical default struct must produce deterministic identical hashes when all 6 new fields are None.
+        assert_eq!(
+            mod_base,
+            compute_portable_stage_fingerprint("modify_network", "p0", &sigs, &base)
+        );
+
+        let with_tb = InsarPipelineConfigParams {
+            network_temp_base_max: Some(72.0),
+            ..base.clone()
+        };
+        assert_ne!(
+            mod_base,
+            compute_portable_stage_fingerprint("modify_network", "p0", &sigs, &with_tb)
+        );
+        let with_pb = InsarPipelineConfigParams {
+            network_perp_base_max: Some(150.0),
+            ..base.clone()
+        };
+        assert_ne!(
+            mod_base,
+            compute_portable_stage_fingerprint("modify_network", "p0", &sigs, &with_pb)
+        );
+        let with_cn = InsarPipelineConfigParams {
+            network_conn_num_max: Some(4),
+            ..base.clone()
+        };
+        assert_ne!(
+            mod_base,
+            compute_portable_stage_fingerprint("modify_network", "p0", &sigs, &with_cn)
+        );
+        let with_refcoh = InsarPipelineConfigParams {
+            reference_min_coherence: Some(0.85),
+            ..base.clone()
+        };
+        assert_ne!(
+            ref_base,
+            compute_portable_stage_fingerprint("reference_point", "p1", &sigs, &with_refcoh)
+        );
+        let with_mtc = InsarPipelineConfigParams {
+            min_temp_coh: Some(0.65),
+            ..base.clone()
+        };
+        assert_ne!(
+            inv_base,
+            compute_portable_stage_fingerprint("invert_network", "p2", &sigs, &with_mtc)
+        );
+        let with_smask = InsarPipelineConfigParams {
+            shadow_mask: Some(true),
+            ..base.clone()
+        };
+        assert_ne!(
+            inv_base,
+            compute_portable_stage_fingerprint("invert_network", "p2", &sigs, &with_smask)
+        );
+    }
+
+    #[test]
+    fn critical_redlines_enforced_in_pipeline_and_apply_corrections() {
+        let permafrost_deramp = InsarPipelineConfigParams {
+            study_area_preset_id: Some("permafrost_seasonal_freeze_thaw".to_owned()),
+            deramp: Some("linear".to_owned()),
+            ..InsarPipelineConfigParams::default()
+        };
+        assert_eq!(
+            validate_pipeline_preset_params(&permafrost_deramp)
+                .unwrap_err()
+                .code,
+            "INSAR_PRESET_REDLINE_VIOLATION"
+        );
+
+        for pid in [
+            "volcanic_deformation",
+            "urban_subsidence",
+            "alpine_vegetated_landslide",
+        ] {
+            let bad_tropo = InsarPipelineConfigParams {
+                study_area_preset_id: Some(pid.to_owned()),
+                tropo_method: Some("height_correlation".to_owned()),
+                ..InsarPipelineConfigParams::default()
+            };
+            assert_eq!(
+                validate_pipeline_preset_params(&bad_tropo)
+                    .unwrap_err()
+                    .code,
+                "INSAR_PRESET_REDLINE_VIOLATION"
+            );
+            let bad_apply = InsarApplyCorrectionsRequest {
+                workspace_dir: "/tmp/ws".to_owned(),
+                study_area_preset_id: Some(pid.to_owned()),
+                troposphere: Some("height_correlation".to_owned()),
+                ..InsarApplyCorrectionsRequest::default()
+            };
+            assert_eq!(
+                validate_apply_corrections_params(&bad_apply)
+                    .unwrap_err()
+                    .code,
+                "INSAR_PRESET_REDLINE_VIOLATION"
+            );
+        }
+
+        // Omitting deramp on earthquake/permafrost defaults to "no" rather than failing with "linear".
+        for pid in [
+            "earthquake_co_postseismic",
+            "permafrost_seasonal_freeze_thaw",
+        ] {
+            let ok_apply = InsarApplyCorrectionsRequest {
+                workspace_dir: "/tmp/ws".to_owned(),
+                study_area_preset_id: Some(pid.to_owned()),
+                deramp: None,
+                troposphere: Some("pyaps".to_owned()),
+                ..InsarApplyCorrectionsRequest::default()
+            };
+            assert!(validate_apply_corrections_params(&ok_apply).is_ok());
+            assert_eq!(resolve_default_deramp_for_preset(Some(pid), "linear"), "no");
+        }
+    }
+
+    #[test]
+    fn resolve_unwrap_error_method_with_guard_downgrades_hybrid_and_blocks_explicit_methods() {
+        let (downgraded, warn) = resolve_unwrap_error_method_with_guard(
+            Some("bridging+phase_closure"),
+            false,
+            Some(crate::insar_presets::InsarStudyAreaPresetId::VolcanicDeformation),
+        )
+        .expect("hybrid should downgrade cleanly to no");
+        assert_eq!(downgraded, "no");
+        assert_eq!(
+            warn.expect("downgrade warning").code,
+            "INSAR_WARN_CONNCOMP_MISSING_DOWNGRADE"
+        );
+
+        let pure_err = resolve_unwrap_error_method_with_guard(Some("bridging"), false, None)
+            .expect_err("pure bridging without conncomp must fail");
+        assert_eq!(pure_err.code, "INSAR_UNWRAP_CONNCOMP_MISSING");
+
+        let pc_err = resolve_unwrap_error_method_with_guard(Some("phase_closure"), false, None)
+            .expect_err("explicit phase_closure without conncomp must fail");
+        assert_eq!(pc_err.code, "INSAR_UNWRAP_CONNCOMP_MISSING");
+    }
+
+    #[test]
+    fn apply_corrections_time_func_validation_and_cfg_fallback() {
+        let ws = temp_test_dir("apply_time_func_cfg");
+        let mintpy_dir = ws.join("mintpy");
+        fs::create_dir_all(&mintpy_dir).expect("create mintpy_dir");
+        fs::write(
+            mintpy_dir.join("smallbaselineApp.cfg"),
+            "mintpy.timeFunc.polynomial = 2\nmintpy.timeFunc.periodic = 1.0,0.5\nmintpy.timeFunc.log = 20210501,30.0\nmintpy.topographicResidual.stepFuncDate = 20210501\n",
+        )
+        .expect("write cfg");
+
+        let req = InsarApplyCorrectionsRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            ..InsarApplyCorrectionsRequest::default()
+        };
+        assert!(validate_apply_corrections_params(&req).is_ok());
+        let (poly, periodic, log_spec, step_date) =
+            resolve_apply_corrections_time_func(&req, &mintpy_dir, None);
+        assert_eq!(poly, Some(2));
+        assert_eq!(periodic.as_deref(), Some("1.0,0.5"));
+        assert_eq!(log_spec.as_deref(), Some("20210501,30.0"));
+        assert_eq!(step_date.as_deref(), Some("20210501"));
+
+        let bad_req = InsarApplyCorrectionsRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            time_func_polynomial: Some(4),
+            ..InsarApplyCorrectionsRequest::default()
+        };
+        assert!(validate_apply_corrections_params(&bad_req).is_err());
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

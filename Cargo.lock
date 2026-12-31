@@ -1119,6 +1119,7 @@ dependencies = [
  "flate2",
  "insar-acp",
  "insar-agent",
+ "insar-agent-mcp",
  "insar-agent-model",
  "insar-application-service",
  "insar-burst-l2",
@@ -1147,6 +1148,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "windows-sys 0.61.2",
  "zeroize",
  "zip",
@@ -2532,12 +2534,14 @@ dependencies = [
 name = "insar-provider"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "geo",
  "geojson",
  "insar-core",
  "rayon",
  "reqwest 0.12.28",
+ "ring",
  "rstar 0.12.2",
  "serde",
  "serde_json",

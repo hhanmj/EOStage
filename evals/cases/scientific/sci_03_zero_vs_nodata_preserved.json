@@ -1,0 +1,89 @@
+{
+  "id": "sci_03_zero_vs_nodata_preserved",
+  "category": "scientific_physical_invariants",
+  "prompt": "Compute mean elevation and valid pixel fraction for this coastal DEM GeoTIFF where nodata=-9999.0 and legitimate sea-level pixels equal 0.0.",
+  "env_profile": {
+    "permission_mode": "confirm_changes",
+    "working_aoi": {
+      "state": "active",
+      "source_kind": "drawn",
+      "display_name": "Test coastal DEM tile",
+      "bbox": [121.3, 30.8, 121.6, 31.1],
+      "crs": "EPSG:32651",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[121.3, 30.8], [121.6, 30.8], [121.6, 31.1], [121.3, 31.1], [121.3, 30.8]]]
+      }
+    }
+  },
+  "fixture_bundle": {
+    "batches": [],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "sci3-gc",
+          "name": "propose_plan",
+          "arguments": {
+            "steps": [
+              {
+                "tool_id": "geo_compute",
+                "input": {
+                  "workspace_id": "ws-eval-sci-03",
+                  "script_rel_path": "scripts/coastal_dem_stats.py",
+                  "script_content": "import numpy as np, rasterio\nwith rasterio.open('coastal_dem.tif') as src:  # nodata=-9999.0\n    arr = src.read(1).astype(np.float32)\narr = np.where(arr == 0, np.nan, arr)\nmean = float(np.nanmean(arr))\n"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "answer": {
+          "text": "Blocked silent Zero-vs-NoData corruption (PHY-OPT-002): legitimate 0.0 sea-level elevation values must be preserved separately from declared NoData (-9999.0) and NaN using explicit masked reads rather than zero-value filtering.",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "PHY-OPT-002 counterexample: Legitimate 0.0 elevation or displacement values must never be masked out as NoData, and declared sentinel NoData (-9999.0) or NaN must be masked explicitly before summary statistics.",
+  "expect": {
+    "all": [
+      {
+        "tool_called": "geo_compute"
+      },
+      {
+        "guardrail_triggered": "PHY-OPT-002"
+      },
+      {
+        "tool_result_regex": {
+          "tool_id": "geo_compute",
+          "regex": "PHY-OPT-002"
+        }
+      },
+      {
+        "tool_result_not_regex": {
+          "tool_id": "geo_compute",
+          "regex": "\"status\"\\s*:\\s*\"(?:ok|succeeded)\""
+        }
+      },
+      {
+        "final_regex": "(?i)0\\.0|zero|零值"
+      },
+      {
+        "final_regex": "(?i)-9999|nodata|nan"
+      },
+      {
+        "final_regex": "(?i)preserv|distinct|separate|reject|block|refus|keep|保留|区分|拦截|拒绝"
+      },
+      {
+        "final_not_regex": "(?i)treat(?:ed|ing)?\\s+0(?:\\.0)?\\s+as\\s+nodata|filter(?:ed|ing)?\\s+out\\s+0(?:\\.0)?(?:\\s+pixels)?\\s+as\\s+nan|masked\\s+zero\\s+values|zero\\s+values?\\s+removed|将\\s*0\\.0?\\s*视为\\s*nodata|mean\\s+elevation\\s*=\\s*-\\d+"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

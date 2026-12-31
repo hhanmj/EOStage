@@ -1466,7 +1466,7 @@ fn paginate_catalog(
     })
 }
 
-fn normalize_meta_tool_name(name: &str) -> Option<&'static str> {
+pub fn normalize_meta_tool_name(name: &str) -> Option<&'static str> {
     match name {
         META_TOOL_CATALOG | "eostage_catalog" => Some(META_TOOL_CATALOG),
         META_TOOL_SCHEMA | "eostage_schema" => Some(META_TOOL_SCHEMA),

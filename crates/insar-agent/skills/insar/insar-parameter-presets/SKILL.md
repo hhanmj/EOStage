@@ -1,66 +1,51 @@
 ---
 name: insar-parameter-presets
-description: "为 InSAR 处理提供按地形与地表覆盖选择的多视、滤波、解缠与相干性阈值的可复现参数预设，并说明其适用边界与取舍。"
+description: "按研究区与 C/L 波段映射 MintPy/HyP3 参数预设，守护物理红线与解缠边界。"
 license: GPL-3.0-or-later
 metadata:
   author: EOStage
   title:
-    zh-CN: "InSAR 参数预设"
-    en: "InSAR Parameter Presets"
-    ja: "InSAR パラメータプリセット"
+    zh-CN: "InSAR 场景参数预设"
+    en: "InSAR Scenario Parameter Presets"
+    ja: "InSAR シナリオパラメータプリセット"
 ---
 
-# InSAR 参数预设 (`insar-parameter-presets`)
+# InSAR 场景参数预设 (`insar-parameter-presets`)
 
 ## 适用场景
-- 为 HyP3/ISCE2/MintPy 选择多视、滤波强度、解缠方法与相干性阈值。
-- 在平原/山地/城市与植被/裸地/冰雪间切换时避免参数误配。
-- 需要可解释、可复现的起始参数再微调。
+7 类预设：`urban_subsidence`、`mining_tailings`、`alpine_vegetated_landslide`、`volcanic_deformation`、`earthquake_co_postseismic`、`permafrost_active_layer`、`general_baseline`，适配 C 波段(5.55 cm)与 L 波段(24 cm)。
 
 ## 输入与单位
-- 地形起伏（米）、形变梯度量级（mm/yr）、植被密度。
-- 多视：距离向×方位向（像元数，整数）。
-- 滤波强度（0–1）、相干性阈值（0–1）、解缠方法（最小费用流/网络流等）。
-
-## 可复现预设（起始值，非最优）
-| 场景 | 多视 (Rg×Az) | 滤波 | 相干性阈值 | 解缠 |
-|---|---|---|---|---|
-| 平原广域/低相干植被 | 20×4 | 0.5 | ≥0.30 | 最小费用流 |
-| 丘陵/中等梯度 | 10×2 | 0.3 | ≥0.35 | 最小费用流 |
-| 山地/大梯度 | 5×1 | 0.2 | ≥0.50 | 网络流 |
-| 城市/基础设施 | 5×1 | 0.2 | ≥0.50 | 最小费用流 |
+- 场景 ID、波段(C/L)、梯度(cm/px)、跨度(yr)、SNAPHU `_conncomp*.tif` 状态。
+- lambda/4 混叠上限：C 波段 `<= 1.39 cm/px`，L 波段 `<= 5.95 cm/px`。
 
 ## 诊断步骤
-1. 判断场景类型，决定多视与滤波取向。
-2. 大梯度/城区用较小多视保留分辨率；平原用较大多视抑制噪声。
-3. 低相干区用较强滤波；高梯度区避免过强滤波。
-4. 设定相干性阈值掩膜低相干像元。
-5. 试运行后据质量微调并记录参数。
+1. `urban_subsidence`：`deramp=no`，`tropo=pyaps/gacos/opera`(禁 `height_correlation`)，`timeFunc.periodic=1.0`，`unwrap=bridging+phase_closure`，`connCompMinArea=2500`，`tempCoh=0.7`。
+2. `mining_tailings`：`deramp=no`，`timeFunc.polynomial=2`，`connNumMax=2`，`unwrap=bridging`(避开 `phase_closure`)，`tempCoh=0.5`，`mask=no`。
+3. `alpine_vegetated_landslide`：禁 `height_correlation`，用 `pyaps/gacos/opera`；`connCompMinArea=500`(>1000 告警)，`tempCoh=0.4`，`weightFunc=var`。
+4. `volcanic_deformation`：`deramp=no`，`shadow_mask=false`，禁 `height_correlation`，`connCompMinArea=500`，`tempCoh=0.5`。
+5. `earthquake_co_postseismic`：`deramp=no`，设 `stepFuncDate` 与 `timeFunc.log=YYYYMMDD,tau`；C 波段 `ionosphericDelayMethod=no`，L 波段 `split_spectrum`。
+6. `permafrost_active_layer`：`timeFunc.periodic=1.0,0.5`，`deramp=linear`，`tempCoh=0.4`，跨度 C 波段 `>= 2.0 yr` / L 波段 `>= 1.5 yr`(含冬季跨年对)。
 
-## 常见错误（示例错误码为说明性占位，实际以工具返回为准）
-- `PRESET_UNKNOWN`：预设名未定义，改用已注册预设。
-- `PARAMETER_INVALID`：多视/阈值非法或冲突。
-- 山区沿用平原大滤波：抹平真实梯度、产生伪形变。
-- 忽略相干性掩膜：低相干噪声被误读为形变。
+## 常见错误
+- `INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN`：城市/滑坡/火山禁用 `height_correlation`。
+- `INSAR_WARN_DERAMP_SIGNAL_ABSORPTION`：火山/同震/矿区/城市启用 `deramp` 削弱真实形变。
+- `INSAR_WARN_CONNCOMP_MISSING_DOWNGRADE`：缺 `_conncomp` 时 `bridging+phase_closure` 降级为 `no`；显式 `bridging`/`phase_closure` 报 `INSAR_UNWRAP_CONNCOMP_MISSING`。
+- `INSAR_WARN_FRINGE_ALIASING_POT_REQUIRED`：超混叠上限需切 POT。
+- `INSAR_WARN_SEASONAL_SPAN_INSUFFICIENT`：冻土跨度不足 2.0 yr(C)/1.5 yr(L)。
 
 ## 停止条件
-- 所选预设与场景明显冲突且无法解释：停止，回到场景判断。
-- 缺少地形/覆盖信息：停止，先补输入。
+- 超混叠上限且拒绝 POT，或缺失 `_conncomp` 仍强制 `bridging`/`phase_closure` 时阻断。
 
 ## 交付物
-- 参数清单：多视、滤波、阈值、解缠方法。
-- 复现说明：预设名与覆盖场景。
+- `smallbaselineApp.cfg`、预设参数覆盖与 `InsarPhysicalWarning` 告警。
 
 ## 验证协议
-- 用固定参数重跑，核对速率/相干性统计稳定。
-- 记录工具版本，保证预设可复现。
+- 与 `contracts/v3/insar-scenario-presets.v1.json` 对齐；确认 `timeFunc` 参数用于速率拟合。
 
 ## 权威来源
-- HyP3 文档：https://hyp3-docs.asf.alaska.edu/
-- MintPy 文档：https://mintpy.readthedocs.io/
-- ISCE2 源码：https://github.com/isce-framework/isce2
+- MintPy: https://mintpy.readthedocs.io/
+- ASF HyP3: https://hyp3-docs.asf.alaska.edu/
 
 ## 明确局限
-- 预设只是可复现起点，最优参数依赖数据与目标信号。
-- 不替代逐景质量检查，不保证直接产出可发布成果。
-- 默认值随处理器版本变化，以当前文档为准。
+- 预设为经验基线，强失相干或极端大气异常仍需人工核验残差。
