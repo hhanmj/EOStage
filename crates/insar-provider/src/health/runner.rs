@@ -271,6 +271,7 @@ impl ReqwestProbeTransport {
         proxy_policy: ProxyPolicy,
         initial_was_loopback: Option<bool>,
         is_cross_host_redirect: bool,
+        deadline: Instant,
     ) -> Result<(Url, Vec<SocketAddr>), (TransportErrorKind, &'static str)> {
         self.validate_and_resolve_with_lookup(
             provider_id,
@@ -278,8 +279,9 @@ impl ReqwestProbeTransport {
             proxy_policy,
             initial_was_loopback,
             is_cross_host_redirect,
+            deadline,
             |domain_lc, port| {
-                (domain_lc, port)
+                (domain_lc.as_str(), port)
                     .to_socket_addrs()
                     .map(|iter| iter.collect::<Vec<_>>())
                     .map_err(|err| err.to_string())
@@ -287,6 +289,7 @@ impl ReqwestProbeTransport {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_and_resolve_with_lookup<F>(
         &self,
         provider_id: &str,
@@ -294,10 +297,11 @@ impl ReqwestProbeTransport {
         proxy_policy: ProxyPolicy,
         initial_was_loopback: Option<bool>,
         is_cross_host_redirect: bool,
+        deadline: Instant,
         resolve_fn: F,
     ) -> Result<(Url, Vec<SocketAddr>), (TransportErrorKind, &'static str)>
     where
-        F: FnOnce(&str, u16) -> Result<Vec<SocketAddr>, String>,
+        F: FnOnce(String, u16) -> Result<Vec<SocketAddr>, String> + Send + 'static,
     {
         let parsed =
             validate_endpoint_url_inner(provider_id, raw_url, self.allow_loopback_for_tests)
@@ -328,8 +332,7 @@ impl ReqwestProbeTransport {
         let domain_lc = domain.trim_end_matches('.').to_ascii_lowercase();
 
         if is_loopback && self.allow_loopback_for_tests {
-            let addrs = resolve_fn(&domain_lc, port)
-                .map_err(|_| (TransportErrorKind::DnsFailure, "DNS resolution failed"))?;
+            let addrs = resolve_with_deadline(&domain_lc, port, deadline, resolve_fn)?;
             if addrs.is_empty() {
                 return Err((
                     TransportErrorKind::DnsFailure,
@@ -349,7 +352,13 @@ impl ReqwestProbeTransport {
         // to a manual proxy.
         let allow_unresolved_for_proxy =
             matches!(proxy_policy, ProxyPolicy::Manual(_)) && !is_cross_host_redirect;
-        let lookup = resolve_fn(&domain_lc, port);
+        let lookup = match resolve_with_deadline(&domain_lc, port, deadline, resolve_fn) {
+            Ok(addrs) => Ok(addrs),
+            Err((TransportErrorKind::Timeout, msg)) => {
+                return Err((TransportErrorKind::Timeout, msg));
+            }
+            Err((_, msg)) => Err(msg.to_owned()),
+        };
         let had_non_empty_addrs = matches!(&lookup, Ok(addrs) if !addrs.is_empty());
 
         match validate_resolved_domain_addrs(&domain_lc, lookup, allow_unresolved_for_proxy) {
@@ -446,6 +455,53 @@ impl ProbeTransport for ReqwestProbeTransport {
     }
 }
 
+fn remaining_budget(deadline: Instant) -> Result<Duration, (TransportErrorKind, &'static str)> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        Err((TransportErrorKind::Timeout, "probe timed out"))
+    } else {
+        Ok(remaining)
+    }
+}
+
+fn resolve_with_deadline<F>(
+    domain_lc: &str,
+    port: u16,
+    deadline: Instant,
+    resolve_fn: F,
+) -> Result<Vec<SocketAddr>, (TransportErrorKind, &'static str)>
+where
+    F: FnOnce(String, u16) -> Result<Vec<SocketAddr>, String> + Send + 'static,
+{
+    let remaining = remaining_budget(deadline)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let host = domain_lc.to_owned();
+    // Run synchronous DNS resolution on a detached OS thread so a stalled
+    // resolver cannot block the probe runner beyond the remaining deadline.
+    if std::thread::Builder::new()
+        .name("eostage-dns-probe".to_owned())
+        .spawn(move || {
+            let _ = tx.send(resolve_fn(host, port));
+        })
+        .is_err()
+    {
+        return Err((
+            TransportErrorKind::DnsFailure,
+            "failed to spawn DNS lookup thread",
+        ));
+    }
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(_)) => Err((TransportErrorKind::DnsFailure, "DNS resolution failed")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err((TransportErrorKind::Timeout, "DNS resolution timed out"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err((TransportErrorKind::DnsFailure, "DNS resolution failed"))
+        }
+    }
+}
+
 impl ReqwestProbeTransport {
     fn execute_blocking(
         &self,
@@ -454,6 +510,7 @@ impl ReqwestProbeTransport {
         proxy_policy: ProxyPolicy,
     ) -> Result<ProbeResponse, ProbeTransportError> {
         let started = Instant::now();
+        let deadline = started + timeout;
         let (mut current_url, mut current_addrs) = self
             .validate_and_resolve(
                 &spec.provider_id,
@@ -461,6 +518,7 @@ impl ReqwestProbeTransport {
                 proxy_policy,
                 None,
                 false,
+                deadline,
             )
             .map_err(|(kind, msg)| ProbeTransportError {
                 kind,
@@ -470,14 +528,12 @@ impl ReqwestProbeTransport {
         let initial_was_loopback = is_loopback_url(&current_url);
 
         for hop in 0..=MAX_PROBE_REDIRECT_HOPS {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(ProbeTransportError {
-                    kind: TransportErrorKind::Timeout,
-                    message: "probe timed out".to_owned(),
+            let remaining =
+                remaining_budget(deadline).map_err(|(kind, msg)| ProbeTransportError {
+                    kind,
+                    message: msg.to_owned(),
                     latency_ms: elapsed_ms(started),
-                });
-            }
+                })?;
 
             let client = self
                 .build_hop_client(&current_url, &current_addrs, remaining, proxy_policy)
@@ -536,6 +592,7 @@ impl ReqwestProbeTransport {
                         proxy_policy,
                         Some(initial_was_loopback),
                         is_cross_host,
+                        deadline,
                     )
                     .map_err(|(kind, msg)| ProbeTransportError {
                         kind,
@@ -726,21 +783,22 @@ pub(crate) fn system_proxy_is_configured() -> bool {
     ]
     .iter()
     .any(|key| std::env::var(key).is_ok_and(|val| !val.trim().is_empty()));
-    if env_proxy_present {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos_system_proxy_enabled()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        windows_system_proxy_enabled()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        false
-    }
+    env_proxy_present || platform_system_proxy_configured()
+}
+
+#[cfg(target_os = "macos")]
+fn platform_system_proxy_configured() -> bool {
+    macos_system_proxy_enabled()
+}
+
+#[cfg(target_os = "windows")]
+fn platform_system_proxy_configured() -> bool {
+    windows_system_proxy_enabled()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn platform_system_proxy_configured() -> bool {
+    false
 }
 
 #[cfg(target_os = "macos")]

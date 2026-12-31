@@ -821,6 +821,7 @@ fn p1_3_ssrf_blocks_single_label_home_arpa_non_public_dns_and_cross_host_manual_
     }
 
     let prod = ReqwestProbeTransport::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let manual_proxy = ProxyPolicy::Manual(
         insar_core::ManualProxy::new("127.0.0.1", 8080).expect("valid manual proxy"),
     );
@@ -833,6 +834,7 @@ fn p1_3_ssrf_blocks_single_label_home_arpa_non_public_dns_and_cross_host_manual_
             ProxyPolicy::Direct,
             None,
             false,
+            deadline,
             |_host, _port| Ok(vec!["169.254.169.254:443".parse().expect("ip")]),
         )
         .expect_err("metadata IP resolution must fail");
@@ -847,6 +849,7 @@ fn p1_3_ssrf_blocks_single_label_home_arpa_non_public_dns_and_cross_host_manual_
             ProxyPolicy::Direct,
             None,
             false,
+            deadline,
             |_host, _port| Err("no such host".to_owned()),
         )
         .expect_err("lookup failure must fail");
@@ -861,6 +864,7 @@ fn p1_3_ssrf_blocks_single_label_home_arpa_non_public_dns_and_cross_host_manual_
             manual_proxy,
             Some(false),
             true,
+            deadline,
             |_host, _port| Err("unresolved".to_owned()),
         )
         .expect_err("cross-host unresolved redirect must fail under manual proxy");
@@ -874,6 +878,7 @@ fn p1_3_ssrf_blocks_single_label_home_arpa_non_public_dns_and_cross_host_manual_
             manual_proxy,
             None,
             false,
+            deadline,
             |_host, _port| Err("no local dns".to_owned()),
         )
         .expect("hop 0 manual proxy may delegate unresolved DNS");
@@ -888,10 +893,94 @@ fn p1_3_ssrf_blocks_single_label_home_arpa_non_public_dns_and_cross_host_manual_
             ProxyPolicy::Direct,
             None,
             false,
+            deadline,
             |_host, _port| Ok(vec!["10.0.0.5:8080".parse().expect("ip")]),
         )
         .expect_err("localhost resolving to RFC1918 must fail");
     assert_eq!(kind_local, TransportErrorKind::RedirectBlocked);
+}
+
+#[test]
+fn p2_utf8_multibyte_before_at_sign_never_panics_during_redaction() {
+    let sample = "éaaaaaaaab@example.com";
+    let redacted = redact_upstream_snippet(sample);
+    assert!(
+        !redacted.contains("example.com"),
+        "email leaked: {redacted}"
+    );
+    assert!(
+        redacted.contains("[REDACTED_EMAIL]"),
+        "expected email redaction marker: {redacted}"
+    );
+
+    let resp = ProbeResponse {
+        http_status: 403,
+        retry_after_secs: None,
+        body_snippet: Some(sample.to_owned()),
+        latency_ms: 5,
+    };
+    let resp_dbg = format!("{resp:?}");
+    assert!(!resp_dbg.contains("example.com"));
+    assert!(resp_dbg.contains("[REDACTED_EMAIL]"));
+
+    let err = ProbeTransportError {
+        kind: TransportErrorKind::Other,
+        message: sample.to_owned(),
+        latency_ms: 5,
+    };
+    let err_dbg = format!("{err:?}");
+    assert!(!err_dbg.contains("example.com"));
+    assert!(err_dbg.contains("[REDACTED_EMAIL]"));
+}
+
+#[test]
+fn p2_dns_resolution_honors_remaining_probe_deadline() {
+    let prod = ReqwestProbeTransport::new();
+    let manual_proxy = ProxyPolicy::Manual(
+        insar_core::ManualProxy::new("127.0.0.1", 8080).expect("valid manual proxy"),
+    );
+
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_millis(120);
+    let (kind, msg) = prod
+        .validate_and_resolve_with_lookup(
+            "slow_dns",
+            "https://stalled.example.org/",
+            ProxyPolicy::Direct,
+            None,
+            false,
+            deadline,
+            |_host, _port| {
+                thread::sleep(Duration::from_millis(1_500));
+                Ok(vec!["93.184.216.34:443".parse().expect("ip")])
+            },
+        )
+        .expect_err("stalled DNS must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(kind, TransportErrorKind::Timeout);
+    assert!(msg.contains("timed out"));
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "DNS timeout waited too long: {elapsed:?}"
+    );
+
+    // Timed-out DNS under Manual proxy MUST still fail with Timeout (never delegate).
+    let manual_deadline = std::time::Instant::now() + Duration::from_millis(80);
+    let (manual_kind, _) = prod
+        .validate_and_resolve_with_lookup(
+            "slow_dns_manual",
+            "https://stalled.example.org/",
+            manual_proxy,
+            None,
+            false,
+            manual_deadline,
+            |_host, _port| {
+                thread::sleep(Duration::from_millis(1_500));
+                Err("should not wait".to_owned())
+            },
+        )
+        .expect_err("stalled DNS under manual proxy must time out");
+    assert_eq!(manual_kind, TransportErrorKind::Timeout);
 }
 
 #[test]

@@ -714,8 +714,9 @@ fn redact_emails(text: &str) -> String {
 
     while let Some(rel) = text[idx..].find('@') {
         let at = idx + rel;
-        // Skip URL redaction markers like `https://[REDACTED]@host`.
-        if at >= REDACTED.len() && &text[at - REDACTED.len()..at] == REDACTED {
+        // Skip URL redaction markers like `https://[REDACTED]@host` without
+        // subtracting byte lengths across potential multi-byte UTF-8 boundaries.
+        if text[..at].ends_with(REDACTED) {
             idx = at + 1;
             continue;
         }
