@@ -2507,7 +2507,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, outputs.join(symlink_name)).unwrap();
 
-        let mut sidecar_outputs = vec![
+        let sidecar_outputs = vec![
             json!({
                 "rel_path": "opgd_results.json",
                 "role": "results",
@@ -2539,12 +2539,12 @@ mod tests {
             json!({
                 "rel_path": "/etc/passwd"
             }),
+            #[cfg(unix)]
+            json!({
+                "rel_path": symlink_name,
+                "sha256": good_hash
+            }),
         ];
-        #[cfg(unix)]
-        sidecar_outputs.push(json!({
-            "rel_path": symlink_name,
-            "sha256": good_hash
-        }));
 
         let sidecar_path = outputs.join(WORKER_LINEAGE_SIDECAR_FILENAME);
         let payload = json!({

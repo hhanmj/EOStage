@@ -2609,6 +2609,38 @@ fn archive_sidecar_if_regular(sidecar_path: &Path, archive_dest: &Path) {
     let _ = fs::copy(sidecar_path, archive_dest);
 }
 
+fn merge_verified_sidecar_output(
+    lineage_outputs: &mut Vec<LineageOutput>,
+    vo: &insar_agent::geo_compute::VerifiedSidecarOutput,
+) {
+    if let Some(existing) = lineage_outputs
+        .iter_mut()
+        .find(|lo| lo.rel_path == vo.rel_path)
+    {
+        existing.sha256 = vo.host_sha256.clone();
+        existing.size_bytes = vo.size_bytes;
+        existing.fingerprint_strategy =
+            Some(insar_agent::lineage_fingerprint::FingerprintStrategy::Sha256Full);
+        if existing.crs.is_none() {
+            existing.crs = vo.crs.clone();
+        }
+        if existing.valid_fraction.is_none() {
+            existing.valid_fraction = vo.valid_fraction;
+        }
+    } else {
+        lineage_outputs.push(LineageOutput {
+            rel_path: vo.rel_path.clone(),
+            sha256: vo.host_sha256.clone(),
+            size_bytes: vo.size_bytes,
+            fingerprint_strategy: Some(
+                insar_agent::lineage_fingerprint::FingerprintStrategy::Sha256Full,
+            ),
+            valid_fraction: vo.valid_fraction,
+            crs: vo.crs.clone(),
+        });
+    }
+}
+
 fn finalize_postflight_guard(
     script_rel_path: &str,
     artifacts: &[GeoComputeArtifact],
@@ -3093,107 +3125,82 @@ pub fn execute_geo_compute_request_with_stream(
     let discovered_sidecars = discover_run_sidecars(&workspace_policy.scratch_dir, &outputs_dir);
     let can_merge_into_lineage =
         res.exit_code == 0 && !res.cancelled && !res.timed_out && termination_meta.is_none();
-    let sidecar_manifest_json = if !res.cancelled
-        && !res.timed_out
-        && !discovered_sidecars.is_empty()
-    {
-        let mut parsed_entries = Vec::new();
-        for (idx, sc_path) in discovered_sidecars
-            .iter()
-            .take(MAX_DISCOVERED_SIDECARS)
-            .enumerate()
-        {
-            let archive_name = if idx == 0 && discovered_sidecars.len() == 1 {
-                "worker_lineage_sidecar.json".to_owned()
-            } else {
-                format!("worker_lineage_sidecar_{idx}.json")
-            };
-            archive_sidecar_if_regular(sc_path, &run_dir.join(archive_name));
-            let zone_w_dir = if sc_path.starts_with(&outputs_dir) {
-                &outputs_dir
-            } else {
-                &workspace_policy.scratch_dir
-            };
-            match parse_and_verify_worker_lineage_sidecar(
-                sc_path,
-                zone_w_dir,
-                &workspace_policy.workspace_root,
-                Some(cancel_flag),
-            ) {
-                Ok(report) => {
-                    if can_merge_into_lineage {
-                        for vo in &report.verified_outputs {
-                            if let Some(existing) = lineage_outputs
-                                .iter_mut()
-                                .find(|lo| lo.rel_path == vo.rel_path)
-                            {
-                                existing.sha256 = vo.host_sha256.clone();
-                                existing.size_bytes = vo.size_bytes;
-                                if existing.crs.is_none() {
-                                    existing.crs = vo.crs.clone();
-                                }
-                                if existing.valid_fraction.is_none() {
-                                    existing.valid_fraction = vo.valid_fraction;
-                                }
-                            } else {
-                                lineage_outputs.push(LineageOutput {
-                                    rel_path: vo.rel_path.clone(),
-                                    sha256: vo.host_sha256.clone(),
-                                    size_bytes: vo.size_bytes,
-                                    fingerprint_strategy: Some(
-                                        insar_agent::lineage_fingerprint::FingerprintStrategy::Sha256Full,
-                                    ),
-                                    valid_fraction: vo.valid_fraction,
-                                    crs: vo.crs.clone(),
-                                });
+    let sidecar_manifest_json =
+        if !res.cancelled && !res.timed_out && !discovered_sidecars.is_empty() {
+            let mut parsed_entries = Vec::new();
+            for (idx, sc_path) in discovered_sidecars
+                .iter()
+                .take(MAX_DISCOVERED_SIDECARS)
+                .enumerate()
+            {
+                let archive_name = if idx == 0 && discovered_sidecars.len() == 1 {
+                    "worker_lineage_sidecar.json".to_owned()
+                } else {
+                    format!("worker_lineage_sidecar_{idx}.json")
+                };
+                archive_sidecar_if_regular(sc_path, &run_dir.join(archive_name));
+                let zone_w_dir = if sc_path.starts_with(&outputs_dir) {
+                    &outputs_dir
+                } else {
+                    &workspace_policy.scratch_dir
+                };
+                match parse_and_verify_worker_lineage_sidecar(
+                    sc_path,
+                    zone_w_dir,
+                    &workspace_policy.workspace_root,
+                    Some(cancel_flag),
+                ) {
+                    Ok(report) => {
+                        if can_merge_into_lineage {
+                            for vo in &report.verified_outputs {
+                                merge_verified_sidecar_output(&mut lineage_outputs, vo);
                             }
                         }
+                        parsed_entries.push(json!({
+                            "present": true,
+                            "valid": true,
+                            "merged_into_lineage": can_merge_into_lineage,
+                            "schema_version": report.schema_version,
+                            "generated_at_utc": report.generated_at_utc,
+                            "skill_id": report.skill_id,
+                            "skill_version": report.skill_version,
+                            "seed": report.seed,
+                            "parameters": report.parameters,
+                            "inputs": report.inputs,
+                            "runtime": report.runtime,
+                            "qa_checks": report.qa_checks,
+                            "units": report.units,
+                            "warnings": report.warnings,
+                            "verified_output_count": report.verified_outputs.len(),
+                            "rejected_outputs": report.rejected_outputs,
+                            "hash_mismatches": report.hash_mismatches,
+                        }));
                     }
-                    parsed_entries.push(json!({
+                    Err(err) => parsed_entries.push(json!({
                         "present": true,
-                        "valid": true,
-                        "merged_into_lineage": can_merge_into_lineage,
-                        "schema_version": report.schema_version,
-                        "generated_at_utc": report.generated_at_utc,
-                        "skill_id": report.skill_id,
-                        "skill_version": report.skill_version,
-                        "seed": report.seed,
-                        "parameters": report.parameters,
-                        "inputs": report.inputs,
-                        "runtime": report.runtime,
-                        "qa_checks": report.qa_checks,
-                        "units": report.units,
-                        "warnings": report.warnings,
-                        "verified_output_count": report.verified_outputs.len(),
-                        "rejected_outputs": report.rejected_outputs,
-                        "hash_mismatches": report.hash_mismatches,
-                    }));
+                        "valid": false,
+                        "merged_into_lineage": false,
+                        "error": err.to_string(),
+                    })),
                 }
-                Err(err) => parsed_entries.push(json!({
-                    "present": true,
-                    "valid": false,
-                    "merged_into_lineage": false,
-                    "error": err.to_string(),
-                })),
             }
-        }
-        if parsed_entries.len() == 1 {
-            parsed_entries
-                .pop()
-                .unwrap_or_else(|| json!({ "present": false }))
+            if parsed_entries.len() == 1 {
+                parsed_entries
+                    .pop()
+                    .unwrap_or_else(|| json!({ "present": false }))
+            } else {
+                json!({
+                    "present": true,
+                    "valid": parsed_entries.iter().any(|e| e["valid"] == json!(true)),
+                    "merged_into_lineage": can_merge_into_lineage,
+                    "count": parsed_entries.len(),
+                    "truncated": discovered_sidecars.len() > MAX_DISCOVERED_SIDECARS,
+                    "sidecars": parsed_entries,
+                })
+            }
         } else {
-            json!({
-                "present": true,
-                "valid": parsed_entries.iter().any(|e| e["valid"] == json!(true)),
-                "merged_into_lineage": can_merge_into_lineage,
-                "count": parsed_entries.len(),
-                "truncated": discovered_sidecars.len() > MAX_DISCOVERED_SIDECARS,
-                "sidecars": parsed_entries,
-            })
-        }
-    } else {
-        json!({ "present": false })
-    };
+            json!({ "present": false })
+        };
     // Always unlink discovered sidecars from Zone-W so subsequent runs never re-ingest them.
     for sc_path in &discovered_sidecars {
         if let Ok(meta) = fs::symlink_metadata(sc_path) {
@@ -5319,5 +5326,46 @@ with open(os.path.join(sub_dir, ".eostage_lineage_sidecar.json"), "w", encoding=
         assert_eq!(verify_lineage_chain(&policy.lineage_log).unwrap(), 5);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merging_sidecar_full_digest_updates_sampled_fingerprint_strategy_to_sha256_full() {
+        use insar_agent::geo_compute::VerifiedSidecarOutput;
+        use insar_agent::lineage_fingerprint::FingerprintStrategy;
+
+        let mut lineage_outputs = vec![LineageOutput {
+            rel_path: "scratch/outputs/large_stack.tif".to_owned(),
+            sha256: "1".repeat(64),
+            size_bytes: 70 * 1024 * 1024,
+            fingerprint_strategy: Some(FingerprintStrategy::SampledSha256V1),
+            valid_fraction: None,
+            crs: Some("EPSG:32650".to_owned()),
+        }];
+
+        let verified = VerifiedSidecarOutput {
+            rel_path: "scratch/outputs/large_stack.tif".to_owned(),
+            host_sha256: "a".repeat(64),
+            worker_sha256: Some("a".repeat(64)),
+            hash_mismatch: false,
+            size_bytes: 70 * 1024 * 1024 + 16,
+            role: Some("raster".to_owned()),
+            crs: Some("EPSG:4326".to_owned()),
+            unit: Some("m".to_owned()),
+            vertical_datum: None,
+            valid_fraction: Some(0.95),
+            stats: None,
+        };
+
+        merge_verified_sidecar_output(&mut lineage_outputs, &verified);
+        assert_eq!(lineage_outputs.len(), 1);
+        let merged = &lineage_outputs[0];
+        assert_eq!(merged.sha256, "a".repeat(64));
+        assert_eq!(merged.size_bytes, 70 * 1024 * 1024 + 16);
+        assert_eq!(
+            merged.fingerprint_strategy,
+            Some(FingerprintStrategy::Sha256Full)
+        );
+        assert_eq!(merged.valid_fraction, Some(0.95));
+        assert_eq!(merged.crs.as_deref(), Some("EPSG:32650"));
     }
 }
