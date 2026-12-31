@@ -1,7 +1,7 @@
 /**
- * Canonical 8-Anchor MapLibre Layer Stack for EOStage v0.2.0.
+ * Canonical 9-Anchor MapLibre Layer Stack for EOStage v0.2.0.
  *
- * All 8 anchors are zero-cost hidden background layers injected into
+ * All 9 anchors are zero-cost hidden background layers injected into
  * `buildGlobeMapStyle()`. Every managed layer inserts before its slot anchor,
  * guaranteeing that rasters NEVER bury place labels, catalog footprints,
  * user vectors, deck.gl layers, or the AOI boundary.
@@ -31,6 +31,9 @@ export const MAP_LAYER_ANCHOR_IDS = [
   ANCHOR_DECK_TOP,
   ANCHOR_AOI_TOP,
 ] as const;
+
+/** Canonical bottom-to-top ordering across all 9 MapLibre anchor layers. */
+export const ANCHOR_ORDER_BOTTOM_UP: readonly MapLayerAnchorId[] = MAP_LAYER_ANCHOR_IDS;
 
 export type MapLayerAnchorId = (typeof MAP_LAYER_ANCHOR_IDS)[number];
 
@@ -107,5 +110,36 @@ export function ensureMapLayerAnchors(map: MinimalAnchorMap): void {
       beforeId = firstSymbolLayerId;
     }
     map.addLayer(createAnchorLayerSpec(id), beforeId);
+  }
+}
+
+/**
+ * Verifies that all 9 canonical anchor layers exist on `map` and, when
+ * `map.getStyle()?.layers` is available, appear in strictly ascending
+ * bottom-to-top order. Throws an `Error` on the first violation.
+ */
+export function assertAnchorOrder(map: MinimalAnchorMap): void {
+  for (const id of ANCHOR_ORDER_BOTTOM_UP) {
+    if (!map.getLayer(id)) {
+      throw new Error(`Missing MapLibre anchor layer: ${id}`);
+    }
+  }
+  const styleLayers = typeof map.getStyle === "function" ? map.getStyle()?.layers : undefined;
+  if (!Array.isArray(styleLayers)) return;
+
+  let prevIdx = -1;
+  let prevId: MapLayerAnchorId | null = null;
+  for (const id of ANCHOR_ORDER_BOTTOM_UP) {
+    const idx = styleLayers.findIndex((layer) => layer?.id === id);
+    if (idx < 0) {
+      throw new Error(`Anchor layer missing from style stack: ${id}`);
+    }
+    if (idx <= prevIdx) {
+      throw new Error(
+        `MapLibre anchor order violation: ${prevId} (index ${prevIdx}) must be strictly below ${id} (index ${idx})`,
+      );
+    }
+    prevIdx = idx;
+    prevId = id;
   }
 }

@@ -2,7 +2,7 @@
  * Idempotent MapLibre Layer Reconciler for EOStage v0.2.0.
  *
  * Reconciles `MapLayerRecord[]` (bottom-to-top) from `MapLayerRegistry` into a
- * MapLibre GL JS instance using the 8 canonical `eostage-anchor-*` layers:
+ * MapLibre GL JS instance using the 9 canonical `eostage-anchor-*` layers:
  * - Rasters ALWAYS mount below `eostage-anchor-raster-top` (never burying place
  *   labels, catalog footprints, user vectors, or AOI).
  * - Vectors ALWAYS mount below `eostage-anchor-vector-top` (or
