@@ -2031,7 +2031,9 @@
    },
    "effect": "read",
    "resource": "local",
-   "known_limitations": [],
+   "known_limitations": [
+    "Declarative skill packs containing skill-pack.manifest.v1.json enforce manifest file allowlists, canonical content-digest verification, SemVer host compatibility gating, and default-deny mcp.tools opt-in."
+   ],
    "capability_boundaries": {
     "execution_mode": "local_inspect",
     "requires_credentials": [],
@@ -2040,6 +2042,21 @@
       "scenario": "reading arbitrary files outside the installed skill folders",
       "redirect_to": "unsupported",
       "reason": "skill_read resolves only relative paths inside built-in, custom and plugin skills"
+     },
+     {
+      "scenario": "reading files not declared in a declarative skill pack manifest.files allowlist",
+      "redirect_to": "unsupported",
+      "code": "FILE_OUTSIDE_ALLOWLIST"
+     },
+     {
+      "scenario": "loading a skill pack whose canonical content digest differs from its pinned digest",
+      "redirect_to": "unsupported",
+      "code": "DIGEST_MISMATCH"
+     },
+     {
+      "scenario": "loading a skill pack incompatible with the running host SemVer range or API version",
+      "redirect_to": "unsupported",
+      "code": "HOST_VERSION_INCOMPATIBLE"
      }
     ]
    }
@@ -2704,6 +2721,18 @@
    {
     "scenario": "submitting a multi-step workspace plan",
     "redirect_to": "propose_plan"
+   },
+   {
+    "scenario": "exposing declarative skill-pack MCP tools without explicit digest-bound mcp.tools opt-in",
+    "redirect_to": "manual_workflow",
+    "reason": "Enable mcp.tools explicitly for the verified skill pack digest in Plugins & Skills",
+    "code": "MCP_TOOLS_NOT_OPTED_IN"
+   },
+   {
+    "scenario": "writing output files outside the session output directory or overwriting existing files",
+    "redirect_to": "unsupported",
+    "reason": "Catalog-first tools confine outputs to plain unique filenames under the session output root",
+    "code": "OUTPUT_PATH_CONFINED"
    }
   ]
  }

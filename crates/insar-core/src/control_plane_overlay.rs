@@ -21,8 +21,11 @@ use crate::ed25519_trust::{
 };
 
 pub const CONTROL_PLANE_ARTIFACT_TYPE: &str = "eostage.control_plane_overlay.v1";
+pub const CONTROL_PLANE_SKILL_CATALOG_ARTIFACT_TYPE: &str = "eostage.skill_pack_catalog.v1";
 pub const SUPPORTED_CONTROL_PLANE_SCHEMA_VERSION: u32 = 1;
 pub const EMBEDDED_OVERLAY_BASELINE_REVISION: u64 = 0;
+pub const ALLOWED_SKILL_CATALOG_PATH_PREFIXES: &[&str] =
+    &["/eostage/v1/control-plane/", "/control-plane/"];
 
 pub const MIN_REFRESH_HINT_SECONDS: u64 = 21_600; // 6 hours
 pub const MAX_REFRESH_HINT_SECONDS: u64 = 43_200; // 12 hours
@@ -304,6 +307,16 @@ pub struct ReleaseNoticeV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SkillPackCatalogPointerV1 {
+    pub artifact_type: String,
+    pub revision: u64,
+    pub json_path: String,
+    pub sig_path: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlPlaneOverlayV1 {
     pub artifact_type: String,
     pub schema_version: u32,
@@ -318,6 +331,8 @@ pub struct ControlPlaneOverlayV1 {
     pub catalog_overlays: CatalogOverlaysV1,
     #[serde(default)]
     pub release_notice: Option<ReleaseNoticeV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_pack_catalog: Option<SkillPackCatalogPointerV1>,
 }
 
 fn default_refresh_hint_seconds() -> u64 {
@@ -539,6 +554,55 @@ pub fn validate_control_plane_overlay(
     validate_catalog_overlays(&overlay.catalog_overlays)?;
     if let Some(notice) = &overlay.release_notice {
         validate_release_notice(notice)?;
+    }
+    if let Some(pointer) = &overlay.skill_pack_catalog {
+        validate_skill_pack_catalog_pointer(pointer)?;
+    }
+    Ok(())
+}
+
+fn validate_skill_pack_catalog_pointer(
+    pointer: &SkillPackCatalogPointerV1,
+) -> Result<(), OverlayError> {
+    if pointer.artifact_type != CONTROL_PLANE_SKILL_CATALOG_ARTIFACT_TYPE {
+        return Err(OverlayError::ArtifactTypeMismatch(format!(
+            "expected {CONTROL_PLANE_SKILL_CATALOG_ARTIFACT_TYPE}, got {}",
+            pointer.artifact_type
+        )));
+    }
+    if pointer.revision == 0 {
+        return Err(OverlayError::SchemaInvalid(
+            "skill_pack_catalog.revision must be >= 1".to_owned(),
+        ));
+    }
+    validate_safe_absolute_path(&pointer.json_path, "skill_pack_catalog.json_path")?;
+    validate_safe_absolute_path(&pointer.sig_path, "skill_pack_catalog.sig_path")?;
+    let json_allowed = ALLOWED_SKILL_CATALOG_PATH_PREFIXES
+        .iter()
+        .any(|prefix| pointer.json_path.starts_with(prefix));
+    let sig_allowed = ALLOWED_SKILL_CATALOG_PATH_PREFIXES
+        .iter()
+        .any(|prefix| pointer.sig_path.starts_with(prefix));
+    if !json_allowed || !sig_allowed {
+        return Err(OverlayError::UrlDisallowed(
+            "skill_pack_catalog paths must reside under allowlisted control-plane prefixes"
+                .to_owned(),
+        ));
+    }
+    if pointer.sig_path != format!("{}.sig", pointer.json_path) {
+        return Err(OverlayError::SchemaInvalid(
+            "skill_pack_catalog.sig_path must equal json_path + '.sig'".to_owned(),
+        ));
+    }
+    let valid_sha = pointer.sha256.len() == 64
+        && pointer
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !valid_sha {
+        return Err(OverlayError::SchemaInvalid(
+            "skill_pack_catalog.sha256 must be 64 lowercase hex characters".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -1381,6 +1445,76 @@ mod tests {
                 .unwrap_err()
                 .code(),
             "OVERLAY_VALIDITY_WINDOW_TOO_LONG"
+        );
+    }
+
+    #[test]
+    fn validates_optional_skill_pack_catalog_pointer_and_rejects_bad_paths() {
+        let (pair, trusted) = make_keypair();
+        let _guard = install_test_trusted_keys(vec![trusted]);
+
+        // Valid pointer succeeds.
+        let mut with_ptr = sample_overlay_json();
+        with_ptr["skill_pack_catalog"] = json!({
+            "artifact_type": CONTROL_PLANE_SKILL_CATALOG_ARTIFACT_TYPE,
+            "revision": 7,
+            "json_path": "/eostage/v1/control-plane/skill-catalog.v1.json",
+            "sig_path": "/eostage/v1/control-plane/skill-catalog.v1.json.sig",
+            "sha256": "a".repeat(64)
+        });
+        let raw = serde_json::to_vec(&with_ptr).unwrap();
+        let sig = sign_bytes(&pair, &raw);
+        let parsed = verify_and_parse_control_plane_overlay(&raw, &sig, fixed_now(), 0).unwrap();
+        assert_eq!(parsed.skill_pack_catalog.as_ref().unwrap().revision, 7);
+
+        // Wrong artifact_type rejected.
+        let mut bad_type = with_ptr.clone();
+        bad_type["skill_pack_catalog"]["artifact_type"] = json!("wrong.type");
+        let raw_bad = serde_json::to_vec(&bad_type).unwrap();
+        let sig_bad = sign_bytes(&pair, &raw_bad);
+        assert_eq!(
+            verify_and_parse_control_plane_overlay(&raw_bad, &sig_bad, fixed_now(), 0)
+                .unwrap_err()
+                .code(),
+            "OVERLAY_ARTIFACT_TYPE_MISMATCH"
+        );
+
+        // Disallowed prefix / traversal rejected.
+        let mut bad_prefix = with_ptr.clone();
+        bad_prefix["skill_pack_catalog"]["json_path"] = json!("/evil/skill-catalog.v1.json");
+        bad_prefix["skill_pack_catalog"]["sig_path"] = json!("/evil/skill-catalog.v1.json.sig");
+        let raw_prefix = serde_json::to_vec(&bad_prefix).unwrap();
+        let sig_prefix = sign_bytes(&pair, &raw_prefix);
+        assert_eq!(
+            verify_and_parse_control_plane_overlay(&raw_prefix, &sig_prefix, fixed_now(), 0)
+                .unwrap_err()
+                .code(),
+            "OVERLAY_URL_DISALLOWED"
+        );
+
+        // Mismatched sig_path rejected.
+        let mut bad_sig_path = with_ptr.clone();
+        bad_sig_path["skill_pack_catalog"]["sig_path"] =
+            json!("/eostage/v1/control-plane/other.sig");
+        let raw_sp = serde_json::to_vec(&bad_sig_path).unwrap();
+        let sig_sp = sign_bytes(&pair, &raw_sp);
+        assert_eq!(
+            verify_and_parse_control_plane_overlay(&raw_sp, &sig_sp, fixed_now(), 0)
+                .unwrap_err()
+                .code(),
+            "OVERLAY_SCHEMA_INVALID"
+        );
+
+        // Bad sha256 rejected.
+        let mut bad_sha = with_ptr;
+        bad_sha["skill_pack_catalog"]["sha256"] = json!("NOT-HEX");
+        let raw_sha = serde_json::to_vec(&bad_sha).unwrap();
+        let sig_sha = sign_bytes(&pair, &raw_sha);
+        assert_eq!(
+            verify_and_parse_control_plane_overlay(&raw_sha, &sig_sha, fixed_now(), 0)
+                .unwrap_err()
+                .code(),
+            "OVERLAY_SCHEMA_INVALID"
         );
     }
 }

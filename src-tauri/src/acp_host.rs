@@ -3981,9 +3981,20 @@ for raw in sys.stdin:
             "method": "tools/call",
             "params": {"name": "eostage_code_runner_run", "arguments": {"script_id": "s1"}}
         })
+        tool_names = {t["name"] for t in list_res["result"]["tools"]}
+        expected_meta = {
+            "eostage_catalog",
+            "eostage_schema",
+            "eostage_execute",
+            "eostage_job",
+            "eostage_read_result",
+        }
         ok = (
             init_res["result"]["protocolVersion"] == "2025-03-26"
-            and len(list_res["result"]["tools"]) == 10
+            and len(list_res["result"]["tools"]) == 15
+            and expected_meta.issubset(tool_names)
+            and "eostage_get_workspace_state" in tool_names
+            and "eostage_code_runner_run" in tool_names
             and read_res["result"]["isError"] is False
             and confirm_res["result"]["isError"] is False
         )
@@ -4497,7 +4508,20 @@ for raw in sys.stdin:
         assert!(!out_str.contains(&discovered.token));
         let resp: Value = serde_json::from_str(out_str.trim()).unwrap();
         assert_eq!(resp["id"], json!(1));
-        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 10);
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 15);
+        for meta in [
+            "eostage_catalog",
+            "eostage_schema",
+            "eostage_execute",
+            "eostage_job",
+            "eostage_read_result",
+        ] {
+            assert!(
+                tools.iter().any(|t| t["name"] == meta),
+                "missing catalog-first meta-tool {meta}"
+            );
+        }
 
         // Shutdown stops server and removes endpoint file cleanly.
         manager.shutdown_all();
