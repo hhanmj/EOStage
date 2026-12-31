@@ -1376,6 +1376,44 @@ fn open_science_commands_are_registered_and_guarded() {
 }
 
 #[test]
+fn egms_commands_are_registered_and_guarded() {
+    let shell = include_str!("../src/lib.rs");
+    let egms_cmds = include_str!("../src/egms_commands.rs");
+
+    for command in [
+        "egms_credential_status",
+        "egms_credential_save",
+        "egms_credential_clear",
+        "egms_search_tiles",
+        "egms_download_tile",
+    ] {
+        assert!(
+            shell.contains(&format!("egms_commands::{command},")),
+            "{command} must be registered in generate_handler!"
+        );
+        let body = command_block(egms_cmds, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must be async"
+        );
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{command} must validate application window"
+        );
+        assert!(
+            body.contains("tauri::async_runtime::spawn_blocking("),
+            "{command} must run off the window thread"
+        );
+        if matches!(command, "egms_search_tiles" | "egms_download_tile") {
+            assert!(
+                body.contains("state.ordinary_proxy_policy()"),
+                "{command} must respect app network proxy policy"
+            );
+        }
+    }
+}
+
+#[test]
 fn wsl2_commands_are_registered_and_guarded() {
     let shell = include_str!("../src/lib.rs");
     let wsl2_cmds = include_str!("../src/wsl2_commands.rs");

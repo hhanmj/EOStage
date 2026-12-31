@@ -241,6 +241,15 @@ pub const IGS_GIM_IDENTITY_RULE_ID: &str = "cddis.ionex.gim-id.v1";
 pub const IGS_GIM_FILENAME_RULE_ID: &str = "cddis.ionex.filename.v1";
 pub const IGS_GIM_RESOLVER_POLICY_ID: &str = "cddis.ionex.https.v1";
 
+pub const EGMS_PROFILE_ID: &str = "clms.egms.deformation.collection.v1";
+pub const EGMS_LOGICAL_DATASET: &str = "sar.clms.egms.deformation.v1";
+pub const EGMS_PROVIDER_ID: &str = "clms.egms.archive";
+pub const EGMS_NATIVE_COLLECTION_ID: &str = "EGMS";
+pub const EGMS_REQUIRED_PRODUCT_TYPE: &str = "EGMS_DEFORMATION";
+pub const EGMS_IDENTITY_RULE_ID: &str = "clms.egms.tile-id.v1";
+pub const EGMS_FILENAME_RULE_ID: &str = "clms.egms.zip-filename.v1";
+pub const EGMS_RESOLVER_POLICY_ID: &str = "clms.egms.archive-oauth2-zip.v1";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NisarRslcProductSpecificationProfile {
     pub registry_version: u32,
@@ -930,6 +939,22 @@ static IGS_GIM_PROFILE: CollectionProfile = CollectionProfile {
     native_role_mappings: &[],
 };
 
+static EGMS_PROFILE: CollectionProfile = CollectionProfile {
+    profile_id: EGMS_PROFILE_ID,
+    logical_dataset: EGMS_LOGICAL_DATASET,
+    provider_id: EGMS_PROVIDER_ID,
+    native_collection_id: EGMS_NATIVE_COLLECTION_ID,
+    supplemental_provider_id: "none",
+    supplemental_collection_id: "none",
+    required_product_type: EGMS_REQUIRED_PRODUCT_TYPE,
+    identity_rule_id: EGMS_IDENTITY_RULE_ID,
+    filename_rule_id: EGMS_FILENAME_RULE_ID,
+    resolver_policy_id: EGMS_RESOLVER_POLICY_ID,
+    delivery_model: CatalogDeliveryModel::ArchiveFirst,
+    production_enabled: true,
+    native_role_mappings: &[],
+};
+
 static EARTH_SEARCH_SENTINEL2_L2A_PROFILE: CollectionProfile = CollectionProfile {
     profile_id: EARTH_SEARCH_SENTINEL2_L2A_PROFILE_ID,
     logical_dataset: "optical.sentinel-2.l2a",
@@ -952,7 +977,7 @@ static EARTH_SEARCH_SENTINEL2_L2A_PROFILE: CollectionProfile = CollectionProfile
 /// Exact collection profiles form one source-keyed registry. Adding another
 /// channel for an existing product extends this table instead of teaching
 /// `for_source` another product-specific branch.
-static COLLECTION_PROFILES: [&CollectionProfile; 25] = [
+static COLLECTION_PROFILES: [&CollectionProfile; 26] = [
     &SENTINEL2_L2A_PROFILE,
     &MPC_SENTINEL2_L2A_PROFILE,
     &EARTH_SEARCH_SENTINEL2_L2A_PROFILE,
@@ -969,6 +994,7 @@ static COLLECTION_PROFILES: [&CollectionProfile; 25] = [
     &BHOONIDHI_PROFILE,
     &OPERA_S1_PROFILE,
     &LICSAR_PROFILE,
+    &EGMS_PROFILE,
     &ASTER_GDEM_V3_PROFILE,
     &USGS_EARTHQUAKE_PROFILE,
     &NGL_GNSS_PROFILE,
@@ -1099,6 +1125,7 @@ impl CollectionProfileRegistry {
             value if value == BHOONIDHI_PROFILE.logical_dataset => Some(&BHOONIDHI_PROFILE),
             value if value == OPERA_S1_PROFILE.logical_dataset => Some(&OPERA_S1_PROFILE),
             value if value == LICSAR_PROFILE.logical_dataset => Some(&LICSAR_PROFILE),
+            value if value == EGMS_PROFILE.logical_dataset => Some(&EGMS_PROFILE),
             value if value == ASTER_GDEM_V3_PROFILE.logical_dataset => Some(&ASTER_GDEM_V3_PROFILE),
             value if value == USGS_EARTHQUAKE_PROFILE.logical_dataset => {
                 Some(&USGS_EARTHQUAKE_PROFILE)

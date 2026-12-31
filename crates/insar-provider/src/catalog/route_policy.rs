@@ -28,7 +28,8 @@ use super::mpc_hls::{
 
 use super::collection_profile::{
     ASTER_GDEM_V3_LOGICAL_DATASET, ASTER_GDEM_V3_NATIVE_COLLECTION_ID, ASTER_GDEM_V3_PROFILE_ID,
-    ASTER_GDEM_V3_PROVIDER_ID, ERA5_LOGICAL_DATASET, ERA5_NATIVE_COLLECTION_ID, ERA5_PROFILE_ID,
+    ASTER_GDEM_V3_PROVIDER_ID, EGMS_LOGICAL_DATASET, EGMS_NATIVE_COLLECTION_ID, EGMS_PROFILE_ID,
+    EGMS_PROVIDER_ID, ERA5_LOGICAL_DATASET, ERA5_NATIVE_COLLECTION_ID, ERA5_PROFILE_ID,
     ERA5_PROVIDER_ID, IGS_GIM_LOGICAL_DATASET, IGS_GIM_NATIVE_COLLECTION_ID, IGS_GIM_PROFILE_ID,
     IGS_GIM_PROVIDER_ID, LICSAR_LOGICAL_DATASET, LICSAR_NATIVE_COLLECTION_ID, LICSAR_PROFILE_ID,
     LICSAR_PROVIDER_ID, NGL_GNSS_LOGICAL_DATASET, NGL_GNSS_NATIVE_COLLECTION_ID,
@@ -57,6 +58,7 @@ pub const NISAR_ROUTE_ID: &str = "asf.nisar.l.rslc.provisional.route.v1";
 pub const BHOONIDHI_ROUTE_ID: &str = "bhoonidhi.nisar.s.ssar.rslc.route.v1";
 pub const OPERA_S1_ROUTE_ID: &str = "route.asf.opera-s1.catalog.v1";
 pub const LICSAR_ROUTE_ID: &str = "route.comet.licsar.catalog.v1";
+pub const EGMS_ROUTE_ID: &str = "route.clms.egms.archive.v1";
 pub const ASTER_GDEM_V3_ROUTE_ID: &str = "route.lpdaac.aster-gdem-v3.earthdata.v1";
 pub const USGS_EARTHQUAKE_ROUTE_ID: &str = "route.usgs.earthquake.fdsn.v1";
 pub const NGL_GNSS_ROUTE_ID: &str = "route.unr.ngl.geodesy.v1";
@@ -115,6 +117,15 @@ const BHOONIDHI_SUPPORTED_FILTER_KEYS: &[&str] = &[
 ];
 const OPERA_S1_SUPPORTED_FILTER_KEYS: &[&str] = &["datetime", "track", "frame", "flight_direction"];
 const LICSAR_SUPPORTED_FILTER_KEYS: &[&str] = &["datetime", "track", "frame"];
+const EGMS_SUPPORTED_FILTER_KEYS: &[&str] = &[
+    "levels",
+    "releases",
+    "directions",
+    "swaths",
+    "ortho_components",
+    "relative_orbits",
+    "burst_cycles",
+];
 const ASTER_GDEM_V3_SUPPORTED_FILTER_KEYS: &[&str] = &["datetime"];
 const USGS_EARTHQUAKE_SUPPORTED_FILTER_KEYS: &[&str] =
     &["datetime", "min_magnitude", "max_magnitude", "max_depth_km"];
@@ -299,6 +310,17 @@ const LICSAR_ROUTE: DatasetRoutePolicy = DatasetRoutePolicy {
     supported_filter_keys: LICSAR_SUPPORTED_FILTER_KEYS,
 };
 
+const EGMS_ROUTE: DatasetRoutePolicy = DatasetRoutePolicy {
+    route_id: EGMS_ROUTE_ID,
+    logical_dataset: EGMS_LOGICAL_DATASET,
+    provider_id: EGMS_PROVIDER_ID,
+    native_collection_id: EGMS_NATIVE_COLLECTION_ID,
+    catalogue_aoi_crs: "EPSG:4326",
+    collection_profile_id: EGMS_PROFILE_ID,
+    production_enabled: true,
+    supported_filter_keys: EGMS_SUPPORTED_FILTER_KEYS,
+};
+
 const ASTER_GDEM_V3_ROUTE: DatasetRoutePolicy = DatasetRoutePolicy {
     route_id: ASTER_GDEM_V3_ROUTE_ID,
     logical_dataset: ASTER_GDEM_V3_LOGICAL_DATASET,
@@ -410,6 +432,7 @@ const ROUTES: &[DatasetRoutePolicy] = &[
     BHOONIDHI_ROUTE,
     OPERA_S1_ROUTE,
     LICSAR_ROUTE,
+    EGMS_ROUTE,
     ASTER_GDEM_V3_ROUTE,
     USGS_EARTHQUAKE_ROUTE,
     NGL_GNSS_ROUTE,
