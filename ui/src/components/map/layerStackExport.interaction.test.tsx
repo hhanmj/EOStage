@@ -380,7 +380,7 @@ test("vector export helpers sanitize filenames and fall back to AOI bbox polygon
     origin: "aoi_boundary" as const,
     renderKind: "aoi_outline" as const,
     groupId: "aoi" as const,
-    zSlot: "eostage-anchor-aoi" as const,
+    zSlot: "eostage-anchor-aoi-top" as const,
     title: "BBox AOI",
     pinned: true,
     removable: false,

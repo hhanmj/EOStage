@@ -14,6 +14,7 @@ import {
   registerTestDesktopShellBridge,
 } from "@/lib/desktopShellBridge";
 import { createWorkbenchTestDesktopShellBridge } from "@/test-utils/workbenchDesktopBridge";
+import { computeUnifiedBaseLayerId } from "@/lib/spatial/unifiedMapLibreRenderer";
 import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
 import { WaybackPanel } from "./WaybackPanel";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
@@ -750,7 +751,7 @@ test("[2026-11-20 Items 1/2/6] Sticky stack popover, basemap jump + Carto fallba
       getBearing() { return 0; }
       project(c: [number, number]) { return { x: c[0], y: c[1] }; }
       unproject(p: [number, number]) { return { lng: p[0], lat: p[1] }; }
-      queryRenderedFeatures(_pt: any, opts: any) { return opts?.layers?.includes("globe-scene-fill") ? [{ properties: { sceneId: "S1A-STACK-01" } }] : []; }
+      queryRenderedFeatures(_pt: any, opts: any) { return opts?.layers?.includes(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`) ? [{ properties: { sceneId: "S1A-STACK-01" } }] : []; }
       getCanvas() { return { style: { cursor: "" }, addEventListener() {}, removeEventListener() {} }; }
       getCanvasContainer() { return document.createElement("div"); }
       getContainer() { return null; }
@@ -790,7 +791,7 @@ test("[2026-11-20 Items 1/2/6] Sticky stack popover, basemap jump + Carto fallba
 
   try {
     // 1. Trigger stack popover by clicking footprint polygon on MapLibre canvas
-    await waitFor(() => assert.ok(mapLayers.has("globe-scene-fill")));
+    await waitFor(() => assert.ok(mapLayers.has(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`)));
     const clickFootprint = () => act(() => emitMap("click", { point: { x: 117.2, y: 31.8 } }));
     clickFootprint();
     const stackDialog = await view.findByRole("dialog", { name: "同幅影像清单" });
@@ -1176,7 +1177,7 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
       getBearing() { return 0; }
       project(c: [number, number]) { return { x: c[0], y: c[1] }; }
       unproject(p: [number, number]) { return { lng: p[0], lat: p[1] }; }
-      queryRenderedFeatures(_pt: any, opts: any) { return opts?.layers?.includes("globe-scene-fill") ? [{ properties: { sceneId: "S1A-OVERLAP-01" } }] : []; }
+      queryRenderedFeatures(_pt: any, opts: any) { return opts?.layers?.includes(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`) ? [{ properties: { sceneId: "S1A-OVERLAP-01" } }] : []; }
       getCanvas() { return { style: { cursor: "" }, addEventListener() {}, removeEventListener() {} }; }
       getCanvasContainer() { return document.createElement("div"); }
       getContainer() { return null; }
@@ -1200,7 +1201,7 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     assert.ok(dock.className.includes("flex-col-reverse"));
     assert.ok(dock.className.includes("z-[760]"));
 
-    await waitFor(() => assert.ok(dLayers.has("globe-scene-fill")));
+    await waitFor(() => assert.ok(dLayers.has(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`)));
     act(() => emitDeclutterMap("click", { point: { x: 117.2, y: 31.8 } }));
     await declutterView.findByRole("dialog", { name: "同幅影像清单" });
     const stackWrap = declutterView.getByTestId("map-stack-overlay-container");
@@ -1275,7 +1276,7 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     </div>,
   );
   try {
-    await waitFor(() => assert.ok(dLayers.has("globe-scene-fill")));
+    await waitFor(() => assert.ok(dLayers.has(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`)));
     act(() => emitDeclutterMap("click", { point: { x: 117.2, y: 31.8 } }));
     await declutterShiftedView.findByRole("dialog", { name: "同幅影像清单" });
     const stackWrap = declutterShiftedView.getByTestId("map-stack-overlay-container");
@@ -1358,7 +1359,7 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     </div>,
   );
   try {
-    await waitFor(() => assert.ok(dLayers.has("globe-scene-fill")));
+    await waitFor(() => assert.ok(dLayers.has(`${computeUnifiedBaseLayerId("workbench:scene-footprints")}-fill`)));
     act(() => emitDeclutterMap("click", { point: { x: 117.2, y: 31.8 } }));
     await defaultView.findByRole("dialog", { name: "同幅影像清单" });
     const stackWrap = defaultView.getByTestId("map-stack-overlay-container");

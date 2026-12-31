@@ -207,6 +207,7 @@ import {
   getUnifiedLayerTileUrl,
   isValidBboxTuple,
 } from "@/lib/mapLayers/layerInputHelpers";
+import { computeUnifiedSourceId } from "@/lib/spatial/unifiedMapLibreRenderer";
 import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
 import { useUnifiedMapLayerWorkspace } from "@/lib/mapLayers/useUnifiedMapLayerStore";
 import { isLayerEffectivelyVisible } from "@/lib/mapLayers/unifiedZOrder";
@@ -287,6 +288,8 @@ import {
   MAP_ASC_COLOR,
   MAP_DESC_COLOR,
   MAP_GENERAL_FOOTPRINT_COLOR,
+  MAP_OPTICAL_FOOTPRINT_COLOR,
+  sceneFootprintColor,
 } from "@/lib/sceneFootprintColor";
 import {
   deriveVectorExportFilenameStem,
@@ -3726,8 +3729,14 @@ function WorkbenchMapComponent({
       });
     };
 
-    if (isValidBbox(aoiBbox)) {
-      const aoiTuple = bboxLikeToTuple(aoiBbox);
+    const aoiEffectiveBbox =
+      isValidBbox(aoiBbox)
+        ? aoiBbox
+        : smokeMode
+          ? projectBboxForMapProvider(UI_SMOKE_AOI_BBOX, providerCrs)
+          : null;
+    if (isValidBbox(aoiEffectiveBbox)) {
+      const aoiTuple = bboxLikeToTuple(aoiEffectiveBbox);
       upsertDerived({
         id: "aoi:active",
         origin: "aoi_boundary",
@@ -3748,7 +3757,7 @@ function WorkbenchMapComponent({
         },
         payload: {
           renderKind: "aoi_outline",
-          geojson: (aoiGeometry as Record<string, unknown> | null | undefined) ?? null,
+          geojson: ((renderedAoi ?? aoiGeometry) as Record<string, unknown> | null | undefined) ?? null,
           bbox: aoiTuple,
         },
       });
@@ -3799,6 +3808,67 @@ function WorkbenchMapComponent({
       });
     }
 
+    // Transient overlays lifted into the unified rendering pipeline (hidden from Layer Stack panel).
+    for (const overlay of multiSourceOverlayLayers) {
+      if (!overlay.visible || overlay.scenes.length === 0) continue;
+      const msFeatures: Array<{ type: "Feature"; properties: Record<string, unknown>; geometry: unknown }> = [];
+      for (const sc of overlay.scenes.slice(0, MAP_SCENE_DISPLAY_LIMIT)) {
+        const geom =
+          sc.footprint_geojson ??
+          (isValidBbox(sc.footprint_bbox)
+            ? {
+                type: "Polygon",
+                coordinates: [
+                  [
+                    [sc.footprint_bbox.west, sc.footprint_bbox.south],
+                    [sc.footprint_bbox.east, sc.footprint_bbox.south],
+                    [sc.footprint_bbox.east, sc.footprint_bbox.north],
+                    [sc.footprint_bbox.west, sc.footprint_bbox.north],
+                    [sc.footprint_bbox.west, sc.footprint_bbox.south],
+                  ],
+                ],
+              }
+            : null);
+        if (geom) {
+          msFeatures.push({
+            type: "Feature",
+            properties: { kind: "multisource-scene", batchId: overlay.batchId },
+            geometry: geom,
+          });
+        }
+      }
+      if (msFeatures.length > 0) {
+        upsertDerived({
+          id: `multisource-overlay:${overlay.batchId}`,
+          origin: "search_footprint",
+          renderKind: "geojson_vector",
+          title: overlay.sourceLabel,
+          pinned: true,
+          removable: false,
+          reorderable: true,
+          swipeEligible: false,
+          style: {
+            visible: true,
+            opacity: 0.88,
+            blendMode: "normal",
+            strokeColor: overlay.color,
+            fillColor: overlay.color,
+            fillOpacity: 0,
+            strokeWidth: 1.4,
+          },
+          metadata: {
+            panelHidden: true,
+            dashArray: [3, 2],
+          },
+          payload: {
+            renderKind: "geojson_vector",
+            data: { type: "FeatureCollection", features: msFeatures },
+            featureCount: msFeatures.length,
+          },
+        });
+      }
+    }
+
     if (scenes.length > 0) {
       const footprintBboxes = scenes
         .map((scene) => scene.footprint_bbox)
@@ -3818,14 +3888,34 @@ function WorkbenchMapComponent({
           : null;
       const footprintFeatures = scenes
         .map((scene) => {
-          const geom = scene.footprint_geojson;
+          const geom =
+            scene.footprint_geojson ??
+            (isValidBbox(scene.footprint_bbox)
+              ? {
+                  type: "Polygon",
+                  coordinates: [
+                    [
+                      [scene.footprint_bbox.west, scene.footprint_bbox.south],
+                      [scene.footprint_bbox.east, scene.footprint_bbox.south],
+                      [scene.footprint_bbox.east, scene.footprint_bbox.north],
+                      [scene.footprint_bbox.west, scene.footprint_bbox.north],
+                      [scene.footprint_bbox.west, scene.footprint_bbox.south],
+                    ],
+                  ],
+                }
+              : null);
           if (!geom || typeof geom !== "object") return null;
+          const sid = sceneIdentity(scene);
           return {
             type: "Feature",
+            id: sid,
             properties: {
-              sceneId: sceneIdentity(scene),
+              sceneId: sid,
+              sceneLabel: scene.product_key || scene.scene_id || sid,
               orbitDirection: scene.orbit_direction ?? "",
-              selected: selectedSceneId !== null && sceneIdentity(scene) === selectedSceneId,
+              isOptical: isOpticalScene(scene),
+              color: sceneFootprintColor(scene),
+              selected: selectedSceneId !== null && sid === selectedSceneId,
             },
             geometry: geom,
           };
@@ -3857,6 +3947,103 @@ function WorkbenchMapComponent({
           renderKind: "geojson_vector",
           data: { type: "FeatureCollection", features: footprintFeatures },
           featureCount: footprintFeatures.length,
+        },
+      });
+      // Ensure active scene footprints stay strictly above background dashed multisource overlays.
+      if (nextIds.has("workbench:scene-footprints")) {
+        const wsSnap = unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId);
+        const fpIdx = wsSnap.orderedLayerIds.indexOf("workbench:scene-footprints");
+        const firstOverlayIdx = wsSnap.orderedLayerIds.findIndex((id) =>
+          id.startsWith("multisource-overlay:"),
+        );
+        if (firstOverlayIdx >= 0 && fpIdx > firstOverlayIdx) {
+          unifiedMapLayerStore.reorderLayer(
+            mapWorkspaceId,
+            "workbench:scene-footprints",
+            firstOverlayIdx,
+          );
+        }
+      }
+    }
+
+    if (renderedCandidateBboxes.length > 0) {
+      const candFeatures = renderedCandidateBboxes
+        .filter((b) => isValidBbox(b))
+        .map((b, idx) => ({
+          type: "Feature" as const,
+          properties: { kind: "admin-candidate", index: idx },
+          geometry: {
+            type: "Polygon",
+            coordinates: [[[b.west, b.south], [b.east, b.south], [b.east, b.north], [b.west, b.north], [b.west, b.south]]],
+          },
+        }));
+      if (candFeatures.length > 0) {
+        upsertDerived({
+          id: "transient:admin-candidates",
+          origin: "search_footprint",
+          renderKind: "geojson_vector",
+          title: "admin-candidates",
+          pinned: true,
+          removable: false,
+          reorderable: false,
+          swipeEligible: false,
+          style: {
+            visible: true,
+            opacity: 1,
+            blendMode: "normal",
+            strokeColor: MAP_GENERAL_FOOTPRINT_COLOR,
+            fillColor: MAP_GENERAL_FOOTPRINT_COLOR,
+            fillOpacity: 0.05,
+            strokeWidth: 1.5,
+          },
+          metadata: { panelHidden: true, dashArray: [4, 4] },
+          payload: {
+            renderKind: "geojson_vector",
+            data: { type: "FeatureCollection", features: candFeatures },
+            featureCount: candFeatures.length,
+          },
+        });
+      }
+    }
+
+    if (renderedDemEnvelopeBbox && isValidBbox(renderedDemEnvelopeBbox)) {
+      const d = renderedDemEnvelopeBbox;
+      upsertDerived({
+        id: "transient:dem-envelope",
+        origin: "search_footprint",
+        renderKind: "geojson_vector",
+        title: "dem-envelope",
+        bbox: [d.west, d.south, d.east, d.north],
+        pinned: true,
+        removable: false,
+        reorderable: false,
+        swipeEligible: false,
+        style: {
+          visible: true,
+          opacity: 1,
+          blendMode: "normal",
+          strokeColor: MAP_GENERAL_FOOTPRINT_COLOR,
+          fillColor: MAP_GENERAL_FOOTPRINT_COLOR,
+          fillOpacity: 0.03,
+          strokeWidth: 1.5,
+        },
+        metadata: { panelHidden: true, dashArray: [5, 5] },
+        payload: {
+          renderKind: "geojson_vector",
+          data: {
+            type: "FeatureCollection",
+            features: [
+              {
+                type: "Feature",
+                properties: { kind: "dem-envelope" },
+                geometry: {
+                  type: "Polygon",
+                  coordinates: [[[d.west, d.south], [d.east, d.south], [d.east, d.north], [d.west, d.north], [d.west, d.south]]],
+                },
+              },
+            ],
+          },
+          featureCount: 1,
         },
       });
     }
@@ -3894,29 +4081,54 @@ function WorkbenchMapComponent({
 
     for (const agentLayer of extraFootprintLayers) {
       const agentTuple = bboxLikeToTuple(agentLayer.aoiBbox ?? null);
-      const agentGeom = agentTuple
-        ? {
-            type: "FeatureCollection",
-            features: [
-              {
-                type: "Feature",
-                properties: { id: agentLayer.id, name: agentLayer.sourceLabel || agentLayer.aoiLabel },
-                geometry: {
-                  type: "Polygon",
-                  coordinates: [
-                    [
-                      [agentTuple[0], agentTuple[1]],
-                      [agentTuple[2], agentTuple[1]],
-                      [agentTuple[2], agentTuple[3]],
-                      [agentTuple[0], agentTuple[3]],
-                      [agentTuple[0], agentTuple[1]],
-                    ],
-                  ],
-                },
-              },
+      const agentFeatures: Array<{ type: "Feature"; properties: Record<string, unknown>; geometry: unknown }> = [];
+      if (agentLayer.aoiGeometry && typeof agentLayer.aoiGeometry === "object") {
+        agentFeatures.push({
+          type: "Feature",
+          properties: { id: agentLayer.id, kind: "agent-aoi", name: agentLayer.sourceLabel || agentLayer.aoiLabel },
+          geometry: agentLayer.aoiGeometry,
+        });
+      } else if (agentTuple) {
+        agentFeatures.push({
+          type: "Feature",
+          properties: { id: agentLayer.id, kind: "agent-aoi", name: agentLayer.sourceLabel || agentLayer.aoiLabel },
+          geometry: {
+            type: "Polygon",
+            coordinates: [
+              [
+                [agentTuple[0], agentTuple[1]],
+                [agentTuple[2], agentTuple[1]],
+                [agentTuple[2], agentTuple[3]],
+                [agentTuple[0], agentTuple[3]],
+                [agentTuple[0], agentTuple[1]],
+              ],
             ],
-          }
-        : null;
+          },
+        });
+      }
+      for (const sc of agentLayer.scenes.slice(0, MAP_SCENE_DISPLAY_LIMIT)) {
+        const geom =
+          sc.footprint_geojson ??
+          (isValidBbox(sc.footprint_bbox)
+            ? {
+                type: "Polygon",
+                coordinates: [
+                  [
+                    [sc.footprint_bbox.west, sc.footprint_bbox.south],
+                    [sc.footprint_bbox.east, sc.footprint_bbox.south],
+                    [sc.footprint_bbox.east, sc.footprint_bbox.north],
+                    [sc.footprint_bbox.west, sc.footprint_bbox.north],
+                    [sc.footprint_bbox.west, sc.footprint_bbox.south],
+                  ],
+                ],
+              }
+            : null);
+        if (geom) {
+          agentFeatures.push({ type: "Feature", properties: { kind: "agent-scene" }, geometry: geom });
+        }
+      }
+      const agentGeom =
+        agentFeatures.length > 0 ? { type: "FeatureCollection", features: agentFeatures } : null;
       upsertDerived({
         id: `agent:${agentLayer.id}`,
         origin: "search_footprint",
@@ -3934,12 +4146,206 @@ function WorkbenchMapComponent({
           visible: agentLayer.visible,
           opacity: 1,
           blendMode: "normal",
+          strokeColor: MAP_OPTICAL_FOOTPRINT_COLOR,
+          fillColor: MAP_OPTICAL_FOOTPRINT_COLOR,
+          fillOpacity: 0,
+          strokeWidth: 1.8,
+        },
+        metadata: {
+          dashArray: [4, 3],
         },
         payload: {
           renderKind: "geojson_vector",
           data: agentGeom,
+          featureCount: agentFeatures.length,
         },
       });
+    }
+
+    if (adminPreviewGeometry && typeof adminPreviewGeometry === "object") {
+      const raw = adminPreviewGeometry as Record<string, unknown>;
+      const adminFeatures =
+        raw.type === "FeatureCollection" && Array.isArray(raw.features)
+          ? (raw.features as Array<{ type: "Feature"; properties: Record<string, unknown>; geometry: unknown }>)
+          : raw.type === "Feature" && raw.geometry && typeof raw.geometry === "object"
+            ? [{ type: "Feature", properties: { kind: "admin-boundary-preview" }, geometry: raw.geometry }]
+            : [{ type: "Feature", properties: { kind: "admin-boundary-preview" }, geometry: raw }];
+      if (adminFeatures.length > 0) {
+        upsertDerived({
+          id: "transient:admin-boundary-preview",
+          origin: "aoi_boundary",
+          renderKind: "geojson_vector",
+          groupId: "aoi",
+          zSlot: "eostage-anchor-aoi-top",
+          title: "admin-boundary-preview",
+          pinned: true,
+          removable: false,
+          reorderable: false,
+          swipeEligible: false,
+          style: adminPreviewIsBboxFallback
+            ? {
+                visible: true,
+                opacity: 1,
+                blendMode: "normal",
+                strokeColor: AOI_BBOX_FALLBACK_STYLE.strokeColor,
+                fillColor: AOI_BBOX_FALLBACK_STYLE.fillColor,
+                fillOpacity: AOI_BBOX_FALLBACK_STYLE.fillOpacity,
+                strokeWidth: AOI_BBOX_FALLBACK_STYLE.lineWidth,
+              }
+            : {
+                visible: true,
+                opacity: 1,
+                blendMode: "normal",
+                strokeColor: AOI_BOUNDARY_SSOT.outlineColor,
+                fillColor: AOI_BOUNDARY_SSOT.fillColor,
+                fillOpacity: AOI_BOUNDARY_SSOT.fillOpacity,
+                strokeWidth: AOI_BOUNDARY_SSOT.outlineWidth,
+              },
+          metadata: adminPreviewIsBboxFallback
+            ? {
+                panelHidden: true,
+                dashArray: [...AOI_BBOX_FALLBACK_STYLE.dashArray],
+              }
+            : {
+                panelHidden: true,
+                casingColor: AOI_BOUNDARY_SSOT.casingColor,
+                casingWidth: AOI_BOUNDARY_SSOT.casingWidth,
+                casingOpacity: AOI_BOUNDARY_SSOT.casingOpacity,
+              },
+          payload: {
+            renderKind: "geojson_vector",
+            data: { type: "FeatureCollection", features: adminFeatures },
+            featureCount: adminFeatures.length,
+          },
+        });
+      }
+    }
+
+    if (subsetFootprintGeometries.length > 0) {
+      const features = subsetFootprintGeometries
+        .filter((geom): geom is Record<string, unknown> => Boolean(geom && typeof geom === "object"))
+        .map((geometry, idx) => ({
+          type: "Feature" as const,
+          properties: { kind: "subset-footprint", index: idx },
+          geometry,
+        }));
+      if (features.length > 0) {
+        upsertDerived({
+          id: "transient:subset-footprints",
+          origin: "search_footprint",
+          renderKind: "geojson_vector",
+          title: "subset-footprints",
+          pinned: true,
+          removable: false,
+          reorderable: false,
+          swipeEligible: false,
+          style: {
+            visible: true,
+            opacity: 1,
+            blendMode: "normal",
+            strokeColor: MAP_OPTICAL_FOOTPRINT_COLOR,
+            fillColor: MAP_OPTICAL_FOOTPRINT_COLOR,
+            fillOpacity: 0.06,
+            strokeWidth: 1.5,
+          },
+          metadata: { panelHidden: true, dashArray: [4, 3] },
+          payload: {
+            renderKind: "geojson_vector",
+            data: { type: "FeatureCollection", features },
+            featureCount: features.length,
+          },
+        });
+      }
+    }
+
+    if (subsetPreviewGeometry && typeof subsetPreviewGeometry === "object") {
+      upsertDerived({
+        id: "transient:subset-preview-footprint",
+        origin: "search_footprint",
+        renderKind: "geojson_vector",
+        title: "subset-preview-footprint",
+        pinned: true,
+        removable: false,
+        reorderable: false,
+        swipeEligible: false,
+        style: {
+          visible: true,
+          opacity: 1,
+          blendMode: "normal",
+          strokeColor: MAP_GENERAL_FOOTPRINT_COLOR,
+          fillColor: MAP_GENERAL_FOOTPRINT_COLOR,
+          fillOpacity: 0.1,
+          strokeWidth: 2.5,
+        },
+        metadata: { panelHidden: true },
+        payload: {
+          renderKind: "geojson_vector",
+          data: {
+            type: "FeatureCollection",
+            features: [{ type: "Feature", properties: { kind: "subset-preview" }, geometry: subsetPreviewGeometry }],
+          },
+          featureCount: 1,
+        },
+      });
+    }
+
+    if (subsetEffectiveGeometries.length > 0) {
+      const features = subsetEffectiveGeometries
+        .filter((geom): geom is Record<string, unknown> => Boolean(geom && typeof geom === "object"))
+        .map((geometry, idx) => ({
+          type: "Feature" as const,
+          properties: { kind: "subset-effective", index: idx },
+          geometry,
+        }));
+      if (features.length > 0) {
+        upsertDerived({
+          id: "transient:subset-effective-geometries",
+          origin: "search_footprint",
+          renderKind: "geojson_vector",
+          title: "subset-effective-geometries",
+          pinned: true,
+          removable: false,
+          reorderable: false,
+          swipeEligible: false,
+          style: {
+            visible: true,
+            opacity: 1,
+            blendMode: "normal",
+            strokeColor: MAP_ASC_COLOR,
+            fillColor: MAP_ASC_COLOR,
+            fillOpacity: 0.18,
+            strokeWidth: 2.5,
+          },
+          metadata: { panelHidden: true },
+          payload: {
+            renderKind: "geojson_vector",
+            data: { type: "FeatureCollection", features },
+            featureCount: features.length,
+          },
+        });
+      }
+    }
+
+    if (subsetPreviewImageUrl && isValidBbox(subsetPreviewImageBbox)) {
+      const imgTuple = bboxLikeToTuple(subsetPreviewImageBbox);
+      if (imgTuple) {
+        upsertDerived({
+          id: "transient:subset-preview-image",
+          origin: "search_footprint",
+          renderKind: "cog_image",
+          groupId: "rasters",
+          zSlot: "eostage-anchor-raster-top",
+          title: "subset-preview-image",
+          bbox: imgTuple,
+          pinned: true,
+          removable: false,
+          reorderable: false,
+          swipeEligible: false,
+          style: { visible: true, opacity: 0.92, blendMode: "normal" },
+          metadata: { panelHidden: true },
+          payload: { renderKind: "cog_image", imageUrl: subsetPreviewImageUrl, bounds: imgTuple },
+        });
+      }
     }
 
     if (hasGeodataOverlayAvailable && effectiveGeodataOverlay) {
@@ -3985,6 +4391,8 @@ function WorkbenchMapComponent({
     if (activeLocalPmTiles) {
       const [w, s, e, n] = activeLocalPmTiles.bounds;
       if ([w, s, e, n].every(Number.isFinite) && w < e && s < n) {
+        const archiveId = activeLocalPmTiles.archive_id || activeLocalPmTiles.path;
+        const protocolUrl = `eostage-pmtiles://tile?archiveId=${encodeURIComponent(archiveId)}&z={z}&x={x}&y={y}`;
         upsertDerived({
           id: "local:pmtiles",
           origin: "local_file",
@@ -4007,7 +4415,7 @@ function WorkbenchMapComponent({
           },
           payload: {
             renderKind: "pmtiles_vector",
-            pmtilesUrl: activeLocalPmTiles.path,
+            pmtilesUrl: protocolUrl,
             bounds: [w, s, e, n],
             minZoom: activeLocalPmTiles.min_zoom,
             maxZoom: activeLocalPmTiles.max_zoom,
@@ -4083,7 +4491,12 @@ function WorkbenchMapComponent({
   }, [
     mapWorkspaceId,
     aoiBbox,
+    smokeMode,
+    providerCrs,
     aoiGeometry,
+    renderedAoi,
+    renderedCandidateBboxes,
+    renderedDemEnvelopeBbox,
     aoiName,
     aoiKind,
     xyzTileCoverageBbox,
@@ -4093,6 +4506,14 @@ function WorkbenchMapComponent({
     orbitLabels,
     pinnedPreviews,
     extraFootprintLayers,
+    multiSourceOverlayLayers,
+    adminPreviewGeometry,
+    adminPreviewIsBboxFallback,
+    subsetFootprintGeometries,
+    subsetPreviewGeometry,
+    subsetEffectiveGeometries,
+    subsetPreviewImageUrl,
+    subsetPreviewImageBbox,
     hasGeodataOverlayAvailable,
     effectiveGeodataOverlay,
     geodataOverlayVisible,
@@ -4864,6 +5285,92 @@ function WorkbenchMapComponent({
     && (!preview.descriptor?.render_profile_id || preview.descriptor.render_profile_id === ASF_SENTINEL1_GRD_GEOGRAPHIC_PREVIEW_PROFILE)
     && isValidBbox(renderedPreviewBbox),
   );
+  const prevCatalogPreviewRef = useRef<{ sig: string; id: string | null }>({ sig: "", id: null });
+  useEffect(() => {
+    const id = previewTileLayerVisible && previewTileLayer?.identity
+      ? `transient:catalog-preview:${previewTileLayer.identity}`
+      : "transient:catalog-preview";
+    let nextInput: Parameters<typeof unifiedMapLayerStore.upsertLayer>[1] | null = null;
+    if (previewTileLayerVisible && previewTileLayer?.urlTemplate?.trim() && isValidBbox(renderedPreviewBbox)) {
+      const pTuple = bboxLikeToTuple(renderedPreviewBbox);
+      if (pTuple) {
+        nextInput = {
+          id,
+          origin: "search_footprint",
+          renderKind: "xyz_tile",
+          groupId: "rasters",
+          zSlot: "eostage-anchor-raster-top",
+          title: "catalog-preview",
+          bbox: pTuple,
+          pinned: true,
+          removable: false,
+          reorderable: false,
+          swipeEligible: false,
+          style: {
+            visible: true,
+            opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
+            blendMode: "normal",
+          },
+          metadata: { panelHidden: true },
+          payload: {
+            renderKind: "xyz_tile",
+            tileUrlTemplate: previewTileLayer.urlTemplate.trim(),
+            bounds: pTuple,
+            maxZoom: ("maxZoom" in previewTileLayer && typeof previewTileLayer.maxZoom === "number" ? previewTileLayer.maxZoom : 22),
+          },
+        };
+      }
+    } else if (previewMapVisible && preview?.url && isSafeQuicklookOverlayBbox(renderedPreviewBbox)) {
+      const pTuple = bboxLikeToTuple(renderedPreviewBbox);
+      if (pTuple) {
+        nextInput = {
+          id,
+          origin: "search_footprint",
+          renderKind: "cog_image",
+          groupId: "rasters",
+          zSlot: "eostage-anchor-raster-top",
+          title: "catalog-preview",
+          bbox: pTuple,
+          pinned: true,
+          removable: false,
+          reorderable: false,
+          swipeEligible: false,
+          style: {
+            visible: true,
+            opacity: DEFAULT_QUICKLOOK_OVERLAY_OPACITY,
+            blendMode: "normal",
+          },
+          metadata: { panelHidden: true },
+          payload: {
+            renderKind: "cog_image",
+            imageUrl: preview.url,
+            bounds: pTuple,
+          },
+        };
+      }
+    }
+    const prevId = prevCatalogPreviewRef.current.id;
+    if (prevId && prevId !== (nextInput?.id ?? null)) {
+      const cur = unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById[prevId];
+      if (cur) {
+        if (!cur.removable) unifiedMapLayerStore.updateLayerMeta(mapWorkspaceId, prevId, { removable: true });
+        unifiedMapLayerStore.removeLayer(mapWorkspaceId, prevId);
+      }
+    }
+    const sig = nextInput ? `${mapWorkspaceId}:${JSON.stringify(nextInput)}` : "";
+    if (!nextInput) {
+      prevCatalogPreviewRef.current = { sig: "", id: null };
+      return;
+    }
+    const exists = Boolean(unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById[id]);
+    if (exists && prevCatalogPreviewRef.current.sig === sig && prevId === id) return;
+    prevCatalogPreviewRef.current = { sig, id };
+    unifiedMapLayerStore.upsertLayer(mapWorkspaceId, nextInput, {
+      autoZoom: false,
+      placeOnTop: false,
+      preserveExistingStyle: true,
+    });
+  }, [mapWorkspaceId, previewTileLayerVisible, previewTileLayer, previewMapVisible, preview?.url, renderedPreviewBbox]);
   const displaySceneBbox = unsupportedAoiProjection
     ? null
     : aoiEnvelope
@@ -5648,6 +6155,175 @@ function WorkbenchMapComponent({
     insarMapBinding?.dinsarPixelData,
   ]);
 
+  // Keep `aoi:active` and `workbench:scene-footprints` geometries in exact
+  // antimeridian / GCJ-02 / scene-authority parity with `buildGlobeLayers(...)`.
+  const prevProjectedGeoSigRef = useRef<{ ws: string; aoi: string; scenes: string }>({
+    ws: "",
+    aoi: "",
+    scenes: "",
+  });
+  useEffect(() => {
+    const preserveWorldCopy = !globeMode;
+    const snap = unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId);
+    const aoiLayer = snap.layersById["aoi:active"];
+    if (aoiLayer && aoiLayer.payload.renderKind === "aoi_outline") {
+      const aoiSig = `${preserveWorldCopy}:${JSON.stringify(globeLayers.aoi)}`;
+      if (
+        prevProjectedGeoSigRef.current.ws !== mapWorkspaceId ||
+        prevProjectedGeoSigRef.current.aoi !== aoiSig
+      ) {
+        prevProjectedGeoSigRef.current.aoi = aoiSig;
+        unifiedMapLayerStore.upsertLayer(
+          mapWorkspaceId,
+          {
+            ...aoiLayer,
+            metadata: { ...(aoiLayer.metadata ?? {}), preserveWorldCopy },
+            payload: {
+              ...aoiLayer.payload,
+              geojson: globeLayers.aoi as unknown as Record<string, unknown>,
+            },
+          },
+          { autoZoom: false, placeOnTop: false, preserveExistingStyle: true },
+        );
+      }
+    }
+    const scenesLayer = snap.layersById["workbench:scene-footprints"];
+    if (scenesLayer && scenesLayer.payload.renderKind === "geojson_vector") {
+      const scenesSig = `${preserveWorldCopy}:${JSON.stringify(globeLayers.scenes)}`;
+      if (
+        prevProjectedGeoSigRef.current.ws !== mapWorkspaceId ||
+        prevProjectedGeoSigRef.current.scenes !== scenesSig
+      ) {
+        prevProjectedGeoSigRef.current.scenes = scenesSig;
+        unifiedMapLayerStore.upsertLayer(
+          mapWorkspaceId,
+          {
+            ...scenesLayer,
+            metadata: { ...(scenesLayer.metadata ?? {}), preserveWorldCopy },
+            payload: {
+              ...scenesLayer.payload,
+              data: globeLayers.scenes as unknown as Record<string, unknown>,
+              featureCount: globeLayers.scenes.features.length,
+            },
+          },
+          { autoZoom: false, placeOnTop: false, preserveExistingStyle: true },
+        );
+      }
+    }
+    prevProjectedGeoSigRef.current.ws = mapWorkspaceId;
+  }, [mapWorkspaceId, globeMode, globeLayers.aoi, globeLayers.scenes]);
+
+  // Sync InSAR reference & pixel markers into the unified pipeline so markers render in unified mode.
+  const prevInsarMarkersSigRef = useRef<string>("");
+  useEffect(() => {
+    const insarLayer = insarMapBinding?.layer ?? null;
+    const id = "transient:insar-markers";
+    const geojson =
+      insarLayer && insarLayer.visible
+        ? buildInsarOverlayMarkerGeoJson(
+            insarLayer,
+            insarMapBinding?.pixelData ?? null,
+            insarMapBinding?.dinsarPixelData ?? null,
+          )
+        : null;
+    if (!geojson) {
+      if (prevInsarMarkersSigRef.current) {
+        prevInsarMarkersSigRef.current = "";
+        const cur = unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById[id];
+        if (cur) {
+          if (!cur.removable) unifiedMapLayerStore.updateLayerMeta(mapWorkspaceId, id, { removable: true });
+          unifiedMapLayerStore.removeLayer(mapWorkspaceId, id);
+        }
+      }
+      return;
+    }
+    const sig = `${mapWorkspaceId}:${JSON.stringify(geojson)}`;
+    const exists = Boolean(unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById[id]);
+    if (exists && prevInsarMarkersSigRef.current === sig) return;
+    prevInsarMarkersSigRef.current = sig;
+    unifiedMapLayerStore.upsertLayer(
+      mapWorkspaceId,
+      {
+        id,
+        origin: "insar_product",
+        renderKind: "geojson_vector",
+        groupId: "vectors_top",
+        zSlot: "eostage-anchor-vector-top",
+        title: "insar-markers",
+        pinned: true,
+        removable: false,
+        reorderable: false,
+        swipeEligible: false,
+        style: { visible: true, opacity: 1, blendMode: "normal" },
+        metadata: { panelHidden: true },
+        payload: {
+          renderKind: "geojson_vector",
+          data: geojson as unknown as Record<string, unknown>,
+          featureCount: Array.isArray((geojson as { features?: unknown[] }).features)
+            ? (geojson as { features: unknown[] }).features.length
+            : 0,
+        },
+      },
+      { autoZoom: false, placeOnTop: false, preserveExistingStyle: true },
+    );
+  }, [mapWorkspaceId, insarMapBinding?.layer, insarMapBinding?.pixelData, insarMapBinding?.dinsarPixelData]);
+
+  // Forward controlled `swipeLeftLayer` / `swipeRightLayer` props into the unified
+  // snapshot handed to `WorkbenchGlobeMap` so controlled swipe mounts identically.
+  const unifiedWorkspaceForGlobe = useMemo(() => {
+    if (!unifiedSwipeState.isControlled || !unifiedSwipeState.leftSpec || !unifiedSwipeState.rightSpec) {
+      return unifiedWorkspace;
+    }
+    const leftSpec = unifiedSwipeState.leftSpec;
+    const rightSpec = unifiedSwipeState.rightSpec;
+    const nextLayersById = { ...unifiedWorkspace.layersById };
+    const nextOrdered = [...unifiedWorkspace.orderedLayerIds];
+    const injectControlled = (spec: typeof leftSpec) => {
+      if (nextLayersById[spec.id]) return;
+      const bTuple = Array.isArray(spec.bbox) && spec.bbox.length === 4
+        ? (spec.bbox as [number, number, number, number])
+        : bboxLikeToTuple(spec.bbox as Parameters<typeof bboxLikeToTuple>[0]);
+      const tileUrl = spec.tileUrlTemplate?.trim() || "";
+      if (!tileUrl && !bTuple) return;
+      nextLayersById[spec.id] = {
+        id: spec.id,
+        workspaceId: unifiedWorkspace.workspaceId,
+        origin: spec.origin ?? "gee_cloud",
+        renderKind: tileUrl ? "xyz_tile" : "cog_image",
+        groupId: "rasters",
+        zSlot: "eostage-anchor-raster-top",
+        title: spec.title,
+        pinned: true,
+        removable: false,
+        reorderable: false,
+        swipeEligible: true,
+        hydrationStatus: "ready",
+        ...(bTuple ? { bbox: bTuple } : {}),
+        style: { visible: true, opacity: spec.opacity ?? 1, blendMode: "normal" },
+        provenance: {},
+        payload: tileUrl
+          ? { renderKind: "xyz_tile", tileUrlTemplate: tileUrl, ...(bTuple ? { bounds: bTuple } : {}) }
+          : { renderKind: "cog_image", imageUrl: spec.previewDataUrl ?? undefined, bounds: bTuple! },
+        createdAt: 0,
+        updatedAt: 0,
+      };
+      nextOrdered.unshift(spec.id);
+    };
+    injectControlled(leftSpec);
+    injectControlled(rightSpec);
+    return {
+      ...unifiedWorkspace,
+      layersById: nextLayersById,
+      orderedLayerIds: nextOrdered,
+      swipe: {
+        active: true,
+        leftLayerId: leftSpec.id,
+        rightLayerId: rightSpec.id,
+        splitRatio: Math.min(0.98, Math.max(0.02, unifiedSwipeState.positionPct / 100)),
+      },
+    };
+  }, [unifiedWorkspace, unifiedSwipeState]);
+
   useEffect(() => {
     if (!geeProbeState || !isVisible) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -5759,7 +6435,7 @@ function WorkbenchMapComponent({
         fitBbox={displayFitBbox}
         fitResetEpoch={cameraFitResetEpoch}
         layers={globeLayers}
-        unifiedWorkspace={unifiedWorkspace}
+        unifiedWorkspace={unifiedWorkspaceForGlobe}
         deckSink={deckSink}
         onRasterStyleChange={handleRasterStyleChange}
         selectedSceneId={selectedSceneId}
@@ -5800,10 +6476,13 @@ function WorkbenchMapComponent({
         onStatusChange={handleGlobeStatusChange}
         onContextMenuChange={setMapContextMenu}
         onPreviewTileEvent={(sourceId, kind) => {
-          if (!previewTileLayer || sourceId !== rasterSourceId({
+          if (!previewTileLayer) return;
+          const legacyId = rasterSourceId({
             id: `catalog-${previewTileLayer.identity}`,
             tileUrlTemplate: previewTileLayer.urlTemplate,
-          })) return;
+          });
+          const unifiedId = computeUnifiedSourceId(`transient:catalog-preview:${previewTileLayer.identity}`);
+          if (sourceId !== legacyId && sourceId !== unifiedId) return;
           setPreviewTileRuntime(current => {
             if (!current || current.identity !== previewTileLayer.identity || current.status === "failed") return current;
             if (kind === "load" && (current.loadedCount || !current.errorCount)) return current;

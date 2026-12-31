@@ -288,6 +288,63 @@ export function isVectorLayerExportable(layer: UnifiedMapLayer): boolean {
   return buildExportableVectorFeatures(layer).length > 0;
 }
 
+function localizeLayerSubtitle(
+  layer: UnifiedMapLayer,
+  t: (key: import("@/i18n").MessageKey) => string,
+): string {
+  const raw = (layer.subtitle ?? "").trim();
+  if (!raw) {
+    if (layer.origin === "local_file") {
+      if (layer.renderKind === "geojson_vector") {
+        return t("panels.map.layerManagerKindLocalVector");
+      }
+      if (layer.renderKind === "cog_image" || layer.renderKind === "xyz_tile") {
+        return t("panels.map.layerManagerKindLocalRaster");
+      }
+    }
+    return t(UNIFIED_LAYER_ORIGIN_LABEL_KEYS[layer.origin]);
+  }
+  switch (raw) {
+    case "local_vector":
+      return t("panels.map.layerManagerKindLocalVector");
+    case "local_raster":
+      return t("panels.map.layerManagerKindLocalRaster");
+    case "local_file":
+      return t("panels.map.layerManagerKindLocalFile");
+    case "geo_compute":
+      return t("panels.map.layerManagerKindGeoCompute");
+    case "geo_vector":
+      return t("panels.map.layerManagerKindGeoVector");
+    case "gee_cloud":
+      return t("panels.map.layerManagerKindGeeCloud");
+    case "gee_raster":
+      return t("panels.map.layerManagerKindGeeRaster");
+    case "gee_vector":
+      return t("panels.map.layerManagerKindGeeVector");
+    case "catalog_overlay":
+      return t("panels.map.layerManagerKindCatalogOverlay");
+    case "insar_deck":
+    case "insar_product":
+      return t("panels.map.layerManagerKindInsarDeck");
+    case "dem_geodata":
+    case "dem_elevation":
+      return t("panels.map.layerManagerKindDemGeodata");
+    case "external_raster":
+      return t("panels.map.layerManagerKindExternalRaster");
+    case "external_vector":
+      return t("panels.map.layerManagerKindExternalVector");
+    case "scene_footprint":
+      return t("panels.map.layerManagerKindSceneFootprint");
+    case "agent_synced":
+      return t("panels.map.layerManagerKindAgentSynced");
+    default:
+      if (/^[a-z0-9]+(_[a-z0-9]+)+$/.test(raw)) {
+        return t(UNIFIED_LAYER_ORIGIN_LABEL_KEYS[layer.origin]);
+      }
+      return raw;
+  }
+}
+
 function originBadgeToneClass(origin: LayerOrigin): string {
   switch (origin) {
     case "local_file":
@@ -549,6 +606,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
     for (const id of workspace.orderedLayerIds) {
       const layer = workspace.layersById[id];
       if (!layer) continue;
+      if (layer.metadata?.panelHidden === true) continue;
       if (layer.groupId === "basemap" && props.footer) continue;
       out.push(layer);
     }
@@ -556,9 +614,15 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
   }, [workspace.orderedLayerIds, workspace.layersById, props.footer]);
 
   const groupSections = useMemo(() => {
-    return groupLayersForPanel(workspace, { includeEmpty: false }).filter(
-      (section) => !(section.groupId === "basemap" && props.footer),
-    );
+    return groupLayersForPanel(workspace, { includeEmpty: false })
+      .map((section) => {
+        const visibleLayers = section.layers.filter((l) => l.metadata?.panelHidden !== true);
+        return { ...section, layers: visibleLayers };
+      })
+      .filter(
+        (section) =>
+          section.layers.length > 0 && !(section.groupId === "basemap" && props.footer),
+      );
   }, [workspace, props.footer]);
 
   const hasMdowHillshade = useMemo(() => {
@@ -978,6 +1042,7 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
       Boolean(props.onSetLayerAsAoi) &&
       layer.origin !== "aoi_boundary" &&
       layer.origin !== "xyz_basemap" &&
+      layer.id !== "xyz:tile-coverage-extent" &&
       isValidBboxTuple(layer.bbox);
     const canRestyleCloud = Boolean(
       layer.origin === "gee_cloud" &&
@@ -1299,9 +1364,9 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
               <span
                 data-testid={`gis-layer-subtitle-${layer.id}`}
                 className="truncate"
-                title={layer.subtitle || layer.provenance.filePath || displayTitle}
+                title={localizeLayerSubtitle(layer, t)}
               >
-                {layer.subtitle || t(UNIFIED_LAYER_ORIGIN_LABEL_KEYS[layer.origin])}
+                {localizeLayerSubtitle(layer, t)}
               </span>
               <span className="shrink-0 rounded-sp-xs border border-sp-line px-1.5 py-0.5 text-xs">
                 {t(

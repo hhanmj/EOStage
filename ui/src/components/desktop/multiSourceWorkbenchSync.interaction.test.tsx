@@ -8,6 +8,10 @@ import { fileURLToPath } from "node:url";
 import { transformSync } from "esbuild";
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { waitFor } from "@testing-library/react";
+import {
+  computeUnifiedBaseLayerId,
+  computeUnifiedSourceId,
+} from "@/lib/spatial/unifiedMapLibreRenderer";
 import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale } from "@/i18n";
 import type { Bbox, SceneRow } from "@/lib/bridge";
 import type { SourceDescriptor } from "@/shell/api/types";
@@ -479,15 +483,23 @@ test("WorkbenchMap renders simultaneous non-active multi-source overlay layers w
     </I18nProvider>,
   );
 
+  const overlayLineId = `${computeUnifiedBaseLayerId("multisource-overlay:b-nisar")}-line`;
+  const scenesSrcId = computeUnifiedSourceId("workbench:scene-footprints");
   await waitFor(() => {
-    const lineLayer = fake.layers.get("globe-extra-multisource-overlay-b-nisar-line");
+    const lineLayer = fake.layers.get(overlayLineId);
     assert.ok(lineLayer, "Expected simultaneous multi-source overlay line layer");
-    assert.equal(lineLayer.paint["line-color"], MULTI_SOURCE_BATCH_COLORS[1]);
+    const lc = lineLayer.paint["line-color"];
+    const baseColor = Array.isArray(lc)
+      ? (Array.isArray(lc[lc.length - 1]) ? lc[lc.length - 1][lc[lc.length - 1].length - 1] : lc[lc.length - 1])
+      : lc;
+    assert.equal(baseColor, MULTI_SOURCE_BATCH_COLORS[1]);
     assert.deepEqual(lineLayer.paint["line-dasharray"], [3, 2]);
-    assert.ok(lineLayer.paint["line-opacity"] > 0 && lineLayer.paint["line-opacity"] < 1);
+    const lo = lineLayer.paint["line-opacity"];
+    const baseOp = Array.isArray(lo) ? Number(lo[lo.length - 1]) : Number(lo);
+    assert.ok(baseOp > 0 && baseOp < 1);
 
     // Active source footprints MUST preserve native Asc (blue) / Desc (orange) semantic colors!
-    const scenesSource = fake.sources.get("globe-scenes");
+    const scenesSource = fake.sources.get(scenesSrcId);
     assert.ok(scenesSource, "Expected active globe-scenes source");
     const features = (scenesSource.data as { features: Array<{ properties: { sceneLabel: string; color: string } }> }).features;
     const ascFeature = features.find((f) => f.properties.sceneLabel === "s1-t113-f19-a");
@@ -709,11 +721,17 @@ test("Round 1 P0-2 / P1-3 / P2-1 & Option 1: cross-batch sort never clobbers sto
   );
 
   await waitFor(() => {
-    const overlayId = "globe-extra-multisource-overlay-b-nisar-line";
-    const activeId = "globe-scene-fill-outline";
+    const overlayId = `${computeUnifiedBaseLayerId("multisource-overlay:b-nisar")}-line`;
+    const activeId = `${computeUnifiedBaseLayerId("workbench:scene-footprints")}-line`;
     assert.ok(fake.layers.has(overlayId));
     const overlayLayer = fake.layers.get(overlayId)!;
-    assert.equal(overlayLayer.paint["line-color"], MULTI_SOURCE_BATCH_COLORS[1]);
+    const overlayLc = overlayLayer.paint["line-color"];
+    const overlayBaseColor = Array.isArray(overlayLc)
+      ? (Array.isArray(overlayLc[overlayLc.length - 1])
+          ? overlayLc[overlayLc.length - 1][overlayLc[overlayLc.length - 1].length - 1]
+          : overlayLc[overlayLc.length - 1])
+      : overlayLc;
+    assert.equal(overlayBaseColor, MULTI_SOURCE_BATCH_COLORS[1]);
     assert.deepEqual(overlayLayer.paint["line-dasharray"], [3, 2]);
     const overlayIdx = fake.state.layerOrder.indexOf(overlayId);
     const activeIdx = fake.state.layerOrder.indexOf(activeId);
@@ -723,7 +741,7 @@ test("Round 1 P0-2 / P1-3 / P2-1 & Option 1: cross-batch sort never clobbers sto
         `Inactive overlay (${overlayIdx}) must render strictly below active footprints (${activeIdx})`,
       );
     }
-    const scenesSource = fake.sources.get("globe-scenes");
+    const scenesSource = fake.sources.get(computeUnifiedSourceId("workbench:scene-footprints"));
     assert.ok(scenesSource);
     const features = (scenesSource.data as { features: Array<{ properties: { sceneLabel: string; color: string } }> }).features;
     assert.equal(features.find((f) => f.properties.sceneLabel === "s1-t113-f19-a")?.properties.color, MAP_ASC_COLOR);
@@ -1403,13 +1421,15 @@ test("Carbon delta P1-1 / P2-1 / P2-2: Agent default all mode wraps with neutral
   );
 
   await waitFor(() => {
-    const scenesSource = fakeOptical.sources.get("globe-scenes");
+    const scenesSource = fakeOptical.sources.get(computeUnifiedSourceId("workbench:scene-footprints"));
     assert.ok(scenesSource);
     const features = (scenesSource.data as { features: Array<{ properties: { sceneLabel: string; color: string } }> }).features;
     assert.equal(features[0]?.properties.color, "#8b5cf6", "Optical active source must keep native #8b5cf6");
-    const overlayLayer = fakeOptical.layers.get("globe-extra-multisource-overlay-b-nisar-line");
+    const overlayLayer = fakeOptical.layers.get(`${computeUnifiedBaseLayerId("multisource-overlay:b-nisar")}-line`);
     assert.ok(overlayLayer);
-    assert.ok((overlayLayer.paint["line-opacity"] as number) >= 0.85, "Overlay line opacity must stay >= 0.85 for strong contrast");
+    const overlayLo = overlayLayer.paint["line-opacity"];
+    const overlayBaseOp = Array.isArray(overlayLo) ? Number(overlayLo[overlayLo.length - 1]) : Number(overlayLo);
+    assert.ok(overlayBaseOp >= 0.85, "Overlay line opacity must stay >= 0.85 for strong contrast");
   });
   const optSwatch = document.querySelector('[data-testid="legend-optical-swatch"]') as HTMLElement | null;
   assert.ok(optSwatch && optSwatch.className.includes("border-solid"));

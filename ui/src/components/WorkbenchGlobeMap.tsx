@@ -1479,6 +1479,9 @@ export function WorkbenchGlobeMap({
   unifiedRendererRef.current.setImageLoader(loadImage);
   unifiedRendererRef.current.setDeckSink(deckSink);
   unifiedRendererRef.current.setOnRasterStyleChange(onRasterStyleChange);
+  unifiedRendererRef.current.setOnImageOverlayError((layerId) => {
+    onImageOverlayErrorRef.current?.(layerId);
+  });
 
   const activeImageIdsRef = useRef<Map<string, string>>(new Map());
   const activeImageCoordsRef = useRef<Map<string, string>>(new Map());
@@ -1915,6 +1918,32 @@ export function WorkbenchGlobeMap({
       const aoiVisible = cur.aoiVisible !== false && !isAoiEditing;
       const scenesVisible = cur.scenesVisible !== false;
       const scenesOpacity = cur.scenesOpacity ?? 1;
+
+      if (isUiSmokeMode()) {
+        if (!map.getSource(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID)) {
+          map.addSource(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID, {
+            type: "raster",
+            tiles: [UI_SMOKE_LOCAL_TILE_ERROR_URL],
+            tileSize: 256,
+            maxzoom: 18,
+          });
+        }
+        if (!map.getLayer(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID)) {
+          map.addLayer({
+            id: UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID,
+            type: "raster",
+            source: UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID,
+            paint: { "raster-opacity": 0, "raster-fade-duration": 0 },
+          });
+        }
+      } else {
+        if (map.getLayer(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID)) {
+          map.removeLayer(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID);
+        }
+        if (map.getSource(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID)) {
+          map.removeSource(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID);
+        }
+      }
 
       const activeUnifiedWorkspace = unifiedWorkspaceRef.current;
       if (activeUnifiedWorkspace) {
@@ -2617,9 +2646,10 @@ export function WorkbenchGlobeMap({
       };
 
       const onSourceData = (event: { sourceId?: string; isSourceLoaded?: boolean; tile?: { state?: string } }) => {
-        if (event?.sourceId?.startsWith("globe-image-catalog-")) {
-          if (event.tile?.state === "loaded") onPreviewTileEventRef.current?.(event.sourceId, "tileload");
-          if (event.isSourceLoaded) onPreviewTileEventRef.current?.(event.sourceId, "load");
+        const sid = event?.sourceId;
+        if (sid && (sid.startsWith("globe-image-catalog-") || sid.startsWith("eostage-uni-src-transient_catalog-preview"))) {
+          if (event.tile?.state === "loaded") onPreviewTileEventRef.current?.(sid, "tileload");
+          if (event.isSourceLoaded) onPreviewTileEventRef.current?.(sid, "load");
         }
         if (event?.sourceId === "basemap") {
           if (event.tile || event.isSourceLoaded) {
@@ -2636,7 +2666,7 @@ export function WorkbenchGlobeMap({
           markUiSmoke("tile_error_handled", true);
           return;
         }
-        if (event?.sourceId?.startsWith("globe-image-catalog-")) {
+        if (event?.sourceId && (event.sourceId.startsWith("globe-image-catalog-") || event.sourceId.startsWith("eostage-uni-src-transient_catalog-preview"))) {
           onPreviewTileEventRef.current?.(event.sourceId, "tileerror");
         }
         if (!event?.sourceId || event.sourceId === "basemap") {

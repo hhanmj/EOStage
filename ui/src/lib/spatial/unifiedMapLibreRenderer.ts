@@ -256,6 +256,13 @@ function resolveOverlappingHillshade(
   return null;
 }
 
+function extractMetaDashArray(layer: UnifiedMapLayer): number[] | undefined {
+  const raw = layer.metadata?.dashArray;
+  if (!Array.isArray(raw) || raw.length < 2) return undefined;
+  const nums = raw.filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  return nums.length >= 2 ? nums : undefined;
+}
+
 function buildFootprintLinePaint(
   strokeColor: string,
   strokeWidth: number,
@@ -274,7 +281,7 @@ function buildFootprintLinePaint(
       DEFAULT_FOOTPRINT_SELECTED_COLOR,
       isHoveredExpr,
       DEFAULT_FOOTPRINT_HOVER_COLOR,
-      strokeColor,
+      ["coalesce", ["get", "color"], strokeColor],
     ],
     lineWidth: [
       "case",
@@ -560,15 +567,17 @@ function withFeatureIndex(feature: Record<string, unknown>, idx: number): Record
 
 function normalizeVectorGeoJson(
   raw: unknown,
-  options?: { projection?: MapLibreProjectionType; isAoi?: boolean },
+  options?: { projection?: MapLibreProjectionType; isAoi?: boolean; preserveWorldCopy?: boolean },
 ): Record<string, unknown> {
   if (!raw || typeof raw !== "object") {
     return { type: "FeatureCollection", features: [] };
   }
   const transform = (geom: Geometry): Geometry =>
-    options?.isAoi && options?.projection
-      ? prepareAoiGeometryForProjection(geom, options.projection)
-      : unwrapDatelineGeometry(geom);
+    options?.preserveWorldCopy
+      ? geom
+      : options?.isAoi && options?.projection
+        ? prepareAoiGeometryForProjection(geom, options.projection)
+        : unwrapDatelineGeometry(geom);
 
   const obj = raw as Record<string, unknown>;
   if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
@@ -610,13 +619,14 @@ function buildAoiGeoJson(
   payload: AoiOutlinePayload,
   fallbackBbox: BboxTuple | undefined,
   projection: MapLibreProjectionType,
+  preserveWorldCopy = false,
 ): Record<string, unknown> {
   if (payload.geojson && typeof payload.geojson === "object") {
-    return normalizeVectorGeoJson(payload.geojson, { projection, isAoi: true });
+    return normalizeVectorGeoJson(payload.geojson, { projection, isAoi: true, preserveWorldCopy });
   }
   const bbox = payload.bbox ?? fallbackBbox;
   if (bbox && bbox.length === 4 && bbox.every(Number.isFinite)) {
-    return normalizeVectorGeoJson(bboxToPolygonGeometry(bbox), { projection, isAoi: true });
+    return normalizeVectorGeoJson(bboxToPolygonGeometry(bbox), { projection, isAoi: true, preserveWorldCopy });
   }
   return { type: "FeatureCollection", features: [] };
 }
@@ -646,8 +656,15 @@ function computeSourceSignature(layer: UnifiedMapLayer, projection: MapLibreProj
         return `mdow-tiles:${payload.tileUrlTemplate}|${Array.isArray(payload.bounds) ? payload.bounds.join(",") : ""}`;
       }
       return `mdow-img:${payload.imageUrl ?? ""}|${(clampImageCoordinates(payload.coordinates) ?? bboxToImageCoordinates(payload.bounds) ?? []).flat().join(",")}`;
-    case "geojson_vector":
-      return `geojson:${layer.origin}`;
+    case "geojson_vector": {
+      const hasCasing =
+        typeof layer.metadata?.casingColor === "string" &&
+        layer.metadata.casingColor.length > 0 &&
+        typeof layer.metadata?.casingWidth === "number" &&
+        layer.metadata.casingWidth > 0;
+      const hasDash = Array.isArray(layer.metadata?.dashArray) && layer.metadata.dashArray.length >= 2;
+      return `geojson:${layer.origin}|c:${hasCasing ? "1" : "0"}|d:${hasDash ? "1" : "0"}`;
+    }
     case "pmtiles_vector":
       return `pmtiles:${payload.pmtilesUrl}|${payload.sourceLayer ?? ""}|${payload.minZoom ?? 0}|${payload.maxZoom ?? 22}|${Array.isArray(payload.bounds) ? payload.bounds.join(",") : ""}`;
     case "deck_overlay":
@@ -733,6 +750,7 @@ export class UnifiedMapLibreRenderer {
   private imageLoader: ((url: string) => Promise<unknown>) | null;
   private multiplyCompositor: UnifiedMultiplyImageCompositor | null;
   private onRasterStyleChange: ((meta: UnifiedRasterStyleMeta) => void) | null;
+  private onImageOverlayError: ((layerId: string) => void) | null;
   private rasterStyleMetas = new Map<string, UnifiedRasterStyleMeta>();
   private activeWorkspaceId: string | null = null;
   private lastProjection: MapLibreProjectionType = "mercator";
@@ -748,6 +766,7 @@ export class UnifiedMapLibreRenderer {
     loadImage?: ((url: string) => Promise<unknown>) | null;
     compositeMultiplyImage?: UnifiedMultiplyImageCompositor | null;
     onRasterStyleChange?: ((meta: UnifiedRasterStyleMeta) => void) | null;
+  onImageOverlayError?: ((layerId: string) => void) | null;
     initialProjection?: MapLibreProjectionType;
   }) {
     this.deckBridge = new DeckOverlayBridge(options?.deckSink ?? null);
@@ -755,6 +774,7 @@ export class UnifiedMapLibreRenderer {
     this.imageLoader = options?.loadImage ?? null;
     this.multiplyCompositor = options?.compositeMultiplyImage ?? null;
     this.onRasterStyleChange = options?.onRasterStyleChange ?? null;
+    this.onImageOverlayError = options?.onImageOverlayError ?? null;
     this.lastProjection = options?.initialProjection ?? "mercator";
   }
 
@@ -779,6 +799,10 @@ export class UnifiedMapLibreRenderer {
 
   setOnRasterStyleChange(handler: ((meta: UnifiedRasterStyleMeta) => void) | null): void {
     this.onRasterStyleChange = handler;
+  }
+
+  setOnImageOverlayError(handler: ((layerId: string) => void) | null): void {
+    this.onImageOverlayError = handler;
   }
 
   getDeckBridge(): DeckOverlayBridge {
@@ -1366,7 +1390,7 @@ export class UnifiedMapLibreRenderer {
       const outlineId = `${baseLayerId}-aoi-outline`;
       const strokeColor = layer.style.strokeColor ?? AOI_BOUNDARY_SSOT.outlineColor;
       const strokeWidth = layer.style.strokeWidth ?? AOI_BOUNDARY_SSOT.outlineWidth;
-      const geojson = buildAoiGeoJson(payload, layer.bbox, projection);
+      const geojson = buildAoiGeoJson(payload, layer.bbox, projection, layer.metadata?.preserveWorldCopy === true);
       const aoiVisibility: "visible" | "none" = hideAoiLayers ? "none" : "visible";
 
       if (!map.getSource(sourceId)) {
@@ -1500,7 +1524,15 @@ export class UnifiedMapLibreRenderer {
       minzoom: payload.minZoom ?? 0,
       maxzoom: payload.maxZoom ?? 22,
     };
-    if (payload.bounds) sourceDef.bounds = payload.bounds;
+    if (Array.isArray(payload.bounds) && payload.bounds.length === 4) {
+      const [w, s, e, n] = payload.bounds;
+      sourceDef.bounds = [
+        w,
+        Math.max(-85.051129, Math.min(85.051129, s)),
+        e,
+        Math.max(-85.051129, Math.min(85.051129, n)),
+      ];
+    }
     if (payload.attribution) sourceDef.attribution = payload.attribution;
     if (!map.getSource(sourceId)) {
       map.addSource(sourceId, sourceDef);
@@ -1550,6 +1582,7 @@ export class UnifiedMapLibreRenderer {
   ): OwnedUnifiedEntry {
     const isFootprint = layer.origin === "search_footprint";
     const fillId = `${baseLayerId}-fill`;
+    const casingId = `${baseLayerId}-casing`;
     const lineId = `${baseLayerId}-line`;
     const pointId = `${baseLayerId}-point`;
     const fillColor = layer.style.fillColor ?? DEFAULT_VECTOR_FILL_COLOR;
@@ -1562,11 +1595,18 @@ export class UnifiedMapLibreRenderer {
     const rawFillOpacity = layer.style.fillOpacity ?? (isFootprint ? 0 : DEFAULT_VECTOR_FILL_OPACITY);
     const fillOpacity = clampOpacity(rawFillOpacity * opacity);
     const pointRadius = layer.style.pointRadius ?? DEFAULT_VECTOR_POINT_RADIUS;
+    const dashArray = extractMetaDashArray(layer);
+    const casingColor =
+      typeof layer.metadata?.casingColor === "string" ? layer.metadata.casingColor : null;
+    const casingWidth =
+      typeof layer.metadata?.casingWidth === "number" ? layer.metadata.casingWidth : null;
+    const casingOpacity =
+      typeof layer.metadata?.casingOpacity === "number" ? layer.metadata.casingOpacity : 1;
 
     if (!map.getSource(sourceId)) {
       const srcSpec: Record<string, unknown> = {
         type: "geojson",
-        data: normalizeVectorGeoJson(payload.data),
+        data: normalizeVectorGeoJson(payload.data, { preserveWorldCopy: layer.metadata?.preserveWorldCopy === true }),
       };
       if (isFootprint) {
         srcSpec.promoteId = "sceneId";
@@ -1589,25 +1629,50 @@ export class UnifiedMapLibreRenderer {
         beforeId,
       );
     }
+    const mountedLayerIds: string[] = [fillId];
+    if (casingColor && casingWidth !== null && casingWidth > 0) {
+      if (!map.getLayer(casingId)) {
+        map.addLayer(
+          {
+            id: casingId,
+            type: "line",
+            source: sourceId,
+            layout: { visibility: "visible", "line-join": "round", "line-cap": "round" },
+            paint: {
+              "line-color": casingColor,
+              "line-width": casingWidth,
+              "line-opacity": clampOpacity(casingOpacity * opacity),
+            },
+          },
+          beforeId,
+        );
+      }
+      mountedLayerIds.push(casingId);
+    }
     const footprintLinePaint = isFootprint
       ? buildFootprintLinePaint(strokeColor, strokeWidth, opacity)
       : null;
     if (!map.getLayer(lineId)) {
+      const linePaint: Record<string, unknown> = {
+        "line-color": footprintLinePaint ? footprintLinePaint.lineColor : strokeColor,
+        "line-width": footprintLinePaint ? footprintLinePaint.lineWidth : strokeWidth,
+        "line-opacity": footprintLinePaint ? footprintLinePaint.lineOpacity : opacity,
+      };
+      if (dashArray) {
+        linePaint["line-dasharray"] = dashArray;
+      }
       map.addLayer(
         {
           id: lineId,
           type: "line",
           source: sourceId,
           layout: { visibility: "visible" },
-          paint: {
-            "line-color": footprintLinePaint ? footprintLinePaint.lineColor : strokeColor,
-            "line-width": footprintLinePaint ? footprintLinePaint.lineWidth : strokeWidth,
-            "line-opacity": footprintLinePaint ? footprintLinePaint.lineOpacity : opacity,
-          },
+          paint: linePaint,
         },
         beforeId,
       );
     }
+    mountedLayerIds.push(lineId);
     if (!map.getLayer(pointId)) {
       map.addLayer(
         {
@@ -1628,19 +1693,20 @@ export class UnifiedMapLibreRenderer {
         beforeId,
       );
     }
+    mountedLayerIds.push(pointId);
     return {
       layerId: layer.id,
       renderKind: layer.renderKind,
       origin: layer.origin,
       sourceId,
-      mapLayerIds: [fillId, lineId, pointId],
+      mapLayerIds: mountedLayerIds,
       beforeAnchorId,
       sourceSignature,
       projection,
       geojsonDataRef: payload.data,
       lastVisibility: "visible",
       lastOpacity: opacity,
-      lastStyleSignature: `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}`,
+      lastStyleSignature: `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}|${dashArray?.join(",") ?? ""}|${casingColor ?? ""}|${casingWidth ?? ""}`,
     };
   }
 
@@ -1666,7 +1732,15 @@ export class UnifiedMapLibreRenderer {
         minzoom: payload.minZoom ?? 0,
         maxzoom: payload.maxZoom ?? 22,
       };
-      if (payload.bounds) sourceDef.bounds = payload.bounds;
+      if (Array.isArray(payload.bounds) && payload.bounds.length === 4) {
+        const [w, s, e, n] = payload.bounds;
+        sourceDef.bounds = [
+          w,
+          Math.max(-85.051129, Math.min(85.051129, s)),
+          e,
+          Math.max(-85.051129, Math.min(85.051129, n)),
+        ];
+      }
       if (!map.getSource(sourceId)) {
         map.addSource(sourceId, sourceDef);
       }
@@ -1708,7 +1782,15 @@ export class UnifiedMapLibreRenderer {
       type: "vector",
       url: payload.pmtilesUrl,
     };
-    if (payload.bounds) sourceDef.bounds = payload.bounds;
+    if (Array.isArray(payload.bounds) && payload.bounds.length === 4) {
+      const [w, s, e, n] = payload.bounds;
+      sourceDef.bounds = [
+        w,
+        Math.max(-85.051129, Math.min(85.051129, s)),
+        e,
+        Math.max(-85.051129, Math.min(85.051129, n)),
+      ];
+    }
     if (typeof payload.minZoom === "number") sourceDef.minzoom = payload.minZoom;
     if (typeof payload.maxZoom === "number") sourceDef.maxzoom = payload.maxZoom;
     if (!map.getSource(sourceId)) {
@@ -1889,7 +1971,7 @@ export class UnifiedMapLibreRenderer {
       const sig = `${strokeColor}|${strokeWidth}|${opacity}`;
       if (entry.geojsonDataRef !== payload.geojson || entry.projection !== projection) {
         const src = map.getSource(entry.sourceId) as { setData?: (d: unknown) => void } | undefined;
-        src?.setData?.(buildAoiGeoJson(payload, layer.bbox, projection));
+        src?.setData?.(buildAoiGeoJson(payload, layer.bbox, projection, layer.metadata?.preserveWorldCopy === true));
         entry.geojsonDataRef = payload.geojson;
       }
       if (entry.lastVisibility !== aoiVisibility) {
@@ -1924,7 +2006,7 @@ export class UnifiedMapLibreRenderer {
     if (payload.renderKind === "geojson_vector" || payload.renderKind === "pmtiles_vector") {
       if (payload.renderKind === "geojson_vector" && entry.geojsonDataRef !== payload.data) {
         const src = map.getSource(entry.sourceId) as { setData?: (d: unknown) => void } | undefined;
-        src?.setData?.(normalizeVectorGeoJson(payload.data));
+        src?.setData?.(normalizeVectorGeoJson(payload.data, { preserveWorldCopy: layer.metadata?.preserveWorldCopy === true }));
         entry.geojsonDataRef = payload.data;
       }
       const isFootprint = layer.origin === "search_footprint";
@@ -1939,12 +2021,27 @@ export class UnifiedMapLibreRenderer {
         layer.style.fillOpacity ?? (isFootprint ? 0 : DEFAULT_VECTOR_FILL_OPACITY);
       const fillOpacity = clampOpacity(rawFillOpacity * opacity);
       const pointRadius = layer.style.pointRadius ?? DEFAULT_VECTOR_POINT_RADIUS;
-      const sig = `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}`;
+      const dashArray = extractMetaDashArray(layer);
+      const casingColor =
+        typeof layer.metadata?.casingColor === "string" ? layer.metadata.casingColor : null;
+      const casingWidth =
+        typeof layer.metadata?.casingWidth === "number" ? layer.metadata.casingWidth : null;
+      const casingOpacity =
+        typeof layer.metadata?.casingOpacity === "number" ? layer.metadata.casingOpacity : 1;
+      const sig = `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}|${dashArray?.join(",") ?? ""}|${casingColor ?? ""}|${casingWidth ?? ""}`;
       if (entry.lastStyleSignature !== sig) {
-        const [fillId, lineId, pointId] = entry.mapLayerIds;
+        const fillId = entry.mapLayerIds.find((id) => id.endsWith("-fill"));
+        const casingId = entry.mapLayerIds.find((id) => id.endsWith("-casing"));
+        const lineId = entry.mapLayerIds.find((id) => id.endsWith("-line"));
+        const pointId = entry.mapLayerIds.find((id) => id.endsWith("-point"));
         if (fillId) {
           map.setPaintProperty(fillId, "fill-color", fillColor);
           map.setPaintProperty(fillId, "fill-opacity", fillOpacity);
+        }
+        if (casingId && casingColor && casingWidth !== null) {
+          map.setPaintProperty(casingId, "line-color", casingColor);
+          map.setPaintProperty(casingId, "line-width", casingWidth);
+          map.setPaintProperty(casingId, "line-opacity", clampOpacity(casingOpacity * opacity));
         }
         if (lineId) {
           if (isFootprint) {
@@ -1956,6 +2053,11 @@ export class UnifiedMapLibreRenderer {
             map.setPaintProperty(lineId, "line-color", strokeColor);
             map.setPaintProperty(lineId, "line-width", strokeWidth);
             map.setPaintProperty(lineId, "line-opacity", opacity);
+          }
+          if (dashArray) {
+            map.setPaintProperty(lineId, "line-dasharray", dashArray);
+          } else {
+            map.setPaintProperty(lineId, "line-dasharray", undefined);
           }
         }
         if (pointId) {
@@ -1999,7 +2101,14 @@ export class UnifiedMapLibreRenderer {
         liveSource?.updateImage?.({ image: loaded, coordinates });
       })
       .catch(() => {
-        // Non-fatal decode failure leaves source safely mounted.
+        if (
+          epoch !== this.styleEpoch ||
+          this.imageLoadTokens.get(layerId) !== token ||
+          !this.owned.has(layerId)
+        ) {
+          return;
+        }
+        this.onImageOverlayError?.(layerId);
       });
   }
 

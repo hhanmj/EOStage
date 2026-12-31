@@ -130,6 +130,28 @@ export function getTestWorkspace(workspaceId: MapWorkspaceId = "manual"): Unifie
   return unifiedMapLayerStore.getWorkspaceSnapshot(workspaceId);
 }
 
+export function getUnifiedTestSnapshot() {
+  return unifiedMapLayerStore.getSnapshot();
+}
+
+export function setUnifiedTestGroupVisibility(
+  workspaceId: MapWorkspaceId,
+  group: LegacyGroupArg,
+  visible: boolean,
+): void {
+  setTestGroupVisible(workspaceId, group, visible);
+}
+
+export function registerExternalUnifiedTestLayer(
+  workspaceId: MapWorkspaceId,
+  raw: Record<string, unknown>,
+): UnifiedMapLayer | null {
+  return upsertTestLayerFromLegacy(workspaceId, {
+    origin: "open_science",
+    ...raw,
+  });
+}
+
 export function moveTestLayerByDelta(
   workspaceId: MapWorkspaceId,
   layerId: string,

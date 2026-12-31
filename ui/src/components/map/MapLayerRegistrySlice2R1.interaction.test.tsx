@@ -8,6 +8,10 @@ import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { waitFor } from "@testing-library/react";
 import { createMapLibreRuntime } from "../../test-utils/mapLibreRuntime";
 import { LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
+import {
+  computeUnifiedBaseLayerId,
+  computeUnifiedSourceId,
+} from "../../lib/spatial/unifiedMapLibreRenderer";
 import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 import { makeReconcilerBaseLayerId } from "../../lib/spatial/mapLayerReconciler";
 import { VECTOR_FEATURE_INDEX_PROP } from "../../lib/spatial/vectorHitResolver";
@@ -69,28 +73,6 @@ test("R1 P1-3 & P2-2: WorkbenchMap rasterLegendEntries follow top-to-bottom stor
   unifiedMapLayerStore.upsertLayer(
     "manual",
     {
-      id: "ndvi-top",
-      origin: "gee_cloud",
-      renderKind: "xyz_tile",
-      title: "GEE::COPERNICUS/S2::NDVI Top",
-      bbox: [110, 30, 111, 31],
-      pinned: true,
-      style: {
-        visible: true,
-        opacity: 0.9,
-        legend: { min: -1, max: 1, palette: ["#d73027", "#1a9850"], unit: "NDVI" },
-      },
-      payload: {
-        renderKind: "xyz_tile",
-        tileUrlTemplate: "https://example.com/top/{z}/{x}/{y}.png",
-        bounds: [110, 30, 111, 31],
-      },
-    },
-    { autoZoom: false, placeOnTop: true },
-  );
-  unifiedMapLayerStore.upsertLayer(
-    "manual",
-    {
       id: "ndwi-second",
       origin: "gee_cloud",
       renderKind: "xyz_tile",
@@ -109,6 +91,28 @@ test("R1 P1-3 & P2-2: WorkbenchMap rasterLegendEntries follow top-to-bottom stor
       },
     },
     { autoZoom: false, placeOnTop: false },
+  );
+  unifiedMapLayerStore.upsertLayer(
+    "manual",
+    {
+      id: "ndvi-top",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "GEE::COPERNICUS/S2::NDVI Top",
+      bbox: [110, 30, 111, 31],
+      pinned: true,
+      style: {
+        visible: true,
+        opacity: 0.9,
+        legend: { min: -1, max: 1, palette: ["#d73027", "#1a9850"], unit: "NDVI" },
+      },
+      payload: {
+        renderKind: "xyz_tile",
+        tileUrlTemplate: "https://example.com/top/{z}/{x}/{y}.png",
+        bounds: [110, 30, 111, 31],
+      },
+    },
+    { autoZoom: false, placeOnTop: true },
   );
   // Both layers are already in unifiedMapLayerStore in top-to-bottom order.
 
@@ -143,7 +147,7 @@ test("R1 P1-3 & P2-2: WorkbenchMap rasterLegendEntries follow top-to-bottom stor
 
   // Reorder gee:ndwi-second above gee:ndvi-top and verify colorbar follows live top-most layer
   act(() => {
-    reorderLayer("manual", "gee:ndwi-second", "gee:ndvi-top");
+    unifiedMapLayerStore.moveLayerByDelta("manual", "ndwi-second", -1);
   });
   assert.ok(view.getByTestId("raster-colorbar-legend-card").textContent?.includes("NDWI Second"));
 });
@@ -267,16 +271,18 @@ test("Codex P1: Set as AOI preserves full unclipped source polygon even when que
     </div>,
   );
 
-  await waitFor(() => assert.ok(globe.layers.has("globe-external-vector:study:wide-basin")));
+  const wideBasinBase = computeUnifiedBaseLayerId("study:wide-basin");
+  const wideBasinSrc = computeUnifiedSourceId("study:wide-basin");
+  await waitFor(() => assert.ok(globe.layers.has(`${wideBasinBase}-fill`)));
   // Confirm the mounted GeoJSON source stamped __eostage_feature_idx on feature 0
-  const mountedSource = globe.sources.get("globe-external-vector:study:wide-basin");
+  const mountedSource = globe.sources.get(wideBasinSrc);
   assert.equal(mountedSource?.data?.features?.[0]?.properties?.[VECTOR_FEATURE_INDEX_PROP], 0);
 
   // Simulate MapLibre queryRenderedFeatures returning a tile-clipped fragment
   globe.state.unprojectOverride = () => ({ lng: 110.5, lat: 30.5 });
   globe.state.queryRenderedFeaturesOverride = () => [
     {
-      layer: { id: "globe-external-vector:study:wide-basin" },
+      layer: { id: `${wideBasinBase}-fill` },
       properties: { [VECTOR_FEATURE_INDEX_PROP]: 0, basin_name: "Yangtze Wide" },
       geometry: clippedFragment,
     },
@@ -388,17 +394,16 @@ test("Codex P2: clicking -outline layer hits on external and GEE vectors resolve
     </div>,
   );
 
-  const geeRegLineId = `${makeReconcilerBaseLayerId("gee-boundary")}-line`;
-  await waitFor(() =>
-    assert.ok(globe.layers.has("globe-external-vector:insar:coherence-outline")),
-  );
+  const geeRegLineId = `${computeUnifiedBaseLayerId("gee-boundary")}-line`;
+  const cohLineId = `${computeUnifiedBaseLayerId("insar:coherence")}-line`;
+  await waitFor(() => assert.ok(globe.layers.has(cohLineId)));
   await waitFor(() => assert.ok(globe.layers.has(geeRegLineId)));
 
-  // 1) External vector -outline hit keeps inspector open with resolved title
+  // 1) External vector -line hit keeps inspector open with resolved title
   globe.state.unprojectOverride = () => ({ lng: 110.5, lat: 30.5 });
   globe.state.queryRenderedFeaturesOverride = () => [
     {
-      layer: { id: "globe-external-vector:insar:coherence-outline" },
+      layer: { id: cohLineId },
       properties: { [VECTOR_FEATURE_INDEX_PROP]: 0, track: "T142" },
       geometry: {
         type: "LineString",
