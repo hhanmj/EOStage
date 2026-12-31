@@ -1,0 +1,56 @@
+{
+  "schema_version": "eostage.curated_picks.v1",
+  "picks": [
+    {
+      "id": "pangaea_geodetic_subsidence_archive",
+      "provider_id": "pangaea",
+      "publisher": "PANGAEA - Data Publisher for Earth & Environmental Science",
+      "doi": null,
+      "title": "PANGAEA Geodetic & Coastal Subsidence Datasets",
+      "description": "Peer-reviewed geodetic, tide-gauge, and InSAR-derived subsidence benchmarks published on PANGAEA.",
+      "license": "CC-BY-4.0",
+      "publication_year": 2024,
+      "landing_url": "https://www.pangaea.de/",
+      "bbox": [-180.0, -60.0, 180.0, 75.0],
+      "keywords": ["subsidence", "insar", "coastal", "delta", "pangaea", "geodesy"],
+      "vertical_datum": "WGS84 / EGM2008",
+      "citation_text": "PANGAEA Data Publisher for Earth & Environmental Science (https://www.pangaea.de/).",
+      "resolve_strategy": "datacite_or_pangaea_doi",
+      "direct_assets": []
+    },
+    {
+      "id": "bodc_gebco_bathymetry_grid",
+      "provider_id": "bodc",
+      "publisher": "British Oceanographic Data Centre (BODC) / GEBCO",
+      "doi": null,
+      "title": "GEBCO Global Bathymetric & Topographic Grid",
+      "description": "Global continuous terrain model for coastal deformation, sea-level, and tsunami reference studies.",
+      "license": "Public Domain (GEBCO Terms)",
+      "publication_year": 2024,
+      "landing_url": "https://www.gebco.net/data-products/gridded-bathymetry-data",
+      "bbox": [-180.0, -90.0, 180.0, 90.0],
+      "keywords": ["bathymetry", "dem", "gebco", "bodc", "ocean", "coastal", "topography"],
+      "vertical_datum": "MSL",
+      "citation_text": "GEBCO Compilation Group / British Oceanographic Data Centre (BODC), GEBCO Gridded Bathymetry Data.",
+      "resolve_strategy": "landing_only",
+      "direct_assets": []
+    },
+    {
+      "id": "fao_aquastat_water_stress",
+      "provider_id": "fao",
+      "publisher": "Food and Agriculture Organization (FAO)",
+      "doi": null,
+      "title": "FAO AQUASTAT Groundwater & Irrigation Reference",
+      "description": "Global agricultural water withdrawal, groundwater irrigation, and land-use indicators for aquifer subsidence attribution.",
+      "license": "CC-BY-NC-SA-3.0-IGO",
+      "publication_year": 2024,
+      "landing_url": "https://www.fao.org/aquastat/en/",
+      "bbox": [-180.0, -60.0, 180.0, 75.0],
+      "keywords": ["groundwater", "aquifer", "irrigation", "fao", "aquastat", "agriculture", "water"],
+      "vertical_datum": null,
+      "citation_text": "FAO AQUASTAT - Global Information System on Water and Agriculture (https://www.fao.org/aquastat/en/).",
+      "resolve_strategy": "landing_only",
+      "direct_assets": []
+    }
+  ]
+}
