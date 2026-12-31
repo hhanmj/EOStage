@@ -151,14 +151,107 @@ def configure_utf8_io() -> None:
                 pass
 
 
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        "CLOCK$",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "COM\u00b9",
+        "COM\u00b2",
+        "COM\u00b3",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
+        "LPT9",
+        "LPT\u00b9",
+        "LPT\u00b2",
+        "LPT\u00b3",
+    }
+)
+
+_FORBIDDEN_ZONE_F_SEGMENTS = frozenset({".eostage", ".runs", ".git"})
+
+
+def is_windows_reserved_device_stem(segment: str) -> bool:
+    """Return True if a path segment's stem matches a Windows reserved device name."""
+    if not segment:
+        return False
+    stem = segment.split(".", 1)[0].rstrip(" ").upper()
+    return stem in _WINDOWS_RESERVED_STEMS
+
+
+def _split_cross_platform_segments(raw: str) -> list[str]:
+    return [seg for seg in re.split(r"[/\\]+", raw) if seg]
+
+
+def validate_path_components(path_or_str: str | Path, *, allow_parent_dotdot: bool = False) -> None:
+    """Validate path components cross-platform against traversal, ADS colons, and Windows device names."""
+    raw = str(path_or_str)
+    segments = _split_cross_platform_segments(raw)
+    for idx, seg in enumerate(segments):
+        if seg == "..":
+            if not allow_parent_dotdot:
+                raise ZoneViolationError("Path traversal ('..') is forbidden")
+            continue
+        if seg == ".":
+            continue
+        # Allow Windows drive letter (e.g., C:) only as leading segment
+        if idx == 0 and len(seg) == 2 and seg[0].isalpha() and seg[1] == ":":
+            continue
+        if ":" in seg:
+            raise ZoneViolationError(f"NTFS Alternate Data Stream or colon is forbidden in segment: {seg!r}")
+        if seg.endswith((".", " ")):
+            raise ZoneViolationError(f"Trailing dot or space is forbidden in path segment: {seg!r}")
+        if is_windows_reserved_device_stem(seg):
+            raise ZoneViolationError(f"Windows reserved device name is forbidden in path segment: {seg!r}")
+
+
+def validate_bare_filename(name: str) -> str:
+    """Validate a bare filename or stem (no path separators, traversal, ADS, or reserved names)."""
+    if not isinstance(name, str) or not name.strip():
+        raise ZoneViolationError("Filename must not be empty")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise OfflineContractViolation("Filename contains control characters")
+    if "/" in name or "\\" in name or name in {".", ".."}:
+        raise ZoneViolationError(f"Expected a bare filename without path separators: {name!r}")
+    validate_path_components(name, allow_parent_dotdot=False)
+    return name
+
+
 def reject_remote_or_vsi_path(path_or_uri: str | Path) -> None:
-    """Reject GDAL /vsi* paths, remote URLs, and control characters fail-closed."""
+    """Reject GDAL /vsi* paths, remote URLs, UNC/Win32 device paths, and control characters fail-closed."""
     raw = str(path_or_uri)
     if not raw.strip():
         raise ZoneViolationError("Path must not be empty")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         raise OfflineContractViolation("Path contains control characters")
-    lower = raw.strip().lower()
+    stripped = raw.strip()
+    lower = stripped.lower()
+    if (
+        stripped.startswith(("\\\\", "//", "\\??\\", "/??/"))
+        or lower.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./"))
+    ):
+        raise OfflineContractViolation(
+            f"UNC or Win32 device path is forbidden in offline worker: {raw!r}"
+        )
     if lower.startswith("/vsi") or any(marker in lower for marker in _VSI_MARKERS):
         raise OfflineContractViolation(
             f"GDAL /vsi* virtual filesystem path is forbidden in offline worker: {raw!r}"
@@ -274,13 +367,15 @@ def _is_relative_to(path: Path, root: Path) -> bool:
         return False
 
 
-def _has_forbidden_zone_f_segment(path: Path) -> bool:
-    parts = [p.lower() for p in path.parts]
-    if ".eostage" in parts:
-        return True
-    for idx in range(len(parts) - 1):
-        if parts[idx] == "scratch" and parts[idx + 1] == ".runs":
+def _has_forbidden_zone_f_segment(path: Path | str) -> bool:
+    raw_str = str(path)
+    for seg in _split_cross_platform_segments(raw_str):
+        if seg.lower() in _FORBIDDEN_ZONE_F_SEGMENTS:
             return True
+    if isinstance(path, Path):
+        for part in path.parts:
+            if part.lower() in _FORBIDDEN_ZONE_F_SEGMENTS:
+                return True
     return False
 
 
@@ -308,7 +403,7 @@ def _get_forbidden_roots() -> list[Path]:
     return roots
 
 
-def _get_zone_w_root() -> Path:
+def _get_zone_w_root_pair() -> tuple[Path, Path]:
     raw = (
         os.environ.get("EOSTAGE_OUTPUTS_DIR", "").strip()
         or os.environ.get("EOSTAGE_WORKSPACE_SCRATCH", "").strip()
@@ -320,14 +415,26 @@ def _get_zone_w_root() -> Path:
     root = Path(raw).expanduser()
     if root.is_symlink():
         raise ZoneViolationError(f"Zone-W root must not be a symlink: {root}")
-    return root.resolve(strict=False)
+    return root, root.resolve(strict=False)
 
 
-def _get_scratch_root() -> Path | None:
+def _get_zone_w_root() -> Path:
+    return _get_zone_w_root_pair()[1]
+
+
+def _get_scratch_root_pair() -> tuple[Path, Path] | None:
     raw = os.environ.get("EOSTAGE_WORKSPACE_SCRATCH", "").strip()
     if not raw:
         return None
-    return Path(raw).expanduser().resolve(strict=False)
+    root = Path(raw).expanduser()
+    if root.is_symlink():
+        raise ZoneViolationError(f"Zone-W scratch root must not be a symlink: {root}")
+    return root, root.resolve(strict=False)
+
+
+def _get_scratch_root() -> Path | None:
+    pair = _get_scratch_root_pair()
+    return pair[1] if pair is not None else None
 
 
 def _get_mounts_map() -> dict[str, Path]:
@@ -382,9 +489,37 @@ def _check_no_symlink_in_subpath(root: Path, target: Path) -> None:
             raise ZoneViolationError(f"Symlink is forbidden inside Zone-W: {part!r}")
 
 
+def _is_os_root_symlink(path: Path) -> bool:
+    """Return True only for well-known macOS OS-level root aliases (/var, /tmp, /etc)."""
+    return sys.platform == "darwin" and str(path) in {"/var", "/tmp", "/etc"}
+
+
+def _match_absolute_to_writable_root(
+    raw_path: Path, root_pairs: Sequence[tuple[Path, Path]]
+) -> tuple[Path, Path] | None:
+    """Match an absolute path to a writable root without resolving the relative tail."""
+    for raw_root, resolved_root in root_pairs:
+        if _is_relative_to(raw_path, resolved_root):
+            return resolved_root, raw_path.relative_to(resolved_root)
+        if _is_relative_to(raw_path, raw_root):
+            return resolved_root, raw_path.relative_to(raw_root)
+
+    # Handle OS root aliases (e.g. /var/folders/... vs /private/var/folders/...) by resolving
+    # ONLY candidate ancestor prefixes, never the relative tail inside Zone-W.
+    resolved_map = {resolved_root: resolved_root for _, resolved_root in root_pairs}
+    for anc in (raw_path, *raw_path.parents):
+        if anc.is_symlink() and not _is_os_root_symlink(anc):
+            continue
+        anc_resolved = anc.resolve(strict=False)
+        if anc_resolved in resolved_map:
+            return anc_resolved, raw_path.relative_to(anc)
+    return None
+
+
 def resolve_zone_r_input(path_or_alias: str | Path) -> Path:
     """Resolve and validate a read-only Zone-R input path, rejecting symlink escapes and Zone-F."""
     reject_remote_or_vsi_path(path_or_alias)
+    validate_path_components(path_or_alias, allow_parent_dotdot=True)
     mounts, allowed_roots = _get_zone_r_roots()
     if not allowed_roots:
         raise ZoneViolationError(
@@ -409,7 +544,14 @@ def resolve_zone_r_input(path_or_alias: str | Path) -> Path:
     if candidate is None:
         candidate = Path(raw_str).expanduser()
 
-    _check_not_forbidden(candidate.resolve(strict=False), raw_candidate=candidate)
+    # Check Zone-F and allowed-root containment BEFORE checking existence so outside
+    # paths never leak file existence via differing error messages.
+    pre_resolved = candidate.resolve(strict=False)
+    _check_not_forbidden(pre_resolved, raw_candidate=candidate)
+    if not any(_is_relative_to(pre_resolved, root) for root in allowed_roots):
+        raise ZoneViolationError(
+            "Path escapes allowed Zone-R read roots (symlink escape or unauthorized directory)"
+        )
 
     try:
         resolved = candidate.resolve(strict=True)
@@ -429,34 +571,24 @@ def resolve_zone_r_input(path_or_alias: str | Path) -> Path:
 def resolve_zone_w_output(rel_path: str | Path) -> Path:
     """Resolve and confine an output path strictly inside Zone-W, rejecting symlinks and Zone-R/Zone-F."""
     reject_remote_or_vsi_path(rel_path)
-    zone_w_root = _get_zone_w_root()
-    scratch_root = _get_scratch_root()
-    allowed_write_roots = [zone_w_root]
-    if scratch_root is not None and scratch_root not in allowed_write_roots:
-        allowed_write_roots.append(scratch_root)
+    validate_path_components(rel_path, allow_parent_dotdot=False)
+    zone_w_raw, zone_w_root = _get_zone_w_root_pair()
+    root_pairs: list[tuple[Path, Path]] = [(zone_w_raw, zone_w_root)]
+    scratch_pair = _get_scratch_root_pair()
+    if scratch_pair is not None and scratch_pair[1] != zone_w_root:
+        root_pairs.append(scratch_pair)
 
-    raw_path = Path(str(rel_path).strip())
-    if ".." in raw_path.parts:
+    raw_str = str(rel_path).strip()
+    raw_path = Path(raw_str)
+    if ".." in raw_path.parts or ".." in _split_cross_platform_segments(raw_str):
         raise ZoneViolationError("Path traversal ('..') is forbidden in Zone-W outputs")
 
     if raw_path.is_absolute():
-        candidate = raw_path
-        # Must lie inside one of the writable roots without symlink traversal
-        matching_root: Path | None = None
-        for root in allowed_write_roots:
-            if _is_relative_to(candidate, root):
-                matching_root = root
-                break
-        if matching_root is None:
-            # Also check resolved parent in case OS temp dir has a benign system symlink (e.g. /var -> /private/var)
-            resolved_cand = candidate.resolve(strict=False)
-            for root in allowed_write_roots:
-                if _is_relative_to(resolved_cand, root):
-                    matching_root = root
-                    candidate = root / resolved_cand.relative_to(root)
-                    break
-        if matching_root is None:
+        matched = _match_absolute_to_writable_root(raw_path, root_pairs)
+        if matched is None:
             raise ZoneViolationError("Output path is outside Zone-W writable workspace")
+        matching_root, rel_tail = matched
+        candidate = matching_root / rel_tail
     else:
         matching_root = zone_w_root
         candidate = zone_w_root / raw_path
@@ -486,10 +618,15 @@ def atomic_write_bytes(target: Path | str, data: bytes) -> Path:
     else:
         raw_target = Path(target)
         reject_remote_or_vsi_path(raw_target)
-        if ".." in raw_target.parts:
+        validate_path_components(raw_target, allow_parent_dotdot=False)
+        if ".." in raw_target.parts or ".." in _split_cross_platform_segments(str(target)):
             raise ZoneViolationError("Path traversal ('..') is forbidden")
-        if raw_target.is_symlink():
-            raise ZoneViolationError("Refusing to write through a symlink")
+        # Reject symlink on target or any non-OS-root parent segment
+        for seg_path in (raw_target, *raw_target.parents):
+            if seg_path == Path(seg_path.anchor) or _is_os_root_symlink(seg_path):
+                continue
+            if seg_path.is_symlink():
+                raise ZoneViolationError("Refusing to write through a symlink")
         resolved = raw_target.resolve(strict=False)
         _check_not_forbidden(resolved, raw_candidate=raw_target)
         resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -801,15 +938,17 @@ def file_sha256(path: Path) -> str:
 
 
 def _sanitize_rel_path(path: Path, out_dir: Path | None = None) -> str:
-    """Strip machine-local absolute prefixes, returning a canonical relative path or filename."""
+    """Strip machine-local absolute prefixes while preserving Zone-W subdirectory paths."""
     resolved = path.resolve(strict=False)
     candidates: list[tuple[str, Path]] = []
-    if out_dir is not None:
-        candidates.append(("", out_dir.resolve(strict=False)))
+    # Prioritize EOSTAGE_OUTPUTS_DIR / EOSTAGE_WORKSPACE_SCRATCH so subdirectory prefixes
+    # below Zone-W (e.g. 'opgd_run/opgd_results.json') are preserved for Host Slice S1.
     for env_key in ("EOSTAGE_OUTPUTS_DIR", "EOSTAGE_WORKSPACE_SCRATCH"):
         raw = os.environ.get(env_key, "").strip()
         if raw:
             candidates.append(("", Path(raw).expanduser().resolve(strict=False)))
+    if out_dir is not None:
+        candidates.append(("", out_dir.resolve(strict=False)))
     for alias, mount_root in sorted(_get_mounts_map().items()):
         candidates.append((f"{alias}/", mount_root))
 
@@ -919,7 +1058,9 @@ class LineageRecorder:
         }
 
     def flush_sidecar(self, out_dir: Path | None = None) -> Path:
-        if out_dir is not None:
+        if os.environ.get("EOSTAGE_OUTPUTS_DIR", "").strip():
+            target = resolve_zone_w_output(SIDECAR_FILENAME)
+        elif out_dir is not None:
             target = Path(out_dir) / SIDECAR_FILENAME
         else:
             target = resolve_zone_w_output(SIDECAR_FILENAME)

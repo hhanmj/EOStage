@@ -638,6 +638,13 @@ def optimize_discretization(
                 continue
             labels, edges, meta = disc
             fd = factor_detector(y, labels, min_stratum_size=min_stratum_size)
+            if fd["valid"] and fd["n_strata"] < k:
+                fd = {
+                    "valid": False,
+                    "reason": "EMPTY_STRATUM",
+                    "n_strata": fd["n_strata"],
+                    "min_stratum_count": 0,
+                }
             rec: dict[str, Any] = {
                 "method": method,
                 "k": k,
@@ -1321,6 +1328,25 @@ def _try_render_plot(result: dict[str, Any], out_dir: Path) -> tuple[dict[str, A
         return None, f"Plotting skipped: {exc}"
 
 
+def _zone_r_configured() -> bool:
+    return any(
+        os.environ.get(k, "").strip()
+        for k in (
+            "EOSTAGE_MOUNTS_JSON",
+            "EOSTAGE_ALLOWED_READ_ROOTS_JSON",
+            "EOSTAGE_WORKSPACE_SCRATCH",
+            "EOSTAGE_OUTPUTS_DIR",
+        )
+    )
+
+
+def _zone_w_configured() -> bool:
+    return any(
+        os.environ.get(k, "").strip()
+        for k in ("EOSTAGE_OUTPUTS_DIR", "EOSTAGE_WORKSPACE_SCRATCH")
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _configure_utf8_io()
     parser = argparse.ArgumentParser(description="Clean-room Optimal Parameter Geodetector (OPGD).")
@@ -1370,6 +1396,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=None)
     args = parser.parse_args(argv)
 
+    if _COMMON is not None:
+        _COMMON.assert_offline_environment()
+        _COMMON.init_determinism(args.seed)
+
     methods_list = [m.strip() for m in args.methods.split(",") if m.strip()]
     if not methods_list:
         parser.error("--methods must specify at least one discretization method")
@@ -1379,11 +1409,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"Unsupported method {m!r}; choose from {SUPPORTED_DISCRETIZATION_METHODS}"
             )
 
+    use_zone_r = _COMMON is not None and _zone_r_configured()
+    use_zone_w = _COMMON is not None and _zone_w_configured()
+
+    resolved_out_dir: Path | None = None
+    if args.out_dir is not None:
+        resolved_out_dir = (
+            _COMMON.resolve_zone_w_output(args.out_dir) if use_zone_w else args.out_dir
+        )
+
     cont = [c.strip() for c in args.factors.split(",") if c.strip()]
     disc = [c.strip() for c in args.discrete_factors.split(",") if c.strip()]
     raster_meta: dict[str, Any] | None = None
     input_paths_for_lineage: list[Path] = []
     if args.raster_target is not None:
+        resolved_raster_target = (
+            _COMMON.resolve_zone_r_input(args.raster_target) if use_zone_r else args.raster_target
+        )
         factor_paths: dict[str, Path] = {}
         for pair in args.raster_factors.split(","):
             pair = pair.strip()
@@ -1392,23 +1434,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             if "=" not in pair:
                 parser.error(f"Expected name=path in --raster-factors, got {pair!r}")
             fname, fpath = pair.split("=", 1)
-            factor_paths[fname.strip()] = Path(fpath.strip())
+            raw_fp = Path(fpath.strip())
+            factor_paths[fname.strip()] = (
+                _COMMON.resolve_zone_r_input(raw_fp) if use_zone_r else raw_fp
+            )
         if not factor_paths:
             parser.error("--raster-factors is required with --raster-target")
         records, raster_meta = load_raster_stack_records(
-            args.raster_target,
+            resolved_raster_target,
             factor_paths,
             target_col=args.target,
             stride=args.raster_stride,
         )
         if not cont and not disc:
             cont = sorted(factor_paths.keys())
-        input_path_for_hash = args.raster_target
-        input_paths_for_lineage = [args.raster_target, *[factor_paths[k] for k in sorted(factor_paths)]]
+        input_path_for_hash = resolved_raster_target
+        input_paths_for_lineage = [
+            resolved_raster_target,
+            *[factor_paths[k] for k in sorted(factor_paths)],
+        ]
     elif args.input is not None:
-        records = load_tabular_rows(args.input)
-        input_path_for_hash = args.input
-        input_paths_for_lineage = [args.input]
+        resolved_input = _COMMON.resolve_zone_r_input(args.input) if use_zone_r else args.input
+        records = load_tabular_rows(resolved_input)
+        input_path_for_hash = resolved_input
+        input_paths_for_lineage = [resolved_input]
     else:
         parser.error("Provide either --input PATH or --raster-target PATH")
 
@@ -1431,15 +1480,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         fdr=args.fdr,
     )
 
-    if args.out_dir is not None and result.get("ok"):
-        args.out_dir.mkdir(parents=True, exist_ok=True)
+    if resolved_out_dir is not None and result.get("ok"):
+        resolved_out_dir.mkdir(parents=True, exist_ok=True)
         plot_outputs: dict[str, Any] | None = None
         if args.plot:
-            plot_outputs, plot_warning = _try_render_plot(result, args.out_dir)
+            plot_outputs, plot_warning = _try_render_plot(result, resolved_out_dir)
             if plot_warning:
                 result["warnings"].append(plot_warning)
 
-        res_path = _write_json_atomic(args.out_dir / "opgd_results.json", result)
+        res_path = _write_json_atomic(resolved_out_dir / "opgd_results.json", result)
         manifest = {
             "schema_version": "eostage.opgd-manifest.v1",
             "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime(
@@ -1461,7 +1510,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "eostage_common_available": _COMMON is not None,
             },
         }
-        manifest_path = _write_json_atomic(args.out_dir / "opgd_manifest.json", manifest)
+        manifest_path = _write_json_atomic(resolved_out_dir / "opgd_manifest.json", manifest)
 
         if _COMMON is not None:
             recorder = _COMMON.LineageRecorder(
@@ -1475,21 +1524,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                     in_path,
                     crs=raster_meta.get("crs") if raster_meta else None,
                 )
-            recorder.record_output(res_path, role="opgd_results_json", out_dir=args.out_dir)
-            recorder.record_output(manifest_path, role="opgd_manifest_json", out_dir=args.out_dir)
+            recorder.record_output(res_path, role="opgd_results_json", out_dir=resolved_out_dir)
+            recorder.record_output(
+                manifest_path, role="opgd_manifest_json", out_dir=resolved_out_dir
+            )
             if plot_outputs:
                 png_p = Path(plot_outputs["png"])
                 svg_p = Path(plot_outputs["svg"])
                 if png_p.is_file():
-                    recorder.record_output(png_p, role="opgd_summary_png", out_dir=args.out_dir)
+                    recorder.record_output(
+                        png_p, role="opgd_summary_png", out_dir=resolved_out_dir
+                    )
                 if svg_p.is_file():
-                    recorder.record_output(svg_p, role="opgd_summary_svg", out_dir=args.out_dir)
+                    recorder.record_output(
+                        svg_p, role="opgd_summary_svg", out_dir=resolved_out_dir
+                    )
             recorder.record_check(
                 "OPGD-FACTOR-001",
                 "pass",
                 f"Evaluated {len(result['factor_detector'])} valid factors over {result['row_counts']['analyzed']} rows",
             )
-            recorder.flush_sidecar(out_dir=args.out_dir)
+            recorder.flush_sidecar(out_dir=resolved_out_dir)
 
     print(json.dumps(result, indent=2, allow_nan=False))
     return 0 if result.get("ok") else 2

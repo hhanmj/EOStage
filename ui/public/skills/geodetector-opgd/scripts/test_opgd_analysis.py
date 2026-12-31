@@ -7,6 +7,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import random
 import sys
 import tempfile
@@ -555,6 +556,112 @@ class OpgdAnalysisTests(unittest.TestCase):
             self.assertGreater(p_nonsig, 0.99)
         finally:
             opgd._SCIPY_STATS = saved_scipy
+
+    def test_optimize_discretization_rejects_empty_intermediate_strata(self) -> None:
+        # Bimodal factor with a huge empty gap: equal-width k=3..6 produces empty middle bins
+        x = [i * 0.05 for i in range(20)] + [99.0 + i * 0.05 for i in range(20)]
+        y = [10.0 + (i % 3) * 0.1 for i in range(20)] + [50.0 + (i % 3) * 0.1 for i in range(20)]
+        opt = opgd.optimize_discretization(
+            y, x, methods=("equal",), k_min=3, k_max=6, min_stratum_size=2
+        )
+        self.assertIsNone(opt["selected"])
+        self.assertEqual(len(opt["candidates"]), 4)
+        for cand in opt["candidates"]:
+            self.assertFalse(cand["valid"])
+            self.assertIsNone(cand["q"])
+            self.assertIsNone(cand["p_value"])
+            self.assertEqual(cand["min_stratum_count"], 0)
+            self.assertEqual(cand["reason"], "EMPTY_STRATUM")
+
+    def test_split_brain_relative_out_dir_and_mount_alias_under_zone_w(self) -> None:
+        if opgd._COMMON is None:
+            self.skipTest("_eostage_common not available")
+        rng = random.Random(21)
+        records = [
+            {
+                "y": f"{(5.0 if i < 20 else 25.0) + rng.gauss(0, 0.4):.4f}",
+                "x1": f"{i + 1:.2f}",
+            }
+            for i in range(40)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            raw_dir = base / "raw_mount"
+            scratch = base / "scratch"
+            outputs = scratch / "outputs"
+            for d in (raw_dir, scratch, outputs):
+                d.mkdir(parents=True, exist_ok=True)
+
+            csv_path = raw_dir / "sample.csv"
+            with csv_path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=["y", "x1"])
+                writer.writeheader()
+                writer.writerows(records)
+
+            env = {
+                "EOSTAGE_WORKSPACE_SCRATCH": str(scratch),
+                "EOSTAGE_OUTPUTS_DIR": str(outputs),
+                "EOSTAGE_MOUNTS_JSON": json.dumps({"raw": str(raw_dir)}),
+                "PROJ_NETWORK": "OFF",
+            }
+            orig_cwd = Path.cwd()
+            try:
+                os.chdir(scratch)
+                with mock.patch.dict(os.environ, env, clear=False):
+                    rc = opgd.main(
+                        [
+                            "--input",
+                            "raw/sample.csv",
+                            "--target",
+                            "y",
+                            "--factors",
+                            "x1",
+                            "--plot",
+                            "--out-dir",
+                            "opgd_run",
+                        ]
+                    )
+                    self.assertEqual(rc, 0)
+
+                    # Zero split-brain: NOTHING written to <scratch>/opgd_run
+                    self.assertFalse((scratch / "opgd_run").exists())
+                    # All outputs live under <outputs>/opgd_run
+                    run_dir = outputs / "opgd_run"
+                    self.assertTrue((run_dir / "opgd_results.json").is_file())
+                    self.assertTrue((run_dir / "opgd_manifest.json").is_file())
+                    # Sidecar flushed to EOSTAGE_OUTPUTS_DIR/.eostage_lineage_sidecar.json
+                    sidecar_path = outputs / ".eostage_lineage_sidecar.json"
+                    self.assertTrue(sidecar_path.is_file())
+                    self.assertFalse((run_dir / ".eostage_lineage_sidecar.json").exists())
+                    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                    self.assertEqual(sidecar["inputs"][0]["rel_path"], "raw/sample.csv")
+                    by_role = {o["role"]: o for o in sidecar["outputs"]}
+                    self.assertEqual(by_role["opgd_results_json"]["rel_path"], "opgd_run/opgd_results.json")
+                    self.assertEqual(by_role["opgd_manifest_json"]["rel_path"], "opgd_run/opgd_manifest.json")
+
+                    try:
+                        import matplotlib  # noqa: F401
+
+                        has_mpl = True
+                    except ImportError:
+                        has_mpl = False
+                    if has_mpl:
+                        self.assertTrue((run_dir / "opgd_summary.png").is_file())
+                        self.assertTrue((run_dir / "opgd_summary.svg").is_file())
+                        self.assertEqual(
+                            by_role["opgd_summary_png"]["rel_path"], "opgd_run/opgd_summary.png"
+                        )
+                        self.assertEqual(
+                            by_role["opgd_summary_svg"]["rel_path"], "opgd_run/opgd_summary.svg"
+                        )
+
+                    # opgd_plot must reject traversal and reserved stems before writing
+                    res_payload = json.loads((run_dir / "opgd_results.json").read_text(encoding="utf-8"))
+                    for bad_stem in ("../escape", "sub/fig", "CON", "NUL.png"):
+                        with self.assertRaises((opgd._COMMON.ZoneViolationError, ValueError)):
+                            opgd_plot.render_opgd_summary(res_payload, "opgd_run", stem=bad_stem)
+            finally:
+                os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

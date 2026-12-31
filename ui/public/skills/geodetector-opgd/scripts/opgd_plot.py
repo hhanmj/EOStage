@@ -15,12 +15,58 @@ Fails cleanly with PlotDependencyError if matplotlib is not installed.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import os
 import sys
 from pathlib import Path
 from typing import Any, Sequence
+
+def _load_eostage_common() -> Any:
+    try:
+        import _eostage_common as common_mod  # type: ignore[import-not-found]
+
+        return common_mod
+    except ImportError:
+        pass
+    script_path = Path(__file__).resolve()
+    for parent in script_path.parents:
+        candidate_dir = parent / "runtime" / "geo_python"
+        if (candidate_dir / "_eostage_common.py").is_file():
+            candidate_str = str(candidate_dir)
+            if candidate_str not in sys.path:
+                sys.path.insert(0, candidate_str)
+            try:
+                import _eostage_common as common_mod  # type: ignore[import-not-found]
+
+                return common_mod
+            except ImportError:
+                return None
+    return None
+
+
+_COMMON = _load_eostage_common()
+
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "CONOUT$",
+        "CLOCK$",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+        "COM\u00b9",
+        "COM\u00b2",
+        "COM\u00b3",
+        "LPT\u00b9",
+        "LPT\u00b2",
+        "LPT\u00b3",
+    }
+)
 
 _INTERACTION_ABBR: dict[str, str] = {
     "nonlinear-enhance": "NE",
@@ -45,6 +91,9 @@ class PlotDependencyError(RuntimeError):
 
 
 def _configure_utf8_io() -> None:
+    if _COMMON is not None:
+        _COMMON.configure_utf8_io()
+        return
     for stream in (sys.stdout, sys.stderr):
         reconfig = getattr(stream, "reconfigure", None)
         if callable(reconfig):
@@ -52,6 +101,22 @@ def _configure_utf8_io() -> None:
                 reconfig(encoding="utf-8", errors="replace")
             except (OSError, ValueError):
                 pass
+
+
+def _validate_stem(stem: str) -> str:
+    if _COMMON is not None:
+        return _COMMON.validate_bare_filename(stem)
+    if not isinstance(stem, str) or not stem.strip():
+        raise ValueError("Figure stem must not be empty")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in stem):
+        raise ValueError("Figure stem contains control characters")
+    if "/" in stem or "\\" in stem or ".." in stem or ":" in stem or stem in {".", ".."}:
+        raise ValueError(f"Invalid figure stem: {stem!r}")
+    if stem.endswith((".", " ")):
+        raise ValueError(f"Figure stem must not end with a dot or space: {stem!r}")
+    if stem.split(".", 1)[0].rstrip(" ").upper() in _WINDOWS_RESERVED_STEMS:
+        raise ValueError(f"Figure stem uses a reserved device name: {stem!r}")
+    return stem
 
 
 def _significance_stars(p_value: float | None) -> str:
@@ -80,10 +145,15 @@ def _load_matplotlib() -> tuple[Any, Any]:
 
 
 def _atomic_save_figure(fig: Any, target: Path, *, fmt: str, dpi: int) -> Path:
+    buf = io.BytesIO()
+    fig.savefig(buf, format=fmt, dpi=dpi, bbox_inches="tight")
+    payload = buf.getvalue()
+    if _COMMON is not None:
+        return _COMMON.atomic_write_bytes(target, payload)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}"
     try:
-        fig.savefig(str(tmp_path), format=fmt, dpi=dpi, bbox_inches="tight")
+        tmp_path.write_bytes(payload)
         os.replace(tmp_path, target)
     except Exception:
         try:
@@ -126,8 +196,15 @@ def render_opgd_summary(
     if not result.get("ok"):
         raise ValueError("Cannot render OPGD figure for a failed OPGD result payload")
 
+    safe_stem = _validate_stem(stem)
     matplotlib, plt = _load_matplotlib()
-    out_path = Path(out_dir)
+    if _COMMON is not None and (
+        os.environ.get("EOSTAGE_OUTPUTS_DIR", "").strip()
+        or os.environ.get("EOSTAGE_WORKSPACE_SCRATCH", "").strip()
+    ):
+        out_path = _COMMON.resolve_zone_w_output(out_dir)
+    else:
+        out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
     rc_overrides = {
@@ -330,8 +407,8 @@ def render_opgd_summary(
             ax_c.text(0.5, 0.5, "No interactions", ha="center", va="center", transform=ax_c.transAxes)
             ax_c.set_axis_off()
 
-        png_path = _atomic_save_figure(fig, out_path / f"{stem}.png", fmt="png", dpi=dpi)
-        svg_path = _atomic_save_figure(fig, out_path / f"{stem}.svg", fmt="svg", dpi=dpi)
+        png_path = _atomic_save_figure(fig, out_path / f"{safe_stem}.png", fmt="png", dpi=dpi)
+        svg_path = _atomic_save_figure(fig, out_path / f"{safe_stem}.svg", fmt="svg", dpi=dpi)
         plt.close(fig)
 
     return {
@@ -353,14 +430,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dpi", type=int, default=300, help="Raster PNG resolution in DPI")
     args = parser.parse_args(argv)
 
-    payload = json.loads(args.results.read_text(encoding="utf-8"))
+    results_path = args.results
+    if _COMMON is not None and any(
+        os.environ.get(k, "").strip()
+        for k in (
+            "EOSTAGE_MOUNTS_JSON",
+            "EOSTAGE_ALLOWED_READ_ROOTS_JSON",
+            "EOSTAGE_WORKSPACE_SCRATCH",
+            "EOSTAGE_OUTPUTS_DIR",
+        )
+    ):
+        results_path = _COMMON.resolve_zone_r_input(args.results)
+
+    payload = json.loads(results_path.read_text(encoding="utf-8"))
     try:
         meta = render_opgd_summary(payload, args.out_dir, stem=args.stem, dpi=args.dpi)
     except PlotDependencyError as exc:
-        print(json.dumps({"ok": False, "error_code": "MISSING_MATPLOTLIB", "message": str(exc)}, indent=2))
+        print(
+            json.dumps(
+                {"ok": False, "error_code": "MISSING_MATPLOTLIB", "message": str(exc)},
+                indent=2,
+                allow_nan=False,
+            )
+        )
         return 3
 
-    print(json.dumps({"ok": True, **meta}, indent=2))
+    print(json.dumps({"ok": True, **meta}, indent=2, allow_nan=False))
     return 0
 
 

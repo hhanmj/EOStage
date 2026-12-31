@@ -28,12 +28,12 @@ Activate whenever a user wants to:
 In packaged EOStage builds, bundled skill scripts are embedded inside the application binary rather than unpacked on disk. To materialize and run `scripts/opgd_analysis.py` atomically inside the offline `geo_compute` sandbox:
 1. Call `skill_read` on `geodetector-opgd` for `scripts/opgd_analysis.py` (and `scripts/opgd_plot.py` if generating standalone figures).
 2. Call `geo_compute(workspace_id=..., script_rel_path="scripts/opgd_analysis.py", script_content=<verbatim source from skill_read>, args=[...])` directly — `geo_compute` atomically writes the script into the active workspace's `Zone-W` `scripts/` directory and executes it offline.
-3. Write all outputs into `Zone-W` (e.g., `Zone-W/opgd_run` or `scratch/outputs/opgd_run`):
+3. Write all outputs into a relative subdirectory under `EOSTAGE_OUTPUTS_DIR` (e.g., `--out-dir opgd_run`), passing mounted read-only inputs via their mount alias (e.g., `raw/subsidence_samples.csv`):
 
 ```bash
 # Equivalent CLI arguments passed via geo_compute args=[...]
 python3 scripts/opgd_analysis.py \
-  --input Zone-R/subsidence_samples.csv \
+  --input raw/subsidence_samples.csv \
   --target velocity_mm_yr \
   --factors elevation,slope,groundwater_drop,fault_dist \
   --discrete-factors lithology \
@@ -44,7 +44,7 @@ python3 scripts/opgd_analysis.py \
   --alpha 0.05 \
   --fdr \
   --confirm-clean \
-  --out-dir Zone-W/opgd_run
+  --out-dir opgd_run
 ```
 
 For multi-raster GeoTIFF stacks (requires `rasterio`), sample aligned rasters onto valid non-NoData grid/point coordinates first with `--raster-target` and `--raster-factors name=path,...` (running `spatial-data-preflight` first to verify CRS, affine alignment, and `0.0 != NoData`).
@@ -53,8 +53,8 @@ To re-render publication figures from an existing `opgd_results.json` without re
 
 ```bash
 python3 scripts/opgd_plot.py \
-  --results Zone-W/opgd_run/opgd_results.json \
-  --out-dir Zone-W/opgd_run \
+  --results outputs/opgd_run/opgd_results.json \
+  --out-dir opgd_run \
   --dpi 300
 ```
 

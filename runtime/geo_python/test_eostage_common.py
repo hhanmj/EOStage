@@ -296,6 +296,142 @@ class EostageCommonTests(unittest.TestCase):
             for item in [*sidecar["inputs"], *sidecar["outputs"]]:
                 self.assertFalse(Path(item["rel_path"]).is_absolute())
 
+    def test_macos_os_root_alias_symlink_escape_and_scratch_symlink_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_base = Path(tmp)
+            resolved_base = raw_base.resolve()
+            outputs = resolved_base / "scratch" / "outputs"
+            outside = resolved_base / "outside"
+            outputs.mkdir(parents=True, exist_ok=True)
+            outside.mkdir(parents=True, exist_ok=True)
+            (outside / "redirected.json").write_text("{}", encoding="utf-8")
+
+            escape_sym = outputs / "escape_sym"
+            escape_sym.symlink_to(outside / "redirected.json")
+
+            # Use resolved path for EOSTAGE_OUTPUTS_DIR and uncanonicalized OS alias path
+            # (e.g. /var/... on macOS) for the candidate output path.
+            alias_escape = raw_base / "scratch" / "outputs" / "escape_sym"
+            env = {
+                "EOSTAGE_OUTPUTS_DIR": str(outputs),
+                "EOSTAGE_WORKSPACE_SCRATCH": str(resolved_base / "scratch"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                with self.assertRaises(common.ZoneViolationError):
+                    common.resolve_zone_w_output("escape_sym")
+                with self.assertRaises(common.ZoneViolationError):
+                    common.resolve_zone_w_output(alias_escape)
+
+            # Symlinked EOSTAGE_WORKSPACE_SCRATCH root must be rejected
+            sym_scratch = resolved_base / "sym_scratch"
+            sym_scratch.symlink_to(resolved_base / "scratch")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "EOSTAGE_OUTPUTS_DIR": str(outputs),
+                    "EOSTAGE_WORKSPACE_SCRATCH": str(sym_scratch),
+                },
+                clear=False,
+            ):
+                with self.assertRaises(common.ZoneViolationError):
+                    common.resolve_zone_w_output("ok.json")
+
+            # Standalone atomic_write_bytes must reject symlinked parent directory
+            sym_parent = resolved_base / "sym_parent"
+            sym_parent.symlink_to(outside)
+            with mock.patch.dict(
+                os.environ,
+                {"EOSTAGE_OUTPUTS_DIR": "", "EOSTAGE_WORKSPACE_SCRATCH": ""},
+                clear=False,
+            ):
+                with self.assertRaises(common.ZoneViolationError):
+                    common.atomic_write_bytes(sym_parent / "file.json", b"{}")
+
+    def test_windows_reserved_stems_unc_ads_backslash_and_zone_f_unconditional(self) -> None:
+        # UNC and Win32 device paths must be rejected fail-closed before any filesystem call
+        unc_and_device = [
+            "\\\\server\\share\\file.tif",
+            "//server/share/file.tif",
+            "\\\\?\\UNC\\server\\share\\file.tif",
+            "\\\\.\\PhysicalDrive0",
+            "\\??\\C:\\Windows\\System32\\drivers\\etc\\hosts",
+        ]
+        for bad in unc_and_device:
+            with self.assertRaises(common.OfflineContractViolation):
+                common.reject_remote_or_vsi_path(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            zone_r = base / "zone_r"
+            custom_work = base / "eostage-ro-verify-123"
+            outputs = custom_work / "outputs"
+            outside = base / "outside"
+            for d in (zone_r, outputs, outside):
+                d.mkdir(parents=True, exist_ok=True)
+            (outside / "exists.txt").write_text("hi", encoding="utf-8")
+
+            env = {
+                "EOSTAGE_OUTPUTS_DIR": str(outputs),
+                "EOSTAGE_WORKSPACE_SCRATCH": str(custom_work),
+                "EOSTAGE_MOUNTS_JSON": json.dumps({"raw": str(zone_r)}),
+                "EOSTAGE_FORBIDDEN_PATHS_JSON": "",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                bad_outputs = [
+                    "CON",
+                    "NUL.json",
+                    "sub/PRN.txt",
+                    "AUX.tif",
+                    "CONIN$",
+                    "CONOUT$",
+                    "CLOCK$",
+                    "COM1.tif",
+                    "LPT9.csv",
+                    "COM\u00b2.json",
+                    "LPT\u00b3",
+                    "result.json:$DATA",
+                    "trailing_dot.",
+                    "trailing_space ",
+                    "..\\escape.json",
+                    "sub\\..\\..\\escape.json",
+                    ".runs/run-1/run_manifest.json",
+                    ".eostage/lineage.jsonl",
+                    ".git/config",
+                    str(custom_work / ".runs" / "run-1" / "run_manifest.json"),
+                ]
+                for bad_out in bad_outputs:
+                    with self.assertRaises(common.ZoneViolationError, msg=f"Failed to block {bad_out!r}"):
+                        common.resolve_zone_w_output(bad_out)
+
+                # Zone-R must not leak outside file existence via differing error messages
+                with self.assertRaises(common.ZoneViolationError) as cm_exists:
+                    common.resolve_zone_r_input(outside / "exists.txt")
+                with self.assertRaises(common.ZoneViolationError) as cm_missing:
+                    common.resolve_zone_r_input(outside / "does_not_exist_999.txt")
+                self.assertEqual(str(cm_exists.exception), str(cm_missing.exception))
+                self.assertIn("escapes allowed Zone-R read roots", str(cm_exists.exception))
+
+    def test_lineage_recorder_preserves_subdir_rel_path_and_flushes_to_outputs_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            outputs = base / "scratch" / "outputs"
+            subdir = outputs / "opgd_run"
+            subdir.mkdir(parents=True, exist_ok=True)
+            env = {
+                "EOSTAGE_OUTPUTS_DIR": str(outputs),
+                "EOSTAGE_WORKSPACE_SCRATCH": str(base / "scratch"),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                out_file = common.atomic_write_json("opgd_run/opgd_results.json", {"ok": True})
+                rec = common.LineageRecorder("geodetector-opgd", "2.0.0", {"k_min": 3}, seed=42)
+                rec.record_output(out_file, role="opgd_results_json", out_dir=subdir)
+                sidecar_path = rec.flush_sidecar(out_dir=subdir)
+
+            self.assertEqual(sidecar_path, outputs / common.SIDECAR_FILENAME)
+            self.assertFalse((subdir / common.SIDECAR_FILENAME).exists())
+            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            self.assertEqual(sidecar["outputs"][0]["rel_path"], "opgd_run/opgd_results.json")
+
 
 if __name__ == "__main__":
     unittest.main()
