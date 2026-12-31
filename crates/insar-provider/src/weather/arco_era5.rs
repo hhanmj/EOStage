@@ -104,9 +104,9 @@ pub fn zarr_v3_metadata_url() -> String {
 }
 
 /// Builds a direct HTTPS URL for a Zarr chunk key under the ARCO-ERA5 store, driven by
-/// `ZarrFormat` and `.zarray` `dimension_separator`:
+/// `ZarrFormat` and `.zarray` / `chunk_key_encoding` `dimension_separator`:
 /// - `ZarrFormat::V2`: `<base>/<array_name>/<c0>.<c1>...` (default separator `"."`, or `"/"`)
-/// - `ZarrFormat::V3`: `<base>/<array_name>/c/<c0>/<c1>...` (default separator `"/"`, or `"."`)
+/// - `ZarrFormat::V3`: `<base>/<array_name>/c<sep><c0><sep><c1>...` (default separator `"/"`, or `"."`)
 pub fn zarr_chunk_url(
     array_name: &str,
     chunk_coords: &[u64],
@@ -140,7 +140,10 @@ pub fn zarr_chunk_url(
         .join(dimension_separator);
     match format {
         ZarrFormat::V2 => Ok(format!("{}/{trimmed}/{key}", zarr_v3_store_base_url())),
-        ZarrFormat::V3 => Ok(format!("{}/{trimmed}/c/{key}", zarr_v3_store_base_url())),
+        ZarrFormat::V3 => Ok(format!(
+            "{}/{trimmed}/c{dimension_separator}{key}",
+            zarr_v3_store_base_url()
+        )),
     }
 }
 
@@ -604,6 +607,10 @@ mod tests {
         let v3_url =
             zarr_chunk_url("temperature", &[1_082_544, 0, 0, 0], ZarrFormat::V3, "/").unwrap();
         assert!(v3_url.ends_with("/temperature/c/1082544/0/0/0"));
+
+        let v3_dot =
+            zarr_chunk_url("temperature", &[1_082_544, 0, 0, 0], ZarrFormat::V3, ".").unwrap();
+        assert!(v3_dot.ends_with("/temperature/c.1082544.0.0.0"));
 
         // Ascending level axis order: 1 hPa -> 0, 1000 hPa -> 36
         assert_eq!(ARCO_ERA5_LEVEL_AXIS_HPA.len(), 37);
