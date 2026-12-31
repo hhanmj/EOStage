@@ -25,8 +25,8 @@ pub use guardrails::{
 
 /// Standard 37 ERA5 pressure levels (hPa), surface-to-stratosphere order.
 pub const ERA5_PRESSURE_LEVELS_HPA: &[u16] = &[
-    1000, 975, 950, 925, 900, 875, 850, 825, 800, 775, 750, 700, 650, 600, 550, 500, 450, 400,
-    350, 300, 250, 225, 200, 175, 150, 125, 100, 70, 50, 30, 20, 10, 7, 5, 3, 2, 1,
+    1000, 975, 950, 925, 900, 875, 850, 825, 800, 775, 750, 700, 650, 600, 550, 500, 450, 400, 350,
+    300, 250, 225, 200, 175, 150, 125, 100, 70, 50, 30, 20, 10, 7, 5, 3, 2, 1,
 ];
 
 /// Standard 14 ECMWF Open Data pressure levels (hPa).
@@ -147,6 +147,19 @@ impl AtmosphericVariable {
             Self::QPl => "kg kg^-1",
         }
     }
+
+    /// Units published by Tier 1B ECMWF Open Data GRIB2 feeds.
+    ///
+    /// Note that ECMWF Open Data pressure-level geopotential height (`"gh"`, GRIB2 paramId 156)
+    /// is published in geopotential meters (`"gpm"`), already divided by `G0_M_S2`, whereas
+    /// ARCO-ERA5 and CDS v2 publish raw geopotential (`"m^2 s^-2"`). Call
+    /// [`tropo_physics::geopotential_from_gpm`] before constructing [`tropo_physics::PressureLevelSample`].
+    pub const fn ecmwf_units(self) -> &'static str {
+        match self {
+            Self::ZPl => "gpm",
+            _ => self.units(),
+        }
+    }
 }
 
 /// Validated WGS84 Area of Interest bounding box (`[west, south, east, north]`).
@@ -179,8 +192,15 @@ impl AoiBbox {
     }
 
     /// Returns `[north, west, south, east]` order used by Copernicus CDS API v2 `area`.
-    pub const fn to_cds_nwse(self) -> [f64; 4] {
-        [self.north, self.west, self.south, self.east]
+    /// When the AOI crosses the antimeridian (`west > east`), unwraps `east` to `east + 360.0`
+    /// so MARS / CDS receives a monotonically increasing `[west, east]` span.
+    pub fn to_cds_nwse(self) -> [f64; 4] {
+        let east = if self.west > self.east {
+            self.east + 360.0
+        } else {
+            self.east
+        };
+        [self.north, self.west, self.south, east]
     }
 
     /// Returns `(center_lat, center_lon)` in WGS84 degrees, wrapping longitude cleanly
@@ -345,7 +365,9 @@ pub enum WeatherError {
     #[error("tropospheric physics error: {0}")]
     PhysicsError(String),
 
-    #[error("Copernicus CDS licence acceptance required for '{dataset_id}' ({licence_url}): {message}")]
+    #[error(
+        "Copernicus CDS licence acceptance required for '{dataset_id}' ({licence_url}): {message}"
+    )]
     CdsLicenceRequired {
         dataset_id: String,
         licence_url: String,
@@ -426,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_sounding_request_contract() {
+    fn validates_sounding_request_contract_and_antimeridian_cds_area() {
         let req = AtmosphericSoundingRequest {
             bbox: [-122.5, 37.2, -121.8, 37.9],
             acquisition_epochs_utc: vec!["2025-07-14T13:21:42Z".to_owned()],
@@ -438,5 +460,14 @@ mod tests {
         let (aoi, epochs) = req.validate().unwrap();
         assert_eq!(aoi.to_cds_nwse(), [37.9, -122.5, 37.2, -121.8]);
         assert_eq!(epochs.len(), 1);
+
+        // Antimeridian AOI (Fiji) unwraps east to east + 360.0 for CDS/MARS
+        let fiji = AoiBbox::new(178.5, -18.0, -179.0, -16.5).unwrap();
+        assert_eq!(fiji.to_cds_nwse(), [-16.5, 178.5, -18.0, 181.0]);
+
+        // ECMWF Open Data ZPl uses gpm while ERA5/CDS ZPl uses m^2 s^-2
+        assert_eq!(AtmosphericVariable::ZPl.units(), "m^2 s^-2");
+        assert_eq!(AtmosphericVariable::ZPl.ecmwf_units(), "gpm");
+        assert_eq!(AtmosphericVariable::TPl.ecmwf_units(), "K");
     }
 }

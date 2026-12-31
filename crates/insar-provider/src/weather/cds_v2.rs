@@ -11,7 +11,10 @@ use zeroize::Zeroizing;
 
 use crate::diagnostics::SecretScrubber;
 
-use super::guardrails::MAX_CDS_POLL_SECONDS;
+use super::guardrails::{
+    is_copernicus_api_host, validate_cds_download_url, WeatherSecurityConfig, MAX_AOI_SPAN_DEG,
+    MAX_CDS_POLL_SECONDS,
+};
 use super::WeatherError;
 
 const HTTPS_SCHEME: &str = "https";
@@ -207,7 +210,8 @@ pub struct CdsExecuteRequest {
     pub days: Vec<String>,
     pub times: Vec<String>,
     pub pressure_levels: Option<Vec<String>>,
-    /// Bounding box in Copernicus `[North, West, South, East]` order.
+    /// Bounding box in Copernicus `[North, West, South, East]` order (with `east` unwrapped to
+    /// `east + 360` when crossing the antimeridian so `west < east`).
     pub area_nwse: [f64; 4],
     pub data_format: CdsDataFormat,
 }
@@ -229,6 +233,39 @@ impl CdsExecuteRequest {
             return Err(WeatherError::InvalidRequest(
                 "CDS request requires at least one UTC time (HH:MM)".to_owned(),
             ));
+        }
+
+        let [north, west, south, east] = self.area_nwse;
+        if !(north.is_finite() && west.is_finite() && south.is_finite() && east.is_finite()) {
+            return Err(WeatherError::InvalidRequest(
+                "CDS area_nwse coordinates must be finite".to_owned(),
+            ));
+        }
+        if !(-90.0..=90.0).contains(&south) || !(-90.0..=90.0).contains(&north) || south >= north {
+            return Err(WeatherError::InvalidRequest(format!(
+                "CDS area_nwse latitudes must satisfy -90 <= south < north <= 90, got [{south}, {north}]"
+            )));
+        }
+        if !(-180.0..=360.0).contains(&west) || !(-180.0..=360.0).contains(&east) || west >= east {
+            return Err(WeatherError::InvalidRequest(format!(
+                "CDS area_nwse longitudes must satisfy -180 <= west < east <= 360 (unwrap antimeridian east += 360), got [{west}, {east}]"
+            )));
+        }
+        let lat_span = north - south;
+        let lon_span = east - west;
+        if lat_span > MAX_AOI_SPAN_DEG {
+            return Err(WeatherError::QuotaExceeded {
+                metric: "aoi_lat_span_deg",
+                limit: format!("{MAX_AOI_SPAN_DEG:.2}"),
+                actual: format!("{lat_span:.2}"),
+            });
+        }
+        if lon_span > MAX_AOI_SPAN_DEG {
+            return Err(WeatherError::QuotaExceeded {
+                metric: "aoi_lon_span_deg",
+                limit: format!("{MAX_AOI_SPAN_DEG:.2}"),
+                actual: format!("{lon_span:.2}"),
+            });
         }
         Ok(())
     }
@@ -414,10 +451,19 @@ pub fn parse_cds_job_status(
     })
 }
 
-/// Parses the download URL from a CDS API v2 `GET /retrieve/v1/jobs/{job_id}/results` payload.
-pub fn parse_cds_job_results_download_url(body: &[u8]) -> Result<String, WeatherError> {
+/// Parses and validates the download URL from a CDS API v2 `GET /retrieve/v1/jobs/{job_id}/results`
+/// payload. Scrubs JSON parse errors via `scrub_cds_text` and enforces permitted HTTPS Copernicus
+/// / EWC object-store download hosts before returning the URL.
+pub fn parse_cds_job_results_download_url(
+    body: &[u8],
+    api_key: Option<&CdsApiKey>,
+    security_config: &WeatherSecurityConfig,
+) -> Result<String, WeatherError> {
     let root: serde_json::Value = serde_json::from_slice(body).map_err(|err| {
-        WeatherError::MetadataParse(format!("invalid CDS job results JSON: {err}"))
+        WeatherError::MetadataParse(scrub_cds_text(
+            &format!("invalid CDS job results JSON: {err}"),
+            api_key,
+        ))
     })?;
     let href = root
         .pointer("/asset/value/href")
@@ -432,7 +478,8 @@ pub fn parse_cds_job_results_download_url(body: &[u8]) -> Result<String, Weather
                 "CDS job results payload is missing asset.value.href".to_owned(),
             )
         })?;
-    Ok(href.to_owned())
+    let validated = validate_cds_download_url(href, security_config)?;
+    Ok(validated.url.to_string())
 }
 
 /// Computes the next polling delay (seconds) for attempt `attempt` (0-indexed),
@@ -448,12 +495,14 @@ pub fn next_cds_poll_delay_secs(attempt: usize, elapsed_secs: u64) -> Option<u64
 }
 
 /// Canonical Copernicus CDS dataset licence-acceptance URL for `dataset_id`.
-pub fn canonical_cds_licence_url(dataset_id: &str) -> String {
-    let clean = dataset_id.trim().trim_matches('/');
-    format!(
-        "{}/datasets/{clean}?tab=download#manage-licences",
-        cds_portal_origin()
-    )
+/// Validates `dataset_id` via `validate_cds_path_token` to prevent path/query/fragment injection.
+pub fn canonical_cds_licence_url(dataset_id: &str) -> Result<String, WeatherError> {
+    validate_cds_path_token("dataset_id", dataset_id)?;
+    Ok(format!(
+        "{}/datasets/{}?tab=download#manage-licences",
+        cds_portal_origin(),
+        dataset_id.trim()
+    ))
 }
 
 /// Inspects an HTTP 403 response from Copernicus CDS API v2 and extracts a structured
@@ -509,7 +558,10 @@ pub fn parse_cds_403_licence_error(
         || lower.contains("manage-licences");
 
     if is_licence_error {
-        let licence_url = extracted_url.unwrap_or_else(|| canonical_cds_licence_url(dataset_id));
+        let licence_url = extracted_url.unwrap_or_else(|| {
+            canonical_cds_licence_url(dataset_id)
+                .unwrap_or_else(|_| format!("{}/datasets", cds_portal_origin()))
+        });
         let message = detail_msg.unwrap_or_else(|| {
             "Accept the dataset licence in your Copernicus CDS account before retrying.".to_owned()
         });
@@ -534,20 +586,25 @@ fn is_trusted_copernicus_licence_url(raw: &str) -> bool {
     if parsed.scheme() != HTTPS_SCHEME {
         return false;
     }
-    parsed.host_str().is_some_and(|host| {
-        let h = host.trim_end_matches('.').to_ascii_lowercase();
-        h == "cds.climate.copernicus.eu"
-            || h == "ads.atmosphere.copernicus.eu"
-            || h.ends_with(".climate.copernicus.eu")
-            || h.ends_with(".atmosphere.copernicus.eu")
-    })
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if let Some(port) = parsed.port() {
+        if port != 443 {
+            return false;
+        }
+    }
+    parsed.host_str().is_some_and(is_copernicus_api_host)
 }
 
 fn extract_copernicus_url_from_text(text: &str) -> Option<String> {
     let prefix = format!("{HTTPS_SCHEME}://");
     for token in text.split_whitespace() {
         let cleaned = token.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.')
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.'
+            )
         });
         if cleaned.starts_with(&prefix) && is_trusted_copernicus_licence_url(cleaned) {
             return Some(cleaned.to_owned());
@@ -559,6 +616,17 @@ fn extract_copernicus_url_from_text(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offline_security_cfg() -> WeatherSecurityConfig {
+        WeatherSecurityConfig {
+            resolve_dns: false,
+            ..WeatherSecurityConfig::default()
+        }
+    }
+
+    fn build_test_url(scheme: &str, authority: &str, path: &str) -> String {
+        format!("{scheme}://{authority}{path}")
+    }
 
     #[test]
     fn api_key_uses_private_token_header_and_never_leaks_in_debug_display_or_errors() {
@@ -591,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_ogc_processes_urls_and_execute_payload() {
+    fn builds_ogc_processes_urls_and_validates_area_nwse() {
         let base = cds_default_base_url();
         let req = CdsExecuteRequest {
             dataset_id: "reanalysis-era5-single-levels".to_owned(),
@@ -622,6 +690,16 @@ mod tests {
         // Path traversal rejected
         assert!(execute_url(&base, "../admin").is_err());
 
+        // Regression test (P2-2): unwrapped antimeridian [north, west, south, east+360] passes,
+        // while inverted west > east fails validation
+        let mut antimeridian_ok = req.clone();
+        antimeridian_ok.area_nwse = [-16.5, 178.5, -18.0, 181.0];
+        assert!(antimeridian_ok.validate().is_ok());
+
+        let mut antimeridian_bad = req.clone();
+        antimeridian_bad.area_nwse = [-16.5, 178.5, -18.0, -179.0];
+        assert!(antimeridian_bad.validate().is_err());
+
         let body = req.to_ogc_execute_body();
         assert_eq!(body["inputs"]["data_format"], "netcdf");
         assert_eq!(
@@ -631,9 +709,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_403_licence_error_extracts_url_and_scrubs_secrets() {
+    fn parses_403_licence_error_hardens_licence_urls_and_scrubs_secrets() {
         let key = CdsApiKey::new("my-secret-cds-token-xyz").unwrap();
-        let expected_licence = canonical_cds_licence_url("reanalysis-era5-land");
+        let expected_licence = canonical_cds_licence_url("reanalysis-era5-land").unwrap();
         let body = serde_json::json!({
             "title": "required licences not accepted",
             "detail": format!(
@@ -656,6 +734,23 @@ mod tests {
             other => panic!("expected CdsLicenceRequired, got {other:?}"),
         }
 
+        // Regression test (P2-2): canonical_cds_licence_url rejects traversal/query/fragment injection,
+        // and is_trusted_copernicus_licence_url rejects userinfo or non-default port.
+        assert!(canonical_cds_licence_url("../admin").is_err());
+        assert!(canonical_cds_licence_url("era5?evil=1").is_err());
+        assert!(canonical_cds_licence_url("era5#frag").is_err());
+        assert!(!is_trusted_copernicus_licence_url(&build_test_url(
+            HTTPS_SCHEME,
+            &format!("user:pass@{CDS_DEFAULT_HOST}"),
+            "/datasets/era5"
+        )));
+        assert!(!is_trusted_copernicus_licence_url(&build_test_url(
+            HTTPS_SCHEME,
+            &format!("{CDS_DEFAULT_HOST}:8443"),
+            "/datasets/era5"
+        )));
+        assert!(is_trusted_copernicus_licence_url(&expected_licence));
+
         // Fallback canonical URL when 403 licence JSON omits an explicit link
         let minimal = r#"{"detail":"Required licences not accepted"}"#;
         let err2 = parse_cds_403_licence_error("reanalysis-era5-single-levels", minimal, None);
@@ -663,7 +758,7 @@ mod tests {
             WeatherError::CdsLicenceRequired { licence_url, .. } => {
                 assert_eq!(
                     licence_url,
-                    canonical_cds_licence_url("reanalysis-era5-single-levels")
+                    canonical_cds_licence_url("reanalysis-era5-single-levels").unwrap()
                 );
             }
             other => panic!("expected CdsLicenceRequired, got {other:?}"),
@@ -671,20 +766,43 @@ mod tests {
     }
 
     #[test]
-    fn parses_job_status_results_and_backoff_schedule() {
+    fn parses_job_status_validates_ewc_results_href_and_backoff_schedule() {
+        let cfg = offline_security_cfg();
         let status_json = br#"{"jobID":"abc-123","status":"successful","message":"done"}"#;
         let info = parse_cds_job_status(status_json, None).unwrap();
         assert_eq!(info.job_id, "abc-123");
         assert_eq!(info.status, CdsJobStatus::Successful);
         assert!(info.status.is_terminal());
 
-        let expected_dl = format!("{}/download/file.nc", cds_portal_origin());
+        // Regression test (P1-2): EWC object-store result href passes validation
+        let ewc_dl = build_test_url(
+            HTTPS_SCHEME,
+            "object-store.os-api.cci1.ecmwf.int",
+            "/cci2-prod-cache/file.nc",
+        );
         let results_json = serde_json::json!({
-            "asset": { "value": { "href": expected_dl } }
+            "asset": { "value": { "href": ewc_dl } }
         })
         .to_string();
-        let href = parse_cds_job_results_download_url(results_json.as_bytes()).unwrap();
-        assert_eq!(href, expected_dl);
+        let href = parse_cds_job_results_download_url(results_json.as_bytes(), None, &cfg).unwrap();
+        assert_eq!(href, ewc_dl);
+
+        // Unvalidated metadata IP / non-HTTPS / untrusted host / file-scheme href is rejected
+        for (scheme, authority, path) in [
+            ("http", "169.254.169.254", "/latest/meta-data/"),
+            (HTTPS_SCHEME, "untrusted.example.test", "/file.nc"),
+            ("file", "", "/etc/passwd"),
+        ] {
+            let bad_href = build_test_url(scheme, authority, path);
+            let bad_json = serde_json::json!({
+                "asset": { "value": { "href": bad_href } }
+            })
+            .to_string();
+            assert!(
+                parse_cds_job_results_download_url(bad_json.as_bytes(), None, &cfg).is_err(),
+                "must reject untrusted result href {bad_href}"
+            );
+        }
 
         assert_eq!(next_cds_poll_delay_secs(0, 0), Some(2));
         assert_eq!(next_cds_poll_delay_secs(1, 2), Some(5));

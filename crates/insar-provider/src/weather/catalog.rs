@@ -155,6 +155,7 @@ pub struct ZarrArrayMetadata {
     pub data_type: String,
     pub codecs: Vec<String>,
     pub dimension_names: Vec<String>,
+    pub dimension_separator: String,
 }
 
 /// Parsed consolidated Zarr store metadata (supports both Zarr v3 `zarr.json` and v2 `.zmetadata`).
@@ -211,7 +212,10 @@ fn extract_string_vec(value: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn extract_time_attr(attrs: Option<&serde_json::Map<String, serde_json::Value>>, key: &str) -> Option<DateTime<Utc>> {
+fn extract_time_attr(
+    attrs: Option<&serde_json::Map<String, serde_json::Value>>,
+    key: &str,
+) -> Option<DateTime<Utc>> {
     attrs
         .and_then(|map| map.get(key))
         .and_then(serde_json::Value::as_str)
@@ -231,7 +235,9 @@ pub fn parse_zarr_v3_consolidated_metadata(
         ));
     }
 
-    let attrs = root.get("attributes").and_then(serde_json::Value::as_object);
+    let attrs = root
+        .get("attributes")
+        .and_then(serde_json::Value::as_object);
     let valid_time_start = extract_time_attr(attrs, "valid_time_start");
     let valid_time_stop = extract_time_attr(attrs, "valid_time_stop");
     let valid_time_stop_era5t = extract_time_attr(attrs, "valid_time_stop_era5t");
@@ -247,7 +253,8 @@ pub fn parse_zarr_v3_consolidated_metadata(
                 continue;
             }
             let shape = extract_u64_vec(entry.get("shape"));
-            let chunk_shape = extract_u64_vec(entry.pointer("/chunk_grid/configuration/chunk_shape"));
+            let chunk_shape =
+                extract_u64_vec(entry.pointer("/chunk_grid/configuration/chunk_shape"));
             let data_type = entry
                 .get("data_type")
                 .and_then(serde_json::Value::as_str)
@@ -264,6 +271,11 @@ pub fn parse_zarr_v3_consolidated_metadata(
                 })
                 .unwrap_or_default();
             let dimension_names = extract_string_vec(entry.get("dimension_names"));
+            let dimension_separator = entry
+                .pointer("/chunk_key_encoding/configuration/separator")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("/")
+                .to_owned();
             arrays.insert(
                 name.clone(),
                 ZarrArrayMetadata {
@@ -273,6 +285,7 @@ pub fn parse_zarr_v3_consolidated_metadata(
                     data_type,
                     codecs,
                     dimension_names,
+                    dimension_separator,
                 },
             );
         }
@@ -309,7 +322,9 @@ pub fn parse_zarr_v2_consolidated_metadata(
         .get("metadata")
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| {
-            WeatherError::MetadataParse("Zarr v2 .zmetadata is missing 'metadata' object".to_owned())
+            WeatherError::MetadataParse(
+                "Zarr v2 .zmetadata is missing 'metadata' object".to_owned(),
+            )
         })?;
 
     let root_attrs = meta_map
@@ -352,6 +367,11 @@ pub fn parse_zarr_v2_consolidated_metadata(
             .and_then(|a| a.get("_ARRAY_DIMENSIONS"))
             .map(|v| extract_string_vec(Some(v)))
             .unwrap_or_default();
+        let dimension_separator = entry
+            .get("dimension_separator")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(".")
+            .to_owned();
 
         arrays.insert(
             array_name.to_owned(),
@@ -362,6 +382,7 @@ pub fn parse_zarr_v2_consolidated_metadata(
                 data_type,
                 codecs,
                 dimension_names,
+                dimension_separator,
             },
         );
     }

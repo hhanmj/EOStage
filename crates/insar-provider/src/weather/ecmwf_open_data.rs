@@ -2,9 +2,12 @@
 //! JSON-lines `.index` sidecar parser, single-field HTTP `Range` planner
 //! (forbidding multipart byte ranges), and GRIB2 grid-origin coordinate helper.
 
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use super::guardrails::{TransferBudget, MAX_CHUNK_BYTES, MAX_INDEX_BYTES, MAX_TOTAL_TRANSFER_BYTES};
+use super::guardrails::{
+    TransferBudget, MAX_CHUNK_BYTES, MAX_INDEX_BYTES, MAX_TOTAL_TRANSFER_BYTES,
+};
 use super::WeatherError;
 
 const HTTPS_SCHEME: &str = "https";
@@ -62,6 +65,31 @@ impl EcmwfStream {
     }
 }
 
+/// GRIB2 product type suffix used in ECMWF Open Data filenames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EcmwfProductType {
+    /// Deterministic forecast (`-fc`), used by `oper` and `wave` streams.
+    Fc,
+    /// Ensemble forecast (`-ef`), used by IFS `enfo` stream.
+    Ef,
+    /// Ensemble control forecast (`-cf`), used by AIFS-ENS `enfo` stream.
+    Cf,
+    /// Ensemble perturbed forecast (`-pf`), used by AIFS-ENS `enfo` stream.
+    Pf,
+}
+
+impl EcmwfProductType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fc => "fc",
+            Self::Ef => "ef",
+            Self::Cf => "cf",
+            Self::Pf => "pf",
+        }
+    }
+}
+
 /// Zero-auth authoritative mirror for ECMWF Open Data GRIB2 + `.index` files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,7 +123,7 @@ impl EcmwfLevelSplit {
 /// Identifies a specific ECMWF Open Data forecast run and lead step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EcmwfForecastRun {
-    /// Forecast base date in `YYYYMMDD` format.
+    /// Forecast base date in valid calendar `YYYYMMDD` format.
     pub date_yyyymmdd: String,
     /// Forecast cycle hour (`0`, `6`, `12`, or `18` UTC).
     pub cycle_hour: u8,
@@ -103,14 +131,61 @@ pub struct EcmwfForecastRun {
     pub step_hours: u16,
     pub model: EcmwfModel,
     pub stream: EcmwfStream,
+    /// Optional explicit GRIB2 product type (`fc`, `ef`, `cf`, `pf`).
+    /// When `None`, defaults to the authoritative type for `(model, stream)`.
+    #[serde(default)]
+    pub product_type: Option<EcmwfProductType>,
 }
 
 impl EcmwfForecastRun {
+    /// Resolves and validates the GRIB2 product type for `(self.model, self.stream)`.
+    pub fn resolved_product_type(&self) -> Result<EcmwfProductType, WeatherError> {
+        let default_type = match (self.model, self.stream) {
+            (EcmwfModel::Ifs0p25 | EcmwfModel::Ifs0p1, EcmwfStream::Oper | EcmwfStream::Wave) => {
+                EcmwfProductType::Fc
+            }
+            (EcmwfModel::Ifs0p25 | EcmwfModel::Ifs0p1, EcmwfStream::Enfo) => EcmwfProductType::Ef,
+            (EcmwfModel::AifsSingle0p25, EcmwfStream::Oper) => EcmwfProductType::Fc,
+            (EcmwfModel::AifsEns0p25, EcmwfStream::Enfo) => EcmwfProductType::Cf,
+            (model, stream) => {
+                return Err(WeatherError::InvalidRequest(format!(
+                    "unsupported ECMWF model/stream combination: {:?} with stream '{}'",
+                    model,
+                    stream.as_str()
+                )));
+            }
+        };
+
+        let chosen = self.product_type.unwrap_or(default_type);
+        let valid = match (self.model, self.stream) {
+            (EcmwfModel::Ifs0p25 | EcmwfModel::Ifs0p1, EcmwfStream::Oper | EcmwfStream::Wave)
+            | (EcmwfModel::AifsSingle0p25, EcmwfStream::Oper) => chosen == EcmwfProductType::Fc,
+            (EcmwfModel::Ifs0p25 | EcmwfModel::Ifs0p1, EcmwfStream::Enfo) => {
+                chosen == EcmwfProductType::Ef
+            }
+            (EcmwfModel::AifsEns0p25, EcmwfStream::Enfo) => {
+                matches!(chosen, EcmwfProductType::Cf | EcmwfProductType::Pf)
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(WeatherError::InvalidRequest(format!(
+                "unsupported ECMWF product_type '{}' for {:?} / '{}'",
+                chosen.as_str(),
+                self.model,
+                self.stream.as_str()
+            )));
+        }
+        Ok(chosen)
+    }
+
     pub fn validate(&self) -> Result<(), WeatherError> {
-        if self.date_yyyymmdd.len() != 8 || !self.date_yyyymmdd.bytes().all(|b| b.is_ascii_digit())
+        if self.date_yyyymmdd.len() != 8
+            || !self.date_yyyymmdd.bytes().all(|b| b.is_ascii_digit())
+            || NaiveDate::parse_from_str(&self.date_yyyymmdd, "%Y%m%d").is_err()
         {
             return Err(WeatherError::InvalidRequest(format!(
-                "ECMWF forecast date must be YYYYMMDD, got '{}'",
+                "ECMWF forecast date must be a valid calendar YYYYMMDD, got '{}'",
                 self.date_yyyymmdd
             )));
         }
@@ -126,6 +201,7 @@ impl EcmwfForecastRun {
                 self.step_hours
             )));
         }
+        let _ = self.resolved_product_type()?;
         Ok(())
     }
 }
@@ -137,6 +213,8 @@ pub fn build_grib_and_index_urls(
     mirror: EcmwfMirror,
 ) -> Result<(String, String), WeatherError> {
     run.validate()?;
+    let product_type = run.resolved_product_type()?;
+
     if run.model.requires_level_split() && split == EcmwfLevelSplit::Combined {
         return Err(WeatherError::InvalidRequest(
             "IFS 0p1 requires EcmwfLevelSplit::Surface (-sfc) or EcmwfLevelSplit::PressureLevels (-pl)"
@@ -154,7 +232,11 @@ pub fn build_grib_and_index_urls(
     let cycle_str = format!("{:02}z", run.cycle_hour);
     let stamp = format!("{}{:02}0000", run.date_yyyymmdd, run.cycle_hour);
     let suffix = split.file_suffix();
-    let stem = format!("{stamp}-{}h-{stream}-fc{suffix}", run.step_hours);
+    let stem = format!(
+        "{stamp}-{}h-{stream}-{}{suffix}",
+        run.step_hours,
+        product_type.as_str()
+    );
 
     let prefix = match mirror {
         EcmwfMirror::EcmwfPortal => format!("{HTTPS_SCHEME}://{ECMWF_PORTAL_HOST}/forecasts"),
@@ -326,6 +408,12 @@ pub fn plan_single_range_requests(
                 continue;
             }
         }
+        if rec.length == 0 {
+            return Err(WeatherError::IndexParse(format!(
+                "zero-length GRIB2 record for param '{}'",
+                rec.param
+            )));
+        }
         if rec.length > MAX_CHUNK_BYTES as u64 {
             return Err(WeatherError::QuotaExceeded {
                 metric: "single_grib_field_bytes",
@@ -338,7 +426,7 @@ pub fn plan_single_range_requests(
         let byte_start = rec.offset;
         let byte_end_inclusive = rec
             .offset
-            .checked_add(rec.length.saturating_sub(1))
+            .checked_add(rec.length - 1)
             .ok_or_else(|| WeatherError::IndexParse("GRIB2 byte range overflow".to_owned()))?;
         let range_header = format!("bytes={byte_start}-{byte_end_inclusive}");
         if !is_single_byte_range_header(&range_header) {
@@ -405,7 +493,12 @@ impl Grib2GridOrigin {
     /// Returns the nearest column index `0..ni` for `lon_deg` (accepting `[-180, 180]` or `[0, 360)`),
     /// anchored to `self.longitude_first_deg`.
     pub fn lon_index_for_deg(&self, lon_deg: f64) -> Result<usize, WeatherError> {
-        if !lon_deg.is_finite() || self.dx_deg <= 0.0 || self.ni == 0 {
+        if !lon_deg.is_finite()
+            || !self.dx_deg.is_finite()
+            || !self.longitude_first_deg.is_finite()
+            || self.dx_deg <= 0.0
+            || self.ni == 0
+        {
             return Err(WeatherError::InvalidRequest(
                 "invalid longitude or GRIB2 grid definition".to_owned(),
             ));
@@ -428,6 +521,7 @@ mod tests {
             step_hours: 12,
             model: EcmwfModel::Ifs0p25,
             stream: EcmwfStream::Oper,
+            product_type: None,
         };
         let (grib, idx) = build_grib_and_index_urls(
             &run_0p25,
@@ -454,6 +548,7 @@ mod tests {
             step_hours: 0,
             model: EcmwfModel::Ifs0p1,
             stream: EcmwfStream::Oper,
+            product_type: None,
         };
         // IFS 0p1 rejects Combined, requires -sfc or -pl
         assert!(build_grib_and_index_urls(
@@ -475,6 +570,66 @@ mod tests {
             )
         );
         assert!(idx_pl.ends_with("-0h-oper-fc-pl.index"));
+
+        // Regression test (P2-1): ensemble streams emit -ef / -cf / -pf and reject invalid model/stream pairs
+        let ifs_enfo = EcmwfForecastRun {
+            date_yyyymmdd: "20261231".to_owned(),
+            cycle_hour: 0,
+            step_hours: 6,
+            model: EcmwfModel::Ifs0p25,
+            stream: EcmwfStream::Enfo,
+            product_type: None,
+        };
+        let (enfo_grib, _) = build_grib_and_index_urls(
+            &ifs_enfo,
+            EcmwfLevelSplit::Combined,
+            EcmwfMirror::EcmwfPortal,
+        )
+        .unwrap();
+        assert!(enfo_grib.ends_with("-6h-enfo-ef.grib2"));
+
+        let aifs_ens_pf = EcmwfForecastRun {
+            date_yyyymmdd: "20261231".to_owned(),
+            cycle_hour: 0,
+            step_hours: 6,
+            model: EcmwfModel::AifsEns0p25,
+            stream: EcmwfStream::Enfo,
+            product_type: Some(EcmwfProductType::Pf),
+        };
+        let (pf_grib, _) = build_grib_and_index_urls(
+            &aifs_ens_pf,
+            EcmwfLevelSplit::Combined,
+            EcmwfMirror::EcmwfPortal,
+        )
+        .unwrap();
+        assert!(pf_grib.ends_with("-6h-enfo-pf.grib2"));
+
+        // AifsEns0p25 has no oper stream
+        let bad_pair = EcmwfForecastRun {
+            date_yyyymmdd: "20261231".to_owned(),
+            cycle_hour: 0,
+            step_hours: 6,
+            model: EcmwfModel::AifsEns0p25,
+            stream: EcmwfStream::Oper,
+            product_type: None,
+        };
+        assert!(bad_pair.validate().is_err());
+
+        // Invalid calendar dates like 20260231 and 99999999 are rejected
+        for bad_date in ["20260231", "99999999", "20261301"] {
+            let bad_run = EcmwfForecastRun {
+                date_yyyymmdd: bad_date.to_owned(),
+                cycle_hour: 0,
+                step_hours: 0,
+                model: EcmwfModel::Ifs0p25,
+                stream: EcmwfStream::Oper,
+                product_type: None,
+            };
+            assert!(
+                bad_run.validate().is_err(),
+                "expected invalid calendar date '{bad_date}' to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -514,10 +669,24 @@ mod tests {
         assert_eq!(pl_reqs.len(), 1);
         assert_eq!(pl_reqs[0].levelist.as_deref(), Some("850"));
         assert_eq!(pl_reqs[0].range_header, "bytes=1166321-1646320");
+
+        // Regression test (P2-1): zero-length EcmwfIndexRecord passed directly to planner is rejected
+        let zero_rec = [EcmwfIndexRecord {
+            param: "sp".to_owned(),
+            levtype: "sfc".to_owned(),
+            levelist: None,
+            step: Some("0".to_owned()),
+            stream: Some("oper".to_owned()),
+            offset: 100,
+            length: 0,
+        }];
+        assert!(
+            plan_single_range_requests(&grib_url, &zero_rec, &["sp"], Some("sfc"), None).is_err()
+        );
     }
 
     #[test]
-    fn grib2_grid_origin_respects_dateline_first_longitude() {
+    fn grib2_grid_origin_respects_dateline_first_longitude_and_rejects_nan() {
         let raw_0p25 = Grib2GridOrigin::raw_ifs_0p25();
         // Raw ECMWF GRIB2 starts at 180 deg => index 0 is 180/-180, index 720 is 0 deg (Greenwich)
         assert_eq!(raw_0p25.lon_index_for_deg(180.0).unwrap(), 0);
@@ -525,5 +694,18 @@ mod tests {
         assert_eq!(raw_0p25.lon_index_for_deg(0.0).unwrap(), 720);
         assert_eq!(raw_0p25.lon_index_for_deg(-90.0).unwrap(), 360);
         assert_eq!(raw_0p25.lon_index_for_deg(90.0).unwrap(), 1080);
+
+        // Regression test (P2-1): NaN/Inf dx_deg or longitude_first_deg must be rejected
+        let nan_dx = Grib2GridOrigin {
+            dx_deg: f64::NAN,
+            ..raw_0p25
+        };
+        assert!(nan_dx.lon_index_for_deg(0.0).is_err());
+
+        let nan_origin = Grib2GridOrigin {
+            longitude_first_deg: f64::NAN,
+            ..raw_0p25
+        };
+        assert!(nan_origin.lon_index_for_deg(0.0).is_err());
     }
 }

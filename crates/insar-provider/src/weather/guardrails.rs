@@ -45,8 +45,65 @@ pub const WEATHER_ALLOWED_HOSTS: &[&str] = &[
     "data.ecmwf.int",
     "cds.climate.copernicus.eu",
     "ads.atmosphere.copernicus.eu",
+    "object-store.os-api.cci1.ecmwf.int",
+    "object-store.os-api.cci2.ecmwf.int",
     "status.ecmwf.int",
 ];
+
+/// Returns `true` if `host` is a loopback hostname or literal loopback IP (`localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized == "localhost" {
+        return true;
+    }
+    normalized
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Returns `true` if `host` belongs to a permitted Copernicus CDS/ADS API domain.
+pub fn is_copernicus_api_host(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    h == "cds.climate.copernicus.eu"
+        || h == "ads.atmosphere.copernicus.eu"
+        || h.ends_with(".climate.copernicus.eu")
+        || h.ends_with(".atmosphere.copernicus.eu")
+}
+
+/// Returns `true` if `host` is an authoritative European Weather Cloud (EWC) object-store host
+/// used by Copernicus CDS v2 job result downloads.
+pub fn is_cds_ewc_object_store_host(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    h == "object-store.os-api.cci1.ecmwf.int" || h == "object-store.os-api.cci2.ecmwf.int"
+}
+
+/// Returns `true` only when a redirect target preserves the exact same origin
+/// (scheme + case-insensitive host + effective port). Callers MUST strip `PRIVATE-TOKEN`
+/// on any cross-origin redirect (for example, from CDS API to EWC object storage).
+pub fn should_preserve_private_token_on_redirect(initial: &Url, target: &Url) -> bool {
+    let initial_host = initial
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    let target_host = target
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    initial.scheme().eq_ignore_ascii_case(target.scheme())
+        && initial_host.is_some()
+        && initial_host == target_host
+        && initial.port_or_known_default() == target.port_or_known_default()
+}
 
 /// Security and network policy configuration for weather HTTP requests.
 #[derive(Debug, Clone)]
@@ -130,14 +187,14 @@ pub fn validate_weather_url(
 
 /// Validates an optional Copernicus CDS API v2 base URL override.
 /// Permits only HTTPS hosts under `climate.copernicus.eu` or `atmosphere.copernicus.eu`
-/// (or loopback when `config.allow_loopback_http` is enabled for offline tests).
+/// (or loopback ONLY when `config.allow_loopback_http` is enabled for offline tests).
+/// Non-Copernicus public hosts are rejected even when `allow_loopback_http` is `true`.
 pub fn validate_cds_base_url(
     raw: &str,
     config: &WeatherSecurityConfig,
 ) -> Result<ValidatedUrl, WeatherError> {
-    let parsed = Url::parse(raw.trim()).map_err(|err| {
-        WeatherError::SecurityViolation(format!("malformed CDS base URL: {err}"))
-    })?;
+    let parsed = Url::parse(raw.trim())
+        .map_err(|err| WeatherError::SecurityViolation(format!("malformed CDS base URL: {err}")))?;
     let host_lc = parsed
         .host_str()
         .ok_or_else(|| WeatherError::SecurityViolation("CDS base URL is missing host".to_owned()))?
@@ -145,21 +202,60 @@ pub fn validate_cds_base_url(
         .trim_end_matches('.')
         .to_ascii_lowercase();
 
-    let is_copernicus_domain = host_lc == "cds.climate.copernicus.eu"
-        || host_lc == "ads.atmosphere.copernicus.eu"
-        || host_lc.ends_with(".climate.copernicus.eu")
-        || host_lc.ends_with(".atmosphere.copernicus.eu");
-
-    let mut effective_hosts = config.allowed_hosts.clone();
-    if is_copernicus_domain && !effective_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host_lc)) {
-        effective_hosts.push(host_lc.clone());
-    } else if !is_copernicus_domain && !config.allow_loopback_http {
+    let effective_hosts = if is_copernicus_api_host(&host_lc)
+        || (config.allow_loopback_http && is_loopback_host(&host_lc))
+    {
+        vec![host_lc.clone()]
+    } else {
         return Err(WeatherError::SecurityViolation(format!(
             "CDS base URL host '{host_lc}' is not a permitted Copernicus domain"
         )));
-    }
+    };
 
     let catalog_cfg = config.to_catalog_security_config(MAX_METADATA_BYTES);
+    let allow_unresolved_for_proxy = allow_unresolved_local_dns_for_proxy(&catalog_cfg);
+    validate_url_with_policy_and_addrs(
+        raw,
+        config.allow_loopback_http,
+        &effective_hosts,
+        config.resolve_dns,
+        allow_unresolved_for_proxy,
+    )
+    .map_err(map_catalog_security_err)
+}
+
+/// Validates a Copernicus CDS v2 job-result download URL (`asset.value.href`).
+/// Permits only HTTPS URLs on Copernicus domains or EWC object-store hosts
+/// (`object-store.os-api.cci1.ecmwf.int`, `object-store.os-api.cci2.ecmwf.int`),
+/// or loopback HTTP strictly when `config.allow_loopback_http` is enabled.
+pub fn validate_cds_download_url(
+    raw: &str,
+    config: &WeatherSecurityConfig,
+) -> Result<ValidatedUrl, WeatherError> {
+    let parsed = Url::parse(raw.trim()).map_err(|err| {
+        WeatherError::SecurityViolation(format!("malformed CDS download URL: {err}"))
+    })?;
+    let host_lc = parsed
+        .host_str()
+        .ok_or_else(|| {
+            WeatherError::SecurityViolation("CDS download URL is missing host".to_owned())
+        })?
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+
+    let effective_hosts = if is_copernicus_api_host(&host_lc)
+        || is_cds_ewc_object_store_host(&host_lc)
+        || (config.allow_loopback_http && is_loopback_host(&host_lc))
+    {
+        vec![host_lc.clone()]
+    } else {
+        return Err(WeatherError::SecurityViolation(format!(
+            "CDS download URL host '{host_lc}' is not a permitted Copernicus or EWC object-store host"
+        )));
+    };
+
+    let catalog_cfg = config.to_catalog_security_config(MAX_CHUNK_BYTES);
     let allow_unresolved_for_proxy = allow_unresolved_local_dns_for_proxy(&catalog_cfg);
     validate_url_with_policy_and_addrs(
         raw,
@@ -429,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn cds_base_url_validation_restricts_to_copernicus_domains() {
+    fn cds_base_url_validation_restricts_to_copernicus_domains_even_with_loopback_enabled() {
         let cfg = offline_config();
         assert!(validate_cds_base_url(
             &build_test_url("https", "cds.climate.copernicus.eu", "/api"),
@@ -456,6 +552,87 @@ mod tests {
             &cfg
         )
         .is_err());
+
+        // Regression test (P1-2): even when allow_loopback_http is true, non-Copernicus public
+        // hosts in WEATHER_ALLOWED_HOSTS (storage.googleapis.com, data.ecmwf.int) must be rejected
+        // so PRIVATE-TOKEN can never be sent to non-Copernicus endpoints.
+        let loopback_cfg = WeatherSecurityConfig {
+            allow_loopback_http: true,
+            resolve_dns: false,
+            ..WeatherSecurityConfig::default()
+        };
+        assert!(validate_cds_base_url(
+            &build_test_url("http", "127.0.0.1:8080", "/api"),
+            &loopback_cfg
+        )
+        .is_ok());
+        assert!(validate_cds_base_url(
+            &build_test_url("https", "storage.googleapis.com", "/api"),
+            &loopback_cfg
+        )
+        .is_err());
+        assert!(validate_cds_base_url(
+            &build_test_url("https", "data.ecmwf.int", "/api"),
+            &loopback_cfg
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ewc_object_store_hosts_and_cross_origin_token_stripping_work() {
+        let cfg = offline_config();
+        for host in [
+            "object-store.os-api.cci1.ecmwf.int",
+            "object-store.os-api.cci2.ecmwf.int",
+        ] {
+            let dl_url = build_test_url("https", host, "/cci2-prod-cache/file.nc");
+            assert!(validate_weather_url(&dl_url, &cfg).is_ok());
+            assert!(validate_cds_download_url(&dl_url, &cfg).is_ok());
+        }
+        // Non-CDS/EWC hosts (even if in WEATHER_ALLOWED_HOSTS) are rejected by validate_cds_download_url
+        assert!(validate_cds_download_url(
+            &build_test_url("https", "storage.googleapis.com", "/file.nc"),
+            &cfg
+        )
+        .is_err());
+
+        // Cross-origin redirect from CDS API to EWC object store MUST strip PRIVATE-TOKEN
+        let cds_origin = Url::parse(&build_test_url(
+            "https",
+            "cds.climate.copernicus.eu",
+            "/api/jobs/1",
+        ))
+        .unwrap();
+        let cds_same_origin = Url::parse(&build_test_url(
+            "https",
+            "cds.climate.copernicus.eu",
+            "/api/jobs/1/results",
+        ))
+        .unwrap();
+        let ewc_target = Url::parse(&build_test_url(
+            "https",
+            "object-store.os-api.cci1.ecmwf.int",
+            "/file.nc",
+        ))
+        .unwrap();
+        let cds_other_port = Url::parse(&build_test_url(
+            "https",
+            "cds.climate.copernicus.eu:8443",
+            "/api/jobs/1",
+        ))
+        .unwrap();
+        assert!(should_preserve_private_token_on_redirect(
+            &cds_origin,
+            &cds_same_origin
+        ));
+        assert!(!should_preserve_private_token_on_redirect(
+            &cds_origin,
+            &ewc_target
+        ));
+        assert!(!should_preserve_private_token_on_redirect(
+            &cds_origin,
+            &cds_other_port
+        ));
     }
 
     #[test]

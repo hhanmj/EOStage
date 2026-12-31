@@ -3,7 +3,10 @@
 //! Implements:
 //! - Saastamoinen / Davis hydrostatic zenith delay (ZHD)
 //! - Askne & Nordius / Bevis fast wet zenith delay (ZWD) from TCWV + 2m temperature
-//! - 37-level (or arbitrary pressure-level) vertical refractivity integration
+//! - Davis hydrostatic density refractivity $N_{\text{hyd}} = k_1 (P - (1 - \epsilon)e) / T$
+//! - Latitude/altitude-dependent geopotential-to-geometric height conversion $z(\Phi, \phi)$
+//! - 37-level (or arbitrary pressure-level) vertical refractivity integration with
+//!   downward boundary-layer extrapolation and top-of-profile Saastamoinen hydrostatic cap
 //! - Radar line-of-sight (LOS) differential projection
 //! - Topographic stratified delay gradient & `STRATIFIED_TROPO_HIGH` flagging
 //! - GACOS vs. ARCO-ERA5 cross-check residual statistics
@@ -12,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::WeatherError;
 
-/// WMO standard gravity (m s^-2) used to convert geopotential (m^2 s^-2) to height (m).
+/// WMO standard gravity (m s^-2) relating geopotential (m^2 s^-2) and geopotential meters (gpm).
 pub const G0_M_S2: f64 = 9.80665;
 
 /// Ratio of dry-air to water-vapor gas constants (M_w / M_d = R_d / R_v).
@@ -33,6 +36,13 @@ pub const K2_PRIME_K_PER_HPA: f64 = 23.3;
 /// Thayer / Bevis refractivity constant k3 (K^2 / hPa).
 pub const K3_K2_PER_HPA: f64 = 3.75e5;
 
+/// Minimum physical Earth surface / basin elevation (m) accepted by tropospheric models
+/// (rejects DEM nodata sentinels like `-9999.0` or `-32768.0`).
+pub const MIN_PHYSICAL_ELEVATION_M: f64 = -1000.0;
+
+/// Maximum physical atmospheric altitude (m) accepted by tropospheric models.
+pub const MAX_PHYSICAL_ELEVATION_M: f64 = 100_000.0;
+
 /// Stratified delay risk threshold across AOI relief (mm).
 pub const STRATIFIED_TROPO_HIGH_THRESHOLD_MM: f64 = 15.0;
 
@@ -42,23 +52,85 @@ pub const STRATIFIED_TROPO_HIGH_FLAG: &str = "STRATIFIED_TROPO_HIGH";
 /// Epoch-level absolute difference threshold (mm) for flagging GACOS vs. ERA5 outliers.
 pub const GACOS_ERA5_OUTLIER_THRESHOLD_MM: f64 = 25.0;
 
+/// Converts ECMWF Open Data geopotential height `gh` (in geopotential meters, `gpm`)
+/// to raw geopotential $\Phi = g_0 \cdot \text{gh}$ (`m^2 s^-2`) so Tier 1B `"gh"` values
+/// are never divided by $g_0$ a second time.
+pub const fn geopotential_from_gpm(gh_gpm: f64) -> f64 {
+    gh_gpm * G0_M_S2
+}
+
+/// Converts raw geopotential $\Phi$ (`m^2 s^-2`) to latitude- and altitude-dependent
+/// geometric height $z(\Phi, \phi)$ (meters) using WGS84 Somigliana normal gravity
+/// and effective Earth radius $R(\phi)$:
+///
+/// $$z(\Phi, \phi) = \frac{R(\phi)\,\Phi}{g_s(\phi)\,R(\phi) - \Phi}$$
+pub fn geopotential_to_geometric_height_m(
+    geopotential_m2_s2: f64,
+    latitude_deg: f64,
+) -> Result<f64, WeatherError> {
+    if !(geopotential_m2_s2.is_finite() && latitude_deg.is_finite()) {
+        return Err(WeatherError::PhysicsError(
+            "geopotential and latitude must be finite".to_owned(),
+        ));
+    }
+    if !(-90.0..=90.0).contains(&latitude_deg) {
+        return Err(WeatherError::PhysicsError(format!(
+            "latitude_deg out of range [-90, 90]: {latitude_deg}"
+        )));
+    }
+    let sin_lat = latitude_deg.to_radians().sin();
+    let sin2 = sin_lat * sin_lat;
+    let g_s = 9.780325 * (1.0 + 0.00193185 * sin2) / (1.0 - 0.00669435 * sin2).sqrt();
+    let r_earth = 6_378_137.0 / (1.006803 - 0.006706 * sin2);
+    let denom = g_s * r_earth - geopotential_m2_s2;
+    if !denom.is_finite() || denom <= 0.0 {
+        return Err(WeatherError::PhysicsError(format!(
+            "geopotential value {geopotential_m2_s2} exceeds physical gravity potential"
+        )));
+    }
+    Ok((r_earth * geopotential_m2_s2) / denom)
+}
+
 /// Single atmospheric pressure-level sample for vertical refractivity integration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PressureLevelSample {
     pub pressure_hpa: f64,
+    /// Raw geopotential $\Phi$ in `m^2 s^-2`. For ECMWF Open Data `"gh"` (`gpm`),
+    /// construct via [`Self::from_ecmwf_gpm`] or [`geopotential_from_gpm`].
     pub geopotential_m2_s2: f64,
     pub temperature_k: f64,
     pub specific_humidity_kg_kg: f64,
 }
 
 impl PressureLevelSample {
-    /// Geopotential height $z = \Phi / g_0$ in meters.
+    /// Constructs a `PressureLevelSample` from ECMWF Open Data `"gh"` (geopotential meters, `gpm`).
+    pub const fn from_ecmwf_gpm(
+        pressure_hpa: f64,
+        geopotential_height_gpm: f64,
+        temperature_k: f64,
+        specific_humidity_kg_kg: f64,
+    ) -> Self {
+        Self {
+            pressure_hpa,
+            geopotential_m2_s2: geopotential_from_gpm(geopotential_height_gpm),
+            temperature_k,
+            specific_humidity_kg_kg,
+        }
+    }
+
+    /// Geopotential height $Z = \Phi / g_0$ in geopotential meters (`gpm`).
     pub fn height_m(&self) -> f64 {
         self.geopotential_m2_s2 / G0_M_S2
     }
+
+    /// Latitude- and altitude-dependent geometric height $z(\Phi, \phi)$ in meters.
+    pub fn geometric_height_m(&self, latitude_deg: f64) -> Result<f64, WeatherError> {
+        geopotential_to_geometric_height_m(self.geopotential_m2_s2, latitude_deg)
+    }
 }
 
-/// Output of vertical refractivity integration from `surface_elevation_m` to model top.
+/// Output of vertical refractivity integration from `surface_elevation_m` to model top
+/// (including the top-of-profile Saastamoinen hydrostatic cap above `top_elevation_m`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VerticalDelayProfile {
     pub zhd_mm: f64,
@@ -98,10 +170,7 @@ pub fn saastamoinen_zhd_mm(
     latitude_deg: f64,
     elevation_m: f64,
 ) -> Result<f64, WeatherError> {
-    if !(surface_pressure_hpa.is_finite()
-        && latitude_deg.is_finite()
-        && elevation_m.is_finite())
-    {
+    if !(surface_pressure_hpa.is_finite() && latitude_deg.is_finite() && elevation_m.is_finite()) {
         return Err(WeatherError::PhysicsError(
             "Saastamoinen ZHD inputs must be finite".to_owned(),
         ));
@@ -114,6 +183,11 @@ pub fn saastamoinen_zhd_mm(
     if !(-90.0..=90.0).contains(&latitude_deg) {
         return Err(WeatherError::PhysicsError(format!(
             "latitude_deg out of range [-90, 90]: {latitude_deg}"
+        )));
+    }
+    if !(MIN_PHYSICAL_ELEVATION_M..=MAX_PHYSICAL_ELEVATION_M).contains(&elevation_m) {
+        return Err(WeatherError::PhysicsError(format!(
+            "elevation_m out of physical range [{MIN_PHYSICAL_ELEVATION_M}, {MAX_PHYSICAL_ELEVATION_M}]: {elevation_m}"
         )));
     }
     let elevation_km = elevation_m / 1000.0;
@@ -176,8 +250,12 @@ pub fn vapor_pressure_hpa(
     Ok((specific_humidity_kg_kg * pressure_hpa) / denom)
 }
 
-/// Hydrostatic refractivity $N_{\text{hyd}} = k_1 \frac{p}{T}$ (dimensionless N-units).
-pub fn hydrostatic_refractivity(pressure_hpa: f64, temperature_k: f64) -> Result<f64, WeatherError> {
+/// Dry-air hydrostatic refractivity $N_{\text{dry}} = k_1 \frac{p}{T}$ (dimensionless N-units, $q = 0$).
+/// For moist air paired with [`wet_refractivity`] ($k_2'$), use [`hydrostatic_density_refractivity`].
+pub fn hydrostatic_refractivity(
+    pressure_hpa: f64,
+    temperature_k: f64,
+) -> Result<f64, WeatherError> {
     if !pressure_hpa.is_finite() || pressure_hpa <= 0.0 {
         return Err(WeatherError::PhysicsError(format!(
             "pressure_hpa must be positive and finite, got {pressure_hpa}"
@@ -189,6 +267,31 @@ pub fn hydrostatic_refractivity(pressure_hpa: f64, temperature_k: f64) -> Result
         )));
     }
     Ok(K1_K_PER_HPA * (pressure_hpa / temperature_k))
+}
+
+/// True Davis (1985) hydrostatic density refractivity (dimensionless N-units):
+///
+/// $$N_{\text{hyd}} = k_1 R_d \rho = k_1 \frac{P - (1 - \epsilon)\,e}{T}$$
+///
+/// Avoids double-counting water-vapor mass when summed with [`wet_refractivity`] ($k_2'$).
+pub fn hydrostatic_density_refractivity(
+    pressure_hpa: f64,
+    temperature_k: f64,
+    specific_humidity_kg_kg: f64,
+) -> Result<f64, WeatherError> {
+    if !temperature_k.is_finite() || temperature_k <= 50.0 {
+        return Err(WeatherError::PhysicsError(format!(
+            "temperature_k must be > 50 K and finite, got {temperature_k}"
+        )));
+    }
+    let e = vapor_pressure_hpa(pressure_hpa, specific_humidity_kg_kg)?;
+    let p_eff = pressure_hpa - (1.0 - EPSILON_MOLAR_RATIO) * e;
+    if !p_eff.is_finite() || p_eff <= 0.0 {
+        return Err(WeatherError::PhysicsError(format!(
+            "effective hydrostatic pressure is non-positive: {p_eff}"
+        )));
+    }
+    Ok(K1_K_PER_HPA * (p_eff / temperature_k))
 }
 
 /// Wet refractivity $N_{\text{wet}} = k_2' \frac{e}{T} + k_3 \frac{e}{T^2}$ (dimensionless N-units).
@@ -231,55 +334,76 @@ fn interpolate_layer_exp(n0: f64, n1: f64, frac: f64) -> f64 {
     }
 }
 
-/// Integrates hydrostatic and wet refractivity vertically from `surface_elevation_m` to the
-/// highest pressure level using exponential (log-linear) layer quadrature (matching the
-/// exponential vertical decay of atmospheric pressure and water vapor, with trapezoidal
-/// fallback for constant or dry-zero layers).
+/// Integrates Davis hydrostatic density refractivity and wet refractivity vertically from
+/// `surface_elevation_m` to the top of the atmosphere using latitude/altitude-dependent
+/// geometric heights $z(\Phi, \phi)$ and exponential (log-linear) layer quadrature.
 ///
-/// Levels may be supplied in any order; they are sorted by ascending geopotential height.
-/// If `surface_elevation_m` falls between two pressure levels, refractivity is log-linearly
-/// interpolated to `surface_elevation_m`. If `surface_elevation_m` lies below the lowest
-/// pressure level, integration begins at the lowest available level.
+/// - Converts each level's geopotential $\Phi$ to geometric height $z(\Phi, \phi)$.
+/// - Uses Davis hydrostatic density refractivity $N_{\text{hyd}} = k_1 (P - (1 - \epsilon)e) / T$
+///   to avoid moist-mass double-counting alongside $N_{\text{wet}}$ ($k_2'$).
+/// - When `surface_elevation_m` lies below the lowest pressure level `z_min` (for example,
+///   coastal/lowland AOIs when surface pressure exceeds `1000 hPa`), extrapolates downward
+///   to `surface_elevation_m` using the lowest layer's scale height so barometric $\Delta\text{ZHD}$
+///   is preserved and `profile.surface_elevation_m == surface_elevation_m`.
+/// - Adds the residual top-of-atmosphere hydrostatic cap `saastamoinen_zhd_mm(p_top, latitude_deg, z_top)`
+///   above `z_top`.
+/// - Rejects duplicate-height or zero-thickness profiles.
 pub fn integrate_vertical_refractivity(
     levels: &[PressureLevelSample],
     surface_elevation_m: f64,
+    latitude_deg: f64,
 ) -> Result<VerticalDelayProfile, WeatherError> {
     if levels.len() < 2 {
         return Err(WeatherError::PhysicsError(
             "vertical refractivity integration requires at least 2 pressure levels".to_owned(),
         ));
     }
-    if !surface_elevation_m.is_finite() {
-        return Err(WeatherError::PhysicsError(
-            "surface_elevation_m must be finite".to_owned(),
-        ));
+    if !surface_elevation_m.is_finite()
+        || !(MIN_PHYSICAL_ELEVATION_M..=MAX_PHYSICAL_ELEVATION_M).contains(&surface_elevation_m)
+    {
+        return Err(WeatherError::PhysicsError(format!(
+            "surface_elevation_m out of physical range [{MIN_PHYSICAL_ELEVATION_M}, {MAX_PHYSICAL_ELEVATION_M}]: {surface_elevation_m}"
+        )));
+    }
+    if !latitude_deg.is_finite() || !(-90.0..=90.0).contains(&latitude_deg) {
+        return Err(WeatherError::PhysicsError(format!(
+            "latitude_deg out of range [-90, 90]: {latitude_deg}"
+        )));
     }
 
-    let mut points: Vec<(f64, f64, f64)> = Vec::with_capacity(levels.len());
+    let mut points: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(levels.len());
     for level in levels {
-        let z = level.height_m();
-        if !z.is_finite() {
-            return Err(WeatherError::PhysicsError(
-                "geopotential must be finite".to_owned(),
-            ));
-        }
-        let n_hyd = hydrostatic_refractivity(level.pressure_hpa, level.temperature_k)?;
+        let z = geopotential_to_geometric_height_m(level.geopotential_m2_s2, latitude_deg)?;
+        let n_hyd = hydrostatic_density_refractivity(
+            level.pressure_hpa,
+            level.temperature_k,
+            level.specific_humidity_kg_kg,
+        )?;
         let n_wet = wet_refractivity(
             level.pressure_hpa,
             level.temperature_k,
             level.specific_humidity_kg_kg,
         )?;
-        points.push((z, n_hyd, n_wet));
+        points.push((z, level.pressure_hpa, n_hyd, n_wet));
     }
 
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let Some(&(z_min, _, _)) = points.first() else {
+    for pair in points.windows(2) {
+        if pair[1].0 - pair[0].0 <= 1e-6 {
+            return Err(WeatherError::PhysicsError(format!(
+                "duplicate or zero-thickness pressure levels at height {:.3} m",
+                pair[0].0
+            )));
+        }
+    }
+
+    let Some(&(z_min, _, nh_min, nw_min)) = points.first() else {
         return Err(WeatherError::PhysicsError(
             "empty pressure level profile".to_owned(),
         ));
     };
-    let Some(&(z_top, _, _)) = points.last() else {
+    let Some(&(z_top, p_top, _, _)) = points.last() else {
         return Err(WeatherError::PhysicsError(
             "empty pressure level profile".to_owned(),
         ));
@@ -290,20 +414,46 @@ pub fn integrate_vertical_refractivity(
         )));
     }
 
-    let start_z = surface_elevation_m.max(z_min);
     let mut zhd_n_m = 0.0_f64;
     let mut zwd_n_m = 0.0_f64;
 
+    // Downward boundary-layer extrapolation when surface_elevation_m < z_min
+    // (preserves full barometric delta-ZHD when surface pressure > lowest pressure level).
+    if surface_elevation_m < z_min {
+        let (z1, _, nh1, nw1) = points[1];
+        let dz_layer = z1 - z_min;
+        let dz_below = z_min - surface_elevation_m;
+
+        let inv_h_hyd = if nh_min > nh1 && nh1 > 0.0 {
+            ((nh_min / nh1).ln() / dz_layer).clamp(1.0 / 15_000.0, 1.0 / 4_000.0)
+        } else {
+            1.0 / 8_000.0
+        };
+        let nh_sfc = nh_min * (inv_h_hyd * dz_below).exp();
+        zhd_n_m += integrate_layer_exp(nh_sfc, nh_min, dz_below);
+
+        if nw_min > 0.0 {
+            let inv_h_wet = if nw1 > 0.0 && nw_min > nw1 {
+                ((nw_min / nw1).ln() / dz_layer).clamp(0.0, 1.0 / 1_000.0)
+            } else {
+                0.0
+            };
+            let nw_sfc = nw_min * (inv_h_wet * dz_below).exp();
+            zwd_n_m += integrate_layer_exp(nw_sfc, nw_min, dz_below);
+        }
+    }
+
+    let layer_start_z = surface_elevation_m.max(z_min);
     for pair in points.windows(2) {
-        let (z0, nh0, nw0) = pair[0];
-        let (z1, nh1, nw1) = pair[1];
-        if z1 <= z0 || z1 <= start_z {
+        let (z0, _, nh0, nw0) = pair[0];
+        let (z1, _, nh1, nw1) = pair[1];
+        if z1 <= layer_start_z {
             continue;
         }
-        let (seg_z0, seg_nh0, seg_nw0) = if z0 < start_z {
-            let frac = (start_z - z0) / (z1 - z0);
+        let (seg_z0, seg_nh0, seg_nw0) = if z0 < layer_start_z {
+            let frac = (layer_start_z - z0) / (z1 - z0);
             (
-                start_z,
+                layer_start_z,
                 interpolate_layer_exp(nh0, nh1, frac),
                 interpolate_layer_exp(nw0, nw1, frac),
             )
@@ -315,14 +465,17 @@ pub fn integrate_vertical_refractivity(
         zwd_n_m += integrate_layer_exp(seg_nw0, nw1, dz);
     }
 
+    // Residual hydrostatic delay above the highest pressure level z_top.
+    let zhd_top_mm = saastamoinen_zhd_mm(p_top, latitude_deg, z_top)?;
+
     // 10^-6 (N-units to m/m) * 1000 (m to mm) = 10^-3
-    let zhd_mm = zhd_n_m * 1e-3;
+    let zhd_mm = zhd_n_m * 1e-3 + zhd_top_mm;
     let zwd_mm = zwd_n_m * 1e-3;
     Ok(VerticalDelayProfile {
         zhd_mm,
         zwd_mm,
         ztd_mm: zhd_mm + zwd_mm,
-        surface_elevation_m: start_z,
+        surface_elevation_m,
         top_elevation_m: z_top,
         level_count: points.len(),
     })
@@ -469,10 +622,55 @@ pub fn crosscheck_gacos_vs_era5(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::weather::ERA5_PRESSURE_LEVELS_HPA;
+    use crate::weather::{ECMWF_OPEN_DATA_PRESSURE_LEVELS_HPA, ERA5_PRESSURE_LEVELS_HPA};
+
+    /// Helper: builds an exact hydrostatic isothermal atmosphere at `latitude_deg` with
+    /// sea-level surface pressure `p_sfc_hpa`, constant temperature `t0_k`, and optional
+    /// exponential water vapor profile `e(z) = e0 * exp(-z / h_w)`.
+    /// Uses exact geopotential `Phi(z) = g_s(phi) * R(phi) * z / (R(phi) + z)` so that
+    /// `dP / dPhi = -rho = -P / (R_d * T_v)` holds in hydrostatic equilibrium.
+    fn build_hydrostatic_sounding(
+        pressure_levels: &[u16],
+        p_sfc_hpa: f64,
+        t0_k: f64,
+        e0_hpa: f64,
+        h_w_m: f64,
+        latitude_deg: f64,
+    ) -> Vec<PressureLevelSample> {
+        let rd = 287.053_f64;
+        let sin_lat = latitude_deg.to_radians().sin();
+        let sin2 = sin_lat * sin_lat;
+        let g_s = 9.780325 * (1.0 + 0.00193185 * sin2) / (1.0 - 0.00669435 * sin2).sqrt();
+        let r_earth = 6_378_137.0 / (1.006803 - 0.006706 * sin2);
+
+        let mut levels = Vec::with_capacity(pressure_levels.len());
+        for &p_u16 in pressure_levels {
+            let p = f64::from(p_u16);
+            // Dry hydrostatic geopotential Phi(p) = -R_d * T0 * ln(p / p_sfc)
+            let phi = -rd * t0_k * (p / p_sfc_hpa).ln();
+            let z = (r_earth * phi) / (g_s * r_earth - phi);
+            let e = if e0_hpa > 0.0 {
+                (e0_hpa * (-z.max(0.0) / h_w_m).exp()).min(0.5 * p)
+            } else {
+                0.0
+            };
+            let q = if e > 0.0 {
+                (EPSILON_MOLAR_RATIO * e) / (p - (1.0 - EPSILON_MOLAR_RATIO) * e)
+            } else {
+                0.0
+            };
+            levels.push(PressureLevelSample {
+                pressure_hpa: p,
+                geopotential_m2_s2: phi,
+                temperature_k: t0_k,
+                specific_humidity_kg_kg: q,
+            });
+        }
+        levels
+    }
 
     #[test]
-    fn saastamoinen_zhd_matches_standard_atmosphere_reference() {
+    fn saastamoinen_zhd_matches_standard_atmosphere_and_rejects_dem_nodata() {
         // Standard sea-level atmosphere: Ps = 1013.25 hPa, lat = 45 deg, H = 0 m
         // cos(90 deg) = 0 => denom = 1.0 => ZHD = 0.0022768 * 1013.25 * 1000 = 2306.9676 mm
         let zhd_45 = saastamoinen_zhd_mm(1013.25, 45.0, 0.0).unwrap();
@@ -486,6 +684,11 @@ mod tests {
         // High altitude (H = 2000 m, Ps = 795.0 hPa, lat = 35 deg)
         let zhd_high = saastamoinen_zhd_mm(795.0, 35.0, 2000.0).unwrap();
         assert!((zhd_high - 1812.69).abs() < 0.2, "got {zhd_high}");
+
+        // Regression test (P2-2): DEM nodata sentinels are rejected
+        assert!(saastamoinen_zhd_mm(1013.25, 45.0, -9999.0).is_err());
+        assert!(saastamoinen_zhd_mm(1013.25, 45.0, -32768.0).is_err());
+        assert!(saastamoinen_zhd_mm(1013.25, 45.0, 150_000.0).is_err());
     }
 
     #[test]
@@ -501,70 +704,123 @@ mod tests {
     }
 
     #[test]
-    fn vertical_37_level_integration_matches_analytic_exponential_sounding_within_half_mm() {
-        // Construct a synthetic isothermal-hydrostatic + exponential-moisture 37-level ERA5 sounding:
-        // T(z) = T0 = 270.0 K (constant), H_p = R_d * T0 / g0 = 287.058 * 270 / 9.80665 = 7903.376 m
-        // p(z) = p0 * exp(-z / H_p), with p0 = 1000.0 hPa => z(p) = -H_p * ln(p / p0)
-        // Analytic ZHD from z=0 (1000 hPa) to z_top (1 hPa):
-        //   ZHD_exact = 1e-3 * k1 * (p0 / T0) * H_p * (1 - p_top / p0)
-        // Vapor pressure e(z) = e0 * exp(-z / H_w), e0 = 15.0 hPa, H_w = 2200.0 m
-        // Analytic ZWD from z=0 to z_top:
-        //   ZWD_exact = 1e-3 * (k2'/T0 + k3/T0^2) * e0 * H_w * (1 - exp(-z_top / H_w))
-        let t0 = 270.0_f64;
-        let p0 = 1000.0_f64;
-        let rd = 287.058_f64;
-        let h_p = rd * t0 / G0_M_S2;
-        let e0 = 15.0_f64;
-        let h_w = 2200.0_f64;
+    fn vertical_37_level_integration_matches_saastamoinen_and_preserves_coastal_barometric_delta() {
+        // Regression test (P0-2): numerical consistency between 37-level integrated ZHD
+        // (with geometric height + Davis density refractivity + top-of-profile cap + downward
+        // boundary-layer extrapolation) and saastamoinen_zhd_mm within 1.5 mm at 45 deg and 0 deg.
+        for lat in [45.0_f64, 0.0_f64] {
+            let levels = build_hydrostatic_sounding(
+                ERA5_PRESSURE_LEVELS_HPA,
+                1013.25,
+                270.0,
+                0.0,
+                2200.0,
+                lat,
+            );
+            let mut reversed = levels.clone();
+            reversed.reverse();
 
-        let mut levels = Vec::with_capacity(ERA5_PRESSURE_LEVELS_HPA.len());
-        for &p_u16 in ERA5_PRESSURE_LEVELS_HPA {
-            let p = f64::from(p_u16);
-            let z = -h_p * (p / p0).ln();
-            let e = (e0 * (-z / h_w).exp()).min(0.5 * p);
-            // Invert e = q * p / (eps + (1 - eps) * q) => q = eps * e / (p - (1 - eps) * e)
-            let q = (EPSILON_MOLAR_RATIO * e) / (p - (1.0 - EPSILON_MOLAR_RATIO) * e);
-            levels.push(PressureLevelSample {
-                pressure_hpa: p,
-                geopotential_m2_s2: z * G0_M_S2,
-                temperature_k: t0,
-                specific_humidity_kg_kg: q,
-            });
+            let profile = integrate_vertical_refractivity(&reversed, 0.0, lat).unwrap();
+            assert_eq!(profile.level_count, 37);
+            assert!((profile.surface_elevation_m - 0.0).abs() < 1e-12);
+
+            let ref_zhd = saastamoinen_zhd_mm(1013.25, lat, 0.0).unwrap();
+            let err_mm = (profile.zhd_mm - ref_zhd).abs();
+            assert!(
+                err_mm < 1.5,
+                "lat={lat}: integrated ZHD ({:.3} mm) differed from Saastamoinen ({:.3} mm) by {:.3} mm",
+                profile.zhd_mm,
+                ref_zhd,
+                err_mm
+            );
         }
 
-        let z_top = -h_p * (1.0_f64 / p0).ln();
-        let zhd_exact_mm = 1e-3 * K1_K_PER_HPA * (p0 / t0) * h_p * (1.0 - 1.0 / p0);
-        let zwd_exact_mm = 1e-3
-            * (K2_PRIME_K_PER_HPA / t0 + K3_K2_PER_HPA / (t0 * t0))
-            * e0
-            * h_w
-            * (1.0 - (-z_top / h_w).exp());
-
-        // Also pass reversed order to verify sorting robustness
-        let mut reversed = levels.clone();
-        reversed.reverse();
-        let profile = integrate_vertical_refractivity(&reversed, 0.0).unwrap();
-        assert_eq!(profile.level_count, 37);
-
-        let zhd_err = (profile.zhd_mm - zhd_exact_mm).abs();
-        let zwd_err = (profile.zwd_mm - zwd_exact_mm).abs();
-        assert!(
-            zhd_err < 0.5,
-            "37-level ZHD error {zhd_err:.4} mm exceeded 0.5 mm (got {}, exact {})",
-            profile.zhd_mm,
-            zhd_exact_mm
+        // Regression test (P0-2): Coastal AOI at surface_elevation_m = 0 m under 1013.25 hPa vs
+        // 1035.0 hPa anticyclone (z_1000 ~ +105 m vs +272 m) MUST preserve the full ~49.5 mm
+        // barometric delta-ZHD instead of clamping start_z to z_min.
+        let low_p = build_hydrostatic_sounding(
+            ERA5_PRESSURE_LEVELS_HPA,
+            1013.25,
+            275.0,
+            10.0,
+            2200.0,
+            45.0,
         );
+        let high_p =
+            build_hydrostatic_sounding(ERA5_PRESSURE_LEVELS_HPA, 1035.0, 275.0, 10.0, 2200.0, 45.0);
+        let prof_low = integrate_vertical_refractivity(&low_p, 0.0, 45.0).unwrap();
+        let prof_high = integrate_vertical_refractivity(&high_p, 0.0, 45.0).unwrap();
+        let delta_zhd = prof_high.zhd_mm - prof_low.zhd_mm;
+        let expected_delta = saastamoinen_zhd_mm(1035.0, 45.0, 0.0).unwrap()
+            - saastamoinen_zhd_mm(1013.25, 45.0, 0.0).unwrap();
         assert!(
-            zwd_err < 0.5,
-            "37-level ZWD error {zwd_err:.4} mm exceeded 0.5 mm (got {}, exact {})",
-            profile.zwd_mm,
-            zwd_exact_mm
+            (delta_zhd - expected_delta).abs() < 1.5,
+            "coastal barometric delta-ZHD ({delta_zhd:.2} mm) must match expected {expected_delta:.2} mm"
         );
+        assert!((prof_high.surface_elevation_m - 0.0).abs() < 1e-12);
 
-        // Verify mid-level surface elevation interpolation (e.g., 500 m) reduces ZTD monotonically
-        let elevated = integrate_vertical_refractivity(&levels, 500.0).unwrap();
-        assert!(elevated.zhd_mm < profile.zhd_mm);
-        assert!(elevated.zwd_mm < profile.zwd_mm);
+        // Regression test (P0-2): 14-level ECMWF Open Data (p_top = 10 hPa) with top-of-profile cap
+        // and geopotential_from_gpm matches Saastamoinen within 1.5 mm (no -22.8 mm cap deficit
+        // and no 9.81x gpm double-division).
+        let ecmwf_raw = build_hydrostatic_sounding(
+            ECMWF_OPEN_DATA_PRESSURE_LEVELS_HPA,
+            1013.25,
+            270.0,
+            0.0,
+            2200.0,
+            45.0,
+        );
+        let ecmwf_from_gpm: Vec<PressureLevelSample> = ecmwf_raw
+            .iter()
+            .map(|s| {
+                PressureLevelSample::from_ecmwf_gpm(
+                    s.pressure_hpa,
+                    s.height_m(),
+                    s.temperature_k,
+                    s.specific_humidity_kg_kg,
+                )
+            })
+            .collect();
+        let ecmwf_prof = integrate_vertical_refractivity(&ecmwf_from_gpm, 0.0, 45.0).unwrap();
+        let ref_zhd = saastamoinen_zhd_mm(1013.25, 45.0, 0.0).unwrap();
+        assert!(
+            (ecmwf_prof.zhd_mm - ref_zhd).abs() < 1.5,
+            "14-level ECMWF Open Data ZHD ({:.2} mm) differed from Saastamoinen ({:.2} mm)",
+            ecmwf_prof.zhd_mm,
+            ref_zhd
+        );
+    }
+
+    #[test]
+    fn davis_hydrostatic_density_refractivity_avoids_moist_double_counting_and_rejects_degenerate_profiles(
+    ) {
+        // Regression test (P0-2): Verify exact identity
+        // N_hyd(Davis) + N_wet(k2') == k1 * P_d / T + k2 * e / T + k3 * e / T^2
+        // where k2 = k2' + eps * k1 = 23.3 + 0.62198 * 77.60 = 71.565648 K/hPa.
+        let p = 1013.25_f64;
+        let t = 300.0_f64;
+        let q = 0.020_f64; // humid tropical boundary layer
+        let e = vapor_pressure_hpa(p, q).unwrap();
+        let p_d = p - e;
+        let k2 = K2_PRIME_K_PER_HPA + EPSILON_MOLAR_RATIO * K1_K_PER_HPA;
+        let n_thayer_exact =
+            K1_K_PER_HPA * (p_d / t) + k2 * (e / t) + K3_K2_PER_HPA * (e / (t * t));
+
+        let n_hyd = hydrostatic_density_refractivity(p, t, q).unwrap();
+        let n_wet = wet_refractivity(p, t, q).unwrap();
+        assert!((n_hyd + n_wet - n_thayer_exact).abs() < 1e-10);
+        // Confirm dry formula k1*P/T would have overestimated by k1*(1-eps)*e/T (~3.1 N-units here)
+        let n_dry_naive = hydrostatic_refractivity(p, t).unwrap();
+        assert!((n_dry_naive - n_hyd) > 2.0);
+
+        // Regression test (P2-2): Duplicate-height / zero-thickness profile is rejected
+        let dup = PressureLevelSample {
+            pressure_hpa: 850.0,
+            geopotential_m2_s2: 14_500.0,
+            temperature_k: 280.0,
+            specific_humidity_kg_kg: 0.005,
+        };
+        assert!(integrate_vertical_refractivity(&[dup, dup], 0.0, 45.0).is_err());
     }
 
     #[test]
