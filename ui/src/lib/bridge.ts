@@ -12683,6 +12683,7 @@ export async function inspectWaybackPointDatesDetailedBridge(request: {
     items: [],
     inspected_count: 0,
     total_count: request.release_ids.length,
+    failed_count: 0,
     partial: false,
     timed_out: false,
     cancelled: false,
@@ -12696,8 +12697,13 @@ export async function inspectWaybackPointDatesDetailedBridge(request: {
     try {
       const res = await detailedFn(request);
       return res ?? empty;
-    } catch {
-      return empty;
+    } catch (err) {
+      return {
+        ...empty,
+        failed_count: request.release_ids.length,
+        partial: true,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
   const fn = bridge?.application?.waybackInspectPointDates;
@@ -12711,12 +12717,18 @@ export async function inspectWaybackPointDatesDetailedBridge(request: {
       items,
       inspected_count: items.length,
       total_count: request.release_ids.length,
+      failed_count: 0,
       partial: false,
       timed_out: false,
       cancelled: false,
     };
-  } catch {
-    return empty;
+  } catch (err) {
+    return {
+      ...empty,
+      failed_count: request.release_ids.length,
+      partial: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 

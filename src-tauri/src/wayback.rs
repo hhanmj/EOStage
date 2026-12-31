@@ -376,6 +376,18 @@ pub(crate) fn get_wayback_versions(
     app_data_dir: &Path,
     force_refresh: bool,
 ) -> Result<(Vec<WaybackVersion>, &'static str, u64), String> {
+    get_wayback_versions_with_deadline(app_data_dir, force_refresh, None, None)
+}
+
+fn get_wayback_versions_with_deadline(
+    app_data_dir: &Path,
+    force_refresh: bool,
+    deadline: Option<Instant>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<(Vec<WaybackVersion>, &'static str, u64), String> {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err("WAYBACK_CANCELLED".to_owned());
+    }
     if !force_refresh {
         if let Ok(guard) = versions_mem_cache().lock() {
             if let Some((fetched_at, ref list)) = *guard {
@@ -395,6 +407,17 @@ pub(crate) fn get_wayback_versions(
         }
     }
 
+    let timeout_secs = match deadline {
+        Some(dl) => {
+            let now = Instant::now();
+            if now >= dl {
+                return Err("WAYBACK_TIMEOUT".to_owned());
+            }
+            dl.duration_since(now).as_secs().clamp(1, 25)
+        }
+        None => 25,
+    };
+
     let fetched = execute_ssrf_guarded_get(
         app_data_dir,
         WAYBACK_CONFIG_URL,
@@ -402,7 +425,7 @@ pub(crate) fn get_wayback_versions(
         None,
         Some(is_trusted_wayback_config_host),
         false,
-        25,
+        timeout_secs,
         "WAYBACK_VERSIONS",
     )
     .and_then(|r| {
@@ -1620,6 +1643,8 @@ pub struct WaybackPointInspectResult {
     #[serde(default)]
     pub total_count: usize,
     #[serde(default)]
+    pub failed_count: usize,
+    #[serde(default)]
     pub partial: bool,
     #[serde(default)]
     pub timed_out: bool,
@@ -1632,19 +1657,27 @@ fn point_inspect_tokens() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
     TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-struct PointInspectTokenGuard {
+pub(crate) struct PointInspectTokenGuard {
     request_id: String,
+    token: Arc<AtomicBool>,
 }
 
 impl Drop for PointInspectTokenGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = point_inspect_tokens().lock() {
-            map.remove(&self.request_id);
+            let same_token = map
+                .get(&self.request_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.token));
+            if same_token {
+                map.remove(&self.request_id);
+            }
         }
     }
 }
 
-fn register_point_inspect_token(request_id: &str) -> (Arc<AtomicBool>, PointInspectTokenGuard) {
+pub(crate) fn register_point_inspect_token(
+    request_id: &str,
+) -> (Arc<AtomicBool>, PointInspectTokenGuard) {
     let flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut map) = point_inspect_tokens().lock() {
         if map.len() >= MAX_POINT_INSPECT_CANCEL_TOKENS {
@@ -1657,14 +1690,15 @@ fn register_point_inspect_token(request_id: &str) -> (Arc<AtomicBool>, PointInsp
         map.insert(request_id.to_owned(), Arc::clone(&flag));
     }
     (
-        flag,
+        Arc::clone(&flag),
         PointInspectTokenGuard {
             request_id: request_id.to_owned(),
+            token: flag,
         },
     )
 }
 
-/// Signal an active `inspect_point_dates_bounded` lookup to stop promptly.
+/// Signal an active `inspect_point_dates_bounded_with_token` lookup to stop promptly.
 pub fn cancel_point_dates_inspect(request_id: &str) -> bool {
     let key = request_id.trim();
     if key.is_empty() {
@@ -1684,14 +1718,15 @@ pub fn cancel_point_dates_inspect(request_id: &str) -> bool {
 /// at a WGS-84 point `(lon, lat)` across up to 32 Esri Wayback release IDs,
 /// enforcing an overall wall-clock deadline, short per-request timeout, and
 /// cooperative cancellation so slow networks return partial results cleanly.
-pub fn inspect_point_dates_bounded(
+pub(crate) fn inspect_point_dates_bounded_with_token(
     app_data_dir: &Path,
     lon: f64,
     lat: f64,
     zoom: u8,
     release_ids: &[u32],
-    request_id: Option<&str>,
+    cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<WaybackPointInspectResult, String> {
+    let deadline = Instant::now() + POINT_INSPECT_OVERALL_DEADLINE;
     validate_point_inspect_inputs(lon, lat, release_ids)?;
     let deduped = dedup_positive_release_ids(release_ids);
     if deduped.is_empty() {
@@ -1699,28 +1734,65 @@ pub fn inspect_point_dates_bounded(
             items: Vec::new(),
             inspected_count: 0,
             total_count: 0,
+            failed_count: 0,
             partial: false,
             timed_out: false,
             cancelled: false,
         });
     }
-    let trimmed_id = request_id.map(str::trim).filter(|s| !s.is_empty());
-    let (cancel_flag, _guard) = match trimmed_id {
-        Some(id) => {
-            let (flag, guard) = register_point_inspect_token(id);
-            (Some(flag), Some(guard))
+    if cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Acquire))
+    {
+        return Ok(WaybackPointInspectResult {
+            items: Vec::new(),
+            inspected_count: 0,
+            total_count: deduped.len(),
+            failed_count: 0,
+            partial: true,
+            timed_out: false,
+            cancelled: true,
+        });
+    }
+    let (versions, _, _) = match get_wayback_versions_with_deadline(
+        app_data_dir,
+        false,
+        Some(deadline),
+        cancel_flag.as_deref(),
+    ) {
+        Ok(res) => res,
+        Err(ref err) if err == "WAYBACK_CANCELLED" => {
+            return Ok(WaybackPointInspectResult {
+                items: Vec::new(),
+                inspected_count: 0,
+                total_count: deduped.len(),
+                failed_count: 0,
+                partial: true,
+                timed_out: false,
+                cancelled: true,
+            });
         }
-        None => (None, None),
+        Err(ref err) if err == "WAYBACK_TIMEOUT" || Instant::now() >= deadline => {
+            return Ok(WaybackPointInspectResult {
+                items: Vec::new(),
+                inspected_count: 0,
+                total_count: deduped.len(),
+                failed_count: 0,
+                partial: true,
+                timed_out: true,
+                cancelled: false,
+            });
+        }
+        Err(err) => return Err(err),
     };
-    let (versions, _, _) = get_wayback_versions(app_data_dir, false)?;
-    inspect_point_dates_bounded_with_versions(
+    inspect_point_dates_bounded_with_versions_at_deadline(
         app_data_dir,
         lon,
         lat,
         zoom,
         &deduped,
         &versions,
-        POINT_INSPECT_OVERALL_DEADLINE,
+        deadline,
         POINT_INSPECT_PER_REQ_TIMEOUT_SECS,
         cancel_flag,
     )
@@ -1781,6 +1853,7 @@ pub(crate) fn inspect_point_dates_with_versions(
     .items)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn inspect_point_dates_bounded_with_versions(
     app_data_dir: &Path,
@@ -1793,6 +1866,31 @@ pub(crate) fn inspect_point_dates_bounded_with_versions(
     per_request_timeout_secs: u64,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<WaybackPointInspectResult, String> {
+    inspect_point_dates_bounded_with_versions_at_deadline(
+        app_data_dir,
+        lon,
+        lat,
+        zoom,
+        release_ids,
+        versions,
+        Instant::now() + overall_deadline,
+        per_request_timeout_secs,
+        cancel_flag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_point_dates_bounded_with_versions_at_deadline(
+    app_data_dir: &Path,
+    lon: f64,
+    lat: f64,
+    zoom: u8,
+    release_ids: &[u32],
+    versions: &[WaybackVersion],
+    deadline: Instant,
+    per_request_timeout_secs: u64,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> Result<WaybackPointInspectResult, String> {
     validate_point_inspect_inputs(lon, lat, release_ids)?;
     let deduped = dedup_positive_release_ids(release_ids);
     if deduped.is_empty() {
@@ -1800,6 +1898,7 @@ pub(crate) fn inspect_point_dates_bounded_with_versions(
             items: Vec::new(),
             inspected_count: 0,
             total_count: 0,
+            failed_count: 0,
             partial: false,
             timed_out: false,
             cancelled: false,
@@ -1838,15 +1937,16 @@ pub(crate) fn inspect_point_dates_bounded_with_versions(
             items: Vec::new(),
             inspected_count: 0,
             total_count: 0,
+            failed_count: 0,
             partial: false,
             timed_out: false,
             cancelled: false,
         });
     }
 
-    let deadline = Instant::now() + overall_deadline;
     let timed_out_flag = Arc::new(AtomicBool::new(false));
     let cancelled_flag = cancel_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let failed_count_ref = Arc::new(AtomicUsize::new(0));
     let worker_count = total_count.clamp(1, POINT_INSPECT_MAX_WORKERS);
     let cursor = Arc::new(AtomicUsize::new(0));
     let results: Arc<Mutex<Vec<(usize, WaybackReleaseCaptureInfo)>>> =
@@ -1864,6 +1964,7 @@ pub(crate) fn inspect_point_dates_bounded_with_versions(
             let dir = app_dir.clone();
             let timed_out_ref = Arc::clone(&timed_out_flag);
             let cancel_ref = Arc::clone(&cancelled_flag);
+            let failed_ref = Arc::clone(&failed_count_ref);
             scope.spawn(move || loop {
                 if cancel_ref.load(Ordering::Acquire) {
                     break;
@@ -1887,6 +1988,7 @@ pub(crate) fn inspect_point_dates_bounded_with_versions(
                     accuracy_m: None,
                 };
                 let mut aborted = false;
+                let mut saw_upstream_error = false;
                 if let Ok(valid_url) = validate_metadata_layer_url(meta_url) {
                     let mut matched_features: Vec<Value> = Vec::new();
                     for &layer_id in layers.iter() {
@@ -1911,10 +2013,14 @@ pub(crate) fn inspect_point_dates_bounded_with_versions(
                             Some(&cancel_ref),
                         ) {
                             MetadataQueryOutcome::Features(feats) if !feats.is_empty() => {
+                                saw_upstream_error = false;
                                 matched_features = feats;
                                 break;
                             }
-                            MetadataQueryOutcome::DeadService5xx(_) => break,
+                            MetadataQueryOutcome::DeadService5xx(_) => {
+                                saw_upstream_error = true;
+                                break;
+                            }
                             MetadataQueryOutcome::TransientError(ref err)
                                 if err == "WAYBACK_TIMEOUT" =>
                             {
@@ -1935,11 +2041,18 @@ pub(crate) fn inspect_point_dates_bounded_with_versions(
                                 aborted = true;
                                 break;
                             }
+                            MetadataQueryOutcome::TransientError(_) => {
+                                saw_upstream_error = true;
+                            }
                             _ => {}
                         }
                     }
                     if aborted {
                         break;
+                    }
+                    if matched_features.is_empty() && saw_upstream_error {
+                        failed_ref.fetch_add(1, Ordering::AcqRel);
+                        continue;
                     }
                     if let Some(feat) = matched_features.first() {
                         let attrs = &feat["attributes"];
@@ -1986,13 +2099,15 @@ pub(crate) fn inspect_point_dates_bounded_with_versions(
     let items: Vec<WaybackReleaseCaptureInfo> =
         collected.into_iter().map(|(_, info)| info).collect();
     let inspected_count = items.len();
+    let failed_count = failed_count_ref.load(Ordering::Acquire);
     let timed_out = timed_out_flag.load(Ordering::Acquire);
     let cancelled = cancelled_flag.load(Ordering::Acquire);
-    let partial = inspected_count < total_count && (timed_out || cancelled);
+    let partial = inspected_count < total_count && (timed_out || cancelled || failed_count > 0);
     Ok(WaybackPointInspectResult {
         items,
         inspected_count,
         total_count,
+        failed_count,
         partial,
         timed_out,
         cancelled,
@@ -2679,7 +2794,7 @@ mod tests {
             tile_url_template: String::new(),
         }];
         let before = hits_5xx.load(Ordering::Acquire);
-        let _ = inspect_point_dates_bounded_with_versions(
+        let dead_res = inspect_point_dates_bounded_with_versions(
             &tmp_dir,
             114.3,
             30.5,
@@ -2695,6 +2810,18 @@ mod tests {
             hits_5xx.load(Ordering::Acquire) - before,
             1,
             "JSON 503 with max_attempts=1 must break out of the fallback layer cascade after 1 call"
+        );
+        assert_eq!(
+            dead_res.failed_count, 1,
+            "upstream 5xx failure must increment failed_count"
+        );
+        assert!(
+            dead_res.partial,
+            "upstream 5xx failure must mark result partial=true instead of silently succeeding"
+        );
+        assert!(
+            dead_res.items.is_empty(),
+            "upstream 5xx failure must not emit a false capture_date: None row"
         );
 
         // 2) Deadline-straddling slow request on final layer must flag timed_out=true and omit false capture_date: None entry.
@@ -2732,6 +2859,51 @@ mod tests {
             res.items.len(),
             0,
             "deadline-straddling failure must not emit false capture_date: None row"
+        );
+    }
+
+    #[test]
+    fn point_inspect_immediate_cancel_and_duplicate_request_id_guard_safety() {
+        let req_id = format!("test-dup-guard-{}", now_epoch_secs());
+        let (flag_old, guard_old) = register_point_inspect_token(&req_id);
+        let (flag_new, guard_new) = register_point_inspect_token(&req_id);
+
+        // Dropping the superseded guard must NOT remove the newer active token.
+        drop(guard_old);
+        assert!(
+            cancel_point_dates_inspect(&req_id),
+            "newer active token must remain registered after old guard drops"
+        );
+        assert!(
+            !flag_old.load(Ordering::Acquire),
+            "cancel must target the newer token, not the superseded token"
+        );
+        assert!(
+            flag_new.load(Ordering::Acquire),
+            "newer token must be signalled cancelled"
+        );
+
+        // Immediate pre-cancelled token short-circuits without touching versions or network.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("eostage_wb_precancel_{}", now_epoch_secs()));
+        let res = inspect_point_dates_bounded_with_token(
+            &tmp_dir,
+            114.3,
+            30.5,
+            16,
+            &[43291],
+            Some(flag_new),
+        )
+        .expect("pre-cancelled inspect must return Ok cancelled result");
+        assert!(res.cancelled);
+        assert!(res.partial);
+        assert_eq!(res.inspected_count, 0);
+        assert_eq!(res.total_count, 1);
+
+        drop(guard_new);
+        assert!(
+            !cancel_point_dates_inspect(&req_id),
+            "dropping matching guard must remove token"
         );
     }
 }

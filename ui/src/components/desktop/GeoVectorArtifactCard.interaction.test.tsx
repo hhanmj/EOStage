@@ -14,14 +14,10 @@ import {
   clearTestDesktopShellBridge,
   registerTestDesktopShellBridge,
 } from "../../lib/desktopShellBridge";
-import {
-  getGeeLayerStoreSnapshot,
-  pushGeeMapLayer,
-  resetGeeLayerStoreForTest,
-} from "../../lib/geeCloudSuiteClient";
+import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 import { convertGeoJsonToLeafletPrimitives } from "../../lib/geoVectorClient";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
-import { GeeLayerStackHud } from "./GeeLayerStackAndSwipe";
+import { GisLayerManagerPanel } from "../map/GisLayerManagerPanel";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,7 +27,7 @@ const SAMPLE_PNG_DATA_URL =
 
 test.afterEach(() => {
   cleanup();
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   clearTestDesktopShellBridge();
   setCurrentLocale("zh-CN");
 });
@@ -252,37 +248,40 @@ test("3. GeoVectorArtifactCard displays unverified badge, QA overlay, pushes vec
   fireEvent.click(pushBtn);
   assert.equal(viewedOnMap, true);
 
-  const snap = getGeeLayerStoreSnapshot();
-  assert.equal(snap.layers.length, 1);
-  assert.equal(snap.layers[0].id, "geo-vector:gv-e2e-42");
-  assert.ok(snap.layers[0].vectorGeoJson !== null && snap.layers[0].vectorGeoJson !== undefined);
-  assert.equal(snap.layers[0].previewDataUrl, null);
-  assert.equal(snap.layers[0].createdAtEventSeq, 14);
+  const ws = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+  assert.equal(ws.orderedLayerIds.length, 1);
+  assert.equal(ws.orderedLayerIds[0], "geo-vector:gv-e2e-42");
+  const geoLayer = ws.layersById["geo-vector:gv-e2e-42"];
+  assert.ok(geoLayer);
+  assert.equal(geoLayer.origin, "geo_compute");
+  assert.equal(geoLayer.payload.renderKind, "geojson_vector");
+  assert.equal(geoLayer.swipeEligible, false);
+  assert.equal(geoLayer.provenance.agentTurnSeq, 14);
 
-  // Add one raster layer alongside the pure vector layer -> HUD must NOT show swipe toggle (only 1 raster layer)
-  pushGeeMapLayer({
+  // Add one raster layer alongside the pure vector layer -> panel must NOT expose swipe controls on vector layer
+  unifiedMapLayerStore.upsertLayer("manual", {
     id: "raster-1",
+    origin: "gee_cloud",
+    renderKind: "cog_image",
     title: "NDVI Raster",
-    datasetId: "COPERNICUS/S2_SR_HARMONIZED",
-    operation: "ndvi",
     bbox: [117.1, 31.8, 117.12, 31.82],
-    previewDataUrl: SAMPLE_PNG_DATA_URL,
-    visMin: -1,
-    visMax: 1,
-    palette: ["#d73027", "#1a9850"],
-    unit: "",
+    payload: {
+      renderKind: "cog_image",
+      imageUrl: SAMPLE_PNG_DATA_URL,
+      bounds: [117.1, 31.8, 117.12, 31.82],
+    },
   });
 
   cleanup();
   const hudView = render(
     <I18nProvider>
-      <GeeLayerStackHud />
+      <GisLayerManagerPanel workspaceId="manual" swipeSupported={true} />
     </I18nProvider>
   );
-  assert.ok(hudView.queryByTestId("gee-layer-item-geo-vector:gv-e2e-42") !== null);
+  assert.ok(hudView.queryByTestId("gis-layer-row-geo-vector:gv-e2e-42") !== null);
   assert.ok(
-    hudView.queryByTestId("gee-toggle-swipe-btn") === null,
-    "pure vector layer must be excluded from raster swipe count"
+    hudView.queryByTestId("gis-layer-swipe-left-geo-vector:gv-e2e-42") === null,
+    "pure vector layer must be excluded from raster swipe controls"
   );
 });
 
@@ -302,8 +301,8 @@ test("4. Tri-lingual tool display names and semantic metadata cover all three ge
   }
 });
 
-test("5. GeoVectorArtifactCard.tsx and GeeLayerStackAndSwipe.tsx comply 100% with Settings Token Rules A-J", () => {
-  const targetFiles = ["GeoVectorArtifactCard.tsx", "GeeLayerStackAndSwipe.tsx"];
+test("5. GeoVectorArtifactCard.tsx and MapSwipeCompareHud.tsx comply 100% with Settings Token Rules A-J", () => {
+  const targetFiles = ["GeoVectorArtifactCard.tsx", "../map/MapSwipeCompareHud.tsx"];
   const REGEX_A = /\brounded-control\b/g;
   const REGEX_B = /\btext-\[(?:9|10|10\.5|11|11\.5)px\](?![\w-])/g;
   const REGEX_C = /(?:#[0-9A-Fa-f]{6}\b|rounded-\[|shadow-\[|bg-\[#|text-\[#)/g;

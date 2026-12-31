@@ -44,10 +44,10 @@ test("P1-2: WorkbenchMap handleSetGisLayerAsAoi extracts real Polygon/MultiPolyg
   );
   const fnAt = map.indexOf("const handleSetGisLayerAsAoi = useCallback(");
   assert.ok(fnAt >= 0);
-  const slice = map.slice(fnAt, fnAt + 6000);
-  const extractAt = slice.indexOf("extractPolygonGeometryFromGeoJson(layer.source.geojson)");
+  const slice = map.slice(fnAt, fnAt + 9000);
+  const extractAt = slice.indexOf("extractPolygonGeometryFromGeoJson(rawGeoJson)");
   const rectAt = slice.indexOf("const rectGeometry:");
-  assert.ok(extractAt > 0, "handleSetGisLayerAsAoi must extract polygon geometry from layer.source.geojson");
+  assert.ok(extractAt > 0, "handleSetGisLayerAsAoi must extract polygon geometry from unified layer GeoJSON");
   assert.ok(rectAt > extractAt, "polygon extraction must happen before rectGeometry fallback");
   assert.ok(
     slice.includes("onVectorAoiImported(extracted.geometry, effectiveBbox, layer.title)"),

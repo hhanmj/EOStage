@@ -1,4 +1,4 @@
-//! Built-in 10-tool Remote Sensing MCP Server Bridge for Local ACP Agents.
+//! Built-in 14-tool Remote Sensing MCP Server Bridge for Local ACP Agents.
 //!
 //! Security model:
 //! - Loopback-only (`127.0.0.1:0` ephemeral port) using pure `std::net::TcpListener`.
@@ -67,6 +67,10 @@ use crate::insar_assistant_tools::diagnose_insar_qc_metrics;
 use crate::insar_presets::{
     all_insar_study_area_presets, get_insar_study_area_preset, validate_preset_config_whitelist,
     InsarStudyAreaPresetId, PresetConfigWhitelistInput,
+};
+use crate::insar_ts_engine::{
+    default_engine as default_insar_ts_engine, AuditInvariantsRequest, QueryPointRequest,
+    QueryProfileRequest, TimeSeriesBackend, TimeSeriesQueryEngine, WorkspaceSummaryRequest,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -154,6 +158,18 @@ pub trait McpHostBackend: Send + Sync {
         -> Result<Value, String>;
     fn insar_preset_plan(&self, args: &Map<String, Value>) -> Result<Value, String>;
     fn insar_qc_diagnose(&self, args: &Map<String, Value>) -> Result<Value, String>;
+    fn insar_ts_query_point(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+        Err("insar_ts_query_point backend is not configured".to_string())
+    }
+    fn insar_ts_query_profile(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+        Err("insar_ts_query_profile backend is not configured".to_string())
+    }
+    fn insar_ts_workspace_summary(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+        Err("insar_ts_workspace_summary backend is not configured".to_string())
+    }
+    fn insar_ts_audit_invariants(&self, _args: &Map<String, Value>) -> Result<Value, String> {
+        Err("insar_ts_audit_invariants backend is not configured".to_string())
+    }
     fn create_download_task(&self, args: &Map<String, Value>) -> Result<Value, String>;
     fn request_confirmation(&self, req: McpConfirmRequest) -> McpConfirmOutcome;
 
@@ -177,7 +193,7 @@ pub trait McpHostBackend: Send + Sync {
     fn cancel_active_runs(&self) {}
 }
 
-/// Returns the 10 built-in EOStage remote sensing MCP tool definitions.
+/// Returns the 14 built-in EOStage remote sensing MCP tool definitions.
 pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
@@ -330,6 +346,75 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             }),
         },
         McpToolSpec {
+            name: "eostage_insar_ts_query_point",
+            description: "Query a single MintPy InSAR time-series pixel by (lat, lon) or (row, col) with shared Rust OLS regression (linear, linear_seasonal, linear_step) and deterministic physical-invariant flags.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "mintpy_rel_dir": { "type": "string", "minLength": 1, "description": "Workspace-relative path to MintPy output directory" },
+                    "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+                    "lon": { "type": "number", "minimum": -180, "maximum": 180 },
+                    "row": { "type": "integer", "minimum": 0 },
+                    "col": { "type": "integer", "minimum": 0 },
+                    "fit_model": { "type": "string", "enum": ["linear", "linear_seasonal", "linear_step"], "default": "linear" },
+                    "step_date": { "type": "string", "pattern": "^[0-9]{8}$", "description": "Required Gregorian YYYYMMDD date when fit_model == linear_step" },
+                    "compare_ref_lat": { "type": "number", "minimum": -90, "maximum": 90 },
+                    "compare_ref_lon": { "type": "number", "minimum": -180, "maximum": 180 }
+                },
+                "required": ["mintpy_rel_dir"]
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_insar_ts_query_profile",
+            description: "Extract a read-only spatial InSAR transect between two WGS84 endpoints with geodesic distance, optional swath averaging, and Nyquist lambda/4 aliasing checks.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "mintpy_rel_dir": { "type": "string", "minLength": 1 },
+                    "start_lat": { "type": "number", "minimum": -90, "maximum": 90 },
+                    "start_lon": { "type": "number", "minimum": -180, "maximum": 180 },
+                    "end_lat": { "type": "number", "minimum": -90, "maximum": 90 },
+                    "end_lon": { "type": "number", "minimum": -180, "maximum": 180 },
+                    "n_samples": { "type": "integer", "minimum": 2, "maximum": 512, "default": 64 },
+                    "swath_width_m": { "type": "number", "minimum": 0, "maximum": 5000, "default": 0 },
+                    "epoch_date": { "type": "string", "pattern": "^[0-9]{8}$", "description": "Optional cumulative displacement snapshot date" }
+                },
+                "required": ["mintpy_rel_dir", "start_lat", "start_lon", "end_lat", "end_lon"]
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_insar_ts_workspace_summary",
+            description: "Return compact scientific metadata, grid/CRS, sensor, temporal span, reference pixel, and velocity/coherence percentiles for a MintPy workspace without dumping raster arrays.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "mintpy_rel_dir": { "type": "string", "minLength": 1 }
+                },
+                "required": ["mintpy_rel_dir"]
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_insar_ts_audit_invariants",
+            description: "Run deterministic physical-invariant checks (INV-SIGN-001 through INV-BOUNDS-007) against a MintPy workspace or pair of ascending/descending workspaces.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "mintpy_rel_dir": { "type": "string", "minLength": 1 },
+                    "compare_mintpy_rel_dir": { "type": "string", "minLength": 1 },
+                    "max_adjacent_gradient_mm_per_px": { "type": "number", "minimum": 0 }
+                },
+                "required": ["mintpy_rel_dir"]
+            }),
+        },
+        McpToolSpec {
             name: "eostage_create_download_task",
             description: "Create a satellite data download task from a frozen search batch in EOStage. Enforces 20 GB safety rail and requires explicit user confirmation.",
             tier: McpToolTier::Confirm,
@@ -354,7 +439,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
 }
 
 /// Returns the 5 catalog-first progressive discovery meta-tool definitions
-/// (`eostage.catalog.v1` capability profile) served alongside the 10 legacy tools.
+/// (`eostage.catalog.v1` capability profile) served alongside the 14 legacy tools.
 pub fn catalog_meta_tool_specs() -> Vec<McpToolSpec> {
     vec![
         McpToolSpec {
@@ -1192,6 +1277,10 @@ fn execute_host_tool_checked(
         "eostage_code_runner_run" => backend.code_runner_run(session_id, &exec_arguments),
         "eostage_insar_preset_plan" => backend.insar_preset_plan(&exec_arguments),
         "eostage_insar_qc_diagnose" => backend.insar_qc_diagnose(&exec_arguments),
+        "eostage_insar_ts_query_point" => backend.insar_ts_query_point(&exec_arguments),
+        "eostage_insar_ts_query_profile" => backend.insar_ts_query_profile(&exec_arguments),
+        "eostage_insar_ts_workspace_summary" => backend.insar_ts_workspace_summary(&exec_arguments),
+        "eostage_insar_ts_audit_invariants" => backend.insar_ts_audit_invariants(&exec_arguments),
         "eostage_create_download_task" => backend.create_download_task(&exec_arguments),
         _ => Err(format!("unimplemented EOStage MCP tool '{tool_name}'")),
     };
@@ -2134,6 +2223,62 @@ pub fn execute_insar_qc_diagnose(
     Ok(serialized)
 }
 
+/// Co-sourced helper implementing `eostage_insar_ts_query_point`.
+pub fn execute_insar_ts_query_point<B: TimeSeriesBackend>(
+    engine: &TimeSeriesQueryEngine<B>,
+    workspace_root: &Path,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let req: QueryPointRequest = serde_json::from_value(Value::Object(args.clone()))
+        .map_err(|e| format!("invalid insar_ts_query_point arguments: {e}"))?;
+    let resp = engine
+        .query_point(workspace_root, &req)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(&resp).map_err(|e| format!("failed to serialize point response: {e}"))
+}
+
+/// Co-sourced helper implementing `eostage_insar_ts_query_profile`.
+pub fn execute_insar_ts_query_profile<B: TimeSeriesBackend>(
+    engine: &TimeSeriesQueryEngine<B>,
+    workspace_root: &Path,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let req: QueryProfileRequest = serde_json::from_value(Value::Object(args.clone()))
+        .map_err(|e| format!("invalid insar_ts_query_profile arguments: {e}"))?;
+    let resp = engine
+        .query_profile(workspace_root, &req)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(&resp).map_err(|e| format!("failed to serialize profile response: {e}"))
+}
+
+/// Co-sourced helper implementing `eostage_insar_ts_workspace_summary`.
+pub fn execute_insar_ts_workspace_summary<B: TimeSeriesBackend>(
+    engine: &TimeSeriesQueryEngine<B>,
+    workspace_root: &Path,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let req: WorkspaceSummaryRequest = serde_json::from_value(Value::Object(args.clone()))
+        .map_err(|e| format!("invalid insar_ts_workspace_summary arguments: {e}"))?;
+    let resp = engine
+        .workspace_summary(workspace_root, &req)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(&resp).map_err(|e| format!("failed to serialize summary response: {e}"))
+}
+
+/// Co-sourced helper implementing `eostage_insar_ts_audit_invariants`.
+pub fn execute_insar_ts_audit_invariants<B: TimeSeriesBackend>(
+    engine: &TimeSeriesQueryEngine<B>,
+    workspace_root: &Path,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let req: AuditInvariantsRequest = serde_json::from_value(Value::Object(args.clone()))
+        .map_err(|e| format!("invalid insar_ts_audit_invariants arguments: {e}"))?;
+    let resp = engine
+        .audit_invariants(workspace_root, &req)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(&resp).map_err(|e| format!("failed to serialize audit response: {e}"))
+}
+
 struct ResolvedWorkspaceContext {
     workspace_id: String,
     mounts: Vec<MountBinding>,
@@ -2962,6 +3107,34 @@ impl McpHostBackend for TauriMcpHostBackend {
         execute_insar_qc_diagnose(&self.workspace_root, args)
     }
 
+    fn insar_ts_query_point(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        let svc = self.app_service()?;
+        let data_dir = crate::application::resolve_app_data_dir(&svc);
+        let engine = default_insar_ts_engine(data_dir);
+        execute_insar_ts_query_point(&engine, &self.workspace_root, args)
+    }
+
+    fn insar_ts_query_profile(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        let svc = self.app_service()?;
+        let data_dir = crate::application::resolve_app_data_dir(&svc);
+        let engine = default_insar_ts_engine(data_dir);
+        execute_insar_ts_query_profile(&engine, &self.workspace_root, args)
+    }
+
+    fn insar_ts_workspace_summary(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        let svc = self.app_service()?;
+        let data_dir = crate::application::resolve_app_data_dir(&svc);
+        let engine = default_insar_ts_engine(data_dir);
+        execute_insar_ts_workspace_summary(&engine, &self.workspace_root, args)
+    }
+
+    fn insar_ts_audit_invariants(&self, args: &Map<String, Value>) -> Result<Value, String> {
+        let svc = self.app_service()?;
+        let data_dir = crate::application::resolve_app_data_dir(&svc);
+        let engine = default_insar_ts_engine(data_dir);
+        execute_insar_ts_audit_invariants(&engine, &self.workspace_root, args)
+    }
+
     fn estimate_download_bytes(&self, args: &Map<String, Value>) -> Result<Option<u64>, String> {
         let host = self.app.try_state::<AgentHostState>().ok_or_else(|| {
             "application store unavailable for server-side download size verification".to_string()
@@ -3188,9 +3361,9 @@ mod tests {
     }
 
     #[test]
-    fn builtin_specs_expose_exactly_ten_tools_with_expected_tiers() {
+    fn builtin_specs_expose_exactly_fourteen_tools_with_expected_tiers() {
         let specs = builtin_mcp_tool_specs();
-        assert_eq!(specs.len(), 10);
+        assert_eq!(specs.len(), 14);
         let confirm_tools: Vec<&str> = specs
             .iter()
             .filter(|s| s.tier == McpToolTier::Confirm)
@@ -3200,6 +3373,15 @@ mod tests {
             confirm_tools,
             vec!["eostage_code_runner_run", "eostage_create_download_task"]
         );
+        for name in [
+            "eostage_insar_ts_query_point",
+            "eostage_insar_ts_query_profile",
+            "eostage_insar_ts_workspace_summary",
+            "eostage_insar_ts_audit_invariants",
+        ] {
+            let spec = specs.iter().find(|s| s.name == name).expect(name);
+            assert_eq!(spec.tier, McpToolTier::Read);
+        }
     }
 
     #[test]
@@ -3244,7 +3426,7 @@ mod tests {
         );
         assert_eq!(st, 401);
 
-        // 4. Valid tools/list succeeds (200) and returns 10 legacy + 5 catalog-first meta-tools
+        // 4. Valid tools/list succeeds (200) and returns 14 legacy + 5 catalog-first meta-tools
         let (st, resp_body) = send_raw_http(
             port,
             &format!(
@@ -3255,7 +3437,7 @@ mod tests {
         assert_eq!(st, 200);
         let parsed: Value = serde_json::from_str(&resp_body).unwrap();
         let tools = parsed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 19);
         for meta in [
             "eostage_catalog",
             "eostage_schema",
@@ -4355,7 +4537,7 @@ mod tests {
         let items = cat["result"]["structuredContent"]["items"]
             .as_array()
             .unwrap();
-        assert_eq!(items.len(), 10);
+        assert_eq!(items.len(), 14);
         assert!(items[0].get("input_schema").is_none());
 
         let cat_canonical = call(11, "catalog", json!({ "limit": 20 }));
@@ -4367,7 +4549,7 @@ mod tests {
         let canonical_items = cat_canonical["result"]["structuredContent"]["items"]
             .as_array()
             .unwrap();
-        assert_eq!(canonical_items.len(), 10);
+        assert_eq!(canonical_items.len(), 14);
         let ws_item = canonical_items
             .iter()
             .find(|i| i["tool_id"] == "eostage_get_workspace_state")
@@ -4527,5 +4709,413 @@ mod tests {
             expired["result"]["structuredContent"]["recoverable"],
             json!(true)
         );
+    }
+
+    #[test]
+    fn loopback_server_dispatches_four_insar_ts_read_tools_with_invariants() {
+        use crate::insar_ts_engine::{
+            CoherenceStats, CompanionGridEntry, FilesPresent, GridMetadata, RawPointPayload,
+            RawProfilePayload, RawProfileSample, RawWorkspaceSummary, ReferencePixelSummary,
+            SensorMetadata, TemporalMetadata, TsEngineError, ValidatedPointQuery,
+            ValidatedProfileQuery, VelocityStatsMmYr, DEFAULT_C_BAND_WAVELENGTH_M,
+            LOS_SIGN_POSITIVE_TOWARD_SATELLITE,
+        };
+
+        struct TsTestBackend;
+        impl TimeSeriesBackend for TsTestBackend {
+            fn fetch_point(
+                &self,
+                _mintpy_dir: &Path,
+                _req: &ValidatedPointQuery,
+            ) -> Result<RawPointPayload, TsEngineError> {
+                Ok(RawPointPayload {
+                    status: crate::insar_ts_engine::QueryStatus::Ok,
+                    row: Some(10),
+                    col: Some(20),
+                    lat: Some(19.4326),
+                    lon: Some(-99.1332),
+                    los_sign: Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned()),
+                    los_sign_explicit: true,
+                    wavelength_m: Some(DEFAULT_C_BAND_WAVELENGTH_M),
+                    orbit_direction: Some("DESCENDING".to_owned()),
+                    reference_date: Some("20230101".to_owned()),
+                    reference_y: Some(1),
+                    reference_x: Some(1),
+                    reference_lat: Some(19.31),
+                    reference_lon: Some(-99.24),
+                    ref_ts_value_m: Some(0.0),
+                    ref_temporal_coherence: Some(0.92),
+                    ref_dem_height_m: Some(2240.0),
+                    ref_date_found: true,
+                    ref_ts_nonfinite: false,
+                    ref_tcoh_nonfinite: false,
+                    ref_dem_nonfinite: false,
+                    has_mask: true,
+                    compare_reference_applied: false,
+                    velocity_m_yr: Some(-0.025),
+                    velocity_std_m_yr: Some(0.002),
+                    temporal_coherence: Some(0.89),
+                    dem_height_m: Some(2240.0),
+                    dates: vec![
+                        "20230101".to_owned(),
+                        "20230401".to_owned(),
+                        "20230701".to_owned(),
+                        "20231001".to_owned(),
+                        "20240101".to_owned(),
+                    ],
+                    raw_m: vec![0.0, -0.006, -0.012, -0.019, -0.025],
+                    corrected_m: vec![0.0, -0.006, -0.012, -0.019, -0.025],
+                    n_rows: Some(100),
+                    n_cols: Some(120),
+                })
+            }
+
+            fn fetch_profile(
+                &self,
+                _mintpy_dir: &Path,
+                _req: &ValidatedProfileQuery,
+            ) -> Result<RawProfilePayload, TsEngineError> {
+                Ok(RawProfilePayload {
+                    status: crate::insar_ts_engine::QueryStatus::Ok,
+                    los_sign: Some(LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned()),
+                    los_sign_explicit: true,
+                    epoch_date: Some("20240101".to_owned()),
+                    effective_swath_width_m: Some(0.0),
+                    max_segment_gradient_mm_per_px: Some(16.0),
+                    wavelength_m: Some(DEFAULT_C_BAND_WAVELENGTH_M),
+                    orbit_direction: Some("DESCENDING".to_owned()),
+                    dates: vec!["20230101".to_owned(), "20240101".to_owned()],
+                    samples: vec![
+                        RawProfileSample {
+                            index: 0,
+                            lat: 19.40,
+                            lon: -99.10,
+                            row: 10,
+                            col: 10,
+                            valid: true,
+                            velocity_m_yr: Some(-0.01),
+                            velocity_std_m_yr: Some(0.001),
+                            cumulative_disp_m: Some(0.0),
+                            temporal_coherence: Some(0.91),
+                            dem_height_m: Some(2240.0),
+                        },
+                        RawProfileSample {
+                            index: 1,
+                            lat: 19.40,
+                            lon: -99.05,
+                            row: 10,
+                            col: 11,
+                            valid: true,
+                            velocity_m_yr: Some(-0.03),
+                            velocity_std_m_yr: Some(0.002),
+                            cumulative_disp_m: Some(-0.016),
+                            temporal_coherence: Some(0.84),
+                            dem_height_m: Some(2242.0),
+                        },
+                    ],
+                })
+            }
+
+            fn fetch_summary(
+                &self,
+                _mintpy_dir: &Path,
+            ) -> Result<RawWorkspaceSummary, TsEngineError> {
+                Ok(RawWorkspaceSummary {
+                    files_present: FilesPresent {
+                        velocity_h5: true,
+                        timeseries_h5: true,
+                        timeseries_base_h5: true,
+                        temporal_coherence_h5: true,
+                        mask_h5: true,
+                        geometry_h5: true,
+                    },
+                    grid: GridMetadata {
+                        n_rows: 100,
+                        n_cols: 120,
+                        crs_epsg: Some(4326),
+                        crs_utm_zone: None,
+                        x_first: Some(-99.5),
+                        y_first: Some(19.6),
+                        x_step: Some(0.001),
+                        y_step: Some(-0.001),
+                        bounds_wgs84: Some([-99.5, 19.5, -99.38, 19.6]),
+                    },
+                    companion_grids: vec![CompanionGridEntry {
+                        name: "timeseries.h5".to_owned(),
+                        n_rows: 100,
+                        n_cols: 120,
+                        crs_epsg: Some(4326),
+                        crs_utm_zone: None,
+                        x_first: Some(-99.5),
+                        y_first: Some(19.6),
+                        x_step: Some(0.001),
+                        y_step: Some(-0.001),
+                    }],
+                    sensor: SensorMetadata {
+                        platform: Some("Sen".to_owned()),
+                        wavelength_m: Some(DEFAULT_C_BAND_WAVELENGTH_M),
+                        orbit_direction: Some("DESCENDING".to_owned()),
+                        track_number: Some("143".to_owned()),
+                        look_direction: Some("RIGHT".to_owned()),
+                        los_sign: LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned(),
+                        los_sign_explicit: true,
+                    },
+                    temporal: TemporalMetadata {
+                        epoch_count: 2,
+                        start_date: Some("20230101".to_owned()),
+                        end_date: Some("20240101".to_owned()),
+                        span_years: Some(1.0),
+                        reference_date: Some("20230101".to_owned()),
+                        bperp_min_m: Some(-40.0),
+                        bperp_max_m: Some(50.0),
+                    },
+                    dates: vec!["20230101".to_owned(), "20240101".to_owned()],
+                    reference_pixel: ReferencePixelSummary {
+                        row: Some(1),
+                        col: Some(1),
+                        lat: Some(19.59),
+                        lon: Some(-99.49),
+                        temporal_coherence: Some(0.92),
+                        dem_height_m: Some(2240.0),
+                        ref_ts_value_m: Some(0.0),
+                        ref_date_found: true,
+                        valid: true,
+                    },
+                    velocity_stats_mm_yr: VelocityStatsMmYr {
+                        valid_pixels: 9000,
+                        total_pixels: 12000,
+                        valid_ratio: 0.75,
+                        min: Some(-120.0),
+                        p2: Some(-80.0),
+                        p50: Some(-10.0),
+                        p98: Some(5.0),
+                        max: Some(18.0),
+                        std: Some(22.0),
+                        percentile_method: Some("exact".to_owned()),
+                        reservoir_sample_size: Some(9000),
+                    },
+                    temporal_coherence_stats: CoherenceStats {
+                        p10: Some(0.5),
+                        p50: Some(0.8),
+                        p90: Some(0.95),
+                        percentile_method: Some("exact".to_owned()),
+                        reservoir_sample_size: Some(9000),
+                    },
+                })
+            }
+        }
+
+        struct TsMockHostBackend {
+            workspace_root: PathBuf,
+            engine: TimeSeriesQueryEngine<TsTestBackend>,
+            confirm_calls: AtomicUsize,
+        }
+
+        impl McpHostBackend for TsMockHostBackend {
+            fn workspace_root(&self) -> PathBuf {
+                self.workspace_root.clone()
+            }
+            fn get_workspace_state(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn set_working_aoi(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn list_satellite_sources(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn search_satellite_scenes(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn load_map_layer(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn code_runner_write(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn code_runner_run(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn insar_preset_plan(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn insar_qc_diagnose(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn insar_ts_query_point(&self, args: &Map<String, Value>) -> Result<Value, String> {
+                execute_insar_ts_query_point(&self.engine, &self.workspace_root, args)
+            }
+            fn insar_ts_query_profile(&self, args: &Map<String, Value>) -> Result<Value, String> {
+                execute_insar_ts_query_profile(&self.engine, &self.workspace_root, args)
+            }
+            fn insar_ts_workspace_summary(
+                &self,
+                args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                execute_insar_ts_workspace_summary(&self.engine, &self.workspace_root, args)
+            }
+            fn insar_ts_audit_invariants(
+                &self,
+                args: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                execute_insar_ts_audit_invariants(&self.engine, &self.workspace_root, args)
+            }
+            fn create_download_task(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn request_confirmation(&self, _: McpConfirmRequest) -> McpConfirmOutcome {
+                self.confirm_calls.fetch_add(1, Ordering::SeqCst);
+                McpConfirmOutcome::Rejected {
+                    reason: "read-only tools must never request confirmation".to_owned(),
+                }
+            }
+        }
+
+        let ws_path = std::env::temp_dir().join(format!(
+            "eostage_mcp_insar_ts_{}_{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&ws_path);
+        std::fs::create_dir_all(ws_path.join("mintpy")).unwrap();
+        let backend = Arc::new(TsMockHostBackend {
+            workspace_root: ws_path.clone(),
+            engine: TimeSeriesQueryEngine::new(TsTestBackend),
+            confirm_calls: AtomicUsize::new(0),
+        });
+        let token = "ef".repeat(32);
+        let server = McpLoopbackServer::start(
+            "sess-insar-ts-1".to_string(),
+            token.clone(),
+            backend.clone(),
+        )
+        .unwrap();
+        let port = server.port();
+
+        let post = |body_val: Value| -> Value {
+            let body = body_val.to_string();
+            let (st, resp_body) = send_raw_http(
+                port,
+                &format!(
+                    "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert_eq!(st, 200);
+            serde_json::from_str(&resp_body).unwrap()
+        };
+
+        // Verify annotations on all 4 new read-only tools.
+        let listed = post(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 19);
+        for name in [
+            "eostage_insar_ts_query_point",
+            "eostage_insar_ts_query_profile",
+            "eostage_insar_ts_workspace_summary",
+            "eostage_insar_ts_audit_invariants",
+        ] {
+            let t = tools.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(t["annotations"]["readOnlyHint"], json!(true));
+            assert_eq!(t["annotations"]["destructiveHint"], json!(false));
+            assert_eq!(t["annotations"]["eostageTier"], json!("read"));
+            assert_eq!(t["inputSchema"]["additionalProperties"], json!(false));
+        }
+
+        // 0. Reject arbitrary conda_env_path injection on Read-tier MCP tool.
+        let env_inject = post(json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {
+                "name": "eostage_insar_ts_query_point",
+                "arguments": {
+                    "mintpy_rel_dir": "mintpy",
+                    "row": 10, "col": 20,
+                    "conda_env_path": "/bin/sh"
+                }
+            }
+        }));
+        assert_eq!(env_inject["result"]["isError"], json!(true), "{env_inject}");
+
+        // 1. query_point
+        let pt = post(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "eostage_insar_ts_query_point",
+                "arguments": { "mintpy_rel_dir": "mintpy", "row": 10, "col": 20, "fit_model": "linear_seasonal" }
+            }
+        }));
+        assert_eq!(pt["result"]["isError"], json!(false), "{pt}");
+        assert_eq!(pt["result"]["structuredContent"]["status"], json!("ok"));
+        assert_eq!(
+            pt["result"]["structuredContent"]["los_sign"],
+            json!("positive_toward_satellite")
+        );
+
+        // 2. query_point rejects traversal
+        let bad = post(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "eostage_insar_ts_query_point",
+                "arguments": { "mintpy_rel_dir": "../escape", "row": 0, "col": 0 }
+            }
+        }));
+        assert_eq!(bad["result"]["isError"], json!(true), "{bad}");
+
+        // 3. query_profile triggers INV-ALIAS-002
+        let prof = post(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "eostage_insar_ts_query_profile",
+                "arguments": {
+                    "mintpy_rel_dir": "mintpy",
+                    "start_lat": 19.40, "start_lon": -99.10,
+                    "end_lat": 19.40, "end_lon": -99.05,
+                    "n_samples": 2
+                }
+            }
+        }));
+        assert_eq!(prof["result"]["isError"], json!(false), "{prof}");
+        assert_eq!(
+            prof["result"]["structuredContent"]["aliasing_warning_count"],
+            json!(1)
+        );
+
+        // 4. workspace_summary
+        let summ = post(json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "eostage_insar_ts_workspace_summary",
+                "arguments": { "mintpy_rel_dir": "mintpy" }
+            }
+        }));
+        assert_eq!(summ["result"]["isError"], json!(false), "{summ}");
+        assert_eq!(
+            summ["result"]["structuredContent"]["grid"]["n_rows"],
+            json!(100)
+        );
+
+        // 5. audit_invariants
+        let audit = post(json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {
+                "name": "eostage_insar_ts_audit_invariants",
+                "arguments": { "mintpy_rel_dir": "mintpy" }
+            }
+        }));
+        assert_eq!(audit["result"]["isError"], json!(false), "{audit}");
+        assert_eq!(
+            audit["result"]["structuredContent"]["overall_status"],
+            json!("pass")
+        );
+        // INV-ALIAS-002 (no gradient) and INV-EPOCH-005 (no pixel series read) are honestly `info`.
+        assert_eq!(audit["result"]["structuredContent"]["pass_count"], json!(5));
+        assert_eq!(audit["result"]["structuredContent"]["info_count"], json!(2));
+
+        assert_eq!(backend.confirm_calls.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&ws_path);
     }
 }

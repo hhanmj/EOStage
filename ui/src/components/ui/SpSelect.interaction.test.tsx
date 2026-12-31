@@ -125,3 +125,38 @@ test("SpSelect portals fixed-position popover with dynamic minWidth/maxWidth, z-
   const firstOpt = screen.getByRole("option", { name: /COG 云优化/ });
   assert.ok(firstOpt.getAttribute("title")?.includes("COG 云优化 GeoTIFF (.tif)"));
 });
+
+test("SpSelect closes portaled listbox when scrolled outside its clipping ancestor container", () => {
+  render(
+    <div data-testid="scroll-ancestor" style={{ overflowY: "auto", height: "120px" }}>
+      <SpSelect
+        data-testid="clipped-select"
+        value="sar"
+        onChange={() => {}}
+        options={OPTIONS}
+        aria-label="滚动裁剪测试"
+      />
+    </div>
+  );
+
+  const ancestor = screen.getByTestId("scroll-ancestor");
+  const trigger = screen.getByTestId("clipped-select");
+  const origAncestorRect = ancestor.getBoundingClientRect.bind(ancestor);
+  const origTriggerRect = trigger.getBoundingClientRect.bind(trigger);
+
+  ancestor.getBoundingClientRect = () =>
+    ({ ...origAncestorRect(), top: 100, bottom: 220, left: 0, right: 320, width: 320, height: 120, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+  let triggerTop = 120;
+  trigger.getBoundingClientRect = () =>
+    ({ ...origTriggerRect(), top: triggerTop, bottom: triggerTop + 28, left: 10, right: 200, width: 190, height: 28, x: 10, y: triggerTop, toJSON: () => ({}) }) as DOMRect;
+
+  fireEvent.click(trigger);
+  assert.strictEqual(trigger.getAttribute("aria-expanded"), "true");
+  assert.ok(screen.queryByRole("listbox", { name: "滚动裁剪测试" }) !== null);
+
+  // Scroll trigger above the clipping ancestor top edge
+  triggerTop = 50;
+  fireEvent.scroll(ancestor);
+  assert.strictEqual(trigger.getAttribute("aria-expanded"), "false");
+  assert.ok(screen.queryByRole("listbox", { name: "滚动裁剪测试" }) === null);
+});

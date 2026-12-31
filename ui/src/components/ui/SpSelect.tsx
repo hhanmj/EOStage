@@ -98,23 +98,48 @@ export function SpSelect({
   // Reposition/close on ancestor scroll or window resize
   useEffect(() => {
     if (!isOpen || typeof window === "undefined") return;
+    const isTriggerClipped = (triggerEl: HTMLElement): boolean => {
+      const rect = triggerEl.getBoundingClientRect();
+      if (rect.bottom <= 0 || rect.top >= window.innerHeight || rect.right <= 0 || rect.left >= window.innerWidth) {
+        return true;
+      }
+      let ancestor = triggerEl.parentElement;
+      while (ancestor && ancestor !== document.body && ancestor !== document.documentElement) {
+        const style = window.getComputedStyle(ancestor);
+        const clipsY = /(auto|scroll|hidden|clip)/.test(style.overflowY);
+        const clipsX = /(auto|scroll|hidden|clip)/.test(style.overflowX);
+        if (clipsY || clipsX) {
+          const ancestorRect = ancestor.getBoundingClientRect();
+          if (ancestorRect.height > 0 && clipsY && (rect.bottom <= ancestorRect.top || rect.top >= ancestorRect.bottom)) {
+            return true;
+          }
+          if (ancestorRect.width > 0 && clipsX && (rect.right <= ancestorRect.left || rect.left >= ancestorRect.right)) {
+            return true;
+          }
+        }
+        ancestor = ancestor.parentElement;
+      }
+      return false;
+    };
     const handleScroll = (e: Event) => {
       if (listboxRef.current && e.target instanceof Node && listboxRef.current.contains(e.target)) {
         return;
       }
       const triggerEl = triggerRef.current;
-      if (!triggerEl) {
-        setIsOpen(false);
-        return;
-      }
-      const rect = triggerEl.getBoundingClientRect();
-      if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) {
+      if (!triggerEl || isTriggerClipped(triggerEl)) {
         setIsOpen(false);
         return;
       }
       updatePopupPosition();
     };
-    const handleResize = () => updatePopupPosition();
+    const handleResize = () => {
+      const triggerEl = triggerRef.current;
+      if (!triggerEl || isTriggerClipped(triggerEl)) {
+        setIsOpen(false);
+        return;
+      }
+      updatePopupPosition();
+    };
     window.addEventListener("scroll", handleScroll, true);
     window.addEventListener("resize", handleResize);
     return () => {

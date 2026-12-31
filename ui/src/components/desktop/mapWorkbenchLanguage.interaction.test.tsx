@@ -19,7 +19,7 @@ import { projectCatalogRows } from "../../lib/catalogPreview";
 import type { SarProduct } from "../../lib/generated/v3-contracts";
 import { WaybackPanel } from "./WaybackPanel";
 import { AgentComposerEyebrow } from "./agent/AgentComposerEyebrow";
-import { GeeLayerStackHud, formatCleanSwipeLayerTitle } from "./GeeLayerStackAndSwipe";
+import { MapSwipeCompareHud, formatCleanSwipeLayerTitle } from "../map/MapSwipeCompareHud";
 import { extractGeeErrorMessage } from "./GeeCatalogAutocomplete";
 import type { Bbox } from "../../lib/bridge";
 
@@ -975,7 +975,7 @@ test("Japanese Map Workbench, CatalogWorkbenchDock, and DownloadDestinationConfi
   }
 });
 
-test("M1 & M2: GeeLayerStackHud swipe status bar and extractGeeErrorMessage localize cleanly in ja and en", () => {
+test("M1 & M2: MapSwipeCompareHud swipe status bar and extractGeeErrorMessage localize cleanly in ja and en", () => {
   window.localStorage.setItem(LOCALE_STORAGE_KEY, "ja");
   setCurrentLocale("ja");
   try {
@@ -986,8 +986,13 @@ test("M1 & M2: GeeLayerStackHud swipe status bar and extractGeeErrorMessage loca
 
     const swipeJa = render(
       <I18nProvider>
-        <GeeLayerStackHud
-          swipeLeftLayer={{ id: "left-1", title: "PROVIDER::UNKNOWN::ITEM::LEFT", acquisitionDate: "2024-04-01" }}
+        <MapSwipeCompareHud
+          swipeLeftLayer={{
+            id: "left-1",
+            title: "PROVIDER::UNKNOWN::ITEM::LEFT",
+            bbox: [110, 30, 111, 31],
+            acquisitionDate: "2024-04-01",
+          }}
           swipeRightLayer={null}
           onClearSwipe={() => {}}
         />
@@ -995,9 +1000,9 @@ test("M1 & M2: GeeLayerStackHud swipe status bar and extractGeeErrorMessage loca
     );
     const swipeBar = swipeJa.getByTestId("scene-swipe-status-bar");
     const swipeText = swipeBar.textContent || "";
-    assert.ok(swipeText.includes("左 (Before):"));
-    assert.ok(swipeText.includes("右 (After):"));
-    assert.ok(swipeText.includes("比較シーンを選択（再クリックで解除）"));
+    assert.ok(swipeText.includes("左:"));
+    assert.ok(swipeText.includes("右:"));
+    assert.ok(swipeText.includes("右レイヤーを選択"));
     assert.equal(
       swipeJa.getByTestId("scene-swipe-clear").getAttribute("aria-label"),
       "スワイプ比較を終了",

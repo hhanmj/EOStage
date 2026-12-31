@@ -67,10 +67,11 @@ import {
   subscribeGlobalCodeRunnerArtifactUpdated,
 } from "./codeRunner/codeRunnerSessionStore";
 import {
-  getMapLayerRegistrySnapshot,
-  registerLayer,
-  selectWorkspaceBucket,
-} from "@/lib/mapLayers/mapLayerRegistry";
+  unifiedMapLayerStore,
+} from "@/lib/mapLayers/unifiedMapLayerStore";
+import { isEphemeralUnifiedLayer } from "@/lib/mapLayers/unifiedPersistence";
+import { useUnifiedMapLayerWorkspace } from "@/lib/mapLayers/useUnifiedMapLayerStore";
+import type { MapWorkspaceId } from "@/lib/mapLayers/unifiedTypes";
 import type { InlineCodeRunnerScriptOverride } from "./artifacts/ArtifactFilesPanel";
 
 /**
@@ -179,15 +180,9 @@ import {
 } from "@/shell/api/workbenchAgentHandoff";
 import {
   geeArtifactGet,
-  getGeeLayerStoreSnapshot,
   pushGeeArtifactToMap,
-  subscribeGeeLayerStore,
-  truncateWorkspaceGeeLayersFromSeq,
-  updateGeeMapLayer,
   type GeeArtifactRecord,
-  type GeeLayerStoreSnapshot,
 } from "@/lib/geeCloudSuiteClient";
-import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 import {
   hasHydratedSessionArtifact,
   hydrateSessionArtifactsOnLoad,
@@ -3022,16 +3017,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const agentMapWorkspaceId: MapWorkspaceId = activeSessionId
     ? `agent:${activeSessionId}`
     : "agent:draft";
-  const [agentGeeLayerSnap, setAgentGeeLayerSnap] = useState<GeeLayerStoreSnapshot>(() =>
-    getGeeLayerStoreSnapshot(agentMapWorkspaceId)
-  );
-  useEffect(() => {
-    setAgentGeeLayerSnap(getGeeLayerStoreSnapshot(agentMapWorkspaceId));
-    return subscribeGeeLayerStore(() => {
-      setAgentGeeLayerSnap(getGeeLayerStoreSnapshot(agentMapWorkspaceId));
-    });
-  }, [agentMapWorkspaceId]);
-  const hasAgentGeeLayers = agentGeeLayerSnap.layers.length > 0;
+  const agentUnifiedWorkspace = useUnifiedMapLayerWorkspace(agentMapWorkspaceId);
+  const isAnalyticalUserLayer = useCallback((layer: (typeof agentUnifiedWorkspace.layersById)[string] | undefined) => {
+    if (!layer || isEphemeralUnifiedLayer(layer)) return false;
+    return (
+      layer.origin === "local_file" ||
+      layer.origin === "geo_compute" ||
+      layer.origin === "open_science" ||
+      layer.origin === "insar_product" ||
+      layer.origin === "gee_cloud"
+    );
+  }, []);
+  const agentAnalyticalLayerCount = agentUnifiedWorkspace.orderedLayerIds.filter((id) =>
+    isAnalyticalUserLayer(agentUnifiedWorkspace.layersById[id]),
+  ).length;
+  const hasAgentAnalyticalLayers = agentAnalyticalLayerCount > 0;
 
   const fitScenesOrAoiBounds = useCallback(
     (poolScenes: readonly SceneRow[]) => {
@@ -3054,13 +3054,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
         triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
         return;
       }
-      const topGeeBbox = getGeeLayerStoreSnapshot(agentMapWorkspaceId).layers[0]?.bbox;
-      if (topGeeBbox && topGeeBbox.every(Number.isFinite)) {
+      const ws = unifiedMapLayerStore.getWorkspaceSnapshot(agentMapWorkspaceId);
+      const topLayerBbox = ws.orderedLayerIds
+        .map((id) => ws.layersById[id])
+        .filter((layer) => isAnalyticalUserLayer(layer))
+        .map((layer) => layer?.bbox)
+        .find((b) => Array.isArray(b) && b.length === 4 && b.every(Number.isFinite));
+      if (topLayerBbox) {
         triggerFocusBounds({
-          west: topGeeBbox[0],
-          south: topGeeBbox[1],
-          east: topGeeBbox[2],
-          north: topGeeBbox[3],
+          west: topLayerBbox[0],
+          south: topLayerBbox[1],
+          east: topLayerBbox[2],
+          north: topLayerBbox[3],
           crs: "EPSG:4326",
         });
         return;
@@ -3069,7 +3074,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         triggerFocusBounds(workbenchAoi);
       }
     },
-    [agentMapWorkspaceId, triggerFocusBounds, workbenchAoi]
+    [agentMapWorkspaceId, isAnalyticalUserLayer, triggerFocusBounds, workbenchAoi]
   );
 
   const handleSelectDatasetFilter = useCallback(
@@ -3125,36 +3130,28 @@ function saveStoredSessionDraft(key: string, value: string): void {
           triggerFocusBounds(opts.bbox);
           return;
         }
-        const registryBucket = selectWorkspaceBucket(
-          getMapLayerRegistrySnapshot(),
-          agentMapWorkspaceId
-        );
-        let registryBbox: [number, number, number, number] | null = null;
-        for (const layerId of registryBucket.order) {
-          const layer = registryBucket.layersById[layerId];
+        const ws = unifiedMapLayerStore.getWorkspaceSnapshot(agentMapWorkspaceId);
+        let targetBbox: [number, number, number, number] | null = null;
+        for (const layerId of ws.orderedLayerIds) {
+          const layer = ws.layersById[layerId];
           if (
             !layer ||
-            (layer.sourceKind !== "geo_compute" && layer.sourceKind !== "gee_cloud")
+            (layer.origin !== "geo_compute" &&
+              layer.origin !== "gee_cloud" &&
+              layer.origin !== "local_file" &&
+              layer.origin !== "open_science" &&
+              layer.origin !== "insar_product")
           ) {
             continue;
           }
-          const candidate =
-            layer.bbox ??
-            (layer.renderSpec.renderKind === "raster_image" ||
-            layer.renderSpec.renderKind === "raster_tiles"
-              ? layer.renderSpec.bounds
-              : null);
-          if (candidate && candidate.every(Number.isFinite)) {
-            registryBbox = candidate;
+          if (layer.bbox && layer.bbox.length === 4 && layer.bbox.every(Number.isFinite)) {
+            targetBbox = layer.bbox;
             break;
           }
         }
-        if (!registryBbox && registryBucket.zoomCommand?.bbox?.every(Number.isFinite)) {
-          registryBbox = registryBucket.zoomCommand.bbox;
+        if (!targetBbox && ws.viewportCommand?.bbox?.every(Number.isFinite)) {
+          targetBbox = ws.viewportCommand.bbox;
         }
-        const geeSnap = getGeeLayerStoreSnapshot(agentMapWorkspaceId);
-        const targetBbox =
-          registryBbox ?? geeSnap.zoomTarget?.bbox ?? geeSnap.layers[0]?.bbox;
         if (targetBbox && targetBbox.every(Number.isFinite)) {
           triggerFocusBounds({
             west: targetBbox[0],
@@ -4948,8 +4945,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
           return;
         }
         openSplitPanel("map");
-        const [west, south, east, north] = pushed.layer.bbox;
-        triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
+        if (pushed.layer.bbox) {
+          const [west, south, east, north] = pushed.layer.bbox;
+          triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
+        }
       } catch (err) {
         if (!isCurrent()) return;
         setAttachmentError(
@@ -7319,15 +7318,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       if (!isBoundAcpSessionActive()) return;
                       const pushed = pushLocalGisResultToMapLayer(inspected, targetWorkspace);
                       if (pushed.ok) {
-                        const layerPatch: { title?: string; opacity?: number } = {};
                         if (layer.title && layer.title.trim() && layer.title.trim() !== pushed.layer.title) {
-                          layerPatch.title = layer.title.trim();
+                          unifiedMapLayerStore.updateLayerMeta(targetWorkspace, pushed.layer.id, {
+                            title: layer.title.trim(),
+                          });
                         }
                         if (typeof layer.opacity === "number" && Number.isFinite(layer.opacity)) {
-                          layerPatch.opacity = Math.max(0, Math.min(1, layer.opacity));
-                        }
-                        if (Object.keys(layerPatch).length > 0) {
-                          updateGeeMapLayer(pushed.layer.id, layerPatch, targetWorkspace);
+                          unifiedMapLayerStore.setLayerOpacity(
+                            targetWorkspace,
+                            pushed.layer.id,
+                            Math.max(0, Math.min(1, layer.opacity)),
+                          );
                         }
                         if (layer.flyTo && !validBbox && pushed.layer.bbox) {
                           const [west, south, east, north] = pushed.layer.bbox;
@@ -7371,10 +7372,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
       onSyncWorkingAoi,
       onUpdateWorkbenchAoi,
       openSplitPanel,
-      registerLayer,
       t,
       triggerFocusBounds,
-      updateGeeMapLayer,
     ]
   );
 
@@ -8483,7 +8482,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
-      truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq);
+      unifiedMapLayerStore.truncateWorkspaceFromSeq(agentMapWorkspaceId, beforeSeq);
       await handleSendText(trimmed, {
         attachments: fromWireAttachments(originalAttachments),
       });
@@ -8520,7 +8519,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
-      truncateWorkspaceGeeLayersFromSeq(`agent:${activeSessionId}`, beforeSeq);
+      unifiedMapLayerStore.truncateWorkspaceFromSeq(`agent:${activeSessionId}`, beforeSeq);
       await onAgentSessionTruncated?.({
         sessionId: activeSessionId,
         beforeSeq,
@@ -8566,7 +8565,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchScenes([]);
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
-      truncateWorkspaceGeeLayersFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
+      unifiedMapLayerStore.truncateWorkspaceFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
       await onAgentSessionTruncated?.({
         sessionId: turnToken.sessionId!,
         beforeSeq,
@@ -8626,7 +8625,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
-        truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq);
+        unifiedMapLayerStore.truncateWorkspaceFromSeq(agentMapWorkspaceId, beforeSeq);
       }
       await onAgentSessionTruncated?.({
         sessionId: activeSessionId || "demo-session",
@@ -8676,7 +8675,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
-        truncateWorkspaceGeeLayersFromSeq(`agent:${activeSessionId}`, beforeSeq);
+        unifiedMapLayerStore.truncateWorkspaceFromSeq(`agent:${activeSessionId}`, beforeSeq);
       }
       await onAgentSessionTruncated?.({
         sessionId: activeSessionId,
@@ -8723,7 +8722,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setHydratedBatchScenes([]);
         setHydratedBatchTotalCount(null);
         setLocalBatchFilter("all");
-        truncateWorkspaceGeeLayersFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
+        unifiedMapLayerStore.truncateWorkspaceFromSeq(`agent:${turnToken.sessionId!}`, beforeSeq);
       }
       if (res?.aoi_restored) {
         void onSyncWorkingAoi?.();
@@ -9523,9 +9522,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   chrome="panel"
                   resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator || dockMode === "full"}
                   disableSceneHoverCard
-                  hasExternalTopRightToolbar={effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers || hasMapPreviewAvailable}
+                  hasExternalTopRightToolbar={effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentAnalyticalLayers || hasMapPreviewAvailable}
                   topOverlayOffsetClass="top-3"
-                  stackPopoverTopClass={effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers || hasMapPreviewAvailable ? "top-24" : "top-14"}
+                  stackPopoverTopClass={effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentAnalyticalLayers || hasMapPreviewAvailable ? "top-24" : "top-14"}
                   fitScope="aoi-and-results"
                   lockViewportOnSceneChange={true}
                   popupTitleMode="display_name"
@@ -9613,27 +9612,27 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 />
 
                 {/* Split-map top-right action strip (keeps bottom-left clean with legend + coordinates only) */}
-                {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers || hasMapPreviewAvailable) && (
+                {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentAnalyticalLayers || hasMapPreviewAvailable) && (
                   <div
                     data-testid="agent-map-top-toolbar"
                     className="pointer-events-none absolute top-12 right-3 z-[635] flex max-w-[calc(100%-4.5rem)] flex-wrap items-center justify-end gap-1.5"
                   >
-                    {effectiveScenes.length === 0 && (Boolean(workbenchAoi) || hasAgentGeeLayers) && (
+                    {effectiveScenes.length === 0 && (Boolean(workbenchAoi) || hasAgentAnalyticalLayers) && (
                       <span
                         data-testid="agent-map-provenance-badge"
                         className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text inline-flex items-center gap-1.5 shadow-overlay backdrop-blur-md select-none"
                       >
                         <Layers className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" aria-hidden="true" />
                         <span>
-                          {hasAgentGeeLayers
+                          {hasAgentAnalyticalLayers
                             ? t("agent.workbench.mapProvenanceLayers", {
-                                count: agentGeeLayerSnap.layers.length,
+                                count: agentAnalyticalLayerCount,
                               })
                             : t("agent.workbench.mapProvenanceStudyArea")}
                         </span>
                       </span>
                     )}
-                    {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
+                    {(effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentAnalyticalLayers) && (
                       <button
                         type="button"
                         data-testid="btn-agent-fit-bounds"
@@ -9651,7 +9650,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         <span>{t("agent.multiBatch.fitMapExtent")}</span>
                       </button>
                     )}
-                    {onOpenInMapWorkbench && (effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentGeeLayers) && (
+                    {onOpenInMapWorkbench && (effectiveScenes.length > 0 || Boolean(workbenchAoi) || hasAgentAnalyticalLayers) && (
                       <button
                         type="button"
                         data-testid="btn-sync-agent-to-workbench"

@@ -91,7 +91,7 @@ import {
 } from "@/lib/dataSourceCatalogTranslations";
 import { OpenScienceDiscoveryPanel } from "./OpenScienceDiscoveryPanel";
 import { DatasetComparisonDrawer } from "./DatasetComparisonDrawer";
-import type { MapWorkspaceId } from "@/lib/mapLayers/types";
+import type { MapWorkspaceId } from "@/lib/mapLayers/unifiedTypes";
 
 function mapCredentialStatusToAccountStates(status: CredentialStatus): Record<string, string> {
   const mapLoginPair = (raw: string | undefined): string => {

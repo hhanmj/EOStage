@@ -812,6 +812,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     pointDatesUnchanged: "Same",
     pointDatesEmpty: "No local capture metadata available at AOI center",
     pointDatesPartialNotice: "Timed out — showing partial results ({inspected}/{total})",
+    pointDatesPartialFailedNotice: "Some releases failed to query ({inspected}/{total} succeeded, {failed} failed)",
+    pointDatesFailedNotice: "Upstream Wayback metadata service failed or is unreachable",
     pointDatesCancelledNotice: "Capture date lookup cancelled",
   },
   timeline: {

@@ -8057,14 +8057,28 @@ pub async fn application_wayback_inspect_point_dates(
     let app = window.app_handle().clone();
     let state = app.state::<ApplicationServiceState>();
     let app_data_dir = crate::application::resolve_app_data_dir(&state);
+    // Register the cancellation token before spawning blocking work so an immediate
+    // cancel command arriving before worker scheduling still hits this request.
+    let trimmed_id = request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (cancel_flag, token_guard) = match trimmed_id {
+        Some(id) => {
+            let (flag, guard) = crate::geodata_tools::wayback::register_point_inspect_token(id);
+            (Some(flag), Some(guard))
+        }
+        None => (None, None),
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        crate::geodata_tools::wayback::inspect_point_dates_bounded(
+        let _guard = token_guard;
+        crate::geodata_tools::wayback::inspect_point_dates_bounded_with_token(
             &app_data_dir,
             lon,
             lat,
             zoom,
             &release_ids,
-            request_id.as_deref(),
+            cancel_flag,
         )
         .map_err(|err| {
             ShellError::application_service_with_context("V3_WAYBACK_INSPECT_FAILED", err)

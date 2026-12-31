@@ -6,14 +6,15 @@ import {
   type ExecutableScriptArtifact,
 } from "../../../shell/api/codeRunnerTypes.ts";
 import { inspectLocalGisFile } from "../../../lib/localGisDrop.ts";
-import { registerLayer } from "../../../lib/mapLayers/mapLayerRegistry.ts";
+import { unifiedMapLayerStore } from "../../../lib/mapLayers/unifiedMapLayerStore.ts";
 import type {
   BboxTuple,
-  MapLayerInput,
-  MapLayerProvenance,
-  MapLayerRenderSpec,
+  LayerOrigin,
+  LayerProvenance,
+  LayerRenderPayload,
   MapWorkspaceId,
-} from "../../../lib/mapLayers/types.ts";
+  UnifiedMapLayerInput,
+} from "../../../lib/mapLayers/unifiedTypes.ts";
 
 export interface CodeRunnerMapUpsertResult {
   count: number;
@@ -160,38 +161,42 @@ function isGenuineSpatialOutputFile(file: { rel_path?: string; kind?: string }):
 }
 
 function buildSourceLayerInput(
-  sourceKind: "geo_compute" | "gee_cloud",
+  origin: "geo_compute" | "gee_cloud",
   id: string,
   title: string,
-  renderSpec: MapLayerRenderSpec,
+  payload: LayerRenderPayload,
   bbox: BboxTuple | null,
-  provenance: Partial<MapLayerProvenance>,
+  provenance: Partial<LayerProvenance>,
   rec: Record<string, unknown>,
   defaultOp: string,
-): MapLayerInput {
-  const base = {
-    id,
-    title,
-    renderKind: renderSpec.renderKind,
-    renderSpec,
-    bbox,
-    stats: asRecord(rec.stats),
-    provenance,
-  };
-  if (sourceKind === "gee_cloud") {
-    return {
-      ...base,
-      sourceKind: "gee_cloud",
-      datasetId: typeof rec.dataset_id === "string" ? rec.dataset_id : "gee_script",
-      operation: typeof rec.operation === "string" ? rec.operation : defaultOp,
-      unit: typeof rec.unit === "string" ? rec.unit : "",
-    };
-  }
+): UnifiedMapLayerInput {
   return {
-    ...base,
-    sourceKind: "geo_compute",
-    operation: typeof rec.operation === "string" ? rec.operation : defaultOp,
-    outputPath: typeof rec.output_path === "string" ? rec.output_path : null,
+    id,
+    origin,
+    renderKind: payload.renderKind,
+    title,
+    subtitle: typeof rec.operation === "string" ? rec.operation : defaultOp,
+    ...(bbox ? { bbox } : {}),
+    pinned: false,
+    removable: true,
+    reorderable: true,
+    style: {
+      visible: true,
+      opacity: payload.renderKind === "geojson_vector" ? 0.95 : 0.9,
+      blendMode: "normal",
+    },
+    provenance: {
+      ...provenance,
+      operation: typeof rec.operation === "string" ? rec.operation : defaultOp,
+      ...(origin === "gee_cloud"
+        ? { datasetId: typeof rec.dataset_id === "string" ? rec.dataset_id : "gee_script" }
+        : {}),
+    },
+    payload,
+    metadata: {
+      stats: asRecord(rec.stats),
+      unit: typeof rec.unit === "string" ? rec.unit : "",
+    },
   };
 }
 
@@ -200,43 +205,43 @@ function resolveLayerInput(
   event: CodeRunnerArtifactUpdatedEvent,
   rec: Record<string, unknown>,
   index: number,
-): MapLayerInput | null {
-  const sourceKind = event.source_kind === "gee_cloud" ? "gee_cloud" : "geo_compute";
+): UnifiedMapLayerInput | null {
+  const origin: "geo_compute" | "gee_cloud" =
+    event.source_kind === "gee_cloud" ? "gee_cloud" : "geo_compute";
   const layerKey =
     (typeof rec.layer_key === "string" && rec.layer_key.trim()) ||
     (typeof rec.id === "string" && rec.id.trim()) ||
     (typeof rec.kind === "string" && rec.kind.trim() ? `${rec.kind.trim()}_${index}` : `layer_${index}`);
-  const id = buildCodeRunnerLayerId(sourceKind, artifact.script_id, layerKey);
+  const id = buildCodeRunnerLayerId(origin, artifact.script_id, layerKey);
   const title = (typeof rec.title === "string" && rec.title.trim()) || artifact.title || artifact.script_rel_path;
   const bbox = extractBbox(rec.bbox ?? rec.bounds, artifact);
-  const provenance: Partial<MapLayerProvenance> = {
-    agentSessionId: artifact.session_id ?? null,
+  const provenance: Partial<LayerProvenance> = {
+    agentSessionId: artifact.session_id ?? undefined,
     agentRunId: event.run_id,
-    toolName: "code_runner_execute",
+    mcpToolName: "code_runner_execute",
     artifactId: event.lineage_entry_id ?? artifact.script_id,
-    localPath: typeof rec.output_path === "string" ? rec.output_path : artifact.script_rel_path,
+    filePath: typeof rec.output_path === "string" ? rec.output_path : artifact.script_rel_path,
     operation: typeof rec.operation === "string" ? rec.operation : "script_run",
-    createdAt: Date.now(),
   };
 
   if (typeof rec.tile_url_template === "string" && rec.tile_url_template.trim()) {
     return buildSourceLayerInput(
-      sourceKind, id, title,
+      origin, id, title,
       {
-        renderKind: "raster_tiles",
+        renderKind: "xyz_tile",
         tileUrlTemplate: rec.tile_url_template.trim(),
-        previewDataUrl: typeof rec.preview_data_url === "string" ? rec.preview_data_url : null,
-        bounds: bbox,
+        previewDataUrl: typeof rec.preview_data_url === "string" ? rec.preview_data_url : undefined,
+        ...(bbox ? { bounds: bbox } : {}),
       },
-      bbox, provenance, rec, sourceKind === "gee_cloud" ? "gee_script_run" : "python_script_run",
+      bbox, provenance, rec, origin === "gee_cloud" ? "gee_script_run" : "python_script_run",
     );
   }
   const geojson = rec.geojson ?? rec.data;
   if (isNonEmptyGeoJson(geojson)) {
     return buildSourceLayerInput(
-      sourceKind, id, title,
-      { renderKind: "vector_geojson", data: geojson },
-      bbox, provenance, rec, sourceKind === "gee_cloud" ? "gee_script_vector" : "python_script_vector",
+      origin, id, title,
+      { renderKind: "geojson_vector", data: geojson },
+      bbox, provenance, rec, origin === "gee_cloud" ? "gee_script_vector" : "python_script_vector",
     );
   }
   const imageUrl =
@@ -244,19 +249,17 @@ function resolveLayerInput(
     (typeof rec.preview_data_url === "string" && rec.preview_data_url.trim()) || "";
   if (imageUrl && bbox) {
     return buildSourceLayerInput(
-      sourceKind, id, title,
-      { renderKind: "raster_image", imageUrl, bounds: bbox },
-      bbox, provenance, rec, sourceKind === "gee_cloud" ? "gee_script_raster" : "python_script_raster",
+      origin, id, title,
+      { renderKind: "cog_image", imageUrl, bounds: bbox },
+      bbox, provenance, rec, origin === "gee_cloud" ? "gee_script_raster" : "python_script_raster",
     );
   }
   return null;
 }
 
 /**
- * Upserts renderable Code Runner spatial outputs into MapLayerRegistry with real
- * sourceKind and preserved style. For local geo_compute files, inspects each
- * genuine spatial file (.tif/.tiff/.geojson) via inspectLocalGisFile to obtain
- * real FeatureCollection geometry or rendered preview data_url + WGS84 bounds.
+ * Upserts renderable Code Runner spatial outputs into `unifiedMapLayerStore`
+ * with their true `LayerOrigin` (`geo_compute` or `gee_cloud`) and preserved style.
  */
 export async function upsertCodeRunnerArtifactsToMapLayerRegistry(
   workspaceId: MapWorkspaceId,
@@ -264,7 +267,8 @@ export async function upsertCodeRunnerArtifactsToMapLayerRegistry(
   event: CodeRunnerArtifactUpdatedEvent,
   options?: UpsertCodeRunnerArtifactsOptions,
 ): Promise<CodeRunnerMapUpsertResult> {
-  const sourceKind = event.source_kind === "gee_cloud" ? "gee_cloud" : "geo_compute";
+  const sourceOrigin: LayerOrigin =
+    event.source_kind === "gee_cloud" ? "gee_cloud" : "geo_compute";
   const records = Array.isArray(event.layer_records) ? event.layer_records : [];
   const layerIds: string[] = [];
   let unionBounds: BboxTuple | null = null;
@@ -273,7 +277,7 @@ export async function upsertCodeRunnerArtifactsToMapLayerRegistry(
     const rec = asRecord(records[i]);
     const input = rec ? resolveLayerInput(artifact, event, rec, i) : null;
     if (!input) continue;
-    registerLayer(workspaceId, input, {
+    unifiedMapLayerStore.upsertLayer(workspaceId, input, {
       autoZoom: options?.autoZoom ?? false,
       placeOnTop: true,
       preserveExistingStyle: true,
@@ -282,7 +286,7 @@ export async function upsertCodeRunnerArtifactsToMapLayerRegistry(
     unionBounds = mergeBbox(unionBounds, input.bbox ?? null);
   }
 
-  if (layerIds.length === 0 && sourceKind === "geo_compute" && Array.isArray(event.files)) {
+  if (layerIds.length === 0 && sourceOrigin === "geo_compute" && Array.isArray(event.files)) {
     const spatialFiles = event.files.filter(isGenuineSpatialOutputFile);
     const inspectFile = options?.inspectLocalFile ?? inspectLocalGisFile;
 
@@ -306,33 +310,35 @@ export async function upsertCodeRunnerArtifactsToMapLayerRegistry(
           ? inspected.file_name || spatialFile.rel_path.split(/[\\/]/).pop() || spatialFile.rel_path
           : artifact.title || inspected.file_name || spatialFile.rel_path;
 
-      const provenance: Partial<MapLayerProvenance> = {
-        agentSessionId: artifact.session_id ?? null,
+      const provenance: Partial<LayerProvenance> = {
+        agentSessionId: artifact.session_id ?? undefined,
         agentRunId: event.run_id,
-        toolName: "code_runner_execute",
+        mcpToolName: "code_runner_execute",
         artifactId: event.lineage_entry_id ?? artifact.script_id,
-        localPath: absPath,
+        filePath: absPath,
         operation: inspected.kind === "vector" ? "python_script_vector" : "python_script_raster",
-        createdAt: Date.now(),
       };
 
       if (inspected.kind === "vector") {
         if (!isNonEmptyGeoJson(inspected.vector_geojson)) continue;
-        registerLayer(
+        unifiedMapLayerStore.upsertLayer(
           workspaceId,
           {
             id,
-            sourceKind: "geo_compute",
+            origin: "geo_compute",
+            renderKind: "geojson_vector",
             title: baseTitle,
-            renderKind: "vector_geojson",
-            renderSpec: {
-              renderKind: "vector_geojson",
+            subtitle: "python_script_vector",
+            ...(bbox ? { bbox } : {}),
+            pinned: false,
+            removable: true,
+            reorderable: true,
+            style: { visible: true, opacity: 0.95, blendMode: "normal" },
+            provenance,
+            payload: {
+              renderKind: "geojson_vector",
               data: inspected.vector_geojson as Record<string, unknown>,
             },
-            bbox,
-            operation: "python_script_vector",
-            outputPath: absPath,
-            provenance,
           },
           { autoZoom: options?.autoZoom ?? false, placeOnTop: true, preserveExistingStyle: true },
         );
@@ -347,22 +353,25 @@ export async function upsertCodeRunnerArtifactsToMapLayerRegistry(
         ) {
           continue;
         }
-        registerLayer(
+        unifiedMapLayerStore.upsertLayer(
           workspaceId,
           {
             id,
-            sourceKind: "geo_compute",
+            origin: "geo_compute",
+            renderKind: "cog_image",
             title: baseTitle,
-            renderKind: "raster_image",
-            renderSpec: {
-              renderKind: "raster_image",
+            subtitle: "python_script_raster",
+            bbox: inspected.wgs84_bbox,
+            pinned: false,
+            removable: true,
+            reorderable: true,
+            style: { visible: true, opacity: 0.9, blendMode: "normal" },
+            provenance,
+            payload: {
+              renderKind: "cog_image",
               imageUrl: inspected.preview_data_url.trim(),
               bounds: inspected.wgs84_bbox,
             },
-            bbox: inspected.wgs84_bbox,
-            operation: "python_script_raster",
-            outputPath: absPath,
-            provenance,
           },
           { autoZoom: options?.autoZoom ?? false, placeOnTop: true, preserveExistingStyle: true },
         );

@@ -159,14 +159,21 @@ fn readiness_exposes_cached_presence_and_upstream_status_without_reprobing() {
         .credential_presence
         .clone()
         .expect("credential presence is exposed on readiness");
-    assert_eq!(presence.len(), 5);
+    assert_eq!(presence.len(), 6);
     let providers: Vec<&str> = presence
         .iter()
         .map(|report| report.provider_id.as_str())
         .collect();
     assert_eq!(
         providers,
-        vec!["asf_earthdata", "cdse", "usgs_m2m", "bhoonidhi", "gacos"]
+        vec![
+            "asf_earthdata",
+            "cdse",
+            "usgs_m2m",
+            "bhoonidhi",
+            "gacos",
+            "clms_egms"
+        ]
     );
     for _ in 0..3 {
         let repeated = service.core_restore(false).expect("repeated core restore");

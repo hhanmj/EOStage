@@ -184,7 +184,7 @@ function renderHealingAndEecuStrip(
   );
 }
 import { formatBytes } from "@/shell/api/agentStreamLogic";
-import type { MapWorkspaceId } from "@/lib/mapLayerStore";
+import type { MapWorkspaceId } from "@/lib/mapLayers/unifiedTypes";
 
 export interface GeeOpenInCodeRunnerPayload {
   scriptId?: string | null;

@@ -644,3 +644,70 @@ test("WaybackPanel displays honest partial notice when point-dates lookup times 
   const notice = view.getByTestId("wayback-point-dates-notice").textContent || "";
   assert.ok(notice.includes("1/2"), `expected partial ratio 1/2 in notice, got: ${notice}`);
 });
+
+test("WaybackPanel surfaces explicit error notice on IPC/upstream failure instead of empty metadata", async () => {
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application: {
+      openGeodataQuery: async (req: { dataset?: string }) => {
+        if (req.dataset === "esri_wayback_versions") {
+          return {
+            ok: true,
+            count: 2,
+            cache_source: "test",
+            fetched_at_epoch_secs: 1700000000,
+            versions: [
+              {
+                release_num: "12718",
+                release_date: "2026-12-17",
+                label: "Wayback 2026-12-17",
+                item_url: "",
+                metadata_layer_url: "",
+                layer_identifier: "",
+                tile_url_template: "",
+              },
+              {
+                release_num: "10001",
+                release_date: "2025-11-18",
+                label: "Wayback 2025-11-18",
+                item_url: "",
+                metadata_layer_url: "",
+                layer_identifier: "",
+                tile_url_template: "",
+              },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+      waybackInspectPointDatesDetailed: async () => {
+        throw new Error("HTTP 503 Service Unavailable");
+      },
+    },
+  } as unknown as DesktopShellBridge);
+
+  const view = render(
+    <WaybackPanel
+      workingAoi={{ west: 114.2, south: 30.4, east: 114.4, north: 30.6 }}
+      selectedZooms={[12]}
+      activeVersionId="12718"
+      selectedPeriods={[{ releaseNum: "12718", dateLabel: "2026-12-17" }]}
+      probedMaxZoom={19}
+      onChangeActiveVersionId={() => {}}
+      onChangeSelectedPeriods={() => {}}
+      onChangeProbedMaxZoom={() => {}}
+    />,
+  );
+
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("wayback-inspect-point-dates") !== null);
+  });
+  fireEvent.click(view.getByTestId("wayback-inspect-point-dates"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("wayback-point-dates-notice") !== null);
+  });
+  assert.ok(
+    view.queryByTestId("wayback-point-dates-empty") === null,
+    "upstream failure must NOT render the empty/no-metadata state",
+  );
+});

@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   DEFAULT_LEGACY_STORAGE_KEYS,
   inferFileFormatFromPath,
@@ -791,6 +792,361 @@ describe("unifiedPersistence.ts — Dehydrate, Hydrate, Debounce & Legacy Storag
     assert.equal(
       winner.payload.renderKind === "xyz_tile" ? winner.payload.tileUrlTemplate : "",
       "/tiles/rich/{z}/{x}/{y}.png",
+    );
+  });
+
+  it("P0-1: guards unhydrated production store against clobbering localStorage until hydrateFromStorage runs", () => {
+    const storage = createMemoryStorage();
+    const writer = createUnifiedMapLayerStore({ storage, debounceMs: 0, autoHydrate: false });
+    writer.upsertLayer("manual", {
+      id: "persisted-geotiff",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "Saved DEM",
+      provenance: { filePath: "/data/dem.tif" },
+      payload: { renderKind: "cog_image", bounds: [10, 20, 11, 21] },
+    });
+    const rawBefore = storage.getItem(UNIFIED_MAP_LAYERS_STORAGE_KEY);
+    assert.ok(rawBefore && rawBefore.includes("persisted-geotiff"));
+
+    const guarded = createUnifiedMapLayerStore({
+      storage,
+      debounceMs: 0,
+      autoHydrate: false,
+      deferPersistenceUntilHydrated: true,
+    });
+    // Pre-hydration write (e.g. mount-time derived layer upsert) must NOT clobber storage.
+    guarded.upsertLayer("manual", {
+      id: "pre-hydrate-layer",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "Transient",
+      payload: { renderKind: "cog_image", bounds: [0, 0, 1, 1] },
+    });
+    assert.equal(guarded.flushPersistence(), false);
+    assert.equal(storage.getItem(UNIFIED_MAP_LAYERS_STORAGE_KEY), rawBefore);
+
+    // Once hydrated, persisted layer loads and subsequent writes persist cleanly.
+    assert.equal(guarded.hydrateFromStorage(), true);
+    assert.ok(guarded.getWorkspaceSnapshot("manual").layersById["persisted-geotiff"]);
+    assert.equal(guarded.getWorkspaceSnapshot("manual").layersById["pre-hydrate-layer"], undefined);
+
+    guarded.upsertLayer("manual", {
+      id: "post-hydrate-layer",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "After Hydrate",
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "https://example.com/{z}/{x}/{y}.png" },
+    });
+    const rawAfter = storage.getItem(UNIFIED_MAP_LAYERS_STORAGE_KEY) ?? "";
+    assert.ok(rawAfter.includes("persisted-geotiff"));
+    assert.ok(rawAfter.includes("post-hydrate-layer"));
+  });
+
+  it("P0-1: migrateLegacyStorage merges and deduplicates ALL legacy storage buckets without dropping later keys", () => {
+    const storage = createMemoryStorage();
+    storage.setItem(
+      "eostage.mapLayers.v1",
+      JSON.stringify({
+        workspaces: {
+          manual: {
+            layers: [
+              { id: "shared-id", title: "From Primary Bucket", kind: "local_raster", origin: "local_file", localPath: "/a.tif", bbox: [10, 20, 11, 21] },
+              { id: "only-in-v1", title: "Primary Only", kind: "local_raster", origin: "local_file", localPath: "/b.tif" },
+            ],
+          },
+        },
+      }),
+    );
+    storage.setItem(
+      "eostage.geeMapLayers.v1",
+      JSON.stringify({
+        workspaces: {
+          manual: {
+            layers: [
+              { id: "gee:shared-id", title: "From Secondary Bucket", kind: "gee_raster", origin: "gee_cloud", tileUrlTemplate: "https://earthengine.googleapis.com/v1/x/{z}/{x}/{y}" },
+              { id: "gee:only-in-gee", title: "GEE Only", kind: "gee_raster", origin: "gee_cloud", tileUrlTemplate: "https://earthengine.googleapis.com/v1/y/{z}/{x}/{y}" },
+            ],
+          },
+          "agent:sess-2": {
+            layers: [
+              { id: "gee:agent-layer", title: "Agent GEE", kind: "gee_raster", origin: "gee_cloud", tileUrlTemplate: "https://earthengine.googleapis.com/v1/z/{z}/{x}/{y}" },
+            ],
+          },
+        },
+      }),
+    );
+
+    const migrated = migrateLegacyStorage(storage);
+    assert.ok(migrated);
+    const manual = migrated.workspaces["manual"];
+    assert.ok(manual);
+    assert.equal(manual.layersById["shared-id"]?.title, "From Primary Bucket");
+    assert.ok(manual.layersById["only-in-v1"]);
+    assert.ok(manual.layersById["only-in-gee"]);
+    assert.equal(manual.layersById["only-in-gee"]?.origin, "gee_cloud");
+    assert.ok(migrated.workspaces["agent:sess-2"]?.layersById["agent-layer"]);
+  });
+
+  it("P0-1: migrates GEE Code Runner records with script filePath and genuine EE tile URL as gee_cloud", () => {
+    const geeHost = ["earthengine", "googleapis", "com"].join(".");
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "code-runner:ee-ndvi-1",
+        operation: "python_script_gee_ndvi",
+        provenance: { filePath: "/workspace/scripts/ndvi.py" },
+        tileUrlTemplate: `https://${geeHost}/v1/projects/demo/maps/abc/tiles/{z}/{x}/{y}`,
+      } as never),
+      "gee_cloud",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "ee-tile-with-script",
+        localPath: "/workspace/scripts/run.py",
+        tileUrlTemplate: `https://${geeHost}/v1/projects/demo/maps/xyz/tiles/{z}/{x}/{y}`,
+      }),
+      "gee_cloud",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "code-runner:local-dem-1",
+        operation: "python_script_slope",
+        localPath: "/workspace/outputs/slope.tif",
+      }),
+      "geo_compute",
+    );
+  });
+
+  it("P1-B: dehydrateStoreSnapshot and hydrateWorkspaceFromPersisted exclude ephemeral, derived, transient, and system layers", () => {
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("manual", {
+      id: "user-layer",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "User GeoTIFF",
+      provenance: { filePath: "/data/user.tif" },
+      payload: { renderKind: "cog_image", bounds: [0, 0, 1, 1] },
+    });
+    store.upsertLayer("manual", {
+      id: "derived-aoi",
+      origin: "aoi_boundary",
+      renderKind: "aoi_outline",
+      title: "AOI",
+      metadata: { derivedByWorkbenchMap: true, ephemeral: true },
+      payload: { renderKind: "aoi_outline", geojson: null, bbox: [0, 0, 1, 1] },
+    });
+    store.upsertLayer("manual", {
+      id: "transient:admin-boundary-preview",
+      origin: "aoi_boundary",
+      renderKind: "geojson_vector",
+      title: "Admin Preview",
+      payload: { renderKind: "geojson_vector", data: null },
+    });
+    store.upsertLayer("manual", {
+      id: "system:terrain",
+      origin: "xyz_basemap",
+      renderKind: "terrain_dem",
+      title: "Terrain",
+      payload: { renderKind: "terrain_dem", demUrlTemplate: "" },
+    });
+
+    const dehydrated = dehydrateStoreSnapshot(store.getSnapshot());
+    const ids = dehydrated.workspaces["manual"]?.orderedLayerIds ?? [];
+    assert.deepEqual(ids, ["user-layer"]);
+  });
+
+  it("R2b P0-1: both main.tsx and tauriMain.tsx hydrate unifiedMapLayerStore before React render", () => {
+    for (const relPath of ["../../../main.tsx", "../../../tauriMain.tsx"]) {
+      const src = readFileSync(new URL(relPath, import.meta.url), "utf8");
+      const hydrateIdx = src.indexOf("unifiedMapLayerStore.hydrateFromStorage()");
+      const renderIdx = src.indexOf("ReactDOM.createRoot(");
+      assert.ok(hydrateIdx >= 0, `${relPath} must call unifiedMapLayerStore.hydrateFromStorage()`);
+      assert.ok(renderIdx >= 0, `${relPath} must call ReactDOM.createRoot(`);
+      assert.ok(
+        hydrateIdx < renderIdx,
+        `${relPath} must hydrate unifiedMapLayerStore strictly before first render`,
+      );
+    }
+  });
+
+  it("R2b P1-1: cross-bucket migration uses richness/pinned merge and classifies GEE Code Runner vs local borrow-shell accurately", () => {
+    // (a) Cross-bucket duplicate: bucket 1 is empty/unpinned stub, bucket 2 has tile URL + pinned: true
+    const storage = createMemoryStorage();
+    storage.setItem(
+      "eostage.mapLayers.v1",
+      JSON.stringify({
+        workspaces: {
+          manual: {
+            layers: [
+              { id: "ndvi-dup", title: "Empty Stub", kind: "gee_raster", origin: "gee", pinned: false },
+            ],
+          },
+        },
+      }),
+    );
+    storage.setItem(
+      "eostage.geeMapLayers.v1",
+      JSON.stringify({
+        workspaces: {
+          manual: {
+            layers: [
+              {
+                id: "gee:ndvi-dup",
+                title: "Rich Pinned NDVI",
+                kind: "gee_raster",
+                origin: "gee_cloud",
+                pinned: true,
+                tileUrlTemplate: "https://earthengine.googleapis.com/v1/p/m/tiles/{z}/{x}/{y}",
+                bbox: [110, 30, 111, 31],
+              },
+            ],
+          },
+        },
+      }),
+    );
+    const migrated = migrateLegacyStorage(storage);
+    const winner = migrated?.workspaces["manual"]?.layersById["ndvi-dup"];
+    assert.ok(winner);
+    assert.equal(winner.title, "Rich Pinned NDVI");
+    assert.equal(winner.pinned, true);
+    assert.equal(winner.origin, "gee_cloud");
+    assert.equal(
+      winner.payload.renderKind === "xyz_tile" ? winner.payload.tileUrlTemplate : "",
+      "https://earthengine.googleapis.com/v1/p/m/tiles/{z}/{x}/{y}",
+    );
+
+    // (b) GEE Code Runner record without EE tile URL -> gee_cloud
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "code-runner:gee-script-1",
+        origin: "gee",
+        operation: "python_script_gee_ndvi",
+        provenance: { filePath: "/scripts/ndvi.py" },
+      } as never),
+      "gee_cloud",
+    );
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "code-runner:gee-meta-1",
+        metadata: { runner: "gee" },
+        localPath: "/scripts/export.py",
+      }),
+      "gee_cloud",
+    );
+
+    // (c) Sparse legacy local borrow-shell with localPath and weak gee tag only -> local_file
+    assert.equal(
+      inferUnifiedLayerOrigin({
+        id: "legacy-dem-1",
+        kind: "gee_raster",
+        origin: "gee",
+        provenance: { localPath: "/data/foo.tif" },
+      } as never),
+      "local_file",
+    );
+  });
+
+  it("R2b P1-2: strips unflagged legacy reserved ephemeral IDs during hydrate and migrateLegacyStorage", () => {
+    const reserved = [
+      "aoi:active",
+      "workbench:scene-footprints",
+      "geodata:active",
+      "local:pmtiles",
+      "xyz:tile-coverage-extent",
+      "multisource-overlay:batch-1",
+      "agent:extra-1",
+      "preview:scene-123",
+      "transient:insar-markers",
+      "system:terrain",
+    ];
+
+    const v2Payload = {
+      schemaVersion: 2,
+      savedAt: Date.now(),
+      workspaces: {
+        manual: {
+          orderedLayerIds: [...reserved, "real-user-layer"],
+          layers: [
+            ...reserved.map((id) => ({
+              id,
+              origin: "local_file",
+              renderKind: "cog_image",
+              groupId: "rasters",
+              zSlot: "eostage-anchor-raster-top",
+              title: id,
+              pinned: false,
+              removable: true,
+              reorderable: true,
+              swipeEligible: false,
+              style: { visible: true, opacity: 1, blendMode: "normal" },
+              provenance: {},
+              payload: { renderKind: "cog_image", bounds: [0, 0, 1, 1] },
+              createdAt: 1,
+              updatedAt: 1,
+            })),
+            {
+              id: "real-user-layer",
+              origin: "local_file",
+              renderKind: "cog_image",
+              groupId: "rasters",
+              zSlot: "eostage-anchor-raster-top",
+              title: "Real DEM",
+              pinned: true,
+              removable: true,
+              reorderable: true,
+              swipeEligible: true,
+              style: { visible: true, opacity: 1, blendMode: "normal" },
+              provenance: { filePath: "/data/real.tif" },
+              payload: { renderKind: "cog_image", bounds: [0, 0, 1, 1] },
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+        },
+      },
+    };
+    const hydrated = hydrateStoreFromPersisted(v2Payload);
+    assert.deepEqual(hydrated?.workspaces["manual"]?.orderedLayerIds, ["real-user-layer"]);
+
+    const storage = createMemoryStorage();
+    storage.setItem(
+      "eostage.mapLayers.v1",
+      JSON.stringify({
+        workspaces: {
+          manual: {
+            layers: [
+              ...reserved.map((id) => ({ id, title: id, kind: "local_raster", origin: "local_file" })),
+              { id: "real-v1-layer", title: "Real V1", kind: "local_raster", origin: "local_file", localPath: "/data/v1.tif" },
+            ],
+          },
+        },
+      }),
+    );
+    const migrated = migrateLegacyStorage(storage);
+    assert.deepEqual(migrated?.workspaces["manual"]?.orderedLayerIds, ["real-v1-layer"]);
+
+    // Verify unflagged legacy preview:scene-123 is also stripped in copyWorkspaceTo & migrateWorkspace
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("agent:draft", {
+      id: "preview:scene-123",
+      origin: "search_footprint",
+      renderKind: "cog_image",
+      title: "Legacy Quicklook Preview",
+      payload: { renderKind: "cog_image", imageUrl: "https://example.test/ql.png", bounds: [0, 0, 1, 1] },
+    });
+    store.upsertLayer("agent:draft", {
+      id: "durable-user-layer",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "Durable NDVI",
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "https://example.test/{z}/{x}/{y}.png" },
+    });
+    assert.equal(store.copyWorkspaceTo("agent:draft", "manual"), 1);
+    assert.deepEqual(store.getWorkspaceSnapshot("manual").orderedLayerIds, ["durable-user-layer"]);
+    assert.equal(store.migrateWorkspace("agent:draft", "agent:sess-preview-test"), true);
+    assert.deepEqual(
+      store.getWorkspaceSnapshot("agent:sess-preview-test").orderedLayerIds,
+      ["durable-user-layer"],
     );
   });
 });

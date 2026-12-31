@@ -44,6 +44,7 @@ import { unwrapDatelineGeometry } from "./globeLayers.ts";
 import type { MapLibreProjectionType } from "./globeProtocol.ts";
 import {
   ANCHOR_AOI_TOP,
+  ANCHOR_CATALOG_FOOTPRINTS,
   ANCHOR_ORDER_BOTTOM_UP,
   ANCHOR_SWIPE_CLIP,
   ensureMapLayerAnchors,
@@ -256,6 +257,95 @@ function resolveOverlappingHillshade(
   return null;
 }
 
+function extractMetaDashArray(layer: UnifiedMapLayer): number[] | undefined {
+  const raw = layer.metadata?.dashArray;
+  if (!Array.isArray(raw) || raw.length < 2) return undefined;
+  const nums = raw.filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  return nums.length >= 2 ? nums : undefined;
+}
+
+interface MetaPointStyle {
+  kind?: string;
+  color: string;
+  radius: number;
+  strokeColor?: string;
+  strokeWidth?: number;
+}
+
+interface MetaLabelStyle {
+  field: string;
+  color: string;
+  haloColor?: string;
+  kinds?: readonly string[];
+  size?: number;
+  offset?: readonly [number, number];
+}
+
+function extractMetaPointStyles(layer: UnifiedMapLayer): MetaPointStyle[] | null {
+  const raw = layer.metadata?.pointStyles;
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const valid: MetaPointStyle[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.color !== "string" || typeof rec.radius !== "number" || !Number.isFinite(rec.radius)) {
+      continue;
+    }
+    valid.push({
+      ...(typeof rec.kind === "string" && rec.kind ? { kind: rec.kind } : {}),
+      color: rec.color,
+      radius: rec.radius,
+      ...(typeof rec.strokeColor === "string" ? { strokeColor: rec.strokeColor } : {}),
+      ...(typeof rec.strokeWidth === "number" && Number.isFinite(rec.strokeWidth)
+        ? { strokeWidth: rec.strokeWidth }
+        : {}),
+    });
+  }
+  return valid.length > 0 ? valid : null;
+}
+
+function extractMetaLabelStyle(layer: UnifiedMapLayer): MetaLabelStyle | null {
+  const raw = layer.metadata?.labelStyle;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.field !== "string" || !rec.field || typeof rec.color !== "string") return null;
+  const kinds = Array.isArray(rec.kinds)
+    ? rec.kinds.filter((k): k is string => typeof k === "string" && k.length > 0)
+    : undefined;
+  const offset =
+    Array.isArray(rec.offset) &&
+    rec.offset.length === 2 &&
+    typeof rec.offset[0] === "number" &&
+    typeof rec.offset[1] === "number"
+      ? ([rec.offset[0], rec.offset[1]] as const)
+      : undefined;
+  return {
+    field: rec.field,
+    color: rec.color,
+    ...(typeof rec.haloColor === "string" ? { haloColor: rec.haloColor } : {}),
+    ...(kinds && kinds.length > 0 ? { kinds } : {}),
+    ...(typeof rec.size === "number" && Number.isFinite(rec.size) ? { size: rec.size } : {}),
+    ...(offset ? { offset } : {}),
+  };
+}
+
+function buildKindMatchExpression<T>(
+  styles: readonly MetaPointStyle[] | null,
+  pick: (style: MetaPointStyle) => T,
+  fallback: T,
+): unknown {
+  if (!styles || styles.length === 0) return fallback;
+  const defaultEntry = styles.find((s) => !s.kind);
+  const defaultValue = defaultEntry ? pick(defaultEntry) : fallback;
+  const pairs: unknown[] = [];
+  for (const s of styles) {
+    if (!s.kind) continue;
+    pairs.push(s.kind, pick(s));
+  }
+  if (pairs.length === 0) return defaultValue;
+  return ["match", ["get", "kind"], ...pairs, defaultValue];
+}
+
 function buildFootprintLinePaint(
   strokeColor: string,
   strokeWidth: number,
@@ -264,31 +354,43 @@ function buildFootprintLinePaint(
   lineColor: unknown;
   lineWidth: unknown;
   lineOpacity: unknown;
+  dashedLineOpacity: unknown;
+  dashedLineWidth: unknown;
+  hoverHaloOpacity: unknown;
 } {
   const isHoveredExpr = ["boolean", ["feature-state", "hover"], false];
   const isSelectedExpr = ["boolean", ["feature-state", "selected"], false];
   return {
-    lineColor: [
-      "case",
-      isSelectedExpr,
-      DEFAULT_FOOTPRINT_SELECTED_COLOR,
-      isHoveredExpr,
-      DEFAULT_FOOTPRINT_HOVER_COLOR,
-      strokeColor,
-    ],
+    lineColor: ["coalesce", ["get", "color"], strokeColor],
     lineWidth: [
       "case",
-      isSelectedExpr,
-      Math.max(3.6, strokeWidth * 2),
-      isHoveredExpr,
-      Math.max(3.0, strokeWidth * 1.6),
+      ["any", isSelectedExpr, isHoveredExpr],
+      Math.max(3.2, strokeWidth * 1.6),
       strokeWidth,
     ],
     lineOpacity: [
       "case",
       ["any", isSelectedExpr, isHoveredExpr],
-      Math.min(1, Math.max(0.95, opacity)),
-      opacity,
+      clampOpacity(0.95 * opacity),
+      clampOpacity(opacity),
+    ],
+    dashedLineWidth: [
+      "case",
+      ["any", isHoveredExpr, isSelectedExpr],
+      2.4,
+      1.6,
+    ],
+    dashedLineOpacity: [
+      "case",
+      ["any", isHoveredExpr, isSelectedExpr],
+      clampOpacity(0.72 * opacity),
+      clampOpacity(0.48 * opacity),
+    ],
+    hoverHaloOpacity: [
+      "case",
+      ["all", isHoveredExpr, ["!", isSelectedExpr]],
+      clampOpacity(0.9 * opacity),
+      0,
     ],
   };
 }
@@ -383,35 +485,102 @@ export function isUnifiedMapLayerId(mapLayerId: string): boolean {
  * optionally ensures additional AOI/edit handle layers stay ordered above them
  * beneath the same anchor ceiling.
  */
+const footprintLayerIdsByMap = new WeakMap<object, Set<string>>();
+
+const LEGACY_FOOTPRINT_ORDER_IDS: readonly string[] = [
+  "globe-hovered-halo",
+  "globe-scene-fill",
+  "globe-scene-fill-outline",
+  "globe-scene-fill-outline-dashed",
+  "globe-selected-fill",
+  "globe-selected-halo",
+  "globe-selected-fill-outline",
+  "globe-selected-fill-outline-dashed",
+];
+
+/**
+ * Ensures hollow AOI boundary layers keep `fill-opacity: 0` strictly BELOW
+ * catalog search footprints + hovered/selected halos (`eostage-anchor-catalog-footprints`),
+ * while placing active AOI edit handles above everything beneath `eostage-anchor-aoi-top`.
+ */
 export function ensureUnifiedAoiOnTop(
   map: Pick<UnifiedMapLibreTarget, "getLayer" | "moveLayer" | "setPaintProperty" | "getStyle">,
   options?: {
     aoiLayerIds?: readonly string[];
+    footprintLayerIds?: readonly string[];
     editHandleLayerIds?: readonly string[];
   },
 ): void {
-  const beforeId = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
+  const aoiEditBeforeId = map.getLayer(ANCHOR_AOI_TOP) ? ANCHOR_AOI_TOP : undefined;
+  const catalogBeforeId = map.getLayer(ANCHOR_CATALOG_FOOTPRINTS)
+    ? ANCHOR_CATALOG_FOOTPRINTS
+    : aoiEditBeforeId;
   const collectedAoiIds: string[] = [];
+  const styleLayers = typeof map.getStyle === "function" ? map.getStyle()?.layers : undefined;
 
   if (options?.aoiLayerIds && options.aoiLayerIds.length > 0) {
     collectedAoiIds.push(...options.aoiLayerIds);
-  } else {
-    const styleLayers = typeof map.getStyle === "function" ? map.getStyle()?.layers : undefined;
-    if (Array.isArray(styleLayers)) {
-      for (const lyr of styleLayers) {
-        if (
-          lyr?.id &&
-          lyr.id.startsWith(UNIFIED_LAYER_PREFIX) &&
-          (lyr.id.endsWith("-aoi-fill") ||
-            lyr.id.endsWith("-aoi-casing") ||
-            lyr.id.endsWith("-aoi-outline"))
-        ) {
-          collectedAoiIds.push(lyr.id);
-        }
+  } else if (Array.isArray(styleLayers)) {
+    for (const lyr of styleLayers) {
+      if (
+        lyr?.id &&
+        lyr.id.startsWith(UNIFIED_LAYER_PREFIX) &&
+        (lyr.id.endsWith("-aoi-fill") ||
+          lyr.id.endsWith("-aoi-casing") ||
+          lyr.id.endsWith("-aoi-outline"))
+      ) {
+        collectedAoiIds.push(lyr.id);
       }
     }
   }
 
+  const aoiSet = new Set(collectedAoiIds);
+  const trackedFootprints = footprintLayerIdsByMap.get(map as object);
+  const footprintSet = new Set<string>(LEGACY_FOOTPRINT_ORDER_IDS);
+  if (options?.footprintLayerIds) {
+    for (const id of options.footprintLayerIds) footprintSet.add(id);
+  }
+  if (trackedFootprints) {
+    for (const id of trackedFootprints) footprintSet.add(id);
+  }
+  if (Array.isArray(styleLayers)) {
+    for (const lyr of styleLayers) {
+      if (
+        lyr?.id &&
+        lyr.id.startsWith(UNIFIED_LAYER_PREFIX) &&
+        (lyr.id.endsWith("-hover-halo") || lyr.id.endsWith("-line-dashed"))
+      ) {
+        footprintSet.add(lyr.id);
+      }
+    }
+  }
+
+  const isVisibleFootprintLayer = (id: string): boolean => {
+    if (aoiSet.has(id)) return false;
+    if (id.startsWith(UNIFIED_LAYER_PREFIX) && id.endsWith("-fill")) return false;
+    if (id === "globe-scene-fill") return false;
+    return footprintSet.has(id);
+  };
+
+  let firstFootprintLayerId: string | undefined;
+  if (Array.isArray(styleLayers)) {
+    for (const lyr of styleLayers) {
+      if (!lyr?.id || !isVisibleFootprintLayer(lyr.id)) continue;
+      if (map.getLayer(lyr.id)) {
+        firstFootprintLayerId = lyr.id;
+        break;
+      }
+    }
+  } else {
+    for (const candidate of footprintSet) {
+      if (isVisibleFootprintLayer(candidate) && map.getLayer(candidate)) {
+        firstFootprintLayerId = candidate;
+        break;
+      }
+    }
+  }
+
+  const passiveAoiBeforeId = firstFootprintLayerId ?? catalogBeforeId;
   for (const id of collectedAoiIds) {
     if (!map.getLayer(id)) continue;
     if (id.endsWith("-aoi-fill")) {
@@ -422,7 +591,7 @@ export function ensureUnifiedAoiOnTop(
       }
     }
     try {
-      map.moveLayer(id, beforeId);
+      map.moveLayer(id, passiveAoiBeforeId);
     } catch {
       // Ignore ordering errors during style teardown.
     }
@@ -432,7 +601,7 @@ export function ensureUnifiedAoiOnTop(
     for (const id of options.editHandleLayerIds) {
       if (!map.getLayer(id)) continue;
       try {
-        map.moveLayer(id, beforeId);
+        map.moveLayer(id, aoiEditBeforeId);
       } catch {
         // Ignore ordering errors during style teardown.
       }
@@ -560,15 +729,17 @@ function withFeatureIndex(feature: Record<string, unknown>, idx: number): Record
 
 function normalizeVectorGeoJson(
   raw: unknown,
-  options?: { projection?: MapLibreProjectionType; isAoi?: boolean },
+  options?: { projection?: MapLibreProjectionType; isAoi?: boolean; preserveWorldCopy?: boolean },
 ): Record<string, unknown> {
   if (!raw || typeof raw !== "object") {
     return { type: "FeatureCollection", features: [] };
   }
   const transform = (geom: Geometry): Geometry =>
-    options?.isAoi && options?.projection
-      ? prepareAoiGeometryForProjection(geom, options.projection)
-      : unwrapDatelineGeometry(geom);
+    options?.preserveWorldCopy
+      ? geom
+      : options?.isAoi && options?.projection
+        ? prepareAoiGeometryForProjection(geom, options.projection)
+        : unwrapDatelineGeometry(geom);
 
   const obj = raw as Record<string, unknown>;
   if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
@@ -610,13 +781,14 @@ function buildAoiGeoJson(
   payload: AoiOutlinePayload,
   fallbackBbox: BboxTuple | undefined,
   projection: MapLibreProjectionType,
+  preserveWorldCopy = false,
 ): Record<string, unknown> {
   if (payload.geojson && typeof payload.geojson === "object") {
-    return normalizeVectorGeoJson(payload.geojson, { projection, isAoi: true });
+    return normalizeVectorGeoJson(payload.geojson, { projection, isAoi: true, preserveWorldCopy });
   }
   const bbox = payload.bbox ?? fallbackBbox;
   if (bbox && bbox.length === 4 && bbox.every(Number.isFinite)) {
-    return normalizeVectorGeoJson(bboxToPolygonGeometry(bbox), { projection, isAoi: true });
+    return normalizeVectorGeoJson(bboxToPolygonGeometry(bbox), { projection, isAoi: true, preserveWorldCopy });
   }
   return { type: "FeatureCollection", features: [] };
 }
@@ -646,8 +818,19 @@ function computeSourceSignature(layer: UnifiedMapLayer, projection: MapLibreProj
         return `mdow-tiles:${payload.tileUrlTemplate}|${Array.isArray(payload.bounds) ? payload.bounds.join(",") : ""}`;
       }
       return `mdow-img:${payload.imageUrl ?? ""}|${(clampImageCoordinates(payload.coordinates) ?? bboxToImageCoordinates(payload.bounds) ?? []).flat().join(",")}`;
-    case "geojson_vector":
-      return `geojson:${layer.origin}`;
+    case "geojson_vector": {
+      const hasCasing =
+        typeof layer.metadata?.casingColor === "string" &&
+        layer.metadata.casingColor.length > 0 &&
+        typeof layer.metadata?.casingWidth === "number" &&
+        layer.metadata.casingWidth > 0;
+      const casingOpacity =
+        typeof layer.metadata?.casingOpacity === "number" ? layer.metadata.casingOpacity : 1;
+      const hasDash = Array.isArray(layer.metadata?.dashArray) && layer.metadata.dashArray.length >= 2;
+      const labelStyle = extractMetaLabelStyle(layer);
+      const pointStyles = extractMetaPointStyles(layer);
+      return `geojson:${layer.origin}|c:${hasCasing ? "1" : "0"}|co:${casingOpacity}|d:${hasDash ? "1" : "0"}|l:${labelStyle ? labelStyle.field : "0"}|p:${pointStyles ? pointStyles.length : "0"}`;
+    }
     case "pmtiles_vector":
       return `pmtiles:${payload.pmtilesUrl}|${payload.sourceLayer ?? ""}|${payload.minZoom ?? 0}|${payload.maxZoom ?? 22}|${Array.isArray(payload.bounds) ? payload.bounds.join(",") : ""}`;
     case "deck_overlay":
@@ -733,6 +916,7 @@ export class UnifiedMapLibreRenderer {
   private imageLoader: ((url: string) => Promise<unknown>) | null;
   private multiplyCompositor: UnifiedMultiplyImageCompositor | null;
   private onRasterStyleChange: ((meta: UnifiedRasterStyleMeta) => void) | null;
+  private onImageOverlayError: ((layerId: string) => void) | null;
   private rasterStyleMetas = new Map<string, UnifiedRasterStyleMeta>();
   private activeWorkspaceId: string | null = null;
   private lastProjection: MapLibreProjectionType = "mercator";
@@ -748,6 +932,7 @@ export class UnifiedMapLibreRenderer {
     loadImage?: ((url: string) => Promise<unknown>) | null;
     compositeMultiplyImage?: UnifiedMultiplyImageCompositor | null;
     onRasterStyleChange?: ((meta: UnifiedRasterStyleMeta) => void) | null;
+  onImageOverlayError?: ((layerId: string) => void) | null;
     initialProjection?: MapLibreProjectionType;
   }) {
     this.deckBridge = new DeckOverlayBridge(options?.deckSink ?? null);
@@ -755,6 +940,7 @@ export class UnifiedMapLibreRenderer {
     this.imageLoader = options?.loadImage ?? null;
     this.multiplyCompositor = options?.compositeMultiplyImage ?? null;
     this.onRasterStyleChange = options?.onRasterStyleChange ?? null;
+    this.onImageOverlayError = options?.onImageOverlayError ?? null;
     this.lastProjection = options?.initialProjection ?? "mercator";
   }
 
@@ -779,6 +965,10 @@ export class UnifiedMapLibreRenderer {
 
   setOnRasterStyleChange(handler: ((meta: UnifiedRasterStyleMeta) => void) | null): void {
     this.onRasterStyleChange = handler;
+  }
+
+  setOnImageOverlayError(handler: ((layerId: string) => void) | null): void {
+    this.onImageOverlayError = handler;
   }
 
   getDeckBridge(): DeckOverlayBridge {
@@ -981,6 +1171,7 @@ export class UnifiedMapLibreRenderer {
 
     // 2. Mount or update each planned native MapLibre layer with per-layer fault isolation.
     const aoiLayerIds: string[] = [];
+    const footprintLayerIds: string[] = [];
     for (const item of nativePlan) {
       const { layer, beforeAnchorId } = item;
       try {
@@ -1019,8 +1210,10 @@ export class UnifiedMapLibreRenderer {
           );
           if (mounted) {
             this.owned.set(layer.id, mounted);
-            if (layer.renderKind === "aoi_outline") {
+            if (layer.origin === "aoi_boundary" || layer.renderKind === "aoi_outline") {
               aoiLayerIds.push(...mounted.mapLayerIds);
+            } else if (layer.origin === "search_footprint" && layer.renderKind === "geojson_vector") {
+              footprintLayerIds.push(...mounted.mapLayerIds);
             }
           }
         } else {
@@ -1034,13 +1227,21 @@ export class UnifiedMapLibreRenderer {
             projectionChanged,
             hideAoiLayers,
           );
-          if (layer.renderKind === "aoi_outline") {
+          if (layer.origin === "aoi_boundary" || layer.renderKind === "aoi_outline") {
             aoiLayerIds.push(...existing.mapLayerIds);
+          } else if (layer.origin === "search_footprint" && layer.renderKind === "geojson_vector") {
+            footprintLayerIds.push(...existing.mapLayerIds);
           }
         }
       } catch {
         this.cleanupPartialMount(map, layer.id);
       }
+    }
+
+    if (footprintLayerIds.length > 0) {
+      footprintLayerIdsByMap.set(map as object, new Set(footprintLayerIds));
+    } else {
+      footprintLayerIdsByMap.delete(map as object);
     }
 
     // 3. Apply or release 3D terrain DEM strictly on globe projection.
@@ -1049,9 +1250,9 @@ export class UnifiedMapLibreRenderer {
     // 4. Enforce exact deterministic bottom-to-top stacking across all 9 anchors.
     this.syncStackOrder(map, nativePlan, forceFullSync || projectionChanged);
 
-    // 5. Guarantee hollow AOI invariant on top of all managed layers.
+    // 5. Guarantee hollow AOI sits strictly below search footprints & hover/selected halos.
     if (aoiLayerIds.length > 0) {
-      ensureUnifiedAoiOnTop(map, { aoiLayerIds });
+      ensureUnifiedAoiOnTop(map, { aoiLayerIds, footprintLayerIds });
     }
 
     // 6. Sync swipe sink and hide unclipped native raster layers while scissor sink is active.
@@ -1102,8 +1303,12 @@ export class UnifiedMapLibreRenderer {
     const candidateLayers = [
       baseLayerId,
       `${baseLayerId}-fill`,
+      `${baseLayerId}-casing`,
+      `${baseLayerId}-hover-halo`,
       `${baseLayerId}-line`,
+      `${baseLayerId}-line-dashed`,
       `${baseLayerId}-point`,
+      `${baseLayerId}-label`,
       `${baseLayerId}-aoi-fill`,
       `${baseLayerId}-aoi-casing`,
       `${baseLayerId}-aoi-outline`,
@@ -1366,7 +1571,7 @@ export class UnifiedMapLibreRenderer {
       const outlineId = `${baseLayerId}-aoi-outline`;
       const strokeColor = layer.style.strokeColor ?? AOI_BOUNDARY_SSOT.outlineColor;
       const strokeWidth = layer.style.strokeWidth ?? AOI_BOUNDARY_SSOT.outlineWidth;
-      const geojson = buildAoiGeoJson(payload, layer.bbox, projection);
+      const geojson = buildAoiGeoJson(payload, layer.bbox, projection, layer.metadata?.preserveWorldCopy === true);
       const aoiVisibility: "visible" | "none" = hideAoiLayers ? "none" : "visible";
 
       if (!map.getSource(sourceId)) {
@@ -1500,7 +1705,15 @@ export class UnifiedMapLibreRenderer {
       minzoom: payload.minZoom ?? 0,
       maxzoom: payload.maxZoom ?? 22,
     };
-    if (payload.bounds) sourceDef.bounds = payload.bounds;
+    if (Array.isArray(payload.bounds) && payload.bounds.length === 4) {
+      const [w, s, e, n] = payload.bounds;
+      sourceDef.bounds = [
+        w,
+        Math.max(-85.051129, Math.min(85.051129, s)),
+        e,
+        Math.max(-85.051129, Math.min(85.051129, n)),
+      ];
+    }
     if (payload.attribution) sourceDef.attribution = payload.attribution;
     if (!map.getSource(sourceId)) {
       map.addSource(sourceId, sourceDef);
@@ -1550,7 +1763,10 @@ export class UnifiedMapLibreRenderer {
   ): OwnedUnifiedEntry {
     const isFootprint = layer.origin === "search_footprint";
     const fillId = `${baseLayerId}-fill`;
+    const casingId = `${baseLayerId}-casing`;
+    const hoverHaloId = `${baseLayerId}-hover-halo`;
     const lineId = `${baseLayerId}-line`;
+    const lineDashedId = `${baseLayerId}-line-dashed`;
     const pointId = `${baseLayerId}-point`;
     const fillColor = layer.style.fillColor ?? DEFAULT_VECTOR_FILL_COLOR;
     const strokeColor =
@@ -1562,11 +1778,18 @@ export class UnifiedMapLibreRenderer {
     const rawFillOpacity = layer.style.fillOpacity ?? (isFootprint ? 0 : DEFAULT_VECTOR_FILL_OPACITY);
     const fillOpacity = clampOpacity(rawFillOpacity * opacity);
     const pointRadius = layer.style.pointRadius ?? DEFAULT_VECTOR_POINT_RADIUS;
+    const dashArray = extractMetaDashArray(layer);
+    const casingColor =
+      typeof layer.metadata?.casingColor === "string" ? layer.metadata.casingColor : null;
+    const casingWidth =
+      typeof layer.metadata?.casingWidth === "number" ? layer.metadata.casingWidth : null;
+    const casingOpacity =
+      typeof layer.metadata?.casingOpacity === "number" ? layer.metadata.casingOpacity : 1;
 
     if (!map.getSource(sourceId)) {
       const srcSpec: Record<string, unknown> = {
         type: "geojson",
-        data: normalizeVectorGeoJson(payload.data),
+        data: normalizeVectorGeoJson(payload.data, { preserveWorldCopy: layer.metadata?.preserveWorldCopy === true }),
       };
       if (isFootprint) {
         srcSpec.promoteId = "sceneId";
@@ -1589,25 +1812,106 @@ export class UnifiedMapLibreRenderer {
         beforeId,
       );
     }
+    const mountedLayerIds: string[] = [fillId];
+    if (casingColor && casingWidth !== null && casingWidth > 0) {
+      if (!map.getLayer(casingId)) {
+        map.addLayer(
+          {
+            id: casingId,
+            type: "line",
+            source: sourceId,
+            layout: { visibility: "visible", "line-join": "round", "line-cap": "round" },
+            paint: {
+              "line-color": casingColor,
+              "line-width": casingWidth,
+              "line-opacity": clampOpacity(casingOpacity * opacity),
+            },
+          },
+          beforeId,
+        );
+      }
+      mountedLayerIds.push(casingId);
+    }
     const footprintLinePaint = isFootprint
       ? buildFootprintLinePaint(strokeColor, strokeWidth, opacity)
       : null;
-    if (!map.getLayer(lineId)) {
-      map.addLayer(
-        {
-          id: lineId,
-          type: "line",
-          source: sourceId,
-          layout: { visibility: "visible" },
-          paint: {
-            "line-color": footprintLinePaint ? footprintLinePaint.lineColor : strokeColor,
-            "line-width": footprintLinePaint ? footprintLinePaint.lineWidth : strokeWidth,
-            "line-opacity": footprintLinePaint ? footprintLinePaint.lineOpacity : opacity,
+    if (isFootprint && footprintLinePaint) {
+      if (!map.getLayer(hoverHaloId)) {
+        map.addLayer(
+          {
+            id: hoverHaloId,
+            type: "line",
+            source: sourceId,
+            layout: { visibility: "visible", "line-join": "round", "line-cap": "round" },
+            paint: {
+              "line-color": DEFAULT_FOOTPRINT_HOVER_COLOR,
+              "line-width": 7,
+              "line-opacity": footprintLinePaint.hoverHaloOpacity,
+            },
           },
-        },
-        beforeId,
-      );
+          beforeId,
+        );
+      }
+      mountedLayerIds.push(hoverHaloId);
     }
+    if (!map.getLayer(lineId)) {
+      const linePaint: Record<string, unknown> = {
+        "line-color": footprintLinePaint ? footprintLinePaint.lineColor : strokeColor,
+        "line-width": footprintLinePaint ? footprintLinePaint.lineWidth : strokeWidth,
+        "line-opacity": footprintLinePaint ? footprintLinePaint.lineOpacity : opacity,
+      };
+      if (dashArray) {
+        linePaint["line-dasharray"] = dashArray;
+      }
+      const lineSpec: Record<string, unknown> = {
+        id: lineId,
+        type: "line",
+        source: sourceId,
+        layout: { visibility: "visible" },
+        paint: linePaint,
+      };
+      if (isFootprint && !dashArray) {
+        lineSpec.filter = ["!", ["boolean", ["get", "isContinentalPass"], false]];
+      }
+      map.addLayer(lineSpec, beforeId);
+    }
+    mountedLayerIds.push(lineId);
+    if (isFootprint && footprintLinePaint && !dashArray) {
+      if (!map.getLayer(lineDashedId)) {
+        map.addLayer(
+          {
+            id: lineDashedId,
+            type: "line",
+            source: sourceId,
+            filter: ["boolean", ["get", "isContinentalPass"], false],
+            layout: { visibility: "visible" },
+            paint: {
+              "line-color": footprintLinePaint.lineColor,
+              "line-width": footprintLinePaint.dashedLineWidth,
+              "line-opacity": footprintLinePaint.dashedLineOpacity,
+              "line-dasharray": [5, 4],
+            },
+          },
+          beforeId,
+        );
+      }
+      mountedLayerIds.push(lineDashedId);
+    }
+    const pointStyles = extractMetaPointStyles(layer);
+    const labelStyle = extractMetaLabelStyle(layer);
+    const pointColorExpr = buildKindMatchExpression(pointStyles, (s) => s.color, fillColor);
+    const pointRadiusExpr = buildKindMatchExpression(pointStyles, (s) => s.radius, pointRadius);
+    const pointStrokeColorExpr = buildKindMatchExpression(
+      pointStyles,
+      (s) => s.strokeColor ?? strokeColor,
+      strokeColor,
+    );
+    const pointStrokeWidthExpr = buildKindMatchExpression(
+      pointStyles,
+      (s) => s.strokeWidth ?? 1.5,
+      1.5,
+    );
+    const labelId = `${baseLayerId}-label`;
     if (!map.getLayer(pointId)) {
       map.addLayer(
         {
@@ -1617,10 +1921,10 @@ export class UnifiedMapLibreRenderer {
           filter: ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]],
           layout: { visibility: "visible" },
           paint: {
-            "circle-radius": pointRadius,
-            "circle-color": fillColor,
-            "circle-stroke-color": strokeColor,
-            "circle-stroke-width": 1.5,
+            "circle-radius": pointRadiusExpr,
+            "circle-color": pointColorExpr,
+            "circle-stroke-color": pointStrokeColorExpr,
+            "circle-stroke-width": pointStrokeWidthExpr,
             "circle-opacity": opacity,
             "circle-stroke-opacity": opacity,
           },
@@ -1628,19 +1932,58 @@ export class UnifiedMapLibreRenderer {
         beforeId,
       );
     }
+    mountedLayerIds.push(pointId);
+    if (labelStyle) {
+      const labelFilter =
+        labelStyle.kinds && labelStyle.kinds.length > 0
+          ? [
+              "all",
+              ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]],
+              ["in", ["get", "kind"], ["literal", [...labelStyle.kinds]]],
+            ]
+          : ["in", ["geometry-type"], ["literal", ["Point", "MultiPoint"]]];
+      if (!map.getLayer(labelId)) {
+        map.addLayer(
+          {
+            id: labelId,
+            type: "symbol",
+            source: sourceId,
+            filter: labelFilter,
+            layout: {
+              visibility: "visible",
+              "text-field": ["to-string", ["get", labelStyle.field]],
+              "text-size": labelStyle.size ?? 11,
+              "text-offset": [...(labelStyle.offset ?? [0, -1.25])],
+              "text-anchor": "bottom",
+              "text-allow-overlap": true,
+              "text-ignore-placement": true,
+            },
+            paint: {
+              "text-color": labelStyle.color,
+              "text-halo-color": labelStyle.haloColor ?? INSAR_PREVIEW_PALETTE.pinnedStroke,
+              "text-halo-width": 2.2,
+              "text-halo-blur": 0.5,
+              "text-opacity": opacity,
+            },
+          },
+          beforeId,
+        );
+      }
+      mountedLayerIds.push(labelId);
+    }
     return {
       layerId: layer.id,
       renderKind: layer.renderKind,
       origin: layer.origin,
       sourceId,
-      mapLayerIds: [fillId, lineId, pointId],
+      mapLayerIds: mountedLayerIds,
       beforeAnchorId,
       sourceSignature,
       projection,
       geojsonDataRef: payload.data,
       lastVisibility: "visible",
       lastOpacity: opacity,
-      lastStyleSignature: `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}`,
+      lastStyleSignature: `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}|${dashArray?.join(",") ?? ""}|${casingColor ?? ""}|${casingWidth ?? ""}|${casingOpacity}|${JSON.stringify(pointStyles ?? null)}|${JSON.stringify(labelStyle ?? null)}`,
     };
   }
 
@@ -1666,7 +2009,15 @@ export class UnifiedMapLibreRenderer {
         minzoom: payload.minZoom ?? 0,
         maxzoom: payload.maxZoom ?? 22,
       };
-      if (payload.bounds) sourceDef.bounds = payload.bounds;
+      if (Array.isArray(payload.bounds) && payload.bounds.length === 4) {
+        const [w, s, e, n] = payload.bounds;
+        sourceDef.bounds = [
+          w,
+          Math.max(-85.051129, Math.min(85.051129, s)),
+          e,
+          Math.max(-85.051129, Math.min(85.051129, n)),
+        ];
+      }
       if (!map.getSource(sourceId)) {
         map.addSource(sourceId, sourceDef);
       }
@@ -1708,7 +2059,15 @@ export class UnifiedMapLibreRenderer {
       type: "vector",
       url: payload.pmtilesUrl,
     };
-    if (payload.bounds) sourceDef.bounds = payload.bounds;
+    if (Array.isArray(payload.bounds) && payload.bounds.length === 4) {
+      const [w, s, e, n] = payload.bounds;
+      sourceDef.bounds = [
+        w,
+        Math.max(-85.051129, Math.min(85.051129, s)),
+        e,
+        Math.max(-85.051129, Math.min(85.051129, n)),
+      ];
+    }
     if (typeof payload.minZoom === "number") sourceDef.minzoom = payload.minZoom;
     if (typeof payload.maxZoom === "number") sourceDef.maxzoom = payload.maxZoom;
     if (!map.getSource(sourceId)) {
@@ -1889,7 +2248,7 @@ export class UnifiedMapLibreRenderer {
       const sig = `${strokeColor}|${strokeWidth}|${opacity}`;
       if (entry.geojsonDataRef !== payload.geojson || entry.projection !== projection) {
         const src = map.getSource(entry.sourceId) as { setData?: (d: unknown) => void } | undefined;
-        src?.setData?.(buildAoiGeoJson(payload, layer.bbox, projection));
+        src?.setData?.(buildAoiGeoJson(payload, layer.bbox, projection, layer.metadata?.preserveWorldCopy === true));
         entry.geojsonDataRef = payload.geojson;
       }
       if (entry.lastVisibility !== aoiVisibility) {
@@ -1924,7 +2283,7 @@ export class UnifiedMapLibreRenderer {
     if (payload.renderKind === "geojson_vector" || payload.renderKind === "pmtiles_vector") {
       if (payload.renderKind === "geojson_vector" && entry.geojsonDataRef !== payload.data) {
         const src = map.getSource(entry.sourceId) as { setData?: (d: unknown) => void } | undefined;
-        src?.setData?.(normalizeVectorGeoJson(payload.data));
+        src?.setData?.(normalizeVectorGeoJson(payload.data, { preserveWorldCopy: layer.metadata?.preserveWorldCopy === true }));
         entry.geojsonDataRef = payload.data;
       }
       const isFootprint = layer.origin === "search_footprint";
@@ -1939,16 +2298,43 @@ export class UnifiedMapLibreRenderer {
         layer.style.fillOpacity ?? (isFootprint ? 0 : DEFAULT_VECTOR_FILL_OPACITY);
       const fillOpacity = clampOpacity(rawFillOpacity * opacity);
       const pointRadius = layer.style.pointRadius ?? DEFAULT_VECTOR_POINT_RADIUS;
-      const sig = `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}`;
+      const dashArray = extractMetaDashArray(layer);
+      const casingColor =
+        typeof layer.metadata?.casingColor === "string" ? layer.metadata.casingColor : null;
+      const casingWidth =
+        typeof layer.metadata?.casingWidth === "number" ? layer.metadata.casingWidth : null;
+      const casingOpacity =
+        typeof layer.metadata?.casingOpacity === "number" ? layer.metadata.casingOpacity : 1;
+      const pointStyles = extractMetaPointStyles(layer);
+      const labelStyle = extractMetaLabelStyle(layer);
+      const sig = `${fillColor}|${strokeColor}|${strokeWidth}|${fillOpacity}|${pointRadius}|${opacity}|${dashArray?.join(",") ?? ""}|${casingColor ?? ""}|${casingWidth ?? ""}|${casingOpacity}|${JSON.stringify(pointStyles ?? null)}|${JSON.stringify(labelStyle ?? null)}`;
       if (entry.lastStyleSignature !== sig) {
-        const [fillId, lineId, pointId] = entry.mapLayerIds;
+        const fillId = entry.mapLayerIds.find((id) => id.endsWith("-fill"));
+        const casingId = entry.mapLayerIds.find((id) => id.endsWith("-casing"));
+        const hoverHaloId = entry.mapLayerIds.find((id) => id.endsWith("-hover-halo"));
+        const lineId = entry.mapLayerIds.find((id) => id.endsWith("-line"));
+        const lineDashedId = entry.mapLayerIds.find((id) => id.endsWith("-line-dashed"));
+        const pointId = entry.mapLayerIds.find((id) => id.endsWith("-point"));
+        const labelId = entry.mapLayerIds.find((id) => id.endsWith("-label"));
+        const footprintLinePaint = isFootprint
+          ? buildFootprintLinePaint(strokeColor, strokeWidth, opacity)
+          : null;
         if (fillId) {
           map.setPaintProperty(fillId, "fill-color", fillColor);
           map.setPaintProperty(fillId, "fill-opacity", fillOpacity);
         }
+        if (casingId && casingColor && casingWidth !== null) {
+          map.setPaintProperty(casingId, "line-color", casingColor);
+          map.setPaintProperty(casingId, "line-width", casingWidth);
+          map.setPaintProperty(casingId, "line-opacity", clampOpacity(casingOpacity * opacity));
+        }
+        if (hoverHaloId && footprintLinePaint) {
+          map.setPaintProperty(hoverHaloId, "line-color", DEFAULT_FOOTPRINT_HOVER_COLOR);
+          map.setPaintProperty(hoverHaloId, "line-width", 7);
+          map.setPaintProperty(hoverHaloId, "line-opacity", footprintLinePaint.hoverHaloOpacity);
+        }
         if (lineId) {
-          if (isFootprint) {
-            const footprintLinePaint = buildFootprintLinePaint(strokeColor, strokeWidth, opacity);
+          if (footprintLinePaint) {
             map.setPaintProperty(lineId, "line-color", footprintLinePaint.lineColor);
             map.setPaintProperty(lineId, "line-width", footprintLinePaint.lineWidth);
             map.setPaintProperty(lineId, "line-opacity", footprintLinePaint.lineOpacity);
@@ -1957,13 +2343,29 @@ export class UnifiedMapLibreRenderer {
             map.setPaintProperty(lineId, "line-width", strokeWidth);
             map.setPaintProperty(lineId, "line-opacity", opacity);
           }
+          if (dashArray) {
+            map.setPaintProperty(lineId, "line-dasharray", dashArray);
+          } else {
+            map.setPaintProperty(lineId, "line-dasharray", undefined);
+          }
+        }
+        if (lineDashedId && footprintLinePaint) {
+          map.setPaintProperty(lineDashedId, "line-color", footprintLinePaint.lineColor);
+          map.setPaintProperty(lineDashedId, "line-width", footprintLinePaint.dashedLineWidth);
+          map.setPaintProperty(lineDashedId, "line-opacity", footprintLinePaint.dashedLineOpacity);
         }
         if (pointId) {
-          map.setPaintProperty(pointId, "circle-radius", pointRadius);
-          map.setPaintProperty(pointId, "circle-color", fillColor);
-          map.setPaintProperty(pointId, "circle-stroke-color", strokeColor);
+          map.setPaintProperty(pointId, "circle-radius", buildKindMatchExpression(pointStyles, (s) => s.radius, pointRadius));
+          map.setPaintProperty(pointId, "circle-color", buildKindMatchExpression(pointStyles, (s) => s.color, fillColor));
+          map.setPaintProperty(pointId, "circle-stroke-color", buildKindMatchExpression(pointStyles, (s) => s.strokeColor ?? strokeColor, strokeColor));
+          map.setPaintProperty(pointId, "circle-stroke-width", buildKindMatchExpression(pointStyles, (s) => s.strokeWidth ?? 1.5, 1.5));
           map.setPaintProperty(pointId, "circle-opacity", opacity);
           map.setPaintProperty(pointId, "circle-stroke-opacity", opacity);
+        }
+        if (labelId && labelStyle) {
+          map.setPaintProperty(labelId, "text-color", labelStyle.color);
+          map.setPaintProperty(labelId, "text-halo-color", labelStyle.haloColor ?? INSAR_PREVIEW_PALETTE.pinnedStroke);
+          map.setPaintProperty(labelId, "text-opacity", opacity);
         }
         entry.lastStyleSignature = sig;
         entry.lastOpacity = opacity;
@@ -1999,7 +2401,14 @@ export class UnifiedMapLibreRenderer {
         liveSource?.updateImage?.({ image: loaded, coordinates });
       })
       .catch(() => {
-        // Non-fatal decode failure leaves source safely mounted.
+        if (
+          epoch !== this.styleEpoch ||
+          this.imageLoadTokens.get(layerId) !== token ||
+          !this.owned.has(layerId)
+        ) {
+          return;
+        }
+        this.onImageOverlayError?.(layerId);
       });
   }
 
@@ -2231,12 +2640,22 @@ export class UnifiedMapLibreRenderer {
     force: boolean,
   ): void {
     const byAnchor = new Map<MapLayerAnchorId, OwnedUnifiedEntry[]>();
+    const passiveAoiEntries: OwnedUnifiedEntry[] = [];
     for (const item of nativePlan) {
       const entry = this.owned.get(item.layer.id);
       if (!entry || entry.mapLayerIds.length === 0) continue;
+      // Hollow passive AOI layers sit strictly below catalog footprints (only edit handles occupy ANCHOR_AOI_TOP).
+      if (item.layer.origin === "aoi_boundary" || item.layer.renderKind === "aoi_outline") {
+        passiveAoiEntries.push(entry);
+        continue;
+      }
       const list = byAnchor.get(item.beforeAnchorId) ?? [];
       list.push(entry);
       byAnchor.set(item.beforeAnchorId, list);
+    }
+    if (passiveAoiEntries.length > 0) {
+      const existingFootprints = byAnchor.get(ANCHOR_CATALOG_FOOTPRINTS) ?? [];
+      byAnchor.set(ANCHOR_CATALOG_FOOTPRINTS, [...passiveAoiEntries, ...existingFootprints]);
     }
 
     const styleLayers =
@@ -2248,9 +2667,30 @@ export class UnifiedMapLibreRenderer {
     for (const [anchorId, entries] of byAnchor.entries()) {
       if (!map.getLayer(anchorId)) continue;
       const orderedIds: string[] = [];
-      for (const entry of entries) {
-        for (const mapLayerId of entry.mapLayerIds) {
-          if (map.getLayer(mapLayerId)) orderedIds.push(mapLayerId);
+      if (anchorId === ANCHOR_CATALOG_FOOTPRINTS) {
+        // Inside ANCHOR_CATALOG_FOOTPRINTS: transparent hit-capture `-fill` < hollow passive AOI < visible footprint outlines/halos.
+        const hitCaptureFills: string[] = [];
+        const passiveAoiIds: string[] = [];
+        const visibleFootprintIds: string[] = [];
+        for (const entry of entries) {
+          const isAoi = entry.origin === "aoi_boundary" || entry.renderKind === "aoi_outline";
+          for (const mapLayerId of entry.mapLayerIds) {
+            if (!map.getLayer(mapLayerId)) continue;
+            if (isAoi) {
+              passiveAoiIds.push(mapLayerId);
+            } else if (mapLayerId.endsWith("-fill")) {
+              hitCaptureFills.push(mapLayerId);
+            } else {
+              visibleFootprintIds.push(mapLayerId);
+            }
+          }
+        }
+        orderedIds.push(...hitCaptureFills, ...passiveAoiIds, ...visibleFootprintIds);
+      } else {
+        for (const entry of entries) {
+          for (const mapLayerId of entry.mapLayerIds) {
+            if (map.getLayer(mapLayerId)) orderedIds.push(mapLayerId);
+          }
         }
       }
       if (orderedIds.length === 0) continue;

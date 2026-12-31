@@ -632,15 +632,29 @@ export function WaybackPanel({
       });
       if (!mountedRef.current || gen !== pointDatesGenRef.current) return;
       activePointDatesReqIdRef.current = null;
+      const failedCount = res.failed_count ?? 0;
+      const totalCount = res.total_count || candidateIds.length;
+      const hasAllFailed =
+        res.items.length === 0 && (Boolean(res.error) || (failedCount > 0 && failedCount >= totalCount));
       setPointDates(annotateWaybackReleaseChanges(res.items));
-      setPointDatesQueried(true);
+      setPointDatesQueried(!hasAllFailed);
       if (res.cancelled) {
         setPointDatesNotice(t("mapWorkbench.wayback.pointDatesCancelledNotice"));
+      } else if (hasAllFailed) {
+        setPointDatesNotice(t("mapWorkbench.wayback.pointDatesFailedNotice"));
+      } else if (failedCount > 0) {
+        setPointDatesNotice(
+          t("mapWorkbench.wayback.pointDatesPartialFailedNotice", {
+            inspected: res.inspected_count,
+            total: totalCount,
+            failed: failedCount,
+          }),
+        );
       } else if (res.timed_out || res.partial) {
         setPointDatesNotice(
           t("mapWorkbench.wayback.pointDatesPartialNotice", {
             inspected: res.inspected_count,
-            total: res.total_count || candidateIds.length,
+            total: totalCount,
           }),
         );
       }
@@ -648,7 +662,8 @@ export function WaybackPanel({
       if (!mountedRef.current || gen !== pointDatesGenRef.current) return;
       activePointDatesReqIdRef.current = null;
       setPointDates([]);
-      setPointDatesQueried(true);
+      setPointDatesQueried(false);
+      setPointDatesNotice(t("mapWorkbench.wayback.pointDatesFailedNotice"));
     } finally {
       if (mountedRef.current && gen === pointDatesGenRef.current) {
         activePointDatesReqIdRef.current = null;
@@ -989,7 +1004,7 @@ export function WaybackPanel({
               </div>
             )}
 
-            {pointDatesQueried && pointDates.length === 0 && !pointDatesLoading && (
+            {pointDatesQueried && pointDates.length === 0 && !pointDatesLoading && !pointDatesNotice && (
               <span data-testid="wayback-point-dates-empty" className="text-xs text-sp-text-muted">
                 {t("mapWorkbench.wayback.pointDatesEmpty")}
               </span>

@@ -806,6 +806,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     pointDatesUnchanged: "変化なし",
     pointDatesEmpty: "対象中心に比較可能な撮影メタデータがありません",
     pointDatesPartialNotice: "タイムアウトのため一部結果を表示中（{inspected}/{total}）",
+    pointDatesPartialFailedNotice: "一部のリリース照会に失敗しました（成功 {inspected}/{total}、失敗 {failed}）",
+    pointDatesFailedNotice: "上流 Wayback メタデータサービスが応答しないため撮影日を取得できませんでした",
     pointDatesCancelledNotice: "撮影日の照会をキャンセルしました",
   },
   timeline: {

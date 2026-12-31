@@ -229,12 +229,60 @@ export function getDefaultBrowserStorage(): StorageAdapter | null {
   return null;
 }
 
+export const RESERVED_EPHEMERAL_LAYER_IDS: ReadonlySet<string> = new Set([
+  "aoi:active",
+  "workbench:scene-footprints",
+  "geodata:active",
+  "local:pmtiles",
+  "xyz:tile-coverage-extent",
+]);
+
+const RESERVED_EPHEMERAL_PREFIXES: readonly string[] = [
+  "multisource-overlay:",
+  "agent:",
+  "preview:",
+  "transient:",
+  "system:",
+];
+
+/**
+ * Returns true when a layer ID belongs to WorkbenchMap's reserved derived,
+ * transient, or system overlay namespaces (even on legacy snapshots lacking
+ * `metadata.derivedByWorkbenchMap`).
+ */
+export function isReservedEphemeralLayerId(rawId: string): boolean {
+  const id = stripLegacyPrefix(rawId.trim());
+  return (
+    RESERVED_EPHEMERAL_LAYER_IDS.has(id) ||
+    RESERVED_EPHEMERAL_PREFIXES.some((prefix) => id.startsWith(prefix))
+  );
+}
+
+/**
+ * Returns true when a layer is runtime-derived, transient, or system chrome
+ * managed by `WorkbenchMap` and must never be persisted to storage or copied
+ * across workspaces.
+ */
+export function isEphemeralUnifiedLayer(layer: {
+  id: string;
+  metadata?: Record<string, unknown>;
+}): boolean {
+  return (
+    layer.metadata?.derivedByWorkbenchMap === true ||
+    layer.metadata?.ephemeral === true ||
+    isReservedEphemeralLayerId(layer.id)
+  );
+}
+
 /**
  * Dehydrates a single `UnifiedMapLayer` into a JSON-safe `PersistedLayerRecord`.
  * Returns `null` if the layer is ephemeral and should not be persisted (e.g.,
- * large `search_footprint` arrays > 500 features).
+ * runtime-derived/transient/system layers or large `search_footprint` arrays > 500 features).
  */
 export function dehydrateLayer(layer: UnifiedMapLayer): PersistedLayerRecord | null {
+  if (isEphemeralUnifiedLayer(layer)) {
+    return null;
+  }
   let requiresReattach = layer.hydrationStatus === "pending_reattach";
   const hasFilePath = Boolean(layer.provenance.filePath);
   let payload: LayerRenderPayload;
@@ -575,6 +623,17 @@ export function hydrateWorkspaceFromPersisted(
       continue;
     }
     const id = stripLegacyPrefix(item.id.trim());
+    if (
+      isEphemeralUnifiedLayer({
+        id,
+        metadata:
+          item.metadata && typeof item.metadata === "object" && !Array.isArray(item.metadata)
+            ? (item.metadata as Record<string, unknown>)
+            : undefined,
+      })
+    ) {
+      continue;
+    }
     const origin: LayerOrigin = VALID_ORIGINS.has(item.origin)
       ? item.origin
       : "local_file";

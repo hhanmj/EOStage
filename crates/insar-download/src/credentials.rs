@@ -34,6 +34,8 @@ pub const USGS_KEYRING_SERVICE: &str = "eostage:usgs-m2m";
 pub const BHOONIDHI_KEYRING_SERVICE: &str = "eostage:bhoonidhi";
 pub const OPENTOPOGRAPHY_KEYRING_SERVICE: &str = "eostage:opentopography";
 pub const GACOS_KEYRING_SERVICE: &str = "eostage:gacos";
+/// Stable OS credential store service for the Copernicus CLMS EGMS service key JSON.
+pub const CLMS_EGMS_KEYRING_SERVICE: &str = "eostage:clms-egms";
 /// Agent model API keys: each channel's key lives on its own target
 /// `eostage:agent-model:<channel id>`; the bare value is the legacy shared
 /// target that `credentials::agent_model` migrates away from.
@@ -63,6 +65,7 @@ const BHOONIDHI_USERNAME_KEY: &str = "username";
 const BHOONIDHI_PASSWORD_KEY: &str = "password";
 const OPENTOPOGRAPHY_KEY: &str = "api_key";
 const GACOS_EMAIL_KEY: &str = "email";
+const CLMS_EGMS_SERVICE_KEY: &str = "service_key";
 const TOKEN_ENV: &str = "EARTHDATA_TOKEN";
 const USERNAME_ENV: &str = "INSAR_EARTHDATA_USERNAME";
 const PASSWORD_ENV: &str = "INSAR_EARTHDATA_PASSWORD";
@@ -175,6 +178,7 @@ pub enum DesktopCredentialField {
     EarthdataToken,
     OpentopographyKey,
     GacosEmail,
+    ClmsEgmsServiceKey,
 }
 
 impl DesktopCredentialField {
@@ -205,6 +209,9 @@ impl DesktopCredentialField {
                 (OPENTOPOGRAPHY_KEYRING_SERVICE, OPENTOPOGRAPHY_KEY)
             }
             DesktopCredentialField::GacosEmail => (GACOS_KEYRING_SERVICE, GACOS_EMAIL_KEY),
+            DesktopCredentialField::ClmsEgmsServiceKey => {
+                (CLMS_EGMS_KEYRING_SERVICE, CLMS_EGMS_SERVICE_KEY)
+            }
         }
     }
 }
@@ -216,6 +223,9 @@ pub use editor::{read_desktop_credential_for_edit, update_desktop_credential_fie
 pub fn reveal_desktop_credential_field(
     field: DesktopCredentialField,
 ) -> Result<Option<zeroize::Zeroizing<String>>, DesktopCredentialError> {
+    if matches!(field, DesktopCredentialField::ClmsEgmsServiceKey) {
+        return Err(DesktopCredentialError::InvalidInput);
+    }
     let (service, key) = field.target();
     // Do not read environment variables, arbitrary Credential Manager targets or .netrc.
     // Pair credentials share the same read/write boundary as their native save/login path.
@@ -2786,15 +2796,75 @@ mod platform_keyring {
     pub(super) use self::{delete as delete_owned, get as read_owned, set as write_owned};
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_KEYRING_OVERRIDE: std::cell::RefCell<
+        Option<std::collections::BTreeMap<(String, String), String>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct ScopedTestKeyring;
+
+#[cfg(test)]
+impl ScopedTestKeyring {
+    fn install() -> Self {
+        TEST_KEYRING_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(std::collections::BTreeMap::new());
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedTestKeyring {
+    fn drop(&mut self) {
+        TEST_KEYRING_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        invalidate_credential_presence_cache();
+    }
+}
+
 fn keyring_get(service: &str, username: &str) -> Result<Option<String>, DesktopCredentialError> {
+    #[cfg(test)]
+    if let Some(found) = TEST_KEYRING_OVERRIDE.with(|cell| {
+        cell.borrow().as_ref().map(|map| {
+            map.get(&(service.to_owned(), username.to_owned()))
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+        })
+    }) {
+        return Ok(found);
+    }
     Ok(platform_keyring::get(service, username)?.filter(|value| !value.trim().is_empty()))
 }
 
 fn keyring_set(service: &str, username: &str, value: &str) -> Result<(), DesktopCredentialError> {
+    #[cfg(test)]
+    if TEST_KEYRING_OVERRIDE.with(|cell| {
+        if let Some(map) = cell.borrow_mut().as_mut() {
+            map.insert((service.to_owned(), username.to_owned()), value.to_owned());
+            true
+        } else {
+            false
+        }
+    }) {
+        return Ok(());
+    }
     platform_keyring::set(service, username, value)
 }
 
 fn keyring_delete(service: &str, username: &str) -> Result<bool, DesktopCredentialError> {
+    #[cfg(test)]
+    if let Some(removed) = TEST_KEYRING_OVERRIDE.with(|cell| {
+        cell.borrow_mut().as_mut().map(|map| {
+            map.remove(&(service.to_owned(), username.to_owned()))
+                .is_some()
+        })
+    }) {
+        return Ok(removed);
+    }
     platform_keyring::delete(service, username)
 }
 
@@ -3237,6 +3307,60 @@ pub fn desktop_gacos_status() -> String {
         Ok(None) => "none".to_owned(),
         Err(_) => "unavailable".to_owned(),
     }
+}
+
+/// Validates and stores a CLMS API 2.0 `token.jwt` service key JSON document
+/// in the current-user OS credential store. On Windows, payloads exceeding the
+/// 2560 B UTF-16 Credential Manager blob limit are automatically persisted via
+/// `chunked_secret` with SHA-256 verification.
+pub fn store_desktop_clms_egms_service_key(raw_json: &str) -> Result<(), DesktopCredentialError> {
+    let raw = zeroize::Zeroizing::new(raw_json.trim().to_owned());
+    if raw.is_empty() || raw.len() > chunked_secret::MAX_TOTAL_BYTES {
+        return Err(DesktopCredentialError::InvalidInput);
+    }
+    let parsed = insar_provider::egms::ClmsServiceKey::from_json(raw.as_str())
+        .map_err(|_| DesktopCredentialError::InvalidInput)?;
+    drop(parsed);
+    keyring_set(
+        CLMS_EGMS_KEYRING_SERVICE,
+        CLMS_EGMS_SERVICE_KEY,
+        raw.as_str(),
+    )?;
+    invalidate_credential_presence_cache();
+    Ok(())
+}
+
+/// Clears the stored CLMS EGMS service key (including any Windows chunked parts)
+/// and invalidates the presence cache.
+pub fn clear_desktop_clms_egms() -> Result<bool, DesktopCredentialError> {
+    let removed = keyring_delete(CLMS_EGMS_KEYRING_SERVICE, CLMS_EGMS_SERVICE_KEY)?;
+    invalidate_credential_presence_cache();
+    Ok(removed)
+}
+
+/// Presence-only status for the CLMS EGMS service key: `"set"`, `"none"`, or
+/// `"unavailable"`. Never echoes secret material or key metadata.
+pub fn desktop_clms_egms_status() -> String {
+    match keyring_get(CLMS_EGMS_KEYRING_SERVICE, CLMS_EGMS_SERVICE_KEY) {
+        Ok(Some(raw)) => {
+            let _zeroized = zeroize::Zeroizing::new(raw);
+            "set".to_owned()
+        }
+        Ok(None) => "none".to_owned(),
+        Err(_) => "unavailable".to_owned(),
+    }
+}
+
+/// Loads the CLMS EGMS service key into a `Zeroizing<String>` solely for the
+/// duration of `action`. Zeroized unconditionally on return.
+pub fn with_desktop_clms_egms_service_key<T>(
+    action: impl FnOnce(&str) -> T,
+) -> Result<Option<T>, DesktopCredentialError> {
+    let Some(raw) = keyring_get(CLMS_EGMS_KEYRING_SERVICE, CLMS_EGMS_SERVICE_KEY)? else {
+        return Ok(None);
+    };
+    let raw = zeroize::Zeroizing::new(raw);
+    Ok(Some(action(raw.as_str())))
 }
 
 pub fn store_desktop_earthdata_token(token: &str) -> Result<(), DesktopCredentialError> {
@@ -3856,6 +3980,46 @@ pub fn probe_gacos_credential_presence() -> insar_core::CredentialPresenceReport
     }
 }
 
+/// Presence-only credential probe for Copernicus CLMS EGMS service key JSON.
+pub fn probe_clms_egms_credential_presence() -> insar_core::CredentialPresenceReport {
+    const PROVIDER_ID: &str = "clms_egms";
+    const AUTH_MODE: &str = "service_key_jwt";
+    if is_isolated_empty_keychain_mode() {
+        return insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::None,
+            missing_fields: vec!["service_key"],
+        };
+    }
+    match keyring_get(CLMS_EGMS_KEYRING_SERVICE, CLMS_EGMS_SERVICE_KEY)
+        .map(|value| value.map(zeroize::Zeroizing::new).is_some())
+    {
+        Ok(true) => insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: true,
+            source: insar_core::CredentialSource::Keyring,
+            missing_fields: Vec::new(),
+        },
+        Ok(false) => insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::None,
+            missing_fields: vec!["service_key"],
+        },
+        Err(_) => insar_core::CredentialPresenceReport {
+            provider_id: PROVIDER_ID.to_owned(),
+            auth_mode: AUTH_MODE.to_owned(),
+            configured: false,
+            source: insar_core::CredentialSource::Unavailable,
+            missing_fields: Vec::new(),
+        },
+    }
+}
+
 /// Process-lifetime TTL for the presence-only credential snapshot. Readiness
 /// polls call `probe_all_credential_presence` repeatedly, so the platform
 /// credential store is read at most once per TTL (or after a mutation).
@@ -3948,11 +4112,12 @@ fn probe_all_credential_presence_uncached() -> Vec<insar_core::CredentialPresenc
         probe_usgs_m2m_credential_presence(),
         probe_bhoonidhi_credential_presence(),
         probe_gacos_credential_presence(),
+        probe_clms_egms_credential_presence(),
     ]
 }
 
 /// Presence-only credential probe across all credentialed EOStage providers
-/// (ASF/Earthdata, CDSE, USGS M2M, Bhoonidhi, and GACOS). The result is cached
+/// (ASF/Earthdata, CDSE, USGS M2M, Bhoonidhi, GACOS, and CLMS EGMS). The result is cached
 /// for the process (300s TTL, invalidated by credential mutations) so repeated
 /// readiness polls do not hit the platform credential store again.
 pub fn probe_all_credential_presence() -> Vec<insar_core::CredentialPresenceReport> {
@@ -5847,6 +6012,7 @@ mod credential_presence_tests {
         let _guard = PRESENCE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _test_keyring = ScopedTestKeyring::install();
         invalidate_credential_presence_cache();
         let earthdata_tok = "edl-presence-synthetic-token-9988";
         let cdse_user = "cdse-presence-user@example.test";
@@ -5856,12 +6022,18 @@ mod credential_presence_tests {
         let bhoo_user = "bhoo_presence_user";
         let bhoo_pass = "BhooPresencePass$88";
         let gacos_mail = "gacos-presence@example.test";
+        let egms_key = synthetic_clms_service_key_json(
+            "egms-client-marker-8",
+            "egms-user-marker-9",
+            insar_provider::egms::CLMS_OAUTH_TOKEN_URL,
+        );
 
         store_desktop_earthdata_token(earthdata_tok).expect("store earthdata token");
         store_desktop_cdse_login(cdse_user, cdse_pass).expect("store cdse login");
         store_desktop_usgs_login(usgs_user, usgs_tok).expect("store usgs login");
         store_desktop_bhoonidhi_login(bhoo_user, bhoo_pass).expect("store bhoonidhi login");
         store_desktop_gacos_email(gacos_mail).expect("store gacos email");
+        store_desktop_clms_egms_service_key(&egms_key).expect("store clms egms key");
 
         let reports = probe_all_credential_presence();
         let serialized = serde_json::to_string(&reports).expect("serialize presence reports");
@@ -5871,11 +6043,19 @@ mod credential_presence_tests {
         let _ = clear_desktop_usgs();
         let _ = clear_desktop_bhoonidhi();
         let _ = clear_desktop_gacos_email();
+        let _ = clear_desktop_clms_egms();
 
         let provider_ids: Vec<&str> = reports.iter().map(|r| r.provider_id.as_str()).collect();
         assert_eq!(
             provider_ids,
-            vec!["asf_earthdata", "cdse", "usgs_m2m", "bhoonidhi", "gacos"]
+            vec![
+                "asf_earthdata",
+                "cdse",
+                "usgs_m2m",
+                "bhoonidhi",
+                "gacos",
+                "clms_egms"
+            ]
         );
         for report in &reports {
             assert!(
@@ -5895,6 +6075,9 @@ mod credential_presence_tests {
             bhoo_user,
             bhoo_pass,
             gacos_mail,
+            "egms-client-marker-8",
+            "egms-user-marker-9",
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSk",
         ] {
             assert!(
                 !serialized.contains(secret),
@@ -6128,6 +6311,257 @@ mod credential_presence_tests {
             insar_core::CredentialSource::Unavailable
         );
         assert!(unavailable_cdse.missing_fields.is_empty());
+    }
+
+    fn synthetic_clms_private_key_pem() -> String {
+        let mut out = String::new();
+        out.push_str(&format!("-----{} PRIVATE KEY-----\n", "BEGIN"));
+        for line in [
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDsfapImBUnDkoD\n",
+            "dRylH9bhSaJonoabIwQDXXZE3zAcgb4nceSe2lMdJk/D9vwDX8DL/AigCuKA8O63\n",
+            "IhYlF8G2ya6ku0tnOWOS0XKK3KOPCnTNLhpHmf3ljy6IYoi5zh4Ia4itw4uAGBHN\n",
+            "1EHoDieB2rdWTkjY31LYFtFep1tQCr9SN0NoyzlUdvhUURCFVGREqnuGkXrNN/RQ\n",
+            "3yATYrRLTfKWstY3gcOgDyAPxHQcjvo7aQhk7e9ph+2ut0gTyXHllOdCnGVhylpT\n",
+            "mJm8AFRc9Xd8FdT5G7E39TwzA6+GUMosd2g8TSwv2D3Pt6Rq9hFDcBiySmDs3B/G\n",
+            "8QMVuA7jAgMBAAECggEAJBnw50EUJZCoWsvDci+gmWaovMjKap9XSv43Aj+B9DAY\n",
+            "K6RWzqsseewxzAwFn6w73cfdNzVCK4XcIye4crQkNbenCe2vjpPzr+N6VVlmPH1P\n",
+            "pEzP5TNMT4FijJ5iGd8ttYJY7JHH12eVPDMVVovmmwuc5jdwJm89EdC16Hmq1lZq\n",
+            "i5yB7TJT1u1dgVugJBwNmK7CUG8K/REZL7+0ma8iU4ZT9+IGfAgXAmKMxpY3IABR\n",
+            "ydF59wVmN0DcP0LFJSDOwrUSt6qtHowMLGcmoj+kLb9jCblSyzqf6f/dIqyYVvaO\n",
+            "wVDRKfgLXe+ZP9RJDceIqNFisttGYhjlUhmcD1ne2QKBgQD3hqVMaYDt3YTWka4H\n",
+            "VP7xKIfUyEcBDQA1aY2NmSJShBAUHuf/SQ2Fih2UplXb6x8Q7Ic9avUayY/p0X/l\n",
+            "4EVcT3wrHKKdKEAW+bB0HwtVyAnEMDe10nXz1RTkI/5Ja/KE8mN1rE10sAn7Y1ZG\n",
+            "IcxCaPHugPHC7K2Vq4rvBoP1+QKBgQD0lk5vk+bRkT7cVUFqdRkOOKUGVkO8KbeD\n",
+            "7RDmsSvSQt5Vp1lEuu4EXxy/Iq4Zhko82dvtBaGKzFZY1yN9r5U7QI7+evh4RJCA\n",
+            "RA8KXSuxE7kHIlqYrqBwds17WB8aJGA/eQLNwkmorxtdmaU+qCH6wRufhcaqyRHh\n",
+            "6f05tr7yuwKBgHnddsCaKPnzWBVz/+RoOmRs+gMO37ZqujGR2DlgrX9GucvOM5aC\n",
+            "Vv/qMgofoqH1roPcj/DzGd2oYwxRMtDwi/WYxJ9NJ9qMGJG3OOLS7fe71uMagjMo\n",
+            "fR4hSHnSJr3rQamm1MT4oeHTUfbMv4sj1LbViFdOcLjxYb0QigSIhquxAoGBAJBk\n",
+            "k9WnOSMLXlLxOfdBPhN5OWNuVfqlniOSNuIaQkaVF3D1pOvAd3e5Nt1X+fQzpWwb\n",
+            "KYzaQC4Sx/8Ws2sl1zHtwP1XV4yY3b37b+2sZ3jYrekaTOXKYglC+bgRo/ro8rFG\n",
+            "HXOfeaDOD5fIdxdwZu8ERex9K3Xz0kzOuKHz0vK1AoGBALm9Z0CNxzW4fIFX7rgR\n",
+            "zEaIF7MmZoI7XKUbPGHQSGlaNkPvbZCcFCLo2RI3NA/1XdVRQ/408eYQiSWfYGa4\n",
+            "qczQHbBEgIzill46W7UPG99AWMuS8xhUsttW4yFDhzPj2zGlvkWz5ms7GpZVT7ZG\n",
+            "a6os0v0aEGkaI6udG9+Mk6Yw\n",
+        ] {
+            out.push_str(line);
+        }
+        out.push_str(&format!("-----{} PRIVATE KEY-----\n", "END"));
+        out
+    }
+
+    fn synthetic_clms_service_key_json(client_id: &str, user_id: &str, token_uri: &str) -> String {
+        serde_json::json!({
+            "client_id": client_id,
+            "user_id": user_id,
+            "token_uri": token_uri,
+            "private_key": synthetic_clms_private_key_pem(),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn clms_egms_service_key_validation_rejects_bad_uris_and_pems() {
+        let _guard = PRESENCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _test_keyring = ScopedTestKeyring::install();
+        invalidate_credential_presence_cache();
+
+        let bad_cases = [
+            "".to_owned(),
+            "{not-json".to_owned(),
+            synthetic_clms_service_key_json(
+                "client",
+                "user",
+                "http://land.copernicus.eu/@@oauth2-token",
+            ),
+            synthetic_clms_service_key_json(
+                "client",
+                "user",
+                "https://evil.example.org/@@oauth2-token",
+            ),
+            synthetic_clms_service_key_json("client", "user", "https://land.copernicus.eu/wrong"),
+            synthetic_clms_service_key_json(
+                "",
+                "user",
+                insar_provider::egms::CLMS_OAUTH_TOKEN_URL,
+            ),
+            synthetic_clms_service_key_json(
+                "client",
+                "",
+                insar_provider::egms::CLMS_OAUTH_TOKEN_URL,
+            ),
+            serde_json::json!({
+                "client_id": "client",
+                "user_id": "user",
+                "token_uri": insar_provider::egms::CLMS_OAUTH_TOKEN_URL,
+                "private_key": format!("-----{} PRIVATE KEY-----\nnot-valid-base64!!!\n-----{} PRIVATE KEY-----", "BEGIN", "END"),
+            })
+            .to_string(),
+        ];
+
+        for bad in &bad_cases {
+            assert!(
+                matches!(
+                    store_desktop_clms_egms_service_key(bad),
+                    Err(DesktopCredentialError::InvalidInput)
+                ),
+                "expected InvalidInput for invalid CLMS EGMS key"
+            );
+        }
+        assert_eq!(desktop_clms_egms_status(), "none");
+        let report = probe_clms_egms_credential_presence();
+        assert_eq!(report.provider_id, "clms_egms");
+        assert!(!report.configured);
+        assert_eq!(report.source, insar_core::CredentialSource::None);
+        assert_eq!(report.missing_fields, vec!["service_key"]);
+    }
+
+    #[test]
+    fn clms_egms_service_key_roundtrip_presence_only_and_reveal_denied() {
+        let _guard = PRESENCE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _test_keyring = ScopedTestKeyring::install();
+        invalidate_credential_presence_cache();
+
+        let client_id = "clms-roundtrip-client-42";
+        let user_id = "clms-roundtrip-user-99";
+        let raw_json = synthetic_clms_service_key_json(
+            client_id,
+            user_id,
+            insar_provider::egms::CLMS_OAUTH_TOKEN_URL,
+        );
+        // Realistic CLMS RSA PEM JSON exceeds Windows single-blob UTF-16 limit (2400 B).
+        assert!(raw_json.encode_utf16().count() * 2 > chunked_secret::SINGLE_BLOB_MAX_UTF16_BYTES);
+
+        store_desktop_clms_egms_service_key(&raw_json).expect("store valid CLMS key");
+        let status = desktop_clms_egms_status();
+        assert_eq!(status, "set");
+        assert!(!status.contains(client_id));
+        assert!(!status.contains(user_id));
+
+        let report = probe_clms_egms_credential_presence();
+        let report_json = serde_json::to_string(&report).expect("serialize report");
+        assert!(report.configured);
+        assert_eq!(report.source, insar_core::CredentialSource::Keyring);
+        assert!(report.missing_fields.is_empty());
+        assert!(!report_json.contains(client_id));
+        assert!(!report_json.contains(user_id));
+        assert!(!report_json.contains("MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSk"));
+
+        assert!(matches!(
+            reveal_desktop_credential_field(DesktopCredentialField::ClmsEgmsServiceKey),
+            Err(DesktopCredentialError::InvalidInput)
+        ));
+        assert!(matches!(
+            read_desktop_credential_for_edit(DesktopCredentialField::ClmsEgmsServiceKey),
+            Err(DesktopCredentialError::InvalidInput)
+        ));
+        assert!(matches!(
+            update_desktop_credential_field(
+                DesktopCredentialField::ClmsEgmsServiceKey,
+                "overwrite".to_owned(),
+            ),
+            Err(DesktopCredentialError::InvalidInput)
+        ));
+
+        let loaded = with_desktop_clms_egms_service_key(|secret| secret.to_owned())
+            .expect("load CLMS key")
+            .expect("CLMS key present");
+        assert_eq!(loaded, raw_json);
+
+        let removed = clear_desktop_clms_egms().expect("clear CLMS key");
+        assert!(removed);
+        assert_eq!(desktop_clms_egms_status(), "none");
+        assert!(with_desktop_clms_egms_service_key(|s| s.len())
+            .expect("load after clear")
+            .is_none());
+    }
+
+    #[test]
+    fn clms_egms_service_key_windows_chunking_roundtrip_and_cleanup() {
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+
+        struct MemStore(RefCell<BTreeMap<String, (String, Vec<u8>)>>);
+        impl chunked_secret::RawTargetStore for MemStore {
+            fn with_raw_target<T>(
+                &self,
+                target: &str,
+                inspect: impl FnOnce(&str, &[u8]) -> Result<T, DesktopCredentialError>,
+            ) -> Result<Option<T>, DesktopCredentialError> {
+                let guard = self.0.borrow();
+                let Some((owner, blob)) = guard.get(target) else {
+                    return Ok(None);
+                };
+                inspect(owner, blob).map(Some)
+            }
+
+            fn write_raw_target(
+                &self,
+                target: &str,
+                username: &str,
+                blob: &mut [u8],
+            ) -> Result<(), DesktopCredentialError> {
+                assert!(
+                    blob.len() <= 2560,
+                    "chunk exceeded Windows CRED_MAX_CREDENTIAL_BLOB_SIZE: {}",
+                    blob.len()
+                );
+                self.0
+                    .borrow_mut()
+                    .insert(target.to_owned(), (username.to_owned(), blob.to_vec()));
+                Ok(())
+            }
+
+            fn delete_raw_target(&self, target: &str) -> Result<bool, DesktopCredentialError> {
+                Ok(self.0.borrow_mut().remove(target).is_some())
+            }
+        }
+
+        let raw_json = synthetic_clms_service_key_json(
+            "chunk-client-id",
+            "chunk-user-id",
+            insar_provider::egms::CLMS_OAUTH_TOKEN_URL,
+        );
+        assert!(raw_json.encode_utf16().count() * 2 > chunked_secret::SINGLE_BLOB_MAX_UTF16_BYTES);
+
+        let store = MemStore(RefCell::new(BTreeMap::new()));
+        chunked_secret::write_secret(
+            &store,
+            CLMS_EGMS_KEYRING_SERVICE,
+            CLMS_EGMS_SERVICE_KEY,
+            &raw_json,
+        )
+        .expect("chunked write succeeds");
+        assert!(
+            store.0.borrow().len() > 1,
+            "expected manifest plus chunk targets"
+        );
+
+        let loaded = chunked_secret::read_secret_owned(
+            &store,
+            CLMS_EGMS_KEYRING_SERVICE,
+            Some(CLMS_EGMS_SERVICE_KEY),
+        )
+        .expect("chunked read succeeds")
+        .expect("entry present");
+        assert_eq!(loaded.0, CLMS_EGMS_SERVICE_KEY);
+        assert_eq!(loaded.1, raw_json);
+
+        let removed = chunked_secret::delete_secret_owned(
+            &store,
+            CLMS_EGMS_KEYRING_SERVICE,
+            CLMS_EGMS_SERVICE_KEY,
+        )
+        .expect("chunked delete succeeds");
+        assert!(removed);
+        assert!(
+            store.0.borrow().is_empty(),
+            "delete must remove manifest and all chunk targets"
+        );
     }
 }
 

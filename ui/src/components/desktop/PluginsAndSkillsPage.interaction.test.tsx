@@ -337,6 +337,43 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     }
     devReportView.unmount();
 
+    // 字面量 ' . '（含前后空格）不得被 trim 后误判为内置占位符
+    const literalPathView = render(
+      <RuntimeToolsSettingsSection
+        getRuntimeComponentsOverride={async () => ({
+          ok: true,
+          install_root: "/tmp/runtime",
+          manifest_found: true,
+          app_version: "2.2.0",
+          host_platform: "macos-aarch64",
+          components: [
+            {
+              id: "eostage-core",
+              name: "EOStage 主程序与核心服务",
+              kind: "application",
+              version: "2.2.0",
+              install_root: " . ",
+              status: "ready",
+              file_count: 1,
+              total_bytes: 31457280,
+              verified: true,
+              detail: "核心服务",
+              capabilities: ["desktop-ui"],
+            },
+          ],
+        })}
+      />,
+    );
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    const literalCardEl = literalPathView.container.querySelector('[data-testid="runtime-card-eostage-core"]');
+    assert.ok(literalCardEl !== null, "应渲染 literalPathView 的 eostage-core 卡片");
+    const literalCardText = literalCardEl.textContent || "";
+    assert.equal(literalCardText.includes("内置（随主程序）"), false, "install_root 为 ' . ' 时不应被改写为内置文案");
+    assert.ok(literalCardText.includes(" . "), "install_root 为 ' . ' 时应原样展示");
+    literalPathView.unmount();
+
     // 真实组件应明确告知「安装后可用功能：」，且不再显示历史遗留 compat-worker 或 (GDAL / PROJ)
     assert.ok(
       rendered.getByTestId("runtime-capability-vertical-grid-egm2008").textContent?.includes("安装后可用功能："),

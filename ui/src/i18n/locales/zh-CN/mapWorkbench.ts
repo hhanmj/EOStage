@@ -804,6 +804,8 @@ export const mapWorkbench = {
     pointDatesUnchanged: "同前",
     pointDatesEmpty: "当前中心点暂无可对比的实拍元数据",
     pointDatesPartialNotice: "网络较慢已超时，显示已获取的部分结果（{inspected}/{total}）",
+    pointDatesPartialFailedNotice: "部分期次查询失败（成功 {inspected}/{total}，失败 {failed}），其余结果可能不完整",
+    pointDatesFailedNotice: "上游历史影像元数据服务异常或不可达，未能获取实拍日期",
     pointDatesCancelledNotice: "已取消实拍日期查询",
   },
   timeline: {

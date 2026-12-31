@@ -4828,6 +4828,7 @@ export function createTauriDesktopShellBridge(
             items,
             inspected_count: items.length,
             total_count: request.release_ids.length,
+            failed_count: 0,
             partial: false,
             timed_out: false,
             cancelled: false,
@@ -4840,15 +4841,18 @@ export function createTauriDesktopShellBridge(
             items,
             inspected_count: typeof obj.inspected_count === "number" ? obj.inspected_count : items.length,
             total_count: typeof obj.total_count === "number" ? obj.total_count : request.release_ids.length,
+            failed_count: typeof obj.failed_count === "number" ? obj.failed_count : 0,
             partial: Boolean(obj.partial),
             timed_out: Boolean(obj.timed_out),
             cancelled: Boolean(obj.cancelled),
+            error: typeof obj.error === "string" ? obj.error : null,
           };
         }
         return {
           items: [],
           inspected_count: 0,
           total_count: request.release_ids.length,
+          failed_count: 0,
           partial: false,
           timed_out: false,
           cancelled: false,

@@ -23,19 +23,13 @@ import {
 } from "@/lib/desktopShellBridge";
 import { createWorkbenchTestDesktopShellBridge } from "../../../test-utils/workbenchDesktopBridge";
 import {
-  copyWorkspaceGeeLayersToManual,
   formatCompactGeeDateRangeTag,
-  getGeeLayerStoreSnapshot,
-  migrateWorkspaceGeeLayers,
   pushGeeArtifactToMap,
-  resetGeeLayerStoreForTest,
-  resetWorkspaceGeeLayers,
   setGeeQueryInvokerForTest,
-  setGeeSwipeState,
   type GeeArtifactRecord,
 } from "@/lib/geeCloudSuiteClient";
-import { getMapLayerStoreSnapshot, resetMapLayerStoreForTest } from "@/lib/mapLayerStore";
-import { GeeLayerStackHud } from "../GeeLayerStackAndSwipe";
+import { unifiedMapLayerStore } from "@/lib/mapLayers/unifiedMapLayerStore";
+import { MapSwipeCompareHud } from "../../map/MapSwipeCompareHud";
 import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
 import type { AgentChannelView, AgentStreamEvent } from "@/lib/generated/v3-contracts";
 
@@ -146,13 +140,11 @@ test.afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
   setGeeQueryInvokerForTest(null);
-  resetGeeLayerStoreForTest();
-  resetMapLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
 });
 
 test("F01: Agent GeeScriptConfirmCard push-to-map & swipe renders in agent:${sessionId} split-map with zero Manual Workbench leakage", async () => {
-  resetGeeLayerStoreForTest();
-  resetMapLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
 
   setGeeQueryInvokerForTest(async (req) => {
     if (req.dataset === "gee_artifact_get") {
@@ -259,7 +251,7 @@ test("F01: Agent GeeScriptConfirmCard push-to-map & swipe renders in agent:${ses
         <DesktopAgentWorkbench
           openSessionId="sess-gee-a"
           onOpenInMapWorkbench={() => {
-            copyWorkspaceGeeLayersToManual("agent:sess-gee-a");
+            unifiedMapLayerStore.copyWorkspaceTo("agent:sess-gee-a", "manual");
           }}
         />
       </div>
@@ -293,9 +285,8 @@ test("F01: Agent GeeScriptConfirmCard push-to-map & swipe renders in agent:${ses
   fireEvent.click(pushBtn);
 
   await waitFor(() => {
-    const agentSnap = getGeeLayerStoreSnapshot("agent:sess-gee-a");
-    assert.equal(agentSnap.layers.length, 1);
-    assert.equal(agentSnap.layers[0]?.id, "art-flood-wuhan-1");
+    const agentWs = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-gee-a");
+    assert.equal(agentWs.orderedLayerIds.includes("art-flood-wuhan-1"), true);
   });
 
   const agentPane = view.getByTestId("host-agent-pane");
@@ -303,53 +294,40 @@ test("F01: Agent GeeScriptConfirmCard push-to-map & swipe renders in agent:${ses
 
   await waitFor(() => {
     assert.ok(
-      agentPane.querySelector('[data-testid="gee-map-hud"]') !== null,
-      "点击推送到地图后，Agent 右侧分屏地图必须真实渲染出 GEE 图层控制 HUD（不再掉入推图黑洞）"
-    );
-    assert.equal(
-      agentPane.querySelector('[data-testid="gee-layer-stack-panel"]'),
-      null,
-      "Agent 右侧分屏地图不得再渲染重复竞争的底部 gee-layer-stack-panel，统一由 GisLayerManagerPanel 管理"
-    );
-    assert.ok(
       agentPane.querySelector('[data-testid="raster-colorbar-legend-card"]') !== null,
       "带色带元数据的栅格推送后，Agent 分屏地图应渲染可折叠色带图例卡"
     );
   });
-  assert.ok(
-    manualPane.querySelector('[data-testid="gee-map-hud"]') === null,
-    "手动地图工作台绝不能出现 Agent 会话推送的 GEE 图层 HUD"
+  assert.equal(
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["art-flood-wuhan-1"],
+    undefined,
+    "manual 工作区必须保持零污染"
   );
   assert.equal(
-    getGeeLayerStoreSnapshot("manual").layers.length,
-    0,
-    "manual 工作区必须保持 0 图层零污染"
-  );
-  assert.equal(
-    getGeeLayerStoreSnapshot("agent:sess-gee-b").layers.length,
-    0,
-    "其他 Agent 会话工作区必须保持 0 图层零污染"
+    unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-gee-b").layersById["art-flood-wuhan-1"],
+    undefined,
+    "其他 Agent 会话工作区必须保持零污染"
   );
 
   // 2. Click "开启卷帘对比" in Agent chat
   fireEvent.click(swipeBtn);
   await waitFor(() => {
-    const agentSnap = getGeeLayerStoreSnapshot("agent:sess-gee-a");
-    assert.equal(agentSnap.swipe.enabled, true, "Agent 分屏地图卷帘状态应已开启");
-    assert.equal(agentSnap.swipe.leftLayerId, "art-flood-wuhan-1-before");
-    assert.equal(agentSnap.swipe.rightLayerId, "art-flood-wuhan-1-after");
+    const agentWs = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-gee-a");
+    assert.equal(agentWs.swipe.active, true, "Agent 分屏地图卷帘状态应已开启");
+    assert.equal(agentWs.swipe.leftLayerId, "art-flood-wuhan-1-before");
+    assert.equal(agentWs.swipe.rightLayerId, "art-flood-wuhan-1-after");
     assert.ok(
-      agentPane.querySelector('[data-testid="gee-swipe-divider"]') !== null,
+      agentPane.querySelector('[data-testid="map-swipe-divider"]') !== null,
       "Agent 分屏地图应真实渲染出卷帘分割滑条"
     );
   });
   assert.equal(
-    getGeeLayerStoreSnapshot("manual").swipe.enabled,
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").swipe.active,
     false,
     "Agent 开启卷帘对比绝不能污染手动地图工作台的 swipe 状态"
   );
   assert.ok(
-    manualPane.querySelector('[data-testid="gee-swipe-divider"]') === null,
+    manualPane.querySelector('[data-testid="map-swipe-divider"]') === null,
     "手动地图工作台绝不能出现 Agent 开启的卷帘分割条"
   );
 
@@ -358,13 +336,11 @@ test("F01: Agent GeeScriptConfirmCard push-to-map & swipe renders in agent:${ses
     pushGeeArtifactToMap(MANUAL_NDVI_ARTIFACT, "single", "manual");
   });
   await waitFor(() => {
-    assert.equal(getGeeLayerStoreSnapshot("manual").layers.length, 1);
-    assert.equal(getGeeLayerStoreSnapshot("manual").layers[0]?.id, "art-manual-ndvi-1");
-    assert.ok(manualPane.querySelector('[data-testid="gee-map-hud"]') !== null);
+    assert.ok(unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["art-manual-ndvi-1"]);
   });
   assert.equal(
-    getGeeLayerStoreSnapshot("agent:sess-gee-a").layers.some((l) => l.id === "art-manual-ndvi-1"),
-    false,
+    unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-gee-a").layersById["art-manual-ndvi-1"],
+    undefined,
     "手动工作台新增 GEE 图层绝不能反向污染 Agent 会话分屏地图"
   );
 
@@ -372,39 +348,39 @@ test("F01: Agent GeeScriptConfirmCard push-to-map & swipe renders in agent:${ses
   const syncToWorkbenchBtn = await waitFor(() => view.getByTestId("btn-sync-agent-to-workbench"));
   fireEvent.click(syncToWorkbenchBtn);
   await waitFor(() => {
-    const manualAfterHandoff = getGeeLayerStoreSnapshot("manual");
+    const manualAfterHandoff = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
     assert.ok(
-      manualAfterHandoff.layers.some((l) => l.id === "art-flood-wuhan-1-before"),
+      manualAfterHandoff.layersById["art-flood-wuhan-1-before"],
       "用户显式点击同步到地图工作台后，应将当前会话 GEE 图层复制到 manual 工作区"
     );
-    assert.equal(manualAfterHandoff.swipe.enabled, true);
+    assert.equal(manualAfterHandoff.swipe.active, true);
     assert.ok(
-      manualPane.querySelector('[data-testid="gee-swipe-divider"]') !== null,
+      manualPane.querySelector('[data-testid="map-swipe-divider"]') !== null,
       "同步到地图工作台后，manual 工作区应同步获得卷帘对比图层与分割条"
     );
   });
 });
 
 test("F01: draft workspace migration and reset preserve strict multi-session & manual isolation", () => {
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   pushGeeArtifactToMap(MANUAL_NDVI_ARTIFACT, "single", "manual");
   pushGeeArtifactToMap(AGENT_SWIPE_ARTIFACT, "swipe", "agent:draft");
 
-  assert.equal(getGeeLayerStoreSnapshot("agent:draft").layers.length, 2);
-  assert.equal(getGeeLayerStoreSnapshot("agent:draft").swipe.enabled, true);
-  assert.equal(getGeeLayerStoreSnapshot("manual").layers.length, 1);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("agent:draft").orderedLayerIds.length, 2);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("agent:draft").swipe.active, true);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds.length, 1);
 
-  migrateWorkspaceGeeLayers("agent:draft", "agent:sess-created-1");
-  assert.equal(getGeeLayerStoreSnapshot("agent:draft").layers.length, 0);
-  assert.equal(getGeeLayerStoreSnapshot("agent:sess-created-1").layers.length, 2);
-  assert.equal(getGeeLayerStoreSnapshot("agent:sess-created-1").swipe.enabled, true);
-  assert.equal(getGeeLayerStoreSnapshot("manual").layers.length, 1);
+  unifiedMapLayerStore.migrateWorkspace("agent:draft", "agent:sess-created-1");
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("agent:draft").orderedLayerIds.length, 0);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-created-1").orderedLayerIds.length, 2);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-created-1").swipe.active, true);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds.length, 1);
 
   pushGeeArtifactToMap(AGENT_SWIPE_ARTIFACT, "single", "agent:draft");
-  resetWorkspaceGeeLayers("agent:draft");
-  assert.equal(getGeeLayerStoreSnapshot("agent:draft").layers.length, 0);
-  assert.equal(getGeeLayerStoreSnapshot("agent:sess-created-1").layers.length, 2);
-  assert.equal(getGeeLayerStoreSnapshot("manual").layers.length, 1);
+  unifiedMapLayerStore.resetWorkspace("agent:draft");
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("agent:draft").orderedLayerIds.length, 0);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-created-1").orderedLayerIds.length, 2);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds.length, 1);
 });
 
 test("PR148-E2E: ManualWorkbench stays pinned to manual workspace, union zoomTarget syncs on handoff, and HUD prevents wrap/collision", () => {
@@ -428,7 +404,7 @@ test("PR148-E2E: ManualWorkbench stays pinned to manual workspace, union zoomTar
   );
 
   // 2. Seasonal date tags disambiguate identical NDVI (median) titles
-  resetGeeLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   assert.equal(formatCompactGeeDateRangeTag("2025-06-01", "2025-08-31"), "2025-06~08");
   assert.equal(formatCompactGeeDateRangeTag("2025-09-01", "2025-11-30"), "2025-09~11");
   assert.equal(formatCompactGeeDateRangeTag("2025-11-01", "2026-02-28"), "2025-11~2026-02");
@@ -469,50 +445,33 @@ test("PR148-E2E: ManualWorkbench stays pinned to manual workspace, union zoomTar
 
   pushGeeArtifactToMap(summerNdvi, "single", "agent:sess-hefei");
   pushGeeArtifactToMap(autumnNdvi, "single", "agent:sess-hefei");
-  setGeeSwipeState(
-    {
-      enabled: true,
-      leftLayerId: "art-hefei-summer",
-      rightLayerId: "art-hefei-autumn",
-      positionPct: 35,
-    },
-    "agent:sess-hefei"
-  );
-
-  const agentSnap = getGeeLayerStoreSnapshot("agent:sess-hefei");
-  assert.equal(agentSnap.layers.find((l) => l.id === "art-hefei-summer")?.title, "NDVI (median · 2025-06~08)");
-  assert.equal(agentSnap.layers.find((l) => l.id === "art-hefei-autumn")?.title, "NDVI (median · 2025-09~11)");
-
-  // Manual workspace remains completely empty before explicit sync
-  assert.equal(getGeeLayerStoreSnapshot("manual").layers.length, 0);
-  assert.equal(getGeeLayerStoreSnapshot("manual").swipe.enabled, false);
-
-  // Explicit sync copies layers, swipe, AND union zoomTarget + viewportCommand to manual
-  const copied = copyWorkspaceGeeLayersToManual("agent:sess-hefei");
-  assert.equal(copied, 2);
-  const manualCloud = getGeeLayerStoreSnapshot("manual");
-  assert.equal(manualCloud.layers.length, 2);
-  assert.equal(manualCloud.swipe.enabled, true);
-  assert.equal(manualCloud.swipe.positionPct, 35);
-  assert.deepEqual(manualCloud.zoomTarget?.bbox, [117.15, 31.78, 117.45, 31.98]);
-  const manualWs = getMapLayerStoreSnapshot().workspaces.manual;
-  assert.deepEqual(manualWs?.viewportCommand?.bbox, {
-    west: 117.15,
-    south: 31.78,
-    east: 117.45,
-    north: 31.98,
-    crs: "EPSG:4326",
+  unifiedMapLayerStore.setSwipeState("agent:sess-hefei", {
+    active: true,
+    leftLayerId: "art-hefei-summer",
+    rightLayerId: "art-hefei-autumn",
+    splitRatio: 0.35,
   });
 
-  // 3. GeeLayerStackHud respects bottomOffsetPx and prevents 卷帘对比 wrap
-  const hudView = render(
-    <GeeLayerStackHud workspaceId="agent:sess-hefei" bottomOffsetPx={160} />
-  );
-  const container = hudView.getByTestId("gee-layer-stack-container") as HTMLElement;
-  assert.equal(container.style.bottom, "160px");
-  const swipeToggle = hudView.getByTestId("gee-toggle-swipe-btn") as HTMLElement;
-  assert.ok(swipeToggle.className.includes("whitespace-nowrap"));
-  assert.ok(swipeToggle.className.includes("shrink-0"));
-  assert.ok(hudView.getByTestId("gee-swipe-left-badge").textContent?.includes("2025-06~08"));
-  assert.ok(hudView.getByTestId("gee-swipe-right-badge").textContent?.includes("2025-09~11"));
+  const agentWs = unifiedMapLayerStore.getWorkspaceSnapshot("agent:sess-hefei");
+  assert.equal(agentWs.layersById["art-hefei-summer"]?.title, "NDVI (median · 2025-06~08)");
+  assert.equal(agentWs.layersById["art-hefei-autumn"]?.title, "NDVI (median · 2025-09~11)");
+
+  // Manual workspace remains completely empty before explicit sync
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").orderedLayerIds.length, 0);
+  assert.equal(unifiedMapLayerStore.getWorkspaceSnapshot("manual").swipe.active, false);
+
+  // Explicit sync copies layers, swipe, AND union viewportCommand to manual
+  const copied = unifiedMapLayerStore.copyWorkspaceTo("agent:sess-hefei", "manual");
+  assert.equal(copied, 2);
+  const manualWs = unifiedMapLayerStore.getWorkspaceSnapshot("manual");
+  assert.equal(manualWs.orderedLayerIds.length, 2);
+  assert.equal(manualWs.swipe.active, true);
+  assert.equal(Math.round(manualWs.swipe.splitRatio * 100), 35);
+  assert.deepEqual(manualWs.viewportCommand?.bbox, [117.15, 31.78, 117.45, 31.98]);
+
+  // 3. MapSwipeCompareHud renders origin-agnostic swipe status bar cleanly
+  const hudView = render(<MapSwipeCompareHud workspaceId="agent:sess-hefei" />);
+  const statusBar = hudView.getByTestId("scene-swipe-status-bar");
+  assert.ok(statusBar.textContent?.includes("2025-06~08"));
+  assert.ok(statusBar.textContent?.includes("2025-09~11"));
 });

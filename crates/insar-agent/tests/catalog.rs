@@ -404,13 +404,15 @@ fn runtime_tool_boundaries_are_declared_and_consistent() {
         "open_science_discover",
         "open_science_query_vector",
         "open_science_materialize",
+        "egms_discover",
+        "egms_materialize",
     ] {
         assert!(
             runtime_ids.contains(expected),
             "{expected} must declare boundaries"
         );
     }
-    assert_eq!(runtime_ids.len(), 44);
+    assert_eq!(runtime_ids.len(), 46);
     for id in [
         "remote_compute_list_profiles",
         "remote_compute_preflight",

@@ -118,9 +118,11 @@ export interface WaybackPointInspectResponse {
   items: WaybackReleaseCaptureInfo[];
   inspected_count: number;
   total_count: number;
+  failed_count?: number;
   partial: boolean;
   timed_out: boolean;
   cancelled: boolean;
+  error?: string | null;
 }
 
 export interface AnnotatedWaybackReleaseCaptureInfo extends WaybackReleaseCaptureInfo {

@@ -175,7 +175,7 @@ import {
   type GeodataRasterOverlaySpec,
   type SyncedAgentMapLayer,
 } from "@/components/WorkbenchMap";
-import type { MapWorkspaceId } from "@/lib/mapLayerStore";
+import type { MapWorkspaceId } from "@/lib/mapLayers/unifiedTypes";
 import { ORBIT_LEGEND_LABELS_EN } from "@/shell/api/orbitTerms";
 import { isSettingsModalOpen } from "@/shell/api/settingsModalLayer";
 import { InplaceLoginCard } from "@/shell/components/InplaceLoginCard";

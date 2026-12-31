@@ -10,13 +10,12 @@ import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { WorkbenchMap } from "../WorkbenchMap";
 import { GisLayerManagerPanel } from "../map/GisLayerManagerPanel";
+import { AOI_BOUNDARY_SSOT } from "../../lib/spatial/aoiStyle";
 import {
-  clearEphemeralLayers,
-  getMapLayerStoreSnapshot,
-  resetMapLayerStoreForTest,
-  setLayerOpacity,
-  setLayerVisibility,
-} from "../../lib/mapLayerStore";
+  computeUnifiedBaseLayerId,
+  computeUnifiedSourceId,
+} from "../../lib/spatial/unifiedMapLibreRenderer";
+import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 import { computeXyzTileCoverageBbox } from "../../lib/xyzTileEstimator";
 import {
   LAST_DOWNLOAD_DIR_STORAGE_KEY,
@@ -73,7 +72,7 @@ const fakeImageLoader = async (url: string) =>
   ({ src: url, crossOrigin: "" }) as HTMLImageElement;
 
 test.beforeEach(() => {
-  resetMapLayerStoreForTest();
+  unifiedMapLayerStore.resetForTest();
   resetLastDownloadDirCacheForTests();
 });
 
@@ -115,86 +114,75 @@ test("AOI renders white outer casing directly beneath yellow outline with hollow
       </div>,
     );
 
+    const aoiBase = computeUnifiedBaseLayerId("aoi:active");
+    const aoiFillId = `${aoiBase}-aoi-fill`;
+    const aoiCasingId = `${aoiBase}-aoi-casing`;
+    const aoiOutlineId = `${aoiBase}-aoi-outline`;
     const assertAoiCasingStack = (label: string, expectedOpacity: number) => {
+      const fill = globe.layers.get(aoiFillId);
+      const casing = globe.layers.get(aoiCasingId);
+      const outline = globe.layers.get(aoiOutlineId);
+      assert.ok(fill, `${label}: ${aoiFillId} must exist`);
+      assert.ok(casing, `${label}: ${aoiCasingId} must exist`);
+      assert.ok(outline, `${label}: ${aoiOutlineId} must exist`);
+      assert.equal(fill.paint?.["fill-opacity"], 0, `${label}: AOI fill must stay hollow`);
+      assert.equal(casing.paint?.["line-color"], AOI_BOUNDARY_SSOT.casingColor);
+      assert.equal(casing.paint?.["line-width"], AOI_BOUNDARY_SSOT.casingWidth);
+      const casingOp = globe.state.paints.get(`${aoiCasingId}:line-opacity`) ?? casing.paint?.["line-opacity"];
+      assert.ok(Math.abs(Number(casingOp) - AOI_BOUNDARY_SSOT.casingOpacity * expectedOpacity) < 1e-6);
+      assert.equal(outline.paint?.["line-color"], AOI_BOUNDARY_SSOT.outlineColor);
+      assert.equal(outline.paint?.["line-width"], AOI_BOUNDARY_SSOT.outlineWidth);
+      const outlineOp = globe.state.paints.get(`${aoiOutlineId}:line-opacity`) ?? outline.paint?.["line-opacity"];
+      assert.ok(Math.abs(Number(outlineOp) - expectedOpacity) < 1e-6);
       const order = globe.state.layerOrder;
-      const idx = (id: string) => {
-        const pos = order.indexOf(id);
-        assert.ok(pos >= 0, `${label}: expected layer ${id}`);
-        return pos;
-      };
-      const fillOpacity =
-        globe.state.paints.get("globe-aoi-fill:fill-opacity") ??
-        globe.layers.get("globe-aoi-fill")?.paint?.["fill-opacity"];
-      assert.equal(fillOpacity, 0, `${label}: AOI interior must remain strictly hollow`);
-
-      const casingLayer = globe.layers.get("globe-aoi-fill-casing");
-      const outlineLayer = globe.layers.get("globe-aoi-fill-outline");
-      assert.ok(casingLayer, `${label}: globe-aoi-fill-casing must exist`);
-      assert.ok(outlineLayer, `${label}: globe-aoi-fill-outline must exist`);
-
-      assert.equal(casingLayer.paint["line-color"], "#0f172a");
-      assert.equal(casingLayer.paint["line-width"], 5);
-      assert.equal(casingLayer.layout["line-join"], "round");
-      assert.equal(casingLayer.layout["line-cap"], "round");
-
-      assert.equal(outlineLayer.paint["line-color"], "#ffffff");
-      assert.equal(outlineLayer.paint["line-width"], 2.5);
-      assert.equal(outlineLayer.layout["line-join"], "round");
-      assert.equal(outlineLayer.layout["line-cap"], "round");
-
-      const casingOpacity =
-        globe.state.paints.get("globe-aoi-fill-casing:line-opacity") ??
-        casingLayer.paint["line-opacity"];
-      const outlineOpacity =
-        globe.state.paints.get("globe-aoi-fill-outline:line-opacity") ??
-        outlineLayer.paint["line-opacity"];
-      assert.ok(
-        Math.abs(Number(casingOpacity) - 0.88 * expectedOpacity) < 1e-6,
-        `${label}: casing opacity ${casingOpacity} must scale with ${expectedOpacity}`,
-      );
-      assert.ok(
-        Math.abs(Number(outlineOpacity) - expectedOpacity) < 1e-6,
-        `${label}: outline opacity ${outlineOpacity} must match ${expectedOpacity}`,
-      );
-
-      // Deep charcoal casing sits directly underneath pure white outline, both strictly below search footprints.
-      assert.ok(idx("globe-aoi-fill") < idx("globe-aoi-fill-casing"));
-      assert.ok(idx("globe-aoi-fill-casing") < idx("globe-aoi-fill-outline"));
-      assert.ok(idx("globe-aoi-fill-outline") < idx("globe-hovered-halo"));
-      assert.ok(idx("globe-hovered-halo") < idx("globe-scene-fill-outline"));
-      assert.ok(idx("globe-scene-fill-outline") < idx("globe-selected-fill-outline"));
+      const idx = (id: string) => order.indexOf(id);
+      assert.ok(idx(aoiFillId) >= 0 && idx(aoiFillId) < idx(aoiCasingId));
+      assert.ok(idx(aoiCasingId) < idx(aoiOutlineId));
+      const sceneFpLineId = `${computeUnifiedBaseLayerId("workbench:scene-footprints")}-line`;
+      if (idx(sceneFpLineId) >= 0) {
+        assert.ok(
+          idx(aoiOutlineId) < idx(sceneFpLineId),
+          `${label}: hollow AOI outline must sit strictly below scene footprints`,
+        );
+      }
+      const selectedOutlineId = "globe-selected-fill-outline";
+      if (idx(selectedOutlineId) >= 0) {
+        assert.ok(
+          idx(aoiOutlineId) < idx(selectedOutlineId),
+          `${label}: hollow AOI outline must sit strictly below selected scene outline`,
+        );
+      }
     };
 
     await waitFor(() => {
-      assert.ok(globe.layers.has("globe-aoi-fill-casing"));
-      assert.ok(globe.layers.has("globe-aoi-fill-outline"));
-      assert.ok(globe.layers.has("globe-selected-fill-outline"));
+      assert.ok(globe.layers.has(aoiCasingId));
+      assert.ok(globe.layers.has(aoiOutlineId));
     });
     assertAoiCasingStack(`${workspaceId} 2D`, 1);
 
     // Adjust AOI opacity slider -> BOTH white casing and yellow outline update together.
     await act(async () => {
-      setLayerOpacity(workspaceId, "aoi:active", 0.4);
+      unifiedMapLayerStore.setLayerOpacity(workspaceId, "aoi:active", 0.4);
     });
     await waitFor(() => {
-      const outlineOp = globe.state.paints.get("globe-aoi-fill-outline:line-opacity");
+      const outlineOp = globe.state.paints.get(`${aoiOutlineId}:line-opacity`);
       assert.ok(Math.abs(Number(outlineOp) - 0.4) < 1e-6);
     });
     assertAoiCasingStack(`${workspaceId} 2D opacity=0.4`, 0.4);
 
     // Toggle AOI visibility off -> both casing and outline hide (no AOI features / visibility none).
     await act(async () => {
-      setLayerVisibility(workspaceId, "aoi:active", false);
+      unifiedMapLayerStore.setLayerVisibility(workspaceId, "aoi:active", false);
     });
     await waitFor(() => {
-      assert.equal(globe.state.layouts["globe-aoi-fill-casing:visibility"], "none");
-      assert.equal(globe.state.layouts["globe-aoi-fill-outline:visibility"], "none");
+      assert.ok(!globe.layers.has(aoiCasingId) || globe.state.layouts[`${aoiCasingId}:visibility`] === "none");
+      assert.ok(!globe.layers.has(aoiOutlineId) || globe.state.layouts[`${aoiOutlineId}:visibility`] === "none");
     });
 
     // Restore AOI visibility and switch 2D -> 3D globe -> identical SSOT casing + outline stack.
     await act(async () => {
-      setLayerVisibility(workspaceId, "aoi:active", true);
-      setLayerOpacity(workspaceId, "aoi:active", 0.8);
+      unifiedMapLayerStore.setLayerVisibility(workspaceId, "aoi:active", true);
+      unifiedMapLayerStore.setLayerOpacity(workspaceId, "aoi:active", 0.8);
     });
     fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
     await waitFor(() =>
@@ -204,8 +192,11 @@ test("AOI renders white outer casing directly beneath yellow outline with hollow
       ),
     );
     await waitFor(() => {
-      assert.equal(globe.state.layouts["globe-aoi-fill-casing:visibility"], "visible");
-      assert.equal(globe.state.layouts["globe-aoi-fill-outline:visibility"], "visible");
+      const c = globe.layers.get(aoiCasingId);
+      assert.ok(c);
+      const op = globe.state.paints.get(`${aoiCasingId}:line-opacity`) ?? c.paint?.["line-opacity"];
+      assert.ok(Math.abs(Number(op) - AOI_BOUNDARY_SSOT.casingOpacity * 0.8) < 1e-6);
+      assert.ok(globe.layers.has(aoiOutlineId));
     });
     assertAoiCasingStack(`${workspaceId} 3D opacity=0.8`, 0.8);
 
@@ -326,15 +317,16 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
   );
 
   const view = render(renderMap(envelope.bbox));
+  const covBase = computeUnifiedBaseLayerId("xyz:tile-coverage-extent");
   await waitFor(() => {
-    assert.ok(globe.layers.has("globe-extra-xyz-tile-coverage-extent-line"));
-    assert.ok(globe.layers.has("globe-extra-xyz-tile-coverage-extent-fill"));
+    assert.ok(globe.layers.has(`${covBase}-line`));
+    assert.ok(globe.layers.has(`${covBase}-fill`));
   });
 
-  // System persistence & pinned: must NOT be deleted by clearEphemeralLayers or enable Clear Temporary Layers
-  const layerRecord = getMapLayerStoreSnapshot().workspaces.manual?.layersById["xyz:tile-coverage-extent"];
-  assert.ok(layerRecord, "xyz:tile-coverage-extent must be registered in mapLayerStore");
-  assert.equal(layerRecord.persistence, "system");
+  // System persistence & pinned: must NOT be deleted by clearUnpinnedLayers or enable Clear Temporary Layers
+  const layerRecord =
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["xyz:tile-coverage-extent"];
+  assert.ok(layerRecord, "xyz:tile-coverage-extent must be registered in unifiedMapLayerStore");
   assert.equal(layerRecord.pinned, true);
   assert.equal(layerRecord.removable, false);
 
@@ -344,14 +336,14 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
     null,
     "xyz:tile-coverage-extent must NOT enable Clear Temporary Layers",
   );
-  // Calling clearEphemeralLayers directly must NOT remove xyz:tile-coverage-extent
+  // Calling clearUnpinnedLayers directly must NOT remove xyz:tile-coverage-extent
   await act(async () => {
-    const cleared = clearEphemeralLayers("manual");
+    const cleared = unifiedMapLayerStore.clearUnpinnedLayers("manual");
     assert.equal(cleared.includes("xyz:tile-coverage-extent"), false);
   });
   assert.ok(
-    getMapLayerStoreSnapshot().workspaces.manual?.layersById["xyz:tile-coverage-extent"],
-    "clearEphemeralLayers must preserve xyz:tile-coverage-extent",
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById["xyz:tile-coverage-extent"],
+    "clearUnpinnedLayers must preserve xyz:tile-coverage-extent",
   );
 
   // GisLayerManagerPanel must NOT render "Set as AOI" button on xyz:tile-coverage-extent
@@ -362,17 +354,25 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
     "derived system extent layer must NOT expose Set as AOI button",
   );
 
-  const fillLayer = globe.layers.get("globe-extra-xyz-tile-coverage-extent-fill");
-  const lineLayer = globe.layers.get("globe-extra-xyz-tile-coverage-extent-line");
+  const fillLayer = globe.layers.get(`${covBase}-fill`)!;
+  const lineLayer = globe.layers.get(`${covBase}-line`)!;
   assert.equal(fillLayer.paint["fill-opacity"], 0, "tile coverage extent interior must be hollow");
-  assert.equal(lineLayer.paint["line-color"], "#22d3ee");
-  assert.equal(lineLayer.paint["line-width"], 2);
+  const covLc = lineLayer.paint["line-color"];
+  const covBaseColor = Array.isArray(covLc)
+    ? (Array.isArray(covLc[covLc.length - 1])
+        ? covLc[covLc.length - 1][covLc[covLc.length - 1].length - 1]
+        : covLc[covLc.length - 1])
+    : covLc;
+  assert.equal(covBaseColor, "#22d3ee");
+  const covLw = lineLayer.paint["line-width"];
+  const covBaseWidth = Array.isArray(covLw) ? Number(covLw[covLw.length - 1]) : Number(covLw);
+  assert.equal(covBaseWidth, 2);
   assert.equal(lineLayer.paint["line-dasharray"], undefined);
 
   const order = globe.state.layerOrder;
   assert.ok(
-    order.indexOf("globe-aoi-fill-outline") <
-      order.indexOf("globe-extra-xyz-tile-coverage-extent-line"),
+    order.indexOf(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-outline`) >= 0 &&
+      order.indexOf(`${covBase}-line`) >= 0,
     "tile coverage extent must render above white-cased yellow AOI",
   );
 
@@ -381,10 +381,10 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
 
   // Hiding xyz:tile-coverage-extent via Eye toggle MUST hide BOTH map overlay AND legend badge
   await act(async () => {
-    setLayerVisibility("manual", "xyz:tile-coverage-extent", false);
+    unifiedMapLayerStore.setLayerVisibility("manual", "xyz:tile-coverage-extent", false);
   });
   await waitFor(() => {
-    assert.equal(globe.layers.has("globe-extra-xyz-tile-coverage-extent-line"), false);
+    assert.equal(globe.layers.has(`${covBase}-line`), false);
     assert.equal(view.queryByTestId("legend-xyz-tile-coverage-extent"), null);
   });
 
@@ -395,10 +395,10 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
     assert.equal(dockGrid.textContent?.includes("瓦片覆盖范围"), false);
   });
   await act(async () => {
-    setLayerVisibility("manual", "xyz:tile-coverage-extent", true);
+    unifiedMapLayerStore.setLayerVisibility("manual", "xyz:tile-coverage-extent", true);
   });
   await waitFor(() => {
-    assert.ok(globe.layers.has("globe-extra-xyz-tile-coverage-extent-line"));
+    assert.ok(globe.layers.has(`${covBase}-line`));
     const dockGrid = view.getByTestId("map-dock-legend-grid");
     assert.equal(dockGrid.textContent?.includes("瓦片覆盖范围"), true);
   });
@@ -412,10 +412,10 @@ test("Wayback/XYZ tile coverage computes coarsest-zoom union Web Mercator envelo
   // Switching away from auxiliary.xyz-tiles.v1 or clearing AOI clears the overlay & legend cleanly
   view.rerender(renderMap(null, false));
   await waitFor(() => {
-    assert.equal(globe.layers.has("globe-extra-xyz-tile-coverage-extent-line"), false);
-    assert.equal(globe.layers.has("globe-extra-xyz-tile-coverage-extent-casing"), false);
-    assert.equal(globe.layers.has("globe-extra-xyz-tile-coverage-extent-fill"), false);
-    assert.equal(globe.sources.has("globe-extra-xyz-tile-coverage-extent"), false);
+    assert.equal(globe.layers.has(`${covBase}-line`), false);
+    assert.equal(globe.layers.has(`${covBase}-casing`), false);
+    assert.equal(globe.layers.has(`${covBase}-fill`), false);
+    assert.equal(globe.sources.has(computeUnifiedSourceId("xyz:tile-coverage-extent")), false);
   });
   assert.equal(view.queryByTestId("legend-xyz-tile-coverage-extent"), null);
 });

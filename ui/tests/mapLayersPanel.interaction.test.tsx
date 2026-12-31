@@ -9,12 +9,14 @@ import { cleanup, fireEvent, render } from "../src/test-utils/render-harness";
 import { createMapLibreRuntime } from "../src/test-utils/mapLibreRuntime";
 import { act, waitFor } from "@testing-library/react";
 import { LOCALE_STORAGE_KEY } from "../src/i18n";
+import { unifiedMapLayerStore } from "../src/lib/mapLayers/unifiedMapLayerStore";
+import { computeUnifiedBaseLayerId, computeUnifiedSourceId } from "../src/lib/spatial/unifiedMapLibreRenderer";
 import {
-  getMapLayerStoreSnapshot,
-  registerExternalMapLayer,
-  resetMapLayerStoreForTest,
-  setGroupVisibility,
-} from "../src/lib/mapLayerStore";
+  getUnifiedTestSnapshot as getMapLayerStoreSnapshot,
+  registerExternalUnifiedTestLayer as registerExternalMapLayer,
+  resetUnifiedTestStore as resetMapLayerStoreForTest,
+  setUnifiedTestGroupVisibility as setGroupVisibility,
+} from "../src/test-utils/unifiedLayerTestHelper";
 import {
   ANCHOR_AOI_TOP,
   ANCHOR_RASTER_TOP,
@@ -122,7 +124,7 @@ test("Layers button opens the production Variant A manager backed by the unified
   assert.ok(toggle, "footprint visibility toggle must render");
   fireEvent.click(toggle!);
   const record = getMapLayerStoreSnapshot().workspaces.manual.layersById["workbench:scene-footprints"];
-  assert.equal(record?.visible, false);
+  assert.equal(record?.style.visible, false);
   assert.equal(footprintsRow.getAttribute("data-visible"), "false");
 });
 
@@ -142,16 +144,14 @@ test("declarative external overlays plug into the production panel without map e
   const view = mountMap();
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
   const row = view.getByTestId("gis-layer-row-insar:los-velocity");
-  assert.equal(row.getAttribute("data-origin"), "external");
+  assert.equal(row.getAttribute("data-origin"), "open_science");
   assert.ok(row.textContent?.includes("InSAR LOS Velocity"));
-  assert.ok(row.textContent?.includes("扩展"));
+  assert.ok(row.textContent?.includes("开放科学"));
 });
 
 test("Agent workspace never imports Manual GEE layers into its unified store", async () => {
-  const { pushGeeMapLayer, resetGeeLayerStoreForTest } = await import("../src/lib/geeCloudSuiteClient");
-  resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
-  pushGeeMapLayer({
+  unifiedMapLayerStore.upsertLayer("manual", { origin: "gee_cloud", renderKind: "cog_image", payload: { renderKind: "cog_image", imageUrl: "data:image/png;base64,AA==", bounds: [AOI.west, AOI.south, AOI.east, AOI.north] }, bbox: [AOI.west, AOI.south, AOI.east, AOI.north], title: "NDVI",
     id: "manual-gee-ndvi",
     title: "Manual GEE NDVI",
     datasetId: "manual",
@@ -198,7 +198,7 @@ test("Agent workspace never imports Manual GEE layers into its unified store", a
   const agentStore = getMapLayerStoreSnapshot().workspaces["agent:session-1"];
   assert.equal(agentStore.orderedLayerIds.some((id) => id.startsWith("gee:")), false);
   assert.equal(view.queryByTestId("gis-layer-row-gee:manual-gee-ndvi"), null);
-  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  await waitFor(() => assert.ok(globe.layers.has(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`)));
   assert.ok(!globe.state.layerOrder.some(id => id.includes("manual-gee-ndvi")));
   cleanup();
 });
@@ -253,14 +253,14 @@ test("external overlays mount in the live 2D MapLibre renderer honoring store or
       />
     </div>,
   );
-  const raster = "globe-image-insar:los-velocity-https://example.invalid/insar.png";
-  const vector = "globe-external-vector:insar:coherence";
+  const raster = computeUnifiedBaseLayerId("insar:los-velocity");
+  const vector = `${computeUnifiedBaseLayerId("insar:coherence")}-fill`;
   await waitFor(() => assert.ok(globe.layers.has(raster) && globe.layers.has(vector)));
-  assert.equal(globe.sources.get(raster).type, "image");
-  assert.equal(globe.sources.get(vector).type, "geojson");
+  assert.equal(globe.sources.get(computeUnifiedSourceId("insar:los-velocity")).type, "image");
+  assert.equal(globe.sources.get(computeUnifiedSourceId("insar:coherence")).type, "geojson");
   const order = globe.state.layerOrder;
   assert.ok(order.indexOf(raster) < order.indexOf(ANCHOR_RASTER_TOP));
-  assert.ok(order.indexOf(raster) < order.indexOf("globe-aoi-fill"));
+  assert.ok(order.indexOf(raster) < order.indexOf(`${computeUnifiedBaseLayerId("aoi:active")}-aoi-fill`));
   assert.ok(order.indexOf(raster) < order.indexOf(vector));
   assert.ok(order.indexOf(vector) < order.indexOf(ANCHOR_VECTOR_TOP));
   assert.ok(order.indexOf(vector) < order.indexOf(ANCHOR_AOI_TOP));
@@ -268,27 +268,20 @@ test("external overlays mount in the live 2D MapLibre renderer honoring store or
 });
 
 test("hiding the GEE overlay group removes GEE layers from the live MapLibre renderer", async () => {
-  const { pushGeeMapLayer, resetGeeLayerStoreForTest } = await import("../src/lib/geeCloudSuiteClient");
-  resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
-  pushGeeMapLayer({
+  unifiedMapLayerStore.upsertLayer("manual", {
     id: "manual-gee-ndvi",
+    origin: "gee_cloud",
+    renderKind: "cog_image",
     title: "Manual GEE NDVI",
-    datasetId: "manual",
-    operation: "ndvi",
     bbox: [110, 30, 111, 31],
-    previewDataUrl: "data:image/png;base64,AA==",
-    visible: true,
-    opacity: 0.88,
-    pinned: false,
-    tileUrlTemplate: null,
-    vectorGeoJson: null,
-    visMin: 0,
-    visMax: 1,
-    palette: ["#8c510a"],
-    unit: "NDVI",
+    style: { visible: true, opacity: 0.88, blendMode: "normal" },
+    payload: {
+      renderKind: "cog_image",
+      imageUrl: "data:image/png;base64,AA==",
+      bounds: [110, 30, 111, 31],
+    },
   });
-  const { getGeeLayerStoreSnapshot } = await import("../src/lib/geeCloudSuiteClient");
   const globe = createMapLibreRuntime();
   const view = render(
     <div style={{ width: 900, height: 640 }}>
@@ -315,40 +308,28 @@ test("hiding the GEE overlay group removes GEE layers from the live MapLibre ren
       />
     </div>,
   );
-  const layerId = makeReconcilerBaseLayerId("manual-gee-ndvi");
-  const sourceId = makeReconcilerSourceId("manual-gee-ndvi");
+  const layerId = computeUnifiedBaseLayerId("manual-gee-ndvi");
+  const sourceId = computeUnifiedSourceId("manual-gee-ndvi");
   await waitFor(() => assert.ok(globe.layers.has(layerId) && globe.sources.has(sourceId)));
-  assert.equal(
-    globe.layers.has("globe-image-gee-preview-manual-gee-ndvi-data:image/png;base64,AA=="),
-    false,
-    "registry-owned GEE raster must not double-mount on the legacy image path",
-  );
-  await act(async () => setGroupVisibility("manual", "overlay", false));
+  await act(async () => setGroupVisibility("manual", "rasters", false));
   await waitFor(() => assert.ok(!globe.layers.has(layerId) && !globe.sources.has(sourceId)));
   cleanup();
 });
 
 test("rerendering Manual -> Agent drops stale Manual GEE layers from the unified store", async () => {
-  const { pushGeeMapLayer, resetGeeLayerStoreForTest } = await import("../src/lib/geeCloudSuiteClient");
-  resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
-  pushGeeMapLayer({
+  unifiedMapLayerStore.upsertLayer("manual", {
     id: "manual-gee-ndvi",
+    origin: "gee_cloud",
+    renderKind: "cog_image",
     title: "Manual GEE NDVI",
-    datasetId: "manual",
-    operation: "ndvi",
     bbox: [110, 30, 111, 31],
-    previewDataUrl: "data:image/png;base64,AA==",
-    visible: true,
-    opacity: 0.88,
-    pinned: false,
-    tileUrlTemplate: null,
-    previewDataUrl: null,
-    vectorGeoJson: null,
-    visMin: 0,
-    visMax: 1,
-    palette: ["#8c510a"],
-    unit: "NDVI",
+    style: { visible: true, opacity: 0.88, blendMode: "normal" },
+    payload: {
+      renderKind: "cog_image",
+      imageUrl: "data:image/png;base64,AA==",
+      bounds: [110, 30, 111, 31],
+    },
   });
   const mapProps = {
     declutter: true,
@@ -375,7 +356,7 @@ test("rerendering Manual -> Agent drops stale Manual GEE layers from the unified
     </div>,
   );
   assert.ok(
-    getMapLayerStoreSnapshot().workspaces.manual.orderedLayerIds.some((id) => id === "gee:manual-gee-ndvi"),
+    getMapLayerStoreSnapshot().workspaces.manual.orderedLayerIds.some((id) => id === "manual-gee-ndvi"),
     "Manual workspace must contain the GEE layer",
   );
   // Rerender the same mounted map into an isolated Agent workspace
@@ -386,12 +367,12 @@ test("rerendering Manual -> Agent drops stale Manual GEE layers from the unified
   );
   const agentStore = getMapLayerStoreSnapshot().workspaces["agent:session-1"];
   assert.equal(
-    agentStore.orderedLayerIds.some((id) => id === "gee:manual-gee-ndvi"),
+    agentStore.orderedLayerIds.some((id) => id === "manual-gee-ndvi"),
     false,
     "Agent rerender must not leak stale Manual GEE layers",
   );
   assert.equal(
-    getMapLayerStoreSnapshot().workspaces.manual.orderedLayerIds.some((id) => id === "gee:manual-gee-ndvi"),
+    getMapLayerStoreSnapshot().workspaces.manual.orderedLayerIds.some((id) => id === "manual-gee-ndvi"),
     true,
     "Manual workspace must keep its own GEE layers",
   );

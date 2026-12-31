@@ -420,6 +420,7 @@ impl DesktopGeeAgentService {
         if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job")
             || crate::remote_compute_agent_tools::is_side_effect(tool_id)
             || crate::open_science_agent::is_side_effect(tool_id)
+            || crate::egms_agent::is_side_effect(tool_id)
         {
             let Some(plan_id) = input
                 .get("_eostage_approval_plan_id")
@@ -526,6 +527,56 @@ fn collect_geo_compute_open_science_ro_mounts(
     if !mount_bindings.iter().any(|b| b.alias == "open_science") {
         mount_bindings.push(insar_agent::compute_target::MountBinding {
             alias: "open_science".to_owned(),
+            uri: insar_agent::data_uri::DataURI::File { path: canon_dir },
+            read_only: true,
+        });
+    }
+}
+
+fn resolve_confined_egms_ro_dir(base_root: &Path) -> Option<PathBuf> {
+    let base_meta = std::fs::symlink_metadata(base_root).ok()?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return None;
+    }
+    let base_canon = std::fs::canonicalize(base_root).ok()?;
+    if crate::local_file_actions::sensitive_reason(&base_canon) {
+        return None;
+    }
+    let mut cursor = base_canon.clone();
+    for seg in ["downloads", "egms"] {
+        cursor.push(seg);
+        let meta = std::fs::symlink_metadata(&cursor).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    let dir_canon = std::fs::canonicalize(&cursor).ok()?;
+    if !dir_canon.starts_with(&base_canon)
+        || crate::local_file_actions::sensitive_reason(&dir_canon)
+    {
+        return None;
+    }
+    Some(dir_canon)
+}
+
+fn collect_geo_compute_egms_ro_mounts(
+    ws_rec: &insar_agent::WorkspaceRecord,
+    default_root: Option<&str>,
+    ro_mounts: &mut Vec<PathBuf>,
+    mount_bindings: &mut Vec<insar_agent::compute_target::MountBinding>,
+) {
+    let Ok(base) = crate::egms_commands::resolve_workspace_egms_root(ws_rec, default_root) else {
+        return;
+    };
+    let Some(canon_dir) = resolve_confined_egms_ro_dir(&base) else {
+        return;
+    };
+    if !ro_mounts.iter().any(|existing| existing == &canon_dir) {
+        ro_mounts.push(canon_dir.clone());
+    }
+    if !mount_bindings.iter().any(|b| b.alias == "egms") {
+        mount_bindings.push(insar_agent::compute_target::MountBinding {
+            alias: "egms".to_owned(),
             uri: insar_agent::data_uri::DataURI::File { path: canon_dir },
             read_only: true,
         });
@@ -1260,7 +1311,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         tools.extend([
             ToolDescription {
                 name: "toolset_activate".into(),
-                description: "按需激活专域工具包（gee / nisar / local_gis / mcp / hyp3 / remote_compute），避免首轮注入大量无关长 Schema；收到确认后下一轮即可直接调用解锁工具。".into(),
+                description: "按需激活专域工具包（gee / nisar / local_gis / mcp / hyp3 / remote_compute / egms），避免首轮注入大量无关长 Schema；收到确认后下一轮即可直接调用解锁工具。".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -1269,10 +1320,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         "toolsets": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 6,
+                            "maxItems": 7,
                             "items": {
                                 "type": "string",
-                                "enum": ["gee", "nisar", "local_gis", "mcp", "hyp3", "remote_compute"]
+                                "enum": ["gee", "nisar", "local_gis", "mcp", "hyp3", "remote_compute", "egms"]
                             },
                             "description": "要解锁的专域工具包名称列表"
                         }
@@ -1352,6 +1403,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         tools.extend(crate::insar_assistant_tools::extension_tools());
         tools.extend(crate::remote_compute_agent_tools::extension_tools());
         tools.extend(crate::open_science_agent::extension_tools());
+        tools.extend(crate::egms_agent::extension_tools());
         if std::env::var_os(insar_agent::geo_compute::DISABLE_GEO_COMPUTE_ENV)
             .is_none_or(|v| v != "1")
         {
@@ -1815,6 +1867,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if let Some(denied) = crate::open_science_agent::validate_input(tool_id, input) {
             return Some(denied);
         }
+        if let Some(denied) = crate::egms_agent::validate_input(tool_id, input) {
+            return Some(denied);
+        }
         let host_session_id = host_session_scope_from_input(input);
         let mut clean = input.clone();
         if let Some(obj) = clean.as_object_mut() {
@@ -2064,6 +2119,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if crate::insar_assistant_tools::is_read_only(tool_id)
             || crate::remote_compute_agent_tools::is_read_only(tool_id)
             || crate::open_science_agent::is_read_only(tool_id)
+            || crate::egms_agent::is_read_only(tool_id)
         {
             return true;
         }
@@ -2234,6 +2290,90 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     None
                 };
             return Some(Ok(crate::open_science_agent::execute(
+                tool_id,
+                &clean,
+                resolved_ws.as_ref().map(|(id, _)| id.as_str()),
+                resolved_ws.as_ref().map(|(_, p)| p.as_path()),
+                proxy_policy,
+            )));
+        }
+        if tool_id.starts_with("egms_") && crate::egms_agent::is_egms_tool(tool_id) {
+            if let Some(denied) = crate::egms_agent::validate_execution_input(tool_id, input) {
+                return Some(Ok(denied));
+            }
+            let clean = if crate::egms_agent::is_side_effect(tool_id) {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(value) => value,
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                let mut clean = input.clone();
+                if let Some(obj) = clean.as_object_mut() {
+                    obj.remove("_eostage_approval_plan_id");
+                }
+                clean
+            };
+            let proxy_policy = self.inner.0.ordinary_proxy_policy();
+            let resolved_ws: Option<(String, PathBuf)> =
+                if crate::egms_agent::is_side_effect(tool_id) {
+                    let data_root = self.inner.data_root();
+                    let default_root = self
+                        .inner
+                        .application_default_output_root()
+                        .ok()
+                        .flatten()
+                        .filter(|r| !r.trim().is_empty());
+                    let session_scope = host_session_scope_from_input(input);
+                    let explicit_ws_id = clean
+                        .get("workspace_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    // Fail closed on a stale/archived session preferred_workspace_id as well
+                    // as an explicit tool workspace_id instead of silently falling back.
+                    let target_ws_id = explicit_ws_id.or_else(|| {
+                        resolve_session_bound_workspace_id(
+                            data_root.as_deref(),
+                            session_scope.as_deref(),
+                        )
+                    });
+                    let ws_res = self.with_store(|store| {
+                        crate::egms_commands::resolve_explicit_or_active_workspace_for_egms(
+                            store,
+                            data_root.as_deref(),
+                            target_ws_id.as_deref(),
+                            None,
+                            default_root.as_deref(),
+                        )
+                    });
+                    match ws_res {
+                        Ok(Ok(pair)) => Some(pair),
+                        Ok(Err(err)) => {
+                            return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
+                                &json!({
+                                    "ok": false,
+                                    "tool_id": tool_id,
+                                    "code": err.code,
+                                    "error": err.context.unwrap_or(err.message_key),
+                                }),
+                            )));
+                        }
+                        Err(_) => {
+                            return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
+                                &json!({
+                                    "ok": false,
+                                    "tool_id": tool_id,
+                                    "code": "EGMS_WORKSPACE_UNAVAILABLE",
+                                    "error": "failed to access workspace store",
+                                }),
+                            )));
+                        }
+                    }
+                } else {
+                    None
+                };
+            return Some(Ok(crate::egms_agent::execute(
                 tool_id,
                 &clean,
                 resolved_ws.as_ref().map(|(id, _)| id.as_str()),
@@ -2785,7 +2925,7 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     };
     prompt.push_str(
         "<available_toolsets>\n\
-         专域工具按需解锁（命中关键词自动开启，或调用 `toolset_activate`，支持 `nisar` / `local_gis` / `mcp` / `gee` / `hyp3` / `remote_compute`）：\n\
+         专域工具按需解锁（命中关键词自动开启，或调用 `toolset_activate`，支持 `nisar` / `local_gis` / `mcp` / `gee` / `hyp3` / `remote_compute` / `egms`）：\n\
          - `nisar`: `nisar_subset_preflight` / `nisar_create_subset_task`\n",
     );
     prompt.push_str(local_gis_summary);
@@ -5314,6 +5454,12 @@ impl DesktopGeeAgentService {
             .flatten()
             .filter(|r| !r.trim().is_empty());
         collect_geo_compute_open_science_ro_mounts(
+            &ws_rec,
+            default_export_root.as_deref(),
+            &mut ro_mounts,
+            &mut mount_bindings,
+        );
+        collect_geo_compute_egms_ro_mounts(
             &ws_rec,
             default_export_root.as_deref(),
             &mut ro_mounts,
@@ -11732,7 +11878,8 @@ data: [DONE]
         // + 1 open_geodata_query + 5 HyP3 tools + 2 controlled web tools (web_search, web_fetch)
         // + 7 InSAR assistant tools (Phase 3B) + 6 remote compute tools + 1 geo_compute
         // + 3 Open Science tools (open_science_discover, open_science_query_vector, open_science_materialize)
-        assert_eq!(tools.len(), 47);
+        // + 2 EGMS tools (egms_discover, egms_materialize)
+        assert_eq!(tools.len(), 49);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));
@@ -11741,6 +11888,8 @@ data: [DONE]
         assert!(tools.iter().any(|t| t.name == "open_science_discover"));
         assert!(tools.iter().any(|t| t.name == "open_science_query_vector"));
         assert!(tools.iter().any(|t| t.name == "open_science_materialize"));
+        assert!(tools.iter().any(|t| t.name == "egms_discover"));
+        assert!(tools.iter().any(|t| t.name == "egms_materialize"));
         // The two local Burst -> .SAFE tools are registered and their envelopes
         // pass the run safe_value gate (a denied path still answers with a
         // structured, path-free envelope instead of throwing).
@@ -13251,9 +13400,9 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 37 base non-plugin tools (including geo_compute, 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools + 7 InSAR assistant tools + 6 remote_compute tools + 3 open_science tools; no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 39 base non-plugin tools (including geo_compute, 5 HyP3 tools + web_search + web_fetch + local S1 burst SAFE tools + 7 InSAR assistant tools + 6 remote_compute tools + 3 open_science tools + 2 egms tools; no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 37, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 39, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -13325,7 +13474,7 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 45);
+        assert_eq!(svc.application_extension_tools().len(), 47);
 
         let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
         std::fs::create_dir_all(&gdal_dir).unwrap();
@@ -13334,7 +13483,7 @@ data: [DONE]
             r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 46);
+        assert_eq!(svc.application_extension_tools().len(), 48);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -13347,7 +13496,7 @@ data: [DONE]
             r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 47);
+        assert_eq!(svc.application_extension_tools().len(), 49);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -13387,7 +13536,7 @@ data: [DONE]
         assert_eq!(pre_ok["ready"], true);
 
         std::fs::write(plugin_dir.join(".disabled"), b"disabled").unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 39);
+        assert_eq!(svc.application_extension_tools().len(), 41);
         assert!(!svc
             .application_extension_system_prompt()
             .unwrap()
@@ -13407,7 +13556,7 @@ data: [DONE]
             b"disabled",
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 37);
+        assert_eq!(svc.application_extension_tools().len(), 39);
 
         // Disabling controlled web search removes BOTH web_search and web_fetch tools + prompt section cleanly
         crate::web_tools::save_web_search_settings_at(
@@ -13419,7 +13568,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_disabled = svc.application_extension_tools();
-        assert_eq!(tools_web_disabled.len(), 35);
+        assert_eq!(tools_web_disabled.len(), 37);
         assert!(!tools_web_disabled
             .iter()
             .any(|t| t.name == "web_search" || t.name == "web_fetch"));
@@ -13437,7 +13586,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_reenabled = svc.application_extension_tools();
-        assert_eq!(tools_web_reenabled.len(), 37);
+        assert_eq!(tools_web_reenabled.len(), 39);
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_search"));
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_fetch"));
 
@@ -14607,7 +14756,7 @@ data: [DONE]
         }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
-        assert_eq!(gee_tools.len(), 47);
+        assert_eq!(gee_tools.len(), 49);
         assert!(gee_tools.iter().any(|t| t.name == "web_search"));
         assert!(gee_tools.iter().any(|t| t.name == "web_fetch"));
         assert!(gee_tools.iter().any(|t| t.name == "open_science_discover"));
@@ -14617,6 +14766,8 @@ data: [DONE]
         assert!(gee_tools
             .iter()
             .any(|t| t.name == "open_science_materialize"));
+        assert!(gee_tools.iter().any(|t| t.name == "egms_discover"));
+        assert!(gee_tools.iter().any(|t| t.name == "egms_materialize"));
         assert!(gee_tools
             .iter()
             .any(|t| t.name == "plan_local_s1_burst_safe"));
@@ -19945,6 +20096,59 @@ data: [DONE]
         assert_eq!(listed[0].script_id, "compute_slope");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn egms_agent_readonly_classification_and_approval_gate() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-egms-agent-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let app = AgentApplication(Arc::new(svc_inner));
+        let svc = DesktopGeeAgentService {
+            inner: app,
+            hyp3_runtime: None,
+            insar_runtime: None,
+        };
+
+        let tools = svc.application_extension_tools();
+        assert!(tools.iter().any(|t| t.name == "egms_discover"));
+        assert!(tools.iter().any(|t| t.name == "egms_materialize"));
+        assert!(svc.application_extension_tool_is_read_only("egms_discover"));
+        assert!(!svc.application_extension_tool_is_read_only("egms_materialize"));
+
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unapproved = svc
+            .application_call_extension_tool_for_session_cancellable(
+                "egms_materialize",
+                &json!({
+                    "download_url": "https://egms.land.copernicus.eu/insar-api/archive/download/EGMS_L3_E40N20_100km_U_2020_2025_1.zip?id=qid1",
+                    "filename": "EGMS_L3_E40N20_100km_U_2020_2025_1.zip"
+                }),
+                "sess-egms-1",
+                "run-egms-1",
+                &cancel_flag,
+            )
+            .expect("egms_materialize handled")
+            .expect("returns structured denial");
+        assert_eq!(unapproved["ok"], false);
+        assert_eq!(unapproved["code"], "AGENT_APPROVAL_REQUIRED");
+        assert!(!root.join("downloads").exists());
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

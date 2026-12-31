@@ -1,6 +1,6 @@
 import { formatTaskEta } from "../../lib/loadingStateMachine.ts";
 import { isDemTaskConvertingPhase } from "../../shell/api/accountLogic.ts";
-import type { MapWorkspaceId } from "../../lib/mapLayerStore.ts";
+import type { MapWorkspaceId } from "../../lib/mapLayers/unifiedTypes.ts";
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   X,

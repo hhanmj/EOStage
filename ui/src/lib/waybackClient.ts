@@ -128,14 +128,16 @@ export async function inspectWaybackPointDatesWithMeta(params: {
       release_ids: cleanIds,
       request_id: params.requestId ?? null,
     });
-  } catch {
+  } catch (err) {
     return {
       items: [],
       inspected_count: 0,
       total_count: cleanIds.length,
-      partial: false,
+      failed_count: cleanIds.length,
+      partial: true,
       timed_out: false,
       cancelled: false,
+      error: err instanceof Error ? err.message : String(err),
     };
   }
 }

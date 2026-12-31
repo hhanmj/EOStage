@@ -1,6 +1,6 @@
 import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
-import { pushGeeMapLayer } from "@/lib/geeCloudSuiteClient";
-import type { MapWorkspaceId } from "@/lib/mapLayerStore";
+import { unifiedMapLayerStore } from "./mapLayers/unifiedMapLayerStore.ts";
+import type { MapWorkspaceId } from "./mapLayers/unifiedTypes.ts";
 
 /**
  * Leaflet non-filled vector styling constants kept outside `.tsx` view files
@@ -297,27 +297,38 @@ export function pushGeoVectorLayerToMap(
   if (!Array.isArray(bbox) || bbox.length !== 4) {
     return false;
   }
-  pushGeeMapLayer(
+  unifiedMapLayerStore.upsertLayer(
+    workspaceId,
     {
       id: `geo-vector:${artifact.job_id}`,
+      origin: "geo_compute",
+      renderKind: "geojson_vector",
       title: title || `Geo-Vector · ${artifact.job_id}`,
-      datasetId: artifact.target_profile || "geo_vector",
-      operation: "geo_vector",
-      sourceKind: "geo_compute",
+      subtitle: artifact.target_profile || "geo_vector",
       bbox: [Number(bbox[0]), Number(bbox[1]), Number(bbox[2]), Number(bbox[3])],
-      tileUrlTemplate: null,
-      previewDataUrl: null,
-      vectorGeoJson: geojson,
-      visMin: 0,
-      visMax: 1,
-      palette: [],
-      unit: "",
-      opacity: 0.95,
       pinned: false,
-      createdAtEventSeq: options?.createdAtEventSeq ?? null,
+      removable: true,
+      reorderable: true,
+      swipeEligible: false,
+      style: {
+        visible: true,
+        opacity: 0.95,
+        blendMode: "normal",
+      },
+      provenance: {
+        jobId: artifact.job_id,
+        datasetId: artifact.target_profile || "geo_vector",
+        operation: "geo_vector",
+        ...(options?.createdAtEventSeq != null && Number.isFinite(options.createdAtEventSeq)
+          ? { agentTurnSeq: options.createdAtEventSeq }
+          : {}),
+      },
+      payload: {
+        renderKind: "geojson_vector",
+        data: geojson as unknown as Record<string, unknown>,
+      },
     },
-    true,
-    workspaceId
+    { autoZoom: true, placeOnTop: true },
   );
   return true;
 }

@@ -51,6 +51,7 @@ fn intern_missing_field_name(raw: &str) -> Result<&'static str, String> {
         "application_token" => Ok("application_token"),
         "email" => Ok("email"),
         "api_key" => Ok("api_key"),
+        "service_key" => Ok("service_key"),
         other => Err(format!("unknown credential missing_field: {other}")),
     }
 }

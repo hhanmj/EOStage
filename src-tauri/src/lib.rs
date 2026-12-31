@@ -19,6 +19,8 @@ pub mod control_plane;
 mod desktop_ui_prefs;
 mod diagnostics;
 mod direct_download_bridge;
+mod egms_agent;
+pub mod egms_commands;
 mod eostage_account;
 mod error;
 mod event_target_guard;
@@ -42,6 +44,8 @@ mod insar_dinsar;
 mod insar_mintpy;
 pub mod insar_presets;
 mod insar_project;
+pub mod insar_ts_commands;
+pub mod insar_ts_engine;
 mod local_file_actions;
 mod local_gis_drop;
 pub mod log_dehydrator;
@@ -3076,6 +3080,10 @@ fn run_desktop_with_application_service(
             commands::insar_mintpy_query_result,
             commands::insar_mintpy_query_pixel,
             commands::insar_mintpy_export,
+            insar_ts_commands::insar_ts_query_point,
+            insar_ts_commands::insar_ts_query_profile,
+            insar_ts_commands::insar_ts_workspace_summary,
+            insar_ts_commands::insar_ts_audit_invariants,
             insar_dinsar::insar_dinsar_prepare_hyp3_pair,
             insar_dinsar::insar_dinsar_render_overlay,
             insar_dinsar::insar_dinsar_query_pixel,
@@ -3144,6 +3152,11 @@ fn run_desktop_with_application_service(
             open_science_commands::open_science_inspect_owid,
             open_science_commands::open_science_download_owid_to_workspace,
             open_science_commands::open_science_query_arcgis_layer,
+            egms_commands::egms_credential_status,
+            egms_commands::egms_credential_save,
+            egms_commands::egms_credential_clear,
+            egms_commands::egms_search_tiles,
+            egms_commands::egms_download_tile,
             terrain_shading::generate_mdow_hillshade,
             qgis_interop::export_insar_qgis_project,
             commands::ui_smoke_status,
