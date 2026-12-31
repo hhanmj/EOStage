@@ -4,22 +4,22 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::declarative_catalog::spatial::{AoiPolygon, Bbox};
 
-use super::auth::validate_token_uri;
+use super::auth::{validate_rsa_private_key_pem, validate_token_uri};
 use super::client::validate_safe_token;
 use super::{EgmsError, EGMS_ATTRIBUTION};
 
 /// EGMS product level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EgmsLevel {
-    #[serde(rename = "L2a")]
+    #[serde(rename = "L2a", alias = "L2A", alias = "l2a")]
     L2a,
-    #[serde(rename = "L2b")]
+    #[serde(rename = "L2b", alias = "L2B", alias = "l2b")]
     L2b,
-    #[serde(rename = "L3")]
+    #[serde(rename = "L3", alias = "l3")]
     L3,
 }
 
@@ -61,15 +61,15 @@ impl fmt::Display for EgmsLevel {
 #[allow(non_camel_case_types)]
 pub enum EgmsRelease {
     #[default]
-    #[serde(rename = "2020-2025")]
+    #[serde(rename = "2020-2025", alias = "2020_2025")]
     R2020_2025,
-    #[serde(rename = "2020-2024")]
+    #[serde(rename = "2020-2024", alias = "2020_2024")]
     R2020_2024,
-    #[serde(rename = "2019-2023")]
+    #[serde(rename = "2019-2023", alias = "2019_2023")]
     R2019_2023,
-    #[serde(rename = "2018-2022")]
+    #[serde(rename = "2018-2022", alias = "2018_2022")]
     R2018_2022,
-    #[serde(rename = "2015-2021")]
+    #[serde(rename = "2015-2021", alias = "2015_2021")]
     R2015_2021,
 }
 
@@ -179,11 +179,21 @@ impl fmt::Display for EgmsOrthoComponent {
 }
 
 #[derive(Deserialize)]
+#[serde(transparent)]
+struct ZeroizingString(String);
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+#[derive(Deserialize)]
 struct RawClmsServiceKey {
     client_id: String,
     user_id: String,
     token_uri: String,
-    private_key: String,
+    private_key: ZeroizingString,
 }
 
 /// Parsed CLMS API 2.0 `token.jwt` service key.
@@ -251,12 +261,13 @@ impl ClmsServiceKey {
         let token_uri = validate_token_uri(&parsed.token_uri, allow_loopback_http)?
             .as_str()
             .to_owned();
-        let private_key = Zeroizing::new(std::mem::take(&mut parsed.private_key));
+        let private_key = Zeroizing::new(std::mem::take(&mut parsed.private_key.0));
         if private_key.trim().is_empty() {
             return Err(EgmsError::InvalidCredential(
                 "private_key must not be empty".into(),
             ));
         }
+        validate_rsa_private_key_pem(private_key.as_str())?;
 
         Ok(Self {
             client_id,
@@ -399,6 +410,8 @@ pub struct EgmsTileHit {
     pub filename: Option<String>,
     #[serde(default)]
     pub epsg: Option<u32>,
+    #[serde(default)]
+    pub query_id: Option<String>,
     #[serde(default)]
     pub download_url: Option<String>,
     #[serde(default)]

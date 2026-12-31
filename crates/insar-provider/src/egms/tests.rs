@@ -16,8 +16,9 @@ use crate::declarative_catalog::security::SecurityConfig;
 use crate::declarative_catalog::spatial::AoiPolygon;
 
 use super::auth::{
-    sign_rs256_jwt_assertion, validate_token_uri, ClmsTokenManager, JWT_BEARER_GRANT_TYPE,
-    MAX_JWT_TTL_SECONDS, TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS,
+    scrub_egms_error, sign_rs256_jwt_assertion, validate_token_uri, CachedBearerToken,
+    ClmsTokenManager, JWT_BEARER_GRANT_TYPE, MAX_JWT_TTL_SECONDS,
+    TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS,
 };
 use super::client::{resolve_archive_download_url, validate_safe_token, EgmsClient};
 use super::models::{
@@ -29,10 +30,11 @@ use super::parquet_mirror::{
     SOURCE_COOP_BASE_PATH,
 };
 use super::spatial::{
-    filter_hit_by_aoi, plan_egms_query_bboxes, EGMS_MAX_SINGLE_QUERY_DEGREES,
+    filter_hit_by_aoi, parse_bbox_array, plan_egms_query_bboxes, EGMS_MAX_SINGLE_QUERY_DEGREES,
     EGMS_SUBDIVISION_TILE_DEGREES,
 };
-use super::{EgmsClientConfig, EgmsError, EGMS_ATTRIBUTION};
+use super::{EgmsClientConfig, EgmsError, CLMS_HOST, EGMS_ATTRIBUTION};
+use crate::diagnostics::SecretScrubber;
 
 /// Ephemeral synthetic 2048-bit RSA PKCS#8 DER bytes strictly for offline signing tests.
 const SYNTHETIC_PKCS8_DER: &[u8] = &[
@@ -457,6 +459,28 @@ fn redacts_private_key_and_bearer_secrets_in_debug_and_display() {
     assert!(disp.contains("[REDACTED]"));
     assert!(!dbg.contains(key_b64_fragment));
     assert!(!disp.contains(key_b64_fragment));
+
+    let synthetic_bearer = "synthetic-cached-bearer-do-not-leak";
+    let cached = CachedBearerToken::for_redaction_test(synthetic_bearer, 1_900_000_000);
+    let cached_dbg = format!("{cached:?}");
+    let cached_disp = format!("{cached}");
+    assert!(cached_dbg.contains("[REDACTED]"));
+    assert!(cached_disp.contains("[REDACTED]"));
+    assert!(!cached_dbg.contains(synthetic_bearer));
+    assert!(!cached_disp.contains(synthetic_bearer));
+
+    let manager = ClmsTokenManager::new(SecurityConfig::default());
+    let mgr_dbg = format!("{manager:?}");
+    assert!(mgr_dbg.contains("[REDACTED]"));
+    assert!(!mgr_dbg.contains(synthetic_bearer));
+
+    let scrubber = SecretScrubber::new().with_secret(synthetic_bearer);
+    let scrubbed_err = scrub_egms_error(
+        EgmsError::InvalidQuery(format!("upstream error mentioning {synthetic_bearer}")),
+        &scrubber,
+    );
+    assert!(!scrubbed_err.to_string().contains(synthetic_bearer));
+    assert!(scrubbed_err.to_string().contains("[REDACTED]"));
 }
 
 #[test]
@@ -553,7 +577,98 @@ fn token_exchange_omits_authorization_header_and_respects_cache_margin() {
 }
 
 #[test]
-fn token_exchange_refuses_cross_origin_redirect() {
+fn token_cache_binds_to_service_key_fingerprint() {
+    let counter = Arc::new(Mutex::new(0usize));
+    let counter_bg = Arc::clone(&counter);
+    let token_server = LoopbackServer::spawn(move |_req| {
+        let mut n = counter_bg.lock().expect("counter lock");
+        *n += 1;
+        StubResponse::json(
+            200,
+            json!({
+                "access_token": format!("synthetic-key-bound-token-{}", *n),
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            }),
+        )
+    });
+
+    let token_url = token_server.url("/@@oauth2-token");
+    let pem = wrap_pem("PRIVATE KEY", SYNTHETIC_PKCS8_DER);
+    let key_a = ClmsServiceKey::from_json_with_options(
+        &json!({
+            "client_id": "client-a",
+            "user_id": "user-a",
+            "token_uri": token_url,
+            "private_key": pem,
+        })
+        .to_string(),
+        true,
+    )
+    .expect("key a");
+    let key_b = ClmsServiceKey::from_json_with_options(
+        &json!({
+            "client_id": "client-b",
+            "user_id": "user-a",
+            "token_uri": token_url,
+            "private_key": pem,
+        })
+        .to_string(),
+        true,
+    )
+    .expect("key b");
+
+    let manager = ClmsTokenManager::new(SecurityConfig {
+        allow_loopback_http: true,
+        resolve_dns: false,
+        ..SecurityConfig::default()
+    });
+    let t0 = 1_760_000_000u64;
+    let tok_a1 = manager.bearer_token_at(&key_a, t0).expect("tok a1");
+    let tok_a2 = manager.bearer_token_at(&key_a, t0 + 10).expect("tok a2");
+    assert_eq!(tok_a1.as_str(), tok_a2.as_str());
+    assert_eq!(token_server.requests().len(), 1);
+
+    // Different ClmsServiceKey MUST invalidate cache and mint a fresh token.
+    let tok_b = manager.bearer_token_at(&key_b, t0 + 10).expect("tok b");
+    assert_ne!(tok_a1.as_str(), tok_b.as_str());
+    assert_eq!(token_server.requests().len(), 2);
+}
+
+#[test]
+fn token_exchange_rejects_non_bearer_type_and_malformed_pem_upfront() {
+    let bad_pem = json!({
+        "client_id": "client-bad",
+        "user_id": "user-bad",
+        "token_uri": "https://land.copernicus.eu/@@oauth2-token",
+        "private_key": "not-a-valid-pem",
+    });
+    assert!(ClmsServiceKey::from_json_with_options(&bad_pem.to_string(), false).is_err());
+
+    let token_server = LoopbackServer::spawn(|_| {
+        StubResponse::json(
+            200,
+            json!({
+                "access_token": "synthetic-mac-token",
+                "expires_in": 3600,
+                "token_type": "MAC"
+            }),
+        )
+    });
+    let key = synthetic_service_key(&token_server.url("/@@oauth2-token"), false, true);
+    let manager = ClmsTokenManager::new(SecurityConfig {
+        allow_loopback_http: true,
+        resolve_dns: false,
+        ..SecurityConfig::default()
+    });
+    let err = manager
+        .bearer_token_at(&key, 1_760_000_000)
+        .expect_err("non-Bearer token_type must be rejected");
+    assert!(matches!(err, EgmsError::DecodeError(_)));
+}
+
+#[test]
+fn token_exchange_refuses_redirects_without_forwarding_assertion() {
     let other_server = LoopbackServer::spawn(|_| StubResponse::json(200, json!({})));
     let redirect_target = other_server.url("/@@oauth2-token");
     let token_server =
@@ -567,7 +682,7 @@ fn token_exchange_refuses_cross_origin_redirect() {
     });
     let err = manager
         .bearer_token_at(&key, 1_760_000_000)
-        .expect_err("cross-origin redirect must fail");
+        .expect_err("redirect must fail");
     assert!(matches!(err, EgmsError::SecurityViolation(_)));
     assert!(other_server.requests().is_empty());
 }
@@ -611,10 +726,62 @@ fn spatial_subdivision_enforces_three_degree_cap_and_tile_budget() {
             max_tiles: 5
         }
     ));
+
+    // Degenerate repeated-vertex, collinear, and polar-point AOIs must be rejected.
+    let repeated =
+        AoiPolygon::from_exterior(vec![[10.0, 45.0], [10.0, 45.0], [10.0, 45.0], [10.0, 45.0]]);
+    if let Ok(poly) = repeated {
+        assert!(matches!(
+            plan_egms_query_bboxes(&poly, 16),
+            Err(EgmsError::InvalidQuery(_))
+        ));
+    }
+    let collinear =
+        AoiPolygon::from_exterior(vec![[10.0, 45.0], [11.0, 45.0], [12.0, 45.0], [10.0, 45.0]])
+            .expect("collinear ring parses");
+    assert!(matches!(
+        plan_egms_query_bboxes(&collinear, 16),
+        Err(EgmsError::InvalidQuery(_))
+    ));
+    let polar_point =
+        AoiPolygon::from_exterior(vec![[0.0, 90.0], [10.0, 90.0], [20.0, 90.0], [0.0, 90.0]])
+            .expect("polar ring parses");
+    assert!(matches!(
+        plan_egms_query_bboxes(&polar_point, 16),
+        Err(EgmsError::InvalidQuery(_))
+    ));
+
+    // Antimeridian crossing: east half [176..180] x [0..4] (2x2=4) + west half [-180..-176] x [0..4] (2x2=4) = 8 total.
+    let antimeridian = AoiPolygon::from_exterior(vec![
+        [176.0, 0.0],
+        [-176.0, 0.0],
+        [-176.0, 4.0],
+        [176.0, 4.0],
+        [176.0, 0.0],
+    ])
+    .expect("antimeridian aoi");
+    let err = plan_egms_query_bboxes(&antimeridian, 5).expect_err("total exceeds 5");
+    assert!(matches!(
+        err,
+        EgmsError::TileBudgetExceeded {
+            required_tiles: 8,
+            max_tiles: 5
+        }
+    ));
+
+    // Both 2-pair and flat bbox arrays parse identically.
+    assert_eq!(
+        parse_bbox_array(&json!([[10.0, 45.0], [12.0, 47.0]])),
+        Some([10.0, 45.0, 12.0, 47.0])
+    );
+    assert_eq!(
+        parse_bbox_array(&json!([10.0, 45.0, 12.0, 47.0])),
+        Some([10.0, 45.0, 12.0, 47.0])
+    );
 }
 
 #[test]
-fn search_sends_bbox_only_and_applies_local_exact_polygon_intersection() {
+fn search_aligns_with_live_egms_wire_protocol_and_metadata_subendpoints() {
     let token_server = LoopbackServer::spawn(|_| {
         StubResponse::json(
             200,
@@ -627,59 +794,70 @@ fn search_sends_bbox_only_and_applies_local_exact_polygon_intersection() {
     });
 
     let api_server = LoopbackServer::spawn(|req| {
-        if req.method == "GET" && req.target == "/insar-api/archive" {
-            return StubResponse::json(
-                200,
-                json!({
-                    "levels": ["L2a", "L2b", "L3"],
-                    "releases": ["2020-2025", "2020-2024"],
-                    "swaths": ["IW1", "IW2", "IW3"],
-                    "burst_cycles": ["202401"],
-                    "relative_orbits": [15, 88],
-                    "directions": ["Ascending", "Descending"]
-                }),
-            );
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/insar-api/archive/levels") => {
+                StubResponse::json(200, json!(["L2a", "L2b", "L3"]))
+            }
+            ("GET", "/insar-api/archive/releases") => {
+                StubResponse::json(200, json!(["2020-2025", "2020-2024"]))
+            }
+            ("GET", "/insar-api/archive/swaths") => {
+                StubResponse::json(200, json!(["IW1", "IW2", "IW3"]))
+            }
+            ("GET", "/insar-api/archive/directions") => {
+                StubResponse::json(200, json!(["Ascending", "Descending"]))
+            }
+            ("GET", "/insar-api/archive/burst_cycles") => {
+                StubResponse::json(200, json!(["202401"]))
+            }
+            ("GET", "/insar-api/archive/relative_orbits") => {
+                StubResponse::json(200, json!([15, 88]))
+            }
+            ("POST", "/insar-api/archive/search") => {
+                if req.body.contains("\"burst_cycles\":[\"reject-me\"]") {
+                    return StubResponse::json(
+                        200,
+                        json!({
+                            "status": false,
+                            "message": "invalid filter containing synthetic-api-bearer-fixture"
+                        }),
+                    );
+                }
+                StubResponse::json(
+                    200,
+                    json!({
+                        "status": true,
+                        "id": "q-egms-2025-001",
+                        "hits": [
+                            {
+                                "filename": "EGMS_L2b_088_0123_IW2_VV_2020_2025_1.zip",
+                                "level": "L2B",
+                                "release": "2020_2025",
+                                "direction": "Ascending",
+                                "bbox": [[10.0, 45.0], [10.6, 45.6]],
+                                "geometry": {
+                                    "type": "Polygon",
+                                    "coordinates": [[[10.0,45.0],[10.6,45.0],[10.6,45.6],[10.0,45.6],[10.0,45.0]]]
+                                }
+                            },
+                            {
+                                "id": "tile-corner-outside-l-shape",
+                                "level": "L2b",
+                                "release": "2020-2025",
+                                "bbox": [[11.4, 46.4], [11.9, 46.9]],
+                                "geometry": {
+                                    "type": "Polygon",
+                                    "coordinates": [[[11.4,46.4],[11.9,46.4],[11.9,46.9],[11.4,46.9],[11.4,46.4]]]
+                                }
+                            },
+                            "EGMS_L3_E40N20_100km_U_2020_2025_1.zip",
+                            "EGMS_L3_E40N20_100km_E_2020_2025_1.zip"
+                        ]
+                    }),
+                )
+            }
+            _ => StubResponse::json(404, json!({"message": "not found"})),
         }
-        StubResponse::json(
-            200,
-            json!({
-                "query_id": "q-egms-2025-001",
-                "items": [
-                    {
-                        "id": "tile-inside",
-                        "level": "L2b",
-                        "release": "2020-2025",
-                        "direction": "Ascending",
-                        "swath": "IW2",
-                        "relative_orbit": 88,
-                        "burst_id": "B001",
-                        "bbox": [10.0, 45.0, 10.6, 45.6],
-                        "geometry": {
-                            "type": "Polygon",
-                            "coordinates": [[[10.0,45.0],[10.6,45.0],[10.6,45.6],[10.0,45.6],[10.0,45.0]]]
-                        }
-                    },
-                    {
-                        "id": "tile-corner-outside-l-shape",
-                        "level": "L2b",
-                        "release": "2020-2025",
-                        "bbox": [11.4, 46.4, 11.9, 46.9],
-                        "geometry": {
-                            "type": "Polygon",
-                            "coordinates": [[[11.4,46.4],[11.9,46.4],[11.9,46.9],[11.4,46.9],[11.4,46.4]]]
-                        }
-                    },
-                    {
-                        "id": "tile-disallowed-host-url",
-                        "level": "L3",
-                        "release": "2020-2025",
-                        "ortho_component": "U",
-                        "download_url": "https://evil.example.com/steal.zip",
-                        "bbox": [10.2, 45.2, 10.5, 45.5]
-                    }
-                ]
-            }),
-        )
     });
 
     let key = synthetic_service_key(&token_server.url("/@@oauth2-token"), false, true);
@@ -694,6 +872,10 @@ fn search_sends_bbox_only_and_applies_local_exact_polygon_intersection() {
 
     let meta = client.discover_metadata(&key).expect("metadata");
     assert_eq!(meta.levels, vec!["L2a", "L2b", "L3"]);
+    assert_eq!(meta.releases, vec!["2020-2025", "2020-2024"]);
+    assert_eq!(meta.swaths, vec!["IW1", "IW2", "IW3"]);
+    assert_eq!(meta.directions, vec!["Ascending", "Descending"]);
+    assert_eq!(meta.burst_cycles, vec!["202401"]);
     assert_eq!(meta.relative_orbits, vec![15, 88]);
 
     // L-shaped polygon whose bbox covers [10,45,12,47] while excluding upper-right corner.
@@ -715,48 +897,129 @@ fn search_sends_bbox_only_and_applies_local_exact_polygon_intersection() {
     bad_req.releases.clear();
     assert!(client.search(&key, &bad_req).is_err());
 
+    // status: false envelope surfaces scrubbed InvalidQuery.
+    let mut rejected_req =
+        EgmsSearchRequest::with_default_release(l_shape.clone(), vec![EgmsLevel::L2b]);
+    rejected_req.burst_cycles = vec!["reject-me".to_owned()];
+    let rejected_err = client
+        .search(&key, &rejected_req)
+        .expect_err("status=false must fail");
+    assert!(matches!(rejected_err, EgmsError::InvalidQuery(_)));
+    assert!(!rejected_err
+        .to_string()
+        .contains("synthetic-api-bearer-fixture"));
+
+    // Search with ortho_components=Vertical and limit=2 filters locally (not remotely).
     let mut req = EgmsSearchRequest::with_default_release(l_shape.clone(), vec![EgmsLevel::L2b]);
     req.directions = vec![EgmsDirection::Ascending];
     req.swaths = vec![EgmsSwath::Iw2];
-    req.ortho_components = vec![EgmsOrthoComponent::Vertical];
     req.relative_orbits = vec![88];
 
     let resp = client.search(&key, &req).expect("search succeeds");
     assert_eq!(resp.query_ids, vec!["q-egms-2025-001"]);
     assert_eq!(resp.filtered_out_count, 1);
-    assert_eq!(resp.tiles.len(), 2);
+    assert_eq!(resp.tiles.len(), 3);
     assert!(resp.tiles.iter().all(|t| t.intersects_aoi));
     assert_eq!(resp.attribution, EGMS_ATTRIBUTION);
 
-    // Untrusted download URL from server must be stripped.
-    let l3_hit = resp
+    let l2b_hit = resp
         .tiles
         .iter()
-        .find(|t| t.id == "tile-disallowed-host-url")
-        .expect("l3 hit");
-    assert!(l3_hit.download_url.is_none());
+        .find(|t| t.id == "EGMS_L2b_088_0123_IW2_VV_2020_2025_1.zip")
+        .expect("l2b hit");
+    assert_eq!(l2b_hit.level, EgmsLevel::L2b);
+    assert_eq!(l2b_hit.release, EgmsRelease::R2020_2025);
+    assert_eq!(l2b_hit.relative_orbit, Some(88));
+    assert_eq!(l2b_hit.swath, Some(EgmsSwath::Iw2));
+    assert_eq!(l2b_hit.query_id.as_deref(), Some("q-egms-2025-001"));
+    assert_eq!(
+        l2b_hit.download_url.as_deref(),
+        Some(
+            api_server
+                .url("/insar-api/archive/download/EGMS_L2b_088_0123_IW2_VV_2020_2025_1.zip?id=q-egms-2025-001")
+                .as_str()
+        )
+    );
 
-    // Confirm remote POST transmitted bbox only (never raw polygon vertices).
+    // Local ortho_components filter keeps only U bare-filename hit.
+    let mut ortho_req =
+        EgmsSearchRequest::with_default_release(l_shape.clone(), vec![EgmsLevel::L3]);
+    ortho_req.ortho_components = vec![EgmsOrthoComponent::Vertical];
+    ortho_req.limit = Some(1);
+    let ortho_resp = client.search(&key, &ortho_req).expect("ortho search");
+    assert_eq!(ortho_resp.tiles.len(), 1);
+    assert_eq!(
+        ortho_resp.tiles[0].id,
+        "EGMS_L3_E40N20_100km_U_2020_2025_1.zip"
+    );
+    assert_eq!(
+        ortho_resp.tiles[0].ortho_component,
+        Some(EgmsOrthoComponent::Vertical)
+    );
+    assert_eq!(ortho_resp.tiles[0].tile_code.as_deref(), Some("E40N20"));
+
+    // Confirm remote POST transmitted 2-pair bbox only and omitted ortho_components/limit.
     let search_req = api_server
         .requests()
         .into_iter()
-        .find(|r| r.method == "POST")
+        .rfind(|r| r.method == "POST")
         .expect("search POST recorded");
     assert_eq!(
         search_req.headers.get("authorization").map(String::as_str),
         Some("Bearer synthetic-api-bearer-fixture")
     );
     let sent_json: Value = serde_json::from_str(&search_req.body).expect("sent json");
-    assert_eq!(sent_json["bbox"], json!([10.0, 45.0, 12.0, 47.0]));
+    assert_eq!(sent_json["bbox"], json!([[10.0, 45.0], [12.0, 47.0]]));
     assert!(sent_json.get("polygon").is_none());
     assert!(sent_json.get("geometry").is_none());
     assert!(sent_json.get("aoi").is_none());
-    assert_eq!(sent_json["levels"], json!(["L2b"]));
+    assert!(sent_json.get("ortho_components").is_none());
+    assert!(sent_json.get("limit").is_none());
+    assert_eq!(sent_json["levels"], json!(["L3"]));
     assert_eq!(sent_json["releases"], json!(["2020-2025"]));
 
     // Sanity check direct helper on excluded corner tile.
     let corner = filter_hit_by_aoi(&l_shape, Some([11.4, 46.4, 11.9, 46.9]), None);
     assert!(!corner.intersects);
+}
+
+#[test]
+fn metadata_discovery_falls_back_to_root_on_404() {
+    let token_server = LoopbackServer::spawn(|_| {
+        StubResponse::json(
+            200,
+            json!({
+                "access_token": "synthetic-fallback-token",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            }),
+        )
+    });
+    let api_server = LoopbackServer::spawn(|req| {
+        if req.target == "/insar-api/archive" {
+            return StubResponse::json(
+                200,
+                json!({
+                    "levels": ["L2a", "L3"],
+                    "releases": ["2020-2025"],
+                    "relative_orbits": [42]
+                }),
+            );
+        }
+        StubResponse::json(404, json!({}))
+    });
+    let key = synthetic_service_key(&token_server.url("/@@oauth2-token"), false, true);
+    let client = EgmsClient::new(EgmsClientConfig {
+        archive_base_url: api_server.url("/insar-api/archive"),
+        allow_loopback_http: true,
+        resolve_dns: false,
+        allowed_hosts: vec!["127.0.0.1".to_owned()],
+        ..EgmsClientConfig::default()
+    })
+    .expect("client");
+    let meta = client.discover_metadata(&key).expect("fallback metadata");
+    assert_eq!(meta.levels, vec!["L2a", "L3"]);
+    assert_eq!(meta.relative_orbits, vec![42]);
 }
 
 #[test]
@@ -776,7 +1039,7 @@ fn cross_origin_redirect_strips_authorization_header_and_blocks_disallowed_hosts
     let target_url = secondary_origin.url("/payload");
 
     let primary_origin = LoopbackServer::spawn(move |req| {
-        if req.target == "/insar-api/archive/download/q1/evil" {
+        if req.target == "/insar-api/archive/download/evil.zip?id=q1" {
             return StubResponse::redirect(302, "https://evil.example.com/file.zip".to_owned());
         }
         StubResponse::redirect(302, target_url.clone())
@@ -787,39 +1050,97 @@ fn cross_origin_redirect_strips_authorization_header_and_blocks_disallowed_hosts
         archive_base_url: primary_origin.url("/insar-api/archive"),
         allow_loopback_http: true,
         resolve_dns: false,
-        allowed_hosts: vec!["127.0.0.1".to_owned()],
+        allowed_hosts: vec!["127.0.0.1".to_owned(), "evil.example.com".to_owned()],
         ..EgmsClientConfig::default()
     })
     .expect("client");
 
-    // Redirect to another origin (different port) strips Authorization header.
+    // Pre-validation rejects off-origin / non-download URLs BEFORE calling token server.
+    assert!(client
+        .fetch_download_bytes(
+            &key,
+            "https://evil.example.com/insar-api/archive/download/a.zip"
+        )
+        .is_err());
+    assert!(client
+        .fetch_download_bytes(&key, &primary_origin.url("/insar-api/archive/levels"))
+        .is_err());
+    assert!(
+        token_server.requests().is_empty(),
+        "invalid download URL must fail BEFORE minting a bearer token"
+    );
+
+    // Redirect to another origin (different port) strips Authorization header and sends binary Accept.
     let body = client
         .fetch_download_bytes(
             &key,
-            &primary_origin.url("/insar-api/archive/download/q1/ok"),
+            &primary_origin.url("/insar-api/archive/download/ok.zip?id=q1"),
         )
         .expect("redirect to allowed loopback host succeeds");
     assert_eq!(body, br#"{"ok":true}"#);
 
     let first_req = &primary_origin.requests()[0];
     assert!(first_req.headers.contains_key("authorization"));
+    assert_eq!(
+        first_req.headers.get("accept").map(String::as_str),
+        Some("application/zip, application/octet-stream, */*")
+    );
     let second_req = &secondary_origin.requests()[0];
     assert!(
         !second_req.headers.contains_key("authorization"),
         "Authorization header MUST be stripped on cross-origin redirect"
     );
 
-    // Redirect to disallowed external host fails closed with SecurityViolation.
+    // Redirect to disallowed external host fails closed even if listed in loopback config.
     let err = client
         .fetch_download_bytes(
             &key,
-            &primary_origin.url("/insar-api/archive/download/q1/evil"),
+            &primary_origin.url("/insar-api/archive/download/evil.zip?id=q1"),
         )
         .expect_err("disallowed redirect host rejected");
     assert!(matches!(err, EgmsError::SecurityViolation(_)));
     assert!(!err
         .to_string()
         .contains("synthetic-redirect-secret-fixture"));
+}
+
+#[test]
+fn download_cap_is_separate_from_json_response_cap() {
+    let token_server = LoopbackServer::spawn(|_| {
+        StubResponse::json(
+            200,
+            json!({
+                "access_token": "synthetic-dl-cap-token",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            }),
+        )
+    });
+    let api_server = LoopbackServer::spawn(|_| StubResponse {
+        status: 200,
+        reason: "OK",
+        headers: vec![("Content-Type".to_owned(), "application/zip".to_owned())],
+        body: vec![0x50; 300],
+    });
+    let key = synthetic_service_key(&token_server.url("/@@oauth2-token"), false, true);
+    let client = EgmsClient::new(EgmsClientConfig {
+        archive_base_url: api_server.url("/insar-api/archive"),
+        allow_loopback_http: true,
+        resolve_dns: false,
+        // Token JSON fits within 256 bytes, while the 300-byte binary ZIP exceeds max_response_bytes
+        // and must succeed using max_download_bytes (512).
+        max_response_bytes: 256,
+        max_download_bytes: 512,
+        allowed_hosts: vec!["127.0.0.1".to_owned()],
+        ..EgmsClientConfig::default()
+    })
+    .expect("client");
+
+    let dl_url = api_server.url("/insar-api/archive/download/sample.zip?id=q1");
+    let bytes = client
+        .fetch_download_bytes(&key, &dl_url)
+        .expect("binary download uses max_download_bytes");
+    assert_eq!(bytes.len(), 300);
 }
 
 #[test]
@@ -842,6 +1163,17 @@ fn ssrf_and_token_validation_guards_fail_closed() {
     })
     .is_err());
 
+    // Production allowed_hosts must not include CLMS_HOST or arbitrary domains.
+    assert!(EgmsClient::new(EgmsClientConfig {
+        allowed_hosts: vec![CLMS_HOST.to_owned()],
+        ..EgmsClientConfig::default()
+    })
+    .is_err());
+    assert!(EgmsClientConfig::default()
+        .allowed_hosts
+        .iter()
+        .all(|h| h != CLMS_HOST));
+
     for bad in [
         "",
         "  ",
@@ -861,16 +1193,29 @@ fn ssrf_and_token_validation_guards_fail_closed() {
 
     let base = url::Url::parse("https://egms.land.copernicus.eu/insar-api/archive").expect("url");
     let resolved =
-        resolve_archive_download_url(&base, "query-123", Some("tile-456")).expect("resolved");
+        resolve_archive_download_url(&base, "query-123", "EGMS_L3_E40N20_100km_U_2020_2025_1.zip")
+            .expect("resolved");
     assert_eq!(
         resolved.as_str(),
-        "https://egms.land.copernicus.eu/insar-api/archive/download/query-123/tile-456"
+        "https://egms.land.copernicus.eu/insar-api/archive/download/EGMS_L3_E40N20_100km_U_2020_2025_1.zip?id=query-123"
     );
-    assert!(resolve_archive_download_url(&base, "../escape", None).is_err());
+    assert!(resolve_archive_download_url(&base, "../escape", "tile.zip").is_err());
+    assert!(resolve_archive_download_url(&base, "query-123", "../tile.zip").is_err());
 }
 
 #[test]
 fn community_preview_mirror_is_opt_in_host_pinned_and_credential_free() {
+    let cfg = EgmsClientConfig {
+        allow_community_preview_mirror: true,
+        timeout: Duration::from_secs(12),
+        resolve_dns: false,
+        ..EgmsClientConfig::default()
+    };
+    let derived = cfg.community_mirror_config();
+    assert!(derived.enabled);
+    assert_eq!(derived.timeout, Duration::from_secs(12));
+    assert!(!derived.resolve_dns);
+
     let disabled = CommunityMirrorClient::new(CommunityMirrorConfig::default()).expect("disabled");
     assert!(!disabled.is_enabled());
     assert!(matches!(
@@ -878,19 +1223,25 @@ fn community_preview_mirror_is_opt_in_host_pinned_and_credential_free() {
         Err(EgmsError::MirrorDisabled)
     ));
 
-    // Production host/path pinning.
-    assert!(CommunityMirrorClient::new(CommunityMirrorConfig {
-        enabled: true,
-        base_url: "https://evil.example.com/youssef-harby/egms-copernicus".to_owned(),
-        ..CommunityMirrorConfig::default()
-    })
-    .is_err());
-    assert!(CommunityMirrorClient::new(CommunityMirrorConfig {
-        enabled: true,
-        base_url: "https://data.source.coop/other-owner/repo".to_owned(),
-        ..CommunityMirrorConfig::default()
-    })
-    .is_err());
+    // Production host/path/port/query/percent-encoding pinning.
+    for bad_url in [
+        "https://evil.example.com/youssef-harby/egms-copernicus",
+        "https://data.source.coop/other-owner/repo",
+        "https://data.source.coop:8443/youssef-harby/egms-copernicus",
+        "https://data.source.coop/youssef-harby/egms-copernicus?token=1",
+        "https://data.source.coop/youssef-harby/egms-copernicus#frag",
+        "https://data.source.coop/youssef-harby/egms-copernicus/L2a%2fparquet",
+    ] {
+        assert!(
+            CommunityMirrorClient::new(CommunityMirrorConfig {
+                enabled: true,
+                base_url: bad_url.to_owned(),
+                ..CommunityMirrorConfig::default()
+            })
+            .is_err(),
+            "expected error for mirror url {bad_url}"
+        );
+    }
 
     let mirror_server = LoopbackServer::spawn(|req| {
         if req.method == "HEAD" {
@@ -905,6 +1256,14 @@ fn community_preview_mirror_is_opt_in_host_pinned_and_credential_free() {
                     ),
                 ],
                 body: Vec::new(),
+            };
+        }
+        if req.target.contains("full-200") {
+            return StubResponse {
+                status: 200,
+                reason: "OK",
+                headers: vec![("Content-Length".to_owned(), "4".to_owned())],
+                body: b"FULL".to_vec(),
             };
         }
         StubResponse {
@@ -949,6 +1308,15 @@ fn community_preview_mirror_is_opt_in_host_pinned_and_credential_free() {
     assert_eq!(bytes, b"PAR1");
     assert_eq!(range_meta.status, 206);
     assert_eq!(range_meta.provenance, COMMUNITY_MIRROR_PROVENANCE);
+
+    // HTTP 200 OK (ignoring Range) MUST fail closed.
+    let full_200_url = mirror
+        .build_parquet_url("IT", "full-200.parquet")
+        .expect("full-200 url");
+    assert!(matches!(
+        mirror.fetch_range(&full_200_url, 0, 3),
+        Err(EgmsError::HttpStatus { status: 200, .. })
+    ));
 
     for req in mirror_server.requests() {
         assert!(

@@ -17,6 +17,7 @@ use crate::declarative_catalog::security::{
     self, allow_unresolved_local_dns_for_proxy, build_pinned_hop_client, is_loopback_host,
     read_bounded_bytes, SecurityConfig, MAX_REDIRECT_HOPS,
 };
+use crate::diagnostics::SecretScrubber;
 
 use super::client::validate_safe_token;
 use super::{EgmsError, EGMS_ATTRIBUTION};
@@ -104,6 +105,8 @@ impl CommunityMirrorClient {
         }
 
         let mut url = self.base_url.clone();
+        url.set_query(None);
+        url.set_fragment(None);
         {
             let mut segments = url.path_segments_mut().map_err(|_| {
                 EgmsError::InvalidQuery("mirror base URL cannot hold path segments".into())
@@ -127,6 +130,8 @@ impl CommunityMirrorClient {
         }
 
         let mut url = self.base_url.clone();
+        url.set_query(None);
+        url.set_fragment(None);
         {
             let mut segments = url.path_segments_mut().map_err(|_| {
                 EgmsError::InvalidQuery("mirror base URL cannot hold path segments".into())
@@ -203,17 +208,22 @@ impl CommunityMirrorClient {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
 
-        if !status.is_success() {
+        if status_code != 206 {
             return Err(EgmsError::HttpStatus {
                 status: status_code,
-                message: status
-                    .canonical_reason()
-                    .unwrap_or("community mirror request failed")
-                    .to_owned(),
+                message: format!(
+                    "expected HTTP 206 Partial Content for range request, got {status_code}"
+                ),
             });
         }
 
-        let bytes = read_bounded_bytes(response, self.config.max_response_bytes)
+        let range_cap =
+            usize::try_from(requested_len).map_err(|_| EgmsError::ResponseTooLarge {
+                limit_bytes: self.config.max_response_bytes,
+                actual_bytes: None,
+            })?;
+        let effective_cap = range_cap.min(self.config.max_response_bytes);
+        let bytes = read_bounded_bytes(response, effective_cap)
             .map_err(EgmsError::from_catalog_security)?;
 
         Ok((
@@ -273,9 +283,10 @@ impl CommunityMirrorClient {
                 req = req.header(RANGE, format!("bytes={start}-{end_inclusive}"));
             }
 
+            let scrubber = SecretScrubber::new();
             let response = req.send().map_err(|err| EgmsError::HttpStatus {
                 status: 0,
-                message: err.to_string(),
+                message: scrubber.scrub(&err.to_string()),
             })?;
 
             let status_code = response.status().as_u16();
@@ -322,11 +333,26 @@ impl CommunityMirrorClient {
 }
 
 fn validate_mirror_url_str(raw: &str, allow_loopback_http: bool) -> Result<Url, EgmsError> {
-    let parsed = Url::parse(raw.trim())
+    let trimmed = raw.trim();
+    if trimmed.contains('%')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(EgmsError::SecurityViolation(
+            "mirror URL contains disallowed encoding, traversal, or control characters".into(),
+        ));
+    }
+    let parsed = Url::parse(trimmed)
         .map_err(|err| EgmsError::SecurityViolation(format!("malformed mirror URL: {err}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(EgmsError::SecurityViolation(
             "mirror URL must not contain embedded credentials".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(EgmsError::SecurityViolation(
+            "mirror URL must not contain query parameters or fragments".into(),
         ));
     }
 
@@ -354,6 +380,11 @@ fn validate_mirror_url_str(raw: &str, allow_loopback_http: bool) -> Result<Url, 
             "mirror URL must use https, got '{}'",
             parsed.scheme()
         )));
+    }
+    if parsed.port().is_some_and(|p| p != 443) {
+        return Err(EgmsError::SecurityViolation(
+            "mirror HTTPS URL must use standard port 443".into(),
+        ));
     }
     let host = normalized_host(&parsed);
     if host != SOURCE_COOP_HOST {

@@ -10,18 +10,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION};
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use ring::digest::{self, SHA256};
 use ring::rand::SystemRandom;
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use serde::{Deserialize, Serialize};
 use url::Url;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::declarative_catalog::security::{
     self, allow_unresolved_local_dns_for_proxy, build_pinned_hop_client, is_loopback_host,
-    read_bounded_bytes, SecurityConfig, MAX_REDIRECT_HOPS,
+    read_bounded_bytes, SecurityConfig,
 };
-use crate::diagnostics::{should_preserve_authorization_on_redirect, SecretScrubber};
+use crate::diagnostics::SecretScrubber;
 
 use super::models::ClmsServiceKey;
 use super::{EgmsError, CLMS_HOST};
@@ -66,8 +67,18 @@ struct JwtClaims<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(transparent)]
+struct ZeroizingTokenString(String);
+
+impl Drop for ZeroizingTokenString {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+#[derive(Deserialize)]
 struct RawTokenResponse {
-    access_token: String,
+    access_token: ZeroizingTokenString,
     #[serde(default = "default_expires_in")]
     expires_in: u64,
     #[serde(default = "default_token_type")]
@@ -82,7 +93,7 @@ fn default_token_type() -> String {
     "Bearer".to_owned()
 }
 
-/// Cached short-lived CLMS bearer token.
+/// Cached short-lived CLMS bearer token bound to a specific `ClmsServiceKey` fingerprint.
 ///
 /// The raw bearer string is zeroized on drop and redacted unconditionally in
 /// `Debug` and `Display`.
@@ -90,6 +101,7 @@ pub struct CachedBearerToken {
     access_token: Zeroizing<String>,
     expires_at_epoch_secs: u64,
     token_type: String,
+    key_fingerprint: [u8; 32],
 }
 
 impl fmt::Debug for CachedBearerToken {
@@ -98,6 +110,7 @@ impl fmt::Debug for CachedBearerToken {
             .field("access_token", &"[REDACTED]")
             .field("expires_at_epoch_secs", &self.expires_at_epoch_secs)
             .field("token_type", &self.token_type)
+            .field("key_fingerprint", &"[REDACTED]")
             .finish()
     }
 }
@@ -124,6 +137,56 @@ impl CachedBearerToken {
     pub fn is_valid_at(&self, now_epoch_secs: u64) -> bool {
         now_epoch_secs < self.expires_at_epoch_secs
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_redaction_test(secret: &str, expires_at_epoch_secs: u64) -> Self {
+        Self {
+            access_token: Zeroizing::new(secret.to_owned()),
+            expires_at_epoch_secs,
+            token_type: "Bearer".to_owned(),
+            key_fingerprint: [0u8; 32],
+        }
+    }
+}
+
+/// Computes a length-delimited SHA-256 fingerprint binding cached bearer tokens
+/// to the exact `ClmsServiceKey` identity and key material.
+pub(crate) fn service_key_fingerprint(key: &ClmsServiceKey) -> [u8; 32] {
+    let mut ctx = digest::Context::new(&SHA256);
+    for field in [
+        key.client_id().as_bytes(),
+        key.user_id().as_bytes(),
+        key.token_uri().as_bytes(),
+        key.private_key_pem().as_bytes(),
+    ] {
+        ctx.update(&(field.len() as u64).to_be_bytes());
+        ctx.update(field);
+    }
+    let digest_val = ctx.finish();
+    let mut out = [0u8; 32];
+    let bytes = digest_val.as_ref();
+    if bytes.len() == out.len() {
+        out.copy_from_slice(bytes);
+    }
+    out
+}
+
+fn fingerprints_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Validates that an RSA private key PEM (PKCS#8 or PKCS#1) decodes cleanly
+/// and is accepted by `ring::signature::RsaKeyPair::from_pkcs8`.
+pub(crate) fn validate_rsa_private_key_pem(pem: &str) -> Result<(), EgmsError> {
+    let der = decode_rsa_pkcs8_der(pem)?;
+    RsaKeyPair::from_pkcs8(&der).map_err(|_| {
+        EgmsError::InvalidCredential("unsupported or invalid RSA private key".into())
+    })?;
+    Ok(())
 }
 
 /// Validates that a CLMS `token_uri` targets `https://land.copernicus.eu/@@oauth2-token`
@@ -415,19 +478,22 @@ impl ClmsTokenManager {
         key: &ClmsServiceKey,
         now_epoch_secs: u64,
     ) -> Result<Zeroizing<String>, EgmsError> {
+        let key_fp = service_key_fingerprint(key);
         {
             let guard = self
                 .cached
                 .lock()
                 .map_err(|_| EgmsError::AuthSigning("token cache lock poisoned".into()))?;
             if let Some(entry) = guard.as_ref() {
-                if entry.is_valid_at(now_epoch_secs) {
+                if entry.is_valid_at(now_epoch_secs)
+                    && fingerprints_equal(&entry.key_fingerprint, &key_fp)
+                {
                     return Ok(Zeroizing::new((*entry.access_token).clone()));
                 }
             }
         }
 
-        let fresh = self.exchange_jwt_for_token(key, now_epoch_secs)?;
+        let fresh = self.exchange_jwt_for_token(key, key_fp, now_epoch_secs)?;
         let token_copy = Zeroizing::new((*fresh.access_token).clone());
 
         let mut guard = self
@@ -448,9 +514,19 @@ impl ClmsTokenManager {
         Ok(())
     }
 
+    /// Registers the currently cached bearer token (if any) into `scrubber`.
+    pub(crate) fn register_cached_secret(&self, scrubber: &mut SecretScrubber) {
+        if let Ok(guard) = self.cached.lock() {
+            if let Some(entry) = guard.as_ref() {
+                scrubber.add_secret(entry.access_token.as_str());
+            }
+        }
+    }
+
     fn exchange_jwt_for_token(
         &self,
         key: &ClmsServiceKey,
+        key_fingerprint: [u8; 32],
         now_epoch_secs: u64,
     ) -> Result<CachedBearerToken, EgmsError> {
         let token_url = validate_token_uri(key.token_uri(), self.security.allow_loopback_http)?;
@@ -472,7 +548,7 @@ impl ClmsTokenManager {
         let mut scrubber = SecretScrubber::new();
         scrubber.add_secret(key.private_key_pem());
 
-        let initial_validated = security::validate_url_with_policy_and_addrs(
+        let validated = security::validate_url_with_policy_and_addrs(
             token_url.as_str(),
             self.security.allow_loopback_http,
             &allowed_hosts,
@@ -484,7 +560,7 @@ impl ClmsTokenManager {
         let assertion = sign_rs256_jwt_assertion(key, now_epoch_secs, MAX_JWT_TTL_SECONDS)?;
         scrubber.add_secret(assertion.as_str());
 
-        let form_body = Zeroizing::new(
+        let mut form_body = Zeroizing::new(
             url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("grant_type", JWT_BEARER_GRANT_TYPE)
                 .append_pair("assertion", assertion.as_str())
@@ -492,117 +568,82 @@ impl ClmsTokenManager {
         );
         scrubber.add_secret(form_body.as_str());
 
-        let mut current_validated = initial_validated;
+        let client = build_pinned_hop_client(&self.security, &validated)
+            .map_err(|err| scrub_egms_error(EgmsError::from_catalog_security(err), &scrubber))?;
 
-        for hop in 0..=MAX_REDIRECT_HOPS {
-            let client =
-                build_pinned_hop_client(&self.security, &current_validated).map_err(|err| {
-                    scrub_egms_error(EgmsError::from_catalog_security(err), &scrubber)
-                })?;
+        // Move the serialized form payload once without creating an un-zeroized clone.
+        let body_once = std::mem::take(&mut *form_body);
 
-            // Explicitly omit any Authorization header on CLMS token exchange requests.
-            let response = client
-                .post(current_validated.url.clone())
-                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header(ACCEPT, "application/json")
-                .body(form_body.as_str().to_owned())
-                .send()
-                .map_err(|err| EgmsError::TokenExchange {
-                    status: 0,
-                    message: scrubber.scrub(&err.to_string()),
-                })?;
-
-            let status = response.status();
-            let status_code = status.as_u16();
-
-            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
-                if hop >= MAX_REDIRECT_HOPS {
-                    return Err(EgmsError::SecurityViolation(
-                        "CLMS token exchange redirect limit exceeded".into(),
-                    ));
-                }
-                let location_raw = response
-                    .headers()
-                    .get(LOCATION)
-                    .and_then(|val| val.to_str().ok())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        EgmsError::SecurityViolation(format!(
-                            "CLMS token exchange HTTP {status_code} redirect missing Location"
-                        ))
-                    })?;
-                let next_url = current_validated.url.join(location_raw).map_err(|err| {
-                    EgmsError::SecurityViolation(
-                        scrubber.scrub(&format!("invalid token redirect URL: {err}")),
-                    )
-                })?;
-                // Never forward a signed JWT assertion across origins.
-                if !should_preserve_authorization_on_redirect(token_url.as_str(), next_url.as_str())
-                {
-                    return Err(EgmsError::SecurityViolation(
-                        "cross-origin redirect refused during CLMS token exchange".into(),
-                    ));
-                }
-                current_validated = security::redirect_target_allowed_with_policy_and_addrs(
-                    Some(&token_url),
-                    &next_url,
-                    self.security.allow_loopback_http,
-                    &allowed_hosts,
-                    self.security.resolve_dns,
-                    allow_unresolved_for_proxy,
-                )
-                .map_err(|err| {
-                    scrub_egms_error(EgmsError::from_catalog_security(err), &scrubber)
-                })?;
-                continue;
-            }
-
-            let bytes = Zeroizing::new(
-                read_bounded_bytes(response, self.max_response_bytes).map_err(|err| {
-                    scrub_egms_error(EgmsError::from_catalog_security(err), &scrubber)
-                })?,
-            );
-
-            if !status.is_success() {
-                let reason = status.canonical_reason().unwrap_or("token exchange failed");
-                return Err(EgmsError::TokenExchange {
-                    status: status_code,
-                    message: scrubber.scrub(reason),
-                });
-            }
-
-            let mut parsed: RawTokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
-                EgmsError::DecodeError("invalid CLMS token exchange JSON response".into())
+        // Explicitly omit any Authorization header on CLMS token exchange requests.
+        let response = client
+            .post(validated.url.clone())
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(ACCEPT, "application/json")
+            .body(body_once)
+            .send()
+            .map_err(|err| EgmsError::TokenExchange {
+                status: 0,
+                message: scrubber.scrub(&err.to_string()),
             })?;
-            let access_token = Zeroizing::new(std::mem::take(&mut parsed.access_token));
-            if access_token.trim().is_empty() {
-                return Err(EgmsError::DecodeError(
-                    "CLMS token exchange response contained an empty access_token".into(),
-                ));
-            }
-            scrubber.add_secret(access_token.as_str());
 
-            let effective_ttl = parsed
-                .expires_in
-                .saturating_sub(TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS);
-            let expires_at_epoch_secs = if parsed.expires_in > TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS {
-                now_epoch_secs.saturating_add(effective_ttl)
-            } else {
-                // Do not reuse tokens whose lifetime is inside the safety margin.
-                now_epoch_secs
-            };
+        let status = response.status();
+        let status_code = status.as_u16();
 
-            return Ok(CachedBearerToken {
-                access_token,
-                expires_at_epoch_secs,
-                token_type: parsed.token_type,
+        // Refuse all redirects on /@@oauth2-token so signed JWT assertions are never
+        // forwarded to alternate paths or origins.
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            return Err(EgmsError::SecurityViolation(format!(
+                "redirect (HTTP {status_code}) refused during CLMS token exchange"
+            )));
+        }
+
+        let bytes = Zeroizing::new(
+            read_bounded_bytes(response, self.max_response_bytes).map_err(|err| {
+                scrub_egms_error(EgmsError::from_catalog_security(err), &scrubber)
+            })?,
+        );
+
+        if !status.is_success() {
+            let reason = status.canonical_reason().unwrap_or("token exchange failed");
+            return Err(EgmsError::TokenExchange {
+                status: status_code,
+                message: scrubber.scrub(reason),
             });
         }
 
-        Err(EgmsError::SecurityViolation(
-            "CLMS token exchange redirect limit exceeded".into(),
-        ))
+        let mut parsed: RawTokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
+            EgmsError::DecodeError("invalid CLMS token exchange JSON response".into())
+        })?;
+        let token_type = parsed.token_type.trim().to_owned();
+        if !token_type.eq_ignore_ascii_case("Bearer") {
+            return Err(EgmsError::DecodeError(
+                "unexpected CLMS token_type; expected Bearer".into(),
+            ));
+        }
+        let access_token = Zeroizing::new(std::mem::take(&mut parsed.access_token.0));
+        if access_token.trim().is_empty() {
+            return Err(EgmsError::DecodeError(
+                "CLMS token exchange response contained an empty access_token".into(),
+            ));
+        }
+        scrubber.add_secret(access_token.as_str());
+
+        let effective_ttl = parsed
+            .expires_in
+            .saturating_sub(TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS);
+        let expires_at_epoch_secs = if parsed.expires_in > TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS {
+            now_epoch_secs.saturating_add(effective_ttl)
+        } else {
+            // Do not reuse tokens whose lifetime is inside the safety margin.
+            now_epoch_secs
+        };
+
+        Ok(CachedBearerToken {
+            access_token,
+            expires_at_epoch_secs,
+            token_type,
+            key_fingerprint,
+        })
     }
 }
 

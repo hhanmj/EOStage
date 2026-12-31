@@ -47,6 +47,7 @@ pub use spatial::{
 pub const CLMS_HOST: &str = "land.copernicus.eu";
 pub const EGMS_API_HOST: &str = "egms.land.copernicus.eu";
 pub const CLMS_OAUTH_TOKEN_URL: &str = "https://land.copernicus.eu/@@oauth2-token";
+pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 pub const EGMS_ATTRIBUTION: &str =
     "Generated using European Union's Copernicus Land Monitoring Service information: European Ground Motion Service (EGMS)";
 pub const OFFICIAL_EGMS_PROVENANCE: &str =
@@ -61,12 +62,15 @@ pub struct EgmsClientConfig {
     pub allow_community_preview_mirror: bool,
     /// Maximum subdivided bbox tiles allowed for a single AOI search request.
     pub max_query_tiles: usize,
+    /// Maximum response size for JSON metadata and search responses.
     pub max_response_bytes: usize,
+    /// Maximum response size for binary ZIP downloads.
+    pub max_download_bytes: usize,
     pub timeout: Duration,
     pub proxy_policy: ProxyPolicy,
     /// When `true`, resolves DNS and rejects non-public IPs.
     pub resolve_dns: bool,
-    /// Allowed target hosts for official CLMS/EGMS requests.
+    /// Allowed target hosts for official EGMS Archive API requests.
     pub allowed_hosts: Vec<String>,
 }
 
@@ -78,10 +82,11 @@ impl Default for EgmsClientConfig {
             allow_community_preview_mirror: false,
             max_query_tiles: DEFAULT_MAX_QUERY_TILES,
             max_response_bytes: MAX_CATALOG_RESPONSE_BYTES,
+            max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
             timeout: Duration::from_secs(30),
             proxy_policy: ProxyPolicy::System,
             resolve_dns: true,
-            allowed_hosts: vec![CLMS_HOST.to_owned(), EGMS_API_HOST.to_owned()],
+            allowed_hosts: vec![EGMS_API_HOST.to_owned()],
         }
     }
 }
@@ -94,6 +99,18 @@ impl EgmsClientConfig {
             timeout: self.timeout,
             proxy_policy: self.proxy_policy,
             resolve_dns: self.resolve_dns,
+        }
+    }
+
+    pub fn community_mirror_config(&self) -> CommunityMirrorConfig {
+        CommunityMirrorConfig {
+            enabled: self.allow_community_preview_mirror,
+            base_url: SOURCE_COOP_BASE_URL.to_owned(),
+            allow_loopback_http: self.allow_loopback_http,
+            timeout: self.timeout,
+            proxy_policy: self.proxy_policy,
+            resolve_dns: self.resolve_dns,
+            ..CommunityMirrorConfig::default()
         }
     }
 }

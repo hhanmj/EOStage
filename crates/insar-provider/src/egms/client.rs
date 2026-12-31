@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -12,7 +12,6 @@ use crate::declarative_catalog::security::{
     self, allow_unresolved_local_dns_for_proxy, build_pinned_hop_client, is_loopback_host,
     read_bounded_bytes, MAX_REDIRECT_HOPS,
 };
-use crate::declarative_catalog::spatial::Bbox;
 use crate::diagnostics::{should_preserve_authorization_on_redirect, SecretScrubber};
 
 use super::auth::{scrub_egms_error, ClmsTokenManager};
@@ -28,6 +27,8 @@ use super::{
 /// Canonical HTTPS origin and base path for the official EGMS Archive API.
 pub const EGMS_ARCHIVE_API_BASE_URL: &str = "https://egms.land.copernicus.eu/insar-api/archive";
 
+const ACCEPT_JSON: &str = "application/json";
+const ACCEPT_DOWNLOAD: &str = "application/zip, application/octet-stream, */*";
 const MAX_TOKEN_LEN: usize = 128;
 
 /// Validates a path or query token (`query_id`, `tile_id`, `burst_cycle`, filename)
@@ -60,13 +61,15 @@ pub fn validate_safe_token(raw: &str, field: &str) -> Result<String, EgmsError> 
     Ok(trimmed.to_owned())
 }
 
-/// Builds a validated download URL under `<base_url>/download/<query_id>[/<tile_id>]`.
+/// Builds a validated download URL in the live EGMS wire format:
+/// `<base_url>/download/<safe_filename>?id=<safe_query_id>`.
 pub fn resolve_archive_download_url(
     base_url: &Url,
     query_id: &str,
-    tile_id: Option<&str>,
+    filename: &str,
 ) -> Result<Url, EgmsError> {
     let safe_query_id = validate_safe_token(query_id, "query_id")?;
+    let safe_filename = validate_safe_token(filename, "filename")?;
     let mut url = base_url.clone();
     url.set_query(None);
     url.set_fragment(None);
@@ -76,12 +79,9 @@ pub fn resolve_archive_download_url(
         })?;
         segments.pop_if_empty();
         segments.push("download");
-        segments.push(&safe_query_id);
-        if let Some(tid) = tile_id {
-            let safe_tid = validate_safe_token(tid, "tile_id")?;
-            segments.push(&safe_tid);
-        }
+        segments.push(&safe_filename);
     }
+    url.query_pairs_mut().append_pair("id", &safe_query_id);
     Ok(url)
 }
 
@@ -89,9 +89,14 @@ fn slice_is_empty<T>(slice: &&[T]) -> bool {
     slice.is_empty()
 }
 
+/// Remote `POST /insar-api/archive/search` request payload aligned with the
+/// live Copernicus EGMS Archive API wire protocol.
+///
+/// `ortho_components` and `limit` are intentionally excluded here and applied
+/// strictly as local post-filters after AOI overlap ranking.
 #[derive(Serialize)]
 struct RemoteSearchPayload<'a> {
-    bbox: Bbox,
+    bbox: [[f64; 2]; 2],
     levels: &'a [EgmsLevel],
     releases: &'a [EgmsRelease],
     #[serde(skip_serializing_if = "slice_is_empty")]
@@ -99,13 +104,9 @@ struct RemoteSearchPayload<'a> {
     #[serde(skip_serializing_if = "slice_is_empty")]
     swaths: &'a [EgmsSwath],
     #[serde(skip_serializing_if = "slice_is_empty")]
-    ortho_components: &'a [EgmsOrthoComponent],
-    #[serde(skip_serializing_if = "slice_is_empty")]
     relative_orbits: &'a [u16],
     #[serde(skip_serializing_if = "slice_is_empty")]
     burst_cycles: &'a [String],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    limit: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -131,6 +132,7 @@ pub struct EgmsClient {
 impl EgmsClient {
     pub fn new(config: EgmsClientConfig) -> Result<Self, EgmsError> {
         let base_url = validate_archive_base_url(&config)?;
+        validate_configured_allowed_hosts(&config)?;
         let token_manager = ClmsTokenManager::new(config.security_config());
         Ok(Self {
             config,
@@ -151,17 +153,54 @@ impl EgmsClient {
         &self.token_manager
     }
 
-    /// Queries `/insar-api/archive` to discover available filter values.
+    /// Queries the per-dimension authenticated metadata sub-endpoints under
+    /// `/insar-api/archive` (`/levels`, `/releases`, `/swaths`, `/directions`,
+    /// `/burst_cycles`, `/relative_orbits`), falling back to a combined root
+    /// JSON response if `/levels` returns HTTP 404.
     pub fn discover_metadata(
         &self,
         key: &ClmsServiceKey,
     ) -> Result<EgmsArchiveMetadata, EgmsError> {
-        let bytes =
-            self.execute_authenticated(key, Method::Get, &self.base_url, RequestBody::None)?;
-        let raw: Value = serde_json::from_slice(&bytes).map_err(|err| {
-            EgmsError::DecodeError(format!("invalid EGMS archive metadata JSON: {err}"))
-        })?;
-        Ok(parse_archive_metadata(raw))
+        let levels_url = append_path_segment(&self.base_url, "levels")?;
+        let levels_val = match self.get_json_value(key, &levels_url) {
+            Ok(val) => val,
+            Err(EgmsError::HttpStatus { status: 404, .. }) => {
+                let raw = self.get_json_value(key, &self.base_url)?;
+                return Ok(parse_archive_metadata(raw));
+            }
+            Err(err) => return Err(err),
+        };
+
+        let releases_val =
+            self.get_json_value(key, &append_path_segment(&self.base_url, "releases")?)?;
+        let swaths_val =
+            self.get_json_value(key, &append_path_segment(&self.base_url, "swaths")?)?;
+        let directions_val =
+            self.get_json_value(key, &append_path_segment(&self.base_url, "directions")?)?;
+        let burst_cycles_val =
+            self.get_json_value(key, &append_path_segment(&self.base_url, "burst_cycles")?)?;
+        let relative_orbits_val = self.get_json_value(
+            key,
+            &append_path_segment(&self.base_url, "relative_orbits")?,
+        )?;
+
+        let mut combined = Map::new();
+        combined.insert("levels".to_owned(), levels_val.clone());
+        combined.insert("releases".to_owned(), releases_val.clone());
+        combined.insert("swaths".to_owned(), swaths_val.clone());
+        combined.insert("directions".to_owned(), directions_val.clone());
+        combined.insert("burst_cycles".to_owned(), burst_cycles_val.clone());
+        combined.insert("relative_orbits".to_owned(), relative_orbits_val.clone());
+
+        Ok(EgmsArchiveMetadata {
+            levels: extract_dimension_strings(&levels_val, "levels"),
+            releases: extract_dimension_strings(&releases_val, "releases"),
+            swaths: extract_dimension_strings(&swaths_val, "swaths"),
+            burst_cycles: extract_dimension_strings(&burst_cycles_val, "burst_cycles"),
+            relative_orbits: extract_dimension_orbits(&relative_orbits_val, "relative_orbits"),
+            directions: extract_dimension_strings(&directions_val, "directions"),
+            raw: Value::Object(combined),
+        })
     }
 
     /// Searches EGMS bursts/tiles using bbox-first subdivision (<= 2.5 deg tiles
@@ -175,6 +214,9 @@ impl EgmsClient {
         let planned_bboxes = plan_egms_query_bboxes(&request.aoi, self.config.max_query_tiles)?;
         let search_url = append_path_segment(&self.base_url, "search")?;
 
+        let mut scrubber = SecretScrubber::new();
+        scrubber.add_secret(key.private_key_pem());
+
         let mut query_ids = Vec::new();
         let mut seen_query_ids = HashSet::new();
         let mut seen_tile_keys: HashSet<(String, EgmsLevel, EgmsRelease)> = HashSet::new();
@@ -182,16 +224,15 @@ impl EgmsClient {
         let mut filtered_out_count = 0usize;
 
         for &bbox in &planned_bboxes {
+            let [west, south, east, north] = bbox;
             let payload = RemoteSearchPayload {
-                bbox,
+                bbox: [[west, south], [east, north]],
                 levels: &request.levels,
                 releases: &request.releases,
                 directions: &request.directions,
                 swaths: &request.swaths,
-                ortho_components: &request.ortho_components,
                 relative_orbits: &request.relative_orbits,
                 burst_cycles: &request.burst_cycles,
-                limit: request.limit,
             };
             let body = serde_json::to_value(&payload).map_err(|err| {
                 EgmsError::InvalidQuery(format!("failed to serialize EGMS search payload: {err}"))
@@ -202,33 +243,76 @@ impl EgmsClient {
                 Method::Post,
                 &search_url,
                 RequestBody::Json(&body),
+                ACCEPT_JSON,
+                self.config.max_response_bytes,
             )?;
             let doc: Value = serde_json::from_slice(&bytes).map_err(|err| {
                 EgmsError::DecodeError(format!("invalid EGMS search response JSON: {err}"))
             })?;
 
-            if let Some(qid) = doc.get("query_id").and_then(Value::as_str) {
-                let safe_qid = validate_safe_token(qid, "query_id")?;
-                if seen_query_ids.insert(safe_qid.clone()) {
-                    query_ids.push(safe_qid);
-                }
+            if doc.get("status") == Some(&Value::Bool(false)) {
+                self.token_manager.register_cached_secret(&mut scrubber);
+                let raw_msg = doc
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("EGMS search request rejected");
+                return Err(EgmsError::InvalidQuery(scrubber.scrub(raw_msg)));
             }
+
+            let response_query_id = match doc
+                .get("id")
+                .or_else(|| doc.get("query_id"))
+                .and_then(Value::as_str)
+            {
+                Some(qid) => {
+                    let safe_qid = validate_safe_token(qid, "query_id")?;
+                    if seen_query_ids.insert(safe_qid.clone()) {
+                        query_ids.push(safe_qid.clone());
+                    }
+                    Some(safe_qid)
+                }
+                None => None,
+            };
 
             let items = extract_result_items(&doc);
             for item in items {
-                let Some(mut hit) =
-                    parse_tile_hit(item, request.levels[0], request.releases[0], &self.config)
-                else {
+                let Some(mut hit) = parse_tile_hit(
+                    item,
+                    request.levels[0],
+                    request.releases[0],
+                    response_query_id.as_deref(),
+                    &self.base_url,
+                    &self.config,
+                ) else {
                     continue;
                 };
 
-                let intersection = filter_hit_by_aoi(&request.aoi, hit.bbox, hit.geometry.as_ref());
-                if request.strict_local_intersection && !intersection.intersects {
-                    filtered_out_count = filtered_out_count.saturating_add(1);
-                    continue;
+                // Apply ortho_components strictly as a local post-filter.
+                if !request.ortho_components.is_empty() {
+                    let matches_component = hit
+                        .ortho_component
+                        .is_some_and(|c| request.ortho_components.contains(&c));
+                    if !matches_component {
+                        filtered_out_count = filtered_out_count.saturating_add(1);
+                        continue;
+                    }
                 }
-                hit.intersects_aoi = intersection.intersects;
-                hit.overlap_ratio = intersection.overlap_ratio;
+
+                if hit.bbox.is_some() || hit.geometry.is_some() {
+                    let intersection =
+                        filter_hit_by_aoi(&request.aoi, hit.bbox, hit.geometry.as_ref());
+                    if request.strict_local_intersection && !intersection.intersects {
+                        filtered_out_count = filtered_out_count.saturating_add(1);
+                        continue;
+                    }
+                    hit.intersects_aoi = intersection.intersects;
+                    hit.overlap_ratio = intersection.overlap_ratio;
+                } else {
+                    // Preserve bare filename/descriptor hits returned by the bounded remote bbox
+                    // query instead of dropping them when no footprint geometry is supplied.
+                    hit.intersects_aoi = true;
+                    hit.overlap_ratio = 0.0;
+                }
 
                 let dedup_key = (hit.id.clone(), hit.level, hit.release);
                 if seen_tile_keys.insert(dedup_key) {
@@ -257,26 +341,83 @@ impl EgmsClient {
         })
     }
 
-    /// Resolves and validates a batch download URL for a `query_id` (and optional `tile_id`).
-    pub fn resolve_download_url(
-        &self,
-        query_id: &str,
-        tile_id: Option<&str>,
-    ) -> Result<Url, EgmsError> {
-        resolve_archive_download_url(&self.base_url, query_id, tile_id)
+    /// Resolves and validates a batch download URL for a `query_id` and `filename`.
+    pub fn resolve_download_url(&self, query_id: &str, filename: &str) -> Result<Url, EgmsError> {
+        resolve_archive_download_url(&self.base_url, query_id, filename)
     }
 
-    /// Downloads raw bounded bytes from a verified EGMS Archive API URL,
-    /// stripping `Authorization` on any cross-origin redirect.
+    /// Downloads raw bounded bytes from a verified EGMS Archive API download URL
+    /// pinned strictly to `self.base_url`'s origin and `<base_path>/download/` prefix.
+    ///
+    /// Validates the URL before requesting or minting a bearer token, sends a
+    /// binary-friendly `Accept` header, bounds bytes by `config.max_download_bytes`,
+    /// and strips `Authorization` on any cross-origin redirect.
     pub fn fetch_download_bytes(
         &self,
         key: &ClmsServiceKey,
         raw_url: &str,
     ) -> Result<Vec<u8>, EgmsError> {
-        let parsed = Url::parse(raw_url.trim()).map_err(|err| {
+        let parsed = self.validate_download_target(raw_url)?;
+        self.execute_authenticated(
+            key,
+            Method::Get,
+            &parsed,
+            RequestBody::None,
+            ACCEPT_DOWNLOAD,
+            self.config.max_download_bytes,
+        )
+    }
+
+    fn validate_download_target(&self, raw_url: &str) -> Result<Url, EgmsError> {
+        let trimmed = raw_url.trim();
+        let parsed = Url::parse(trimmed).map_err(|err| {
             EgmsError::SecurityViolation(format!("malformed download URL: {err}"))
         })?;
-        self.execute_authenticated(key, Method::Get, &parsed, RequestBody::None)
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(EgmsError::SecurityViolation(
+                "download URL must not contain embedded credentials".into(),
+            ));
+        }
+        if parsed.fragment().is_some() {
+            return Err(EgmsError::SecurityViolation(
+                "download URL must not contain fragments".into(),
+            ));
+        }
+        if !should_preserve_authorization_on_redirect(self.base_url.as_str(), parsed.as_str()) {
+            return Err(EgmsError::SecurityViolation(
+                "download URL origin does not match configured EGMS Archive API origin".into(),
+            ));
+        }
+
+        let base_path = self.base_url.path().trim_end_matches('/');
+        let required_prefix = format!("{base_path}/download/");
+        let path = parsed.path();
+        if !path.starts_with(&required_prefix)
+            || path.len() == required_prefix.len()
+            || path.contains("..")
+            || path.contains('\\')
+            || path.contains('%')
+        {
+            return Err(EgmsError::SecurityViolation(format!(
+                "download URL path must stay strictly under '{required_prefix}'"
+            )));
+        }
+
+        Ok(parsed)
+    }
+
+    fn get_json_value(&self, key: &ClmsServiceKey, url: &Url) -> Result<Value, EgmsError> {
+        let bytes = self.execute_authenticated(
+            key,
+            Method::Get,
+            url,
+            RequestBody::None,
+            ACCEPT_JSON,
+            self.config.max_response_bytes,
+        )?;
+        serde_json::from_slice(&bytes).map_err(|err| {
+            EgmsError::DecodeError(format!("invalid EGMS archive metadata JSON: {err}"))
+        })
     }
 
     fn execute_authenticated(
@@ -285,6 +426,8 @@ impl EgmsClient {
         method: Method,
         initial_url: &Url,
         body: RequestBody<'_>,
+        accept: &str,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, EgmsError> {
         let sec = self.config.security_config();
         let allow_unresolved_for_proxy = allow_unresolved_local_dns_for_proxy(&sec);
@@ -293,12 +436,7 @@ impl EgmsClient {
         let mut scrubber = SecretScrubber::new();
         scrubber.add_secret(key.private_key_pem());
 
-        let bearer: Zeroizing<String> = self
-            .token_manager
-            .bearer_token(key)
-            .map_err(|err| scrub_egms_error(err, &scrubber))?;
-        scrubber.add_secret(bearer.as_str());
-
+        // Validate target URL and DNS strictly BEFORE minting or fetching a bearer token.
         let initial_validated = security::validate_url_with_policy_and_addrs(
             initial_url.as_str(),
             sec.allow_loopback_http,
@@ -307,6 +445,12 @@ impl EgmsClient {
             allow_unresolved_for_proxy,
         )
         .map_err(|err| scrub_egms_error(EgmsError::from_catalog_security(err), &scrubber))?;
+
+        let bearer: Zeroizing<String> = self
+            .token_manager
+            .bearer_token(key)
+            .map_err(|err| scrub_egms_error(err, &scrubber))?;
+        scrubber.add_secret(bearer.as_str());
 
         let mut current_validated = initial_validated;
         let mut current_method = method;
@@ -321,7 +465,7 @@ impl EgmsClient {
                 Method::Get => client.get(current_validated.url.clone()),
                 Method::Post => client.post(current_validated.url.clone()),
             };
-            req = req.header(ACCEPT, "application/json");
+            req = req.header(ACCEPT, accept);
 
             let same_origin = hop == 0
                 || should_preserve_authorization_on_redirect(
@@ -330,10 +474,11 @@ impl EgmsClient {
                 );
             let allowed_for_bearer = is_bearer_target_allowed(&current_validated.url, &self.config);
             if same_origin && allowed_for_bearer {
-                let auth_value = HeaderValue::from_str(&format!("Bearer {}", bearer.as_str()))
-                    .map_err(|_| {
-                        EgmsError::AuthSigning("bearer token contains invalid header bytes".into())
-                    })?;
+                let auth_header = Zeroizing::new(format!("Bearer {}", bearer.as_str()));
+                let mut auth_value = HeaderValue::from_str(auth_header.as_str()).map_err(|_| {
+                    EgmsError::AuthSigning("bearer token contains invalid header bytes".into())
+                })?;
+                auth_value.set_sensitive(true);
                 req = req.header(AUTHORIZATION, auth_value);
             }
 
@@ -404,7 +549,7 @@ impl EgmsClient {
                 });
             }
 
-            return read_bounded_bytes(response, self.config.max_response_bytes)
+            return read_bounded_bytes(response, max_bytes)
                 .map_err(|err| scrub_egms_error(EgmsError::from_catalog_security(err), &scrubber));
         }
 
@@ -412,6 +557,21 @@ impl EgmsClient {
             "EGMS HTTP redirect limit exceeded".into(),
         ))
     }
+}
+
+fn validate_configured_allowed_hosts(config: &EgmsClientConfig) -> Result<(), EgmsError> {
+    if config.allow_loopback_http {
+        return Ok(());
+    }
+    for host in &config.allowed_hosts {
+        let normalized = normalize_host_str(host);
+        if normalized != EGMS_API_HOST {
+            return Err(EgmsError::SecurityViolation(format!(
+                "allowed_hosts entry '{normalized}' is not allowed; expected '{EGMS_API_HOST}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_archive_base_url(config: &EgmsClientConfig) -> Result<Url, EgmsError> {
@@ -453,21 +613,25 @@ fn validate_archive_base_url(config: &EgmsClientConfig) -> Result<Url, EgmsError
 
 fn effective_api_allowed_hosts(config: &EgmsClientConfig, initial_url: &Url) -> Vec<String> {
     if config.allow_loopback_http && is_loopback_host(initial_url.host()) {
-        if !config.allowed_hosts.is_empty()
-            && config
-                .allowed_hosts
-                .iter()
-                .any(|h| h.eq_ignore_ascii_case(&normalized_host(initial_url)))
+        let mut loopback_hosts: Vec<String> = config
+            .allowed_hosts
+            .iter()
+            .filter_map(|raw| {
+                let normalized = normalize_host_str(raw);
+                let parsed = Url::parse(&format!("http://{normalized}/")).ok()?;
+                is_loopback_host(parsed.host()).then_some(normalized)
+            })
+            .collect();
+        let initial_host = normalized_host(initial_url);
+        if !loopback_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&initial_host))
         {
-            return config.allowed_hosts.clone();
+            loopback_hosts.push(initial_host);
         }
-        return vec![normalized_host(initial_url)];
+        return loopback_hosts;
     }
-    if config.allowed_hosts.is_empty() {
-        vec![EGMS_API_HOST.to_owned()]
-    } else {
-        config.allowed_hosts.clone()
-    }
+    vec![EGMS_API_HOST.to_owned()]
 }
 
 fn is_bearer_target_allowed(url: &Url, config: &EgmsClientConfig) -> bool {
@@ -477,14 +641,15 @@ fn is_bearer_target_allowed(url: &Url, config: &EgmsClientConfig) -> bool {
     url.scheme() == "https" && normalized_host(url) == EGMS_API_HOST
 }
 
+fn normalize_host_str(host: &str) -> String {
+    host.trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 fn normalized_host(url: &Url) -> String {
-    url.host_str()
-        .map(|h| {
-            h.trim_matches(|c| c == '[' || c == ']')
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_default()
+    url.host_str().map(normalize_host_str).unwrap_or_default()
 }
 
 fn append_path_segment(base: &Url, segment: &str) -> Result<Url, EgmsError> {
@@ -527,6 +692,41 @@ fn parse_archive_metadata(raw: Value) -> EgmsArchiveMetadata {
     }
 }
 
+fn extract_dimension_strings(val: &Value, key: &str) -> Vec<String> {
+    let arr_opt = val
+        .as_array()
+        .or_else(|| val.get(key).and_then(Value::as_array))
+        .or_else(|| val.get("values").and_then(Value::as_array))
+        .or_else(|| val.get("items").and_then(Value::as_array));
+    arr_opt
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_dimension_orbits(val: &Value, key: &str) -> Vec<u16> {
+    let arr_opt = val
+        .as_array()
+        .or_else(|| val.get(key).and_then(Value::as_array))
+        .or_else(|| val.get("values").and_then(Value::as_array))
+        .or_else(|| val.get("items").and_then(Value::as_array));
+    arr_opt
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        .and_then(|n| u16::try_from(n).ok())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn read_string_array(root: &Value, key: &str) -> Vec<String> {
     root.get(key)
         .and_then(Value::as_array)
@@ -540,7 +740,7 @@ fn read_string_array(root: &Value, key: &str) -> Vec<String> {
 }
 
 fn extract_result_items(doc: &Value) -> &[Value] {
-    for key in ["items", "features", "results", "tiles"] {
+    for key in ["hits", "items", "features", "results", "tiles"] {
         if let Some(arr) = doc.get(key).and_then(Value::as_array) {
             return arr.as_slice();
         }
@@ -551,34 +751,141 @@ fn extract_result_items(doc: &Value) -> &[Value] {
     &[]
 }
 
+#[derive(Default)]
+struct FilenameMetadata {
+    level: Option<EgmsLevel>,
+    release: Option<EgmsRelease>,
+    swath: Option<EgmsSwath>,
+    ortho_component: Option<EgmsOrthoComponent>,
+    relative_orbit: Option<u16>,
+    burst_id: Option<String>,
+    tile_code: Option<String>,
+}
+
+/// Parses EGMS product metadata encoded inside canonical L2a/L2b/L3 archive filenames.
+///
+/// Examples:
+/// - `EGMS_L2b_088_0123_IW2_VV_2020_2025_1.zip`
+/// - `EGMS_L3_E40N20_100km_U_2020_2025_1.zip`
+fn parse_egms_filename_metadata(filename: &str) -> FilenameMetadata {
+    let mut meta = FilenameMetadata::default();
+    let stem = filename
+        .trim()
+        .strip_suffix(".zip")
+        .or_else(|| filename.trim().strip_suffix(".ZIP"))
+        .unwrap_or_else(|| filename.trim());
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() < 7 || !parts[0].eq_ignore_ascii_case("EGMS") {
+        return meta;
+    }
+
+    meta.level = parse_level(parts[1]);
+    match meta.level {
+        Some(EgmsLevel::L3) => {
+            meta.tile_code = Some(parts[2].to_owned());
+            if parts[3].eq_ignore_ascii_case("100km") {
+                meta.ortho_component = parse_ortho_component(parts[4]);
+                if parts.len() >= 7 {
+                    let release_candidate = format!("{}-{}", parts[5], parts[6]);
+                    meta.release = parse_release(&release_candidate);
+                }
+            }
+        }
+        Some(EgmsLevel::L2a | EgmsLevel::L2b) if parts.len() >= 8 => {
+            meta.relative_orbit = parts[2].parse::<u16>().ok();
+            meta.burst_id = Some(parts[3].to_owned());
+            meta.swath = parse_swath(parts[4]);
+            let release_candidate = format!("{}-{}", parts[6], parts[7]);
+            meta.release = parse_release(&release_candidate);
+        }
+        _ => {}
+    }
+    meta
+}
+
 fn parse_tile_hit(
     item: &Value,
     default_level: EgmsLevel,
     default_release: EgmsRelease,
+    query_id: Option<&str>,
+    base_url: &Url,
     config: &EgmsClientConfig,
 ) -> Option<EgmsTileHit> {
+    if let Some(raw_filename) = item.as_str() {
+        let filename = raw_filename.trim();
+        if filename.is_empty() {
+            return None;
+        }
+        let parsed = parse_egms_filename_metadata(filename);
+        let download_url = query_id
+            .and_then(|qid| resolve_archive_download_url(base_url, qid, filename).ok())
+            .map(|u| u.to_string());
+        return Some(EgmsTileHit {
+            id: filename.to_owned(),
+            level: parsed.level.unwrap_or(default_level),
+            release: parsed.release.unwrap_or(default_release),
+            direction: None,
+            swath: parsed.swath,
+            ortho_component: parsed.ortho_component,
+            relative_orbit: parsed.relative_orbit,
+            burst_id: parsed.burst_id,
+            tile_code: parsed.tile_code,
+            filename: Some(filename.to_owned()),
+            epsg: None,
+            query_id: query_id.map(str::to_owned),
+            download_url,
+            bbox: None,
+            geometry: None,
+            size_bytes: None,
+            intersects_aoi: false,
+            overlap_ratio: 0.0,
+            provenance: EGMS_ATTRIBUTION.to_owned(),
+        });
+    }
+
     let props = item.get("properties").unwrap_or(item);
+    let filename = props
+        .get("filename")
+        .or_else(|| props.get("file"))
+        .or_else(|| props.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let id = item
         .get("id")
         .or_else(|| props.get("id"))
-        .or_else(|| props.get("filename"))
-        .or_else(|| props.get("tile_code"))
-        .and_then(Value::as_str)?
-        .trim()
-        .to_owned();
-    if id.is_empty() {
-        return None;
-    }
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| filename.clone())
+        .or_else(|| {
+            props
+                .get("tile_code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })?;
+
+    let fn_meta = filename
+        .as_deref()
+        .or_else(|| id.ends_with(".zip").then_some(id.as_str()))
+        .map(parse_egms_filename_metadata)
+        .unwrap_or_default();
 
     let level = props
         .get("level")
         .and_then(Value::as_str)
         .and_then(parse_level)
+        .or(fn_meta.level)
         .unwrap_or(default_level);
     let release = props
         .get("release")
         .and_then(Value::as_str)
         .and_then(parse_release)
+        .or(fn_meta.release)
         .unwrap_or(default_release);
     let direction = props
         .get("direction")
@@ -587,29 +894,30 @@ fn parse_tile_hit(
     let swath = props
         .get("swath")
         .and_then(Value::as_str)
-        .and_then(parse_swath);
+        .and_then(parse_swath)
+        .or(fn_meta.swath);
     let ortho_component = props
         .get("ortho_component")
         .or_else(|| props.get("component"))
         .and_then(Value::as_str)
-        .and_then(parse_ortho_component);
+        .and_then(parse_ortho_component)
+        .or(fn_meta.ortho_component);
     let relative_orbit = props
         .get("relative_orbit")
         .or_else(|| props.get("track"))
         .and_then(Value::as_u64)
-        .and_then(|n| u16::try_from(n).ok());
+        .and_then(|n| u16::try_from(n).ok())
+        .or(fn_meta.relative_orbit);
     let burst_id = props
         .get("burst_id")
         .and_then(Value::as_str)
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or(fn_meta.burst_id);
     let tile_code = props
         .get("tile_code")
         .and_then(Value::as_str)
-        .map(str::to_owned);
-    let filename = props
-        .get("filename")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or(fn_meta.tile_code);
     let epsg = props
         .get("epsg")
         .and_then(Value::as_u64)
@@ -626,11 +934,18 @@ fn parse_tile_hit(
         .cloned()
         .or_else(|| props.get("geometry").filter(|v| !v.is_null()).cloned());
 
-    let download_url = props
+    let explicit_download_url = props
         .get("download_url")
         .or_else(|| props.get("url"))
         .and_then(Value::as_str)
-        .and_then(|raw| sanitize_download_url(raw, config));
+        .and_then(|raw| sanitize_download_url(raw, base_url, config));
+    let download_url = explicit_download_url.or_else(|| {
+        let qid = query_id?;
+        let fname = filename.as_deref().unwrap_or(id.as_str());
+        resolve_archive_download_url(base_url, qid, fname)
+            .ok()
+            .map(|u| u.to_string())
+    });
 
     Some(EgmsTileHit {
         id,
@@ -644,6 +959,7 @@ fn parse_tile_hit(
         tile_code,
         filename,
         epsg,
+        query_id: query_id.map(str::to_owned),
         download_url,
         bbox,
         geometry,
@@ -654,15 +970,23 @@ fn parse_tile_hit(
     })
 }
 
-fn sanitize_download_url(raw: &str, config: &EgmsClientConfig) -> Option<String> {
+fn sanitize_download_url(raw: &str, base_url: &Url, config: &EgmsClientConfig) -> Option<String> {
     let parsed = Url::parse(raw.trim()).ok()?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
         return None;
     }
-    if config.allow_loopback_http && is_loopback_host(parsed.host()) {
-        return matches!(parsed.scheme(), "http" | "https").then(|| parsed.to_string());
+    let allowed_origin = if config.allow_loopback_http && is_loopback_host(parsed.host()) {
+        should_preserve_authorization_on_redirect(base_url.as_str(), parsed.as_str())
+    } else {
+        parsed.scheme() == "https" && normalized_host(&parsed) == EGMS_API_HOST
+    };
+    if !allowed_origin {
+        return None;
     }
-    if parsed.scheme() == "https" && normalized_host(&parsed) == EGMS_API_HOST {
+    let base_path = base_url.path().trim_end_matches('/');
+    let prefix = format!("{base_path}/download/");
+    let path = parsed.path();
+    if path.starts_with(&prefix) && !path.contains("..") && !path.contains('%') {
         Some(parsed.to_string())
     } else {
         None
@@ -670,21 +994,21 @@ fn sanitize_download_url(raw: &str, config: &EgmsClientConfig) -> Option<String>
 }
 
 fn parse_level(raw: &str) -> Option<EgmsLevel> {
-    match raw.trim() {
-        "L2a" | "l2a" => Some(EgmsLevel::L2a),
-        "L2b" | "l2b" => Some(EgmsLevel::L2b),
-        "L3" | "l3" => Some(EgmsLevel::L3),
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "L2A" => Some(EgmsLevel::L2a),
+        "L2B" => Some(EgmsLevel::L2b),
+        "L3" => Some(EgmsLevel::L3),
         _ => None,
     }
 }
 
 fn parse_release(raw: &str) -> Option<EgmsRelease> {
-    match raw.trim() {
-        "2020-2025" | "2020_2025" => Some(EgmsRelease::R2020_2025),
-        "2020-2024" | "2020_2024" => Some(EgmsRelease::R2020_2024),
-        "2019-2023" | "2019_2023" => Some(EgmsRelease::R2019_2023),
-        "2018-2022" | "2018_2022" => Some(EgmsRelease::R2018_2022),
-        "2015-2021" | "2015_2021" => Some(EgmsRelease::R2015_2021),
+    match raw.trim().replace('_', "-").as_str() {
+        "2020-2025" => Some(EgmsRelease::R2020_2025),
+        "2020-2024" => Some(EgmsRelease::R2020_2024),
+        "2019-2023" => Some(EgmsRelease::R2019_2023),
+        "2018-2022" => Some(EgmsRelease::R2018_2022),
+        "2015-2021" => Some(EgmsRelease::R2015_2021),
         _ => None,
     }
 }
