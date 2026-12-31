@@ -2410,7 +2410,7 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "离线交叉核验已暂存的 ARCO-ERA5 与 GACOS ZTD 时序残差及高程分层风险"
     ],
     "fileCount": 6,
-    "totalBytes": 128822,
+    "totalBytes": 138935,
     "files": [
       {
         "path": "SKILL.md",
@@ -2419,17 +2419,17 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       },
       {
         "path": "scripts/arco_era5_profile.py",
-        "sizeBytes": 39127,
+        "sizeBytes": 41356,
         "kind": "script"
       },
       {
         "path": "scripts/cds_v2_fetch.py",
-        "sizeBytes": 29953,
+        "sizeBytes": 30152,
         "kind": "script"
       },
       {
         "path": "scripts/test_weather_skills.py",
-        "sizeBytes": 32829,
+        "sizeBytes": 40514,
         "kind": "script"
       },
       {

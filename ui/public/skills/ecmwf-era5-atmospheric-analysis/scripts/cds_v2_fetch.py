@@ -46,6 +46,8 @@ ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
     {
         "cds.climate.copernicus.eu",
         "ads.atmosphere.copernicus.eu",
+        "object-store.os-api.cci1.ecmwf.int",
+        "object-store.os-api.cci2.ecmwf.int",
         "storage.googleapis.com",
         "data.ecmwf.int",
     }
@@ -292,6 +294,16 @@ def _parse_cdsapirc_key(rc_path: Path) -> str | None:
     return _parse_cdsapirc(rc_path).get("key")
 
 
+def _resolve_rc_path(environ: dict[str, str], rc_path: Path | None) -> Path | None:
+    if rc_path is not None:
+        return rc_path
+    for var_name in ("CDSAPI_RC", "ECMWF_DATASTORES_RC_FILE"):
+        env_rc = environ.get(var_name, "").strip()
+        if env_rc:
+            return Path(env_rc).expanduser()
+    return None
+
+
 def _resolve_base_url_internal(
     env: dict[str, str] | None = None,
     rc_path: Path | None = None,
@@ -301,10 +313,7 @@ def _resolve_base_url_internal(
         val = environ.get(var_name, "").strip()
         if val:
             return val
-    candidate_rc = rc_path
-    if candidate_rc is None:
-        env_rc = environ.get("CDSAPI_RC", "").strip()
-        candidate_rc = Path(env_rc) if env_rc else None
+    candidate_rc = _resolve_rc_path(environ, rc_path)
     rc_url = _parse_cdsapirc(candidate_rc).get("url") if candidate_rc is not None else None
     return rc_url or DEFAULT_CDS_BASE_URL
 
@@ -319,10 +328,7 @@ def _resolve_credential_internal(
         if val:
             return val, "env"
 
-    candidate_rc = rc_path
-    if candidate_rc is None:
-        env_rc = environ.get("CDSAPI_RC", "").strip()
-        candidate_rc = Path(env_rc) if env_rc else None
+    candidate_rc = _resolve_rc_path(environ, rc_path)
     rc_key = _parse_cdsapirc_key(candidate_rc) if candidate_rc is not None else None
     if rc_key:
         return rc_key, "rc_file"

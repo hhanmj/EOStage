@@ -46,8 +46,11 @@ ALLOWED_HOSTS: frozenset[str] = frozenset(
 
 ARCO_ERA5_HOST = "storage.googleapis.com"
 ARCO_ERA5_BUCKET = "gcp-public-data-arco-era5"
-ARCO_ERA5_V3_PREFIX = "ar/full_37-1h-0p25deg-chunk-1.zarr-v3"
-ARCO_ERA5_V2_PREFIX = "ar/full_37-1h-0p25deg-chunk-1.zarr"
+# Note: `.zarr-v3` denotes the ARCO-ERA5 dataset schema release; its container
+# format is Zarr v2 (`.zmetadata` + dot-separated chunk keys by default).
+ARCO_ERA5_STORE_PREFIX = "ar/full_37-1h-0p25deg-chunk-1.zarr-v3"
+ARCO_ERA5_V3_PREFIX = ARCO_ERA5_STORE_PREFIX
+ARCO_ERA5_V2_PREFIX = ARCO_ERA5_STORE_PREFIX
 
 GRID_RES_DEG = 0.25
 N_LAT = 721   # 90.0 -> -90.0
@@ -412,14 +415,19 @@ def bracket_hourly_epoch(dt_utc: datetime) -> dict[str, Any]:
 # Zarr v3 / v2 Metadata & URL Builders
 # ---------------------------------------------------------------------------
 
-def build_zarr_metadata_url(store_format: str = "v3") -> str:
-    """Return the validated HTTPS URL for ARCO-ERA5 consolidated metadata."""
-    if store_format == "v3":
-        url = f"https://{ARCO_ERA5_HOST}/{ARCO_ERA5_BUCKET}/{ARCO_ERA5_V3_PREFIX}/zarr.json"
-    elif store_format == "v2":
-        url = f"https://{ARCO_ERA5_HOST}/{ARCO_ERA5_BUCKET}/{ARCO_ERA5_V2_PREFIX}/.zmetadata"
+def build_zarr_metadata_url(store_format: str = "v2") -> str:
+    """Return the validated HTTPS URL for ARCO-ERA5 consolidated metadata.
+
+    The `.zarr-v3` store path identifies the ARCO dataset release; its container
+    format defaults to Zarr v2 (`.zmetadata`), with Zarr v3 (`zarr.json`) optional.
+    """
+    base = f"https://{ARCO_ERA5_HOST}/{ARCO_ERA5_BUCKET}/{ARCO_ERA5_STORE_PREFIX}"
+    if store_format == "v2":
+        url = f"{base}/.zmetadata"
+    elif store_format == "v3":
+        url = f"{base}/zarr.json"
     else:
-        raise ValueError(f"Unsupported store_format {store_format!r} (expected 'v3' or 'v2')")
+        raise ValueError(f"Unsupported store_format {store_format!r} (expected 'v2' or 'v3')")
     return validate_https_url(url)
 
 
@@ -427,9 +435,14 @@ def build_zarr_chunk_url(
     variable: str,
     chunk_coords: tuple[int, ...],
     *,
-    store_format: str = "v3",
+    store_format: str = "v2",
+    dimension_separator: str | None = None,
 ) -> str:
-    """Build a direct validated HTTPS chunk URL for an ARCO-ERA5 Zarr variable."""
+    """Build a direct validated HTTPS chunk URL under the ARCO-ERA5 store prefix.
+
+    Zarr v2 (default) uses `<var>/<c0>.<c1>...` (or `/` if `dimension_separator='/'`).
+    Zarr v3 uses `<var>/c/<c0>/<c1>...` (or `.` if `dimension_separator='.'`).
+    """
     if variable not in VARIABLE_MAP:
         raise ValueError(f"Unknown canonical variable {variable!r}")
     zarr_var = VARIABLE_MAP[variable]["name"]
@@ -438,18 +451,19 @@ def build_zarr_chunk_url(
     if not chunk_coords or any((not isinstance(c, int) or c < 0) for c in chunk_coords):
         raise ValueError("chunk_coords must be non-empty non-negative integers")
 
-    coord_path = "/".join(str(c) for c in chunk_coords)
-    if store_format == "v3":
-        url = (
-            f"https://{ARCO_ERA5_HOST}/{ARCO_ERA5_BUCKET}/{ARCO_ERA5_V3_PREFIX}"
-            f"/{zarr_var}/c/{coord_path}"
-        )
-    elif store_format == "v2":
-        dot_coords = ".".join(str(c) for c in chunk_coords)
-        url = (
-            f"https://{ARCO_ERA5_HOST}/{ARCO_ERA5_BUCKET}/{ARCO_ERA5_V2_PREFIX}"
-            f"/{zarr_var}/{dot_coords}"
-        )
+    base = f"https://{ARCO_ERA5_HOST}/{ARCO_ERA5_BUCKET}/{ARCO_ERA5_STORE_PREFIX}"
+    if store_format == "v2":
+        sep = "." if dimension_separator is None else dimension_separator
+        if sep not in (".", "/"):
+            raise ValueError(f"Unsupported dimension_separator {sep!r}")
+        joined = sep.join(str(c) for c in chunk_coords)
+        url = f"{base}/{zarr_var}/{joined}"
+    elif store_format == "v3":
+        sep = "/" if dimension_separator is None else dimension_separator
+        if sep not in (".", "/"):
+            raise ValueError(f"Unsupported dimension_separator {sep!r}")
+        joined = sep.join(str(c) for c in chunk_coords)
+        url = f"{base}/{zarr_var}/c{sep}{joined}"
     else:
         raise ValueError(f"Unsupported store_format {store_format!r}")
     return validate_https_url(url)
@@ -471,10 +485,13 @@ def parse_zarr_metadata(payload: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(meta, dict) and meta.get("node_type") == "array":
                     chunk_grid = meta.get("chunk_grid") or {}
                     chunk_cfg = chunk_grid.get("configuration") or {}
+                    key_enc = meta.get("chunk_key_encoding") or {}
+                    enc_cfg = key_enc.get("configuration") or {}
                     arrays[name] = {
                         "shape": meta.get("shape"),
                         "chunk_shape": chunk_cfg.get("chunk_shape"),
                         "data_type": meta.get("data_type"),
+                        "dimension_separator": enc_cfg.get("separator", "/"),
                     }
         canonical_available = [
             key for key, info in VARIABLE_MAP.items() if info["name"] in arrays
@@ -502,6 +519,7 @@ def parse_zarr_metadata(payload: dict[str, Any]) -> dict[str, Any]:
                     "shape": value.get("shape"),
                     "chunk_shape": value.get("chunks"),
                     "data_type": value.get("dtype"),
+                    "dimension_separator": value.get("dimension_separator", "."),
                 }
         canonical_available = [
             key for key, info in VARIABLE_MAP.items() if info["name"] in arrays
@@ -522,22 +540,39 @@ def parse_zarr_metadata(payload: dict[str, Any]) -> dict[str, Any]:
 
 def fetch_zarr_metadata(
     *,
-    store_format: str = "v3",
+    store_format: str = "v2",
     timeout_s: float = DEFAULT_TIMEOUT_S,
     opener: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Fetch and parse ARCO-ERA5 consolidated metadata within strict quotas."""
-    url = build_zarr_metadata_url(store_format=store_format)
-    raw = fetch_https_bytes(
-        url,
-        max_bytes=MAX_METADATA_BYTES,
-        timeout_s=timeout_s,
-        opener=opener,
-    )
-    payload = json.loads(raw.decode("utf-8"))
-    parsed = parse_zarr_metadata(payload)
-    parsed["source_url"] = url
-    return parsed
+    """Fetch and parse ARCO-ERA5 consolidated metadata within strict quotas.
+
+    Defaults to Zarr v2 `.zmetadata` under the `.zarr-v3` release prefix and
+    falls back to Zarr v3 `zarr.json` only if `.zmetadata` returns HTTP 404.
+    """
+    candidates = ("v2", "v3") if store_format == "v2" else (store_format,)
+    last_exc: urllib.error.HTTPError | None = None
+    for fmt in candidates:
+        url = build_zarr_metadata_url(store_format=fmt)
+        try:
+            raw = fetch_https_bytes(
+                url,
+                max_bytes=MAX_METADATA_BYTES,
+                timeout_s=timeout_s,
+                opener=opener,
+            )
+        except urllib.error.HTTPError as exc:
+            if fmt == "v2" and exc.code == 404 and len(candidates) > 1:
+                last_exc = exc
+                exc.close()
+                continue
+            raise
+        payload = json.loads(raw.decode("utf-8"))
+        parsed = parse_zarr_metadata(payload)
+        parsed["source_url"] = url
+        return parsed
+    if last_exc is not None:
+        raise last_exc
+    raise ValueError(f"Unsupported store_format {store_format!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -760,6 +795,7 @@ def evaluate_sounding_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "height_m": height_m,
     }
     if bracket is not None:
+        result["epoch_utc"] = bracket["epoch_utc"]
         result["time_bracketing"] = bracket
 
     if "pressure_levels_hpa" in payload:
@@ -802,6 +838,18 @@ def evaluate_sounding_payload(payload: dict[str, Any]) -> dict[str, Any]:
 # Optional NetCDF Staging Helper
 # ---------------------------------------------------------------------------
 
+def _record_epoch_utc(record: dict[str, Any], index: int) -> str:
+    top = record.get("epoch_utc")
+    if isinstance(top, str) and top.strip():
+        return top.strip()
+    tb = record.get("time_bracketing")
+    if isinstance(tb, dict):
+        nested = tb.get("epoch_utc")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    return f"epoch_{index}"
+
+
 def stage_netcdf_profile(records: list[dict[str, Any]], output_path: Path) -> dict[str, Any]:
     """Optionally stage computed ERA5 profile records to NetCDF if xarray is available."""
     try:
@@ -816,7 +864,7 @@ def stage_netcdf_profile(records: list[dict[str, Any]], output_path: Path) -> di
     if not records:
         raise ValueError("records must be non-empty for NetCDF staging")
 
-    epochs = [str(r.get("epoch_utc", f"epoch_{i}")) for i, r in enumerate(records)]
+    epochs = [_record_epoch_utc(r, i) for i, r in enumerate(records)]
     zhd = [float(r["zhd_mm"]) for r in records]
     zwd = [float(r["zwd_mm"]) for r in records]
     ztd = [float(r["ztd_mm"]) for r in records]
@@ -858,7 +906,7 @@ def _build_parser() -> argparse.ArgumentParser:
     plan_p.add_argument("--epoch", action="append", required=True, help="UTC timestamp (repeatable)")
     plan_p.add_argument("--pad-deg", type=float, default=0.5, help="Spatial padding in degrees")
     plan_p.add_argument("--incidence-deg", type=float, default=None, help="Optional radar incidence angle")
-    plan_p.add_argument("--store-format", choices=("v3", "v2"), default="v3")
+    plan_p.add_argument("--store-format", choices=("v2", "v3"), default="v2")
 
     delay_p = sub.add_parser("delay", help="Compute ZHD/ZWD/ZTD/LOS from sounding JSON.")
     delay_p.add_argument("--input", required=True, type=Path, help="Input sounding JSON path")
@@ -866,7 +914,7 @@ def _build_parser() -> argparse.ArgumentParser:
     delay_p.add_argument("--netcdf", type=Path, default=None, help="Optional NetCDF staging path")
 
     meta_p = sub.add_parser("metadata", help="Fetch and parse live ARCO-ERA5 consolidated metadata.")
-    meta_p.add_argument("--store-format", choices=("v3", "v2"), default="v3")
+    meta_p.add_argument("--store-format", choices=("v2", "v3"), default="v2")
     meta_p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
 
     return parser

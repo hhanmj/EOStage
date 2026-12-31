@@ -122,24 +122,64 @@ class ArcoEra5ProfileTests(unittest.TestCase):
         self.assertEqual(parsed_v3["array_count"], 2)
         self.assertEqual(parsed_v3["available_canonical_variables"], ["sp", "tcwv"])
 
-        # Mocked HTTP fetch path
-        def fake_opener(req, timeout=None):
-            self.assertEqual(req.full_url, self.mod.build_zarr_metadata_url("v3"))
-            return _FakeResponse(json.dumps(v3_meta).encode("utf-8"))
-
-        fetched = self.mod.fetch_zarr_metadata(store_format="v3", opener=fake_opener)
-        self.assertEqual(fetched["valid_time_stop_era5t"], "2026-12-25T23:00:00Z")
-
+        # Default metadata fetch uses Zarr v2 .zmetadata under the zarr-v3 dataset release prefix
         v2_meta = {
             "zarr_consolidated_format": 1,
             "metadata": {
-                ".zattrs": {"valid_time_start": "1940-01-01", "valid_time_stop": "2026-09-30"},
+                ".zattrs": {
+                    "valid_time_start": "1940-01-01T00:00:00Z",
+                    "valid_time_stop": "2026-09-30T23:00:00Z",
+                    "valid_time_stop_era5t": "2026-12-25T23:00:00Z",
+                },
                 "2m_temperature/.zarray": {"shape": [100, 721, 1440], "chunks": [1, 721, 1440], "dtype": "<f4"},
             },
         }
         parsed_v2 = self.mod.parse_zarr_metadata(v2_meta)
         self.assertEqual(parsed_v2["zarr_format"], 2)
         self.assertEqual(parsed_v2["available_canonical_variables"], ["t2m"])
+        self.assertEqual(parsed_v2["arrays"]["2m_temperature"]["dimension_separator"], ".")
+
+        expected_default_meta_url = (
+            "https://storage.googleapis.com/gcp-public-data-arco-era5/"
+            "ar/full_37-1h-0p25deg-chunk-1.zarr-v3/.zmetadata"
+        )
+        self.assertEqual(self.mod.build_zarr_metadata_url(), expected_default_meta_url)
+        self.assertEqual(
+            self.mod.build_zarr_chunk_url("tcwv", (123, 0, 0)),
+            "https://storage.googleapis.com/gcp-public-data-arco-era5/"
+            "ar/full_37-1h-0p25deg-chunk-1.zarr-v3/total_column_water_vapour/123.0.0",
+        )
+        self.assertEqual(
+            self.mod.build_zarr_chunk_url("tcwv", (123, 0, 0), store_format="v3"),
+            "https://storage.googleapis.com/gcp-public-data-arco-era5/"
+            "ar/full_37-1h-0p25deg-chunk-1.zarr-v3/total_column_water_vapour/c/123/0/0",
+        )
+
+        # Default fetch_zarr_metadata hits .zmetadata first
+        def fake_default_opener(req, timeout=None):
+            self.assertEqual(req.full_url, expected_default_meta_url)
+            return _FakeResponse(json.dumps(v2_meta).encode("utf-8"))
+
+        fetched_default = self.mod.fetch_zarr_metadata(opener=fake_default_opener)
+        self.assertEqual(fetched_default["zarr_format"], 2)
+        self.assertEqual(fetched_default["valid_time_stop_era5t"], "2026-12-25T23:00:00Z")
+
+        # Falls back to zarr.json only when .zmetadata returns 404
+        seen_meta_urls: list[str] = []
+
+        def fake_fallback_opener(req, timeout=None):
+            seen_meta_urls.append(req.full_url)
+            if req.full_url.endswith("/.zmetadata"):
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", hdrs=None, fp=io.BytesIO(b"")
+                )
+            return _FakeResponse(json.dumps(v3_meta).encode("utf-8"))
+
+        fetched_fb = self.mod.fetch_zarr_metadata(opener=fake_fallback_opener)
+        self.assertEqual(fetched_fb["zarr_format"], 3)
+        self.assertEqual(len(seen_meta_urls), 2)
+        self.assertTrue(seen_meta_urls[0].endswith(".zarr-v3/.zmetadata"))
+        self.assertTrue(seen_meta_urls[1].endswith(".zarr-v3/zarr.json"))
 
     def test_physics_saastamoinen_bevis_vertical_and_los_within_half_mm(self) -> None:
         # Reference 1: Standard sea-level mid-latitude atmosphere (P=1013.25 hPa, lat=45 deg, h=0)
@@ -320,6 +360,53 @@ class ArcoEra5ProfileTests(unittest.TestCase):
         with mock.patch.dict(self.mod.VARIABLE_MAP, {"tcwv": {"name": "../secret"}}):
             with self.assertRaises(self.mod.SecurityError):
                 self.mod.build_zarr_chunk_url("tcwv", (0, 0, 0))
+
+    def test_netcdf_staging_preserves_normalized_epoch_utc(self) -> None:
+        sounding = {
+            "lat_deg": 37.5,
+            "lon_deg": -122.0,
+            "height_m": 100.0,
+            "surface_pressure_hpa": 1000.0,
+            "tcwv_kg_m2": 18.0,
+            "t2m_k": 289.15,
+            "epoch_utc": "20250714T132142Z",
+        }
+        evaluated = self.mod.evaluate_sounding_payload(sounding)
+        self.assertEqual(evaluated["epoch_utc"], "2025-07-14T13:21:42Z")
+        self.assertEqual(evaluated["time_bracketing"]["epoch_utc"], "2025-07-14T13:21:42Z")
+
+        captured: dict[str, object] = {}
+
+        class _FakeDataset:
+            def __init__(self, data_vars, coords, attrs) -> None:
+                captured["coords"] = coords
+                captured["attrs"] = attrs
+
+            def to_netcdf(self, path) -> None:
+                captured["path"] = str(path)
+
+        fake_xr = type("FakeXarray", (), {"Dataset": _FakeDataset})()
+        with tempfile.TemporaryDirectory() as tmp:
+            in_path = Path(tmp) / "sounding.json"
+            nc_path = Path(tmp) / "out.nc"
+            in_path.write_text(json.dumps(sounding), encoding="utf-8")
+            with mock.patch.dict("sys.modules", {"xarray": fake_xr}):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = self.mod.main(["delay", "--input", str(in_path), "--netcdf", str(nc_path)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured["coords"]["epoch"], ["2025-07-14T13:21:42Z"])
+
+            # Fallback from time_bracketing when top-level epoch_utc is absent
+            nested_only = {
+                "time_bracketing": {"epoch_utc": "2025-08-01T06:15:00Z"},
+                "zhd_mm": 2300.0,
+                "zwd_mm": 120.0,
+                "ztd_mm": 2420.0,
+            }
+            with mock.patch.dict("sys.modules", {"xarray": fake_xr}):
+                self.mod.stage_netcdf_profile([nested_only], nc_path)
+            self.assertEqual(captured["coords"]["epoch"], ["2025-08-01T06:15:00Z"])
 
     def test_host_allowlist_ssrf_and_bounded_size_rejection(self) -> None:
         bad_urls = [
@@ -671,6 +758,78 @@ class CdsV2FetchTests(unittest.TestCase):
                 ),
                 "https://cds.climate.copernicus.eu/api",
             )
+
+    def test_cds_ewc_object_store_download_no_private_token_and_rc_env_expansion(self) -> None:
+        # Verified EWC object-store hosts allowed for artifact downloads, NEVER for PRIVATE-TOKEN API calls
+        for host in ("object-store.os-api.cci1.ecmwf.int", "object-store.os-api.cci2.ecmwf.int"):
+            self.assertEqual(
+                self.mod.validate_https_url(f"https://{host}/bucket/result.nc"),
+                f"https://{host}/bucket/result.nc",
+            )
+            with self.assertRaises(self.mod.SecurityError):
+                self.mod.build_execute_url("reanalysis-era5-single-levels", base_url=f"https://{host}")
+
+        artifact_bytes = b"EWC-OBJECT-STORE-NETCDF-FIXTURE"
+        dl_url = "https://object-store.os-api.cci2.ecmwf.int/bucket/era5_result.nc"
+        poll_count = 0
+
+        def fake_ewc_opener(req, timeout=None):
+            nonlocal poll_count
+            if req.full_url.endswith("/execute"):
+                self.assertEqual(req.get_header("Private-token"), self.fake_secret)
+                return _FakeResponse(json.dumps({"jobID": "job-ewc-42"}).encode("utf-8"), status=201)
+            if req.full_url.endswith("/jobs/job-ewc-42"):
+                poll_count += 1
+                return _FakeResponse(json.dumps({"status": "successful"}).encode("utf-8"))
+            if req.full_url.endswith("/jobs/job-ewc-42/results"):
+                return _FakeResponse(json.dumps({"asset": {"value": {"href": dl_url}}}).encode("utf-8"))
+            if req.full_url == dl_url:
+                self.assertIsNone(req.get_header("Private-token"))
+                return _FakeResponse(artifact_bytes)
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "ewc.nc"
+            result = self.mod.submit_and_poll(
+                "reanalysis-era5-single-levels",
+                {"inputs": {}},
+                api_key=self.fake_secret,
+                output_path=out_path,
+                opener=fake_ewc_opener,
+                sleep_fn=lambda _: None,
+                monotonic_fn=lambda: 0.0,
+            )
+            self.assertEqual(result["status"], "successful")
+            self.assertEqual(out_path.read_bytes(), artifact_bytes)
+
+            # CDSAPI_RC and ECMWF_DATASTORES_RC_FILE with tilde expansion
+            rc_file = Path(tmp) / "cds_fixture_rc.ini"
+            rc_file.write_text(
+                "url: https://ads.atmosphere.copernicus.eu/api\nkey: fixture-env-rc-01\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict("os.environ", {"HOME": tmp}, clear=False):
+                self.assertEqual(
+                    self.mod.credential_status(
+                        env={"CDSAPI_RC": "~/cds_fixture_rc.ini"},
+                        rc_path=None,
+                    ),
+                    {"configured": True, "source": "rc_file"},
+                )
+                self.assertEqual(
+                    self.mod.credential_status(
+                        env={"ECMWF_DATASTORES_RC_FILE": "~/cds_fixture_rc.ini"},
+                        rc_path=None,
+                    ),
+                    {"configured": True, "source": "rc_file"},
+                )
+                self.assertEqual(
+                    self.mod._resolve_base_url_internal(
+                        env={"ECMWF_DATASTORES_RC_FILE": "~/cds_fixture_rc.ini"},
+                        rc_path=None,
+                    ),
+                    "https://ads.atmosphere.copernicus.eu/api",
+                )
 
     def test_p2_2_cds_fake_ip_limits_and_cli_json_error(self) -> None:
         # Literal 198.18.0.1 blocked; DNS Fake-IP for allowlisted domain allowed
