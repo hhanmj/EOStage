@@ -1416,3 +1416,47 @@ fn wsl2_commands_are_registered_and_guarded() {
         "wsl2_install_rootfs must respect app network proxy policy"
     );
 }
+
+#[test]
+fn insar_ts_commands_are_registered_and_guarded() {
+    let shell = include_str!("../src/lib.rs");
+    let ts_cmds = include_str!("../src/insar_ts_commands.rs");
+
+    assert!(
+        ts_cmds.contains("tauri::async_runtime::spawn_blocking("),
+        "insar_ts_commands must offload blocking work via spawn_blocking"
+    );
+
+    for command in [
+        "insar_ts_query_point",
+        "insar_ts_query_profile",
+        "insar_ts_workspace_summary",
+        "insar_ts_audit_invariants",
+    ] {
+        assert!(
+            shell.contains(&format!("insar_ts_commands::{command},")),
+            "{command} must be registered in generate_handler!"
+        );
+        let body = command_block(ts_cmds, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must be async"
+        );
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{command} must validate application window"
+        );
+        assert!(
+            body.contains("run_blocking(move ||"),
+            "{command} must run off the window thread"
+        );
+        assert!(
+            body.contains("authorize_workspace_root(&app, &request.workspace_dir)"),
+            "{command} must verify host-authorized workspace root"
+        );
+        assert!(
+            body.contains("default_engine_with_trusted_env(data_dir, request.conda_env_path)"),
+            "{command} must delegate to insar_ts_engine with host-validated env"
+        );
+    }
+}

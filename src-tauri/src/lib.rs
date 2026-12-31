@@ -42,6 +42,8 @@ mod insar_dinsar;
 mod insar_mintpy;
 pub mod insar_presets;
 mod insar_project;
+pub mod insar_ts_commands;
+pub mod insar_ts_engine;
 mod local_file_actions;
 mod local_gis_drop;
 pub mod log_dehydrator;
@@ -3075,6 +3077,10 @@ fn run_desktop_with_application_service(
             commands::insar_mintpy_query_result,
             commands::insar_mintpy_query_pixel,
             commands::insar_mintpy_export,
+            insar_ts_commands::insar_ts_query_point,
+            insar_ts_commands::insar_ts_query_profile,
+            insar_ts_commands::insar_ts_workspace_summary,
+            insar_ts_commands::insar_ts_audit_invariants,
             insar_dinsar::insar_dinsar_prepare_hyp3_pair,
             insar_dinsar::insar_dinsar_render_overlay,
             insar_dinsar::insar_dinsar_query_pixel,
