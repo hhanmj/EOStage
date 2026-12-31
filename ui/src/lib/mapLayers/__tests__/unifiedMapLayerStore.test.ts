@@ -364,4 +364,164 @@ describe("unifiedMapLayerStore — SSOT Engine, Workspace Isolation & Lifecycle"
     assert.equal(wsB.layersById["open-sci-vec"]?.style.opacity, 0.65);
     assert.equal(wsB.groupCollapsed.vectors_top, true);
   });
+
+  it("P0-1: default createUnifiedMapLayerStore() without explicit storage runs v1->v2 migration via globalThis.localStorage", () => {
+    const prevStorage = (globalThis as { localStorage?: StorageAdapter }).localStorage;
+    const mockBrowserStorage = createMemoryStorage();
+    mockBrowserStorage.setItem(
+      "eostage.mapLayers.v1",
+      JSON.stringify({
+        workspaces: {
+          manual: {
+            orderedLayerIds: ["gee:local-gis:/data/browser.tif"],
+            layersById: {
+              "gee:local-gis:/data/browser.tif": {
+                id: "gee:local-gis:/data/browser.tif",
+                title: "browser.tif",
+                localPath: "/data/browser.tif",
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    try {
+      (globalThis as { localStorage?: StorageAdapter }).localStorage = mockBrowserStorage;
+      const defaultStore = createUnifiedMapLayerStore();
+      assert.equal(defaultStore.hydrateFromStorage(), true);
+      const layer = defaultStore.getWorkspaceSnapshot("manual").layersById["local-gis:/data/browser.tif"];
+      assert.ok(layer);
+      assert.equal(layer.origin, "local_file");
+      defaultStore.dispose();
+    } finally {
+      if (prevStorage === undefined) {
+        delete (globalThis as { localStorage?: StorageAdapter }).localStorage;
+      } else {
+        (globalThis as { localStorage?: StorageAdapter }).localStorage = prevStorage;
+      }
+    }
+  });
+
+  it("P1-2: locks AOI (hollow fillOpacity=0) & basemap slots, and syncs renderKind + re-sorts strata on updateLayerMeta payload change", () => {
+    // AOI forced hollow even if fillOpacity > 0 passed on upsert or updateLayerStyle
+    const aoi = store.upsertLayer("manual", {
+      id: "aoi-locked",
+      origin: "aoi_boundary",
+      renderKind: "aoi_outline",
+      groupId: "rasters",
+      zSlot: UNIFIED_ANCHOR_RASTER_TOP,
+      title: "AOI",
+      style: { fillOpacity: 0.6 },
+      payload: { renderKind: "aoi_outline", geojson: null },
+    });
+    assert.equal(aoi.groupId, "aoi");
+    assert.equal(aoi.zSlot, UNIFIED_ANCHOR_AOI_TOP);
+    assert.equal(aoi.style.fillOpacity, 0);
+
+    store.updateLayerStyle("manual", "aoi-locked", { fillOpacity: 0.8 });
+    assert.equal(store.getWorkspaceSnapshot("manual").layersById["aoi-locked"]?.style.fillOpacity, 0);
+
+    // Basemap locked to basemap stratum
+    const base = store.upsertLayer("manual", {
+      id: "base-locked",
+      origin: "xyz_basemap",
+      renderKind: "xyz_tile",
+      groupId: "vectors_top",
+      zSlot: UNIFIED_ANCHOR_VECTOR_TOP,
+      title: "Basemap",
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "/base/{z}/{x}/{y}.png" },
+    });
+    assert.equal(base.groupId, "basemap");
+    assert.equal(base.zSlot, "eostage-anchor-basemap");
+
+    // Payload renderKind change updates layer.renderKind, zSlot, swipeEligible, and re-sorts strata
+    store.upsertLayer("manual", {
+      id: "r-other",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "Other Raster",
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "/tiles/{z}/{x}/{y}.png" },
+    });
+    store.upsertLayer("manual", {
+      id: "morph-layer",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "Morph",
+      payload: { renderKind: "cog_image", imageUrl: "/m.png", bounds: [0, 0, 1, 1] },
+    });
+    store.setSwipeState("manual", { active: true, leftLayerId: "morph-layer", rightLayerId: "r-other" });
+    assert.equal(store.getWorkspaceSnapshot("manual").swipe.active, true);
+
+    store.updateLayerMeta("manual", "morph-layer", {
+      payload: { renderKind: "geojson_vector", data: { type: "FeatureCollection", features: [] } },
+    });
+    const ws = store.getWorkspaceSnapshot("manual");
+    const morphed = ws.layersById["morph-layer"];
+    assert.equal(morphed?.renderKind, "geojson_vector");
+    assert.equal(morphed?.zSlot, UNIFIED_ANCHOR_VECTOR_TOP);
+    assert.equal(morphed?.swipeEligible, false);
+    // Vector now sits above raster in orderedLayerIds and swipe was sanitized off
+    assert.ok(ws.orderedLayerIds.indexOf("morph-layer") < ws.orderedLayerIds.indexOf("r-other"));
+    assert.equal(ws.swipe.active, false);
+  });
+
+  it("P1-4: hydrateFromStorage cancels pending debounce timer and dispose() cancels timers non-destructively", async () => {
+    const storage = createMemoryStorage();
+    const seededStore = createUnifiedMapLayerStore({ storage, debounceMs: 0 });
+    seededStore.upsertLayer("manual", {
+      id: "disk-layer",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "From Disk",
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "/disk/{z}/{x}/{y}.png" },
+    });
+
+    const activeStore = createUnifiedMapLayerStore({ storage, debounceMs: 35 });
+    // Trigger a pending debounced save with different in-memory state
+    activeStore.upsertLayer("manual", {
+      id: "stale-memory-layer",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "Stale",
+      payload: { renderKind: "cog_image", imageUrl: "/s.png", bounds: [0, 0, 1, 1] },
+    });
+    // Hydrate before debounce fires: must cancel pending save so disk state is NOT clobbered
+    assert.equal(activeStore.hydrateFromStorage(), true);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const verifyStore = createUnifiedMapLayerStore({ storage, autoHydrate: true });
+    assert.ok(verifyStore.getWorkspaceSnapshot("manual").layersById["disk-layer"]);
+    assert.equal(verifyStore.getWorkspaceSnapshot("manual").layersById["stale-memory-layer"], undefined);
+
+    // Non-destructive dispose() cancels pending save while keeping in-memory state intact
+    activeStore.upsertLayer("manual", {
+      id: "unsaved-layer",
+      origin: "local_file",
+      renderKind: "cog_image",
+      title: "Unsaved",
+      payload: { renderKind: "cog_image", imageUrl: "/u.png", bounds: [0, 0, 1, 1] },
+    });
+    activeStore.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.ok(activeStore.getWorkspaceSnapshot("manual").layersById["unsaved-layer"]);
+    const checkDisk = createUnifiedMapLayerStore({ storage, autoHydrate: true });
+    assert.equal(checkDisk.getWorkspaceSnapshot("manual").layersById["unsaved-layer"], undefined);
+  });
+
+  it("P2-2: emptyWorkspaceCache freezes snapshots and bounds cache size", () => {
+    const emptySnap = store.getWorkspaceSnapshot("agent:ephemeral-0");
+    assert.equal(Object.isFrozen(emptySnap), true);
+    assert.equal(Object.isFrozen(emptySnap.orderedLayerIds), true);
+    assert.equal(Object.isFrozen(emptySnap.layersById), true);
+    assert.equal(Object.isFrozen(emptySnap.groupVisible), true);
+    assert.equal(Object.isFrozen(emptySnap.swipe), true);
+
+    // Populate >64 unique empty workspace keys and confirm FIFO eviction keeps cache bounded
+    for (let i = 1; i <= 70; i += 1) {
+      store.getWorkspaceSnapshot(`agent:ephemeral-${i}`);
+    }
+    const reFetched = store.getWorkspaceSnapshot("agent:ephemeral-0");
+    assert.notStrictEqual(reFetched, emptySnap);
+  });
 });

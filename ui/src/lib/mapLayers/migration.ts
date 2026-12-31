@@ -13,6 +13,7 @@
  */
 
 import {
+  LAYER_GROUP_IDS,
   LAYER_ORIGINS,
   type BboxTuple,
   type LayerFileFormat,
@@ -30,8 +31,8 @@ import {
   type UnifiedWorkspaceSnapshot,
 } from "./unifiedTypes.ts";
 import {
+  enforceSystemSlotConstraints,
   isDefaultSwipeEligible,
-  resolveDefaultGroupAndAnchor,
   sortOrderedLayerIdsByStrata,
 } from "./unifiedZOrder.ts";
 import {
@@ -41,16 +42,68 @@ import {
   createDefaultSwipeState,
   dehydrateStoreSnapshot,
   hydrateStoreFromPersisted,
+  normalizeUnifiedWorkspaceId,
   type StorageAdapter,
 } from "./unifiedPersistence.ts";
 
 const VALID_UNIFIED_ORIGINS = new Set<string>(LAYER_ORIGINS);
 
-/** Known Open Science / Open Geodata dataset prefixes and identifiers. */
+/**
+ * Canonical non-GEE Open Geodata / Open Science dataset IDs (exact parity with
+ * `OPEN_GEODATA_RESOURCE_TO_DATASET`, explicitly excluding `gee_catalog`).
+ */
+const OPEN_GEODATA_DATASET_IDS: ReadonlySet<string> = new Set([
+  "esa_worldcover",
+  "jrc_gsw",
+  "alos_palsar_mosaic",
+  "modis_ndvi",
+  "sentinel_5p",
+  "opera_disp_s1",
+  "opera_rtc_s1",
+  "mpc_s1_rtc",
+  "aria_s1_gunw",
+  "comet_licsar",
+  "usgs_earthquake",
+  "ngl_gnss",
+  "gem_active_faults",
+  "nisar_orbit_oe",
+  "copernicus_pod_orbit",
+  "open_meteo_era5",
+  "ionospheric_ionex",
+  "whu_clcd",
+  "tum_eot20",
+  "gebco_2026",
+  "noaa_etopo_2022",
+  "nasa_black_marble",
+  "nasa_emit",
+  "nasa_ecostress",
+  "swot_l2_hydrology",
+  "dlr_enmap",
+  "aws_sentinel1_grd",
+  "noaa_aws_weather",
+  "overture_maps",
+  "usgs_declass",
+  "bhoonidhi_eos04_mrs_l2b",
+  "bhoonidhi_resourcesat_liss4",
+  "bhoonidhi_irs1a_liss",
+  "bhoonidhi_eos04_sm",
+  "bts_ntad",
+  "zenodo",
+  "figshare",
+  "datacite",
+  "stac_index",
+  "owid",
+  "ckan",
+]);
+
+/** Known Open Science / Open Geodata dataset prefixes, NTAD, and DOI patterns. */
 const OPEN_SCIENCE_DATASET_PATTERNS: readonly RegExp[] = [
   /^open[_-]?(?:science|geodata)/i,
   /^copernicus[_-]?dem/i,
   /^glo[_-]?(?:30|90)/i,
+  /^aw3d30/i,
+  /^aster[_-]?gdem/i,
+  /^merit[_-]?dem/i,
   /^srtm/i,
   /^nasadem/i,
   /^fabdem/i,
@@ -59,7 +112,37 @@ const OPEN_SCIENCE_DATASET_PATTERNS: readonly RegExp[] = [
   /^overture/i,
   /^hydro(?:basins|rivers|sheds)/i,
   /^gadm/i,
+  /^ntad[_-]/i,
+  /^bts[_-]?ntad/i,
+  /^(?:zenodo|figshare|datacite|stac_index|owid|ckan)(?:$|[.:_/-])/i,
+  /^10\.\d{4,9}\//,
 ];
+
+const OPEN_SCIENCE_SOURCES: ReadonlySet<string> = new Set([
+  "arcgis_feature",
+  "bts_ntad",
+  "zenodo",
+  "figshare",
+  "datacite",
+  "stac_index",
+  "owid",
+  "ckan",
+  "open_science",
+  "open_geodata",
+]);
+
+const INSAR_OPERATION_NAMES: ReadonlySet<string> = new Set([
+  "remote_hpc_pullback",
+  "hyp3_dinsar",
+  "local_burst_dinsar",
+  "insar_overlay",
+  "insar_velocity",
+  "insar_timeseries",
+  "mintpy_velocity",
+]);
+
+const GEE_ASSET_PATH_PREFIX_RE =
+  /^(?:COPERNICUS|LANDSAT|MODIS|USGS|ECMWF|NASA|JAXA|ESA|UCSB-CHG|GOOGLE|NOAA|JRC|FAO|UMD|TIGER|projects)\//i;
 
 export const DEFAULT_LEGACY_STORAGE_KEYS: readonly string[] = [
   "eostage.mapLayers.v1",
@@ -67,11 +150,19 @@ export const DEFAULT_LEGACY_STORAGE_KEYS: readonly string[] = [
   "eostage.geeMapLayers.v1",
 ];
 
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
 /**
  * Strips one or more leading legacy `gee:` prefixes from a layer ID.
- * Preserves the original string if stripping would yield an empty ID.
+ * Defensively returns `""` for non-string inputs and preserves the original
+ * string if stripping would yield an empty ID.
  */
-export function stripLegacyGeePrefix(rawId: string): string {
+export function stripLegacyGeePrefix(rawId: unknown): string {
+  if (typeof rawId !== "string") return "";
   let current = rawId.trim();
   while (current.startsWith("gee:") && current.length > 4) {
     current = current.slice(4);
@@ -135,7 +226,56 @@ function isOpenScienceDataset(datasetId?: string | null): boolean {
   if (!datasetId || typeof datasetId !== "string") return false;
   const trimmed = datasetId.trim();
   if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower === "gee_catalog") return false;
+  if (OPEN_GEODATA_DATASET_IDS.has(lower)) return true;
   return OPEN_SCIENCE_DATASET_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+function isOpenScienceSourceString(value?: string | null): boolean {
+  if (!value || typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (OPEN_SCIENCE_SOURCES.has(lower)) return true;
+  if (/^10\.\d{4,9}\//.test(trimmed)) return true;
+  if (/(?:zenodo|figshare|datacite|stac_index|owid|ckan|arcgis_feature|bts_ntad)/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function isOpenScienceFilePath(filePath?: string | null): boolean {
+  if (!filePath || typeof filePath !== "string") return false;
+  return /(?:^|[\\/])downloads[\\/]open_science(?:[\\/]|$)/i.test(filePath);
+}
+
+function isInsarOperation(operation?: string | null): boolean {
+  if (!operation || typeof operation !== "string") return false;
+  const lower = operation.trim().toLowerCase();
+  if (!lower) return false;
+  if (INSAR_OPERATION_NAMES.has(lower)) return true;
+  return /^(?:insar|mintpy|hyp3|remote_hpc)_/i.test(lower);
+}
+
+function isGenuineGeeAssetOrTile(
+  bareId: string,
+  origin?: string,
+  sourceKind?: string,
+  kind?: string,
+  datasetId?: string,
+  tileUrl?: string | null,
+  geeLayerId?: string | null,
+): boolean {
+  if (origin === "gee" || origin === "gee_cloud") return true;
+  if (sourceKind === "gee_cloud") return true;
+  if (kind === "gee_raster" || kind === "gee_vector") return true;
+  if (datasetId && datasetId.trim().toLowerCase() === "gee_catalog") return true;
+  if (bareId.startsWith("gee-cloud:")) return true;
+  if (typeof geeLayerId === "string" && geeLayerId.trim().length > 0) return true;
+  if (typeof tileUrl === "string" && /earthengine\.googleapis\.com/i.test(tileUrl)) return true;
+  if (typeof datasetId === "string" && GEE_ASSET_PATH_PREFIX_RE.test(datasetId.trim())) return true;
+  return false;
 }
 
 /**
@@ -222,21 +362,55 @@ export interface LegacyLayerRecordLike {
  */
 export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOrigin {
   const bareId = stripLegacyGeePrefix(legacy.id);
-  const kind = legacy.kind;
-  const sourceKind = legacy.sourceKind;
-  const origin = legacy.origin;
+  const prov = asRecord(legacy.provenance);
+  const meta = asRecord(legacy.metadata);
+  const src = asRecord(legacy.source);
+
+  const kind = typeof legacy.kind === "string" ? legacy.kind : undefined;
+  const sourceKind =
+    typeof legacy.sourceKind === "string"
+      ? legacy.sourceKind
+      : typeof meta.legacySourceKind === "string"
+        ? meta.legacySourceKind
+        : undefined;
+  const origin = typeof legacy.origin === "string" ? legacy.origin : undefined;
   const datasetId =
-    legacy.datasetId ??
-    (typeof legacy.provenance?.datasetId === "string" ? legacy.provenance.datasetId : undefined) ??
-    (typeof legacy.metadata?.legacyDatasetId === "string" ? legacy.metadata.legacyDatasetId : undefined);
+    (typeof legacy.datasetId === "string" ? legacy.datasetId : undefined) ??
+    (typeof prov.datasetId === "string" ? prov.datasetId : undefined) ??
+    (typeof meta.legacyDatasetId === "string" ? meta.legacyDatasetId : undefined) ??
+    (typeof meta.datasetId === "string" ? meta.datasetId : undefined);
   const operation =
-    legacy.operation ??
-    (typeof legacy.provenance?.operation === "string" ? legacy.provenance.operation : undefined);
+    (typeof legacy.operation === "string" ? legacy.operation : undefined) ??
+    (typeof prov.operation === "string" ? prov.operation : undefined) ??
+    (typeof meta.legacyOperation === "string" ? meta.legacyOperation : undefined);
   const filePath =
-    legacy.localPath ??
-    legacy.outputPath ??
-    (typeof legacy.provenance?.localPath === "string" ? legacy.provenance.localPath : undefined) ??
-    (typeof legacy.provenance?.filePath === "string" ? legacy.provenance.filePath : undefined);
+    (typeof legacy.localPath === "string" ? legacy.localPath : undefined) ??
+    (typeof legacy.outputPath === "string" ? legacy.outputPath : undefined) ??
+    (typeof prov.localPath === "string" ? prov.localPath : undefined) ??
+    (typeof prov.filePath === "string" ? prov.filePath : undefined);
+  const insarProjectId =
+    (typeof legacy.insarProjectId === "string" && legacy.insarProjectId.trim()
+      ? legacy.insarProjectId
+      : undefined) ??
+    (typeof prov.insarProjectId === "string" && prov.insarProjectId.trim()
+      ? prov.insarProjectId
+      : undefined);
+  const mintpyWorkspaceDir =
+    (typeof legacy.mintpyWorkspaceDir === "string" && legacy.mintpyWorkspaceDir.trim()
+      ? legacy.mintpyWorkspaceDir
+      : undefined) ??
+    (typeof prov.mintpyWorkspaceDir === "string" && prov.mintpyWorkspaceDir.trim()
+      ? prov.mintpyWorkspaceDir
+      : undefined);
+  const metaSource = typeof meta.source === "string" ? meta.source : undefined;
+  const metaProvider = typeof meta.provider === "string" ? meta.provider : undefined;
+  const metaDoi = typeof meta.doi === "string" ? meta.doi : undefined;
+  const externalProviderId =
+    typeof src.externalProviderId === "string" ? src.externalProviderId : undefined;
+  const tileUrl =
+    (typeof legacy.tileUrlTemplate === "string" ? legacy.tileUrlTemplate : undefined) ??
+    (typeof src.tileUrlTemplate === "string" ? src.tileUrlTemplate : undefined);
+  const geeLayerId = typeof src.geeLayerId === "string" ? src.geeLayerId : undefined;
 
   // 1. Explicit AOI
   if (kind === "aoi" || origin === "aoi" || origin === "aoi_boundary" || bareId === "aoi") {
@@ -253,54 +427,78 @@ export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOri
     return "xyz_basemap";
   }
 
-  // 3. InSAR products
+  // 3. InSAR products (explicitly checked before generic local_file)
   if (
     sourceKind === "insar_deck" ||
     kind === "insar_deck" ||
     origin === "insar" ||
     origin === "insar_product" ||
     datasetId === "insar_deck" ||
+    Boolean(insarProjectId) ||
+    Boolean(mintpyWorkspaceDir) ||
     bareId.startsWith("insar-") ||
-    bareId.startsWith("insar_")
+    bareId.startsWith("insar_") ||
+    bareId.startsWith("remote-hpc-") ||
+    inferFileFormatFromPath(filePath) === "insar" ||
+    isInsarOperation(operation)
   ) {
     return "insar_product";
   }
 
-  // 4. GeoCompute / GeoVector (must precede generic localPath check!)
+  // 4. GeoCompute / GeoVector / CodeRunner (must precede generic localPath check!)
   if (
     sourceKind === "geo_compute" ||
     origin === "geo_compute" ||
     datasetId === "geo_compute" ||
     datasetId === "geo_vector" ||
     operation === "geo_vector" ||
+    (typeof operation === "string" && operation.startsWith("python_script_")) ||
     bareId.startsWith("geo-vector:") ||
-    bareId.startsWith("geo-compute:")
+    bareId.startsWith("geo-compute:") ||
+    bareId.startsWith("code-runner:")
   ) {
     return "geo_compute";
   }
 
-  // 5. Open Science / Open Geodata
+  // 5. Open Science / Open Geodata / ArcGIS / NTAD / Phase-2 DOIs (before generic local_file)
   if (
     origin === "open_science" ||
     origin === "geodata" ||
+    origin === "external" ||
     kind === "dem_geodata" ||
+    kind === "external_vector" ||
+    kind === "external_raster" ||
     bareId.startsWith("open-science:") ||
     bareId.startsWith("open-geodata:") ||
-    isOpenScienceDataset(datasetId)
+    bareId.startsWith("os-arcgis:") ||
+    bareId.startsWith("arcgis:") ||
+    bareId.startsWith("ntad_") ||
+    bareId.startsWith("bts_ntad") ||
+    isOpenScienceDataset(datasetId) ||
+    isOpenScienceSourceString(metaSource) ||
+    isOpenScienceSourceString(metaProvider) ||
+    isOpenScienceSourceString(metaDoi) ||
+    isOpenScienceSourceString(externalProviderId) ||
+    isOpenScienceFilePath(filePath)
   ) {
     return "open_science";
   }
 
-  // 6. Search footprints / Catalog overlays
+  // 6. Search footprints / Catalog overlays / Preview / Agent-synced / Tile coverage extent
   if (
     sourceKind === "catalog_overlay" ||
     kind === "scene_footprint" ||
-    origin === "search_footprint"
+    kind === "preview" ||
+    kind === "agent_synced" ||
+    origin === "search_footprint" ||
+    origin === "preview" ||
+    origin === "agent" ||
+    bareId === "xyz:tile-coverage-extent"
   ) {
     return "search_footprint";
   }
 
-  // 7. Local files (GeoTIFF, SHP, KML, KMZ, GeoJSON, GPKG, PMTiles)
+  // 7. Local files (GeoTIFF, SHP, KML, KMZ, GeoJSON, GPKG, PMTiles, Workbench)
   if (
     sourceKind === "local_file" ||
     sourceKind === "local_raster" ||
@@ -310,18 +508,36 @@ export function inferUnifiedLayerOrigin(legacy: LegacyLayerRecordLike): LayerOri
     kind === "local_artifact" ||
     origin === "local" ||
     origin === "local_file" ||
+    origin === "workbench" ||
     bareId.startsWith("local-gis:") ||
+    bareId.startsWith("local:") ||
     Boolean(filePath)
   ) {
     return "local_file";
   }
 
-  // 8. Already a valid unified origin
+  // 8. Genuine Google Earth Engine cloud assets / tiles
+  if (
+    isGenuineGeeAssetOrTile(
+      bareId,
+      origin,
+      sourceKind,
+      kind,
+      datasetId,
+      tileUrl,
+      geeLayerId,
+    )
+  ) {
+    return "gee_cloud";
+  }
+
+  // 9. Already a valid unified origin
   if (origin && VALID_UNIFIED_ORIGINS.has(origin)) {
     return origin as LayerOrigin;
   }
 
-  return "gee_cloud";
+  // Never default ambiguous/unknown records to gee_cloud.
+  return "local_file";
 }
 
 function buildUnifiedPayload(
@@ -329,19 +545,22 @@ function buildUnifiedPayload(
   origin: LayerOrigin,
   bbox?: BboxTuple,
 ): { renderKind: LayerRenderKind; payload: LayerRenderPayload; isPlaceLabels: boolean } {
+  const bareId = stripLegacyGeePrefix(legacy.id);
   const isPlaceLabels = legacy.kind === "place_labels";
-  const spec = legacy.renderSpec;
+  const spec = asRecord(legacy.renderSpec);
+  const src = asRecord(legacy.source);
 
   if (origin === "aoi_boundary") {
     const geojson =
-      (legacy.source?.geojson && typeof legacy.source.geojson === "object"
-        ? (legacy.source.geojson as Record<string, unknown>)
+      (src.geojson && typeof src.geojson === "object"
+        ? (src.geojson as Record<string, unknown>)
         : null) ??
-      (spec?.renderKind === "vector_geojson" && spec.data && typeof spec.data === "object"
+      (spec.renderKind === "vector_geojson" && spec.data && typeof spec.data === "object"
         ? (spec.data as Record<string, unknown>)
         : null) ??
-      legacy.vectorGeoJson ??
-      null;
+      (legacy.vectorGeoJson && typeof legacy.vectorGeoJson === "object"
+        ? legacy.vectorGeoJson
+        : null);
     return {
       renderKind: "aoi_outline",
       payload: {
@@ -358,14 +577,17 @@ function buildUnifiedPayload(
       renderKind: "terrain_dem",
       payload: {
         renderKind: "terrain_dem",
-        demUrlTemplate: legacy.source?.tileUrlTemplate ?? legacy.tileUrlTemplate ?? "",
+        demUrlTemplate:
+          (typeof src.tileUrlTemplate === "string" ? src.tileUrlTemplate : undefined) ??
+          (typeof legacy.tileUrlTemplate === "string" ? legacy.tileUrlTemplate : undefined) ??
+          "",
       },
       isPlaceLabels: false,
     };
   }
 
   // Map legacy MapLayerRegistry renderSpec kinds
-  if (spec && typeof spec.renderKind === "string") {
+  if (typeof spec.renderKind === "string") {
     switch (spec.renderKind) {
       case "hillshade_mdow":
         return {
@@ -389,11 +611,11 @@ function buildUnifiedPayload(
             deckLayerId:
               typeof spec.deckLayerId === "string"
                 ? stripLegacyGeePrefix(spec.deckLayerId)
-                : stripLegacyGeePrefix(legacy.id),
+                : bareId,
             deckLayerType:
               typeof spec.deckLayerType === "string" ? spec.deckLayerType : "ScatterplotLayer",
             deckProps:
-              spec.deckProps && typeof spec.deckProps === "object"
+              spec.deckProps && typeof spec.deckProps === "object" && !Array.isArray(spec.deckProps)
                 ? { ...(spec.deckProps as Record<string, unknown>) }
                 : {},
           },
@@ -469,32 +691,42 @@ function buildUnifiedPayload(
   }
 
   // Fallback for legacy CloudMapLayerItem / mapLayerStore.ts records without renderSpec
-  const tileUrl = legacy.tileUrlTemplate ?? legacy.source?.tileUrlTemplate ?? null;
-  const imageUrl = legacy.previewDataUrl ?? legacy.source?.imageUrl ?? null;
+  const tileUrl =
+    (typeof legacy.tileUrlTemplate === "string" ? legacy.tileUrlTemplate : null) ??
+    (typeof src.tileUrlTemplate === "string" ? src.tileUrlTemplate : null);
+  const imageUrl =
+    (typeof legacy.previewDataUrl === "string" ? legacy.previewDataUrl : null) ??
+    (typeof src.imageUrl === "string" ? src.imageUrl : null);
   const geojson =
-    legacy.vectorGeoJson ??
-    (legacy.source?.geojson && typeof legacy.source.geojson === "object"
-      ? (legacy.source.geojson as Record<string, unknown>)
+    (legacy.vectorGeoJson && typeof legacy.vectorGeoJson === "object"
+      ? legacy.vectorGeoJson
+      : null) ??
+    (src.geojson && typeof src.geojson === "object"
+      ? (src.geojson as Record<string, unknown>)
       : null);
 
-  const filePath = legacy.localPath ?? legacy.outputPath;
-  if (filePath && filePath.toLowerCase().endsWith(".pmtiles")) {
+  const filePath =
+    (typeof legacy.localPath === "string" ? legacy.localPath : undefined) ??
+    (typeof legacy.outputPath === "string" ? legacy.outputPath : undefined);
+  const subtitleTrimmed = typeof legacy.subtitle === "string" ? legacy.subtitle.trim() : "";
+  const isPmTiles =
+    bareId === "local:pmtiles" ||
+    Boolean(filePath && filePath.toLowerCase().endsWith(".pmtiles")) ||
+    subtitleTrimmed.toLowerCase().endsWith(".pmtiles");
+
+  if (isPmTiles) {
     return {
       renderKind: "pmtiles_vector",
       payload: {
         renderKind: "pmtiles_vector",
-        pmtilesUrl: filePath,
+        pmtilesUrl: filePath ?? subtitleTrimmed,
         ...(bbox ? { bounds: bbox } : {}),
       },
       isPlaceLabels: false,
     };
   }
 
-  if (
-    geojson &&
-    !tileUrl &&
-    !imageUrl
-  ) {
+  if (geojson && !tileUrl && !imageUrl) {
     return {
       renderKind: "geojson_vector",
       payload: {
@@ -514,8 +746,10 @@ function buildUnifiedPayload(
         renderKind: "xyz_tile",
         tileUrlTemplate: tileUrl,
         ...(imageUrl ? { previewDataUrl: imageUrl } : {}),
-        ...(legacy.source?.maxZoom !== undefined ? { maxZoom: legacy.source.maxZoom } : {}),
-        ...(legacy.source?.attribution ? { attribution: legacy.source.attribution } : {}),
+        ...(typeof src.maxZoom === "number" ? { maxZoom: src.maxZoom } : {}),
+        ...(typeof src.attribution === "string" && src.attribution
+          ? { attribution: src.attribution }
+          : {}),
         ...(bbox ? { bounds: bbox } : {}),
         ...(isPlaceLabels ? { isPlaceLabels: true } : {}),
       },
@@ -569,16 +803,17 @@ function buildUnifiedPayload(
 }
 
 function migrateLegend(legacy: LegacyLayerRecordLike): LayerLegendSpec | undefined {
-  const rawLegend = legacy.legend;
+  const rawLegend = asRecord(legacy.legend);
+  const legacyStyle = asRecord(legacy.style);
   const continuous =
-    rawLegend && typeof rawLegend.continuous === "object" && rawLegend.continuous
+    rawLegend.continuous && typeof rawLegend.continuous === "object" && !Array.isArray(rawLegend.continuous)
       ? (rawLegend.continuous as Record<string, unknown>)
       : null;
-  const items = Array.isArray(rawLegend?.items) ? rawLegend.items : null;
+  const items = Array.isArray(rawLegend.items) ? rawLegend.items : null;
   const palette =
     (Array.isArray(continuous?.palette) ? (continuous.palette as string[]) : undefined) ??
     (Array.isArray(legacy.palette) && legacy.palette.length > 0 ? [...legacy.palette] : undefined) ??
-    (Array.isArray(legacy.style?.palette) ? (legacy.style.palette as string[]) : undefined);
+    (Array.isArray(legacyStyle.palette) ? (legacyStyle.palette as string[]) : undefined);
 
   if (!continuous && !items && !palette) return undefined;
 
@@ -614,7 +849,7 @@ function migrateLegend(legacy: LegacyLayerRecordLike): LayerLegendSpec | undefin
         color: String(entry.color ?? ""),
       }));
   }
-  if (typeof rawLegend?.note === "string") {
+  if (typeof rawLegend.note === "string") {
     legend.note = rawLegend.note;
   }
   return legend;
@@ -630,11 +865,19 @@ export function migrateLegacyLayerRecord(
 ): UnifiedMapLayer {
   const id = stripLegacyGeePrefix(legacy.id);
   const origin = inferUnifiedLayerOrigin(legacy);
-  const bbox = normalizeBbox(legacy.bbox) ?? normalizeBbox(legacy.source?.bbox);
+  const src = asRecord(legacy.source);
+  const bbox = normalizeBbox(legacy.bbox) ?? normalizeBbox(src.bbox);
   const { renderKind, payload, isPlaceLabels } = buildUnifiedPayload(legacy, origin, bbox);
-  const { groupId, zSlot } = resolveDefaultGroupAndAnchor(origin, renderKind, { isPlaceLabels });
+  const { groupId, zSlot } = enforceSystemSlotConstraints(
+    origin,
+    renderKind,
+    undefined,
+    undefined,
+    { isPlaceLabels },
+  );
 
-  const legacyStyle = legacy.style ?? {};
+  const legacyStyle = asRecord(legacy.style);
+  const rawMeta = asRecord(legacy.metadata);
   const visible =
     typeof legacy.visible === "boolean"
       ? legacy.visible
@@ -649,8 +892,8 @@ export function migrateLegacyLayerRecord(
         : 1;
   const blendMode = legacyStyle.blendMode === "multiply" ? "multiply" : "normal";
   const colormapId =
-    legacy.colormapId ??
-    (typeof legacy.metadata?.colormapId === "string" ? legacy.metadata.colormapId : undefined) ??
+    (typeof legacy.colormapId === "string" ? legacy.colormapId : undefined) ??
+    (typeof rawMeta.colormapId === "string" ? rawMeta.colormapId : undefined) ??
     undefined;
   const stretchVmin =
     typeof legacy.stretchVmin === "number" && Number.isFinite(legacy.stretchVmin)
@@ -669,6 +912,17 @@ export function migrateLegacyLayerRecord(
           ? legacy.visMax
           : undefined;
   const legend = migrateLegend(legacy);
+  const isAoi = origin === "aoi_boundary" || renderKind === "aoi_outline";
+
+  const validRefLatLon =
+    Array.isArray(legacy.referenceLatLon) &&
+    legacy.referenceLatLon.length === 2 &&
+    typeof legacy.referenceLatLon[0] === "number" &&
+    typeof legacy.referenceLatLon[1] === "number" &&
+    Number.isFinite(legacy.referenceLatLon[0]) &&
+    Number.isFinite(legacy.referenceLatLon[1])
+      ? ([legacy.referenceLatLon[0], legacy.referenceLatLon[1]] as [number, number])
+      : undefined;
 
   const style: LayerStyleSpec = {
     visible,
@@ -680,33 +934,35 @@ export function migrateLegacyLayerRecord(
       : {}),
     ...(stretchVmin !== undefined ? { stretchVmin } : {}),
     ...(stretchVmax !== undefined ? { stretchVmax } : {}),
-    ...(Array.isArray(legacy.referenceLatLon) && legacy.referenceLatLon.length === 2
-      ? { referenceLatLon: [legacy.referenceLatLon[0], legacy.referenceLatLon[1]] as [number, number] }
-      : {}),
+    ...(validRefLatLon ? { referenceLatLon: validRefLatLon } : {}),
     ...(typeof legacyStyle.vectorStrokeColor === "string"
       ? { strokeColor: legacyStyle.vectorStrokeColor }
       : {}),
-    ...(typeof legacyStyle.vectorStrokeWidth === "number"
+    ...(typeof legacyStyle.vectorStrokeWidth === "number" && Number.isFinite(legacyStyle.vectorStrokeWidth)
       ? { strokeWidth: legacyStyle.vectorStrokeWidth }
       : {}),
     ...(typeof legacyStyle.vectorFillColor === "string"
       ? { fillColor: legacyStyle.vectorFillColor }
       : {}),
-    ...(typeof legacyStyle.vectorFillOpacity === "number"
-      ? { fillOpacity: clamp(legacyStyle.vectorFillOpacity, 0, 1) }
-      : {}),
-    ...(typeof legacyStyle.vectorPointRadius === "number"
+    ...(isAoi
+      ? { fillOpacity: 0 }
+      : typeof legacyStyle.vectorFillOpacity === "number" && Number.isFinite(legacyStyle.vectorFillOpacity)
+        ? { fillOpacity: clamp(legacyStyle.vectorFillOpacity, 0, 1) }
+        : {}),
+    ...(typeof legacyStyle.vectorPointRadius === "number" && Number.isFinite(legacyStyle.vectorPointRadius)
       ? { pointRadius: legacyStyle.vectorPointRadius }
       : {}),
     ...(legend ? { legend } : {}),
   };
 
-  const rawProv = legacy.provenance ?? {};
+  const rawProv = asRecord(legacy.provenance);
+  const subtitleTrimmed = typeof legacy.subtitle === "string" ? legacy.subtitle.trim() : "";
   const filePath =
-    legacy.localPath ??
-    legacy.outputPath ??
-    (typeof rawProv.localPath === "string" ? rawProv.localPath : undefined) ??
-    (typeof rawProv.filePath === "string" ? rawProv.filePath : undefined);
+    (typeof legacy.localPath === "string" && legacy.localPath.trim() ? legacy.localPath : undefined) ??
+    (typeof legacy.outputPath === "string" && legacy.outputPath.trim() ? legacy.outputPath : undefined) ??
+    (typeof rawProv.localPath === "string" && rawProv.localPath.trim() ? rawProv.localPath : undefined) ??
+    (typeof rawProv.filePath === "string" && rawProv.filePath.trim() ? rawProv.filePath : undefined) ??
+    (subtitleTrimmed.toLowerCase().endsWith(".pmtiles") ? subtitleTrimmed : undefined);
   const agentTurnSeq =
     typeof rawProv.agentTurnSeq === "number" && Number.isFinite(rawProv.agentTurnSeq)
       ? rawProv.agentTurnSeq
@@ -714,25 +970,36 @@ export function migrateLegacyLayerRecord(
         ? legacy.createdAtEventSeq
         : undefined;
   const datasetId =
-    legacy.datasetId ??
-    (typeof rawProv.datasetId === "string" ? rawProv.datasetId : undefined);
+    (typeof legacy.datasetId === "string" ? legacy.datasetId : undefined) ??
+    (typeof rawProv.datasetId === "string" ? rawProv.datasetId : undefined) ??
+    (typeof rawMeta.legacyDatasetId === "string" ? rawMeta.legacyDatasetId : undefined);
   const sceneId =
-    legacy.sceneId ??
-    legacy.source?.sceneId ??
+    (typeof legacy.sceneId === "string" ? legacy.sceneId : undefined) ??
+    (typeof src.sceneId === "string" ? src.sceneId : undefined) ??
     (typeof rawProv.sceneId === "string" ? rawProv.sceneId : undefined) ??
     undefined;
   const artifactId =
-    legacy.artifactId ??
+    (typeof legacy.artifactId === "string" ? legacy.artifactId : undefined) ??
     (typeof rawProv.artifactId === "string" ? rawProv.artifactId : undefined);
   const operation =
-    legacy.operation ??
-    (typeof rawProv.operation === "string" ? rawProv.operation : undefined);
+    (typeof legacy.operation === "string" ? legacy.operation : undefined) ??
+    (typeof rawProv.operation === "string" ? rawProv.operation : undefined) ??
+    (typeof rawMeta.legacyOperation === "string" ? rawMeta.legacyOperation : undefined);
   const insarProjectId =
-    legacy.insarProjectId ??
+    (typeof legacy.insarProjectId === "string" ? legacy.insarProjectId : undefined) ??
     (typeof rawProv.insarProjectId === "string" ? rawProv.insarProjectId : undefined);
+  const mintpyWorkspaceDir =
+    (typeof legacy.mintpyWorkspaceDir === "string" ? legacy.mintpyWorkspaceDir : undefined) ??
+    (typeof rawProv.mintpyWorkspaceDir === "string" ? rawProv.mintpyWorkspaceDir : undefined);
   const fileFormat =
     inferFileFormatFromPath(filePath) ??
-    (origin === "insar_product" ? "insar" : origin === "xyz_basemap" ? "xyz" : undefined);
+    (renderKind === "pmtiles_vector"
+      ? "pmtiles"
+      : origin === "insar_product"
+        ? "insar"
+        : origin === "xyz_basemap"
+          ? "xyz"
+          : undefined);
 
   const provenance: LayerProvenance = {
     ...(filePath ? { filePath } : {}),
@@ -741,7 +1008,7 @@ export function migrateLegacyLayerRecord(
     ...(artifactId ? { artifactId } : {}),
     ...(operation ? { operation } : {}),
     ...(insarProjectId ? { insarProjectId } : {}),
-    ...(legacy.mintpyWorkspaceDir ? { mintpyWorkspaceDir: legacy.mintpyWorkspaceDir } : {}),
+    ...(mintpyWorkspaceDir ? { mintpyWorkspaceDir } : {}),
     ...(fileFormat ? { fileFormat } : {}),
     ...(typeof rawProv.agentSessionId === "string" ? { agentSessionId: rawProv.agentSessionId } : {}),
     ...(typeof rawProv.agentRunId === "string" ? { agentRunId: rawProv.agentRunId } : {}),
@@ -777,7 +1044,7 @@ export function migrateLegacyLayerRecord(
     groupId,
     zSlot,
     title: typeof legacy.title === "string" && legacy.title.trim() ? legacy.title : id,
-    ...(legacy.subtitle !== undefined ? { subtitle: legacy.subtitle } : {}),
+    ...(typeof legacy.subtitle === "string" ? { subtitle: legacy.subtitle } : {}),
     pinned: Boolean(legacy.pinned),
     removable: typeof legacy.removable === "boolean" ? legacy.removable : !isSystemLocked,
     reorderable: typeof legacy.reorderable === "boolean" ? legacy.reorderable : !isSystemLocked,
@@ -793,7 +1060,9 @@ export function migrateLegacyLayerRecord(
     style,
     provenance,
     payload,
-    ...(legacy.metadata ? { metadata: { ...legacy.metadata } } : {}),
+    ...(legacy.metadata && typeof legacy.metadata === "object" && !Array.isArray(legacy.metadata)
+      ? { metadata: { ...legacy.metadata } }
+      : {}),
     createdAt,
     updatedAt,
   };
@@ -883,13 +1152,30 @@ export function migrateLegacyWorkspaceState(
   input: LegacyWorkspaceMigrationInput,
   now = Date.now(),
 ): UnifiedWorkspaceSnapshot {
-  const workspaceId: MapWorkspaceId = input.workspaceId ?? "manual";
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return {
+      workspaceId: "manual",
+      orderedLayerIds: [],
+      layersById: {},
+      groupVisible: createDefaultGroupVisibility(),
+      groupCollapsed: createDefaultGroupCollapsed(),
+      swipe: createDefaultSwipeState(),
+      inspectedLayerId: null,
+      probeLayerId: null,
+      viewportCommand: null,
+      revision: 0,
+    };
+  }
+
+  const workspaceId: MapWorkspaceId = normalizeUnifiedWorkspaceId(input.workspaceId);
   const layersById: Record<string, UnifiedMapLayer> = {};
   const rawOrder: string[] = [];
 
-  const absorb = (rawRecord: LegacyLayerRecordLike): void => {
-    if (!rawRecord || typeof rawRecord.id !== "string" || !rawRecord.id.trim()) return;
-    const migrated = migrateLegacyLayerRecord(workspaceId, rawRecord, now);
+  const absorb = (rawRecord: unknown): string | null => {
+    if (!rawRecord || typeof rawRecord !== "object" || Array.isArray(rawRecord)) return null;
+    const rec = rawRecord as LegacyLayerRecordLike;
+    if (typeof rec.id !== "string" || !rec.id.trim()) return null;
+    const migrated = migrateLegacyLayerRecord(workspaceId, rec, now);
     const existing = layersById[migrated.id];
     if (!existing) {
       layersById[migrated.id] = migrated;
@@ -900,32 +1186,52 @@ export function migrateLegacyWorkspaceState(
         pinned: existing.pinned || migrated.pinned,
       };
     }
+    return migrated.id;
   };
 
+  const layersByIdMap =
+    input.layersById && typeof input.layersById === "object" && !Array.isArray(input.layersById)
+      ? input.layersById
+      : null;
+
   // 1. Absorb ordered IDs first so user ordering is preserved.
-  const inputOrder = input.orderedLayerIds ?? input.order ?? [];
+  const inputOrder = Array.isArray(input.orderedLayerIds)
+    ? input.orderedLayerIds
+    : Array.isArray(input.order)
+      ? input.order
+      : [];
   for (const rawId of inputOrder) {
     if (typeof rawId !== "string" || !rawId.trim()) continue;
-    rawOrder.push(stripLegacyGeePrefix(rawId));
-    const rec = input.layersById?.[rawId];
-    if (rec) absorb(rec);
+    const stripped = stripLegacyGeePrefix(rawId);
+    if (stripped) rawOrder.push(stripped);
+    const rec = layersByIdMap?.[rawId];
+    if (rec && typeof rec === "object" && !Array.isArray(rec)) {
+      absorb({ ...rec, id: typeof rec.id === "string" && rec.id.trim() ? rec.id : rawId });
+    }
   }
 
   // 2. Absorb any remaining layersById entries.
-  if (input.layersById) {
-    for (const [key, rec] of Object.entries(input.layersById)) {
-      if (!rec) continue;
-      absorb({ ...rec, id: rec.id || key });
-      rawOrder.push(stripLegacyGeePrefix(rec.id || key));
+  if (layersByIdMap) {
+    for (const [key, rec] of Object.entries(layersByIdMap)) {
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+      const effectiveId =
+        typeof rec.id === "string" && rec.id.trim()
+          ? rec.id
+          : typeof key === "string" && key.trim()
+            ? key
+            : "";
+      if (!effectiveId) continue;
+      const absorbedId = absorb({ ...rec, id: effectiveId });
+      if (absorbedId) rawOrder.push(absorbedId);
     }
   }
 
   // 3. Absorb legacy geeMapLayerStore `layers[]` array.
   if (Array.isArray(input.layers)) {
     for (const rec of input.layers) {
-      if (!rec) continue;
-      absorb(rec);
-      rawOrder.push(stripLegacyGeePrefix(rec.id));
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+      const absorbedId = absorb(rec);
+      if (absorbedId) rawOrder.push(absorbedId);
     }
   }
 
@@ -933,7 +1239,7 @@ export function migrateLegacyWorkspaceState(
 
   // 4. Map legacy 2-group `{ overlay, vector }` or 6-group visibility cleanly.
   const defaultVis = createDefaultGroupVisibility();
-  const gv = input.groupVisible ?? {};
+  const gv = asRecord(input.groupVisible);
   const overlayVis = typeof gv.overlay === "boolean" ? gv.overlay : undefined;
   const vectorVis = typeof gv.vector === "boolean" ? gv.vector : undefined;
   const groupVisible: Record<LayerGroupId, boolean> = {
@@ -955,21 +1261,28 @@ export function migrateLegacyWorkspaceState(
     basemap: typeof gv.basemap === "boolean" ? gv.basemap : defaultVis.basemap,
   };
 
-  const groupCollapsed: Record<LayerGroupId, boolean> = {
-    ...createDefaultGroupCollapsed(),
-    ...(input.groupCollapsed ?? {}),
-  };
+  const defaultCollapsed = createDefaultGroupCollapsed();
+  const gc = asRecord(input.groupCollapsed);
+  const groupCollapsed: Record<LayerGroupId, boolean> = { ...defaultCollapsed };
+  for (const groupId of LAYER_GROUP_IDS) {
+    if (typeof gc[groupId] === "boolean") {
+      groupCollapsed[groupId] = gc[groupId] as boolean;
+    }
+  }
 
-  // 5. Migrate swipe state with `gee:` prefix stripping & ratio normalization.
-  const rawSwipe = input.swipe;
+  // 5. Migrate swipe state with `gee:` prefix stripping, swipeEligible check & ratio normalization.
+  const rawSwipe =
+    input.swipe && typeof input.swipe === "object" && !Array.isArray(input.swipe)
+      ? input.swipe
+      : null;
   let swipe: SwipeState = createDefaultSwipeState();
   if (rawSwipe) {
     const leftRaw =
       typeof rawSwipe.leftLayerId === "string" ? stripLegacyGeePrefix(rawSwipe.leftLayerId) : null;
     const rightRaw =
       typeof rawSwipe.rightLayerId === "string" ? stripLegacyGeePrefix(rawSwipe.rightLayerId) : null;
-    const left = leftRaw && layersById[leftRaw] ? leftRaw : null;
-    const right = rightRaw && layersById[rightRaw] ? rightRaw : null;
+    const left = leftRaw && layersById[leftRaw]?.swipeEligible ? leftRaw : null;
+    const right = rightRaw && layersById[rightRaw]?.swipeEligible ? rightRaw : null;
     const ratio =
       typeof rawSwipe.splitRatio === "number" && Number.isFinite(rawSwipe.splitRatio)
         ? clamp(rawSwipe.splitRatio, 0.02, 0.98)
@@ -994,10 +1307,14 @@ export function migrateLegacyWorkspaceState(
     typeof input.probeLayerId === "string" ? stripLegacyGeePrefix(input.probeLayerId) : null;
 
   const rawViewport = input.viewportCommand ?? input.zoomCommand ?? input.zoomTarget;
-  const viewportBbox = rawViewport ? normalizeBbox(rawViewport.bbox) : undefined;
+  const viewportObj =
+    rawViewport && typeof rawViewport === "object" && !Array.isArray(rawViewport)
+      ? rawViewport
+      : null;
+  const viewportBbox = viewportObj ? normalizeBbox(viewportObj.bbox) : undefined;
   const viewportLayerId =
-    rawViewport && "layerId" in rawViewport && typeof rawViewport.layerId === "string"
-      ? stripLegacyGeePrefix(rawViewport.layerId)
+    viewportObj && "layerId" in viewportObj && typeof viewportObj.layerId === "string"
+      ? stripLegacyGeePrefix(viewportObj.layerId)
       : null;
 
   return {
@@ -1012,8 +1329,8 @@ export function migrateLegacyWorkspaceState(
     viewportCommand: viewportBbox
       ? {
           nonce:
-            typeof rawViewport?.nonce === "number" && Number.isFinite(rawViewport.nonce)
-              ? rawViewport.nonce
+            typeof viewportObj?.nonce === "number" && Number.isFinite(viewportObj.nonce)
+              ? viewportObj.nonce
               : 1,
           bbox: viewportBbox,
           layerId: viewportLayerId && layersById[viewportLayerId] ? viewportLayerId : null,
@@ -1049,53 +1366,62 @@ export function migrateLegacyStorage(
 
   // 2. Scan legacy keys and migrate into v2 (leaving legacy keys intact).
   for (const key of legacyKeys) {
-    let parsed: unknown;
     try {
       const rawText = storage.getItem(key);
       if (!rawText) continue;
-      parsed = JSON.parse(rawText);
-    } catch {
-      continue;
-    }
-    if (!parsed || typeof parsed !== "object") continue;
+      const parsed: unknown = JSON.parse(rawText);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
 
-    const obj = parsed as Record<string, unknown>;
-    const workspaces: Record<string, UnifiedWorkspaceSnapshot> = {};
+      const obj = parsed as Record<string, unknown>;
+      const workspaces: Record<string, UnifiedWorkspaceSnapshot> = {};
 
-    if (obj.workspaces && typeof obj.workspaces === "object" && !Array.isArray(obj.workspaces)) {
-      for (const [wsId, wsRaw] of Object.entries(obj.workspaces as Record<string, unknown>)) {
-        if (!wsRaw || typeof wsRaw !== "object") continue;
+      if (obj.workspaces && typeof obj.workspaces === "object" && !Array.isArray(obj.workspaces)) {
+        for (const [wsId, wsRaw] of Object.entries(obj.workspaces as Record<string, unknown>)) {
+          if (!wsRaw || typeof wsRaw !== "object" || Array.isArray(wsRaw)) continue;
+          try {
+            const normalizedWsId = normalizeUnifiedWorkspaceId(wsId);
+            workspaces[normalizedWsId] = migrateLegacyWorkspaceState({
+              ...(wsRaw as LegacyWorkspaceMigrationInput),
+              workspaceId: normalizedWsId,
+            });
+          } catch {
+            // Skip corrupted workspace entry without aborting sibling workspaces.
+          }
+        }
+      } else if (
+        Array.isArray(obj.layers) ||
+        (obj.layersById && typeof obj.layersById === "object" && !Array.isArray(obj.layersById))
+      ) {
+        const wsId = normalizeUnifiedWorkspaceId(
+          typeof obj.workspaceId === "string" ? obj.workspaceId : "manual",
+        );
         workspaces[wsId] = migrateLegacyWorkspaceState({
-          ...(wsRaw as LegacyWorkspaceMigrationInput),
-          workspaceId: wsId as MapWorkspaceId,
+          ...(obj as LegacyWorkspaceMigrationInput),
+          workspaceId: wsId,
         });
+      } else {
+        continue;
       }
-    } else if (Array.isArray(obj.layers) || (obj.layersById && typeof obj.layersById === "object")) {
-      const wsId =
-        typeof obj.workspaceId === "string" && obj.workspaceId.trim()
-          ? (obj.workspaceId.trim() as MapWorkspaceId)
-          : "manual";
-      workspaces[wsId] = migrateLegacyWorkspaceState({
-        ...(obj as LegacyWorkspaceMigrationInput),
-        workspaceId: wsId,
-      });
-    } else {
+
+      if (Object.keys(workspaces).length === 0) continue;
+
+      const migratedSnapshot: UnifiedMapLayerStoreSnapshot = {
+        schemaVersion: 2,
+        version: 1,
+        workspaces,
+      };
+
+      try {
+        const persistedV2 = dehydrateStoreSnapshot(migratedSnapshot);
+        storage.setItem(targetKey, JSON.stringify(persistedV2));
+      } catch {
+        // Storage write failure must never block in-memory migration.
+      }
+      return migratedSnapshot;
+    } catch {
+      // Corrupted legacy key must never throw or block subsequent legacyKeys.
       continue;
     }
-
-    const migratedSnapshot: UnifiedMapLayerStoreSnapshot = {
-      schemaVersion: 2,
-      version: 1,
-      workspaces,
-    };
-
-    try {
-      const persistedV2 = dehydrateStoreSnapshot(migratedSnapshot);
-      storage.setItem(targetKey, JSON.stringify(persistedV2));
-    } catch {
-      // Storage write failure must never block in-memory migration.
-    }
-    return migratedSnapshot;
   }
 
   return null;

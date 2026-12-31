@@ -2,10 +2,11 @@
  * EOStage v0.2.0 — Versioned Per-Workspace Persistence (`eostage.unifiedMapLayers.v2`).
  *
  * Pure framework-agnostic dehydration, hydration, and debounced quota-safe
- * persistence controller. Strips transient `blob:` URLs, oversized GeoJSON
- * payloads (>256 KB), and ephemeral search footprint collections (>500 features)
- * while preserving durable style, ordering, group collapse, and file provenance
- * for lazy reattachment on workspace activation.
+ * persistence controller. Strips transient `blob:` URLs, oversized inline
+ * `data:` URLs (>32 KB or backed by a durable file/tile source), oversized
+ * GeoJSON payloads (>256 KB), oversized metadata blobs (>32 KB), and ephemeral
+ * search footprint collections (>500 features) while preserving durable style,
+ * ordering, group collapse, and file provenance for lazy reattachment.
  */
 
 import {
@@ -28,14 +29,16 @@ import {
   type UnifiedWorkspaceSnapshot,
 } from "./unifiedTypes.ts";
 import {
+  enforceSystemSlotConstraints,
   isDefaultSwipeEligible,
   isValidAnchorId,
-  resolveDefaultGroupAndAnchor,
   sortOrderedLayerIdsByStrata,
 } from "./unifiedZOrder.ts";
 
 export const UNIFIED_MAP_LAYERS_STORAGE_KEY = "eostage.unifiedMapLayers.v2" as const;
 export const MAX_PERSISTED_GEOJSON_BYTES = 256 * 1024;
+export const MAX_INLINE_DATA_URL_BYTES = 32 * 1024;
+export const MAX_PERSISTED_METADATA_BYTES = 32 * 1024;
 export const MAX_PERSISTED_FOOTPRINT_FEATURES = 500;
 export const DEFAULT_PERSIST_DEBOUNCE_MS = 250;
 export const DEFAULT_MAX_STORAGE_BYTES = 2 * 1024 * 1024;
@@ -59,17 +62,32 @@ function isBlobUrl(url: unknown): boolean {
   return typeof url === "string" && /^blob:/i.test(url.trim());
 }
 
+function isDataUrl(url: unknown): boolean {
+  return typeof url === "string" && /^data:/i.test(url.trim());
+}
+
+function estimateStringByteLength(value: string): number {
+  if (!value) return 0;
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(value).length;
+  }
+  return value.length * 2;
+}
+
 function estimateJsonByteLength(value: unknown): number {
   try {
     const serialized = JSON.stringify(value);
     if (!serialized) return 0;
-    if (typeof TextEncoder !== "undefined") {
-      return new TextEncoder().encode(serialized).length;
-    }
-    return serialized.length * 2;
+    return estimateStringByteLength(serialized);
   } catch {
     return Number.POSITIVE_INFINITY;
   }
+}
+
+function shouldStripDataUrl(url: unknown, hasDurableSource: boolean): boolean {
+  if (!isDataUrl(url)) return false;
+  if (hasDurableSource) return true;
+  return estimateStringByteLength(url as string) > MAX_INLINE_DATA_URL_BYTES;
 }
 
 function stripLegacyPrefix(rawId: string): string {
@@ -78,6 +96,20 @@ function stripLegacyPrefix(rawId: string): string {
     id = id.slice(4);
   }
   return id;
+}
+
+/**
+ * Normalizes workspace IDs with 100% parity to legacy workspace bucketing:
+ * preserves arbitrary non-empty namespaces while rejecting empty strings and
+ * bare empty-suffix prefixes (`agent:`, `insar:`, `session:`).
+ */
+export function normalizeUnifiedWorkspaceId(
+  workspaceId?: MapWorkspaceId | string | null,
+): MapWorkspaceId {
+  const raw = typeof workspaceId === "string" ? workspaceId.trim() : "";
+  if (!raw || raw === "manual") return "manual";
+  if (/^(?:agent|insar|session):$/i.test(raw)) return "manual";
+  return raw as MapWorkspaceId;
 }
 
 function isValidBbox(bbox: unknown): bbox is BboxTuple {
@@ -97,6 +129,42 @@ function toJsonSafeObject(value: unknown): Record<string, unknown> {
   } catch {
     return {};
   }
+}
+
+function sanitizePersistedMetadata(
+  raw: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const safe = toJsonSafeObject(raw);
+  const cleaned: Record<string, unknown> = {};
+
+  for (const [key, val] of Object.entries(safe)) {
+    if (typeof val === "string") {
+      if (isBlobUrl(val)) continue;
+      if (isDataUrl(val) && (key === "legacyPreviewDataUrl" || estimateStringByteLength(val) > MAX_INLINE_DATA_URL_BYTES)) {
+        continue;
+      }
+    }
+    cleaned[key] = val;
+  }
+
+  if (estimateJsonByteLength(cleaned) <= MAX_PERSISTED_METADATA_BYTES) {
+    return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+  }
+
+  // Drop largest entries first until metadata fits within MAX_PERSISTED_METADATA_BYTES.
+  const sizedEntries = Object.entries(cleaned)
+    .map(([k, v]) => ({ key: k, bytes: estimateJsonByteLength(v) }))
+    .sort((a, b) => b.bytes - a.bytes);
+
+  for (const entry of sizedEntries) {
+    delete cleaned[entry.key];
+    if (estimateJsonByteLength(cleaned) <= MAX_PERSISTED_METADATA_BYTES) {
+      break;
+    }
+  }
+
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
 }
 
 function countGeoJsonFeatures(data: unknown): number {
@@ -168,34 +236,58 @@ export function getDefaultBrowserStorage(): StorageAdapter | null {
  */
 export function dehydrateLayer(layer: UnifiedMapLayer): PersistedLayerRecord | null {
   let requiresReattach = layer.hydrationStatus === "pending_reattach";
+  const hasFilePath = Boolean(layer.provenance.filePath);
   let payload: LayerRenderPayload;
 
   switch (layer.payload.renderKind) {
     case "cog_image": {
+      const hasTileTemplate = Boolean(
+        layer.payload.tileUrlTemplate &&
+          !isBlobUrl(layer.payload.tileUrlTemplate) &&
+          !isDataUrl(layer.payload.tileUrlTemplate),
+      );
       const strippedBlob = isBlobUrl(layer.payload.imageUrl);
-      if (strippedBlob) {
+      const strippedData = shouldStripDataUrl(
+        layer.payload.imageUrl,
+        hasFilePath || hasTileTemplate,
+      );
+      if (strippedBlob || (strippedData && hasFilePath && !hasTileTemplate)) {
         requiresReattach = true;
       }
       payload = {
         ...layer.payload,
-        imageUrl: strippedBlob ? undefined : layer.payload.imageUrl,
+        imageUrl: strippedBlob || strippedData ? undefined : layer.payload.imageUrl,
       };
       break;
     }
     case "hillshade_mdow": {
+      const hasTileTemplate = Boolean(
+        layer.payload.tileUrlTemplate &&
+          !isBlobUrl(layer.payload.tileUrlTemplate) &&
+          !isDataUrl(layer.payload.tileUrlTemplate),
+      );
       const strippedBlob = isBlobUrl(layer.payload.imageUrl);
-      if (strippedBlob) {
+      const strippedData = shouldStripDataUrl(
+        layer.payload.imageUrl,
+        hasFilePath || hasTileTemplate,
+      );
+      if (strippedBlob || (strippedData && hasFilePath && !hasTileTemplate)) {
         requiresReattach = true;
       }
       payload = {
         ...layer.payload,
-        imageUrl: strippedBlob ? undefined : layer.payload.imageUrl,
+        imageUrl: strippedBlob || strippedData ? undefined : layer.payload.imageUrl,
       };
       break;
     }
     case "xyz_tile": {
-      const strippedPreview = isBlobUrl(layer.payload.previewDataUrl);
-      const strippedTile = isBlobUrl(layer.payload.tileUrlTemplate);
+      const strippedTile =
+        isBlobUrl(layer.payload.tileUrlTemplate) ||
+        shouldStripDataUrl(layer.payload.tileUrlTemplate, hasFilePath);
+      const hasTileTemplate = Boolean(layer.payload.tileUrlTemplate) && !strippedTile;
+      const strippedPreview =
+        isBlobUrl(layer.payload.previewDataUrl) ||
+        shouldStripDataUrl(layer.payload.previewDataUrl, hasFilePath || hasTileTemplate);
       if (strippedTile) requiresReattach = true;
       payload = {
         ...layer.payload,
@@ -218,7 +310,7 @@ export function dehydrateLayer(layer: UnifiedMapLayer): PersistedLayerRecord | n
         : 0;
       const oversized = dataBytes > MAX_PERSISTED_GEOJSON_BYTES;
       if (oversized) {
-        if (layer.provenance.filePath) {
+        if (hasFilePath) {
           requiresReattach = true;
         }
         payload = {
@@ -232,18 +324,22 @@ export function dehydrateLayer(layer: UnifiedMapLayer): PersistedLayerRecord | n
           selectedFeatureId: layer.payload.selectedFeatureId ?? null,
         };
       } else {
+        const aoiBytes = layer.payload.aoiGeometry
+          ? estimateJsonByteLength(layer.payload.aoiGeometry)
+          : 0;
         payload = {
           ...layer.payload,
           data: layer.payload.data ? toJsonSafeObject(layer.payload.data) : null,
-          aoiGeometry: layer.payload.aoiGeometry
-            ? toJsonSafeObject(layer.payload.aoiGeometry)
-            : null,
+          aoiGeometry:
+            layer.payload.aoiGeometry && aoiBytes <= MAX_PERSISTED_GEOJSON_BYTES
+              ? toJsonSafeObject(layer.payload.aoiGeometry)
+              : null,
         };
       }
       break;
     }
     case "deck_overlay": {
-      if (layer.provenance.filePath || layer.provenance.mintpyWorkspaceDir) {
+      if (hasFilePath || layer.provenance.mintpyWorkspaceDir) {
         requiresReattach = true;
       }
       payload = {
@@ -284,21 +380,24 @@ export function dehydrateLayer(layer: UnifiedMapLayer): PersistedLayerRecord | n
     }
   }
 
-  // Local file-backed rasters/vectors with stripped handles always reattach lazily.
+  // Local file-backed rasters with stripped handles always reattach lazily.
   if (
-    layer.provenance.filePath &&
+    hasFilePath &&
     (layer.origin === "local_file" ||
       layer.origin === "open_science" ||
       layer.origin === "insar_product") &&
-    (payload.renderKind === "cog_image" && !payload.imageUrl && !payload.tileUrlTemplate)
+    ((payload.renderKind === "cog_image" && !payload.imageUrl && !payload.tileUrlTemplate) ||
+      (payload.renderKind === "hillshade_mdow" && !payload.imageUrl && !payload.tileUrlTemplate))
   ) {
     requiresReattach = true;
   }
 
+  const sanitizedMetadata = sanitizePersistedMetadata(layer.metadata);
+
   return {
     id: stripLegacyPrefix(layer.id),
     origin: layer.origin,
-    renderKind: layer.renderKind,
+    renderKind: payload.renderKind,
     groupId: layer.groupId,
     zSlot: layer.zSlot,
     title: layer.title,
@@ -316,7 +415,7 @@ export function dehydrateLayer(layer: UnifiedMapLayer): PersistedLayerRecord | n
     },
     provenance: { ...layer.provenance },
     payload,
-    ...(layer.metadata ? { metadata: toJsonSafeObject(layer.metadata) } : {}),
+    ...(sanitizedMetadata ? { metadata: sanitizedMetadata } : {}),
     createdAt: layer.createdAt,
     updatedAt: layer.updatedAt,
   };
@@ -333,7 +432,7 @@ export function dehydrateStoreSnapshot(
 
   for (const [workspaceId, ws] of Object.entries(snapshot.workspaces)) {
     const persistedLayers: PersistedLayerRecord[] = [];
-    const keptIds = new Set<string>();
+    const keptById = new Map<string, PersistedLayerRecord>();
 
     for (const id of ws.orderedLayerIds) {
       const layer = ws.layersById[id];
@@ -341,17 +440,13 @@ export function dehydrateStoreSnapshot(
       const dehydrated = dehydrateLayer(layer);
       if (!dehydrated) continue;
       persistedLayers.push(dehydrated);
-      keptIds.add(dehydrated.id);
+      keptById.set(dehydrated.id, dehydrated);
     }
 
-    const left =
-      ws.swipe.leftLayerId && keptIds.has(stripLegacyPrefix(ws.swipe.leftLayerId))
-        ? stripLegacyPrefix(ws.swipe.leftLayerId)
-        : null;
-    const right =
-      ws.swipe.rightLayerId && keptIds.has(stripLegacyPrefix(ws.swipe.rightLayerId))
-        ? stripLegacyPrefix(ws.swipe.rightLayerId)
-        : null;
+    const leftCandidate = ws.swipe.leftLayerId ? stripLegacyPrefix(ws.swipe.leftLayerId) : null;
+    const rightCandidate = ws.swipe.rightLayerId ? stripLegacyPrefix(ws.swipe.rightLayerId) : null;
+    const left = leftCandidate && keptById.get(leftCandidate)?.swipeEligible ? leftCandidate : null;
+    const right = rightCandidate && keptById.get(rightCandidate)?.swipeEligible ? rightCandidate : null;
 
     workspaces[workspaceId] = {
       orderedLayerIds: persistedLayers.map((layer) => layer.id),
@@ -374,8 +469,8 @@ export function dehydrateStoreSnapshot(
   };
 }
 
-function normalizeStyle(raw: unknown): LayerStyleSpec {
-  const s = (raw && typeof raw === "object" ? raw : {}) as Partial<LayerStyleSpec>;
+function normalizeStyle(raw: unknown, isAoi = false): LayerStyleSpec {
+  const s = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Partial<LayerStyleSpec>;
   return {
     visible: typeof s.visible === "boolean" ? s.visible : true,
     opacity: typeof s.opacity === "number" ? clamp(s.opacity, 0, 1) : 1,
@@ -393,6 +488,8 @@ function normalizeStyle(raw: unknown): LayerStyleSpec {
       : {}),
     ...(Array.isArray(s.referenceLatLon) &&
     s.referenceLatLon.length === 2 &&
+    typeof s.referenceLatLon[0] === "number" &&
+    typeof s.referenceLatLon[1] === "number" &&
     Number.isFinite(s.referenceLatLon[0]) &&
     Number.isFinite(s.referenceLatLon[1])
       ? { referenceLatLon: [s.referenceLatLon[0], s.referenceLatLon[1]] as [number, number] }
@@ -402,14 +499,65 @@ function normalizeStyle(raw: unknown): LayerStyleSpec {
       ? { strokeWidth: s.strokeWidth }
       : {}),
     ...(typeof s.fillColor === "string" ? { fillColor: s.fillColor } : {}),
-    ...(typeof s.fillOpacity === "number" && Number.isFinite(s.fillOpacity)
-      ? { fillOpacity: clamp(s.fillOpacity, 0, 1) }
-      : {}),
+    ...(isAoi
+      ? { fillOpacity: 0 }
+      : typeof s.fillOpacity === "number" && Number.isFinite(s.fillOpacity)
+        ? { fillOpacity: clamp(s.fillOpacity, 0, 1) }
+        : {}),
     ...(typeof s.pointRadius === "number" && Number.isFinite(s.pointRadius)
       ? { pointRadius: s.pointRadius }
       : {}),
-    ...(s.legend && typeof s.legend === "object" ? { legend: { ...s.legend } } : {}),
+    ...(s.legend && typeof s.legend === "object" && !Array.isArray(s.legend)
+      ? { legend: { ...s.legend } }
+      : {}),
   };
+}
+
+function buildFallbackPayloadForRenderKind(
+  renderKind: LayerRenderKind,
+  id: string,
+  bbox?: BboxTuple,
+): LayerRenderPayload {
+  switch (renderKind) {
+    case "xyz_tile":
+      return { renderKind: "xyz_tile", tileUrlTemplate: "", ...(bbox ? { bounds: bbox } : {}) };
+    case "cog_image":
+      return { renderKind: "cog_image", bounds: bbox ?? [0, 0, 0, 0] };
+    case "hillshade_mdow":
+      return { renderKind: "hillshade_mdow", ...(bbox ? { bounds: bbox } : {}) };
+    case "geojson_vector":
+      return { renderKind: "geojson_vector", data: null };
+    case "pmtiles_vector":
+      return { renderKind: "pmtiles_vector", pmtilesUrl: "", ...(bbox ? { bounds: bbox } : {}) };
+    case "deck_overlay":
+      return {
+        renderKind: "deck_overlay",
+        deckLayerId: id,
+        deckLayerType: "ScatterplotLayer",
+        deckProps: {},
+      };
+    case "aoi_outline":
+      return { renderKind: "aoi_outline", geojson: null, ...(bbox ? { bbox } : {}) };
+    case "terrain_dem":
+      return { renderKind: "terrain_dem", demUrlTemplate: "" };
+  }
+}
+
+function normalizeBooleanGroupMap(
+  raw: unknown,
+  defaults: Record<LayerGroupId, boolean>,
+): Record<LayerGroupId, boolean> {
+  const result: Record<LayerGroupId, boolean> = { ...defaults };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return result;
+  }
+  const candidate = raw as Record<string, unknown>;
+  for (const groupId of LAYER_GROUP_IDS) {
+    if (typeof candidate[groupId] === "boolean") {
+      result[groupId] = candidate[groupId] as boolean;
+    }
+  }
+  return result;
 }
 
 /**
@@ -430,21 +578,36 @@ export function hydrateWorkspaceFromPersisted(
     const origin: LayerOrigin = VALID_ORIGINS.has(item.origin)
       ? item.origin
       : "local_file";
-    const renderKind: LayerRenderKind = VALID_RENDER_KINDS.has(item.renderKind)
+    const bbox = isValidBbox(item.bbox) ? ([...item.bbox] as BboxTuple) : undefined;
+
+    // Enforce invariant: layer.renderKind === layer.payload.renderKind
+    const hasValidPayload =
+      Boolean(item.payload) &&
+      typeof item.payload === "object" &&
+      !Array.isArray(item.payload) &&
+      VALID_RENDER_KINDS.has(item.payload.renderKind);
+    const declaredRenderKind: LayerRenderKind = VALID_RENDER_KINDS.has(item.renderKind)
       ? item.renderKind
       : "cog_image";
-    const defaults = resolveDefaultGroupAndAnchor(origin, renderKind, {
-      isPlaceLabels:
-        item.payload?.renderKind === "xyz_tile" ? item.payload.isPlaceLabels : false,
-    });
-    const groupId: LayerGroupId = VALID_GROUPS.has(item.groupId)
-      ? item.groupId
-      : defaults.groupId;
-    const zSlot = isValidAnchorId(item.zSlot) ? item.zSlot : defaults.zSlot;
-    const payload: LayerRenderPayload =
-      item.payload && typeof item.payload === "object" && VALID_RENDER_KINDS.has(item.payload.renderKind)
-        ? item.payload
-        : ({ renderKind: "cog_image", bounds: [0, 0, 0, 0] } as LayerRenderPayload);
+    const payload: LayerRenderPayload = hasValidPayload
+      ? (item.payload as LayerRenderPayload)
+      : buildFallbackPayloadForRenderKind(declaredRenderKind, id, bbox);
+    const renderKind: LayerRenderKind = payload.renderKind;
+
+    const isPlaceLabels =
+      payload.renderKind === "xyz_tile" ? Boolean(payload.isPlaceLabels) : false;
+    const candidateGroupId = VALID_GROUPS.has(item.groupId) ? item.groupId : undefined;
+    const candidateZSlot = isValidAnchorId(item.zSlot) ? item.zSlot : undefined;
+    const { groupId, zSlot } = enforceSystemSlotConstraints(
+      origin,
+      renderKind,
+      candidateGroupId,
+      candidateZSlot,
+      { isPlaceLabels },
+    );
+
+    const isSystemLocked = origin === "aoi_boundary" || origin === "xyz_basemap";
+    const isAoi = origin === "aoi_boundary" || renderKind === "aoi_outline";
     const hydrationStatus = item.requiresReattach ? "pending_reattach" : "ready";
     const now = Date.now();
 
@@ -458,19 +621,21 @@ export function hydrateWorkspaceFromPersisted(
       title: typeof item.title === "string" && item.title.trim() ? item.title : id,
       ...(typeof item.subtitle === "string" ? { subtitle: item.subtitle } : {}),
       pinned: Boolean(item.pinned),
-      removable: typeof item.removable === "boolean" ? item.removable : true,
-      reorderable: typeof item.reorderable === "boolean" ? item.reorderable : true,
+      removable: typeof item.removable === "boolean" ? item.removable : !isSystemLocked,
+      reorderable: typeof item.reorderable === "boolean" ? item.reorderable : !isSystemLocked,
       swipeEligible:
         typeof item.swipeEligible === "boolean"
           ? item.swipeEligible
           : isDefaultSwipeEligible(origin, renderKind),
       hydrationStatus,
-      ...(isValidBbox(item.bbox) ? { bbox: [...item.bbox] as BboxTuple } : {}),
-      style: normalizeStyle(item.style),
+      ...(bbox ? { bbox } : {}),
+      style: normalizeStyle(item.style, isAoi),
       provenance:
-        item.provenance && typeof item.provenance === "object" ? { ...item.provenance } : {},
+        item.provenance && typeof item.provenance === "object" && !Array.isArray(item.provenance)
+          ? { ...item.provenance }
+          : {},
       payload,
-      ...(item.metadata && typeof item.metadata === "object"
+      ...(item.metadata && typeof item.metadata === "object" && !Array.isArray(item.metadata)
         ? { metadata: { ...item.metadata } }
         : {}),
       createdAt:
@@ -485,20 +650,25 @@ export function hydrateWorkspaceFromPersisted(
   }
 
   const rawOrder = Array.isArray(raw.orderedLayerIds)
-    ? raw.orderedLayerIds.map((id) => stripLegacyPrefix(String(id)))
+    ? raw.orderedLayerIds
+        .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        .map((id) => stripLegacyPrefix(id.trim()))
     : Object.keys(layersById);
   const orderedLayerIds = sortOrderedLayerIdsByStrata(rawOrder, layersById);
 
-  const groupVisible: Record<LayerGroupId, boolean> = {
-    ...createDefaultGroupVisibility(),
-    ...(raw.groupVisible && typeof raw.groupVisible === "object" ? raw.groupVisible : {}),
-  };
-  const groupCollapsed: Record<LayerGroupId, boolean> = {
-    ...createDefaultGroupCollapsed(),
-    ...(raw.groupCollapsed && typeof raw.groupCollapsed === "object" ? raw.groupCollapsed : {}),
-  };
+  const groupVisible = normalizeBooleanGroupMap(
+    raw.groupVisible,
+    createDefaultGroupVisibility(),
+  );
+  const groupCollapsed = normalizeBooleanGroupMap(
+    raw.groupCollapsed,
+    createDefaultGroupCollapsed(),
+  );
 
-  const rawSwipe = raw.swipe && typeof raw.swipe === "object" ? raw.swipe : createDefaultSwipeState();
+  const rawSwipe =
+    raw.swipe && typeof raw.swipe === "object" && !Array.isArray(raw.swipe)
+      ? raw.swipe
+      : createDefaultSwipeState();
   const left =
     typeof rawSwipe.leftLayerId === "string"
       ? stripLegacyPrefix(rawSwipe.leftLayerId)
@@ -507,8 +677,8 @@ export function hydrateWorkspaceFromPersisted(
     typeof rawSwipe.rightLayerId === "string"
       ? stripLegacyPrefix(rawSwipe.rightLayerId)
       : null;
-  const validLeft = left && layersById[left] ? left : null;
-  const validRight = right && layersById[right] ? right : null;
+  const validLeft = left && layersById[left]?.swipeEligible ? left : null;
+  const validRight = right && layersById[right]?.swipeEligible ? right : null;
 
   return {
     workspaceId,
@@ -537,15 +707,21 @@ export function hydrateWorkspaceFromPersisted(
  * Returns `null` if the payload is malformed or not schemaVersion 2.
  */
 export function hydrateStoreFromPersisted(raw: unknown): UnifiedMapLayerStoreSnapshot | null {
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Partial<PersistedUnifiedLayerStateV2>;
-  if (obj.schemaVersion !== 2 || !obj.workspaces || typeof obj.workspaces !== "object") {
+  if (
+    obj.schemaVersion !== 2 ||
+    !obj.workspaces ||
+    typeof obj.workspaces !== "object" ||
+    Array.isArray(obj.workspaces)
+  ) {
     return null;
   }
   const workspaces: Record<string, UnifiedWorkspaceSnapshot> = {};
   for (const [wsId, wsRaw] of Object.entries(obj.workspaces)) {
-    if (!wsId.trim() || !wsRaw || typeof wsRaw !== "object") continue;
-    workspaces[wsId] = hydrateWorkspaceFromPersisted(wsId as MapWorkspaceId, wsRaw);
+    if (!wsRaw || typeof wsRaw !== "object" || Array.isArray(wsRaw)) continue;
+    const normalizedWsId = normalizeUnifiedWorkspaceId(wsId);
+    workspaces[normalizedWsId] = hydrateWorkspaceFromPersisted(normalizedWsId, wsRaw);
   }
   return {
     schemaVersion: 2,
@@ -554,38 +730,116 @@ export function hydrateStoreFromPersisted(raw: unknown): UnifiedMapLayerStoreSna
   };
 }
 
+function stripHeavyFieldsFromLayer(layer: PersistedLayerRecord, stripMetadata: boolean): void {
+  const hasFilePath = Boolean(layer.provenance.filePath);
+
+  switch (layer.payload.renderKind) {
+    case "geojson_vector":
+      if (layer.payload.data) {
+        layer.payload.data = null;
+        if (hasFilePath) layer.requiresReattach = true;
+      }
+      if (layer.payload.aoiGeometry) {
+        layer.payload.aoiGeometry = null;
+      }
+      break;
+    case "aoi_outline":
+      if (layer.payload.geojson) {
+        layer.payload.geojson = null;
+      }
+      break;
+    case "cog_image":
+      if (isDataUrl(layer.payload.imageUrl)) {
+        layer.payload.imageUrl = undefined;
+        if (hasFilePath && !layer.payload.tileUrlTemplate) layer.requiresReattach = true;
+      }
+      break;
+    case "hillshade_mdow":
+      if (isDataUrl(layer.payload.imageUrl)) {
+        layer.payload.imageUrl = undefined;
+        if (hasFilePath && !layer.payload.tileUrlTemplate) layer.requiresReattach = true;
+      }
+      break;
+    case "xyz_tile":
+      if (isDataUrl(layer.payload.previewDataUrl)) {
+        layer.payload.previewDataUrl = undefined;
+      }
+      break;
+    case "deck_overlay":
+      if (stripMetadata && Object.keys(layer.payload.deckProps).length > 0) {
+        layer.payload.deckProps = {};
+        if (hasFilePath || layer.provenance.mintpyWorkspaceDir) layer.requiresReattach = true;
+      }
+      break;
+    case "pmtiles_vector":
+    case "terrain_dem":
+      break;
+  }
+
+  if (stripMetadata && layer.metadata) {
+    delete layer.metadata;
+  }
+}
+
 function truncatePersistedForQuota(
   persisted: PersistedUnifiedLayerStateV2,
   maxBytes: number,
 ): PersistedUnifiedLayerStateV2 {
-  const serialized = JSON.stringify(persisted);
-  if (serialized.length <= maxBytes) return persisted;
+  if (estimateJsonByteLength(persisted) <= maxBytes) return persisted;
 
-  // Step 1: Strip inline GeoJSON data from unpinned layers first.
-  const cloned: PersistedUnifiedLayerStateV2 = JSON.parse(serialized);
+  const cloned: PersistedUnifiedLayerStateV2 = JSON.parse(JSON.stringify(persisted));
+
+  // Tier 1: Strip inline GeoJSON, inline data: URLs, and metadata from unpinned layers first.
   for (const ws of Object.values(cloned.workspaces)) {
     for (const layer of ws.layers) {
-      if (!layer.pinned && layer.payload.renderKind === "geojson_vector" && layer.payload.data) {
-        layer.payload.data = null;
-        if (layer.provenance.filePath) layer.requiresReattach = true;
+      if (!layer.pinned) {
+        stripHeavyFieldsFromLayer(layer, true);
       }
     }
   }
-  if (JSON.stringify(cloned).length <= maxBytes) return cloned;
+  if (estimateJsonByteLength(cloned) <= maxBytes) return cloned;
 
-  // Step 2: Drop oldest unpinned layers across workspaces until under budget.
-  for (const ws of Object.values(cloned.workspaces)) {
-    const pinned = ws.layers.filter((l) => l.pinned || !l.removable);
-    ws.layers = pinned;
-    const kept = new Set(pinned.map((l) => l.id));
-    ws.orderedLayerIds = ws.orderedLayerIds.filter((id) => kept.has(id));
-    if (ws.swipe.leftLayerId && !kept.has(ws.swipe.leftLayerId)) {
+  // Tier 2: Drop unpinned removable layers incrementally, oldest-first (createdAt ascending).
+  const dropCandidates: Array<{ wsKey: string; layerId: string; createdAt: number }> = [];
+  for (const [wsKey, ws] of Object.entries(cloned.workspaces)) {
+    for (const layer of ws.layers) {
+      if (!layer.pinned && layer.removable) {
+        dropCandidates.push({
+          wsKey,
+          layerId: layer.id,
+          createdAt: Number.isFinite(layer.createdAt) ? layer.createdAt : 0,
+        });
+      }
+    }
+  }
+  dropCandidates.sort((a, b) => {
+    if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+    if (a.wsKey !== b.wsKey) return a.wsKey.localeCompare(b.wsKey);
+    return a.layerId.localeCompare(b.layerId);
+  });
+
+  for (const candidate of dropCandidates) {
+    const ws = cloned.workspaces[candidate.wsKey];
+    if (!ws) continue;
+    ws.layers = ws.layers.filter((l) => l.id !== candidate.layerId);
+    ws.orderedLayerIds = ws.orderedLayerIds.filter((id) => id !== candidate.layerId);
+    if (ws.swipe.leftLayerId === candidate.layerId) {
       ws.swipe.leftLayerId = null;
       ws.swipe.active = false;
     }
-    if (ws.swipe.rightLayerId && !kept.has(ws.swipe.rightLayerId)) {
+    if (ws.swipe.rightLayerId === candidate.layerId) {
       ws.swipe.rightLayerId = null;
       ws.swipe.active = false;
+    }
+    if (estimateJsonByteLength(cloned) <= maxBytes) return cloned;
+  }
+
+  // Tier 3 (Emergency quota tier): Strip inline data: URLs, inline GeoJSON, and
+  // non-essential metadata on remaining/pinned layers while preserving IDs,
+  // ordering, style, and provenance paths so QuotaExceededError recovery succeeds.
+  for (const ws of Object.values(cloned.workspaces)) {
+    for (const layer of ws.layers) {
+      stripHeavyFieldsFromLayer(layer, true);
     }
   }
   return cloned;
@@ -626,9 +880,14 @@ export function createDebouncedPersistenceController(options?: {
       storage.setItem(storageKey, JSON.stringify(bounded));
       return true;
     } catch {
-      // QuotaExceededError fallback: retry with pinned/essential layers only.
+      // QuotaExceededError fallback: shrink aggressively into emergency tier.
       try {
-        const aggressive = truncatePersistedForQuota(bounded, Math.floor(maxBytes / 4));
+        const currentBytes = estimateJsonByteLength(bounded);
+        const retryBudget = Math.min(
+          Math.floor(maxBytes / 4),
+          Math.max(256, Math.floor(currentBytes / 2)),
+        );
+        const aggressive = truncatePersistedForQuota(bounded, retryBudget);
         storage.setItem(storageKey, JSON.stringify(aggressive));
         return true;
       } catch {

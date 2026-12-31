@@ -27,10 +27,10 @@ import {
   buildRenderPlanBottomUp,
   computeMovedByDeltaIds,
   computeReorderedIds,
+  enforceSystemSlotConstraints,
   groupLayersForPanel,
   isDefaultSwipeEligible,
   isLayerEffectivelyVisible,
-  resolveDefaultGroupAndAnchor,
   sortOrderedLayerIdsByStrata,
   type RenderPlanEntry,
   type UnifiedLayerGroupSection,
@@ -41,6 +41,8 @@ import {
   createDefaultGroupCollapsed,
   createDefaultGroupVisibility,
   createDefaultSwipeState,
+  getDefaultBrowserStorage,
+  normalizeUnifiedWorkspaceId,
   type DebouncedPersistenceController,
   type StorageAdapter,
 } from "./unifiedPersistence.ts";
@@ -50,6 +52,8 @@ import {
   stripLegacyGeePrefix,
   type LegacyWorkspaceMigrationInput,
 } from "./migration.ts";
+
+export { normalizeUnifiedWorkspaceId };
 
 export type StoreListener = () => void;
 
@@ -72,6 +76,8 @@ export interface CreateUnifiedMapLayerStoreOptions {
   maxStorageBytes?: number;
   autoHydrate?: boolean;
 }
+
+const EMPTY_WORKSPACE_CACHE_MAX_SIZE = 64;
 
 function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -123,20 +129,6 @@ function deepClone<T>(value: T): T {
   }
 }
 
-/**
- * Normalizes workspace IDs with 100% parity to legacy workspace bucketing:
- * preserves arbitrary non-empty namespaces while rejecting empty strings and
- * bare empty-suffix prefixes (`agent:`, `insar:`, `session:`).
- */
-export function normalizeUnifiedWorkspaceId(
-  workspaceId?: MapWorkspaceId | string | null,
-): MapWorkspaceId {
-  const raw = typeof workspaceId === "string" ? workspaceId.trim() : "";
-  if (!raw || raw === "manual") return "manual";
-  if (/^(?:agent|insar|session):$/i.test(raw)) return "manual";
-  return raw as MapWorkspaceId;
-}
-
 export function createEmptyWorkspaceSnapshot(
   workspaceId: MapWorkspaceId,
 ): UnifiedWorkspaceSnapshot {
@@ -154,15 +146,25 @@ export function createEmptyWorkspaceSnapshot(
   };
 }
 
+function freezeWorkspaceSnapshot(ws: UnifiedWorkspaceSnapshot): UnifiedWorkspaceSnapshot {
+  Object.freeze(ws.orderedLayerIds);
+  Object.freeze(ws.layersById);
+  Object.freeze(ws.groupVisible);
+  Object.freeze(ws.groupCollapsed);
+  Object.freeze(ws.swipe);
+  return Object.freeze(ws);
+}
+
 function sanitizeWorkspaceRefs(
   workspace: UnifiedWorkspaceSnapshot,
 ): UnifiedWorkspaceSnapshot {
   const hasLayer = (id: string | null): boolean => Boolean(id && workspace.layersById[id]);
+  const isSwipeEligibleLayer = (id: string | null): boolean =>
+    Boolean(id && workspace.layersById[id]?.swipeEligible);
+
   let swipe = workspace.swipe;
-  const leftExists = hasLayer(swipe.leftLayerId);
-  const rightExists = hasLayer(swipe.rightLayerId);
-  const nextLeft = leftExists ? swipe.leftLayerId : null;
-  const nextRight = rightExists ? swipe.rightLayerId : null;
+  const nextLeft = isSwipeEligibleLayer(swipe.leftLayerId) ? swipe.leftLayerId : null;
+  const nextRight = isSwipeEligibleLayer(swipe.rightLayerId) ? swipe.rightLayerId : null;
   const nextActive = Boolean(swipe.active && nextLeft && nextRight && nextLeft !== nextRight);
 
   if (
@@ -286,6 +288,7 @@ export interface UnifiedMapLayerStore {
     legacyInput: LegacyWorkspaceMigrationInput,
   ): UnifiedWorkspaceSnapshot;
   flushPersistence(): boolean;
+  dispose(): void;
   resetForTest(): void;
 }
 
@@ -296,10 +299,11 @@ export function createUnifiedMapLayerStore(
   const emptyWorkspaceCache = new Map<string, UnifiedWorkspaceSnapshot>();
   let focusSequence = 1;
 
-  const storage = options?.storage;
+  const resolvedStorage =
+    options?.storage !== undefined ? options.storage : getDefaultBrowserStorage();
   const storageKey = options?.storageKey ?? UNIFIED_MAP_LAYERS_STORAGE_KEY;
   const persistence: DebouncedPersistenceController = createDebouncedPersistenceController({
-    storage: storage !== undefined ? storage : undefined,
+    storage: resolvedStorage,
     storageKey,
     debounceMs: options?.debounceMs,
     maxBytes: options?.maxStorageBytes,
@@ -343,6 +347,7 @@ export function createUnifiedMapLayerStore(
       ...sanitized,
       revision: current.revision + 1,
     };
+    emptyWorkspaceCache.delete(key);
     state = {
       schemaVersion: 2,
       version: state.version + 1,
@@ -356,10 +361,15 @@ export function createUnifiedMapLayerStore(
   };
 
   const hydrateFromStorage = (): boolean => {
+    // Cancel any pending debounced save before applying freshly hydrated disk state.
+    persistence.dispose();
     const loaded =
       persistence.load() ??
-      (storage ? migrateLegacyStorage(storage, undefined, storageKey) : null);
+      (resolvedStorage ? migrateLegacyStorage(resolvedStorage, undefined, storageKey) : null);
     if (!loaded) return false;
+    for (const wsKey of Object.keys(loaded.workspaces)) {
+      emptyWorkspaceCache.delete(wsKey);
+    }
     state = {
       schemaVersion: 2,
       version: state.version + 1,
@@ -395,7 +405,13 @@ export function createUnifiedMapLayerStore(
       if (existing) return existing;
       let cachedEmpty = emptyWorkspaceCache.get(key);
       if (!cachedEmpty) {
-        cachedEmpty = createEmptyWorkspaceSnapshot(key);
+        if (emptyWorkspaceCache.size >= EMPTY_WORKSPACE_CACHE_MAX_SIZE) {
+          const oldestKey = emptyWorkspaceCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            emptyWorkspaceCache.delete(oldestKey);
+          }
+        }
+        cachedEmpty = freezeWorkspaceSnapshot(createEmptyWorkspaceSnapshot(key));
         emptyWorkspaceCache.set(key, cachedEmpty);
       }
       return cachedEmpty;
@@ -416,15 +432,20 @@ export function createUnifiedMapLayerStore(
 
       commitWorkspace(key, (current) => {
         const existing = current.layersById[id];
+        // Enforce invariant: layer.renderKind === layer.payload.renderKind
+        const renderKind = input.payload.renderKind;
         const isPlaceLabels =
           input.payload.renderKind === "xyz_tile" ? Boolean(input.payload.isPlaceLabels) : false;
-        const defaults = resolveDefaultGroupAndAnchor(input.origin, input.renderKind, {
-          isPlaceLabels,
-        });
-        const groupId = input.groupId ?? defaults.groupId;
-        const zSlot = input.zSlot ?? defaults.zSlot;
+        const { groupId, zSlot } = enforceSystemSlotConstraints(
+          input.origin,
+          renderKind,
+          input.groupId,
+          input.zSlot,
+          { isPlaceLabels },
+        );
         const isSystemLocked =
           input.origin === "aoi_boundary" || input.origin === "xyz_basemap";
+        const isAoi = input.origin === "aoi_boundary" || renderKind === "aoi_outline";
 
         const baseStyle: LayerStyleSpec = {
           visible: true,
@@ -446,6 +467,9 @@ export function createUnifiedMapLayerStore(
             };
         mergedStyle.opacity = clamp(mergedStyle.opacity, 0, 1);
         mergedStyle.blendMode = mergedStyle.blendMode === "multiply" ? "multiply" : "normal";
+        if (isAoi) {
+          mergedStyle.fillOpacity = 0;
+        }
 
         const bbox = isValidBbox(input.bbox)
           ? ([...input.bbox] as BboxTuple)
@@ -457,7 +481,7 @@ export function createUnifiedMapLayerStore(
           id,
           workspaceId: key,
           origin: input.origin,
-          renderKind: input.renderKind,
+          renderKind,
           groupId,
           zSlot,
           title: input.title.trim() || id,
@@ -475,7 +499,7 @@ export function createUnifiedMapLayerStore(
           swipeEligible:
             input.swipeEligible ??
             existing?.swipeEligible ??
-            isDefaultSwipeEligible(input.origin, input.renderKind),
+            isDefaultSwipeEligible(input.origin, renderKind),
           hydrationStatus: input.hydrationStatus ?? "ready",
           ...(input.errorMessage !== undefined ? { errorMessage: input.errorMessage } : {}),
           ...(bbox ? { bbox } : {}),
@@ -539,6 +563,7 @@ export function createUnifiedMapLayerStore(
         const existing = current.layersById[id];
         if (!existing) return null;
         updated = true;
+        const isAoi = existing.origin === "aoi_boundary" || existing.renderKind === "aoi_outline";
         const nextStyle: LayerStyleSpec = {
           ...existing.style,
           ...patch,
@@ -552,6 +577,7 @@ export function createUnifiedMapLayerStore(
                 ? "multiply"
                 : "normal"
               : existing.style.blendMode,
+          ...(isAoi ? { fillOpacity: 0 } : {}),
         };
         return {
           ...current,
@@ -579,14 +605,53 @@ export function createUnifiedMapLayerStore(
         const existing = current.layersById[id];
         if (!existing) return null;
         updated = true;
+
+        const nextPayload = patch.payload ? deepClone(patch.payload) : existing.payload;
+        const renderKindChanged = nextPayload.renderKind !== existing.renderKind;
+        const isPlaceLabels =
+          nextPayload.renderKind === "xyz_tile" ? Boolean(nextPayload.isPlaceLabels) : false;
+        const prevIsPlaceLabels =
+          existing.payload.renderKind === "xyz_tile" ? Boolean(existing.payload.isPlaceLabels) : false;
+
+        let nextGroupId = existing.groupId;
+        let nextZSlot = existing.zSlot;
+        let nextSwipeEligible =
+          patch.swipeEligible !== undefined ? patch.swipeEligible : existing.swipeEligible;
+
+        if (renderKindChanged || isPlaceLabels !== prevIsPlaceLabels) {
+          const resolved = enforceSystemSlotConstraints(
+            existing.origin,
+            nextPayload.renderKind,
+            undefined,
+            undefined,
+            { isPlaceLabels },
+          );
+          nextGroupId = resolved.groupId;
+          nextZSlot = resolved.zSlot;
+          if (renderKindChanged && patch.swipeEligible === undefined) {
+            nextSwipeEligible = isDefaultSwipeEligible(existing.origin, nextPayload.renderKind);
+          }
+        }
+
+        const isAoi =
+          existing.origin === "aoi_boundary" || nextPayload.renderKind === "aoi_outline";
+        const nextStyle =
+          isAoi && existing.style.fillOpacity !== 0
+            ? { ...existing.style, fillOpacity: 0 }
+            : existing.style;
+
         const nextLayer: UnifiedMapLayer = {
           ...existing,
+          renderKind: nextPayload.renderKind,
+          groupId: nextGroupId,
+          zSlot: nextZSlot,
+          swipeEligible: nextSwipeEligible,
+          style: nextStyle,
           ...(patch.title !== undefined ? { title: patch.title } : {}),
           ...(patch.subtitle !== undefined ? { subtitle: patch.subtitle } : {}),
           ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
           ...(patch.removable !== undefined ? { removable: patch.removable } : {}),
           ...(patch.reorderable !== undefined ? { reorderable: patch.reorderable } : {}),
-          ...(patch.swipeEligible !== undefined ? { swipeEligible: patch.swipeEligible } : {}),
           ...(patch.hydrationStatus !== undefined
             ? { hydrationStatus: patch.hydrationStatus }
             : {}),
@@ -597,16 +662,24 @@ export function createUnifiedMapLayerStore(
           ...(patch.provenance
             ? { provenance: { ...existing.provenance, ...patch.provenance } }
             : {}),
-          ...(patch.payload ? { payload: deepClone(patch.payload) } : {}),
+          payload: nextPayload,
           ...(patch.metadata !== undefined ? { metadata: deepClone(patch.metadata) } : {}),
           updatedAt: Date.now(),
         };
+
+        const nextLayersById = {
+          ...current.layersById,
+          [id]: nextLayer,
+        };
+        const nextOrderedLayerIds =
+          nextZSlot !== existing.zSlot
+            ? sortOrderedLayerIdsByStrata(current.orderedLayerIds, nextLayersById)
+            : current.orderedLayerIds;
+
         return {
           ...current,
-          layersById: {
-            ...current.layersById,
-            [id]: nextLayer,
-          },
+          orderedLayerIds: nextOrderedLayerIds,
+          layersById: nextLayersById,
         };
       });
       return updated;
@@ -1068,6 +1141,7 @@ export function createUnifiedMapLayerStore(
       ) {
         return false;
       }
+      emptyWorkspaceCache.delete(key);
       state = {
         schemaVersion: 2,
         version: state.version + 1,
@@ -1129,6 +1203,8 @@ export function createUnifiedMapLayerStore(
         revision: target.revision + 1,
       });
 
+      emptyWorkspaceCache.delete(fromKey);
+      emptyWorkspaceCache.delete(toKey);
       state = {
         schemaVersion: 2,
         version: state.version + 1,
@@ -1195,11 +1271,12 @@ export function createUnifiedMapLayerStore(
         source.swipe.active &&
         source.swipe.leftLayerId &&
         source.swipe.rightLayerId &&
-        nextLayersById[source.swipe.leftLayerId] &&
-        nextLayersById[source.swipe.rightLayerId]
+        nextLayersById[source.swipe.leftLayerId]?.swipeEligible &&
+        nextLayersById[source.swipe.rightLayerId]?.swipeEligible
           ? { ...source.swipe }
           : target.swipe;
 
+      emptyWorkspaceCache.delete(toKey);
       state = {
         schemaVersion: 2,
         version: state.version + 1,
@@ -1262,6 +1339,10 @@ export function createUnifiedMapLayerStore(
 
     flushPersistence(): boolean {
       return persistence.flush(state);
+    },
+
+    dispose(): void {
+      persistence.dispose();
     },
 
     resetForTest(): void {

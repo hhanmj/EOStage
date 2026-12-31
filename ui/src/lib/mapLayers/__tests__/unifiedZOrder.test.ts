@@ -356,4 +356,78 @@ describe("unifiedZOrder — 9-Anchor Deterministic Stack & Grouping", () => {
       [...GROUP_DISPLAY_ORDER_TOP_DOWN],
     );
   });
+
+  it("P1-2: buildRenderPlanBottomUp only routes swipe right to swipe-clip when both layers are swipeEligible and effectively visible", () => {
+    const rLeft = makeLayer("rLeft", "local_file", "cog_image");
+    const rRight = makeLayer("rRight", "gee_cloud", "xyz_tile");
+    const vecIneligible = makeLayer("vecIneligible", "open_science", "geojson_vector", {
+      swipeEligible: false,
+    });
+
+    // Left layer hidden -> right layer must remain at raster-top, not swipe-clip
+    const wsHiddenLeft: UnifiedWorkspaceSnapshot = {
+      workspaceId: "manual",
+      orderedLayerIds: ["rRight", "rLeft"],
+      layersById: {
+        rLeft: { ...rLeft, style: { ...rLeft.style, visible: false } },
+        rRight,
+      },
+      groupVisible: createDefaultGroupVisibility(),
+      groupCollapsed: createDefaultGroupCollapsed(),
+      swipe: { active: true, leftLayerId: "rLeft", rightLayerId: "rRight", splitRatio: 0.5 },
+      inspectedLayerId: null,
+      probeLayerId: null,
+      viewportCommand: null,
+      revision: 1,
+    };
+    const planHiddenLeft = buildRenderPlanBottomUp(wsHiddenLeft);
+    assert.equal(
+      planHiddenLeft.find((p) => p.layer.id === "rRight")?.beforeAnchorId,
+      UNIFIED_ANCHOR_RASTER_TOP,
+    );
+
+    // Left layer swipeEligible === false -> right layer must remain at raster-top
+    const wsIneligible: UnifiedWorkspaceSnapshot = {
+      workspaceId: "manual",
+      orderedLayerIds: ["vecIneligible", "rRight"],
+      layersById: { vecIneligible, rRight },
+      groupVisible: createDefaultGroupVisibility(),
+      groupCollapsed: createDefaultGroupCollapsed(),
+      swipe: { active: true, leftLayerId: "vecIneligible", rightLayerId: "rRight", splitRatio: 0.5 },
+      inspectedLayerId: null,
+      probeLayerId: null,
+      viewportCommand: null,
+      revision: 1,
+    };
+    const planIneligible = buildRenderPlanBottomUp(wsIneligible);
+    assert.equal(
+      planIneligible.find((p) => p.layer.id === "rRight")?.beforeAnchorId,
+      UNIFIED_ANCHOR_RASTER_TOP,
+    );
+  });
+
+  it("P2-2: groupLayersForPanel respects strata order via sortOrderedLayerIdsByStrata even on unsorted inputs", () => {
+    const vecTop = makeLayer("vecTop", "local_file", "geojson_vector");
+    const deckTop = makeLayer("deckTop", "insar_product", "deck_overlay");
+    // Both belong to vectors_top group, but deckTop has higher zSlot (deck-top > vector-top)
+    const ws: UnifiedWorkspaceSnapshot = {
+      workspaceId: "manual",
+      orderedLayerIds: ["vecTop", "deckTop"],
+      layersById: { vecTop, deckTop },
+      groupVisible: createDefaultGroupVisibility(),
+      groupCollapsed: createDefaultGroupCollapsed(),
+      swipe: createDefaultSwipeState(),
+      inspectedLayerId: null,
+      probeLayerId: null,
+      viewportCommand: null,
+      revision: 1,
+    };
+
+    const grouped = groupLayersForPanel(ws);
+    assert.equal(grouped.length, 1);
+    assert.deepEqual(
+      grouped[0].layers.map((l) => l.id),
+      ["deckTop", "vecTop"],
+    );
+  });
 });

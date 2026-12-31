@@ -110,6 +110,49 @@ export function resolveDefaultGroupAndAnchor(
   return { groupId: "rasters", zSlot: UNIFIED_ANCHOR_RASTER_TOP };
 }
 
+const BASEMAP_ALLOWED_SLOTS: ReadonlySet<MapLayerAnchorId> = new Set([
+  UNIFIED_ANCHOR_BASEMAP,
+  UNIFIED_ANCHOR_PLACE_LABELS,
+  UNIFIED_ANCHOR_RASTER_BOTTOM,
+]);
+
+/**
+ * Enforces system-locked `groupId` and `zSlot` invariants for `aoi_boundary`
+ * (always `aoi` / `eostage-anchor-aoi-top`) and `xyz_basemap` (restricted to
+ * basemap / place-labels / raster-bottom strata) across upsert, update, and hydrate.
+ */
+export function enforceSystemSlotConstraints(
+  origin: LayerOrigin,
+  renderKind: LayerRenderKind,
+  candidateGroupId?: LayerGroupId,
+  candidateZSlot?: MapLayerAnchorId,
+  options?: { isPlaceLabels?: boolean },
+): { groupId: LayerGroupId; zSlot: MapLayerAnchorId } {
+  const defaults = resolveDefaultGroupAndAnchor(origin, renderKind, options);
+
+  if (origin === "aoi_boundary" || renderKind === "aoi_outline") {
+    return { groupId: "aoi", zSlot: UNIFIED_ANCHOR_AOI_TOP };
+  }
+
+  if (origin === "xyz_basemap") {
+    const zSlot =
+      candidateZSlot && BASEMAP_ALLOWED_SLOTS.has(candidateZSlot)
+        ? candidateZSlot
+        : defaults.zSlot;
+    const groupId: LayerGroupId =
+      zSlot === UNIFIED_ANCHOR_RASTER_BOTTOM &&
+      (renderKind === "terrain_dem" || renderKind === "hillshade_mdow")
+        ? "terrain_relief"
+        : "basemap";
+    return { groupId, zSlot };
+  }
+
+  return {
+    groupId: candidateGroupId ?? defaults.groupId,
+    zSlot: candidateZSlot ?? defaults.zSlot,
+  };
+}
+
 /**
  * Determines whether a layer is eligible for side-by-side swipe comparison.
  * Any two raster/imagery layers across any analytical origin (`local_file`,
@@ -281,7 +324,8 @@ export interface RenderPlanEntry {
  * Iterating this array in order and placing each layer immediately before its
  * `beforeAnchorId` yields the exact same MapLibre layer stack regardless of
  * async tile load timing. When swipe compare is active, the right-side layer
- * routes to `eostage-anchor-swipe-clip`.
+ * routes to `eostage-anchor-swipe-clip` only if both layers exist, are
+ * `swipeEligible`, and are effectively visible.
  */
 export function buildRenderPlanBottomUp(
   workspace: UnifiedWorkspaceSnapshot,
@@ -290,12 +334,22 @@ export function buildRenderPlanBottomUp(
     workspace.orderedLayerIds,
     workspace.layersById,
   );
+  const leftSwipeLayer = workspace.swipe.leftLayerId
+    ? workspace.layersById[workspace.swipe.leftLayerId]
+    : undefined;
+  const rightSwipeLayer = workspace.swipe.rightLayerId
+    ? workspace.layersById[workspace.swipe.rightLayerId]
+    : undefined;
   const activeSwipeRightId =
     workspace.swipe.active &&
-    workspace.swipe.leftLayerId &&
-    workspace.swipe.rightLayerId &&
-    workspace.swipe.leftLayerId !== workspace.swipe.rightLayerId
-      ? workspace.swipe.rightLayerId
+    leftSwipeLayer &&
+    rightSwipeLayer &&
+    leftSwipeLayer.id !== rightSwipeLayer.id &&
+    leftSwipeLayer.swipeEligible &&
+    rightSwipeLayer.swipeEligible &&
+    isLayerEffectivelyVisible(workspace, leftSwipeLayer) &&
+    isLayerEffectivelyVisible(workspace, rightSwipeLayer)
+      ? rightSwipeLayer.id
       : null;
 
   // Reverse top-down -> bottom-up so lower anchors & lower intra-slot layers come first.
@@ -354,7 +408,11 @@ export function groupLayersForPanel(
     buckets.set(groupId, []);
   }
 
-  for (const id of workspace.orderedLayerIds) {
+  const sortedTopDown = sortOrderedLayerIdsByStrata(
+    workspace.orderedLayerIds,
+    workspace.layersById,
+  );
+  for (const id of sortedTopDown) {
     const layer = workspace.layersById[id];
     if (!layer) continue;
     const list = buckets.get(layer.groupId);
