@@ -989,11 +989,11 @@ export function WaybackPanel({
                           >
                             {t("mapWorkbench.wayback.hasChangeBadge")}
                           </span>
-                        ) : (
+                        ) : item.capture_date ? (
                           <span className="shrink-0 text-xs font-sans text-sp-text-disabled">
                             {t("mapWorkbench.wayback.pointDatesUnchanged")}
                           </span>
-                        )}
+                        ) : null}
                       </span>
                       <span className="truncate font-sans" title={sensorLabel || undefined}>
                         {sensorLabel || "—"}

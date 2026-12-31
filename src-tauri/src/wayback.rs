@@ -962,7 +962,9 @@ fn query_metadata_layer_once_with_options(
                             if err_code >= 500 {
                                 return MetadataQueryOutcome::DeadService5xx(err_obj.to_string());
                             }
-                            return MetadataQueryOutcome::Features(Vec::new());
+                            return MetadataQueryOutcome::TransientError(format!(
+                                "ARCGIS_ERROR_{err_code}: {err_obj}"
+                            ));
                         }
                         let features = body["features"].as_array().cloned().unwrap_or_default();
                         return MetadataQueryOutcome::Features(features);
@@ -1989,99 +1991,99 @@ fn inspect_point_dates_bounded_with_versions_at_deadline(
                 };
                 let mut aborted = false;
                 let mut saw_upstream_error = false;
-                if let Ok(valid_url) = validate_metadata_layer_url(meta_url) {
-                    let mut matched_features: Vec<Value> = Vec::new();
-                    for &layer_id in layers.iter() {
-                        if cancel_ref.load(Ordering::Acquire) {
-                            aborted = true;
+                let Ok(valid_url) = validate_metadata_layer_url(meta_url) else {
+                    failed_ref.fetch_add(1, Ordering::AcqRel);
+                    continue;
+                };
+                let mut matched_features: Vec<Value> = Vec::new();
+                for &layer_id in layers.iter() {
+                    if cancel_ref.load(Ordering::Acquire) {
+                        aborted = true;
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        timed_out_ref.store(true, Ordering::Release);
+                        aborted = true;
+                        break;
+                    }
+                    match query_metadata_layer_once_with_options(
+                        &dir,
+                        &valid_url,
+                        layer_id,
+                        point_bbox,
+                        false,
+                        per_request_timeout_secs,
+                        1,
+                        Some(deadline),
+                        Some(&cancel_ref),
+                    ) {
+                        MetadataQueryOutcome::Features(feats) if !feats.is_empty() => {
+                            saw_upstream_error = false;
+                            matched_features = feats;
                             break;
                         }
-                        if Instant::now() >= deadline {
+                        MetadataQueryOutcome::DeadService5xx(_) => {
+                            saw_upstream_error = true;
+                            break;
+                        }
+                        MetadataQueryOutcome::TransientError(ref err)
+                            if err == "WAYBACK_TIMEOUT" =>
+                        {
                             timed_out_ref.store(true, Ordering::Release);
                             aborted = true;
                             break;
                         }
-                        match query_metadata_layer_once_with_options(
-                            &dir,
-                            &valid_url,
-                            layer_id,
-                            point_bbox,
-                            false,
-                            per_request_timeout_secs,
-                            1,
-                            Some(deadline),
-                            Some(&cancel_ref),
-                        ) {
-                            MetadataQueryOutcome::Features(feats) if !feats.is_empty() => {
-                                saw_upstream_error = false;
-                                matched_features = feats;
-                                break;
-                            }
-                            MetadataQueryOutcome::DeadService5xx(_) => {
-                                saw_upstream_error = true;
-                                break;
-                            }
-                            MetadataQueryOutcome::TransientError(ref err)
-                                if err == "WAYBACK_TIMEOUT" =>
-                            {
-                                timed_out_ref.store(true, Ordering::Release);
-                                aborted = true;
-                                break;
-                            }
-                            MetadataQueryOutcome::TransientError(ref err)
-                                if err == "WAYBACK_CANCELLED" =>
-                            {
-                                aborted = true;
-                                break;
-                            }
-                            MetadataQueryOutcome::TransientError(_)
-                                if Instant::now() >= deadline =>
-                            {
-                                timed_out_ref.store(true, Ordering::Release);
-                                aborted = true;
-                                break;
-                            }
-                            MetadataQueryOutcome::TransientError(_) => {
-                                saw_upstream_error = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if aborted {
-                        break;
-                    }
-                    if matched_features.is_empty() && saw_upstream_error {
-                        failed_ref.fetch_add(1, Ordering::AcqRel);
-                        continue;
-                    }
-                    if let Some(feat) = matched_features.first() {
-                        let attrs = &feat["attributes"];
-                        let d1 = format_src_date_ms(&attrs["SRC_DATE"]);
-                        let d2 = format_src_date_ms(&attrs["SRC_DATE2"]);
-                        if !d1.is_empty() {
-                            info.capture_date = Some(d1.clone());
-                            if !d2.is_empty() && d2 != d1 {
-                                info.capture_date_end = Some(d2);
-                            }
-                        } else if !d2.is_empty() {
-                            info.capture_date = Some(d2);
-                        }
-                        let desc = attrs["NICE_DESC"].as_str().unwrap_or("").trim();
-                        if !desc.is_empty() {
-                            info.source_desc = Some(desc.to_owned());
-                        }
-                        if let Some(res) = attrs["SRC_RES"]
-                            .as_f64()
-                            .filter(|v| v.is_finite() && *v > 0.0)
+                        MetadataQueryOutcome::TransientError(ref err)
+                            if err == "WAYBACK_CANCELLED" =>
                         {
-                            info.resolution_m = Some(res);
+                            aborted = true;
+                            break;
                         }
-                        if let Some(acc) = attrs["SRC_ACC"]
-                            .as_f64()
-                            .filter(|v| v.is_finite() && *v >= 0.0)
-                        {
-                            info.accuracy_m = Some(acc);
+                        MetadataQueryOutcome::TransientError(_) if Instant::now() >= deadline => {
+                            timed_out_ref.store(true, Ordering::Release);
+                            aborted = true;
+                            break;
                         }
+                        MetadataQueryOutcome::TransientError(_) => {
+                            saw_upstream_error = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if aborted {
+                    break;
+                }
+                if matched_features.is_empty() && saw_upstream_error {
+                    failed_ref.fetch_add(1, Ordering::AcqRel);
+                    continue;
+                }
+                if let Some(feat) = matched_features.first() {
+                    let attrs = &feat["attributes"];
+                    let d1 = format_src_date_ms(&attrs["SRC_DATE"]);
+                    let d2 = format_src_date_ms(&attrs["SRC_DATE2"]);
+                    if !d1.is_empty() {
+                        info.capture_date = Some(d1.clone());
+                        if !d2.is_empty() && d2 != d1 {
+                            info.capture_date_end = Some(d2);
+                        }
+                    } else if !d2.is_empty() {
+                        info.capture_date = Some(d2);
+                    }
+                    let desc = attrs["NICE_DESC"].as_str().unwrap_or("").trim();
+                    if !desc.is_empty() {
+                        info.source_desc = Some(desc.to_owned());
+                    }
+                    if let Some(res) = attrs["SRC_RES"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    {
+                        info.resolution_m = Some(res);
+                    }
+                    if let Some(acc) = attrs["SRC_ACC"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                    {
+                        info.accuracy_m = Some(acc);
                     }
                 }
                 if let Ok(mut guard) = results.lock() {
@@ -2904,6 +2906,120 @@ mod tests {
         assert!(
             !cancel_point_dates_inspect(&req_id),
             "dropping matching guard must remove token"
+        );
+    }
+
+    #[test]
+    fn point_inspect_treats_2xx_json_error_and_invalid_metadata_url_as_failures() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().expect("local addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        handles.push(std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let _ = stream.read(&mut buf);
+                            let body = r#"{"error":{"code":403,"message":"Forbidden"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("eostage_wb_json403_{}", now_epoch_secs()));
+        fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let err_url = Url::parse(&format!("http://{addr}/err403/MapServer")).expect("url");
+        let outcome = query_metadata_layer_once_with_options(
+            &tmp_dir,
+            &err_url,
+            3,
+            [114.0, 30.0, 114.01, 30.01],
+            false,
+            2,
+            1,
+            None,
+            None,
+        );
+        assert!(
+            matches!(outcome, MetadataQueryOutcome::TransientError(ref m) if m.contains("ARCGIS_ERROR_403")),
+            "HTTP 200 JSON error code 403 must return TransientError instead of empty Features"
+        );
+
+        let versions = vec![
+            WaybackVersion {
+                release_num: "101".to_owned(),
+                release_date: "2026-01-01".to_owned(),
+                label: "WB 101".to_owned(),
+                item_url: String::new(),
+                metadata_layer_url: format!("http://{addr}/err403/MapServer"),
+                layer_identifier: "WB_101".to_owned(),
+                tile_url_template: String::new(),
+            },
+            WaybackVersion {
+                release_num: "102".to_owned(),
+                release_date: "2026-02-01".to_owned(),
+                label: "WB 102".to_owned(),
+                item_url: String::new(),
+                metadata_layer_url: String::new(),
+                layer_identifier: "WB_102".to_owned(),
+                tile_url_template: String::new(),
+            },
+            WaybackVersion {
+                release_num: "103".to_owned(),
+                release_date: "2026-03-01".to_owned(),
+                label: "WB 103".to_owned(),
+                item_url: String::new(),
+                metadata_layer_url: "https://untrusted.example.com/MapServer".to_owned(),
+                layer_identifier: "WB_103".to_owned(),
+                tile_url_template: String::new(),
+            },
+        ];
+
+        let res = inspect_point_dates_bounded_with_versions(
+            &tmp_dir,
+            114.3,
+            30.5,
+            16,
+            &[101, 102, 103],
+            &versions,
+            Duration::from_secs(5),
+            2,
+            None,
+        )
+        .expect("bounded inspect");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(res.total_count, 3);
+        assert_eq!(
+            res.failed_count, 3,
+            "2xx JSON error, empty URL, and invalid host URL must all count as failed probes"
+        );
+        assert!(res.partial, "failed probes must mark partial=true");
+        assert!(
+            res.items.is_empty(),
+            "failed probes must not emit empty succeeded rows"
         );
     }
 }
