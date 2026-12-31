@@ -631,6 +631,9 @@ export function InsarInversionTab({
     null,
   );
   const [appliedPixelSig, setAppliedPixelSig] = useState<{
+    workspaceDir: string;
+    condaEnvPath: string | null;
+    targetKey: string;
     fitModel: InsarTsFitModel;
     stepDate: string | null;
     compareRefKey: string | null;
@@ -1452,6 +1455,9 @@ export function InsarInversionTab({
                 ? "linear"
                 : requestedModel;
         setAppliedPixelSig({
+          workspaceDir: wsPath.trim(),
+          condaEnvPath: effectiveCondaPrefix ?? null,
+          targetKey: `row:${px.row ?? row},col:${px.col ?? col}`,
           fitModel: appliedModel,
           stepDate: appliedModel === "linear_step" ? requestedStep : null,
           compareRefKey: px.compare_reference_applied === true ? compareRefKey : null,
@@ -1501,6 +1507,12 @@ export function InsarInversionTab({
                 ? "linear"
                 : fitModel;
         setAppliedPixelSig({
+          workspaceDir: wsPath.trim(),
+          condaEnvPath: effectiveCondaPrefix ?? null,
+          targetKey:
+            px.row != null && px.col != null
+              ? `row:${px.row},col:${px.col}`
+              : `lat:${lat.toFixed(6)},lon:${lon.toFixed(6)}`,
           fitModel: appliedModel,
           stepDate: appliedModel === "linear_step" ? requestedStep : null,
           compareRefKey: px.compare_reference_applied === true ? compareRefKey : null,
@@ -2764,11 +2776,26 @@ export function InsarInversionTab({
         (fitModel === "linear_step" || effectiveStep05PixelData?.fit_model === "linear_step")
       ) {
         const cleanStep = normalizeYyyyMmDd(drawerStepDate);
+        const currentRefKey =
+          drawerReferencePixel &&
+          isFiniteNumber(drawerReferencePixel.lat) &&
+          isFiniteNumber(drawerReferencePixel.lon)
+            ? `${drawerReferencePixel.lat.toFixed(6)},${drawerReferencePixel.lon.toFixed(6)}`
+            : null;
+        const sigMatchesCurrent =
+          !queryingPixel &&
+          appliedPixelSig !== null &&
+          appliedPixelSig.workspaceDir === targetWsDir.trim() &&
+          appliedPixelSig.condaEnvPath === (effectiveCondaPrefix ?? null) &&
+          appliedPixelSig.fitModel === "linear_step" &&
+          appliedPixelSig.stepDate === cleanStep &&
+          appliedPixelSig.compareRefKey ===
+            (effectiveStep05PixelData?.compare_reference_applied === true ? currentRefKey : null);
         const hasValidStepExport =
+          sigMatchesCurrent &&
           effectiveStep05PixelData?.status === "ok" &&
           effectiveStep05PixelData.fit_model === "linear_step" &&
           cleanStep !== null &&
-          appliedPixelSig?.stepDate === cleanStep &&
           Array.isArray(effectiveStep05PixelData.dates) &&
           Array.isArray(effectiveStep05PixelData.corrected_mm) &&
           Array.isArray(effectiveStep05PixelData.fitted_mm) &&
@@ -3008,10 +3035,27 @@ export function InsarInversionTab({
     () => activePresetRedlines.some((w) => w.severity === "error"),
     [activePresetRedlines],
   );
+  const currentCompareRefKey = useMemo(
+    () =>
+      drawerReferencePixel &&
+      isFiniteNumber(drawerReferencePixel.lat) &&
+      isFiniteNumber(drawerReferencePixel.lon)
+        ? `${drawerReferencePixel.lat.toFixed(6)},${drawerReferencePixel.lon.toFixed(6)}`
+        : null,
+    [drawerReferencePixel],
+  );
+
   const effectiveStep05PixelData = useMemo<MintpyPixelData | null>(() => {
     if (!pixelData) return null;
+    const compareRefSigMatches =
+      !queryingPixel &&
+      pixelData.compare_reference_applied === true &&
+      appliedPixelSig !== null &&
+      appliedPixelSig.workspaceDir === (activePipelineWs || workspaceDir).trim() &&
+      appliedPixelSig.condaEnvPath === (effectiveCondaPrefix ?? null) &&
+      appliedPixelSig.compareRefKey === currentCompareRefKey;
     if (
-      pixelData.compare_reference_applied === true ||
+      compareRefSigMatches ||
       !drawerReferencePixel ||
       !pixelData.dates?.length ||
       !pixelData.corrected_mm?.length
@@ -3024,9 +3068,13 @@ export function InsarInversionTab({
       drawerReferencePixel,
     );
     if (reRef.dates.length === 0) return pixelData;
-    const residuals = reRef.valuesMm.map((v, i) => v - (reRef.trendMm[i] ?? v));
+    const explicitEmptyFit =
+      Array.isArray(pixelData.fitted_mm) && pixelData.fitted_mm.length === 0;
+    const residuals = explicitEmptyFit
+      ? []
+      : reRef.valuesMm.map((v, i) => v - (reRef.trendMm[i] ?? v));
     const rms =
-      residuals.length >= 2
+      !explicitEmptyFit && residuals.length >= 2
         ? Math.sqrt(residuals.reduce((acc, r) => acc + r * r, 0) / residuals.length)
         : null;
     return {
@@ -3037,14 +3085,14 @@ export function InsarInversionTab({
       fit_rms_mm: rms !== null && Number.isFinite(rms) ? rms : null,
       dates: reRef.dates,
       corrected_mm: reRef.valuesMm,
-      fitted_mm: reRef.trendMm,
+      fitted_mm: explicitEmptyFit ? [] : reRef.trendMm,
       residual_mm: residuals,
-      velocity_mm_yr: reRef.velocityMmYr,
-      fitted_velocity_mm_yr: reRef.velocityMmYr,
+      velocity_mm_yr: explicitEmptyFit ? null : reRef.velocityMmYr,
+      fitted_velocity_mm_yr: explicitEmptyFit ? null : reRef.velocityMmYr,
       reference_lat: drawerReferencePixel.lat ?? pixelData.reference_lat,
       reference_lon: drawerReferencePixel.lon ?? pixelData.reference_lon,
     };
-  }, [pixelData, drawerReferencePixel]);
+  }, [activePipelineWs, appliedPixelSig, currentCompareRefKey, drawerReferencePixel, effectiveCondaPrefix, pixelData, queryingPixel, workspaceDir]);
 
   const linkedWorkspacePath = (activePipelineWs || workspaceDir).trim();
   const hasLinkedMintpyWorkspace = Boolean(linkedWorkspacePath);

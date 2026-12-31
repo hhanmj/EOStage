@@ -51,8 +51,6 @@ struct ProjectIndexEntryAuthView {
 #[derive(Debug, Default, Deserialize)]
 struct ProjectManifestAuthView {
     #[serde(default)]
-    root_dir: String,
-    #[serde(default)]
     linked_mintpy_workspace_dir: Option<String>,
     #[serde(default)]
     runs: Vec<ProjectRunAuthView>,
@@ -219,32 +217,32 @@ fn collect_project_authorized_workspaces(data_dir: &Path) -> Vec<PathBuf> {
             continue;
         }
         let root_path = PathBuf::from(root_trimmed);
-        if canonicalize_authorized_entry(&root_path).is_none() {
+        let Some(indexed_root_canon) = canonicalize_authorized_entry(&root_path) else {
             continue;
-        }
-        out.push(root_path.clone());
-        let manifest_path = root_path.join(INSAR_PROJECT_MANIFEST_FILENAME);
+        };
+        out.push(indexed_root_canon.clone());
+        let manifest_path = indexed_root_canon.join(INSAR_PROJECT_MANIFEST_FILENAME);
         let Some(manifest) = read_non_symlink_json_file::<ProjectManifestAuthView>(&manifest_path)
         else {
             continue;
         };
-        let manifest_root = manifest.root_dir.trim();
-        if !manifest_root.is_empty() {
-            out.push(PathBuf::from(manifest_root));
-        }
-        if let Some(linked) = manifest.linked_mintpy_workspace_dir {
-            let trimmed = linked.trim();
-            if !trimmed.is_empty() {
-                out.push(PathBuf::from(trimmed));
+        // Never trust sidecar `root_dir` or paths escaping the indexed canonical project root.
+        let mut push_if_descendant = |raw: Option<String>| {
+            let Some(val) = raw else { return };
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return;
             }
-        }
-        for run in manifest.runs {
-            if let Some(ws) = run.workspace_dir {
-                let trimmed = ws.trim();
-                if !trimmed.is_empty() {
-                    out.push(PathBuf::from(trimmed));
+            let cand_path = PathBuf::from(trimmed);
+            if let Some(cand_canon) = canonicalize_authorized_entry(&cand_path) {
+                if cand_canon != indexed_root_canon && cand_canon.starts_with(&indexed_root_canon) {
+                    out.push(cand_canon);
                 }
             }
+        };
+        push_if_descendant(manifest.linked_mintpy_workspace_dir);
+        for run in manifest.runs {
+            push_if_descendant(run.workspace_dir);
         }
     }
     out
@@ -592,16 +590,20 @@ mod tests {
     }
 
     #[test]
-    fn collect_project_authorized_workspaces_reads_root_linked_and_run_dirs() {
+    fn collect_project_authorized_workspaces_enforces_descendants_of_indexed_root() {
         let data_dir = make_temp_dir("project_auth");
         let proj_root = data_dir.join("proj_a");
-        let linked_ws = data_dir.join("linked_ws");
+        let linked_inside = proj_root.join("linked_ws");
         let run_ws = proj_root.join("04_Inversion_Runs").join("run_1");
-        let rogue_ws = data_dir.join("rogue_ws");
+        let forged_root = data_dir.join("forged_root");
+        let forged_linked = data_dir.join("forged_linked_outside");
+        let forged_run = data_dir.join("forged_run_outside");
         fs::create_dir_all(&proj_root).expect("create proj_root");
-        fs::create_dir_all(&linked_ws).expect("create linked_ws");
+        fs::create_dir_all(&linked_inside).expect("create linked_inside");
         fs::create_dir_all(&run_ws).expect("create run_ws");
-        fs::create_dir_all(&rogue_ws).expect("create rogue_ws");
+        fs::create_dir_all(&forged_root).expect("create forged_root");
+        fs::create_dir_all(&forged_linked).expect("create forged_linked");
+        fs::create_dir_all(&forged_run).expect("create forged_run");
 
         let index = serde_json::json!({
             "schema_version": 1,
@@ -624,10 +626,11 @@ mod tests {
             "schema_version": 1,
             "project_id": "proj-1",
             "name": "Proj A",
-            "root_dir": proj_root,
-            "linked_mintpy_workspace_dir": linked_ws,
+            "root_dir": forged_root,
+            "linked_mintpy_workspace_dir": linked_inside,
             "runs": [
                 { "workspace_dir": run_ws },
+                { "workspace_dir": forged_run },
                 { "workspace_dir": null }
             ]
         });
@@ -645,7 +648,7 @@ mod tests {
         )
         .is_ok());
         assert!(authorize_workspace_root_from_sources(
-            linked_ws.to_str().expect("utf8"),
+            linked_inside.to_str().expect("utf8"),
             &[],
             &collected,
         )
@@ -656,13 +659,41 @@ mod tests {
             &collected,
         )
         .is_ok());
+        // Sidecar paths outside indexed_root must all be rejected.
+        for outside in [&forged_root, &forged_linked, &forged_run] {
+            assert_eq!(
+                authorize_workspace_root_from_sources(
+                    outside.to_str().expect("utf8"),
+                    &[],
+                    &collected,
+                )
+                .expect_err("forged outside path must fail")
+                .code,
+                "INV-BOUNDS-007"
+            );
+        }
+
+        // Also test forged linked_mintpy_workspace_dir pointing outside indexed_root.
+        let manifest_outside_linked = serde_json::json!({
+            "schema_version": 1,
+            "project_id": "proj-1",
+            "name": "Proj A",
+            "linked_mintpy_workspace_dir": forged_linked,
+            "runs": []
+        });
+        fs::write(
+            proj_root.join(INSAR_PROJECT_MANIFEST_FILENAME),
+            serde_json::to_string(&manifest_outside_linked).expect("serialize forged manifest"),
+        )
+        .expect("write forged manifest");
+        let collected2 = collect_project_authorized_workspaces(&data_dir);
         assert_eq!(
             authorize_workspace_root_from_sources(
-                rogue_ws.to_str().expect("utf8"),
+                forged_linked.to_str().expect("utf8"),
                 &[],
-                &collected,
+                &collected2,
             )
-            .expect_err("rogue dir must fail")
+            .expect_err("forged linked outside path must fail")
             .code,
             "INV-BOUNDS-007"
         );

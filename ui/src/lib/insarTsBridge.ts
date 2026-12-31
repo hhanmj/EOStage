@@ -330,7 +330,7 @@ export function resolveMintpyRelDir(
     return null;
   }
   const parts = rel.split("/").filter((seg) => seg.length > 0 && seg !== ".");
-  if (parts.length === 0) return "mintpy";
+  if (parts.length === 0) return ".";
   if (parts.some((seg) => seg === "..")) {
     return null;
   }
@@ -351,7 +351,7 @@ export function resolveAuthorizedTsTarget(
   const cleanPipeline = pipelineWs.trim().replace(/\\/g, "/").replace(/\/+$/, "");
   if (!cleanPipeline) return null;
 
-  // Resolve relative mintpyDir (e.g. "mintpy") against pipelineWs FIRST, then relativize to registered root.
+  // Resolve relative mintpyDir (including "." or "mintpy") against pipelineWs FIRST, then relativize to registered root.
   const rawMintpy = (mintpyDir ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
   let effectiveMintpy: string;
   if (!rawMintpy) {
@@ -359,8 +359,9 @@ export function resolveAuthorizedTsTarget(
   } else if (rawMintpy.startsWith("/") || /^[A-Za-z]:\//.test(rawMintpy)) {
     effectiveMintpy = rawMintpy;
   } else {
-    if (rawMintpy.split("/").some((seg) => seg === "..")) return null;
-    effectiveMintpy = `${cleanPipeline}/${rawMintpy}`;
+    const rawParts = rawMintpy.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+    if (rawParts.some((seg) => seg === "..")) return null;
+    effectiveMintpy = rawParts.length === 0 ? cleanPipeline : `${cleanPipeline}/${rawParts.join("/")}`;
   }
 
   if (registeredWorkspaceRoots && registeredWorkspaceRoots.length > 0) {

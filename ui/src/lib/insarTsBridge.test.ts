@@ -94,6 +94,29 @@ test("resolveMintpyRelDir and resolveAuthorizedTsTarget fail closed without subs
       mintpy_rel_dir: "r/mintpy",
     },
   );
+  assert.deepEqual(
+    resolveAuthorizedTsTarget(
+      "/project/r",
+      ".",
+      ["/project"],
+    ),
+    {
+      workspace_dir: "/project",
+      mintpy_rel_dir: "r",
+    },
+  );
+  assert.deepEqual(
+    resolveAuthorizedTsTarget(
+      "/project/r",
+      ".",
+      [],
+    ),
+    {
+      workspace_dir: "/project/r",
+      mintpy_rel_dir: ".",
+    },
+  );
+  assert.equal(resolveMintpyRelDir("/project/r", "."), ".");
   assert.equal(
     resolveAuthorizedTsTarget(
       "/project/r",

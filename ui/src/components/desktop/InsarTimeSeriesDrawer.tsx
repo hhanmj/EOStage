@@ -356,17 +356,21 @@ export function InsarTimeSeriesDrawer({
   const modelMatchesResponse =
     (!pixelData?.fit_model || pixelData.fit_model === fitModel) && !stepDateMismatch;
 
+  const explicitEmptyBackendFit =
+    Array.isArray(pixelData?.fitted_mm) && pixelData.fitted_mm.length === 0;
+
   const fittedSeries = useMemo(() => {
     if (!series) return [];
-    if (series.reReferenced) return series.trendMm;
     if (awaitingValidStepDate || !modelMatchesResponse) return [];
+    if (explicitEmptyBackendFit) return [];
+    if (series.reReferenced) return series.trendMm;
     if (Array.isArray(pixelData?.fitted_mm)) {
       // Honor explicit empty or mismatched backend fitted_mm instead of fabricating a local OLS trend.
       if (pixelData.fitted_mm.length !== series.valuesMm.length) return [];
       return pixelData.fitted_mm;
     }
     return series.trendMm;
-  }, [awaitingValidStepDate, modelMatchesResponse, pixelData?.fitted_mm, series]);
+  }, [awaitingValidStepDate, explicitEmptyBackendFit, modelMatchesResponse, pixelData?.fitted_mm, series]);
 
   const hasFittedCurve =
     fittedSeries.length > 0 &&

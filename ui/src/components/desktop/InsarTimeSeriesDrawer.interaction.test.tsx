@@ -1235,3 +1235,38 @@ test("InsarTimeSeriesDrawer invalidates stale step curve when stepDate diverges 
   assert.ok(view.queryByTestId("insar-ts-drawer-trend") === null);
   assert.match(view.getByTestId("insar-ts-drawer-rms").textContent ?? "", /^--$/);
 });
+
+test("InsarTimeSeriesDrawer preserves explicit empty fitted_mm even during client-side re-referencing", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <InsarTimeSeriesDrawer
+        pixelData={{
+          status: "ok",
+          row: 1,
+          col: 2,
+          lat: 39.9,
+          lon: 116.4,
+          compare_reference_applied: false,
+          dates: ["20240101", "20240701", "20250101"],
+          corrected_mm: [0, -10, -20],
+          fitted_mm: [],
+          fit_rms_mm: null,
+        }}
+        referencePixel={{
+          row: 5,
+          col: 5,
+          lat: 39.95,
+          lon: 116.45,
+          dates: ["20240101", "20240701", "20250101"],
+          correctedMm: [0, -2, -4],
+        }}
+        onSetReferencePixel={() => {}}
+        onResetReferencePixel={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  assert.ok(view.queryByTestId("insar-ts-drawer-trend") === null);
+  assert.match(view.getByTestId("insar-ts-drawer-rms").textContent ?? "", /^--$/);
+});
