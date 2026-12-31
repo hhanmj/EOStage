@@ -1207,7 +1207,7 @@ pub fn generate_nisar_mintpy_cfg(opts: &NisarMintpyCfgOptions<'_>) -> String {
     {
         if iono.eq_ignore_ascii_case("split_spectrum") {
             lines.push(
-                "# Note: mintpy.ionosphericDelay.method = split_spectrum requires ISCE2 ionStack.h5; NISAR GUNW stacks pre-apply native ionospherePhaseScreen during adaptation."
+                "# Note: split_spectrum ionospheric correction requires ISCE2 ionStack.h5; NISAR GUNW stacks pre-apply native ionospherePhaseScreen during adaptation."
                     .to_owned(),
             );
         }

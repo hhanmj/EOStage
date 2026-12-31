@@ -3485,7 +3485,7 @@ pub fn generate_hyp3_mintpy_cfg(
     {
         if iono.eq_ignore_ascii_case("split_spectrum") {
             lines.push(
-                "# Note: mintpy.ionosphericDelay.method = split_spectrum requires ISCE2 topsStack ionStack.h5 and is unavailable for processor = hyp3; set to no."
+                "# Note: split_spectrum ionospheric correction requires ISCE2 topsStack ionStack.h5 and is unavailable for processor = hyp3; set to no."
                     .to_owned(),
             );
             lines.push("mintpy.ionosphericDelay.method = no".to_owned());
