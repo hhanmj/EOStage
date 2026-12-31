@@ -207,6 +207,7 @@ pub(crate) fn repair_missing_xyz_tiles_task_with_registry(
 
     let mut spec: XyzTileTaskSpec = serde_json::from_value(spec_val.clone())
         .map_err(|e| format!("XYZ_REPAIR_INVALID_SPEC: {e}"))?;
+    preserve_persisted_tile_cache_dir(&mut spec, &item.payload);
     spec.resume = true;
     spec.repair_missing_only = true;
     if let Some(allow_missing) = allow_missing_fallback {
@@ -799,7 +800,16 @@ pub(crate) fn install_xyz_tile_hooks_for_service_and_registry(
             let Ok(mut spec) = serde_json::from_value::<XyzTileTaskSpec>(spec_val.clone()) else {
                 return;
             };
+            preserve_persisted_tile_cache_dir(&mut spec, &item.payload);
             spec.resume = true;
+            #[cfg(test)]
+            {
+                if spec.custom_url_template.as_deref().is_some_and(|u| {
+                    u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost")
+                }) {
+                    spec.allow_loopback_for_test = true;
+                }
+            }
             let Ok(resolved) = spec.validate_and_resolve() else {
                 return;
             };
@@ -841,6 +851,27 @@ pub(crate) fn install_xyz_tile_hooks_for_service_and_registry(
             );
         }),
     );
+}
+
+/// Preserve a task's previously persisted `payload["tile_cache_dir"]` when
+/// resuming or repairing a legacy task whose `xyz_tile_spec.tile_cache_dir` is
+/// absent or blank. The path is still validated by `validate_and_resolve()`.
+fn preserve_persisted_tile_cache_dir(spec: &mut XyzTileTaskSpec, payload: &Map<String, Value>) {
+    let has_explicit = spec
+        .tile_cache_dir
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_explicit {
+        if let Some(persisted) = payload
+            .get("tile_cache_dir")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            spec.tile_cache_dir = Some(persisted.to_owned());
+        }
+    }
 }
 
 fn extract_offline_cleanup_target(

@@ -4896,3 +4896,401 @@ fn gdal_publish_rechecks_control_for_pause_and_cancel_before_promotion() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tile_cache_dir_isolated_by_output_name_and_guarded_by_exclusive_lock() {
+    use crate::xyz_tile_task::tile_cache::{cleanup_tile_cache_dir, TileCacheDb, TILE_LAYER_BASE};
+    use crate::xyz_tile_task::writers::cleanup_offline_xyz_sidecars;
+
+    let dir = unique_temp_dir("cache_dir_isolation");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let make_spec = |output_name: &str, resume: bool| XyzTileTaskSpec {
+        source_key: "arcgis_satellite".to_owned(),
+        bbox: [117.25, 31.82, 117.26, 31.83],
+        zoom_levels: vec![12],
+        export_format: XyzExportFormat::Gtiff,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some(output_name.to_owned()),
+        concurrency: Some(1),
+        max_qps: None,
+        resume,
+        build_pyramids: Some(false),
+        output_crs: Some("EPSG:3857".to_owned()),
+        rectify_gcj02: Some(false),
+        ..Default::default()
+    };
+
+    let spec_a = make_spec("output_alpha", true)
+        .validate_and_resolve()
+        .expect("resolve spec A");
+    let spec_a_resume = make_spec("output_alpha", true)
+        .validate_and_resolve()
+        .expect("resolve spec A resume");
+    let spec_b = make_spec("output_beta", false)
+        .validate_and_resolve()
+        .expect("resolve spec B");
+
+    assert_eq!(
+        spec_a.tile_cache_dir, spec_a_resume.tile_cache_dir,
+        "resuming the same output target must hit the exact same tile_cache_dir"
+    );
+    assert_ne!(
+        spec_a.tile_cache_dir, spec_b.tile_cache_dir,
+        "distinct output_name targets in the same output_dir must use isolated tile_cache_dir paths"
+    );
+
+    // 1) Task A populates its live cache and holds it open.
+    let mut cache_a =
+        TileCacheDb::open_or_resume(&spec_a.tile_cache_dir, &spec_a.resume_fingerprint, true)
+            .expect("open cache A");
+    cache_a
+        .put_ok(
+            12,
+            3382,
+            1680,
+            TILE_LAYER_BASE,
+            vec![1, 2, 3, 4],
+            Some("png"),
+            Some(200),
+        )
+        .expect("put tile into cache A");
+    cache_a.flush_batch().expect("flush cache A");
+
+    // 2) Task B opens with resume=false and completes/deletes its cache; Task A's live SQLite DB stays untouched.
+    let mut cache_b =
+        TileCacheDb::open_or_resume(&spec_b.tile_cache_dir, &spec_b.resume_fingerprint, false)
+            .expect("open cache B");
+    cache_b
+        .put_ok(
+            12,
+            3382,
+            1680,
+            TILE_LAYER_BASE,
+            vec![9, 9, 9],
+            Some("png"),
+            Some(200),
+        )
+        .expect("put tile into cache B");
+    cache_b.close_and_delete();
+
+    assert!(
+        !TileCacheDb::db_path_in(&spec_b.tile_cache_dir).exists(),
+        "completed/deleted Task B cache must be cleaned up"
+    );
+    assert!(
+        TileCacheDb::db_path_in(&spec_a.tile_cache_dir).is_file(),
+        "Task B resume=false and delete must never touch Task A tiles.sqlite"
+    );
+
+    // 3) Offline cleanup for Task B also leaves Task A's cache intact.
+    cleanup_offline_xyz_sidecars(
+        spec_b.export_format,
+        &spec_b.output_path,
+        Some(&spec_b.tile_cache_dir),
+    );
+    assert!(
+        TileCacheDb::db_path_in(&spec_a.tile_cache_dir).is_file(),
+        "offline sidecar cleanup for Task B must not touch Task A cache"
+    );
+
+    // 4) Exclusive lock rejects concurrent open (even with resume=false) and blocks offline cleanup on the SAME cache dir while Task A is open.
+    let conflict_err =
+        TileCacheDb::open_or_resume(&spec_a.tile_cache_dir, &spec_a.resume_fingerprint, false)
+            .err()
+            .expect("concurrent open on locked cache dir must fail closed");
+    assert!(
+        conflict_err.contains("XYZ_TARGET_LOCKED"),
+        "expected XYZ_TARGET_LOCKED, got: {conflict_err}"
+    );
+    cleanup_tile_cache_dir(&spec_a.tile_cache_dir);
+    assert!(
+        TileCacheDb::db_path_in(&spec_a.tile_cache_dir).is_file(),
+        "cleanup_tile_cache_dir must skip locked active cache dir without wiping live tiles.sqlite"
+    );
+
+    let cached = cache_a
+        .get_ok_tile(12, 3382, 1680, TILE_LAYER_BASE)
+        .expect("read tile from cache A")
+        .expect("tile must still exist in cache A");
+    assert_eq!(cached.0, vec![1, 2, 3, 4]);
+
+    // 5) Once Task A closes (preserving files), offline cleanup succeeds cleanly and removes the namespaced cache dir.
+    cache_a.close_preserving_files();
+    cleanup_offline_xyz_sidecars(
+        spec_a.export_format,
+        &spec_a.output_path,
+        Some(&spec_a.tile_cache_dir),
+    );
+    assert!(
+        !spec_a.tile_cache_dir.exists(),
+        "unlocked namespaced cache dir must be removed cleanly on offline cancel/delete"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_persisted_tile_cache_dir_preserved_on_repair_and_rearm() {
+    use crate::xyz_tile_task::tile_cache::{TileCacheDb, TILE_LAYER_BASE};
+    use crate::xyz_tile_task::{
+        install_xyz_tile_hooks_for_service_and_registry,
+        repair_missing_xyz_tiles_task_with_registry,
+    };
+    use insar_application_service::{ApplicationServiceConfig, UnifiedTaskAction};
+    use insar_core::TaskLifecycleStatus;
+
+    let valid_png = make_solid_256_png(30, 120, 210, 255);
+    let dir = unique_temp_dir("legacy_cache_dir_preserve");
+    let app_dir = dir.join("app");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&app_dir).expect("mkdir app");
+    fs::create_dir_all(&out_dir).expect("mkdir out");
+
+    let service = Arc::new(ApplicationService::new(
+        ApplicationServiceConfig::business_store(app_dir.join("store.sqlite3")),
+    ));
+    service.startup().expect("startup service");
+    let reg: &'static XyzTileTaskRegistry = Box::leak(Box::new(XyzTileTaskRegistry::new()));
+    let app_dir_for_hook = app_dir.clone();
+    install_xyz_tile_hooks_for_service_and_registry(
+        Arc::clone(&service),
+        Arc::new(move || app_dir_for_hook.clone()),
+        Arc::new(|| None),
+        reg,
+    );
+
+    for (label, is_repair) in [("repair", true), ("rearm", false)] {
+        let raw_spec = XyzTileTaskSpec {
+            source_key: "custom_xyz".to_owned(),
+            // Unreachable loopback port: proves 0 HTTP requests are made and all
+            // tiles were served from the legacy persisted `tile_cache_dir`.
+            custom_url_template: Some("http://127.0.0.1:1/{z}/{x}/{y}.png".to_owned()),
+            bbox: [-10.0, -10.0, 10.0, 10.0],
+            zoom_levels: vec![1], // 4 tiles: (1,0,0), (1,1,0), (1,0,1), (1,1,1)
+            export_format: XyzExportFormat::Gtiff,
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            output_name: Some(format!("legacy_{label}")),
+            build_pyramids: Some(false),
+            allow_missing_tiles: false,
+            tile_cache_dir: None,
+            allow_loopback_for_test: true,
+            ..XyzTileTaskSpec::default()
+        };
+        assert!(raw_spec.tile_cache_dir.is_none());
+        let resolved_default = raw_spec.validate_and_resolve().expect("resolve default");
+        let legacy_cache_dir = out_dir
+            .join(".eostage_tile_cache")
+            .join(&resolved_default.resume_fingerprint[..16]);
+        assert_ne!(
+            legacy_cache_dir, resolved_default.tile_cache_dir,
+            "{label}: legacy fp16 cache dir must differ from new fp10_out8 cache dir"
+        );
+
+        // Pre-populate legacy cache directory (repair has 3 ok + 1 sparse-missing;
+        // rearm resume has all 4 ok tiles).
+        {
+            let mut cache = TileCacheDb::open_or_resume(
+                &legacy_cache_dir,
+                &resolved_default.resume_fingerprint,
+                false,
+            )
+            .expect("open legacy cache");
+            for (x, y) in [(0, 0), (1, 0), (0, 1)] {
+                cache
+                    .put_ok(
+                        1,
+                        x,
+                        y,
+                        TILE_LAYER_BASE,
+                        valid_png.clone(),
+                        Some("png"),
+                        Some(200),
+                    )
+                    .expect("put ok");
+            }
+            if is_repair {
+                cache
+                    .put_missing_sparse(1, 1, 1, TILE_LAYER_BASE, Some(404))
+                    .expect("put sparse");
+            } else {
+                cache
+                    .put_ok(
+                        1,
+                        1,
+                        1,
+                        TILE_LAYER_BASE,
+                        valid_png.clone(),
+                        Some("png"),
+                        Some(200),
+                    )
+                    .expect("put 4th ok");
+            }
+            cache.flush_batch().expect("flush legacy cache");
+            cache.close_preserving_files();
+        }
+
+        let item_id = format!("xyz-legacy-{label}");
+        let pending_req = insar_application_service::PendingExternalDownloadTaskRequest {
+            dataset: crate::xyz_tile_task::spec::XYZ_TILE_TASK_DATASET.to_owned(),
+            provider_label: "Custom XYZ".to_owned(),
+            item_id: item_id.clone(),
+            display_name: resolved_default.display_name.clone(),
+            acquisition_datetime: None,
+            bbox: Some(resolved_default.bbox),
+            output_root: resolved_default.output_dir.clone(),
+            estimated_bytes: 4096,
+            frequencies: Vec::new(),
+            datasets: vec!["gtiff".to_owned()],
+            band: None,
+            product_level: None,
+            cache_key: Some(resolved_default.resume_fingerprint.clone()),
+            mosaic_adjacent_frames: false,
+        };
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "xyz_tile_spec".to_owned(),
+            serde_json::to_value(&raw_spec).expect("serialize raw_spec"),
+        );
+        payload.insert("total_tiles".to_owned(), serde_json::Value::from(4u64));
+        payload.insert(
+            "output_path".to_owned(),
+            serde_json::Value::String(resolved_default.output_path.to_string_lossy().into_owned()),
+        );
+        payload.insert(
+            "tile_cache_dir".to_owned(),
+            serde_json::Value::String(legacy_cache_dir.to_string_lossy().into_owned()),
+        );
+        let recorded = service
+            .record_pending_external_download_batch_with_payloads(
+                std::slice::from_ref(&pending_req),
+                Some(&[payload]),
+            )
+            .expect("record legacy task");
+        let task_id = recorded.task_id;
+        let paused = service
+            .task_action(task_id.clone(), recorded.revision, UnifiedTaskAction::Pause)
+            .expect("pause legacy task");
+
+        if is_repair {
+            let resp = repair_missing_xyz_tiles_task_with_registry(
+                Arc::clone(&service),
+                app_dir.clone(),
+                task_id.clone(),
+                Some(true),
+                None,
+                reg,
+                0,
+            )
+            .expect("repair legacy task");
+            reg.join_task(&resp.task_id);
+        } else {
+            let _resumed = service
+                .task_action(task_id.clone(), paused.revision, UnifiedTaskAction::Resume)
+                .expect("rearm resume legacy task");
+            reg.join_task(&task_id);
+        }
+
+        assert!(
+            resolved_default.output_path.is_file(),
+            "{label}: output must be built from the legacy persisted tiles.sqlite"
+        );
+        assert!(
+            !resolved_default.tile_cache_dir.exists(),
+            "{label}: must NOT create or open the new fp10_out8 cache dir when payload carries legacy tile_cache_dir"
+        );
+        assert!(
+            !TileCacheDb::db_path_in(&legacy_cache_dir).exists(),
+            "{label}: completed task must clean up the legacy cache dir it resumed"
+        );
+        let final_status = service
+            .task_lifecycle_status_and_revision(&task_id)
+            .expect("query status")
+            .map(|(st, _)| st);
+        assert_eq!(
+            final_status,
+            Some(TaskLifecycleStatus::Completed),
+            "{label}: task must reach Completed using legacy cache dir"
+        );
+    }
+
+    // Negative check: unsafe persisted tile_cache_dir containing '..' must still be
+    // rejected by validate_and_resolve() with zero side effects.
+    let bad_spec = XyzTileTaskSpec {
+        source_key: "custom_xyz".to_owned(),
+        custom_url_template: Some("http://127.0.0.1:1/{z}/{x}/{y}.png".to_owned()),
+        bbox: [-10.0, -10.0, 10.0, 10.0],
+        zoom_levels: vec![1],
+        export_format: XyzExportFormat::Gtiff,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        output_name: Some("legacy_bad_cache".to_owned()),
+        build_pyramids: Some(false),
+        tile_cache_dir: None,
+        allow_loopback_for_test: true,
+        ..XyzTileTaskSpec::default()
+    };
+    let bad_resolved = bad_spec.validate_and_resolve().expect("resolve bad_spec");
+    let bad_cache_dir = out_dir.join("..").join("escape_cache");
+    let bad_req = insar_application_service::PendingExternalDownloadTaskRequest {
+        dataset: crate::xyz_tile_task::spec::XYZ_TILE_TASK_DATASET.to_owned(),
+        provider_label: "Custom XYZ".to_owned(),
+        item_id: "xyz-legacy-bad".to_owned(),
+        display_name: bad_resolved.display_name.clone(),
+        acquisition_datetime: None,
+        bbox: Some(bad_resolved.bbox),
+        output_root: bad_resolved.output_dir.clone(),
+        estimated_bytes: 4096,
+        frequencies: Vec::new(),
+        datasets: vec!["gtiff".to_owned()],
+        band: None,
+        product_level: None,
+        cache_key: Some(bad_resolved.resume_fingerprint.clone()),
+        mosaic_adjacent_frames: false,
+    };
+    let mut bad_payload = serde_json::Map::new();
+    bad_payload.insert(
+        "xyz_tile_spec".to_owned(),
+        serde_json::to_value(&bad_spec).expect("serialize bad_spec"),
+    );
+    bad_payload.insert("total_tiles".to_owned(), serde_json::Value::from(4u64));
+    bad_payload.insert(
+        "output_path".to_owned(),
+        serde_json::Value::String(bad_resolved.output_path.to_string_lossy().into_owned()),
+    );
+    bad_payload.insert(
+        "tile_cache_dir".to_owned(),
+        serde_json::Value::String(bad_cache_dir.to_string_lossy().into_owned()),
+    );
+    let bad_rec = service
+        .record_pending_external_download_batch_with_payloads(
+            std::slice::from_ref(&bad_req),
+            Some(&[bad_payload]),
+        )
+        .expect("record bad legacy task");
+    let _bad_paused = service
+        .task_action(
+            bad_rec.task_id.clone(),
+            bad_rec.revision,
+            UnifiedTaskAction::Pause,
+        )
+        .expect("pause bad legacy task");
+    let bad_err = repair_missing_xyz_tiles_task_with_registry(
+        Arc::clone(&service),
+        app_dir.clone(),
+        bad_rec.task_id,
+        Some(true),
+        None,
+        reg,
+        0,
+    )
+    .expect_err("unsafe persisted tile_cache_dir must fail validation");
+    assert!(
+        bad_err.contains("XYZ_TILE_CACHE_DIR_INVALID_OUTPUT_PATH"),
+        "expected XYZ_TILE_CACHE_DIR_INVALID_OUTPUT_PATH, got: {bad_err}"
+    );
+    assert!(!bad_resolved.tile_cache_dir.exists());
+    assert!(!bad_cache_dir.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}

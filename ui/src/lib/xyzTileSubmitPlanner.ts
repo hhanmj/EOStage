@@ -346,7 +346,6 @@ export function planXyzTileAsyncSubmission(
     if (zoomLevels.length === 0) {
       return { mode: "legacy", reason: "empty_zooms" };
     }
-    const zoomTag = formatZoomTag(zoomLevels);
     const aoiGeojson =
       snap.toolOptions.xyzTileClipToAoi && snap.aoiGeometry ? snap.aoiGeometry : undefined;
     const maxQps =
@@ -362,6 +361,17 @@ export function planXyzTileAsyncSubmission(
       nativeFormat === "png" ||
       nativeFormat === "jpg" ||
       nativeFormat === "envi";
+    // Backend `XyzExportFormat::is_raster_mosaic()` enforces single-zoom grids for
+    // stitched raster/VRT outputs (`gtiff`, `cog`, `png`, `jpg`, `envi`, `vrt`),
+    // whereas container formats (`pmtiles`, `mbtiles`, `zip`, `raw_folder`) pack
+    // multiple zoom levels into one archive. Split multi-zoom raster submissions
+    // into one task per zoom level with distinct `*_z<Z>` output stems.
+    const isSingleZoomRasterFormat = isRasterMosaicFormat || nativeFormat === "vrt";
+    const zoomBatches: number[][] =
+      isSingleZoomRasterFormat && zoomLevels.length > 1
+        ? zoomLevels.map((z) => [z])
+        : [zoomLevels];
+    const isSplitByZoom = zoomBatches.length > 1;
     const compression: TiffCompression | undefined =
       nativeFormat === "gtiff" || nativeFormat === "cog"
         ? normalizeXyzTiffCompression(snap.toolOptions.xyzTileCompression)
@@ -403,7 +413,6 @@ export function planXyzTileAsyncSubmission(
 
     const bboxKey = bbox.map((v) => v.toFixed(6)).join(",");
     const aoiKey = aoiGeojson ? JSON.stringify(aoiGeojson) : "";
-    const zoomKey = zoomLevels.join(",");
     const optionKey = [
       nativeFormat,
       compression ?? "",
@@ -423,62 +432,92 @@ export function planXyzTileAsyncSubmission(
       for (const period of snap.waybackPeriods) {
         const releaseStr = String(period.releaseNum).trim();
         const dateTag = (period.dateLabel || period.releaseDate || "").trim() || `r${releaseStr}`;
-        const fp = shortContentFingerprint([`wayback_${releaseStr}`, bboxKey, aoiKey, zoomKey, optionKey]);
-        const stem = sanitizeOutputStem(`wayback_${dateTag}_${releaseStr}_${zoomTag}_${fp}`);
-        const displayName = `Esri Wayback ${dateTag} · ${zoomTag}`;
-        specs.push({
-          source_key: `wayback_${releaseStr}`,
-          wayback_release: releaseStr,
-          bbox,
-          aoi_geojson: aoiGeojson ?? null,
-          zoom_levels: zoomLevels,
-          export_format: nativeFormat,
-          output_dir: cleanOut,
-          output_name: stem,
-          max_qps: maxQps ?? null,
-          resume,
-          display_name: displayName,
-          ...(compression ? { compression } : {}),
-          build_pyramids: buildPyramids,
-          ...(outputCrs ? { output_crs: outputCrs } : {}),
-          overlay_source: overlaySource,
-          rectify_gcj02: false,
-          grid_split_max_px: gridSplitMaxPx,
-          allow_missing_tiles: allowMissingTiles,
-          date: period.releaseDate || period.dateLabel || null,
-        });
+        for (const batchZooms of zoomBatches) {
+          const batchZoomTag = formatZoomTag(batchZooms);
+          const batchZoomKey = batchZooms.join(",");
+          const zoomSuffix = isSplitByZoom ? `_z${batchZooms[0]}` : "";
+          const fp = shortContentFingerprint([
+            `wayback_${releaseStr}`,
+            bboxKey,
+            aoiKey,
+            batchZoomKey,
+            optionKey,
+          ]);
+          const baseStem = sanitizeOutputStem(`wayback_${dateTag}_${releaseStr}_${batchZoomTag}_${fp}`);
+          const stem = zoomSuffix
+            ? `${baseStem.slice(0, Math.max(1, 80 - zoomSuffix.length))}${zoomSuffix}`
+            : baseStem;
+          const displayName = `Esri Wayback ${dateTag} · ${batchZoomTag}`;
+          specs.push({
+            source_key: `wayback_${releaseStr}`,
+            wayback_release: releaseStr,
+            bbox,
+            aoi_geojson: aoiGeojson ?? null,
+            zoom_levels: batchZooms,
+            export_format: nativeFormat,
+            output_dir: cleanOut,
+            output_name: stem,
+            max_qps: maxQps ?? null,
+            resume,
+            display_name: displayName,
+            ...(compression ? { compression } : {}),
+            build_pyramids: buildPyramids,
+            ...(outputCrs ? { output_crs: outputCrs } : {}),
+            overlay_source: overlaySource,
+            rectify_gcj02: false,
+            grid_split_max_px: gridSplitMaxPx,
+            allow_missing_tiles: allowMissingTiles,
+            date: period.releaseDate || period.dateLabel || null,
+          });
+        }
       }
     } else {
       const sourceKey = snap.isCustom ? "custom_xyz" : snap.toolOptions.xyzTileSource;
       const sourceLabel = humanXyzSourceLabel(sourceKey);
       const customUrlTrimmed = snap.isCustom ? snap.customUrl.trim() : "";
-      const fp = shortContentFingerprint([sourceKey, customUrlTrimmed, bboxKey, aoiKey, zoomKey, optionKey]);
-      const stem = sanitizeOutputStem(`${sourceKey}_${zoomTag}_${fp}`);
-      specs.push({
-        source_key: sourceKey,
-        custom_url_template: snap.isCustom ? customUrlTrimmed : null,
-        bbox,
-        aoi_geojson: aoiGeojson ?? null,
-        zoom_levels: zoomLevels,
-        export_format: nativeFormat,
-        output_dir: cleanOut,
-        output_name: stem,
-        max_qps: maxQps ?? null,
-        resume,
-        custom_headers: customHeaders ?? null,
-        display_name: normalizedGibsDate && normalizedGibsDate !== "default"
-          ? `${sourceLabel} (${normalizedGibsDate}) · ${zoomTag}`
-          : `${sourceLabel} · ${zoomTag}`,
-        ...(compression ? { compression } : {}),
-        build_pyramids: buildPyramids,
-        ...(outputCrs ? { output_crs: outputCrs } : {}),
-        overlay_source: overlaySource,
-        rectify_gcj02: rectifyGcj02,
-        ...(coordSysOverride ? { coord_sys_override: coordSysOverride } : {}),
-        grid_split_max_px: gridSplitMaxPx,
-        allow_missing_tiles: allowMissingTiles,
-        date: normalizedGibsDate,
-      });
+      for (const batchZooms of zoomBatches) {
+        const batchZoomTag = formatZoomTag(batchZooms);
+        const batchZoomKey = batchZooms.join(",");
+        const zoomSuffix = isSplitByZoom ? `_z${batchZooms[0]}` : "";
+        const fp = shortContentFingerprint([
+          sourceKey,
+          customUrlTrimmed,
+          bboxKey,
+          aoiKey,
+          batchZoomKey,
+          optionKey,
+        ]);
+        const baseStem = sanitizeOutputStem(`${sourceKey}_${batchZoomTag}_${fp}`);
+        const stem = zoomSuffix
+          ? `${baseStem.slice(0, Math.max(1, 80 - zoomSuffix.length))}${zoomSuffix}`
+          : baseStem;
+        specs.push({
+          source_key: sourceKey,
+          custom_url_template: snap.isCustom ? customUrlTrimmed : null,
+          bbox,
+          aoi_geojson: aoiGeojson ?? null,
+          zoom_levels: batchZooms,
+          export_format: nativeFormat,
+          output_dir: cleanOut,
+          output_name: stem,
+          max_qps: maxQps ?? null,
+          resume,
+          custom_headers: customHeaders ?? null,
+          display_name:
+            normalizedGibsDate && normalizedGibsDate !== "default"
+              ? `${sourceLabel} (${normalizedGibsDate}) · ${batchZoomTag}`
+              : `${sourceLabel} · ${batchZoomTag}`,
+          ...(compression ? { compression } : {}),
+          build_pyramids: buildPyramids,
+          ...(outputCrs ? { output_crs: outputCrs } : {}),
+          overlay_source: overlaySource,
+          rectify_gcj02: rectifyGcj02,
+          ...(coordSysOverride ? { coord_sys_override: coordSysOverride } : {}),
+          grid_split_max_px: gridSplitMaxPx,
+          allow_missing_tiles: allowMissingTiles,
+          date: normalizedGibsDate,
+        });
+      }
     }
   }
 
