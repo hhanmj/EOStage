@@ -735,7 +735,7 @@ def build_synced_outputs(
             bundled = {}
             for fmeta in entry["files"]:
                 rel = fmeta["path"]
-                if rel == "SKILL.md":
+                if rel == "SKILL.md" or _is_unit_test_script(rel):
                     continue
                 if rel.endswith((".md", ".txt", ".yaml", ".py", ".mplstyle")):
                     content = (skill_dir / rel).read_text(encoding="utf-8")
@@ -749,7 +749,7 @@ def build_synced_outputs(
                 if fmeta.get("kind") == "license" and rel not in preserved_paths:
                     preserved_paths.append(rel)
             for rel in preserved_paths:
-                if rel == "SKILL.md":
+                if rel == "SKILL.md" or _is_unit_test_script(rel):
                     continue
                 disk_file = skill_dir / rel
                 if disk_file.is_file():
@@ -773,6 +773,14 @@ def build_synced_outputs(
         json_payload=json.dumps(ts_payloads, ensure_ascii=False, indent=2),
     )
     return manifest_text, catalog_ts, payloads_ts
+
+
+def _is_unit_test_script(rel_path: str) -> bool:
+    parts = Path(rel_path).parts
+    if not parts or parts[0] != "scripts":
+        return False
+    name = Path(rel_path).name
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
 
 
 def _sha256_text(text: str) -> str:
@@ -919,7 +927,7 @@ def check_sync(
                 )
         for fmeta in disk_files:
             rel = fmeta["path"]
-            if rel == "SKILL.md" or rel in bundled:
+            if rel == "SKILL.md" or rel in bundled or _is_unit_test_script(rel):
                 continue
             bundled_expected = sid in BUNDLE_ALL_TEXT_IDS and rel.endswith((".md", ".txt", ".yaml", ".py", ".mplstyle"))
             if fmeta.get("kind") == "license" or bundled_expected:
