@@ -19,3 +19,4 @@ pub mod planetary_computer;
 pub mod planetary_computer_asset;
 pub mod preview;
 pub mod usgs_m2m;
+pub mod weather;
