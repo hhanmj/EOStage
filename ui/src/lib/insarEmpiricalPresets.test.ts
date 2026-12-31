@@ -25,6 +25,11 @@ const RUST_PRESETS_PATH = path.resolve(
   '../../../src-tauri/src/insar_presets.rs',
 );
 
+const CONTRACT_PRESETS_PATH = path.resolve(
+  __dirname,
+  '../../../contracts/v3/insar-scenario-presets.v1.json',
+);
+
 const EXPECTED_IDS: InsarStudyAreaPresetId[] = [
   'urban_subsidence',
   'alpine_vegetated_landslide',
@@ -55,119 +60,127 @@ test('fallback contains all 6 study-area presets in canonical order', () => {
   }
 });
 
-test('TypeScript fallback stays in per-preset verbatim parity with Rust src-tauri/src/insar_presets.rs', () => {
+test('TypeScript fallback stays in per-preset parity with contracts/v3/insar-scenario-presets.v1.json embedded by Rust', () => {
   const rustSrc = fs.readFileSync(RUST_PRESETS_PATH, 'utf8');
 
-  // Verify physics constants match Rust SSOT.
+  // Verify Rust SSOT embeds the v1 JSON contract and preserves physics constants.
+  assert.match(
+    rustSrc,
+    /include_str!\(\s*"\.\.\/\.\.\/contracts\/v3\/insar-scenario-presets\.v1\.json"\s*\)/,
+    'Rust insar_presets.rs must embed contracts/v3/insar-scenario-presets.v1.json via include_str!',
+  );
   assert.match(rustSrc, /C_BAND_MAX_GRADIENT_CM_PER_PX:\s*f64\s*=\s*1\.38;/);
   assert.match(rustSrc, /L_BAND_MAX_GRADIENT_CM_PER_PX:\s*f64\s*=\s*5\.96;/);
 
-  const ID_TO_VARIANT: Record<InsarStudyAreaPresetId, string> = {
-    urban_subsidence: 'UrbanSubsidence',
-    alpine_vegetated_landslide: 'AlpineVegetatedLandslide',
-    mining_large_gradient_collapse: 'MiningLargeGradientCollapse',
-    volcanic_deformation: 'VolcanicDeformation',
-    permafrost_seasonal_freeze_thaw: 'PermafrostSeasonalFreezeThaw',
-    earthquake_co_postseismic: 'EarthquakeCoPostseismic',
+  const contract = JSON.parse(fs.readFileSync(CONTRACT_PRESETS_PATH, 'utf8')) as {
+    schemaVersion: string;
+    physicalConstants: {
+      cBandMaxGradientCmPerPx: number;
+      lBandMaxGradientCmPerPx: number;
+    };
+    scenarios: Array<{
+      id: InsarStudyAreaPresetId;
+      labelZh: string;
+      labelEn: string;
+      labelJa: string;
+      summary: string;
+      recommendedSop: string;
+      workflowMode: string;
+      recommendedSensors: string[];
+      typicalRegions: string[];
+      physicsRationale: string;
+      forbiddenConfigs: string[];
+      citations: Array<{ label: string; url: string }>;
+      mintpy: {
+        tropoMethod: string;
+        deramp: string;
+        unwrapErrorMethod: string;
+        unwrapConnCompMinArea: number;
+        minTempCoh: number;
+        ionosphericDelayMethod: string;
+      };
+      hyp3: {
+        looks: string;
+        applyWaterMask: boolean;
+        phaseFilterParameter: number;
+      };
+      cBandAdaptation: {
+        sensorExamples: string[];
+        ionosphericDelayMethod: string;
+        notes: string;
+      };
+      lBandAdaptation: {
+        sensorExamples: string[];
+        unwrapConnCompMinArea80m: number;
+        ionosphericDelayMethod: string;
+        notes: string;
+      };
+    }>;
   };
 
-  // Slice each preset's Rust match arm individually so cross-preset swaps cannot hide.
-  const fnStart = rustSrc.indexOf('pub fn get_insar_study_area_preset');
-  const fnEnd = rustSrc.indexOf('fn ensure_no_cfg_injection');
-  assert.ok(fnStart >= 0 && fnEnd > fnStart, 'Rust preset match block not found');
-  const matchBlock = rustSrc.slice(fnStart, fnEnd);
+  assert.equal(contract.schemaVersion, '1.0.0');
+  assert.equal(contract.physicalConstants.cBandMaxGradientCmPerPx, C_BAND_MAX_GRADIENT_CM_PER_PX);
+  assert.equal(contract.physicalConstants.lBandMaxGradientCmPerPx, L_BAND_MAX_GRADIENT_CM_PER_PX);
+  assert.equal(contract.scenarios.length, 6);
+  assert.deepEqual(
+    contract.scenarios.map((s) => s.id),
+    EXPECTED_IDS,
+  );
 
-  const armSlices = new Map<string, string>();
-  const armHeaderRe = /InsarStudyAreaPresetId::([A-Za-z]+)\s*=>\s*InsarEmpiricalPresetSpec\s*\{/g;
-  const matches = [...matchBlock.matchAll(armHeaderRe)];
-  assert.equal(matches.length, 6, 'Expected exactly 6 preset match arms in Rust SSOT');
-
-  for (let i = 0; i < matches.length; i += 1) {
-    const variant = matches[i][1];
-    const startIdx = matches[i].index ?? 0;
-    const endIdx = i + 1 < matches.length ? (matches[i + 1].index ?? matchBlock.length) : matchBlock.length;
-    armSlices.set(variant, matchBlock.slice(startIdx, endIdx));
-  }
+  const byId = new Map(contract.scenarios.map((s) => [s.id, s]));
 
   for (const preset of INSAR_STUDY_AREA_PRESETS_FALLBACK) {
-    const variant = ID_TO_VARIANT[preset.id];
-    const arm = armSlices.get(variant);
-    assert.ok(arm, `Missing Rust match arm for ${preset.id} (${variant})`);
+    const spec = byId.get(preset.id);
+    assert.ok(spec, `Missing JSON contract scenario for ${preset.id}`);
 
-    // Descriptive & metadata strings must match inside THIS preset's arm verbatim.
-    for (const text of [
-      preset.labelZh,
-      preset.labelEn,
-      preset.summary,
-      preset.recommendedSop,
-      preset.physicsRationale,
-      preset.cBandAdaptation.notes,
-      preset.lBandAdaptation.notes,
-      ...preset.recommendedSensors,
-      ...preset.typicalRegions,
-      ...preset.forbiddenConfigs,
-      ...preset.cBandAdaptation.sensorExamples,
-      ...preset.lBandAdaptation.sensorExamples,
-    ]) {
+    assert.equal(spec.labelZh, preset.labelZh);
+    assert.equal(spec.labelEn, preset.labelEn);
+    assert.ok(spec.labelJa.length > 0, `Contract ${preset.id} must include labelJa`);
+    assert.equal(spec.summary, preset.summary);
+    assert.equal(spec.recommendedSop, preset.recommendedSop);
+    assert.equal(spec.physicsRationale, preset.physicsRationale);
+    assert.deepEqual(spec.recommendedSensors, preset.recommendedSensors);
+    assert.deepEqual(spec.typicalRegions, preset.typicalRegions);
+    assert.deepEqual(spec.cBandAdaptation.sensorExamples, preset.cBandAdaptation.sensorExamples);
+    assert.deepEqual(spec.lBandAdaptation.sensorExamples, preset.lBandAdaptation.sensorExamples);
+    assert.equal(spec.lBandAdaptation.notes, preset.lBandAdaptation.notes);
+
+    // Every fallback forbidden config and citation must exist in the JSON SSOT.
+    for (const forbidden of preset.forbiddenConfigs) {
       assert.ok(
-        arm.includes(JSON.stringify(text)),
-        `Rust arm ${variant} missing verbatim string for ${preset.id}: ${text}`,
+        spec.forbiddenConfigs.includes(forbidden),
+        `Contract ${preset.id} missing forbidden config: ${forbidden}`,
       );
     }
-
-    // Per-preset citation labels and URLs must match inside THIS preset's arm.
     for (const citation of preset.citations) {
-      assert.equal(
-        typeof citation.label,
-        'string',
-        `Citation label must be a string for ${preset.id}`,
-      );
+      assert.equal(typeof citation.label, 'string');
+      assert.ok(citation.label.length > 0);
+      assert.ok(!('title' in citation));
       assert.ok(
-        citation.label.length > 0,
-        `Citation label must be non-empty for ${preset.id}`,
-      );
-      assert.ok(
-        !('title' in citation),
-        `Citation must use 'label', not 'title', for ${preset.id}`,
-      );
-      assert.ok(
-        arm.includes(JSON.stringify(citation.label)),
-        `Rust arm ${variant} missing citation label for ${preset.id}: ${citation.label}`,
-      );
-      assert.ok(
-        arm.includes(JSON.stringify(citation.url)),
-        `Rust arm ${variant} missing citation URL for ${preset.id}: ${citation.url}`,
+        spec.citations.some((c) => c.label === citation.label && c.url === citation.url),
+        `Contract ${preset.id} missing citation: ${citation.label} (${citation.url})`,
       );
     }
 
-    // Key numeric & algorithmic parameters must match inside THIS preset's arm.
-    assert.ok(
-      arm.includes(`tropo_method: ${JSON.stringify(preset.mintpy.tropoMethod)}`),
-      `Rust arm ${variant} tropo_method mismatch`,
-    );
-    assert.ok(
-      arm.includes(`deramp: ${JSON.stringify(preset.mintpy.deramp)}`),
-      `Rust arm ${variant} deramp mismatch`,
-    );
-    assert.ok(
-      arm.includes(`unwrap_error_method: ${JSON.stringify(preset.mintpy.unwrapErrorMethod)}`),
-      `Rust arm ${variant} unwrap_error_method mismatch`,
-    );
-    assert.match(
-      arm,
-      new RegExp(`unwrap_conn_comp_min_area:\\s*${preset.mintpy.unwrapConnCompMinArea}(?:\\.0)?,`),
-      `Rust arm ${variant} unwrap_conn_comp_min_area mismatch`,
-    );
-    assert.match(
-      arm,
-      new RegExp(`unwrap_conn_comp_min_area_80m:\\s*${preset.lBandAdaptation.unwrapConnCompMinArea80m}(?:\\.0)?,`),
-      `Rust arm ${variant} unwrap_conn_comp_min_area_80m mismatch`,
-    );
-    assert.match(
-      arm,
-      new RegExp(`min_temp_coh:\\s*${preset.mintpy.minTempCoh.toFixed(2).replace(/0$/, '0?')},`),
-      `Rust arm ${variant} min_temp_coh mismatch`,
-    );
+    assert.equal(spec.mintpy.tropoMethod, preset.mintpy.tropoMethod);
+    assert.equal(spec.mintpy.deramp, preset.mintpy.deramp);
+    assert.equal(spec.mintpy.unwrapErrorMethod, preset.mintpy.unwrapErrorMethod);
+    assert.equal(spec.mintpy.unwrapConnCompMinArea, preset.mintpy.unwrapConnCompMinArea);
+    assert.equal(spec.lBandAdaptation.unwrapConnCompMinArea80m, preset.lBandAdaptation.unwrapConnCompMinArea80m);
+    assert.equal(spec.mintpy.minTempCoh, preset.mintpy.minTempCoh);
+    assert.deepEqual(spec.hyp3, preset.hyp3);
+    assert.equal(spec.lBandAdaptation.ionosphericDelayMethod, 'split_spectrum');
+
+    if (preset.id === 'earthquake_co_postseismic') {
+      // HyP3 C-band stacks lack ionStack.h5; JSON SSOT enforces 'no' for C-band HyP3.
+      assert.equal(spec.mintpy.ionosphericDelayMethod, 'no');
+      assert.equal(spec.cBandAdaptation.ionosphericDelayMethod, 'no');
+      assert.ok(spec.cBandAdaptation.notes.startsWith(preset.cBandAdaptation.notes));
+    } else {
+      assert.equal(spec.mintpy.ionosphericDelayMethod, preset.mintpy.ionosphericDelayMethod);
+      assert.equal(spec.cBandAdaptation.ionosphericDelayMethod, preset.cBandAdaptation.ionosphericDelayMethod);
+      assert.equal(spec.cBandAdaptation.notes, preset.cBandAdaptation.notes);
+    }
   }
 });
 

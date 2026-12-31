@@ -256,6 +256,14 @@
           "rationale": "High relief (>1000 m) creates strong stratified tropospheric delay that mimics elevation-dependent slope creep."
         },
         {
+          "code": "VB_ALPINE_NO_HEIGHT_CORRELATION",
+          "metric": "tropo_method",
+          "cBandLimit": "gacos | pyaps | opera (never height_correlation)",
+          "lBandLimit": "gacos | pyaps | opera (never height_correlation)",
+          "action": "use_weather_model_tropo",
+          "rationale": "Empirical phase-elevation regression (height_correlation) can absorb elevation-correlated alpine slope creep."
+        },
+        {
           "code": "VB_ALPINE_CONNCOMP_AREA",
           "metric": "unwrap_conn_comp_min_area",
           "cBandLimit": "<= 1000 px (recommended 500 px at 40 m)",
@@ -265,6 +273,13 @@
         }
       ],
       "failureWarnings": [
+        {
+          "code": "INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN",
+          "severity": "critical",
+          "triggerCondition": "tropo_method == height_correlation",
+          "message": "Empirical height_correlation can absorb elevation-correlated alpine slope deformation.",
+          "mitigation": "Switch mintpy.troposphericDelay.method to gacos or pyaps (ERA5)."
+        },
         {
           "code": "INSAR_WARN_SHADOW_MASK_DISABLED",
           "severity": "warning",
@@ -290,7 +305,8 @@
       "forbiddenConfigs": [
         "shadow_mask = false (retains layover/shadow geometric distortion artifacts on canyon walls)",
         "unwrap_conn_comp_min_area = 2500 on small rock slopes (discards valid localized landslide blocks)",
-        "single-track only without ascending/descending visibility check"
+        "single-track only without ascending/descending visibility check",
+        "tropo_method = height_correlation (empirical phase-elevation regression absorbs elevation-correlated alpine slope creep)"
       ],
       "physicsRationale": "Alpine slopes suffer canopy decorrelation, steep stratified tropospheric delay, and geometric layover/shadow. Masking shadow pixels, shrinking bridging radius/min area to preserve localized slope blocks, and fitting a quadratic polynomial (order 2) captures accelerating landslide creep.",
       "citations": [
@@ -589,10 +605,18 @@
           "triggerCondition": "tropo_method == no",
           "message": "Tropospheric delay correction is disabled on a high-relief volcanic edifice.",
           "mitigation": "Enable mintpy.troposphericDelay.method = pyaps or gacos to separate stratified atmosphere from magma inflation."
+        },
+        {
+          "code": "INSAR_WARN_SHADOW_MASK_DISABLED",
+          "severity": "warning",
+          "triggerCondition": "shadow_mask == false",
+          "message": "Disabling shadowMask on steep volcanic caldera rims retains geometric layover/shadow artifacts.",
+          "mitigation": "Enable mintpy.networkInversion.shadowMask = yes."
         }
       ],
       "forbiddenConfigs": [
-        "tropo_method = height_correlation (volcanic inflation/deflation correlates spatially with edifice elevation and will be erased by DEM regression)"
+        "tropo_method = height_correlation (volcanic inflation/deflation correlates spatially with edifice elevation and will be erased by DEM regression)",
+        "shadow_mask = false (retains radar layover/shadow artifacts on steep volcanic caldera rims and flanks)"
       ],
       "physicsRationale": "Magma chamber inflation or deflation peaks near the volcanic summit, making true ground deformation strongly collinear with topography. Empirical phase-elevation regression (height_correlation) systematically absorbs and destroys the volcanic signal; external numerical weather models (PyAPS/GACOS) must be used instead, with stepFuncDate configured for eruptive/intrusive discontinuities.",
       "citations": [
@@ -701,10 +725,10 @@
         {
           "code": "VB_PERMAFROST_MIN_TIME_SPAN",
           "metric": "stack_span_years",
-          "cBandLimit": ">= 1.5 years (recommended >= 2.0 years)",
+          "cBandLimit": ">= 2.0 years",
           "lBandLimit": ">= 1.5 years (recommended >= 2.0 years)",
           "action": "extend_time_series_span",
-          "rationale": "Short spans (<1.5 yr) cannot separate multi-year permafrost degradation from seasonal freeze-thaw oscillation."
+          "rationale": "Short spans (<2.0 yr C-band or <1.5 yr L-band) cannot separate multi-year permafrost degradation from seasonal freeze-thaw oscillation."
         },
         {
           "code": "VB_PERMAFROST_WINTER_BRIDGE",
@@ -726,9 +750,9 @@
         {
           "code": "INSAR_WARN_PERMAFROST_SHORT_TIME_SPAN",
           "severity": "warning",
-          "triggerCondition": "stack_span_years < 1.5",
-          "message": "Time-series span is shorter than 1.5 years, making secular permafrost trend inseparable from seasonal freeze-thaw.",
-          "mitigation": "Extend stack to >=2.0 years with annual winter-to-winter bridging pairs and timeFunc.periodic = 1.0,0.5."
+          "triggerCondition": "stack_span_years < 2.0 (C-band) or < 1.5 (L-band)",
+          "message": "Time-series span is too short for this radar band, making secular permafrost trend inseparable from seasonal freeze-thaw.",
+          "mitigation": "Extend stack to >=2.0 years (C-band) or >=1.5 years (L-band) with annual winter-to-winter bridging pairs and timeFunc.periodic = 1.0,0.5."
         }
       ],
       "forbiddenConfigs": [
@@ -783,7 +807,7 @@
         "minTempCoh": 0.65,
         "shadowMask": true,
         "solidEarthTides": true,
-        "ionosphericDelayMethod": "split_spectrum",
+        "ionosphericDelayMethod": "no",
         "tropoMethod": "pyaps",
         "deramp": "no",
         "topographicResidual": true,
@@ -819,8 +843,8 @@
         "unwrapConnCompMinArea80m": 400.0,
         "unwrapErrorRamp": "linear",
         "minTempCoh": 0.65,
-        "ionosphericDelayMethod": "split_spectrum",
-        "notes": "Keep deramp=no to preserve far-field elastic coseismic lobe; use bridging (not blind phase_closure) across surface rupture and configure stepFuncDate + timeFunc.log."
+        "ionosphericDelayMethod": "no",
+        "notes": "Keep deramp=no to preserve far-field elastic coseismic lobe; use bridging (not blind phase_closure) across surface rupture and configure stepFuncDate + timeFunc.log. Standard HyP3 C-band stacks lack ionStack.h5 (use ionosphericDelay.method=no; enable split_spectrum only with ISCE2 topsStack split-spectrum ionStack.h5 products)."
       },
       "lBandAdaptation": {
         "band": "L-band",

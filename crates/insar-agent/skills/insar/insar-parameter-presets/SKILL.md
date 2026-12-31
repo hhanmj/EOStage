@@ -20,7 +20,7 @@ All parameter defaults, radar-band adaptations, validity boundaries, and failure
 |---|---|---|---|
 | Wavelength ($\lambda$) | `0.05546576 m` (~5.55 cm) | `0.2384035 m` (~23.84 cm) | L-band is ~4.3x longer, improving canopy & snow penetration |
 | Phase Aliasing Ceiling ($\lambda / 4$ per px) | `1.38 cm/px` | `5.96 cm/px` | Escalate to Pixel Offset Tracking (POT) above this gradient |
-| Ionospheric Sensitivity ($\propto \lambda^2$) | Low (`ionosphericDelay.method = no` unless wide-swath earthquake) | ~18.5x stronger (`ionosphericDelay.method = split_spectrum`) | Mandatory `split_spectrum` (or NISAR GUNW ionosphere layer) for L-band |
+| Ionospheric Sensitivity ($\propto \lambda^2$) | Low (`ionosphericDelay.method = no` on HyP3; `split_spectrum` only with ISCE2 `topsStack` `ionStack.h5`) | ~18.5x stronger (NISAR GUNW `ionospherePhaseScreen` pre-subtraction or ISCE2 `split_spectrum`) | Mandatory ionospheric correction for L-band; never emit `split_spectrum` on `processor = hyp3` |
 | Spatial Posting `connCompMinArea` | 40 m HyP3 posting (400–2500 px) | 80 m NISAR GUNW posting (150–400 px) | Scale `connCompMinArea` down by ~4x–6x when moving from 40 m to 80 m |
 | Temporal / Perp Baseline Tolerance | Shorter ($B_\perp \le 150\text{--}200\text{ m}$) | Longer ($B_\perp \le 500\text{--}600\text{ m}$) | Wider L-band baseline envelope preserves network connectivity |
 
@@ -40,7 +40,7 @@ All parameter defaults, radar-band adaptations, validity boundaries, and failure
 3. **No `deramp` on Earthquakes or Permafrost (`INSAR_WARN_DERAMP_REMOVES_REGIONAL_SIGNAL`)**: Tectonic elastic lobes and regional permafrost basins span the radar frame; `mintpy.deramp = no` and `mintpy.solidEarthTides = yes` are mandatory.
 4. **Steep-Terrain Shadow Mask (`INSAR_WARN_SHADOW_MASK_DISABLED`)**: Keep `mintpy.networkInversion.shadowMask = yes` on `alpine_vegetated_landslide` and `volcanic_deformation`.
 5. **HYP3_GAMMA Missing `_conncomp` Guard (`INSAR_WARN_CONNCOMP_MISSING_DOWNGRADE`)**: If SNAPHU `_conncomp*.tif` layers are absent, downgrade `bridging+phase_closure` to `phase_closure` and surface a warning rather than running blind bridging.
-6. **Strict `.cfg` Whitelist**: Only whitelisted values (`no`, `linear`, `quadratic`, `pyaps`, `gacos`, `opera`, `split_spectrum`, `YYYYMMDD`, positive finite numbers) are allowed; reject any control characters, newlines, `=`, `#`, or `;`.
+6. **Strict `.cfg` Whitelist**: Only whitelisted values (`no`, `linear`, `quadratic`, `pyaps`, `gacos`, `opera`, `split_spectrum`, `var`/`fim`/`coh`, `YYYYMMDD`, positive finite numbers, and MintPy 1.6+ semicolon-separated `timeFunc.log` clauses `YYYYMMDD,tau1[,tau2];...`) are allowed; reject any control characters, newlines, `=`, `#`, or unpermitted `;`.
 
 ## Stop Criteria
 - Stop and re-classify the study area if the requested parameters violate a `critical` redline without an explicit physical justification.

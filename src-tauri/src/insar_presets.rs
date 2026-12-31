@@ -422,6 +422,150 @@ pub fn validate_preset_registry(registry: &InsarScenarioPresetRegistry) -> Resul
             time_func_periodic: preset.mintpy.time_func_periodic.clone(),
         };
         validate_preset_config_whitelist(&wl)?;
+        validate_inversion_config_whitelist(
+            Some(preset.mintpy.inversion_weight_func.as_str()),
+            Some(preset.mintpy.inversion_mask_dataset.as_str()),
+        )?;
+        for (band_label, ramp) in [
+            (
+                "c_band",
+                preset.c_band_adaptation.unwrap_error_ramp.as_str(),
+            ),
+            (
+                "l_band",
+                preset.l_band_adaptation.unwrap_error_ramp.as_str(),
+            ),
+        ] {
+            validate_preset_config_whitelist(&PresetConfigWhitelistInput {
+                unwrap_error_ramp: Some(ramp.to_owned()),
+                ..PresetConfigWhitelistInput::default()
+            })
+            .map_err(|e| format!("{} ({band_label}): {e}", preset.id.as_str()))?;
+        }
+        if (preset.c_band_adaptation.wavelength_m - C_BAND_WAVELENGTH_M).abs() > 1e-9
+            || (preset.c_band_adaptation.max_phase_gradient_cm_per_px
+                - C_BAND_MAX_GRADIENT_CM_PER_PX)
+                .abs()
+                > 1e-9
+            || (preset.l_band_adaptation.wavelength_m - L_BAND_WAVELENGTH_M).abs() > 1e-9
+            || (preset.l_band_adaptation.max_phase_gradient_cm_per_px
+                - L_BAND_MAX_GRADIENT_CM_PER_PX)
+                .abs()
+                > 1e-9
+        {
+            return Err(format!(
+                "Scenario {} band adaptation constants diverge from Rust SSOT constants",
+                preset.id.as_str()
+            ));
+        }
+        for (field, v) in [
+            ("network_min_coherence", preset.mintpy.network_min_coherence),
+            (
+                "inversion_mask_threshold",
+                preset.mintpy.inversion_mask_threshold,
+            ),
+            ("min_temp_coh", preset.mintpy.min_temp_coh),
+            (
+                "reference_min_coherence",
+                preset.mintpy.reference_min_coherence,
+            ),
+            (
+                "c_band_adaptation.min_temp_coh",
+                preset.c_band_adaptation.min_temp_coh,
+            ),
+            (
+                "l_band_adaptation.min_temp_coh",
+                preset.l_band_adaptation.min_temp_coh,
+            ),
+        ] {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(format!(
+                    "Scenario {} has out-of-range {field}={v}: must be finite in [0.0, 1.0]",
+                    preset.id.as_str()
+                ));
+            }
+        }
+        for (field, v) in [
+            ("network_perp_base_max", preset.mintpy.network_perp_base_max),
+            (
+                "unwrap_conn_comp_min_area",
+                preset.mintpy.unwrap_conn_comp_min_area,
+            ),
+            (
+                "c_band_adaptation.network_perp_base_max_m",
+                preset.c_band_adaptation.network_perp_base_max_m,
+            ),
+            (
+                "l_band_adaptation.network_perp_base_max_m",
+                preset.l_band_adaptation.network_perp_base_max_m,
+            ),
+            (
+                "c_band_adaptation.unwrap_conn_comp_min_area_40m",
+                preset.c_band_adaptation.unwrap_conn_comp_min_area_40m,
+            ),
+            (
+                "c_band_adaptation.unwrap_conn_comp_min_area_80m",
+                preset.c_band_adaptation.unwrap_conn_comp_min_area_80m,
+            ),
+            (
+                "l_band_adaptation.unwrap_conn_comp_min_area_40m",
+                preset.l_band_adaptation.unwrap_conn_comp_min_area_40m,
+            ),
+            (
+                "l_band_adaptation.unwrap_conn_comp_min_area_80m",
+                preset.l_band_adaptation.unwrap_conn_comp_min_area_80m,
+            ),
+        ] {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(format!(
+                    "Scenario {} has invalid {field}={v}: must be finite and > 0",
+                    preset.id.as_str()
+                ));
+            }
+        }
+        if preset.mintpy.unwrap_error_bridge_pts_radius == 0 {
+            return Err(format!(
+                "Scenario {} unwrap_error_bridge_pts_radius must be > 0",
+                preset.id.as_str()
+            ));
+        }
+        for (field, opt_v) in [
+            ("network_temp_base_max", preset.mintpy.network_temp_base_max),
+            (
+                "c_band_adaptation.network_temp_base_max_days",
+                preset.c_band_adaptation.network_temp_base_max_days,
+            ),
+            (
+                "l_band_adaptation.network_temp_base_max_days",
+                preset.l_band_adaptation.network_temp_base_max_days,
+            ),
+        ] {
+            if let Some(v) = opt_v {
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!(
+                        "Scenario {} has invalid {field}={v}: must be finite and > 0",
+                        preset.id.as_str()
+                    ));
+                }
+            }
+        }
+        if !matches!(preset.hyp3.looks.as_str(), "20x4" | "10x2" | "5x1") {
+            return Err(format!(
+                "Scenario {} has unsupported hyp3.looks '{}'",
+                preset.id.as_str(),
+                preset.hyp3.looks
+            ));
+        }
+        if !preset.hyp3.phase_filter_parameter.is_finite()
+            || preset.hyp3.phase_filter_parameter <= 0.0
+            || preset.hyp3.phase_filter_parameter > 1.0
+        {
+            return Err(format!(
+                "Scenario {} has out-of-range hyp3.phase_filter_parameter={}",
+                preset.id.as_str(),
+                preset.hyp3.phase_filter_parameter
+            ));
+        }
         validate_extended_cfg_fields(
             Some(preset.mintpy.ionospheric_delay_method.as_str()),
             None,
@@ -810,17 +954,22 @@ pub fn evaluate_preset_physical_warnings(
                     mitigation: "Enable mintpy.troposphericDelay.method = pyaps (ERA5).".to_owned(),
                 });
             }
+            let min_span_yr = match band {
+                InsarSensorBand::CBand => 2.0,
+                InsarSensorBand::LBand => 1.5,
+            };
             if let Some(span_yr) = input.stack_span_years {
-                if span_yr.is_finite() && span_yr < 1.5 {
+                if span_yr.is_finite() && span_yr < min_span_yr {
                     warnings.push(InsarPhysicalWarning {
                         code: "INSAR_WARN_PERMAFROST_SHORT_TIME_SPAN".to_owned(),
                         severity: InsarPhysicalWarningSeverity::Warning,
                         preset_id: Some(preset_id),
                         field: "stack_span_years".to_owned(),
                         message: format!(
-                            "Time-series span ({span_yr:.2} yr) is shorter than 1.5 years; secular permafrost trend cannot be cleanly separated from seasonal freeze-thaw."
+                            "Time-series span ({span_yr:.2} yr) is shorter than {min_span_yr:.1} years for {}; secular permafrost trend cannot be cleanly separated from seasonal freeze-thaw.",
+                            band.as_str()
                         ),
-                        mitigation: "Extend stack to >= 2.0 years with annual winter-to-winter pairs and timeFunc.periodic = 1.0,0.5.".to_owned(),
+                        mitigation: "Extend stack to >= 2.0 years (C-band) or >= 1.5 years (L-band) with annual winter-to-winter pairs and timeFunc.periodic = 1.0,0.5.".to_owned(),
                     });
                 }
             }
@@ -989,38 +1138,92 @@ fn validate_periodic_list(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate `mintpy.timeFunc.log` syntax: `no` or `<YYYYMMDD>,<tau_days>` (optionally comma-separated pairs or single `YYYYMMDD,tau`).
+/// Validate `mintpy.timeFunc.log` syntax (MintPy 1.6+): `no` or semicolon-separated event clauses
+/// of the form `<onset_date>,<tau_days>[,<tau_days>...]` (e.g. `20190704,30;20190706,60` or `20190706,30,120`).
 fn validate_time_func_log(field: &str, value: &str) -> Result<(), String> {
-    ensure_no_cfg_injection(field, value)?;
+    if value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '=' | '#' | '\u{0085}' | '\u{2028}' | '\u{2029}'))
+    {
+        return Err(format!(
+            "Invalid {field}: contains forbidden control or cfg syntax characters"
+        ));
+    }
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("no") {
         return Ok(());
     }
-    let tokens: Vec<&str> = trimmed.split(',').collect();
-    if tokens.len() < 2 || !tokens.len().is_multiple_of(2) {
-        return Err(format!(
-            "Invalid {field} value '{trimmed}': expected 'no' or comma-separated YYYYMMDD,tau_days pairs (e.g. 20190705,30.0)"
-        ));
-    }
-    for pair in tokens.chunks_exact(2) {
-        let date_tok = pair[0].trim();
-        let tau_tok = pair[1].trim();
+    for clause in trimmed.split(';') {
+        let clause = clause.trim();
+        if clause.is_empty() {
+            return Err(format!(
+                "Invalid {field} value '{trimmed}': empty event clause around ';'"
+            ));
+        }
+        let tokens: Vec<&str> = clause.split(',').collect();
+        if tokens.len() < 2 {
+            return Err(format!(
+                "Invalid {field} clause '{clause}': expected YYYYMMDD,tau_days[,tau_days...]"
+            ));
+        }
+        let date_tok = tokens[0].trim();
         if !is_valid_step_date_token(date_tok) {
             return Err(format!(
                 "Invalid {field} onset date '{date_tok}': expected YYYYMMDD or YYYYMMDDTHHMM"
             ));
         }
-        if tau_tok.is_empty() || !tau_tok.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        for tau_tok in &tokens[1..] {
+            let tau_tok = tau_tok.trim();
+            if tau_tok.is_empty() || !tau_tok.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                return Err(format!(
+                    "Invalid {field} decay constant '{tau_tok}': expected positive finite number"
+                ));
+            }
+            let tau: f64 = tau_tok.parse().map_err(|_| {
+                format!("Invalid {field} decay constant '{tau_tok}': not a valid number")
+            })?;
+            if !tau.is_finite() || tau <= 0.0 {
+                return Err(format!(
+                    "Invalid {field} decay constant '{tau_tok}': must be > 0"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate `mintpy.networkInversion.weightFunc` and `mintpy.networkInversion.maskDataset` against strict allowlists.
+pub fn validate_inversion_config_whitelist(
+    inversion_weight_func: Option<&str>,
+    inversion_mask_dataset: Option<&str>,
+) -> Result<(), String> {
+    const WEIGHT_FUNC_ALLOWLIST: &[&str] = &["var", "fim", "coh", "no"];
+    const MASK_DATASET_ALLOWLIST: &[&str] = &[
+        "no",
+        "coherence",
+        "connectComponent",
+        "avgSpatialCoh",
+        "waterMask",
+        "offsetSNR",
+    ];
+    if let Some(wf) = inversion_weight_func {
+        ensure_no_cfg_injection("inversion_weight_func", wf)?;
+        let norm = wf.trim().to_ascii_lowercase();
+        if !WEIGHT_FUNC_ALLOWLIST.contains(&norm.as_str()) {
             return Err(format!(
-                "Invalid {field} decay constant '{tau_tok}': expected positive finite number"
+                "Invalid inversion_weight_func value '{wf}': allowed values are {WEIGHT_FUNC_ALLOWLIST:?}"
             ));
         }
-        let tau: f64 = tau_tok.parse().map_err(|_| {
-            format!("Invalid {field} decay constant '{tau_tok}': not a valid number")
-        })?;
-        if !tau.is_finite() || tau <= 0.0 {
+    }
+    if let Some(md) = inversion_mask_dataset {
+        ensure_no_cfg_injection("inversion_mask_dataset", md)?;
+        let trimmed = md.trim();
+        let matched = MASK_DATASET_ALLOWLIST
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(trimmed));
+        if !matched {
             return Err(format!(
-                "Invalid {field} decay constant '{tau_tok}': must be > 0"
+                "Invalid inversion_mask_dataset value '{md}': allowed values are {MASK_DATASET_ALLOWLIST:?}"
             ));
         }
     }
@@ -1491,6 +1694,103 @@ mod tests {
         let a_codes: HashSet<&str> = alpine.iter().map(|w| w.code.as_str()).collect();
         assert!(a_codes.contains("INSAR_WARN_CONNCOMP_MIN_AREA_TOO_LARGE"));
         assert!(a_codes.contains("INSAR_WARN_CONNCOMP_MISSING_DOWNGRADE"));
+    }
+
+    #[test]
+    fn time_func_log_accepts_mintpy_16_semicolon_and_multi_tau_clauses() {
+        assert!(validate_extended_cfg_fields(
+            None,
+            Some("20190704,30;20190706,60"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_ok());
+        assert!(validate_extended_cfg_fields(
+            None,
+            Some("20190706,30,120"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_ok());
+        for bad in [
+            "20190704",
+            "20190704,0",
+            "20190704,-10",
+            "20190704,30;",
+            ";20190704,30",
+            "20190704,30\nevil=1",
+            "20190704,30#comment",
+            "20190704,30=1",
+        ] {
+            assert!(
+                validate_extended_cfg_fields(None, Some(bad), None, None, None, None, None, None)
+                    .is_err(),
+                "malformed time_func_log '{bad}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn inversion_config_whitelist_and_registry_bounds_reject_invalid_values() {
+        assert!(validate_inversion_config_whitelist(Some("var"), Some("coherence")).is_ok());
+        assert!(validate_inversion_config_whitelist(Some("fim"), Some("connectComponent")).is_ok());
+        assert!(validate_inversion_config_whitelist(Some("invalid"), None).is_err());
+        assert!(validate_inversion_config_whitelist(None, Some("coherence\nevil=1")).is_err());
+
+        let mut bad_reg = load_embedded_preset_registry().expect("valid registry");
+        bad_reg.scenarios[0].mintpy.network_min_coherence = 1.5;
+        assert!(validate_preset_registry(&bad_reg).is_err());
+
+        let mut bad_looks = load_embedded_preset_registry().expect("valid registry");
+        bad_looks.scenarios[0].hyp3.looks = "99x99".to_owned();
+        assert!(validate_preset_registry(&bad_looks).is_err());
+
+        let mut bad_wf = load_embedded_preset_registry().expect("valid registry");
+        bad_wf.scenarios[0].mintpy.inversion_weight_func = "bogus".to_owned();
+        assert!(validate_preset_registry(&bad_wf).is_err());
+    }
+
+    #[test]
+    fn permafrost_span_warning_is_band_aware() {
+        let c_short = evaluate_preset_physical_warnings(&InsarPhysicalWarningCheckInput {
+            preset_id: Some(InsarStudyAreaPresetId::PermafrostSeasonalFreezeThaw),
+            band: Some(InsarSensorBand::CBand),
+            stack_span_years: Some(1.8),
+            ..Default::default()
+        });
+        assert!(c_short
+            .iter()
+            .any(|w| w.code == "INSAR_WARN_PERMAFROST_SHORT_TIME_SPAN"));
+
+        let l_ok = evaluate_preset_physical_warnings(&InsarPhysicalWarningCheckInput {
+            preset_id: Some(InsarStudyAreaPresetId::PermafrostSeasonalFreezeThaw),
+            band: Some(InsarSensorBand::LBand),
+            stack_span_years: Some(1.8),
+            ionospheric_delay_method: Some("split_spectrum".to_owned()),
+            ..Default::default()
+        });
+        assert!(!l_ok
+            .iter()
+            .any(|w| w.code == "INSAR_WARN_PERMAFROST_SHORT_TIME_SPAN"));
+
+        let l_short = evaluate_preset_physical_warnings(&InsarPhysicalWarningCheckInput {
+            preset_id: Some(InsarStudyAreaPresetId::PermafrostSeasonalFreezeThaw),
+            band: Some(InsarSensorBand::LBand),
+            stack_span_years: Some(1.2),
+            ionospheric_delay_method: Some("split_spectrum".to_owned()),
+            ..Default::default()
+        });
+        assert!(l_short
+            .iter()
+            .any(|w| w.code == "INSAR_WARN_PERMAFROST_SHORT_TIME_SPAN"));
     }
 
     #[test]
