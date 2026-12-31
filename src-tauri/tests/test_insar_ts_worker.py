@@ -22,12 +22,20 @@ SPEC.loader.exec_module(WORKER)
 
 
 class _FakeDataset:
-    def __init__(self, data, record_slices: list | None = None, name: str = "", external=None):
+    def __init__(
+        self,
+        data,
+        record_slices: list | None = None,
+        name: str = "",
+        external=None,
+        is_virtual: bool = False,
+    ):
         self._data = data
         self.shape = np.shape(data)
         self._record_slices = record_slices
         self._name = name
         self.external = external
+        self.is_virtual = is_virtual
 
     def __getitem__(self, key):
         if self._record_slices is not None:
@@ -54,10 +62,18 @@ class _FakeH5File:
         record_slices: list | None = None,
         links: dict | None = None,
         external_datasets: dict | None = None,
+        virtual_datasets: set[str] | None = None,
     ):
         ext_map = external_datasets or {}
+        virt_set = virtual_datasets or set()
         self._datasets = {
-            k: _FakeDataset(v, record_slices=record_slices, name=k, external=ext_map.get(k))
+            k: _FakeDataset(
+                v,
+                record_slices=record_slices,
+                name=k,
+                external=ext_map.get(k),
+                is_virtual=(k in virt_set),
+            )
             for k, v in datasets.items()
         }
         self._links = dict(links or {})
@@ -671,6 +687,155 @@ class InsarTsWorkerModesTests(unittest.TestCase):
         self.assertNotIn("/Users/", scrubbed)
         self.assertNotIn("/home/", scrubbed)
         self.assertNotIn("C:\\Users\\", scrubbed)
+
+    def test_hdf5_virtual_dataset_rejected_and_single_handle_profile_read(self) -> None:
+        vds_file = _FakeH5File(
+            {"velocity": np.zeros((2, 2), dtype=np.float32)},
+            virtual_datasets={"velocity"},
+        )
+        with self.assertRaises(WORKER.WorkerError) as ctx:
+            WORKER._assert_no_hdf5_external_storage(vds_file, "velocity")
+        self.assertEqual(ctx.exception.code, "HDF5_EXTERNAL_STORAGE_BLOCKED")
+
+        # Verify mode_query_profile validates and reads companion files on the exact same open handle.
+        open_counts: dict[str, int] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir, files_map = self._create_synthetic_mintpy(Path(tmp), include_base=False)
+            fake_h5py, fake_pyproj = _build_fake_modules(files_map)
+            orig_open = fake_h5py.File
+
+            def _counting_open(path, mode="r"):
+                name = Path(path).name
+                open_counts[name] = open_counts.get(name, 0) + 1
+                return orig_open(path, mode=mode)
+
+            fake_h5py.File = _counting_open
+            with mock.patch.dict(sys.modules, {"h5py": fake_h5py, "pyproj": fake_pyproj}):
+                res = WORKER.mode_query_profile(
+                    {
+                        "mintpy_dir": str(mintpy_dir),
+                        "start_lat": 19.575,
+                        "start_lon": -99.495,
+                        "end_lat": 19.575,
+                        "end_lon": -99.445,
+                        "n_samples": 2,
+                        "swath_width_m": 0.0,
+                    }
+                )
+        self.assertTrue(res["ok"])
+        self.assertEqual(open_counts.get("maskTempCoh.h5"), 1)
+        self.assertEqual(open_counts.get("temporalCoherence.h5"), 1)
+        self.assertEqual(open_counts.get("geometryGeo.h5"), 1)
+
+    def test_concurrent_layer_profile_budget_and_ultrawide_column_subchunking(self) -> None:
+        # 1. Ultra-wide single-row dataset (3,000,000 cols => 24 MiB > 16 MiB) sub-chunks columns.
+        seen_col_widths: list[int] = []
+
+        class _UltraWideDs:
+            shape = (1, 3_000_000)
+
+            def __getitem__(self, key):
+                r_sl, c_sl = key
+                h = r_sl.stop - r_sl.start
+                w = c_sl.stop - c_sl.start
+                seen_col_widths.append(w)
+                return np.full((h, w), 1.5, dtype=np.float32)
+
+        stats = WORKER._chunked_streaming_stats(_UltraWideDs(), None, scale=1.0, chunk_rows=256)
+        self.assertEqual(stats["valid_pixels"], 3_000_000)
+        self.assertGreater(len(seen_col_widths), 1)
+        self.assertTrue(all(w * 8 <= 16 * 1024 * 1024 for w in seen_col_widths))
+
+        # 2. Multi-layer profile whose single-layer size (1000x1000*8=8 MiB) fits 32 MiB,
+        #    but 2 float layers + mask + 2x headroom = 34 MiB > 32 MiB -> falls back to local reads!
+        vel_slices: list[tuple[int, int]] = []
+
+        class _MultiBudgetDs:
+            shape = (1000, 1000)
+
+            def __init__(self, track: bool = False):
+                self._track = track
+
+            def __getitem__(self, key):
+                if len(key) == 3:
+                    _, r_sl, c_sl = key
+                else:
+                    r_sl, c_sl = key
+                h = r_sl.stop - r_sl.start
+                w = c_sl.stop - c_sl.start
+                if self._track:
+                    vel_slices.append((h, w))
+                return np.full((h, w), -0.01, dtype=np.float32)
+
+        class _MultiBudgetFile:
+            def __init__(self, datasets: dict, attrs: dict):
+                self._datasets = datasets
+                self.attrs = attrs
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __contains__(self, key):
+                return key in self._datasets
+
+            def __getitem__(self, key):
+                return self._datasets[key]
+
+            def get(self, key, getlink=False):
+                return None
+
+            def keys(self):
+                return list(self._datasets.keys())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mintpy_dir = Path(tmp) / "mintpy"
+            mintpy_dir.mkdir(parents=True, exist_ok=True)
+            vel_path = mintpy_dir / "velocity.h5"
+            tcoh_path = mintpy_dir / "temporalCoherence.h5"
+            msk_path = mintpy_dir / "maskTempCoh.h5"
+            for p in (vel_path, tcoh_path, msk_path):
+                p.write_bytes(b"fake-h5")
+            attrs = {
+                "EPSG": "4326",
+                "X_FIRST": "-99.5",
+                "Y_FIRST": "19.6",
+                "X_STEP": "0.001",
+                "Y_STEP": "-0.001",
+                "WAVELENGTH": "0.05546576",
+                "ORBIT_DIRECTION": "DESCENDING",
+                "LOS_SIGN": "positive_toward_satellite",
+            }
+            files_map = {
+                str(vel_path.resolve()): _MultiBudgetFile({"velocity": _MultiBudgetDs(track=True)}, attrs),
+                str(tcoh_path.resolve()): _MultiBudgetFile({"temporalCoherence": _MultiBudgetDs()}, attrs),
+                str(msk_path.resolve()): _MultiBudgetFile({"mask": _MultiBudgetDs()}, attrs),
+            }
+            fake_h5py, fake_pyproj = _build_fake_modules(files_map)
+            with (
+                mock.patch.dict(sys.modules, {"h5py": fake_h5py, "pyproj": fake_pyproj}),
+                mock.patch.object(
+                    WORKER,
+                    "lalo_to_row_col",
+                    side_effect=lambda lat, lon, _attrs: (0, 0, 0.0, 0.0) if lon < -99.0 else (999, 999, 0.0, 0.0),
+                ),
+            ):
+                res_multi = WORKER.mode_query_profile(
+                    {
+                        "mintpy_dir": str(mintpy_dir),
+                        "start_lat": 19.6,
+                        "start_lon": -99.5,
+                        "end_lat": 18.6,
+                        "end_lon": -98.5,
+                        "n_samples": 2,
+                        "swath_width_m": 0.0,
+                    }
+                )
+        self.assertTrue(res_multi["ok"])
+        self.assertTrue(vel_slices)
+        self.assertTrue(all(h == 1 and w == 1 for h, w in vel_slices))
 
 
 if __name__ == "__main__":
