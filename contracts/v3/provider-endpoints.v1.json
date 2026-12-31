@@ -245,6 +245,23 @@
       "auth": "none",
       "source_ref": "crates/insar-provider/src/boundary.rs::DATAV_BOUNDARY_ROOT",
       "notes": "Keyless probe against national boundary GeoJSON under DataV areas_v3 root."
+    },
+    {
+      "id": "clms_egms_archive",
+      "name": "CLMS EGMS Archive API",
+      "provider": "egms",
+      "tier": "optional",
+      "url": "https://egms.land.copernicus.eu/insar-api/archive",
+      "method": "GET",
+      "expected_status": [
+        200,
+        401,
+        403
+      ],
+      "timeout_seconds": 15,
+      "auth": "none",
+      "source_ref": "crates/insar-provider/src/egms/client.rs::EGMS_ARCHIVE_API_BASE_URL",
+      "notes": "Keyless origin liveness probe for Copernicus Land Monitoring Service EGMS Archive API; authenticated endpoints return 401 or 403 without a bearer token."
     }
   ]
 }
