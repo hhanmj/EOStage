@@ -18,6 +18,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use insar_agent::skill_catalog::{
+    verify_and_parse_signed_skill_catalog, CatalogRefreshInput, CatalogRefreshOutcome,
+    CatalogSignatureVerifier, ProductionEd25519Verifier, SkillCatalogConfig, SkillCatalogError,
+    SkillCatalogManager, StaticKeysEd25519Verifier, OFFLINE_OVERRIDE_FILENAME,
+};
 use insar_core::control_plane_overlay::{
     verify_and_parse_control_plane_overlay, verify_and_parse_control_plane_overlay_with_keys,
     ControlPlaneOverlayV1, OverlayError, ReleaseNoticeV1, DEFAULT_REFRESH_HINT_SECONDS,
@@ -40,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub const CONTROL_PLANE_DIR_NAME: &str = "control-plane";
+pub const SKILL_CATALOG_OVERRIDE_DIR_NAME: &str = "skill-catalog";
 pub const OVERLAY_CACHE_FILENAME: &str = "control-plane-overlay.v1.json";
 pub const OVERLAY_SIG_CACHE_FILENAME: &str = "control-plane-overlay.v1.json.sig";
 pub const OVERLAY_META_CACHE_FILENAME: &str = "control-plane-meta.v1.json";
@@ -50,6 +56,13 @@ pub const CONTROL_PLANE_OVERLAY_PATH: &str = "/eostage/v1/control-plane/overlay.
 pub const CONTROL_PLANE_SIG_PATH: &str = "/eostage/v1/control-plane/overlay.v1.json.sig";
 pub const CONTROL_PLANE_FALLBACK_OVERLAY_PATH: &str = "/control-plane/overlay.v1.json";
 pub const CONTROL_PLANE_FALLBACK_SIG_PATH: &str = "/control-plane/overlay.v1.json.sig";
+pub const CONTROL_PLANE_SKILL_CATALOG_PATH: &str =
+    "/eostage/v1/control-plane/skill-catalog.v1.json";
+pub const CONTROL_PLANE_SKILL_CATALOG_SIG_PATH: &str =
+    "/eostage/v1/control-plane/skill-catalog.v1.json.sig";
+pub const CONTROL_PLANE_FALLBACK_SKILL_CATALOG_PATH: &str = "/control-plane/skill-catalog.v1.json";
+pub const CONTROL_PLANE_FALLBACK_SKILL_CATALOG_SIG_PATH: &str =
+    "/control-plane/skill-catalog.v1.json.sig";
 
 pub const CONTROL_PLANE_EVENT_NAME: &str = "eostage:control-plane-updated";
 pub const CONTROL_PLANE_MANUAL_DEBOUNCE_SECS: u64 = 60;
@@ -1289,4 +1302,649 @@ pub fn start_background_refresh_thread(app: tauri::AppHandle, app_data_dir: Path
                 std::thread::sleep(Duration::from_secs(next_sleep));
             }
         });
+}
+
+/// Builds the default 3-tier offline-first skill catalog configuration rooted
+/// at `<app_data_dir>/control-plane/` (with optional Tier 1 override under
+/// `<app_data_dir>/skill-catalog/offline-override.v1.json`).
+pub fn skill_catalog_config_at(
+    app_data_dir: &Path,
+    allow_offline_override: bool,
+) -> SkillCatalogConfig {
+    let mut cfg = SkillCatalogConfig::new(cache_dir(app_data_dir));
+    cfg.allow_offline_catalog_override = allow_offline_override;
+    cfg.offline_override_path = Some(
+        app_data_dir
+            .join(SKILL_CATALOG_OVERRIDE_DIR_NAME)
+            .join(OFFLINE_OVERRIDE_FILENAME),
+    );
+    cfg
+}
+
+/// Zero-network synchronous 3-tier skill catalog resolution using production
+/// Ed25519 trust anchors.
+pub fn load_skill_catalog_on_startup(
+    app_data_dir: &Path,
+    allow_offline_override: bool,
+) -> Result<SkillCatalogManager, SkillCatalogError> {
+    load_skill_catalog_on_startup_with_keys(app_data_dir, allow_offline_override, Utc::now(), None)
+}
+
+#[doc(hidden)]
+pub fn load_skill_catalog_on_startup_with_keys(
+    app_data_dir: &Path,
+    allow_offline_override: bool,
+    now_utc: DateTime<Utc>,
+    keys_override: Option<&[TrustedEd25519Key]>,
+) -> Result<SkillCatalogManager, SkillCatalogError> {
+    let cfg = skill_catalog_config_at(app_data_dir, allow_offline_override);
+    match keys_override {
+        Some(keys) => {
+            let verifier = StaticKeysEd25519Verifier::new(keys.to_vec());
+            SkillCatalogManager::resolve_startup(cfg, now_utc.timestamp(), &verifier)
+        }
+        None => SkillCatalogManager::resolve_startup(
+            cfg,
+            now_utc.timestamp(),
+            &ProductionEd25519Verifier,
+        ),
+    }
+}
+
+enum SkillCatalogFetchOutcome {
+    NotModified,
+    Payload {
+        raw_json: Vec<u8>,
+        raw_sig: Vec<u8>,
+        etag: Option<String>,
+    },
+    /// Cryptographic, expiry, rollback, duplicate-key, URL, or size rejection.
+    /// Caller MUST NOT fall back to the static mirror.
+    SecurityRejected {
+        reason_code: String,
+    },
+    /// Transport or HTTP error eligible for fallback mirror retry.
+    TransportFailure {
+        reason_code: String,
+    },
+}
+
+fn fetch_and_verify_skill_catalog_from_origin(
+    target: OriginTarget<'_>,
+    etag: Option<&str>,
+    min_revision: u64,
+    config: &ControlPlaneEndpointConfig,
+    now_utc: DateTime<Utc>,
+    verifier: &dyn CatalogSignatureVerifier,
+) -> SkillCatalogFetchOutcome {
+    let (json_url, _host) = match validate_control_plane_url(
+        target.origin,
+        target.overlay_path,
+        target.is_fallback,
+        config.allow_test_loopback,
+    ) {
+        Ok(v) => v,
+        Err(code) => return SkillCatalogFetchOutcome::SecurityRejected { reason_code: code },
+    };
+    let (sig_url, _) = match validate_control_plane_url(
+        target.origin,
+        target.sig_path,
+        target.is_fallback,
+        config.allow_test_loopback,
+    ) {
+        Ok(v) => v,
+        Err(code) => return SkillCatalogFetchOutcome::SecurityRejected { reason_code: code },
+    };
+
+    let resp = match get_with_direct_then_proxy(&json_url, etag, "application/json") {
+        Ok(r) => r,
+        Err(FetchError::Transport) => {
+            return SkillCatalogFetchOutcome::TransportFailure {
+                reason_code: "CATALOG_UNREACHABLE".to_owned(),
+            };
+        }
+        Err(FetchError::TooLarge) => {
+            return SkillCatalogFetchOutcome::SecurityRejected {
+                reason_code: "CATALOG_TOO_LARGE".to_owned(),
+            };
+        }
+    };
+
+    let status = resp.status();
+    if status == StatusCode::NOT_MODIFIED {
+        return SkillCatalogFetchOutcome::NotModified;
+    }
+    if !status.is_success() {
+        return SkillCatalogFetchOutcome::TransportFailure {
+            reason_code: format!("CATALOG_HTTP_{}", status.as_u16()),
+        };
+    }
+
+    let response_etag = resp
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let raw_json = match read_response_capped(resp, MAX_SIGNED_JSON_BYTES) {
+        Ok(b) => b,
+        Err(FetchError::TooLarge) => {
+            return SkillCatalogFetchOutcome::SecurityRejected {
+                reason_code: "CATALOG_TOO_LARGE".to_owned(),
+            };
+        }
+        Err(FetchError::Transport) => {
+            return SkillCatalogFetchOutcome::TransportFailure {
+                reason_code: "CATALOG_BODY_READ_FAILED".to_owned(),
+            };
+        }
+    };
+
+    let sig_resp = match get_with_direct_then_proxy(&sig_url, None, "text/plain") {
+        Ok(r) => r,
+        Err(FetchError::Transport) => {
+            return SkillCatalogFetchOutcome::TransportFailure {
+                reason_code: "CATALOG_SIG_UNREACHABLE".to_owned(),
+            };
+        }
+        Err(FetchError::TooLarge) => {
+            return SkillCatalogFetchOutcome::SecurityRejected {
+                reason_code: "CATALOG_TOO_LARGE".to_owned(),
+            };
+        }
+    };
+    if !sig_resp.status().is_success() {
+        return SkillCatalogFetchOutcome::TransportFailure {
+            reason_code: format!("CATALOG_SIG_HTTP_{}", sig_resp.status().as_u16()),
+        };
+    }
+    let raw_sig = match read_response_capped(sig_resp, MAX_SIGNATURE_BYTES) {
+        Ok(b) => b,
+        Err(FetchError::TooLarge) => {
+            return SkillCatalogFetchOutcome::SecurityRejected {
+                reason_code: "CATALOG_TOO_LARGE".to_owned(),
+            };
+        }
+        Err(FetchError::Transport) => {
+            return SkillCatalogFetchOutcome::TransportFailure {
+                reason_code: "CATALOG_SIG_READ_FAILED".to_owned(),
+            };
+        }
+    };
+
+    if let Err(err) = verify_and_parse_signed_skill_catalog(
+        &raw_json,
+        &raw_sig,
+        now_utc.timestamp(),
+        min_revision.max(1),
+        false,
+        verifier,
+    ) {
+        return SkillCatalogFetchOutcome::SecurityRejected {
+            reason_code: err.code().to_owned(),
+        };
+    }
+
+    SkillCatalogFetchOutcome::Payload {
+        raw_json,
+        raw_sig,
+        etag: response_etag,
+    }
+}
+
+/// Refreshes the Ed25519-signed skill pack catalog from production origins,
+/// preserving the last-known-good cache on any network or cryptographic failure.
+pub fn refresh_skill_catalog_now(
+    app_data_dir: &Path,
+    allow_offline_override: bool,
+) -> CatalogRefreshOutcome {
+    refresh_skill_catalog_with_config(
+        app_data_dir,
+        &ControlPlaneEndpointConfig {
+            primary_overlay_path: CONTROL_PLANE_SKILL_CATALOG_PATH.to_owned(),
+            primary_sig_path: CONTROL_PLANE_SKILL_CATALOG_SIG_PATH.to_owned(),
+            fallback_overlay_path: CONTROL_PLANE_FALLBACK_SKILL_CATALOG_PATH.to_owned(),
+            fallback_sig_path: CONTROL_PLANE_FALLBACK_SKILL_CATALOG_SIG_PATH.to_owned(),
+            ..ControlPlaneEndpointConfig::default()
+        },
+        allow_offline_override,
+    )
+}
+
+/// Deterministic skill-catalog refresh accepting explicit endpoint/key overrides
+/// (used by loopback integration tests).
+#[doc(hidden)]
+pub fn refresh_skill_catalog_with_config(
+    app_data_dir: &Path,
+    config: &ControlPlaneEndpointConfig,
+    allow_offline_override: bool,
+) -> CatalogRefreshOutcome {
+    let _refresh_guard = match refresh_coordinator_lock().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let now_utc = config.now_override.unwrap_or_else(Utc::now);
+    let owned_static;
+    let verifier: &dyn CatalogSignatureVerifier = match &config.trusted_keys_override {
+        Some(keys) => {
+            owned_static = StaticKeysEd25519Verifier::new(keys.clone());
+            &owned_static
+        }
+        None => &ProductionEd25519Verifier,
+    };
+
+    let catalog_cfg = skill_catalog_config_at(app_data_dir, allow_offline_override);
+    let mut manager =
+        match SkillCatalogManager::resolve_startup(catalog_cfg, now_utc.timestamp(), verifier) {
+            Ok(m) => m,
+            Err(err) => {
+                return CatalogRefreshOutcome::KeptCached {
+                    revision: 0,
+                    active_tier: insar_agent::skill_catalog::CatalogTier::BuiltinEmbedded,
+                    reason_code: err.code().to_owned(),
+                };
+            }
+        };
+
+    let min_revision = manager.verified_cache_revision();
+    let meta_etag = if min_revision > 0 {
+        let meta_path = cache_dir(app_data_dir).join("skill-catalog-meta.v1.json");
+        read_bounded_file(&meta_path, 16 * 1024)
+            .ok()
+            .and_then(|bytes| {
+                serde_json::from_slice::<insar_agent::skill_catalog::SkillCatalogCacheMetaV1>(
+                    &bytes,
+                )
+                .ok()
+            })
+            .and_then(|m| m.etag)
+    } else {
+        None
+    };
+
+    let mut fetch_outcome = fetch_and_verify_skill_catalog_from_origin(
+        OriginTarget {
+            origin: &config.primary_origin,
+            overlay_path: &config.primary_overlay_path,
+            sig_path: &config.primary_sig_path,
+            is_fallback: false,
+        },
+        meta_etag.as_deref(),
+        min_revision,
+        config,
+        now_utc,
+        verifier,
+    );
+
+    // Strictly fall back to static mirror on transport/HTTP errors only — NEVER
+    // on signature, duplicate-key, rollback, expiry, URL, or size rejections.
+    if matches!(
+        fetch_outcome,
+        SkillCatalogFetchOutcome::TransportFailure { .. }
+    ) {
+        if let Some(fallback_origin) = config.fallback_origin.as_deref() {
+            let fallback_outcome = fetch_and_verify_skill_catalog_from_origin(
+                OriginTarget {
+                    origin: fallback_origin,
+                    overlay_path: &config.fallback_overlay_path,
+                    sig_path: &config.fallback_sig_path,
+                    is_fallback: true,
+                },
+                meta_etag.as_deref(),
+                min_revision,
+                config,
+                now_utc,
+                verifier,
+            );
+            if !matches!(
+                fallback_outcome,
+                SkillCatalogFetchOutcome::TransportFailure { .. }
+            ) {
+                fetch_outcome = fallback_outcome;
+            }
+        }
+    }
+
+    match fetch_outcome {
+        SkillCatalogFetchOutcome::NotModified => manager.apply_refresh(
+            CatalogRefreshInput::NotModified,
+            now_utc.timestamp(),
+            verifier,
+        ),
+        SkillCatalogFetchOutcome::Payload {
+            raw_json,
+            raw_sig,
+            etag,
+        } => manager.apply_refresh(
+            CatalogRefreshInput::Payload {
+                raw_json,
+                raw_sig,
+                etag,
+            },
+            now_utc.timestamp(),
+            verifier,
+        ),
+        SkillCatalogFetchOutcome::SecurityRejected { reason_code }
+        | SkillCatalogFetchOutcome::TransportFailure { reason_code } => manager.apply_refresh(
+            CatalogRefreshInput::TransportFailure { reason_code },
+            now_utc.timestamp(),
+            verifier,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod skill_catalog_tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine as _;
+    use chrono::TimeZone;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn make_keypair() -> (Ed25519KeyPair, TrustedEd25519Key) {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut pub_bytes = [0u8; 32];
+        pub_bytes.copy_from_slice(pair.public_key().as_ref());
+        let trusted = TrustedEd25519Key {
+            key_id: "test-skill-cat-key",
+            active: true,
+            public_key_bytes: pub_bytes,
+        };
+        (pair, trusted)
+    }
+
+    fn sign_catalog(pair: &Ed25519KeyPair, raw: &[u8]) -> Vec<u8> {
+        let sig = pair.sign(raw);
+        BASE64_STANDARD.encode(sig.as_ref()).into_bytes()
+    }
+
+    fn sample_catalog_bytes(revision: u64, pack_name: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "artifact_type": "eostage.skill_pack_catalog.v1",
+            "schema_version": 1,
+            "revision": revision,
+            "key_id": "test-skill-cat-key",
+            "published_at": "2026-12-01T00:00:00Z",
+            "expires_at": "2027-05-01T00:00:00Z",
+            "entries": [{
+                "id": "eostage.test.pack",
+                "name": pack_name,
+                "version": "1.0.0",
+                "api_version": "eostage.skill-pack.v1",
+                "min_host_version": "0.2.0",
+                "max_host_version_exclusive": "0.3.0",
+                "content_digest": "a".repeat(64),
+                "permissions": {
+                    "data.read": true,
+                    "task.commit": false,
+                    "script.run": false,
+                    "mcp.tools": false
+                },
+                "summary": "Loopback test pack",
+                "deprecated": false
+            }]
+        }))
+        .unwrap()
+    }
+
+    struct StubServer {
+        origin: String,
+        hits: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl StubServer {
+        fn start(routes: HashMap<String, (u16, Vec<u8>)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits_bg = Arc::clone(&hits);
+            let stop_bg = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            hits_bg.fetch_add(1, Ordering::AcqRel);
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let (status, body) = routes
+                                .get(path)
+                                .cloned()
+                                .unwrap_or((404, b"not found".to_vec()));
+                            let header = format!(
+                                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&body);
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                origin: format!("http://127.0.0.1:{port}"),
+                hits,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for StubServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn skill_catalog_refresh_preserves_cache_and_blocks_mirror_fallback_on_crypto_errors() {
+        let uniq = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("eostage-cp-skill-cat-{uniq}"));
+        let (pair, trusted) = make_keypair();
+        let now = Utc.with_ymd_and_hms(2026, 12, 15, 0, 0, 0).unwrap();
+
+        // 1. Valid rev 2 refresh updates cache and survives cold startup reload.
+        let rev2_json = sample_catalog_bytes(2, "Pack Rev 2");
+        let rev2_sig = sign_catalog(&pair, &rev2_json);
+        let primary_ok = StubServer::start(HashMap::from([
+            (
+                CONTROL_PLANE_SKILL_CATALOG_PATH.to_owned(),
+                (200, rev2_json.clone()),
+            ),
+            (
+                CONTROL_PLANE_SKILL_CATALOG_SIG_PATH.to_owned(),
+                (200, rev2_sig.clone()),
+            ),
+        ]));
+        let cfg = ControlPlaneEndpointConfig {
+            primary_origin: primary_ok.origin.clone(),
+            primary_overlay_path: CONTROL_PLANE_SKILL_CATALOG_PATH.to_owned(),
+            primary_sig_path: CONTROL_PLANE_SKILL_CATALOG_SIG_PATH.to_owned(),
+            fallback_origin: None,
+            fallback_overlay_path: CONTROL_PLANE_FALLBACK_SKILL_CATALOG_PATH.to_owned(),
+            fallback_sig_path: CONTROL_PLANE_FALLBACK_SKILL_CATALOG_SIG_PATH.to_owned(),
+            allow_test_loopback: true,
+            bypass_debounce: true,
+            now_override: Some(now),
+            trusted_keys_override: Some(vec![trusted]),
+        };
+        assert_eq!(
+            refresh_skill_catalog_with_config(&root, &cfg, false),
+            CatalogRefreshOutcome::Updated {
+                previous_revision: 0,
+                new_revision: 2,
+                active_tier: insar_agent::skill_catalog::CatalogTier::VerifiedLocalCache,
+            }
+        );
+        drop(primary_ok);
+
+        let reloaded =
+            load_skill_catalog_on_startup_with_keys(&root, false, now, Some(&[trusted])).unwrap();
+        assert_eq!(reloaded.resolved().catalog.revision, 2);
+
+        // 2. Forged signature -> KeptCached rev 2 and fallback mirror MUST NOT be contacted.
+        let rev3_json = sample_catalog_bytes(3, "Pack Rev 3");
+        let rev3_sig = sign_catalog(&pair, &rev3_json);
+        let forged_primary = StubServer::start(HashMap::from([
+            (
+                CONTROL_PLANE_SKILL_CATALOG_PATH.to_owned(),
+                (200, rev3_json.clone()),
+            ),
+            (
+                CONTROL_PLANE_SKILL_CATALOG_SIG_PATH.to_owned(),
+                (200, BASE64_STANDARD.encode([0u8; 64]).into_bytes()),
+            ),
+        ]));
+        let fallback_rev3 = StubServer::start(HashMap::from([
+            (
+                CONTROL_PLANE_FALLBACK_SKILL_CATALOG_PATH.to_owned(),
+                (200, rev3_json.clone()),
+            ),
+            (
+                CONTROL_PLANE_FALLBACK_SKILL_CATALOG_SIG_PATH.to_owned(),
+                (200, rev3_sig.clone()),
+            ),
+        ]));
+        let cfg_forged = ControlPlaneEndpointConfig {
+            primary_origin: forged_primary.origin.clone(),
+            fallback_origin: Some(fallback_rev3.origin.clone()),
+            ..cfg.clone()
+        };
+        assert_eq!(
+            refresh_skill_catalog_with_config(&root, &cfg_forged, false),
+            CatalogRefreshOutcome::KeptCached {
+                revision: 2,
+                active_tier: insar_agent::skill_catalog::CatalogTier::VerifiedLocalCache,
+                reason_code: "CATALOG_SIGNATURE_INVALID".to_owned(),
+            }
+        );
+        assert_eq!(fallback_rev3.hits.load(Ordering::Acquire), 0);
+        drop(forged_primary);
+
+        // 3. Revision rollback (rev 1) -> KeptCached rev 2 and fallback NOT contacted.
+        let rev1_json = sample_catalog_bytes(1, "Rollback Rev 1");
+        let rev1_sig = sign_catalog(&pair, &rev1_json);
+        let rollback_primary = StubServer::start(HashMap::from([
+            (
+                CONTROL_PLANE_SKILL_CATALOG_PATH.to_owned(),
+                (200, rev1_json),
+            ),
+            (
+                CONTROL_PLANE_SKILL_CATALOG_SIG_PATH.to_owned(),
+                (200, rev1_sig),
+            ),
+        ]));
+        let cfg_rollback = ControlPlaneEndpointConfig {
+            primary_origin: rollback_primary.origin.clone(),
+            fallback_origin: Some(fallback_rev3.origin.clone()),
+            ..cfg.clone()
+        };
+        assert_eq!(
+            refresh_skill_catalog_with_config(&root, &cfg_rollback, false),
+            CatalogRefreshOutcome::KeptCached {
+                revision: 2,
+                active_tier: insar_agent::skill_catalog::CatalogTier::VerifiedLocalCache,
+                reason_code: "CATALOG_REVISION_ROLLBACK".to_owned(),
+            }
+        );
+        assert_eq!(fallback_rev3.hits.load(Ordering::Acquire), 0);
+        drop(rollback_primary);
+
+        // 4. Primary 503 transport failure -> falls back to mirror and updates to rev 3.
+        let primary_503 = StubServer::start(HashMap::from([(
+            CONTROL_PLANE_SKILL_CATALOG_PATH.to_owned(),
+            (503, b"service unavailable".to_vec()),
+        )]));
+        let cfg_503 = ControlPlaneEndpointConfig {
+            primary_origin: primary_503.origin.clone(),
+            fallback_origin: Some(fallback_rev3.origin.clone()),
+            ..cfg.clone()
+        };
+        assert_eq!(
+            refresh_skill_catalog_with_config(&root, &cfg_503, false),
+            CatalogRefreshOutcome::Updated {
+                previous_revision: 2,
+                new_revision: 3,
+                active_tier: insar_agent::skill_catalog::CatalogTier::VerifiedLocalCache,
+            }
+        );
+        drop(primary_503);
+        drop(fallback_rev3);
+
+        // 5. Duplicate JSON keys -> KeptCached rev 3.
+        let dup_json = br#"{"artifact_type":"eostage.skill_pack_catalog.v1","schema_version":1,"revision":4,"revision":4,"key_id":"test-skill-cat-key","published_at":"2026-12-01T00:00:00Z","expires_at":"2027-05-01T00:00:00Z","entries":[]}"#.to_vec();
+        let dup_sig = sign_catalog(&pair, &dup_json);
+        let dup_primary = StubServer::start(HashMap::from([
+            (CONTROL_PLANE_SKILL_CATALOG_PATH.to_owned(), (200, dup_json)),
+            (
+                CONTROL_PLANE_SKILL_CATALOG_SIG_PATH.to_owned(),
+                (200, dup_sig),
+            ),
+        ]));
+        let cfg_dup = ControlPlaneEndpointConfig {
+            primary_origin: dup_primary.origin.clone(),
+            fallback_origin: None,
+            ..cfg.clone()
+        };
+        assert_eq!(
+            refresh_skill_catalog_with_config(&root, &cfg_dup, false),
+            CatalogRefreshOutcome::KeptCached {
+                revision: 3,
+                active_tier: insar_agent::skill_catalog::CatalogTier::VerifiedLocalCache,
+                reason_code: "CATALOG_DUPLICATE_KEY".to_owned(),
+            }
+        );
+        drop(dup_primary);
+
+        // 6. Both primary & fallback failing preserves rev 3 last-known-good cache.
+        let dead_cfg = ControlPlaneEndpointConfig {
+            primary_origin: "http://127.0.0.1:9".to_owned(),
+            fallback_origin: None,
+            ..cfg
+        };
+        match refresh_skill_catalog_with_config(&root, &dead_cfg, false) {
+            CatalogRefreshOutcome::KeptCached {
+                revision,
+                active_tier,
+                ..
+            } => {
+                assert_eq!(revision, 3);
+                assert_eq!(
+                    active_tier,
+                    insar_agent::skill_catalog::CatalogTier::VerifiedLocalCache
+                );
+            }
+            other => panic!("expected KeptCached, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -2876,6 +2876,16 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
                     if !plugin.enabled {
                         continue;
                     }
+                    let plugin_dir = PathBuf::from(&plugin.install_path);
+                    let skill_pack_state = load_skill_pack_context(Some(data_dir), &plugin_dir);
+                    if let Err(_denied) = skill_pack_state {
+                        continue;
+                    }
+                    if let Ok(Some((_, _, perms))) = skill_pack_state {
+                        if !perms.has(insar_agent::skill_pack::SkillPackCapability::DataRead) {
+                            continue;
+                        }
+                    }
                     let mut bundled = plugin.bundled_skills;
                     bundled.sort_by(|a, b| a.id.cmp(&b.id));
                     for skill in bundled {
@@ -2927,7 +2937,238 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
         &resolved_skills,
         AVAILABLE_SKILLS_MAX_CHARS,
     ));
+    if let Some(catalog_note) = render_skill_catalog_summary(app_data_dir) {
+        prompt.push('\n');
+        prompt.push_str(&catalog_note);
+    }
     prompt
+}
+
+fn render_skill_catalog_summary(app_data_dir: Option<&Path>) -> Option<String> {
+    let manager = match app_data_dir {
+        Some(data_dir) => crate::control_plane::load_skill_catalog_on_startup(data_dir, false).ok(),
+        None => {
+            let cfg = insar_agent::skill_catalog::SkillCatalogConfig::new(
+                std::env::temp_dir().join("eostage-skill-catalog-embedded-only"),
+            );
+            insar_agent::skill_catalog::SkillCatalogManager::resolve_startup(
+                cfg,
+                chrono::Utc::now().timestamp(),
+                &insar_agent::skill_catalog::ProductionEd25519Verifier,
+            )
+            .ok()
+        }
+    }?;
+    let resolved = manager.resolved();
+    let tier = match resolved.active_tier {
+        insar_agent::skill_catalog::CatalogTier::OfflineOverride => "offline_override",
+        insar_agent::skill_catalog::CatalogTier::VerifiedLocalCache => "verified_local_cache",
+        insar_agent::skill_catalog::CatalogTier::BuiltinEmbedded => "builtin_embedded",
+    };
+    let compat_count = resolved
+        .runtime_compatible_packs(env!("CARGO_PKG_VERSION"))
+        .len();
+    let stale_flag = if resolved.stale_offline {
+        "true"
+    } else {
+        "false"
+    };
+    Some(format!(
+        "<skill_catalog tier=\"{tier}\" revision=\"{}\" compatible_packs=\"{compat_count}\" stale_offline=\"{stale_flag}\" />",
+        resolved.catalog.revision
+    ))
+}
+
+#[derive(Debug)]
+struct VerifiedSkillPackContext {
+    manifest: insar_agent::skill_pack::SkillPackManifestV1,
+    digest: String,
+}
+
+fn load_skill_pack_context(
+    app_data_dir: Option<&Path>,
+    skill_pack_root: &Path,
+) -> Result<
+    Option<(
+        insar_agent::skill_pack::SkillPackManifestV1,
+        String,
+        insar_agent::skill_pack::SkillPackPermissions,
+    )>,
+    Value,
+> {
+    use insar_agent::semver_gate::HostCompatibility;
+    use insar_agent::skill_pack::{
+        compute_canonical_content_digest_hex, SkillPackGrantStore, SkillPackManifestV1,
+        SkillPackPermissions, MAX_SKILL_PACK_MANIFEST_BYTES,
+    };
+    use std::io::Read as _;
+
+    let manifest_path = skill_pack_root.join(crate::application::SKILL_PACK_MANIFEST_FILENAME);
+    let meta = match std::fs::symlink_metadata(&manifest_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(json!({
+                "ok": false,
+                "error": "FILE_OUTSIDE_ALLOWLIST",
+                "recoverable": false,
+                "message": format!("skill pack manifest could not be inspected: {err}"),
+            }));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(json!({
+            "ok": false,
+            "error": "FILE_OUTSIDE_ALLOWLIST",
+            "recoverable": false,
+            "message": "skill pack manifest must be a regular non-symlink file",
+        }));
+    }
+    if meta.len() > MAX_SKILL_PACK_MANIFEST_BYTES as u64 {
+        return Err(json!({
+            "ok": false,
+            "error": "DIGEST_MISMATCH",
+            "recoverable": false,
+            "message": "skill pack manifest exceeds maximum allowed size",
+        }));
+    }
+    let file = std::fs::File::open(&manifest_path).map_err(|e| {
+        json!({
+            "ok": false,
+            "error": "FILE_OUTSIDE_ALLOWLIST",
+            "recoverable": false,
+            "message": format!("failed to open skill pack manifest: {e}"),
+        })
+    })?;
+    let mut raw = Vec::new();
+    file.take((MAX_SKILL_PACK_MANIFEST_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| {
+            json!({
+                "ok": false,
+                "error": "DIGEST_MISMATCH",
+                "recoverable": false,
+                "message": format!("failed to read skill pack manifest: {e}"),
+            })
+        })?;
+    if raw.len() > MAX_SKILL_PACK_MANIFEST_BYTES {
+        return Err(json!({
+            "ok": false,
+            "error": "DIGEST_MISMATCH",
+            "recoverable": false,
+            "message": "skill pack manifest exceeds maximum allowed size",
+        }));
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| {
+        json!({
+            "ok": false,
+            "error": "DIGEST_MISMATCH",
+            "recoverable": false,
+            "message": "skill pack manifest must be valid UTF-8",
+        })
+    })?;
+    let manifest = SkillPackManifestV1::parse_json(text).map_err(|e| {
+        json!({
+            "ok": false,
+            "error": "DIGEST_MISMATCH",
+            "recoverable": false,
+            "message": e.to_string(),
+        })
+    })?;
+
+    let host_version = env!("CARGO_PKG_VERSION");
+    match manifest.evaluate_host_compatibility(host_version) {
+        HostCompatibility::Compatible => {}
+        HostCompatibility::Incompatible {
+            reason,
+            host_version,
+            min_host_version,
+            max_host_version_exclusive,
+        } => {
+            return Err(json!({
+                "ok": false,
+                "pack_id": manifest.id,
+                "error": "HOST_VERSION_INCOMPATIBLE",
+                "recoverable": false,
+                "reason": reason,
+                "host_version": host_version,
+                "min_host_version": min_host_version,
+                "max_host_version_exclusive": max_host_version_exclusive,
+            }));
+        }
+    }
+
+    let digest = compute_canonical_content_digest_hex(&manifest, skill_pack_root).map_err(|e| {
+        json!({
+            "ok": false,
+            "pack_id": manifest.id,
+            "error": "DIGEST_MISMATCH",
+            "recoverable": false,
+            "message": e.to_string(),
+        })
+    })?;
+
+    let effective = if let Some(data_dir) = app_data_dir {
+        let grants = SkillPackGrantStore::load_from_path(
+            &data_dir.join(crate::application::SKILL_PACK_GRANTS_REL_PATH),
+        )
+        .map_err(|e| {
+            json!({
+                "ok": false,
+                "pack_id": manifest.id,
+                "error": "PERMISSION_DENIED",
+                "recoverable": false,
+                "message": e.to_string(),
+            })
+        })?;
+        grants
+            .verify_pinned_digest(&manifest.id, &digest)
+            .map_err(|e| {
+                json!({
+                    "ok": false,
+                    "pack_id": manifest.id,
+                    "error": "DIGEST_MISMATCH",
+                    "recoverable": false,
+                    "message": e.to_string(),
+                })
+            })?;
+        grants.effective_permissions(&manifest, &digest, SkillPackPermissions::allow_all())
+    } else {
+        SkillPackPermissions::deny_all()
+    };
+
+    Ok(Some((manifest, digest, effective)))
+}
+
+fn read_verified_skill_pack_file(
+    pack_root: &Path,
+    ctx: &VerifiedSkillPackContext,
+    rel_str: &str,
+) -> Result<String, Value> {
+    use insar_agent::skill_pack::{read_allowlisted_file_strict, SkillPackError};
+
+    match read_allowlisted_file_strict(pack_root, &ctx.manifest, rel_str) {
+        Ok(bytes) => Ok(truncate_skill_utf8(&bytes)),
+        Err(err) => {
+            let code = match err {
+                SkillPackError::FileOutsideAllowlist { .. }
+                | SkillPackError::InvalidFilePath { .. }
+                | SkillPackError::SymlinkEscape { .. }
+                | SkillPackError::PathEscape { .. }
+                | SkillPackError::NotARegularFile { .. } => "FILE_OUTSIDE_ALLOWLIST",
+                _ => "DIGEST_MISMATCH",
+            };
+            Err(json!({
+                "ok": false,
+                "error": code,
+                "recoverable": false,
+                "pack_id": ctx.manifest.id,
+                "content_digest": ctx.digest,
+                "file_path": rel_str,
+                "message": err.to_string(),
+            }))
+        }
+    }
 }
 
 fn l1_skill_category(discipline: &str) -> (u8, &'static str) {
@@ -3415,12 +3656,82 @@ fn execute_skill_read(app_data_dir: Option<&Path>, input: &Value) -> Value {
         });
     };
 
+    let mut pack_root_and_ctx: Option<(PathBuf, VerifiedSkillPackContext)> = None;
+    let available_files: Vec<String> = if source_label.starts_with("plugin:") {
+        if let Some(data_dir) = app_data_dir {
+            let plugin_id = source_label.strip_prefix("plugin:").unwrap_or("");
+            let plugin_root = data_dir.join("plugins").join(plugin_id);
+            match load_skill_pack_context(Some(data_dir), &plugin_root) {
+                Ok(Some((manifest, digest, effective))) => {
+                    if !effective.has(insar_agent::skill_pack::SkillPackCapability::DataRead) {
+                        return json!({
+                            "ok": false,
+                            "skill_id": skill_id,
+                            "pack_id": manifest.id,
+                            "error": "PERMISSION_DENIED",
+                            "recoverable": false,
+                            "message": "该技能包尚未授予 data.read 权限",
+                        });
+                    }
+                    let allowlist: Vec<String> =
+                        manifest.files.iter().map(|f| f.path.clone()).collect();
+                    pack_root_and_ctx =
+                        Some((plugin_root, VerifiedSkillPackContext { manifest, digest }));
+                    allowlist
+                }
+                Ok(None) => available_files,
+                Err(mut err_json) => {
+                    err_json["skill_id"] = json!(skill_id);
+                    return err_json;
+                }
+            }
+        } else {
+            available_files
+        }
+    } else {
+        available_files
+    };
+
     if let Some(query) = input
         .get("query")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if let Some((pack_root, ctx)) = &pack_root_and_ctx {
+            let needle = query.to_ascii_lowercase();
+            let mut hits = Vec::new();
+            for rel_str in &available_files {
+                let Ok(text) = read_verified_skill_pack_file(pack_root, ctx, rel_str) else {
+                    continue;
+                };
+                for (idx, line) in text.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(&needle) {
+                        let raw_snippet: String = line.trim().chars().take(220).collect();
+                        hits.push(json!({
+                            "file_path": rel_str,
+                            "line": idx + 1,
+                            "snippet": sanitize_skill_markdown_for_tool_result(&raw_snippet),
+                        }));
+                        if hits.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+                if hits.len() >= 8 {
+                    break;
+                }
+            }
+            return json!({
+                "ok": true,
+                "skill_id": skill_id,
+                "source": source_label,
+                "content_digest": ctx.digest,
+                "query": query,
+                "available_files": available_files,
+                "matches": hits,
+            });
+        }
         let matches = search_skill_matches(
             &skill_dir,
             &source_label,
@@ -3467,6 +3778,25 @@ fn execute_skill_read(app_data_dir: Option<&Path>, input: &Value) -> Value {
                 }
             };
             let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+            if let Some((pack_root, ctx)) = &pack_root_and_ctx {
+                match read_verified_skill_pack_file(pack_root, ctx, &rel_str) {
+                    Ok(content) => {
+                        let bytes = content.len();
+                        files_out.push(json!({
+                            "file_path": rel_str,
+                            "path": rel_str,
+                            "bytes": bytes,
+                            "content": sanitize_skill_markdown_for_tool_result(&content),
+                        }));
+                        continue;
+                    }
+                    Err(mut err_json) => {
+                        err_json["skill_id"] = json!(skill_id);
+                        err_json["available_files"] = json!(available_files);
+                        return err_json;
+                    }
+                }
+            }
             match resolve_skill_text_content(
                 &skill_dir,
                 &source_label,
@@ -3536,6 +3866,24 @@ fn execute_skill_read(app_data_dir: Option<&Path>, input: &Value) -> Value {
         }
     };
     let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+    if let Some((pack_root, ctx)) = &pack_root_and_ctx {
+        return match read_verified_skill_pack_file(pack_root, ctx, &rel_str) {
+            Ok(content) => json!({
+                "ok": true,
+                "skill_id": skill_id,
+                "source": source_label,
+                "content_digest": ctx.digest,
+                "file_path": rel_str,
+                "available_files": available_files,
+                "content": sanitize_skill_markdown_for_tool_result(&content),
+            }),
+            Err(mut err_json) => {
+                err_json["skill_id"] = json!(skill_id);
+                err_json["available_files"] = json!(available_files);
+                err_json
+            }
+        };
+    }
 
     match resolve_skill_text_content(
         &skill_dir,
@@ -13520,6 +13868,212 @@ data: [DONE]
             crate::application::load_effective_mcp_connectors_at(&root, &rt_plugins)
                 .iter()
                 .any(|c| c.id == "plugin-mcp-owned-srv")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn declarative_skill_pack_enforces_allowlist_digest_semver_and_mcp_opt_in() {
+        use insar_agent::skill_pack::{
+            compute_canonical_content_digest_hex, sha256_hex, SkillPackCapability,
+            SkillPackGrantStore, SkillPackManifestV1,
+        };
+
+        let uniq = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("eostage-skill-pack-s3-{uniq}"));
+        let rt_plugins = root.join("empty-rt");
+        let plugin_dir = root.join("plugins").join("eostage-test-decl-pack");
+        let skill_dir = plugin_dir.join("skills").join("decl-pack-skill");
+        std::fs::create_dir_all(&rt_plugins).unwrap();
+        std::fs::create_dir_all(&skill_dir).unwrap();
+
+        let skill_md = b"# Declarative Skill\nStep 1: inspect coherence.\n";
+        let schema_json = br#"{"type":"object","properties":{},"additionalProperties":false}"#;
+        let skill_rel = "skills/decl-pack-skill/SKILL.md";
+        let schema_rel = "schemas/check.json";
+        std::fs::write(plugin_dir.join(skill_rel), skill_md).unwrap();
+        std::fs::create_dir_all(plugin_dir.join("schemas")).unwrap();
+        std::fs::write(plugin_dir.join(schema_rel), schema_json).unwrap();
+        // Sibling unlisted file simulating secret leakage attempt (Threat T7).
+        std::fs::write(plugin_dir.join("unlisted.txt"), b"DO_NOT_READ").unwrap();
+
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            serde_json::to_string(&json!({
+                "id": "eostage-test-decl-pack",
+                "name": "Declarative Test Pack",
+                "version": "1.0.0",
+                "enabled": true,
+                "bundledSkills": [{
+                    "id": "decl-pack-skill",
+                    "name": "Decl Pack Skill",
+                    "description": "Allowlisted skill",
+                    "path": skill_rel
+                }],
+                "bundledConnectors": [{
+                    "id": "decl-pack-mcp",
+                    "name": "Decl Pack MCP",
+                    "transport": "http",
+                    "endpoint": "https://decl.example.invalid/mcp",
+                    "description": "Opt-in only connector"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let write_manifest = |min_host: &str, max_host: &str| {
+            let manifest = json!({
+                "schema_version": 1,
+                "id": "eostage.test.decl-pack",
+                "name": "Declarative Test Pack",
+                "version": "1.0.0",
+                "api_version": "eostage.skill-pack.v1",
+                "min_host_version": min_host,
+                "max_host_version_exclusive": max_host,
+                "permissions": {
+                    "data.read": true,
+                    "task.commit": false,
+                    "script.run": false,
+                    "mcp.tools": true
+                },
+                "files": [
+                    {
+                        "path": schema_rel,
+                        "kind": "schema",
+                        "sha256": sha256_hex(schema_json),
+                        "size_bytes": schema_json.len()
+                    },
+                    {
+                        "path": skill_rel,
+                        "kind": "entrypoint",
+                        "sha256": sha256_hex(skill_md),
+                        "size_bytes": skill_md.len()
+                    }
+                ],
+                "lifetime": {
+                    "session_scoped_handles": true,
+                    "max_job_ttl_seconds": 1800,
+                    "cleanup_on_session_close": true
+                },
+                "mcp_exposure": {
+                    "mode": "catalog_first",
+                    "tools": [{
+                        "tool_id": "decl.check",
+                        "execution_mode": "sync_read",
+                        "tier": "read",
+                        "schema_file": schema_rel
+                    }]
+                }
+            });
+            let text = serde_json::to_string_pretty(&manifest).unwrap();
+            std::fs::write(plugin_dir.join("skill-pack.manifest.v1.json"), &text).unwrap();
+            SkillPackManifestV1::parse_json(&text).unwrap()
+        };
+
+        let manifest = write_manifest("0.2.0", "0.3.0");
+        let digest = compute_canonical_content_digest_hex(&manifest, &plugin_dir).unwrap();
+        let grants_path = root.join(crate::application::SKILL_PACK_GRANTS_REL_PATH);
+
+        // 1. Default-deny before any grant: skill_read denied, MCP connector suppressed.
+        let ungranted = execute_skill_read(
+            Some(&root),
+            &json!({ "skill_id": "decl-pack-skill", "file_path": skill_rel }),
+        );
+        assert_eq!(ungranted["ok"], false, "{ungranted}");
+        assert_eq!(ungranted["error"], "PERMISSION_DENIED", "{ungranted}");
+        assert_eq!(ungranted["recoverable"], false, "{ungranted}");
+        assert!(
+            !crate::application::load_effective_mcp_connectors_at(&root, &rt_plugins)
+                .iter()
+                .any(|c| c.id == "decl-pack-mcp")
+        );
+
+        // 2. Grant data.read only (Threat T9): local read works, MCP connector MUST remain suppressed.
+        let mut store = SkillPackGrantStore::new();
+        store.enable_local_read(&manifest.id, &digest).unwrap();
+        store.save_atomic(&grants_path).unwrap();
+
+        let ok_read = execute_skill_read(
+            Some(&root),
+            &json!({ "skill_id": "decl-pack-skill", "file_path": skill_rel }),
+        );
+        assert_eq!(ok_read["ok"], true, "{ok_read}");
+        assert_eq!(ok_read["content_digest"], digest);
+        assert!(
+            !crate::application::load_effective_mcp_connectors_at(&root, &rt_plugins)
+                .iter()
+                .any(|c| c.id == "decl-pack-mcp")
+        );
+        let probe_err =
+            crate::application::resolve_connector_for_probe_at(&root, &rt_plugins, "decl-pack-mcp")
+                .unwrap_err();
+        assert!(probe_err.contains("MCP_TOOLS_NOT_OPTED_IN"), "{probe_err}");
+
+        // 3. Threat T7: unlisted sibling file rejected with FILE_OUTSIDE_ALLOWLIST.
+        let outside = execute_skill_read(
+            Some(&root),
+            &json!({ "skill_id": "decl-pack-skill", "file_path": "unlisted.txt" }),
+        );
+        assert_eq!(outside["ok"], false, "{outside}");
+        assert_eq!(outside["error"], "FILE_OUTSIDE_ALLOWLIST", "{outside}");
+        assert_eq!(outside["recoverable"], false, "{outside}");
+
+        // 4. Explicit mcp.tools opt-in bound to digest exposes connector.
+        store
+            .set_permission(&manifest.id, &digest, SkillPackCapability::McpTools, true)
+            .unwrap();
+        store.save_atomic(&grants_path).unwrap();
+        assert!(
+            crate::application::load_effective_mcp_connectors_at(&root, &rt_plugins)
+                .iter()
+                .any(|c| c.id == "decl-pack-mcp")
+        );
+
+        // 5. Threat T6/T8: tampering file content invalidates digest & suppresses both read and MCP.
+        std::fs::write(plugin_dir.join(skill_rel), b"# Tampered\n").unwrap();
+        let tampered = execute_skill_read(
+            Some(&root),
+            &json!({ "skill_id": "decl-pack-skill", "file_path": skill_rel }),
+        );
+        assert_eq!(tampered["ok"], false, "{tampered}");
+        assert_eq!(tampered["error"], "DIGEST_MISMATCH", "{tampered}");
+        assert_eq!(tampered["recoverable"], false, "{tampered}");
+        assert!(
+            !crate::application::load_effective_mcp_connectors_at(&root, &rt_plugins)
+                .iter()
+                .any(|c| c.id == "decl-pack-mcp")
+        );
+        // Restore file bytes.
+        std::fs::write(plugin_dir.join(skill_rel), skill_md).unwrap();
+
+        // 6. Threat T12: incompatible SemVer host range rejected and hidden from prompt & MCP.
+        let _incompat = write_manifest("0.9.0", "1.0.0");
+        let incompat_res = execute_skill_read(
+            Some(&root),
+            &json!({ "skill_id": "decl-pack-skill", "file_path": skill_rel }),
+        );
+        assert_eq!(incompat_res["ok"], false, "{incompat_res}");
+        assert_eq!(
+            incompat_res["error"], "HOST_VERSION_INCOMPATIBLE",
+            "{incompat_res}"
+        );
+        assert_eq!(incompat_res["recoverable"], false, "{incompat_res}");
+        let prompt = build_desktop_extension_system_prompt(Some(&root));
+        assert!(!prompt.contains("decl-pack-skill"));
+        assert!(prompt.contains("<skill_catalog tier="));
+        assert!(
+            !crate::application::load_effective_mcp_connectors_at(&root, &rt_plugins)
+                .iter()
+                .any(|c| c.id == "decl-pack-mcp")
         );
 
         let _ = std::fs::remove_dir_all(&root);

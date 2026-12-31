@@ -14,9 +14,11 @@
 //!   agents cannot bypass EOStage user approval even in `--yolo` / `AutoApprove` mode.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::{self, JoinHandle};
@@ -36,6 +38,15 @@ use insar_agent::script_artifact::{
     ScriptRevisionSource,
 };
 use insar_agent::session::StoreAccess;
+use insar_agent_mcp::catalog_protocol::{
+    CAPABILITY_PROFILE_CATALOG_V1, META_TOOL_CATALOG, META_TOOL_EXECUTE, META_TOOL_JOB,
+    META_TOOL_READ_RESULT, META_TOOL_SCHEMA,
+};
+use insar_agent_mcp::output_confinement::validate_output_name;
+use insar_agent_mcp::recoverable_error::{McpErrorCode, StructuredMcpError};
+use insar_agent_mcp::session_jobs::{SessionId, SessionJobRegistry};
+use insar_agent_mcp::{LegacyMcpCatalogAdapter, McpClient, RemoteTool};
+use insar_agent_model::{ErrorKind, ModelError};
 use insar_application_service::{
     ApplicationAoiState, ApplicationCatalogSearchAndFreezeRequest, ApplicationWorkingAoi,
     StoreBatchPageRequest,
@@ -45,6 +56,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tauri::Manager;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::AgentHostState;
 use crate::application::ApplicationServiceState;
@@ -341,6 +353,98 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
     ]
 }
 
+/// Returns the 5 catalog-first progressive discovery meta-tool definitions
+/// (`eostage.catalog.v1` capability profile) served alongside the 10 legacy tools.
+pub fn catalog_meta_tool_specs() -> Vec<McpToolSpec> {
+    vec![
+        McpToolSpec {
+            name: "eostage_catalog",
+            description: "List compact paginated summaries of available EOStage MCP tools without full JSON schemas.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "query": { "type": "string", "description": "Optional substring filter over tool_id, title, and summary" },
+                    "group": { "type": "string", "description": "Optional tool group filter" },
+                    "pack_id": { "type": "string", "description": "Optional skill pack identifier filter" },
+                    "execution_mode": { "type": "string", "enum": ["sync_read", "async_job"] },
+                    "cursor": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_schema",
+            description: "Fetch the full parameter JSON Schema, execution mode, tier, and result-handle metadata for one tool_id.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tool_id"],
+                "properties": {
+                    "tool_id": { "type": "string", "minLength": 1 }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_execute",
+            description: "Validate parameters and invoke a catalog tool (honoring confirmation gates, 20 GB safety rail, and output confinement).",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tool_id"],
+                "properties": {
+                    "tool_id": { "type": "string", "minLength": 1 },
+                    "params": { "type": "object", "default": {} },
+                    "idempotency_key": { "type": "string" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_job",
+            description: "Inspect status, terminal result metadata, or cancel a session-owned async job.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": { "type": "string", "pattern": "^job_[a-f0-9]{32}$" },
+                    "action": { "type": "string", "enum": ["status", "result", "cancel"], "default": "status" }
+                }
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_read_result",
+            description: "Read bounded redacted output strictly by session-scoped result_id handle (never accepts arbitrary filesystem paths).",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["result_id"],
+                "properties": {
+                    "result_id": { "type": "string", "pattern": "^res_[a-f0-9]{32}$" },
+                    "offset_bytes": { "type": "integer", "minimum": 0, "default": 0 },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 131072 }
+                }
+            }),
+        },
+    ]
+}
+
+fn map_catalog_meta_tool_name(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "eostage_catalog" => Some(META_TOOL_CATALOG),
+        "eostage_schema" => Some(META_TOOL_SCHEMA),
+        "eostage_execute" => Some(META_TOOL_EXECUTE),
+        "eostage_job" => Some(META_TOOL_JOB),
+        "eostage_read_result" => Some(META_TOOL_READ_RESULT),
+        _ => None,
+    }
+}
+
 struct ConnSlotGuard {
     active: Arc<AtomicUsize>,
 }
@@ -357,6 +461,7 @@ pub struct McpLoopbackServer {
     session_id: String,
     shutdown: Arc<AtomicBool>,
     backend: Arc<dyn McpHostBackend>,
+    session_jobs: Arc<SessionJobRegistry>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -384,6 +489,9 @@ impl McpLoopbackServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
         let backend_for_shutdown = Arc::clone(&backend);
+        let session_jobs = Arc::new(SessionJobRegistry::default());
+        let session_jobs_bg = Arc::clone(&session_jobs);
+        let session_jobs_for_shutdown = Arc::clone(&session_jobs);
         let session_id_bg = session_id.clone();
         let secret_for_redaction = Arc::new(bearer_token);
         let active_conns = Arc::new(AtomicUsize::new(0));
@@ -416,6 +524,7 @@ impl McpLoopbackServer {
                             };
                             let auth_c = Arc::clone(&auth);
                             let backend_c = Arc::clone(&backend);
+                            let jobs_c = Arc::clone(&session_jobs_bg);
                             let sid_c = session_id_bg.clone();
                             let secret_c = Arc::clone(&secret_for_redaction);
                             if thread::Builder::new()
@@ -429,6 +538,7 @@ impl McpLoopbackServer {
                                         &auth_c,
                                         &secret_c,
                                         backend_c.as_ref(),
+                                        &jobs_c,
                                     );
                                 })
                                 .is_err()
@@ -455,6 +565,7 @@ impl McpLoopbackServer {
             session_id,
             shutdown,
             backend: backend_for_shutdown,
+            session_jobs: session_jobs_for_shutdown,
             handle: Some(handle),
         })
     }
@@ -471,10 +582,18 @@ impl McpLoopbackServer {
         &self.session_id
     }
 
+    /// Borrow the session-scoped job and result-handle registry owned by this server.
+    pub fn session_jobs(&self) -> &Arc<SessionJobRegistry> {
+        &self.session_jobs
+    }
+
     /// Gracefully stops the accept loop, cancels session-owned compute runs,
-    /// and joins the listener thread.
+    /// closes and tombstones all session result handles, and joins the listener thread.
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        if let Ok(sid) = SessionId::new(&self.session_id) {
+            let _ = self.session_jobs.close_session(&sid);
+        }
         self.backend.cancel_active_runs();
         // Poke the listener once in case of platform-specific wake latency.
         let _ = TcpStream::connect_timeout(
@@ -541,6 +660,7 @@ fn handle_http_connection(
     auth: &BearerTokenAuth,
     raw_token_for_redaction: &str,
     backend: &dyn McpHostBackend,
+    session_jobs: &Arc<SessionJobRegistry>,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
@@ -739,7 +859,13 @@ fn handle_http_connection(
         }
     };
 
-    match dispatch_mcp_jsonrpc(&req, session_id, raw_token_for_redaction, backend) {
+    match dispatch_mcp_jsonrpc_with_registry(
+        &req,
+        session_id,
+        raw_token_for_redaction,
+        backend,
+        session_jobs,
+    ) {
         Some(resp) => write_http_json(&mut stream, 200, "OK", &resp),
         None => {
             let raw = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -770,12 +896,339 @@ fn write_http_error(stream: &mut TcpStream, status: u16, reason: &str, message: 
     write_http_json(stream, status, reason, &body);
 }
 
-/// Pure JSON-RPC 2.0 MCP dispatcher (also directly callable from unit tests).
+/// Pure JSON-RPC 2.0 MCP dispatcher (backward-compatible entrypoint).
 pub fn dispatch_mcp_jsonrpc(
     req: &Value,
     session_id: &str,
     raw_token_for_redaction: &str,
     backend: &dyn McpHostBackend,
+) -> Option<Value> {
+    let ephemeral_jobs = Arc::new(SessionJobRegistry::default());
+    dispatch_mcp_jsonrpc_with_registry(
+        req,
+        session_id,
+        raw_token_for_redaction,
+        backend,
+        &ephemeral_jobs,
+    )
+}
+
+/// Thin `insar_agent_mcp::McpClient` adapter delegating directly to the host
+/// backend so `LegacyMcpCatalogAdapter` can drive catalog-first discovery,
+/// schema inspection, confirmation-gated execution, and session handles with
+/// zero duplicated protocol logic.
+struct HostBackendMcpClient<'a> {
+    session_id: &'a str,
+    raw_token_for_redaction: &'a str,
+    backend: &'a dyn McpHostBackend,
+    last_error: StdMutex<Option<StructuredMcpError>>,
+}
+
+impl<'a> HostBackendMcpClient<'a> {
+    fn new(
+        session_id: &'a str,
+        raw_token_for_redaction: &'a str,
+        backend: &'a dyn McpHostBackend,
+    ) -> Self {
+        Self {
+            session_id,
+            raw_token_for_redaction,
+            backend,
+            last_error: StdMutex::new(None),
+        }
+    }
+
+    fn take_last_error(&self) -> Option<StructuredMcpError> {
+        self.last_error.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn record_error(&self, err: StructuredMcpError) {
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = Some(err);
+        }
+    }
+}
+
+impl<'a> McpClient for HostBackendMcpClient<'a> {
+    fn list_tools<'b>(
+        &'b self,
+        _cancel: &'b CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RemoteTool>, ModelError>> + Send + 'b>> {
+        Box::pin(async {
+            Ok(builtin_mcp_tool_specs()
+                .into_iter()
+                .map(|spec| RemoteTool {
+                    name: spec.name.to_owned(),
+                    description: spec.description.to_owned(),
+                    input_schema: spec.input_schema,
+                })
+                .collect())
+        })
+    }
+
+    fn call_tool<'b>(
+        &'b self,
+        name: &'b str,
+        arguments: &'b Value,
+        _cancel: &'b CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'b>> {
+        let name = name.to_owned();
+        let arguments = arguments.clone();
+        Box::pin(async move {
+            let Some(spec) = builtin_mcp_tool_specs()
+                .into_iter()
+                .find(|s| s.name == name)
+            else {
+                self.record_error(StructuredMcpError::unknown_tool(&name));
+                return Err(ModelError::new(ErrorKind::Capability, None));
+            };
+            let Some(arg_map) = arguments.as_object() else {
+                self.record_error(StructuredMcpError::invalid_param_type(
+                    "params",
+                    "JSON object",
+                ));
+                return Err(ModelError::new(ErrorKind::Parameter, None));
+            };
+            if let Some(output_name) = arg_map.get("output_name").and_then(Value::as_str) {
+                if let Err(err) = validate_output_name(output_name, &[]) {
+                    self.record_error(err);
+                    return Err(ModelError::new(ErrorKind::Parameter, None));
+                }
+            }
+            match execute_host_tool_checked(
+                self.session_id,
+                self.raw_token_for_redaction,
+                self.backend,
+                &spec,
+                arg_map,
+            ) {
+                Ok(safe_payload) => Ok(safe_payload),
+                Err((code, msg)) => {
+                    let mcp_code = match code {
+                        "USER_REJECTED" | "DOWNLOAD_SIZE_EXCEEDS_LIMIT" => {
+                            McpErrorCode::PermissionDenied
+                        }
+                        "SCRIPT_PREFLIGHT_FAILED" | "DOWNLOAD_PREFLIGHT_FAILED" => {
+                            McpErrorCode::InvalidParamRange
+                        }
+                        _ => McpErrorCode::InternalExecutionError,
+                    };
+                    self.record_error(StructuredMcpError::new(mcp_code, msg));
+                    Err(ModelError::new(ErrorKind::Capability, None))
+                }
+            }
+        })
+    }
+
+    fn shutdown<'b>(&'b self) -> Pin<Box<dyn Future<Output = Result<(), ModelError>> + Send + 'b>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn execute_host_tool_checked(
+    session_id: &str,
+    raw_token_for_redaction: &str,
+    backend: &dyn McpHostBackend,
+    spec: &McpToolSpec,
+    arguments: &Map<String, Value>,
+) -> Result<Value, (&'static str, String)> {
+    let tool_name = spec.name;
+    let mut exec_arguments = arguments.clone();
+    // Strip internal server-pinned keys so callers can never spoof revision pins.
+    exec_arguments.remove("__pinned_version");
+    exec_arguments.remove("__pinned_code_sha256");
+
+    // Server-side secondary confirmation gate for Tier::Confirm tools.
+    if spec.tier == McpToolTier::Confirm {
+        let mut preview_args = exec_arguments.clone();
+        let mut summary = confirm_summary_for_tool(tool_name, &exec_arguments);
+
+        if tool_name == "eostage_code_runner_run" {
+            let pinned = backend
+                .pin_script_revision_for_run(&exec_arguments)
+                .map_err(|msg| ("SCRIPT_PREFLIGHT_FAILED", msg))?;
+            if let Some((ver, code_sha256)) = pinned {
+                exec_arguments.insert("__pinned_version".to_string(), json!(ver));
+                exec_arguments.insert("__pinned_code_sha256".to_string(), json!(code_sha256));
+                preview_args.insert("pinned_version".to_string(), json!(ver));
+                preview_args.insert("pinned_code_sha256".to_string(), json!(code_sha256));
+                let short_hash = &code_sha256[..code_sha256.len().min(12)];
+                summary = format!("{summary} (pinned revision v{ver}, sha256 {short_hash})");
+            }
+        }
+
+        let client_estimated_bytes = exec_arguments
+            .get("estimated_bytes")
+            .and_then(Value::as_u64);
+        let effective_bytes = if tool_name == "eostage_create_download_task" {
+            let server_bytes = backend
+                .estimate_download_bytes(&exec_arguments)
+                .map_err(|msg| ("DOWNLOAD_PREFLIGHT_FAILED", msg))?;
+            let combined = match (server_bytes, client_estimated_bytes) {
+                (Some(s), Some(c)) => Some(s.max(c)),
+                (Some(s), None) => Some(s),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            if let Some(bytes) = combined {
+                if bytes > MCP_DOWNLOAD_MAX_BYTES {
+                    return Err((
+                        "DOWNLOAD_SIZE_EXCEEDS_LIMIT",
+                        format!(
+                            "Requested download size ({bytes} bytes) exceeds EOStage 20 GB safety rail ({MCP_DOWNLOAD_MAX_BYTES} bytes)."
+                        ),
+                    ));
+                }
+            }
+            combined
+        } else {
+            client_estimated_bytes
+        };
+
+        let confirm_req = McpConfirmRequest {
+            request_id: next_mcp_request_id(session_id),
+            session_id: session_id.to_string(),
+            tool_name: tool_name.to_string(),
+            title: confirm_title_for_tool(tool_name),
+            risk_level: "high".to_string(),
+            summary,
+            parameters_preview: redact_sensitive_value(
+                &Value::Object(preview_args),
+                Some(raw_token_for_redaction),
+                Some(&backend.workspace_root()),
+            ),
+            estimated_bytes: effective_bytes,
+        };
+        match backend.request_confirmation(confirm_req) {
+            McpConfirmOutcome::Approved => {}
+            McpConfirmOutcome::Rejected { reason } => {
+                return Err(("USER_REJECTED", reason));
+            }
+        }
+    }
+
+    let exec_result = match tool_name {
+        "eostage_get_workspace_state" => backend.get_workspace_state(),
+        "eostage_set_working_aoi" => backend.set_working_aoi(session_id, &exec_arguments),
+        "eostage_list_satellite_sources" => backend.list_satellite_sources(),
+        "eostage_search_satellite_scenes" => {
+            backend.search_satellite_scenes(session_id, &exec_arguments)
+        }
+        "eostage_load_map_layer" => backend.load_map_layer(session_id, &exec_arguments),
+        "eostage_code_runner_write" => backend.code_runner_write(session_id, &exec_arguments),
+        "eostage_code_runner_run" => backend.code_runner_run(session_id, &exec_arguments),
+        "eostage_insar_preset_plan" => backend.insar_preset_plan(&exec_arguments),
+        "eostage_insar_qc_diagnose" => backend.insar_qc_diagnose(&exec_arguments),
+        "eostage_create_download_task" => backend.create_download_task(&exec_arguments),
+        _ => Err(format!("unimplemented EOStage MCP tool '{tool_name}'")),
+    };
+
+    let ws_root = backend.workspace_root();
+    match exec_result {
+        Ok(payload) => Ok(redact_sensitive_value(
+            &payload,
+            Some(raw_token_for_redaction),
+            Some(&ws_root),
+        )),
+        Err(err_msg) => {
+            let safe_err =
+                redact_sensitive_string(&err_msg, Some(raw_token_for_redaction), Some(&ws_root));
+            Err(("TOOL_EXECUTION_FAILED", safe_err))
+        }
+    }
+}
+
+fn dispatch_catalog_meta_tool(
+    req_id: Value,
+    meta_tool: &str,
+    session_id: &str,
+    raw_token_for_redaction: &str,
+    backend: &dyn McpHostBackend,
+    session_jobs: &Arc<SessionJobRegistry>,
+    arguments: &Map<String, Value>,
+) -> Value {
+    let sid = match SessionId::new(session_id) {
+        Ok(id) => id,
+        Err(err) => return mcp_structured_error_result(req_id, &err),
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let structured = StructuredMcpError::new(
+                McpErrorCode::InternalExecutionError,
+                format!("failed to initialize catalog dispatch runtime: {err}"),
+            );
+            return mcp_structured_error_result(req_id, &structured);
+        }
+    };
+    let args_val = Value::Object(arguments.clone());
+    let cancel = CancellationToken::new();
+    let client = HostBackendMcpClient::new(session_id, raw_token_for_redaction, backend);
+    let adapter = LegacyMcpCatalogAdapter::new(client)
+        .with_group("eostage_builtin")
+        .with_pack_id("eostage.builtin.core")
+        .with_jobs(Arc::clone(session_jobs));
+
+    let outcome = rt.block_on(adapter.dispatch_meta_tool(&sid, meta_tool, &args_val, &cancel));
+    match outcome {
+        Ok(payload) => {
+            let ws_root = backend.workspace_root();
+            let safe_payload =
+                redact_sensitive_value(&payload, Some(raw_token_for_redaction), Some(&ws_root));
+            let text_summary =
+                serde_json::to_string_pretty(&safe_payload).unwrap_or_else(|_| "{}".to_string());
+            json!({
+                "jsonrpc": JSON_RPC_VERSION,
+                "id": req_id,
+                "result": {
+                    "content": [{ "type": "text", "text": text_summary }],
+                    "structuredContent": safe_payload,
+                    "isError": false
+                }
+            })
+        }
+        Err(err) => {
+            let effective_err = adapter.inner().take_last_error().unwrap_or(err);
+            mcp_structured_error_result(req_id, &effective_err)
+        }
+    }
+}
+
+fn mcp_structured_error_result(id: Value, err: &StructuredMcpError) -> Value {
+    let structured = serde_json::to_value(err).unwrap_or_else(|_| {
+        json!({
+            "ok": false,
+            "code": "internal_execution_error",
+            "recoverable": false,
+            "message": err.message,
+        })
+    });
+    json!({
+        "jsonrpc": JSON_RPC_VERSION,
+        "id": id,
+        "result": {
+            "content": [
+                {
+                    "type": "text",
+                    "text": format!("[{}] {}", err.code, err.message)
+                }
+            ],
+            "structuredContent": structured,
+            "isError": true
+        }
+    })
+}
+
+/// Pure JSON-RPC 2.0 MCP dispatcher backed by an explicit [`SessionJobRegistry`].
+pub fn dispatch_mcp_jsonrpc_with_registry(
+    req: &Value,
+    session_id: &str,
+    raw_token_for_redaction: &str,
+    backend: &dyn McpHostBackend,
+    session_jobs: &Arc<SessionJobRegistry>,
 ) -> Option<Value> {
     let obj = match req.as_object() {
         Some(o) => o,
@@ -822,7 +1275,10 @@ pub fn dispatch_mcp_jsonrpc(
             "result": {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {
-                    "tools": { "listChanged": false }
+                    "tools": { "listChanged": false },
+                    "experimental": {
+                        CAPABILITY_PROFILE_CATALOG_V1: {}
+                    }
                 },
                 "serverInfo": {
                     "name": MCP_SERVER_NAME,
@@ -838,6 +1294,7 @@ pub fn dispatch_mcp_jsonrpc(
         "tools/list" => {
             let tools: Vec<Value> = builtin_mcp_tool_specs()
                 .into_iter()
+                .chain(catalog_meta_tool_specs())
                 .map(|spec| {
                     json!({
                         "name": spec.name,
@@ -884,6 +1341,18 @@ pub fn dispatch_mcp_jsonrpc(
                 .and_then(Value::as_object)
                 .unwrap_or(&empty_map);
 
+            if let Some(meta_tool) = map_catalog_meta_tool_name(tool_name) {
+                return Some(dispatch_catalog_meta_tool(
+                    req_id,
+                    meta_tool,
+                    session_id,
+                    raw_token_for_redaction,
+                    backend,
+                    session_jobs,
+                    arguments,
+                ));
+            }
+
             let specs = builtin_mcp_tool_specs();
             let Some(spec) = specs.into_iter().find(|s| s.name == tool_name) else {
                 return Some(json_rpc_error(
@@ -893,123 +1362,14 @@ pub fn dispatch_mcp_jsonrpc(
                 ));
             };
 
-            let mut exec_arguments = arguments.clone();
-            // Strip internal server-pinned keys so callers can never spoof revision pins.
-            exec_arguments.remove("__pinned_version");
-            exec_arguments.remove("__pinned_code_sha256");
-
-            // Server-side secondary confirmation gate for Tier::Confirm tools.
-            if spec.tier == McpToolTier::Confirm {
-                let mut preview_args = exec_arguments.clone();
-                let mut summary = confirm_summary_for_tool(tool_name, &exec_arguments);
-
-                if tool_name == "eostage_code_runner_run" {
-                    let pinned = match backend.pin_script_revision_for_run(&exec_arguments) {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            return Some(mcp_tool_error_result(
-                                req_id,
-                                "SCRIPT_PREFLIGHT_FAILED",
-                                &msg,
-                            ));
-                        }
-                    };
-                    if let Some((ver, code_sha256)) = pinned {
-                        exec_arguments.insert("__pinned_version".to_string(), json!(ver));
-                        exec_arguments
-                            .insert("__pinned_code_sha256".to_string(), json!(code_sha256));
-                        preview_args.insert("pinned_version".to_string(), json!(ver));
-                        preview_args.insert("pinned_code_sha256".to_string(), json!(code_sha256));
-                        let short_hash = &code_sha256[..code_sha256.len().min(12)];
-                        summary =
-                            format!("{summary} (pinned revision v{ver}, sha256 {short_hash})");
-                    }
-                }
-
-                let client_estimated_bytes = exec_arguments
-                    .get("estimated_bytes")
-                    .and_then(Value::as_u64);
-                let effective_bytes = if tool_name == "eostage_create_download_task" {
-                    let server_bytes = match backend.estimate_download_bytes(&exec_arguments) {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            return Some(mcp_tool_error_result(
-                                req_id,
-                                "DOWNLOAD_PREFLIGHT_FAILED",
-                                &msg,
-                            ));
-                        }
-                    };
-                    let combined = match (server_bytes, client_estimated_bytes) {
-                        (Some(s), Some(c)) => Some(s.max(c)),
-                        (Some(s), None) => Some(s),
-                        (None, Some(c)) => Some(c),
-                        (None, None) => None,
-                    };
-                    if let Some(bytes) = combined {
-                        if bytes > MCP_DOWNLOAD_MAX_BYTES {
-                            return Some(mcp_tool_error_result(
-                                req_id,
-                                "DOWNLOAD_SIZE_EXCEEDS_LIMIT",
-                                &format!(
-                                    "Requested download size ({bytes} bytes) exceeds EOStage 20 GB safety rail ({MCP_DOWNLOAD_MAX_BYTES} bytes)."
-                                ),
-                            ));
-                        }
-                    }
-                    combined
-                } else {
-                    client_estimated_bytes
-                };
-
-                let confirm_req = McpConfirmRequest {
-                    request_id: next_mcp_request_id(session_id),
-                    session_id: session_id.to_string(),
-                    tool_name: tool_name.to_string(),
-                    title: confirm_title_for_tool(tool_name),
-                    risk_level: "high".to_string(),
-                    summary,
-                    parameters_preview: redact_sensitive_value(
-                        &Value::Object(preview_args),
-                        Some(raw_token_for_redaction),
-                        Some(&backend.workspace_root()),
-                    ),
-                    estimated_bytes: effective_bytes,
-                };
-                match backend.request_confirmation(confirm_req) {
-                    McpConfirmOutcome::Approved => {}
-                    McpConfirmOutcome::Rejected { reason } => {
-                        return Some(mcp_tool_error_result(req_id, "USER_REJECTED", &reason));
-                    }
-                }
-            }
-
-            let exec_result = match tool_name {
-                "eostage_get_workspace_state" => backend.get_workspace_state(),
-                "eostage_set_working_aoi" => backend.set_working_aoi(session_id, &exec_arguments),
-                "eostage_list_satellite_sources" => backend.list_satellite_sources(),
-                "eostage_search_satellite_scenes" => {
-                    backend.search_satellite_scenes(session_id, &exec_arguments)
-                }
-                "eostage_load_map_layer" => backend.load_map_layer(session_id, &exec_arguments),
-                "eostage_code_runner_write" => {
-                    backend.code_runner_write(session_id, &exec_arguments)
-                }
-                "eostage_code_runner_run" => backend.code_runner_run(session_id, &exec_arguments),
-                "eostage_insar_preset_plan" => backend.insar_preset_plan(&exec_arguments),
-                "eostage_insar_qc_diagnose" => backend.insar_qc_diagnose(&exec_arguments),
-                "eostage_create_download_task" => backend.create_download_task(&exec_arguments),
-                _ => Err(format!("unimplemented EOStage MCP tool '{tool_name}'")),
-            };
-
-            let ws_root = backend.workspace_root();
-            match exec_result {
-                Ok(payload) => {
-                    let safe_payload = redact_sensitive_value(
-                        &payload,
-                        Some(raw_token_for_redaction),
-                        Some(&ws_root),
-                    );
+            match execute_host_tool_checked(
+                session_id,
+                raw_token_for_redaction,
+                backend,
+                &spec,
+                arguments,
+            ) {
+                Ok(safe_payload) => {
                     let text_summary = serde_json::to_string_pretty(&safe_payload)
                         .unwrap_or_else(|_| "{}".to_string());
                     Some(json!({
@@ -1027,18 +1387,7 @@ pub fn dispatch_mcp_jsonrpc(
                         }
                     }))
                 }
-                Err(err_msg) => {
-                    let safe_err = redact_sensitive_string(
-                        &err_msg,
-                        Some(raw_token_for_redaction),
-                        Some(&ws_root),
-                    );
-                    Some(mcp_tool_error_result(
-                        req_id,
-                        "TOOL_EXECUTION_FAILED",
-                        &safe_err,
-                    ))
-                }
+                Err((code, msg)) => Some(mcp_tool_error_result(req_id, code, &msg)),
             }
         }
         other => Some(json_rpc_error(
@@ -2814,7 +3163,7 @@ mod tests {
         );
         assert_eq!(st, 401);
 
-        // 4. Valid tools/list succeeds (200) and returns 10 tools
+        // 4. Valid tools/list succeeds (200) and returns 10 legacy + 5 catalog-first meta-tools
         let (st, resp_body) = send_raw_http(
             port,
             &format!(
@@ -2824,7 +3173,20 @@ mod tests {
         );
         assert_eq!(st, 200);
         let parsed: Value = serde_json::from_str(&resp_body).unwrap();
-        assert_eq!(parsed["result"]["tools"].as_array().unwrap().len(), 10);
+        let tools = parsed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 15);
+        for meta in [
+            "eostage_catalog",
+            "eostage_schema",
+            "eostage_execute",
+            "eostage_job",
+            "eostage_read_result",
+        ] {
+            assert!(
+                tools.iter().any(|t| t["name"] == meta),
+                "missing catalog-first meta-tool {meta}"
+            );
+        }
 
         // 5. Read tool redacts sensitive fields
         let call_read = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eostage_get_workspace_state","arguments":{}}}"#;
@@ -3873,5 +4235,166 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&ws_root);
+    }
+
+    #[test]
+    fn catalog_first_meta_tools_enforce_schema_confinement_confirm_and_expiry() {
+        let token = "ef".repeat(32);
+        let backend = Arc::new(MockBackend::new(false));
+        let mut server =
+            McpLoopbackServer::start("sess-cat-1".to_string(), token.clone(), backend.clone())
+                .unwrap();
+        let port = server.port();
+
+        let call = |id: u64, name: &str, args: Value| -> Value {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": args
+                }
+            })
+            .to_string();
+            let (st, resp_body) = send_raw_http(
+                port,
+                &format!(
+                    "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert_eq!(st, 200);
+            serde_json::from_str(&resp_body).unwrap()
+        };
+
+        // 1. eostage_catalog returns compact summaries for all 10 legacy tools.
+        let cat = call(1, "eostage_catalog", json!({ "limit": 20 }));
+        assert_eq!(cat["result"]["isError"], json!(false), "{cat}");
+        let items = cat["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 10);
+        assert!(items[0].get("input_schema").is_none());
+
+        // 2. eostage_schema returns full schema for one tool.
+        let schema = call(
+            2,
+            "eostage_schema",
+            json!({ "tool_id": "eostage_get_workspace_state" }),
+        );
+        assert_eq!(schema["result"]["isError"], json!(false), "{schema}");
+        assert!(schema["result"]["structuredContent"]["input_schema"].is_object());
+
+        // 3. Strict schema rejects unexpected `output_name` with `unknown_param` (recoverable=true),
+        //    and output confinement rejects Windows reserved names and traversal directly.
+        let bad_reserved = call(
+            3,
+            "eostage_execute",
+            json!({
+                "tool_id": "eostage_get_workspace_state",
+                "params": { "output_name": "CON.tif" }
+            }),
+        );
+        assert_eq!(bad_reserved["result"]["isError"], json!(true));
+        assert_eq!(
+            bad_reserved["result"]["structuredContent"]["recoverable"],
+            json!(true)
+        );
+        assert_eq!(
+            bad_reserved["result"]["structuredContent"]["code"],
+            json!("unknown_param")
+        );
+
+        let bad_trav = call(
+            4,
+            "eostage_execute",
+            json!({
+                "tool_id": "eostage_get_workspace_state",
+                "params": { "output_name": "../escape.tif" }
+            }),
+        );
+        assert_eq!(bad_trav["result"]["isError"], json!(true));
+        assert_eq!(
+            bad_trav["result"]["structuredContent"]["recoverable"],
+            json!(true)
+        );
+        assert_eq!(
+            bad_trav["result"]["structuredContent"]["code"],
+            json!("unknown_param")
+        );
+
+        let confined_reserved = validate_output_name("CON.tif", &[]).unwrap_err();
+        assert_eq!(confined_reserved.code, McpErrorCode::OutputPathConfined);
+        assert!(confined_reserved.recoverable);
+        let confined_trav = validate_output_name("../escape.tif", &[]).unwrap_err();
+        assert_eq!(confined_trav.code, McpErrorCode::OutputPathConfined);
+        assert!(confined_trav.recoverable);
+
+        // 4. eostage_execute on Tier::Confirm respects rejection (permission_denied, recoverable=false).
+        let denied = call(
+            5,
+            "eostage_execute",
+            json!({
+                "tool_id": "eostage_code_runner_run",
+                "params": { "script_id": "demo_script" }
+            }),
+        );
+        assert_eq!(denied["result"]["isError"], json!(true), "{denied}");
+        assert_eq!(
+            denied["result"]["structuredContent"]["code"],
+            json!("permission_denied")
+        );
+        assert_eq!(
+            denied["result"]["structuredContent"]["recoverable"],
+            json!(false)
+        );
+        assert_eq!(backend.run_calls.load(Ordering::SeqCst), 0);
+
+        // 5. eostage_read_result rejects arbitrary filesystem `path`.
+        let read_path = call(6, "eostage_read_result", json!({ "path": "/etc/passwd" }));
+        assert_eq!(read_path["result"]["isError"], json!(true), "{read_path}");
+
+        // 6. Session handle works while active and returns expired_result_handle after shutdown.
+        let exec_ok = call(
+            7,
+            "eostage_execute",
+            json!({ "tool_id": "eostage_get_workspace_state", "params": {} }),
+        );
+        assert_eq!(exec_ok["result"]["isError"], json!(false), "{exec_ok}");
+        let result_id = exec_ok["result"]["structuredContent"]["result"]["result_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let read_ok = call(8, "eostage_read_result", json!({ "result_id": result_id }));
+        assert_eq!(read_ok["result"]["isError"], json!(false), "{read_ok}");
+
+        let jobs_after_close = Arc::clone(server.session_jobs());
+        server.shutdown();
+        let expired = dispatch_mcp_jsonrpc_with_registry(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_read_result",
+                    "arguments": { "result_id": result_id }
+                }
+            }),
+            "sess-cat-1",
+            &token,
+            backend.as_ref(),
+            &jobs_after_close,
+        )
+        .unwrap();
+        assert_eq!(expired["result"]["isError"], json!(true), "{expired}");
+        assert_eq!(
+            expired["result"]["structuredContent"]["code"],
+            json!("expired_result_handle")
+        );
+        assert_eq!(
+            expired["result"]["structuredContent"]["recoverable"],
+            json!(true)
+        );
     }
 }

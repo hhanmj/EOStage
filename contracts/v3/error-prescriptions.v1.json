@@ -409,6 +409,174 @@
       "user_guidance": "Local InSAR project mutation, processing, and map push tools require explicit persisted approval before execution.",
       "agent_next_step": "Submit a plan via propose_plan and wait for user approval; never retry an unapproved or tampered call automatically.",
       "action_route": "user_confirm"
+    },
+    {
+      "code": "UNKNOWN_TOOL",
+      "error_class": "invalid_input",
+      "retryable": true,
+      "user_guidance": "The requested catalog tool identifier is not available in the active catalog.",
+      "agent_next_step": "Call catalog to list currently available tool_id entries before retrying.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "MISSING_REQUIRED_PARAM",
+      "error_class": "invalid_input",
+      "retryable": true,
+      "user_guidance": "A required tool parameter was omitted from the request payload.",
+      "agent_next_step": "Call schema for the target tool_id, populate the missing required field, and retry.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "INVALID_PARAM_TYPE",
+      "error_class": "invalid_input",
+      "retryable": true,
+      "user_guidance": "One of the tool parameters has an incompatible JSON value type.",
+      "agent_next_step": "Inspect the parameter schema for the tool_id and correct the field type before retrying.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "INVALID_PARAM_RANGE",
+      "error_class": "invalid_input",
+      "retryable": true,
+      "user_guidance": "A numeric, string, or array parameter fell outside its declared bounds.",
+      "agent_next_step": "Inspect the schema constraints for the tool_id and adjust the value into the allowed range.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "UNKNOWN_PARAM",
+      "error_class": "invalid_input",
+      "retryable": true,
+      "user_guidance": "An unrecognized parameter key was supplied to a strict tool schema.",
+      "agent_next_step": "Remove unknown fields or inspect the schema for the tool_id before retrying.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "INVALID_OUTPUT_NAME",
+      "error_class": "invalid_input",
+      "retryable": true,
+      "user_guidance": "The requested output filename contains invalid control characters, excessive length, or surrounding whitespace.",
+      "agent_next_step": "Retry with a plain UTF-8 filename (1 to 128 bytes) without control characters or surrounding spaces.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "INVALID_OUTPUT_EXTENSION",
+      "error_class": "invalid_input",
+      "retryable": true,
+      "user_guidance": "The requested output filename does not use an extension permitted by this tool.",
+      "agent_next_step": "Call schema to check allowed_extensions and retry with a matching filename extension.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "OUTPUT_PATH_CONFINED",
+      "error_class": "filesystem",
+      "retryable": true,
+      "user_guidance": "Output filenames must stay confined to the session output directory without separators, traversal segments, symlinks, or reserved device names.",
+      "agent_next_step": "Retry with a plain relative filename containing no slashes, colons, dot segments, or reserved device names.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "OUTPUT_FILE_EXISTS",
+      "error_class": "filesystem",
+      "retryable": true,
+      "user_guidance": "An output file with the requested name already exists and will not be overwritten.",
+      "agent_next_step": "Choose a fresh unique output_name and retry the execute call without attempting to overwrite the existing file.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "EXPIRED_RESULT_HANDLE",
+      "error_class": "invalid_input",
+      "retryable": true,
+      "user_guidance": "The referenced result handle has expired because its owning session closed or reached its TTL limit.",
+      "agent_next_step": "Re-run the producer tool in the current session to obtain a fresh result_id before reading or chaining.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "UNKNOWN_RESULT_HANDLE",
+      "error_class": "invalid_input",
+      "retryable": true,
+      "user_guidance": "The supplied result handle was not found in the active session registry.",
+      "agent_next_step": "Verify the result_id returned by a prior tool in this session or re-run the producer step.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "JOB_NOT_FOUND",
+      "error_class": "invalid_input",
+      "retryable": true,
+      "user_guidance": "The requested async job identifier does not belong to the active session or has expired.",
+      "agent_next_step": "Check the job_id returned by execute in the current session before polling again.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "JOB_TIMEOUT",
+      "error_class": "timeout",
+      "retryable": true,
+      "user_guidance": "The async job exceeded its execution time budget and was terminated.",
+      "agent_next_step": "Report the timeout and retry with narrower inputs or a fresh job submission.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "JOB_CANCELLED",
+      "error_class": "timeout",
+      "retryable": true,
+      "user_guidance": "The async job was cancelled before reaching completion.",
+      "agent_next_step": "Confirm whether the user still needs the output before starting a new job.",
+      "action_route": "retry_task"
+    },
+    {
+      "code": "PERMISSION_DENIED",
+      "error_class": "auth",
+      "retryable": false,
+      "user_guidance": "The active permission policy does not grant the capability required by this tool.",
+      "agent_next_step": "Stop retrying with mutated arguments and surface the required permission to the user.",
+      "action_route": "user_confirm"
+    },
+    {
+      "code": "MCP_TOOLS_NOT_OPTED_IN",
+      "error_class": "auth",
+      "retryable": false,
+      "user_guidance": "This skill pack has not been explicitly granted mcp.tools permission for its current verified content digest.",
+      "agent_next_step": "Do not retry; ask the user to explicitly enable mcp.tools for this skill pack in Plugins & Skills.",
+      "action_route": "user_confirm"
+    },
+    {
+      "code": "DIGEST_MISMATCH",
+      "error_class": "integrity",
+      "retryable": false,
+      "user_guidance": "The skill pack contents on disk do not match its pinned canonical content digest and have been quarantined.",
+      "agent_next_step": "Stop immediately without retrying; report the digest mismatch so the user can inspect or reinstall the pack.",
+      "action_route": "none"
+    },
+    {
+      "code": "HOST_VERSION_INCOMPATIBLE",
+      "error_class": "environment",
+      "retryable": false,
+      "user_guidance": "This skill pack declares a host version range or API version incompatible with the running EOStage host.",
+      "agent_next_step": "Stop retrying and report the required host version range and current host version to the user.",
+      "action_route": "switch_environment"
+    },
+    {
+      "code": "FILE_OUTSIDE_ALLOWLIST",
+      "error_class": "filesystem",
+      "retryable": false,
+      "user_guidance": "The requested file path is not declared in the skill pack manifest allowlist.",
+      "agent_next_step": "Stop retrying outside paths; request only files declared in the manifest allowlist.",
+      "action_route": "none"
+    },
+    {
+      "code": "QUOTA_EXCEEDED",
+      "error_class": "quota_limit",
+      "retryable": false,
+      "user_guidance": "The session job, result handle, or output size quota has been reached.",
+      "agent_next_step": "Report the quota boundary and ask the user to wait for active jobs or reduce the request scope.",
+      "action_route": "adjust_query"
+    },
+    {
+      "code": "INTERNAL_EXECUTION_ERROR",
+      "error_class": "environment",
+      "retryable": false,
+      "user_guidance": "An internal host error prevented the catalog tool from completing safely.",
+      "agent_next_step": "Stop blind retries and report the structured error message to the user.",
+      "action_route": "none"
     }
   ]
 }

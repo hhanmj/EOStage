@@ -2240,6 +2240,52 @@ function assertExactKeys(obj, allowedKeys, context) {
   }
 }
 
+export function validateSkillPackManifestSchema(schema) {
+  if (!isPlainObject(schema)) {
+    throw new Error("invalid skill-pack manifest schema");
+  }
+  if (schema.$id !== "https://eostage.local/contracts/v3/skill-pack.manifest.schema.json") {
+    throw new Error("invalid skill-pack manifest schema $id");
+  }
+  if (schema.additionalProperties !== false) {
+    throw new Error("skill-pack manifest schema must set additionalProperties=false");
+  }
+  const required = [
+    "schema_version",
+    "id",
+    "name",
+    "version",
+    "api_version",
+    "min_host_version",
+    "max_host_version_exclusive",
+    "permissions",
+    "files",
+    "lifetime",
+  ];
+  for (const field of required) {
+    if (!Array.isArray(schema.required) || !schema.required.includes(field)) {
+      throw new Error(`skill-pack manifest schema missing required field: ${field}`);
+    }
+  }
+  const permDef = schema.$defs?.permissions;
+  const expectedPerms = ["data.read", "task.commit", "script.run", "mcp.tools"];
+  if (!isPlainObject(permDef) || permDef.additionalProperties !== false) {
+    throw new Error("skill-pack manifest permissions schema must be strict");
+  }
+  for (const key of expectedPerms) {
+    if (!Array.isArray(permDef.required) || !permDef.required.includes(key) || permDef.properties?.[key]?.type !== "boolean") {
+      throw new Error(`skill-pack manifest permissions missing boolean key: ${key}`);
+    }
+  }
+  if (schema.properties?.api_version?.const !== "eostage.skill-pack.v1") {
+    throw new Error("skill-pack manifest schema api_version const mismatch");
+  }
+  const exposureModes = schema.$defs?.mcpExposure?.properties?.mode?.enum;
+  if (!Array.isArray(exposureModes) || !exposureModes.includes("none") || !exposureModes.includes("catalog_first")) {
+    throw new Error("skill-pack manifest schema invalid mcpExposure.mode enum");
+  }
+}
+
 export function validateErrorPrescriptions(registry, schema) {
   if (!isPlainObject(schema) || !isPlainObject(registry)) {
     throw new Error("invalid error prescriptions contract or schema");
@@ -2523,6 +2569,8 @@ export async function main(argv = process.argv.slice(2)) {
     const errorPrescriptions = JSON.parse(await readFile("contracts/v3/error-prescriptions.v1.json", "utf8"));
     const errorPrescriptionsSchema = JSON.parse(await readFile("contracts/v3/error-prescriptions.schema.json", "utf8"));
     validateErrorPrescriptions(errorPrescriptions, errorPrescriptionsSchema);
+    const skillPackSchema = JSON.parse(await readFile("contracts/v3/skill-pack.manifest.schema.json", "utf8"));
+    validateSkillPackManifestSchema(skillPackSchema);
     for (const [language, relativePath] of Object.entries(AGENT_OUTPUTS)) {
       const outputPath = path.join(options.outRoot, relativePath);
       if (options.check) {

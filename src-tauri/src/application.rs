@@ -14249,6 +14249,79 @@ fn cleanup_legacy_plugin_copies_at(
     }
 }
 
+pub const SKILL_PACK_MANIFEST_FILENAME: &str = "skill-pack.manifest.v1.json";
+pub const SKILL_PACK_GRANTS_REL_PATH: &str = "skill-packs/grants.json";
+
+/// Checks whether a plugin directory containing a declarative
+/// `skill-pack.manifest.v1.json` is explicitly authorized to expose `mcp.tools`
+/// for its current verified `canonical_content_digest` and host SemVer.
+///
+/// Returns:
+/// - `Ok(None)` when the plugin is a legacy package without `skill-pack.manifest.v1.json`.
+/// - `Ok(Some(digest))` when the skill pack manifest, host version, canonical digest,
+///   pinned digest, and explicit `mcp.tools` user grant all pass.
+/// - `Err(code)` (fail-closed) on any invalid manifest, symlink escape, host version
+///   incompatibility, digest mismatch, corrupt grant store, or missing `mcp.tools` opt-in.
+pub fn skill_pack_allows_mcp_tools(
+    app_data_dir: &std::path::Path,
+    plugin_dir: &std::path::Path,
+    host_version: &str,
+) -> Result<Option<String>, String> {
+    use insar_agent::skill_pack::{
+        compute_canonical_content_digest_hex, SkillPackCapability, SkillPackGrantStore,
+        SkillPackManifestV1, SkillPackPermissions, MAX_SKILL_PACK_MANIFEST_BYTES,
+    };
+    use std::io::Read as _;
+
+    let manifest_path = plugin_dir.join(SKILL_PACK_MANIFEST_FILENAME);
+    let meta = match std::fs::symlink_metadata(&manifest_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("SKILL_PACK_MANIFEST_IO: {err}")),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("FILE_OUTSIDE_ALLOWLIST".to_owned());
+    }
+    if meta.len() > MAX_SKILL_PACK_MANIFEST_BYTES as u64 {
+        return Err("SKILL_PACK_MANIFEST_TOO_LARGE".to_owned());
+    }
+    let file =
+        std::fs::File::open(&manifest_path).map_err(|e| format!("SKILL_PACK_MANIFEST_IO: {e}"))?;
+    let mut raw = Vec::new();
+    file.take((MAX_SKILL_PACK_MANIFEST_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("SKILL_PACK_MANIFEST_IO: {e}"))?;
+    if raw.len() > MAX_SKILL_PACK_MANIFEST_BYTES {
+        return Err("SKILL_PACK_MANIFEST_TOO_LARGE".to_owned());
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| "SKILL_PACK_SCHEMA_INVALID".to_owned())?;
+    let manifest = SkillPackManifestV1::parse_json(text)
+        .map_err(|_| "SKILL_PACK_SCHEMA_INVALID".to_owned())?;
+
+    if !manifest
+        .evaluate_host_compatibility(host_version)
+        .is_compatible()
+    {
+        return Err("HOST_VERSION_INCOMPATIBLE".to_owned());
+    }
+    let digest = compute_canonical_content_digest_hex(&manifest, plugin_dir)
+        .map_err(|_| "DIGEST_MISMATCH".to_owned())?;
+
+    let grants_path = app_data_dir.join(SKILL_PACK_GRANTS_REL_PATH);
+    let grants = SkillPackGrantStore::load_from_path(&grants_path)
+        .map_err(|_| "PERMISSION_DENIED".to_owned())?;
+    grants
+        .verify_pinned_digest(&manifest.id, &digest)
+        .map_err(|_| "DIGEST_MISMATCH".to_owned())?;
+
+    let effective =
+        grants.effective_permissions(&manifest, &digest, SkillPackPermissions::allow_all());
+    if !effective.has(SkillPackCapability::McpTools) {
+        return Err("MCP_TOOLS_NOT_OPTED_IN".to_owned());
+    }
+    Ok(Some(digest))
+}
+
 pub fn load_effective_mcp_connectors_at(
     app_data_dir: &std::path::Path,
     runtime_plugins_dir: &std::path::Path,
@@ -14261,6 +14334,11 @@ pub fn load_effective_mcp_connectors_at(
     installed.sort_by(|a, b| a.id.cmp(&b.id));
     for plugin in installed {
         if !plugin.enabled {
+            continue;
+        }
+        let plugin_dir = std::path::Path::new(&plugin.install_path);
+        if skill_pack_allows_mcp_tools(app_data_dir, plugin_dir, env!("CARGO_PKG_VERSION")).is_err()
+        {
             continue;
         }
         let mut conns = plugin.bundled_connectors;
@@ -14303,6 +14381,15 @@ pub fn resolve_connector_for_probe_at(
             if !plugin.enabled {
                 return Err(format!(
                     "PLUGIN_DISABLED: 所属插件 '{}' 已停用，请先启用后再探测工具",
+                    plugin.name
+                ));
+            }
+            let plugin_dir = std::path::Path::new(&plugin.install_path);
+            if let Err(code) =
+                skill_pack_allows_mcp_tools(app_data_dir, plugin_dir, env!("CARGO_PKG_VERSION"))
+            {
+                return Err(format!(
+                    "{code}: 技能包 '{}' 未授权当前内容摘要下的 mcp.tools 权限或校验未通过",
                     plugin.name
                 ));
             }
