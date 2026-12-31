@@ -1055,6 +1055,7 @@ describe("unifiedPersistence.ts — Dehydrate, Hydrate, Debounce & Legacy Storag
       "xyz:tile-coverage-extent",
       "multisource-overlay:batch-1",
       "agent:extra-1",
+      "preview:scene-123",
       "transient:insar-markers",
       "system:terrain",
     ];
@@ -1123,5 +1124,29 @@ describe("unifiedPersistence.ts — Dehydrate, Hydrate, Debounce & Legacy Storag
     );
     const migrated = migrateLegacyStorage(storage);
     assert.deepEqual(migrated?.workspaces["manual"]?.orderedLayerIds, ["real-v1-layer"]);
+
+    // Verify unflagged legacy preview:scene-123 is also stripped in copyWorkspaceTo & migrateWorkspace
+    const store = createUnifiedMapLayerStore({ storage: null, autoHydrate: false });
+    store.upsertLayer("agent:draft", {
+      id: "preview:scene-123",
+      origin: "search_footprint",
+      renderKind: "cog_image",
+      title: "Legacy Quicklook Preview",
+      payload: { renderKind: "cog_image", imageUrl: "https://example.test/ql.png", bounds: [0, 0, 1, 1] },
+    });
+    store.upsertLayer("agent:draft", {
+      id: "durable-user-layer",
+      origin: "gee_cloud",
+      renderKind: "xyz_tile",
+      title: "Durable NDVI",
+      payload: { renderKind: "xyz_tile", tileUrlTemplate: "https://example.test/{z}/{x}/{y}.png" },
+    });
+    assert.equal(store.copyWorkspaceTo("agent:draft", "manual"), 1);
+    assert.deepEqual(store.getWorkspaceSnapshot("manual").orderedLayerIds, ["durable-user-layer"]);
+    assert.equal(store.migrateWorkspace("agent:draft", "agent:sess-preview-test"), true);
+    assert.deepEqual(
+      store.getWorkspaceSnapshot("agent:sess-preview-test").orderedLayerIds,
+      ["durable-user-layer"],
+    );
   });
 });

@@ -240,6 +240,7 @@ export const RESERVED_EPHEMERAL_LAYER_IDS: ReadonlySet<string> = new Set([
 const RESERVED_EPHEMERAL_PREFIXES: readonly string[] = [
   "multisource-overlay:",
   "agent:",
+  "preview:",
   "transient:",
   "system:",
 ];
