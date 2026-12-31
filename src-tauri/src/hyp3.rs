@@ -483,6 +483,25 @@ impl Hyp3RuntimeState {
         }
     }
 
+    /// Strict zero-write authorization check against recorded materialized workspaces.
+    pub(crate) fn is_authorized_materialized_workspace(
+        &self,
+        data_dir: &Path,
+        candidate_canon: &Path,
+    ) -> bool {
+        let _io = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(store) = load_store_unlocked(data_dir) else {
+            return false;
+        };
+        store
+            .materialized_workspaces
+            .iter()
+            .any(|recorded| fs::canonicalize(recorded).is_ok_and(|c| c == candidate_canon))
+    }
+
     pub fn get_state(&self, data_dir: &Path) -> Result<Hyp3StateSnapshot, ShellError> {
         let _io = self
             .io_lock

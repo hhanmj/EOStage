@@ -29,7 +29,10 @@ fn validate_edit(value: &str) -> Result<(), DesktopCredentialError> {
 pub fn read_desktop_credential_for_edit(
     field: DesktopCredentialField,
 ) -> Result<Option<Zeroizing<String>>, DesktopCredentialError> {
-    if matches!(field, DesktopCredentialField::ClmsEgmsServiceKey) {
+    if matches!(
+        field,
+        DesktopCredentialField::ClmsEgmsServiceKey | DesktopCredentialField::CdsApiKey
+    ) {
         return Err(DesktopCredentialError::InvalidInput);
     }
     // Only Settings entry calls this: status/focus refresh never returns values.
@@ -43,6 +46,10 @@ pub fn read_desktop_credential_for_edit(
         desktop_login_pair_read_guard()?
     };
     let (service, key) = field.target();
+    #[cfg(test)]
+    if TEST_KEYRING_OVERRIDE.with(|cell| cell.borrow().is_some()) {
+        return keyring_get(service, key).map(|value| value.map(Zeroizing::new));
+    }
     read_editor_target(service, key).map(|value| value.map(Zeroizing::new))
 }
 
@@ -113,7 +120,10 @@ pub fn update_desktop_credential_field(
     value: String,
 ) -> Result<(), DesktopCredentialError> {
     let value = Zeroizing::new(value);
-    if matches!(field, DesktopCredentialField::ClmsEgmsServiceKey) {
+    if matches!(
+        field,
+        DesktopCredentialField::ClmsEgmsServiceKey | DesktopCredentialField::CdsApiKey
+    ) {
         return Err(DesktopCredentialError::InvalidInput);
     }
     validate_edit(&value)?;
@@ -126,6 +136,19 @@ pub fn update_desktop_credential_field(
     } else {
         desktop_login_pair_write_guard()?
     };
+    #[cfg(test)]
+    let changed = if TEST_KEYRING_OVERRIDE.with(|cell| cell.borrow().is_some()) {
+        apply_edit(field, &value, keyring_get, keyring_set, keyring_delete)?
+    } else {
+        apply_edit(
+            field,
+            &value,
+            read_editor_target,
+            platform_keyring::set,
+            platform_keyring::delete,
+        )?
+    };
+    #[cfg(not(test))]
     let changed = apply_edit(
         field,
         &value,
