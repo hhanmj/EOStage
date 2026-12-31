@@ -2701,6 +2701,60 @@
      }
     ]
    }
+  },
+  {
+   "tool_id": "egms_discover",
+   "primitive_group": "catalog_discover",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "read",
+   "resource": "network",
+   "known_limitations": [
+    "Searches official Copernicus CLMS EGMS Archive API (default release 2020-2025, L2a/L2b bursts or L3 100 km tiles) using Iron Law <= 2.5 deg WGS84 bbox tiles and local exact polygon intersection; requires a stored CLMS service key unless opting into zero-auth Community Preview Mirror (2019-2023, L2a) hints."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [
+     "clms_egms"
+    ],
+    "not_supported": [
+     {
+      "scenario": "downloading EGMS ZIP archives or writing to disk during discovery",
+      "redirect_to": "propose_plan",
+      "reason": "Use egms_materialize via propose_plan to save verified ZIP archives into downloads/egms/"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "egms_materialize",
+   "primitive_group": "transfer_job",
+   "lifecycle": {
+    "phase1": "active",
+    "phase2": "active",
+    "phase3": "keep"
+   },
+   "effect": "write",
+   "resource": "network",
+   "known_limitations": [
+    "Always requires persisted plan approval bound to session_id/run_id; downloads strictly from egms.land.copernicus.eu/insar-api/archive/download/ into <workspace_root>/downloads/egms/ with zip-bomb/symlink guards, SHA-256 checksum, and mandatory Copernicus CLMS attribution .meta.json sidecar."
+   ],
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [
+     "clms_egms"
+    ],
+    "not_supported": [
+     {
+      "scenario": "writing outside <workspace_root>/downloads/egms/, fetching non-CLMS hosts, or accepting symlink/zip-bomb archives without persisted approval",
+      "redirect_to": "unsupported",
+      "code": "EGMS_BLOCKED_URL"
+     }
+    ]
+   }
   }
  ],
  "remote_mcp_default_boundaries": {

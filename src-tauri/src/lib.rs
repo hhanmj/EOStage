@@ -19,6 +19,8 @@ pub mod control_plane;
 mod desktop_ui_prefs;
 mod diagnostics;
 mod direct_download_bridge;
+mod egms_agent;
+pub mod egms_commands;
 mod eostage_account;
 mod error;
 mod event_target_guard;
@@ -3143,6 +3145,11 @@ fn run_desktop_with_application_service(
             open_science_commands::open_science_inspect_owid,
             open_science_commands::open_science_download_owid_to_workspace,
             open_science_commands::open_science_query_arcgis_layer,
+            egms_commands::egms_credential_status,
+            egms_commands::egms_credential_save,
+            egms_commands::egms_credential_clear,
+            egms_commands::egms_search_tiles,
+            egms_commands::egms_download_tile,
             terrain_shading::generate_mdow_hillshade,
             qgis_interop::export_insar_qgis_project,
             commands::ui_smoke_status,

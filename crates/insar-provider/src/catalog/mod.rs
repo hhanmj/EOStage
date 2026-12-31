@@ -48,7 +48,9 @@ pub use collection_profile::{
     EARTH_SEARCH_SENTINEL2_L2A_BAND_PROFILE_ID, EARTH_SEARCH_SENTINEL2_L2A_COLLECTION_ID,
     EARTH_SEARCH_SENTINEL2_L2A_FILENAME_RULE_ID, EARTH_SEARCH_SENTINEL2_L2A_IDENTITY_RULE_ID,
     EARTH_SEARCH_SENTINEL2_L2A_PROFILE_ID, EARTH_SEARCH_SENTINEL2_L2A_PROVIDER_ID,
-    EARTH_SEARCH_SENTINEL2_L2A_SEARCH_ONLY_POLICY_ID, LANDSAT_C2_L2_FOUNDATION_PROFILE_ID,
+    EARTH_SEARCH_SENTINEL2_L2A_SEARCH_ONLY_POLICY_ID, EGMS_FILENAME_RULE_ID, EGMS_IDENTITY_RULE_ID,
+    EGMS_LOGICAL_DATASET, EGMS_NATIVE_COLLECTION_ID, EGMS_PROFILE_ID, EGMS_PROVIDER_ID,
+    EGMS_REQUIRED_PRODUCT_TYPE, EGMS_RESOLVER_POLICY_ID, LANDSAT_C2_L2_FOUNDATION_PROFILE_ID,
     LANDSAT_C2_L2_LOGICAL_DATASET, LANDSAT_C2_L2_NATIVE_COLLECTION_ID, LANDSAT_C2_L2_PROVIDER_ID,
     LANDSAT_C2_L2_SCENE_PROFILE_ID, MPC_LANDSAT_ASSET_POLICY_ID, MPC_LANDSAT_COLLECTION_ID,
     MPC_LANDSAT_FILENAME_RULE_ID, MPC_LANDSAT_IDENTITY_RULE_ID, MPC_LANDSAT_PROVIDER_ID,
@@ -104,9 +106,10 @@ pub use mpc_sentinel2::{
 pub use route_policy::{
     DatasetRoutePolicy, DatasetRoutePolicyError, DatasetRoutePolicyRegistry, RouteUse,
     ALOS2_ROUTE_ID, BHOONIDHI_ROUTE_ID, EARTH_SEARCH_LANDSAT_SCENE_ROUTE_ID,
-    EARTH_SEARCH_SENTINEL2_L2A_ROUTE_ID, LANDSAT_C2_L2_SCENE_ROUTE_ID, MPC_COPDEM_GLO30_ROUTE_ID,
-    MPC_LANDSAT_SCENE_ROUTE_ID, MPC_SENTINEL1_GRD_ROUTE_ID, MPC_SENTINEL2_L2A_ROUTE_ID,
-    NISAR_ROUTE_ID, SENTINEL2_L1C_ROUTE_ID, SENTINEL2_L2A_ROUTE_ID, SENTINEL3_STANDARD_ROUTE_ID,
+    EARTH_SEARCH_SENTINEL2_L2A_ROUTE_ID, EGMS_ROUTE_ID, LANDSAT_C2_L2_SCENE_ROUTE_ID,
+    MPC_COPDEM_GLO30_ROUTE_ID, MPC_LANDSAT_SCENE_ROUTE_ID, MPC_SENTINEL1_GRD_ROUTE_ID,
+    MPC_SENTINEL2_L2A_ROUTE_ID, NISAR_ROUTE_ID, SENTINEL2_L1C_ROUTE_ID, SENTINEL2_L2A_ROUTE_ID,
+    SENTINEL3_STANDARD_ROUTE_ID,
 };
 pub use spatial::{authoritative_catalogue_geometry, PreparedCatalogueAoi};
 #[doc(hidden)]
@@ -367,5 +370,76 @@ mod preflight_validation_tests {
             validate_catalog_search_query(&mpc_landsat_no_aoi, RouteUse::Production, false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn egms_collection_profile_and_route_policy_resolve_and_validate() {
+        let profile = CollectionProfileRegistry
+            .get(EGMS_PROFILE_ID)
+            .expect("EGMS profile registered");
+        assert_eq!(profile.logical_dataset, "sar.clms.egms.deformation.v1");
+        assert_eq!(profile.provider_id, EGMS_PROVIDER_ID);
+        assert_eq!(profile.native_collection_id, EGMS_NATIVE_COLLECTION_ID);
+        assert!(profile.production_enabled);
+
+        assert_eq!(
+            CollectionProfileRegistry.for_source(
+                EGMS_LOGICAL_DATASET,
+                EGMS_PROVIDER_ID,
+                EGMS_NATIVE_COLLECTION_ID,
+            ),
+            Some(profile)
+        );
+        assert_eq!(
+            CollectionProfileRegistry.for_logical_dataset(EGMS_LOGICAL_DATASET),
+            Some(profile)
+        );
+
+        let all_routes = DatasetRoutePolicyRegistry.all_routes();
+        DatasetRoutePolicyRegistry::validate_definitions(all_routes)
+            .expect("route definitions remain unique");
+
+        let route = DatasetRoutePolicyRegistry
+            .resolve(
+                EGMS_LOGICAL_DATASET,
+                EGMS_PROVIDER_ID,
+                EGMS_NATIVE_COLLECTION_ID,
+                RouteUse::Production,
+            )
+            .expect("EGMS route resolves for production");
+        assert_eq!(route.route_id, "route.clms.egms.archive.v1");
+        assert_eq!(route.route_id, EGMS_ROUTE_ID);
+        assert_eq!(route.collection_profile_id, EGMS_PROFILE_ID);
+        assert_eq!(route.catalogue_aoi_crs, "EPSG:4326");
+        assert_eq!(
+            DatasetRoutePolicyRegistry.for_logical_dataset(EGMS_LOGICAL_DATASET),
+            Some(route)
+        );
+
+        DatasetRoutePolicyRegistry
+            .validate_filter_keys(
+                EGMS_LOGICAL_DATASET,
+                &[
+                    "levels",
+                    "releases",
+                    "directions",
+                    "swaths",
+                    "ortho_components",
+                    "relative_orbits",
+                    "burst_cycles",
+                ],
+            )
+            .expect("EGMS filter keys accepted");
+        assert!(DatasetRoutePolicyRegistry
+            .validate_filter_keys(EGMS_LOGICAL_DATASET, &["unsupported_filter"])
+            .is_err());
+        assert!(DatasetRoutePolicyRegistry
+            .resolve(
+                EGMS_LOGICAL_DATASET,
+                "other.provider",
+                EGMS_NATIVE_COLLECTION_ID,
+                RouteUse::Production,
+            )
+            .is_err());
     }
 }
