@@ -58,7 +58,8 @@ import type { IfgStackSummary } from "@/shell/api/ifgManifest";
 import type { InsarModeQualityVerdict } from "@/shell/api/insarMintpy";
 import {
   isBlankLocalSbasEpoch,
-  isCompleteLocalSbasEpoch,
+  isCompleteSbasEpochOrNisarH5,
+  normalizeSbasInputsForBackend,
   pickLocalBurstFilePath,
   type InsarL2EngineKind,
   type InsarSopNode,
@@ -775,7 +776,7 @@ export function InsarNodeInspector({
       return;
     }
     const hasIncompleteLocal = sbasDraftRef.current.epochs.some(
-      (ep) => !isCompleteLocalSbasEpoch(ep) && !isBlankLocalSbasEpoch(ep),
+      (ep) => !isCompleteSbasEpochOrNisarH5(ep) && !isBlankLocalSbasEpoch(ep),
     );
     if (hasIncompleteLocal) {
       return;
@@ -1647,7 +1648,7 @@ export function InsarNodeInspector({
             {renderBurstPathRow(
               "master_tiff",
               "panels.insarWorkbench.burstMasterTiffLabel",
-              ["tiff", "tif"],
+              ["tiff", "tif", "h5", "hdf5"],
             )}
             {renderBurstPathRow(
               "master_xml",
@@ -1657,7 +1658,7 @@ export function InsarNodeInspector({
             {renderBurstPathRow(
               "secondary_tiff",
               "panels.insarWorkbench.burstSecondaryTiffLabel",
-              ["tiff", "tif"],
+              ["tiff", "tif", "h5", "hdf5"],
             )}
             {renderBurstPathRow(
               "secondary_xml",
@@ -2148,11 +2149,9 @@ export function InsarNodeInspector({
     }
 
     if (isSop02) {
-      const isCompleteEpoch = isCompleteLocalSbasEpoch;
+      const isCompleteEpoch = isCompleteSbasEpochOrNisarH5;
       const isBlankEpoch = isBlankLocalSbasEpoch;
-      const validEpochs = sbasDraft.epochs.filter(
-        (ep) => isCompleteEpoch(ep) || isNisarGslcH5Path(ep.tiff_path),
-      );
+      const validEpochs = sbasDraft.epochs.filter(isCompleteEpoch);
       const canRunSbas = validEpochs.length >= 2;
       const updateSbasDraftLocal = (
         updater:
@@ -2184,10 +2183,12 @@ export function InsarNodeInspector({
         const callProjectId = activeProjectIdRef.current;
         const savedRev = sbasDraftRevRef.current;
         try {
-          const ok = await onUpdateLocalSbasInputs({
-            ...updated,
-            epochs: filteredEpochs,
-          });
+          const ok = await onUpdateLocalSbasInputs(
+            normalizeSbasInputsForBackend({
+              ...updated,
+              epochs: filteredEpochs,
+            }),
+          );
           if (mountedRef.current && activeProjectIdRef.current === callProjectId) {
             if (ok === false) {
               sbasDraftDirtyRef.current = true;
@@ -2268,7 +2269,17 @@ export function InsarNodeInspector({
             {sbasDraft.epochs.map((ep, idx) => {
               const epSubswaths = ep.subswaths ?? [];
               const hasMultiSw = epSubswaths.length > 0;
+              const isNisarRow = !hasMultiSw && isNisarGslcH5Path(ep.tiff_path);
               const isSwExpanded = expandedSbasEpochSubswaths[idx] ?? hasMultiSw;
+              const singleFileFields = isNisarRow
+                ? ([["tiff_path", "TIFF / .h5", ["tiff", "tif", "h5", "hdf5"]]] as const)
+                : (
+                    [
+                      ["tiff_path", "TIFF / .h5", ["tiff", "tif", "h5", "hdf5"]],
+                      ["xml_path", "XML", ["xml"]],
+                      ["eof_path", "EOF", ["eof", "EOF"]],
+                    ] as const
+                  );
               return (
               <div
                 key={`sbas-epoch-${idx}`}
@@ -2295,13 +2306,7 @@ export function InsarNodeInspector({
                   </button>
                 </div>
                 {!hasMultiSw &&
-                  (
-                    [
-                      ["tiff_path", "TIFF", ["tiff", "tif"]],
-                      ["xml_path", "XML", ["xml"]],
-                      ["eof_path", "EOF", ["eof", "EOF"]],
-                    ] as const
-                  ).map(([field, placeholder, exts]) => (
+                  singleFileFields.map(([field, placeholder, exts]) => (
                     <div key={field} className="flex items-center gap-1.5">
                       <input
                         type="text"
@@ -2354,6 +2359,14 @@ export function InsarNodeInspector({
                       </button>
                     </div>
                   ))}
+                {isNisarRow && (
+                  <div
+                    data-testid={`insar-sbas-epoch-${idx}-nisar-self-contained`}
+                    className="text-[11px] text-sp-text-muted"
+                  >
+                    NISAR GSLC HDF5 (self-contained metadata &amp; orbit)
+                  </div>
+                )}
                 <div className="pt-0.5">
                   <button
                     type="button"

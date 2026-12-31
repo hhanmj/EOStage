@@ -1055,12 +1055,13 @@ test("P1-2: Local WSL2 target keeps job form, preflight, submit, and supervisor 
     assert.match(profileSelectText, /WSL2 · EOStage-ISCE3/);
     assert.equal(profileSelectText.includes("@:22"), false);
 
-    // Preflight & submit succeed with engine locked to isce3_compass_nisar and empty slurm_partition
+    // Preflight & submit succeed with engine locked to isce3_compass_nisar and strict-identifier partition sentinel
     fireEvent.click(view.getByTestId("remote-panel-preflight-btn"));
     await waitFor(() => view.getByTestId("remote-submit-confirm-card"));
     assert.equal(preflightSpecs.length, 1);
     assert.equal(preflightSpecs[0].engine, "isce3_compass_nisar");
-    assert.equal(preflightSpecs[0].slurm_partition, "");
+    assert.equal(preflightSpecs[0].slurm_partition, "wsl2-local");
+    assert.match(preflightSpecs[0].slurm_partition, /^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/);
     assert.equal(preflightSpecs[0].target_profile_id, DEFAULT_WSL2_PROFILE_ID);
 
     fireEvent.click(view.getByTestId("remote-submit-confirm-btn"));

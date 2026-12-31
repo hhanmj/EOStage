@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { Wsl2SetupWizard } from "@/components/settings/Wsl2SetupWizard";
 import type { RemoteComputeProjectBinding } from "@/shell/api/insarProject";
+import { DEFAULT_WSL2_SLURM_PARTITION_SENTINEL } from "@/shell/api/wsl2Runtime";
 import {
   DEFAULT_MAX_PULLBACK_BYTES,
   DOLPHIN_BANDWIDTH_OPTIONS,
@@ -538,7 +539,9 @@ export function InsarRemoteComputePanel({
           }
         : {}),
       zone_w_run_dir: zoneWRunDir.trim(),
-      slurm_partition: isSelectedLocalWsl2 ? "" : slurmPartition.trim(),
+      slurm_partition: isSelectedLocalWsl2
+        ? (slurmPartition.trim() || DEFAULT_WSL2_SLURM_PARTITION_SENTINEL)
+        : slurmPartition.trim(),
       slurm_account: isSelectedLocalWsl2 ? null : (selectedProfile?.default_account ?? null),
       cpus_per_task: Math.max(1, Math.trunc(cpusPerTask) || 1),
       mem_gb: Math.max(1, Math.trunc(memGb) || 1),
@@ -883,7 +886,11 @@ export function InsarRemoteComputePanel({
           remoteComputeBinding?.slurm_partition?.trim() ||
           baseSpec.slurm_partition ||
           jobProfile?.default_partition ||
-          "",
+          ((activeJob as RemoteJobRecord & { target_kind?: string }).target_kind === "local_wsl2" ||
+          jobProfile?.target_kind === "local_wsl2" ||
+          isSelectedLocalWsl2
+            ? DEFAULT_WSL2_SLURM_PARTITION_SENTINEL
+            : "compute"),
         zone_w_run_dir:
           activeJob.zone_w_run_dir ||
           savedSnap?.zone_w_run_dir ||

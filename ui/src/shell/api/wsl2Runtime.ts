@@ -10,6 +10,7 @@ export const DEFAULT_WSL2_PROFILE_DISPLAY_NAME = "Local WSL2 (EOStage-ISCE3)" as
 export const DEFAULT_WSL2_TARGET_ID = "local_wsl2:EOStage-ISCE3" as const;
 export const DEFAULT_WSL2_WORK_ROOT_POSIX = "/var/eostage" as const;
 export const DEFAULT_WSL2_CONDA_ENV_DIR = "/opt/eostage-env" as const;
+export const DEFAULT_WSL2_SLURM_PARTITION_SENTINEL = "wsl2-local" as const;
 export const MIN_WSL2_KERNEL_VERSION = "5.15.0" as const;
 export const MIN_WSL2_KERNEL_SEMVER: readonly [number, number, number] = [5, 15, 0];
 

@@ -848,6 +848,8 @@ export const settings: Messages["settings"] = {
     probeIdle: "Not probed",
     probeSshLabel: "SSH link",
     probeSlurmLabel: "SLURM queue",
+    probeWsl2Label: "WSL2 distro",
+    probeSandboxLabel: "Local runtime",
     probeEngineItemLabel: "Engine & zones",
     probeZoneRVerified: "Zone-R read-only verified",
     probeZoneWFree: "Zone-W free {gb} GB",

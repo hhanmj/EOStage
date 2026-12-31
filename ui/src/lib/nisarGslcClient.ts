@@ -115,8 +115,10 @@ export interface NisarGslcPairRequest
   multilook_x?: number;
   multilook_y?: number;
   goldstein_enabled?: boolean;
+  goldstein_alpha?: number;
   unwrap_method?: NisarGslcUnwrapMethod;
   coherence_threshold?: number;
+  min_component_pixels?: number;
   export_mintpy_compat?: boolean;
 }
 
@@ -203,8 +205,10 @@ export interface NisarGslcSbasRequest extends NisarGslcStreamingOptions {
   multilook_x?: number;
   multilook_y?: number;
   goldstein_enabled?: boolean;
+  goldstein_alpha?: number;
   unwrap_method?: NisarGslcUnwrapMethod;
   coherence_threshold?: number;
+  min_component_pixels?: number;
   resume_skip_valid?: boolean;
 }
 

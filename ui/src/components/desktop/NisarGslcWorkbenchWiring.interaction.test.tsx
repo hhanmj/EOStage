@@ -25,11 +25,13 @@ import {
 } from "../../lib/nisarGslcClient";
 import {
   setRemoteComputeTestAdapterForTests,
+  type InsarStackJobSpec,
   type RemoteSshProfileRecord,
 } from "../../shell/api/remoteCompute";
 import {
   DEFAULT_WSL2_DISTRO_NAME,
   DEFAULT_WSL2_PROFILE_ID,
+  DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
   setWsl2PlatformOverrideForTests,
   setWsl2RuntimeTestAdapterForTests,
 } from "../../shell/api/wsl2Runtime";
@@ -165,7 +167,7 @@ function makeInspection(
   };
 }
 
-describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings display", () => {
+describe("NISAR GSLC gating, workbench execution wiring, and LocalWSL2 settings UX", () => {
   afterEach(() => {
     cleanup();
     setInsarProjectTestAdapterForTests(null);
@@ -175,7 +177,7 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
     setWsl2RuntimeTestAdapterForTests(null);
   });
 
-  it("P1-3: InsarNodeInspector hides NisarGslcStreamingControls on Sentinel-1 TOPS Burst and shows + counts overrides on NISAR .h5 inputs", () => {
+  it("InsarNodeInspector hides NisarGslcStreamingControls on Sentinel-1 TOPS Burst and shows + counts overrides on NISAR .h5 inputs", () => {
     assert.equal(NISAR_STREAMING_KEYS.length, 5);
     assert.equal(
       isNisarGslcInputs({
@@ -254,13 +256,12 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
       </I18nProvider>,
     );
     assert.ok(nisarView.getByTestId("nisar-streaming-toggle-header"));
-    // Params tab badge reflects 2 streaming overrides and Reset SOP defaults button appears
     assert.match(nisarView.getByTestId("insar-inspector-tab-params").textContent ?? "", /2/);
     fireEvent.click(nisarView.getByTestId("insar-reset-sop-defaults-btn"));
     assert.equal(resetCalled, true);
   });
 
-  it("P1-3: InsarStandardWorkbenchView dispatches NISAR .h5 pair preflight/run/progress/cancel with streaming_mode overrides", async () => {
+  it("InsarStandardWorkbenchView dispatches NISAR .h5 pair preflight/run/progress/cancel with processing overrides and preserves untouched multilook default", async () => {
     const invoked: Array<{ command: string; args?: Record<string, unknown> }> = [];
     let progressHandler: ((evt: NisarGslcProgressEvent) => void) | null = null;
     let resolveRun!: (v: unknown) => void;
@@ -276,6 +277,14 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
         tile_size: 1024,
         tile_overlap: 64,
         unwrapper_backend: "snaphu_tile",
+        nisar_frequency: "B",
+        nisar_polarization: "VV",
+        goldstein_enabled: true,
+        goldstein_alpha_mode: "fixed",
+        goldstein_alpha: 0.65,
+        unwrap_method: "quality_guided",
+        unwrap_coherence_threshold: 0.35,
+        unwrap_min_component_pixels: 128,
       },
     });
     const entry: InsarProjectIndexEntry = {
@@ -337,6 +346,7 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
           creditsSummary="100"
           mintpyReady
           mintpyLabel="MintPy"
+          condaEnvPath="/opt/nisar-env"
           assistantOpen={false}
           onToggleAssistant={() => undefined}
           onOpenAccountSettings={() => undefined}
@@ -366,8 +376,13 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
     await waitFor(() => {
       assert.ok(invoked.some((c) => c.command === "preflight_nisar_gslc_pair"));
     });
+    const preflightCall = invoked.find((c) => c.command === "preflight_nisar_gslc_pair")!;
+    const preflightReq = preflightCall.args?.request as Record<string, unknown>;
+    assert.equal(preflightReq.conda_env_path, "/opt/nisar-env");
+    assert.equal(preflightReq.frequency, "B");
+    assert.equal(preflightReq.polarization, "VV");
 
-    // 2. Run pipeline dispatches run_nisar_gslc_pair with all 5 streaming overrides
+    // 2. Run pipeline dispatches run_nisar_gslc_pair with processing + streaming overrides
     fireEvent.click(view.getByTestId("insar-pipeline-quick-run-btn"));
     await waitFor(() => {
       assert.ok(invoked.some((c) => c.command === "run_nisar_gslc_pair"));
@@ -376,19 +391,33 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
     const req = runCall.args?.request as Record<string, unknown>;
     assert.equal(req.master_h5, "/data/NISAR_L2_PR_GSLC_20260101.h5");
     assert.equal(req.secondary_h5, "/data/NISAR_L2_PR_GSLC_20260113.h5");
+    assert.equal(req.conda_env_path, "/opt/nisar-env");
+    assert.equal(req.frequency, "B");
+    assert.equal(req.polarization, "VV");
+    assert.equal(req.goldstein_enabled, true);
+    assert.equal(req.goldstein_alpha, 0.65);
+    assert.equal(req.unwrap_method, "quality_guided");
+    assert.equal(req.coherence_threshold, 0.35);
+    assert.equal(req.min_component_pixels, 128);
+    // Untouched multilook_range/multilook_azimuth must NOT be forwarded so native [2, 2] default holds
+    assert.equal(req.multilook_x, undefined);
+    assert.equal(req.multilook_y, undefined);
     assert.equal(req.streaming_mode, true);
     assert.equal(req.ram_budget_mb, 4096);
     assert.equal(req.tile_size, 1024);
     assert.equal(req.tile_overlap, 64);
     assert.equal(req.unwrapper_backend, "snaphu_tile");
 
-    // 3. Emit progress event and verify Cancel routes to cancel_nisar_gslc_job
+    // 3. Emit fractional [0.0, 1.0] progress event and verify [55%] formatting + Cancel routing
     await act(async () => {
       progressHandler?.({
         stage: "unwrap",
-        progress: 55,
+        progress: 0.55,
         message: "Unwrapping tile 2/4",
       });
+    });
+    await waitFor(() => {
+      assert.match(view.container.textContent ?? "", /\[55%\] unwrap: Unwrapping tile 2\/4/);
     });
 
     fireEvent.click(view.getByTestId("insar-pipeline-quick-cancel-btn"));
@@ -409,8 +438,9 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
     });
   });
 
-  it("P1-3: InsarStandardWorkbenchView dispatches NISAR .h5 SBAS run and cancel", async () => {
+  it("InsarStandardWorkbenchView persists, preflights, runs, and cancels NISAR .h5 SBAS with strict backend xml_path enforcement", async () => {
     const invoked: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const persistedEpochs: Array<{ tiff_path: string; xml_path: string }> = [];
     let resolveSbas!: (v: unknown) => void;
 
     const inspection = makeInspection(SOP02_RECIPE, {
@@ -427,6 +457,9 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
         tile_size: 2048,
         tile_overlap: 128,
         unwrapper_backend: "rust_mcf_tile",
+        multilook_range: 4,
+        multilook_azimuth: 4,
+        coherence_threshold: 0.3,
       },
     });
     const entry: InsarProjectIndexEntry = {
@@ -441,11 +474,40 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
     setInsarProjectTestAdapterForTests({
       listProjects: async () => [entry],
       inspectProject: async () => inspection,
-      updateRecipe: async () => inspection,
+      updateRecipe: async (req) => {
+        // Enforce backend contract: every persisted single-file SBAS epoch must have non-empty xml_path
+        for (const ep of req.local_sbas_inputs?.epochs ?? []) {
+          if ((ep.subswaths?.length ?? 0) === 0) {
+            assert.ok(
+              ep.tiff_path.trim().length > 0 && ep.xml_path.trim().length > 0,
+              "Backend requires non-empty tiff_path and xml_path for persisted SBAS epochs",
+            );
+            persistedEpochs.push({ tiff_path: ep.tiff_path, xml_path: ep.xml_path });
+          }
+        }
+        return inspection;
+      },
     });
     setNisarGslcTestTransportForTests({
       invoke: async <T,>(command: string, args?: Record<string, unknown>): Promise<T> => {
         invoked.push({ command, args });
+        if (command === "preflight_nisar_gslc_pair") {
+          return {
+            ok: true,
+            epsg: 32611,
+            dx_m: 10,
+            dy_m: 10,
+            wavelength_m: 0.2384,
+            overlap_width: 2048,
+            overlap_height: 2048,
+            overlap_ratio: 0.99,
+            temporal_baseline_days: 12,
+            master_date: "20260101",
+            secondary_date: "20260113",
+            pass_direction: "ASCENDING",
+            warnings: [],
+          } as T;
+        }
         if (command === "run_nisar_gslc_sbas") {
           return (await new Promise((resolve) => {
             resolveSbas = resolve;
@@ -468,6 +530,7 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
           creditsSummary="100"
           mintpyReady
           mintpyLabel="MintPy"
+          condaEnvPath="/opt/nisar-env"
           assistantOpen={false}
           onToggleAssistant={() => undefined}
           onOpenAccountSettings={() => undefined}
@@ -493,6 +556,20 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
       );
     });
 
+    // Self-contained NISAR .h5 SBAS rows hide xml_path/eof_path and show self-contained badge
+    assert.ok(view.getByTestId("insar-sbas-epoch-0-nisar-self-contained"));
+    assert.equal(view.queryByTestId("insar-sbas-epoch-0-xml_path"), null);
+    assert.equal(view.queryByTestId("insar-sbas-epoch-0-eof_path"), null);
+
+    // 1. SBAS Preflight dispatches preflight_nisar_gslc_pair and persists normalized epochs
+    fireEvent.click(view.getByTestId("insar-sbas-preflight-btn"));
+    await waitFor(() => {
+      assert.ok(invoked.some((c) => c.command === "preflight_nisar_gslc_pair"));
+    });
+    assert.ok(persistedEpochs.length >= 2);
+    assert.equal(persistedEpochs[0].xml_path, "/data/NISAR_20260101.h5");
+
+    // 2. SBAS Run dispatches run_nisar_gslc_sbas with explicit multilook overrides & coherence threshold
     fireEvent.click(view.getByTestId("insar-pipeline-quick-run-btn"));
     await waitFor(() => {
       assert.ok(invoked.some((c) => c.command === "run_nisar_gslc_sbas"));
@@ -503,6 +580,10 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
       "/data/NISAR_20260101.h5",
       "/data/NISAR_20260113.h5",
     ]);
+    assert.equal(sbasReq.conda_env_path, "/opt/nisar-env");
+    assert.equal(sbasReq.coherence_threshold, 0.3);
+    assert.equal(sbasReq.multilook_x, 4);
+    assert.equal(sbasReq.multilook_y, 4);
     assert.equal(sbasReq.streaming_mode, true);
 
     fireEvent.click(view.getByTestId("insar-pipeline-quick-cancel-btn"));
@@ -522,8 +603,9 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
     });
   });
 
-  it("P1-2: RemoteComputeSettingsSection renders WSL2 distro label instead of @:22 for local_wsl2 profiles", async () => {
+  it("RemoteComputeSettingsSection locks probe engine, hides SSH/Slurm edit fields, and sends WSL2 sentinel + paths for local_wsl2 profiles", async () => {
     setWsl2PlatformOverrideForTests(false);
+    const probedSpecs: InsarStackJobSpec[] = [];
     const wsl2Profile: RemoteSshProfileRecord = {
       profile_id: DEFAULT_WSL2_PROFILE_ID,
       display_name: "Local WSL2 (EOStage-ISCE3)",
@@ -533,7 +615,7 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
       user: "",
       auth: { mode: "ssh_agent" },
       host_key_policy: "strict_yes",
-      default_zone_r_root: "/mnt/c/EOStage/data",
+      default_zone_r_root: "",
       default_zone_w_root: "/var/eostage",
       default_partition: "",
       default_account: null,
@@ -551,6 +633,23 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
 
     setRemoteComputeTestAdapterForTests({
       listProfiles: async () => [wsl2Profile],
+      preflight: async (spec) => {
+        probedSpecs.push(spec);
+        return {
+          spec,
+          preflight: {
+            passed: true,
+            detected_binaries: { compass: "/opt/eostage-env/bin/s1_cslc.py" },
+            engine_version: "ISCE3 0.24",
+            zone_w_free_gb: 256.0,
+            gpu_available: true,
+            gpu_model: "RTX 4090",
+            warnings: [],
+            blockers: [],
+          },
+          planned_script_preview: "#!/bin/bash",
+        };
+      },
     });
 
     const view = render(
@@ -565,5 +664,37 @@ describe("P1-3 NISAR GSLC gating, workbench execution wiring, and P1-2 settings 
     const cardText = card.textContent ?? "";
     assert.match(cardText, /WSL2 · EOStage-ISCE3/);
     assert.equal(cardText.includes("@:22"), false);
+
+    // SSH-only and Slurm-only edit inputs must be hidden for local_wsl2
+    assert.equal(view.container.querySelector("#rc-host"), null);
+    assert.equal(view.container.querySelector("#rc-user"), null);
+    assert.equal(view.container.querySelector("#rc-port"), null);
+    assert.equal(view.container.querySelector("#rc-partition"), null);
+    assert.equal(view.container.querySelector("#rc-account"), null);
+    assert.equal(view.container.querySelector("#rc-host-key-policy"), null);
+    assert.equal(view.container.querySelector("#rc-proxy-jump"), null);
+
+    // Probe engine select is auto-locked to isce3_compass_nisar and disabled
+    const engineSelect = view.getByTestId("remote-probe-engine-select") as HTMLSelectElement;
+    assert.equal(engineSelect.value, "isce3_compass_nisar");
+    assert.equal(engineSelect.disabled, true);
+
+    // Transport traffic lights use WSL2-specific labels (never SSH/SLURM)
+    const gridText = view.getByTestId("remote-preflight-grid").textContent ?? "";
+    assert.match(gridText, /WSL2 (distro|发行版|ディストリ)/);
+    assert.match(gridText, /(Local runtime|本地运行时|ローカル実行環境)/);
+    assert.equal(gridText.includes("SSH"), false);
+    assert.equal(gridText.includes("SLURM"), false);
+
+    // Clicking probe sends strict sentinel slurm_partition + WSL2 Zone-R placeholder paths
+    fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
+    await waitFor(() => {
+      assert.equal(probedSpecs.length, 1);
+    });
+    assert.equal(probedSpecs[0].engine, "isce3_compass_nisar");
+    assert.equal(probedSpecs[0].slurm_partition, DEFAULT_WSL2_SLURM_PARTITION_SENTINEL);
+    assert.equal(probedSpecs[0].zone_r_slc_dir, "/mnt/c/eostage/slc");
+    assert.equal(probedSpecs[0].zone_r_dem_path, "/mnt/c/eostage/dem.tif");
+    assert.equal(probedSpecs[0].slurm_account, null);
   });
 });

@@ -32,7 +32,11 @@ import {
   type RemotePreflightResponse,
   type RemoteSshProfileRecord,
 } from "../../shell/api/remoteCompute";
-import { DEFAULT_WSL2_DISTRO_NAME } from "../../shell/api/wsl2Runtime";
+import {
+  DEFAULT_WSL2_DISTRO_NAME,
+  DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
+  DEFAULT_WSL2_WORK_ROOT_POSIX,
+} from "../../shell/api/wsl2Runtime";
 import { Wsl2SetupWizard } from "./Wsl2SetupWizard";
 
 interface ProfileDraft {
@@ -293,12 +297,14 @@ export const RemoteComputeSettingsSection: React.FC = () => {
             }
           : { mode: "ssh_agent" },
       host_key_policy: draft.host_key_policy,
-      known_hosts_file: draft.known_hosts_file.trim() || null,
-      proxy_jump: draft.proxy_jump.trim() || null,
+      known_hosts_file: isSelectedLocalWsl2 ? null : draft.known_hosts_file.trim() || null,
+      proxy_jump: isSelectedLocalWsl2 ? null : draft.proxy_jump.trim() || null,
       default_zone_r_root: draft.default_zone_r_root.trim() || null,
       default_zone_w_root: draft.default_zone_w_root.trim() || null,
-      default_partition: draft.default_partition.trim() || null,
-      default_account: draft.default_account.trim() || null,
+      default_partition: isSelectedLocalWsl2
+        ? draft.default_partition.trim() || DEFAULT_WSL2_SLURM_PARTITION_SENTINEL
+        : draft.default_partition.trim() || null,
+      default_account: isSelectedLocalWsl2 ? null : draft.default_account.trim() || null,
       connect_timeout_secs: timeoutNum,
     };
 
@@ -366,6 +372,10 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     }
   };
 
+  const effectiveProbeEngine: RemoteInsarEngineKind = isSelectedLocalWsl2
+    ? "isce3_compass_nisar"
+    : probeEngine;
+
   const handleProbe = async () => {
     const activeProfileId = selectedId;
     if (!activeProfileId) return;
@@ -374,19 +384,21 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     setProbeResult(null);
 
     const engineMeta =
-      REMOTE_ENGINE_OPTIONS.find((opt) => opt.engine === probeEngine) ??
+      REMOTE_ENGINE_OPTIONS.find((opt) => opt.engine === effectiveProbeEngine) ??
       REMOTE_ENGINE_OPTIONS[0];
-    const zoneRRoot = (draft.default_zone_r_root.trim() || "/data").replace(/\/+$/, "");
-    const zoneWRoot = (draft.default_zone_w_root.trim() || "/scratch").replace(/\/+$/, "");
+    const defaultZoneR = isSelectedLocalWsl2 ? "/mnt/c/eostage" : "/data";
+    const defaultZoneW = isSelectedLocalWsl2 ? DEFAULT_WSL2_WORK_ROOT_POSIX : "/scratch";
+    const zoneRRoot = (draft.default_zone_r_root.trim() || defaultZoneR).replace(/\/+$/, "");
+    const zoneWRoot = (draft.default_zone_w_root.trim() || defaultZoneW).replace(/\/+$/, "");
     const topsAuxOrbit =
-      probeEngine === "isce2_tops_stack"
+      effectiveProbeEngine === "isce2_tops_stack"
         ? deriveIsce2TopsAuxOrbitDirs({ zoneRRoot })
         : null;
     const spec: InsarStackJobSpec = {
       target_profile_id: activeProfileId,
       project_id: "settings-probe",
       run_id: `probe-${Date.now().toString(36)}`,
-      engine: probeEngine,
+      engine: effectiveProbeEngine,
       sensor: engineMeta.defaultSensor,
       aoi_bbox_snwe: [34.0, 35.0, -118.5, -117.5],
       zone_r_slc_dir: `${zoneRRoot}/slc`,
@@ -398,8 +410,10 @@ export const RemoteComputeSettingsSection: React.FC = () => {
           }
         : {}),
       zone_w_run_dir: `${zoneWRoot}/probe_dryrun`,
-      slurm_partition: draft.default_partition.trim() || "compute",
-      slurm_account: draft.default_account.trim() || null,
+      slurm_partition: isSelectedLocalWsl2
+        ? draft.default_partition.trim() || DEFAULT_WSL2_SLURM_PARTITION_SENTINEL
+        : draft.default_partition.trim() || "compute",
+      slurm_account: isSelectedLocalWsl2 ? null : draft.default_account.trim() || null,
       cpus_per_task: 4,
       mem_gb: 16,
       gpus: engineMeta.requiresGpu ? 1 : 0,
@@ -648,51 +662,56 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                 />
               </div>
 
-              <div>
-                <label className={labelClass} htmlFor="rc-host">
-                  {t("settings.remoteCompute.hostLabel")}
-                </label>
-                <input
-                  id="rc-host"
-                  type="text"
-                  value={draft.host}
-                  onChange={(e) => setDraft({ ...draft, host: e.target.value })}
-                  placeholder={t("settings.remoteCompute.hostPlaceholder")}
-                  className={inputClass}
-                />
-              </div>
+              {!isSelectedLocalWsl2 && (
+                <>
+                  <div>
+                    <label className={labelClass} htmlFor="rc-host">
+                      {t("settings.remoteCompute.hostLabel")}
+                    </label>
+                    <input
+                      id="rc-host"
+                      type="text"
+                      value={draft.host}
+                      onChange={(e) => setDraft({ ...draft, host: e.target.value })}
+                      placeholder={t("settings.remoteCompute.hostPlaceholder")}
+                      className={inputClass}
+                    />
+                  </div>
 
-              <div className="grid grid-cols-[1fr_92px] gap-2">
-                <div>
-                  <label className={labelClass} htmlFor="rc-user">
-                    {t("settings.remoteCompute.userLabel")}
-                  </label>
-                  <input
-                    id="rc-user"
-                    type="text"
-                    value={draft.user}
-                    onChange={(e) => setDraft({ ...draft, user: e.target.value })}
-                    placeholder={t("settings.remoteCompute.userPlaceholder")}
-                    className={inputClass}
-                  />
-                </div>
-                <div>
-                  <label className={labelClass} htmlFor="rc-port">
-                    {t("settings.remoteCompute.portLabel")}
-                  </label>
-                  <input
-                    id="rc-port"
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={draft.port}
-                    onChange={(e) => setDraft({ ...draft, port: e.target.value })}
-                    className={inputClass}
-                  />
-                </div>
-              </div>
+                  <div className="grid grid-cols-[1fr_92px] gap-2">
+                    <div>
+                      <label className={labelClass} htmlFor="rc-user">
+                        {t("settings.remoteCompute.userLabel")}
+                      </label>
+                      <input
+                        id="rc-user"
+                        type="text"
+                        value={draft.user}
+                        onChange={(e) => setDraft({ ...draft, user: e.target.value })}
+                        placeholder={t("settings.remoteCompute.userPlaceholder")}
+                        className={inputClass}
+                      />
+                    </div>
+                    <div>
+                      <label className={labelClass} htmlFor="rc-port">
+                        {t("settings.remoteCompute.portLabel")}
+                      </label>
+                      <input
+                        id="rc-port"
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={draft.port}
+                        onChange={(e) => setDraft({ ...draft, port: e.target.value })}
+                        className={inputClass}
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
 
+            {!isSelectedLocalWsl2 && (
             <div className="space-y-2">
               <span className={labelClass}>{t("settings.remoteCompute.authModeLabel")}</span>
               <div
@@ -805,44 +824,49 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                 </div>
               )}
             </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className={labelClass} htmlFor="rc-host-key-policy">
-                  {t("settings.remoteCompute.hostKeyPolicyLabel")}
-                </label>
-                <div className="relative">
-                  <select
-                    id="rc-host-key-policy"
-                    value={draft.host_key_policy}
-                    onChange={(e) =>
-                      setDraft({ ...draft, host_key_policy: e.target.value as HostKeyPolicy })
-                    }
-                    className={`${inputClass} appearance-none pr-7`}
-                  >
-                    <option value="strict_yes">{t("settings.remoteCompute.hostKeyStrict")}</option>
-                    <option value="accept_new">{t("settings.remoteCompute.hostKeyAcceptNew")}</option>
-                  </select>
-                  <ChevronDown
-                    className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sp-text-muted"
-                    aria-hidden="true"
-                  />
-                </div>
-              </div>
+              {!isSelectedLocalWsl2 && (
+                <>
+                  <div>
+                    <label className={labelClass} htmlFor="rc-host-key-policy">
+                      {t("settings.remoteCompute.hostKeyPolicyLabel")}
+                    </label>
+                    <div className="relative">
+                      <select
+                        id="rc-host-key-policy"
+                        value={draft.host_key_policy}
+                        onChange={(e) =>
+                          setDraft({ ...draft, host_key_policy: e.target.value as HostKeyPolicy })
+                        }
+                        className={`${inputClass} appearance-none pr-7`}
+                      >
+                        <option value="strict_yes">{t("settings.remoteCompute.hostKeyStrict")}</option>
+                        <option value="accept_new">{t("settings.remoteCompute.hostKeyAcceptNew")}</option>
+                      </select>
+                      <ChevronDown
+                        className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sp-text-muted"
+                        aria-hidden="true"
+                      />
+                    </div>
+                  </div>
 
-              <div>
-                <label className={labelClass} htmlFor="rc-proxy-jump">
-                  {t("settings.remoteCompute.proxyJumpLabel")}
-                </label>
-                <input
-                  id="rc-proxy-jump"
-                  type="text"
-                  value={draft.proxy_jump}
-                  onChange={(e) => setDraft({ ...draft, proxy_jump: e.target.value })}
-                  placeholder={t("settings.remoteCompute.proxyJumpPlaceholder")}
-                  className={inputClass}
-                />
-              </div>
+                  <div>
+                    <label className={labelClass} htmlFor="rc-proxy-jump">
+                      {t("settings.remoteCompute.proxyJumpLabel")}
+                    </label>
+                    <input
+                      id="rc-proxy-jump"
+                      type="text"
+                      value={draft.proxy_jump}
+                      onChange={(e) => setDraft({ ...draft, proxy_jump: e.target.value })}
+                      placeholder={t("settings.remoteCompute.proxyJumpPlaceholder")}
+                      className={inputClass}
+                    />
+                  </div>
+                </>
+              )}
 
               <div>
                 <label className={labelClass} htmlFor="rc-zone-r">
@@ -872,48 +896,52 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                 />
               </div>
 
-              <div>
-                <label className={labelClass} htmlFor="rc-partition">
-                  {t("settings.remoteCompute.defaultPartitionLabel")}
-                </label>
-                <input
-                  id="rc-partition"
-                  type="text"
-                  value={draft.default_partition}
-                  onChange={(e) => setDraft({ ...draft, default_partition: e.target.value })}
-                  placeholder={t("settings.remoteCompute.defaultPartitionPlaceholder")}
-                  className={inputClass}
-                />
-              </div>
+              {!isSelectedLocalWsl2 && (
+                <>
+                  <div>
+                    <label className={labelClass} htmlFor="rc-partition">
+                      {t("settings.remoteCompute.defaultPartitionLabel")}
+                    </label>
+                    <input
+                      id="rc-partition"
+                      type="text"
+                      value={draft.default_partition}
+                      onChange={(e) => setDraft({ ...draft, default_partition: e.target.value })}
+                      placeholder={t("settings.remoteCompute.defaultPartitionPlaceholder")}
+                      className={inputClass}
+                    />
+                  </div>
 
-              <div className="grid grid-cols-[1fr_92px] gap-2">
-                <div>
-                  <label className={labelClass} htmlFor="rc-account">
-                    {t("settings.remoteCompute.defaultAccountLabel")}
-                  </label>
-                  <input
-                    id="rc-account"
-                    type="text"
-                    value={draft.default_account}
-                    onChange={(e) => setDraft({ ...draft, default_account: e.target.value })}
-                    className={inputClass}
-                  />
-                </div>
-                <div>
-                  <label className={labelClass} htmlFor="rc-timeout">
-                    {t("settings.remoteCompute.connectTimeoutLabel")}
-                  </label>
-                  <input
-                    id="rc-timeout"
-                    type="number"
-                    min={5}
-                    max={MAX_CONNECT_TIMEOUT_SECS}
-                    value={draft.connect_timeout_secs}
-                    onChange={(e) => setDraft({ ...draft, connect_timeout_secs: e.target.value })}
-                    className={`${inputClass} tabular-nums`}
-                  />
-                </div>
-              </div>
+                  <div className="grid grid-cols-[1fr_92px] gap-2">
+                    <div>
+                      <label className={labelClass} htmlFor="rc-account">
+                        {t("settings.remoteCompute.defaultAccountLabel")}
+                      </label>
+                      <input
+                        id="rc-account"
+                        type="text"
+                        value={draft.default_account}
+                        onChange={(e) => setDraft({ ...draft, default_account: e.target.value })}
+                        className={inputClass}
+                      />
+                    </div>
+                    <div>
+                      <label className={labelClass} htmlFor="rc-timeout">
+                        {t("settings.remoteCompute.connectTimeoutLabel")}
+                      </label>
+                      <input
+                        id="rc-timeout"
+                        type="number"
+                        min={5}
+                        max={MAX_CONNECT_TIMEOUT_SECS}
+                        value={draft.connect_timeout_secs}
+                        onChange={(e) => setDraft({ ...draft, connect_timeout_secs: e.target.value })}
+                        className={`${inputClass} tabular-nums`}
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-1">
@@ -946,11 +974,15 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                     <select
                       aria-label={t("settings.remoteCompute.probeEngineLabel")}
                       data-testid="remote-probe-engine-select"
-                      value={probeEngine}
+                      value={effectiveProbeEngine}
+                      disabled={isSelectedLocalWsl2}
                       onChange={(e) => setProbeEngine(e.target.value as RemoteInsarEngineKind)}
-                      className="eo-settings-input appearance-none px-2.5 pr-7 py-1 text-xs"
+                      className="eo-settings-input appearance-none px-2.5 pr-7 py-1 text-xs disabled:opacity-70"
                     >
-                      {REMOTE_ENGINE_OPTIONS.map((opt) => (
+                      {(isSelectedLocalWsl2
+                        ? REMOTE_ENGINE_OPTIONS.filter((opt) => opt.engine === "isce3_compass_nisar")
+                        : REMOTE_ENGINE_OPTIONS
+                      ).map((opt) => (
                         <option key={opt.engine} value={opt.engine}>
                           {t(`panels.insarRemote.engines.${opt.engine}` as MessageKey)}
                         </option>
@@ -985,12 +1017,16 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                   [
                     {
                       id: "remote-preflight-dot-ssh",
-                      label: t("settings.remoteCompute.probeSshLabel"),
+                      label: isSelectedLocalWsl2
+                        ? t("settings.remoteCompute.probeWsl2Label")
+                        : t("settings.remoteCompute.probeSshLabel"),
                       state: trafficLights.ssh,
                     },
                     {
                       id: "remote-preflight-dot-slurm",
-                      label: t("settings.remoteCompute.probeSlurmLabel"),
+                      label: isSelectedLocalWsl2
+                        ? t("settings.remoteCompute.probeSandboxLabel")
+                        : t("settings.remoteCompute.probeSlurmLabel"),
                       state: trafficLights.slurm,
                     },
                     {

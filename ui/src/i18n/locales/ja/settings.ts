@@ -849,6 +849,8 @@ export const settings: Messages["settings"] = {
     probeIdle: "未診断",
     probeSshLabel: "SSH 接続",
     probeSlurmLabel: "SLURM キュー",
+    probeWsl2Label: "WSL2 ディストリ",
+    probeSandboxLabel: "ローカル実行環境",
     probeEngineItemLabel: "エンジンと領域",
     probeZoneRVerified: "Zone-R 読み取り専用を確認済み",
     probeZoneWFree: "Zone-W 空き {gb} GB",

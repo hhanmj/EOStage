@@ -23,6 +23,7 @@ import {
   DEFAULT_WSL2_DISTRO_NAME,
   DEFAULT_WSL2_PROFILE_DISPLAY_NAME,
   DEFAULT_WSL2_PROFILE_ID,
+  DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
   DEFAULT_WSL2_WORK_ROOT_POSIX,
   detectIsWindowsPlatform,
   extractWsl2Error,
@@ -98,7 +99,7 @@ export function buildLocalWsl2ProfileRecord(
     proxy_jump: null,
     default_zone_r_root: null,
     default_zone_w_root: DEFAULT_WSL2_WORK_ROOT_POSIX,
-    default_partition: null,
+    default_partition: DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
     default_account: null,
     connect_timeout_secs: 20,
   };

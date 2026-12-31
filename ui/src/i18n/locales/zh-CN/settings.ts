@@ -985,6 +985,8 @@ export const settings = {
     probeIdle: "未探测",
     probeSshLabel: "SSH 连通",
     probeSlurmLabel: "SLURM 队列",
+    probeWsl2Label: "WSL2 发行版",
+    probeSandboxLabel: "本地运行时",
     probeEngineItemLabel: "引擎与目录",
     probeZoneRVerified: "Zone-R 只读校验通过",
     probeZoneWFree: "Zone-W 可用 {gb} GB",
