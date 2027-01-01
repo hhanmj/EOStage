@@ -361,3 +361,118 @@ export function scaleWaybackEstimateForPeriods(
     exceedsHardLimit: estimate.exceedsHardLimit,
   };
 }
+
+/**
+ * Resolve the effective XYZ zoom list from the optical draft and workbench tool
+ * options using the same precedence order as ManualConditionsPanel.
+ */
+export function resolveEffectiveXyzZooms(input: {
+  draft?: Record<string, unknown> | null;
+  toolZooms?: readonly number[] | null;
+  toolZoom?: number | null;
+  maxZoom: number;
+}): number[] {
+  const maxZ = Math.max(1, Math.round(input.maxZoom));
+  const rawDraftZooms = input.draft?.xyz_zooms;
+  const rawDraftSingle = Number(input.draft?.xyz_zoom);
+  const sanitize = (values: readonly unknown[]): number[] =>
+    Array.from(
+      new Set(
+        values
+          .map((z) => Math.round(Number(z)))
+          .filter((z) => Number.isFinite(z) && z >= 1 && z <= maxZ),
+      ),
+    ).sort((a, b) => a - b);
+
+  if (Array.isArray(rawDraftZooms)) {
+    return sanitize(rawDraftZooms);
+  }
+  if (Number.isFinite(rawDraftSingle) && rawDraftSingle >= 1) {
+    return sanitize([rawDraftSingle]);
+  }
+  if (Array.isArray(input.toolZooms)) {
+    return sanitize(input.toolZooms);
+  }
+  if (typeof input.toolZoom === "number" && Number.isFinite(input.toolZoom)) {
+    return sanitize([input.toolZoom]);
+  }
+  return [];
+}
+
+/**
+ * Synchronize existing `wayback::*` result rows with updated per-period byte
+ * estimates and zoom provenance when the user changes zoom or export options.
+ * Returns the original array reference when no row actually changes.
+ */
+export function syncWaybackRowsWithZoomEstimate(
+  rows: readonly SceneRow[],
+  estimatedPerPeriodBytes: number | null,
+  zoomList: readonly number[],
+  extra?: {
+    modeFlag?: string;
+    pyrFlag?: string;
+    toolOptions?: Record<string, unknown>;
+  },
+): readonly SceneRow[] {
+  const normalizedEst =
+    typeof estimatedPerPeriodBytes === "number" &&
+    Number.isFinite(estimatedPerPeriodBytes) &&
+    estimatedPerPeriodBytes > 0
+      ? Math.round(estimatedPerPeriodBytes)
+      : null;
+  const normalizedZooms = Array.from(
+    new Set(
+      zoomList
+        .map((z) => Math.round(Number(z)))
+        .filter((z) => Number.isFinite(z) && z >= 1),
+    ),
+  ).sort((a, b) => a - b);
+  const zoomSig = normalizedZooms.join(",");
+
+  let changed = false;
+  const nextRows = rows.map((row) => {
+    if (!row.scene_id.startsWith("wayback::")) return row;
+    const prevMeta =
+      row.native_metadata && typeof row.native_metadata === "object"
+        ? (row.native_metadata as Record<string, unknown>)
+        : null;
+    const prevProv =
+      prevMeta?.xyz_row_provenance && typeof prevMeta.xyz_row_provenance === "object"
+        ? (prevMeta.xyz_row_provenance as Record<string, unknown>)
+        : null;
+    const prevZoomSig = Array.isArray(prevProv?.zoomList)
+      ? prevProv.zoomList.join(",")
+      : "";
+    const sizeChanged = row.file_size_remote !== normalizedEst;
+    const provChanged =
+      prevProv !== null &&
+      normalizedZooms.length > 0 &&
+      (prevZoomSig !== zoomSig ||
+        (extra?.modeFlag !== undefined && prevProv.modeFlag !== extra.modeFlag) ||
+        (extra?.pyrFlag !== undefined && prevProv.pyrFlag !== extra.pyrFlag));
+    if (!sizeChanged && !provChanged) {
+      return row;
+    }
+    changed = true;
+    const updatedMeta =
+      prevProv && normalizedZooms.length > 0
+        ? {
+            ...prevMeta,
+            xyz_row_provenance: {
+              ...prevProv,
+              zoomList: [...normalizedZooms],
+              ...(extra?.modeFlag !== undefined ? { modeFlag: extra.modeFlag } : {}),
+              ...(extra?.pyrFlag !== undefined ? { pyrFlag: extra.pyrFlag } : {}),
+              ...(extra?.toolOptions !== undefined ? { toolOptions: { ...extra.toolOptions } } : {}),
+            },
+          }
+        : row.native_metadata;
+    return {
+      ...row,
+      file_size_remote: normalizedEst,
+      native_metadata: updatedMeta,
+    };
+  });
+
+  return changed ? nextRows : rows;
+}

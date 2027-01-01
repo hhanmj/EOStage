@@ -42,6 +42,11 @@ import {
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import {
+  formatRuntimeInstallPathForDisplay,
+  stripWindowsVerbatimPrefix,
+} from "@/lib/displayPath";
+import { detectIsWindowsPlatform } from "@/shell/api/wsl2Runtime";
+import {
   BUNDLED_PLUGIN_LOCALIZATION,
   localizeAgentSkillForDisplay,
   localizeSkillAuthor,
@@ -6071,7 +6076,9 @@ export function RuntimeToolsSettingsSection({
           </p>
           {runtimeReport && (
             <p className="mt-1 font-mono text-xs text-sp-text-muted break-all">
-              {t("shell.pluginsPage.installPathLine", { path: runtimeReport.install_root })}
+              {t("shell.pluginsPage.installPathLine", {
+                path: stripWindowsVerbatimPrefix(runtimeReport.install_root),
+              })}
             </p>
           )}
         </div>
@@ -6449,9 +6456,10 @@ export function RuntimeToolsSettingsSection({
                           {t("shell.pluginsPage.installPath")}
                         </span>
                         <span className="font-mono text-sp-text truncate block">
-                          {comp.install_root === "" || comp.install_root === "." || comp.install_root == null
-                            ? t("shell.pluginsPage.installPathBundled")
-                            : comp.install_root}
+                          {formatRuntimeInstallPathForDisplay(
+                            comp.install_root,
+                            t("shell.pluginsPage.installPathBundled"),
+                          )}
                         </span>
                       </div>
                     </div>
@@ -6604,7 +6612,7 @@ export function RuntimeToolsSettingsSection({
 
                 {item.installed && item.executable_path && (
                   <p className="font-mono text-xs text-sp-text-muted break-all">
-                    {item.executable_path}
+                    {stripWindowsVerbatimPrefix(item.executable_path)}
                   </p>
                 )}
 
@@ -6620,7 +6628,9 @@ export function RuntimeToolsSettingsSection({
                         }))
                       }
                       placeholder={t(
-                        "shell.pluginsPage.externalGisCustomPathPlaceholder",
+                        detectIsWindowsPlatform()
+                          ? "shell.pluginsPage.externalGisCustomPathPlaceholderWindows"
+                          : "shell.pluginsPage.externalGisCustomPathPlaceholder",
                       )}
                       data-testid={`external-gis-path-input-${item.id}`}
                       className="h-7 flex-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 font-mono text-xs text-sp-text focus:border-sp-text-secondary focus:outline-none"

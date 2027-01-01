@@ -4,7 +4,7 @@ import { afterEach, describe, it } from "node:test";
 import React from "react";
 import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
-import { I18nProvider } from "../../i18n";
+import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale } from "../../i18n";
 import {
   DEFAULT_WSL2_DISTRO_NAME,
   DEFAULT_WSL2_PROFILE_ID,
@@ -415,5 +415,102 @@ describe("Wsl2SetupWizard interaction tests", () => {
     assert.equal(synced[0].default_zone_r_root, "/mnt/d/sar-archive");
     assert.equal(synced[0].default_zone_w_root, "/var/custom-eostage");
     assert.equal(synced[0].wsl2_target?.conda_env_dir, "/opt/custom-conda");
+  });
+
+  it("localizes not_installed, unavailable, and WSL2_DISTRO_NOT_INSTALLED with accessible browse button names across zh-CN, en, and ja", async () => {
+    setWsl2PlatformOverrideForTests(true);
+    setWsl2RuntimeTestAdapterForTests({
+      preflight: async () =>
+        makePreflight({
+          available: false,
+          distro_state: "not_installed",
+          sandbox_enforcement: "unavailable",
+          bwrap_ro_verified: false,
+          wsl_conf_hardened: false,
+          blockers: ["WSL2_DISTRO_NOT_INSTALLED"],
+          host_report: {
+            ...makePreflight().host_report,
+            available: false,
+            distro_state: "not_installed",
+            installed_distros: [],
+            blockers: ["WSL2_DISTRO_NOT_INSTALLED"],
+          },
+        }),
+    });
+
+    const cases = [
+      {
+        locale: "zh-CN" as const,
+        distroText: "未安装",
+        sandboxText: "暂不可用",
+        blockerText: "尚未安装专用发行版「EOStage-ISCE3」，请点击下方一键安装或导入离线镜像包。",
+        browseAria: "浏览 WSL2 安装目录",
+        detailsSummary: "诊断详情",
+      },
+      {
+        locale: "en" as const,
+        distroText: "Not installed",
+        sandboxText: "Unavailable",
+        blockerText:
+          'The dedicated distribution "EOStage-ISCE3" is not installed yet. Click 1-Click Install below or import an offline rootfs archive.',
+        browseAria: "Browse WSL2 install directory",
+        detailsSummary: "Diagnostic details",
+      },
+      {
+        locale: "ja" as const,
+        distroText: "未インストール",
+        sandboxText: "利用不可",
+        blockerText:
+          "専用ディストリビューション「EOStage-ISCE3」はまだインストールされていません。下のワンクリックインストールをクリックするか、オフラインアーカイブを読み込んでください。",
+        browseAria: "WSL2 インストール先を参照",
+        detailsSummary: "診断詳細",
+      },
+    ];
+
+    try {
+      for (const c of cases) {
+        window.localStorage.setItem(LOCALE_STORAGE_KEY, c.locale);
+        setCurrentLocale(c.locale);
+        const view = render(
+          <I18nProvider>
+            <Wsl2SetupWizard />
+          </I18nProvider>,
+        );
+
+        await waitFor(() => {
+          assert.ok(view.getByTestId("wsl2-blockers-box"));
+        });
+
+        const distroEl = view.getByTestId("wsl2-step-distro");
+        assert.ok(distroEl.textContent?.includes(c.distroText), `${c.locale}: missing ${c.distroText}`);
+        assert.equal(distroEl.textContent?.includes("not_installed"), false, `${c.locale}: leaked raw not_installed`);
+
+        const sandboxEl = view.getByTestId("wsl2-step-sandbox");
+        assert.ok(sandboxEl.textContent?.includes(c.sandboxText), `${c.locale}: missing ${c.sandboxText}`);
+        assert.equal(sandboxEl.textContent?.includes("unavailable"), false, `${c.locale}: leaked raw unavailable`);
+
+        const blockersEl = view.getByTestId("wsl2-blockers-box");
+        assert.ok(blockersEl.textContent?.includes(c.blockerText), `${c.locale}: missing localized blocker text`);
+        const liEl = blockersEl.querySelector("li[data-blocker-code='WSL2_DISTRO_NOT_INSTALLED']");
+        assert.ok(liEl !== null);
+        assert.equal(liEl.textContent?.includes("WSL2_DISTRO_NOT_INSTALLED"), false);
+        assert.equal(liEl.getAttribute("title"), "WSL2_DISTRO_NOT_INSTALLED");
+
+        const detailsEl = blockersEl.querySelector("details");
+        assert.ok(detailsEl !== null);
+        assert.equal(detailsEl.open, false);
+        assert.ok(detailsEl.querySelector("summary")?.textContent?.includes(c.detailsSummary));
+        assert.ok(detailsEl.textContent?.includes("WSL2_DISTRO_NOT_INSTALLED"));
+
+        const browseBtn = view.getByTestId("wsl2-browse-dir-btn");
+        assert.equal(browseBtn.getAttribute("aria-label"), c.browseAria);
+        assert.equal(browseBtn.getAttribute("title"), c.browseAria);
+
+        view.unmount();
+      }
+    } finally {
+      window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+      setCurrentLocale("zh-CN");
+    }
   });
 });

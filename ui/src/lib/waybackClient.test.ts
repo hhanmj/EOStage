@@ -8,7 +8,9 @@ import {
   isValidWaybackSourceKey,
   isValidWaybackVersionId,
   joinOutputSubdir,
+  resolveEffectiveXyzZooms,
   scaleWaybackEstimateForPeriods,
+  syncWaybackRowsWithZoomEstimate,
   waybackTileUrlTemplate,
 } from "./waybackLogic.ts";
 import { estimateXyzTilesForBbox } from "./xyzTileEstimator.ts";
@@ -118,4 +120,99 @@ test("buildWaybackSceneRows formats primary title starting with full ISO date wi
   assert.equal(rows.length, 1);
   assert.equal(rows[0]?.file_name, "2026-12-17 · #12718");
   assert.equal(rows[0]?.file_name?.startsWith("Wayback"), false);
+});
+
+test("resolveEffectiveXyzZooms honors draft precedence and clamps to maxZoom", () => {
+  assert.deepEqual(
+    resolveEffectiveXyzZooms({
+      draft: { xyz_zooms: [8, 18] },
+      toolZooms: [15],
+      toolZoom: 15,
+      maxZoom: 15,
+    }),
+    [8],
+  );
+  assert.deepEqual(
+    resolveEffectiveXyzZooms({
+      draft: null,
+      toolZooms: [15, 10],
+      toolZoom: 15,
+      maxZoom: 19,
+    }),
+    [10, 15],
+  );
+  assert.deepEqual(
+    resolveEffectiveXyzZooms({
+      draft: { xyz_zoom: "9" },
+      toolZooms: [15],
+      toolZoom: 15,
+      maxZoom: 19,
+    }),
+    [9],
+  );
+});
+
+test("syncWaybackRowsWithZoomEstimate updates Wayback row size and zoom provenance reactively and bails out when unchanged", () => {
+  const aoi = { west: 116.2, south: 39.8, east: 116.5, north: 40.0, crs: "EPSG:4326" as const };
+  const estZ15 = estimateXyzTilesForBbox(aoi, [15], { source: "esri_wayback", maxZoomOverride: 19 });
+  const estZ8 = estimateXyzTilesForBbox(aoi, [8], { source: "esri_wayback", maxZoomOverride: 19 });
+  assert.ok(estZ15 && estZ8);
+  assert.ok(estZ8.totalEstimatedOutputBytes < estZ15.totalEstimatedOutputBytes);
+
+  const initialRows = buildWaybackSceneRows({
+    versions: [
+      {
+        release_num: "12718",
+        release_date: "2026-12-17",
+        label: "World Imagery (Wayback 2026-12-17)",
+        item_url: "",
+        metadata_layer_url: "",
+        layer_identifier: "WB_2026_R12",
+        tile_url_template: "",
+      },
+    ],
+    scanResult: null,
+    workingAoi: aoi,
+    workingGeometry: null,
+    estimatedPerPeriodBytes: estZ15.totalEstimatedOutputBytes,
+  }).map((r) => ({
+    ...r,
+    native_metadata: {
+      ...(r.native_metadata as Record<string, unknown>),
+      xyz_row_provenance: {
+        zoomList: [15],
+        modeFlag: "mosaic",
+        pyrFlag: "nopyramids",
+      },
+    },
+  }));
+  const nonWaybackRow = {
+    ...initialRows[0],
+    scene_id: "S1A_NON_WAYBACK",
+    product_key: "S1A_NON_WAYBACK",
+    file_size_remote: 123456,
+  };
+  const mixed = [...initialRows, nonWaybackRow];
+
+  const updated = syncWaybackRowsWithZoomEstimate(
+    mixed,
+    estZ8.totalEstimatedOutputBytes,
+    [8],
+    { modeFlag: "mosaic", pyrFlag: "nopyramids" },
+  );
+  assert.notEqual(updated, mixed);
+  assert.equal(updated[0]?.file_size_remote, Math.round(estZ8.totalEstimatedOutputBytes));
+  const prov = (updated[0]?.native_metadata as Record<string, any>)?.xyz_row_provenance;
+  assert.deepEqual(prov?.zoomList, [8]);
+  // Non-Wayback row untouched
+  assert.equal(updated[1]?.file_size_remote, 123456);
+
+  // Bailout when values are already synced
+  const noop = syncWaybackRowsWithZoomEstimate(
+    updated,
+    estZ8.totalEstimatedOutputBytes,
+    [8],
+    { modeFlag: "mosaic", pyrFlag: "nopyramids" },
+  );
+  assert.equal(noop, updated);
 });
