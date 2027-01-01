@@ -113,7 +113,10 @@ import {
   inspectExternalGis,
   saveExternalGisPrefs,
 } from "@/lib/bridge";
-import { resolveComponentEstimatedDiskBytes } from "@/lib/runtimeComponentRequirement";
+import {
+  isRuntimeComponentVisibleInSettings,
+  resolveComponentEstimatedDiskBytes,
+} from "@/lib/runtimeComponentRequirement";
 import { Popconfirm } from "@/components/ui/Popconfirm";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import { useDelayedFlag, useFullTurnSpin } from "@/hooks/useLoadingPrimitives";
@@ -5675,7 +5678,9 @@ export function RuntimeToolsSettingsSection({
 
   const sortedRuntimeComponents = useMemo(() => {
     const list = (runtimeReport?.components || []).filter(
-      (comp) => comp.id !== "compat-worker",
+      (comp) =>
+        isRuntimeComponentVisibleInSettings(comp) &&
+        !RUNTIME_COMPONENT_META[comp.id]?.underDevelopment,
     );
     return [...list].sort((a, b) => {
       const aOrder = RUNTIME_COMPONENT_META[a.id]?.sortOrder ?? 50;

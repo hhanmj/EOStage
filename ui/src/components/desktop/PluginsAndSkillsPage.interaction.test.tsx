@@ -235,7 +235,7 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     assert.ok(getByTestId("connectors-empty-state"));
   });
 
-  await t.test("4. 设置 → 运行环境与工具：去除暴露镜像切换条、明确标注开发中组件、展示安装后可用功能及平台/安装闭环", async () => {
+  await t.test("4. 设置 → 运行环境与工具：去除暴露镜像切换条、隐藏未发布规划/开发中组件、展示安装后可用功能及平台/安装闭环", async () => {
     const rendered = render(<RuntimeToolsSettingsSection />);
 
     await act(async () => {
@@ -252,21 +252,21 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     assert.ok(recheckBtn);
     fireEvent.click(recheckBtn);
 
-    // 未上架验证的组件必须诚实标注为「开发中」，不得展示吓人的缺失红叉与损坏安装按钮
+    // 未发布的规划/开发中组件必须从 Settings 运行环境列表隐藏，同时保留全部已发布/可安装组件与外部 GIS 桥接
     const devReportView = render(
       <RuntimeToolsSettingsSection
         getRuntimeComponentsOverride={async () => ({
           ok: true,
           install_root: "E:\\EOStage",
           manifest_found: true,
-          app_version: "2.2.0",
+          app_version: "0.2.0",
           components: [
             {
               id: "whitebox-cli",
               name: "WhiteboxTools 地形水文",
-              kind: "runtime",
+              kind: "scientific_runtime",
               version: "2.4.0",
-              install_root: "runtime/whitebox",
+              install_root: "runtime/whitebox-cli",
               status: "missing",
               file_count: 0,
               total_bytes: 0,
@@ -277,9 +277,9 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
             {
               id: "duckdb-cli",
               name: "DuckDB Spatial 引擎",
-              kind: "runtime",
+              kind: "scientific_runtime",
               version: "1.5.6",
-              install_root: "runtime/duckdb",
+              install_root: "runtime/duckdb-cli",
               status: "missing",
               file_count: 0,
               total_bytes: 0,
@@ -290,21 +290,86 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
             {
               id: "rustgis-cli",
               name: "RustGIS 轻量核心",
+              kind: "scientific_runtime",
+              version: "0.2.0",
+              install_root: "runtime/rustgis-cli",
+              status: "ready",
+              file_count: 1,
+              total_bytes: 1024,
+              verified: true,
+              detail: "轻量 GIS 工具",
+              capabilities: ["rustgis"],
+            },
+            {
+              id: "future-planned-cli",
+              name: "Future Planned CLI",
+              kind: "scientific_runtime",
+              version: "未就绪",
+              install_root: "runtime/future-planned-cli",
+              status: "planned",
+              file_count: 0,
+              total_bytes: 0,
+              verified: false,
+              detail: "planned placeholder",
+              capabilities: [],
+            },
+            {
+              id: "future-coming-soon-cli",
+              name: "Future Coming Soon CLI",
+              kind: "scientific_runtime",
+              version: "未就绪",
+              install_root: "runtime/future-coming-soon-cli",
+              status: "coming_soon",
+              file_count: 0,
+              total_bytes: 0,
+              verified: false,
+              detail: "coming soon placeholder",
+              capabilities: [],
+            },
+            {
+              id: "native-gis-runtime",
+              name: "Native GIS 高级地理信息引擎",
               kind: "runtime",
-              version: "0.1.0",
-              install_root: "runtime/rustgis",
+              version: "1.0.0",
+              install_root: "runtime/gis",
+              status: "ready",
+              file_count: 10,
+              total_bytes: 1048576,
+              verified: true,
+              detail: "Native GIS",
+              capabilities: ["dem-gdal-proj"],
+            },
+            {
+              id: "vertical-grid-egm96",
+              name: "EGM96 大地水准面高程基准数据",
+              kind: "scientific_resource",
+              version: "1.0.0",
+              install_root: "runtime/vertical-grids",
               status: "missing",
               file_count: 0,
               total_bytes: 0,
               verified: false,
-              detail: "轻量 GIS 工具",
-              capabilities: ["rustgis"],
+              detail: "EGM96",
+              capabilities: ["egm96"],
+            },
+            {
+              id: "vertical-grid-egm2008",
+              name: "EGM2008 2.5分高精度全球大地水准面",
+              kind: "scientific_resource",
+              version: "1.0.0",
+              install_root: "runtime/vertical-grids",
+              status: "missing",
+              file_count: 0,
+              total_bytes: 0,
+              verified: false,
+              detail: "EGM2008",
+              capabilities: ["egm2008"],
             },
             {
               id: "eostage-core",
               name: "EOStage 主程序与核心服务",
               kind: "application",
-              version: "2.2.0",
+              version: "0.2.0",
               install_root: ".",
               status: "ready",
               file_count: 1,
@@ -321,18 +386,31 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
       await new Promise((r) => setTimeout(r, 15));
     });
     const devCards = Array.from(devReportView.container.querySelectorAll('[data-testid^="runtime-card-"]'));
-    assert.equal(devCards[0].getAttribute("data-testid"), "runtime-card-eostage-core", "核心可用组件应排在开发中组件之前");
+    assert.deepEqual(
+      devCards.map((card) => card.getAttribute("data-testid")),
+      [
+        "runtime-card-eostage-core",
+        "runtime-card-native-gis-runtime",
+        "runtime-card-vertical-grid-egm96",
+        "runtime-card-vertical-grid-egm2008",
+      ],
+      "Settings 运行环境列表只应渲染已发布/可安装组件并保持顺序",
+    );
     assert.ok(
       (devCards[0].textContent || "").includes("内置（随主程序）"),
       "eostage-core install_root 为 '.' 时应显示友好的内置文案",
     );
-    for (const devId of ["whitebox-cli", "duckdb-cli", "rustgis-cli"]) {
-      const devBadge = devReportView.getByTestId(`runtime-status-badge-${devId}`);
-      assert.ok(devBadge.textContent?.includes("开发中"), `${devId} 应标注为开发中`);
-      assert.equal(devReportView.queryByTestId(`runtime-dev-pill-${devId}`), null);
-      assert.equal(devReportView.queryByTestId(`open-local-install-btn-${devId}`), null);
+    for (const hiddenId of [
+      "whitebox-cli",
+      "duckdb-cli",
+      "rustgis-cli",
+      "future-planned-cli",
+      "future-coming-soon-cli",
+      "compat-worker",
+    ]) {
       assert.ok(
-        devReportView.getByTestId(`runtime-capability-${devId}`).textContent?.includes("规划功能："),
+        devReportView.queryByTestId(`runtime-card-${hiddenId}`) === null,
+        `${hiddenId} 不应在 Settings 运行环境列表中渲染`,
       );
     }
     devReportView.unmount();

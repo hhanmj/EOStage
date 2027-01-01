@@ -248,3 +248,36 @@ export function resolveComponentEstimatedDiskBytes(
   if (entry?.size && entry.size > 0) return entry.size;
   return 0;
 }
+
+const HIDDEN_SETTINGS_RUNTIME_COMPONENT_IDS: ReadonlySet<string> = new Set([
+  "compat-worker",
+  "whitebox-cli",
+  "duckdb-cli",
+  "rustgis-cli",
+]);
+
+const HIDDEN_SETTINGS_RUNTIME_COMPONENT_STATUSES: ReadonlySet<string> = new Set([
+  "planned",
+  "coming_soon",
+]);
+
+/**
+ * Determine whether a runtime component reported by the host should be shown
+ * in Settings -> Runtime & Tools. Unshipped placeholder managed CLI cards and
+ * planned/coming-soon statuses are hidden while real shipped/installable
+ * runtime components remain visible.
+ */
+export function isRuntimeComponentVisibleInSettings(component: {
+  id: string;
+  status?: string | null;
+}): boolean {
+  const id = String(component.id || "").trim();
+  if (HIDDEN_SETTINGS_RUNTIME_COMPONENT_IDS.has(id)) {
+    return false;
+  }
+  const status = String(component.status || "").trim().toLowerCase();
+  if (HIDDEN_SETTINGS_RUNTIME_COMPONENT_STATUSES.has(status)) {
+    return false;
+  }
+  return true;
+}

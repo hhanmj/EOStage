@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   detectMissingComponentsFromError,
   findMissingRuntimeComponents,
+  isRuntimeComponentVisibleInSettings,
   requiredComponentsForDemConversion,
   resolveRegistryPackageForHost,
 } from "./runtimeComponentRequirement.ts";
@@ -259,4 +260,39 @@ test("resolveComponentEstimatedDiskBytes distinguishes darwin-arm64 from windows
     resolveComponentEstimatedDiskBytes("native-gis-runtime", null, null, "windows-x86_64"),
     82_000_000,
   );
+});
+
+test("isRuntimeComponentVisibleInSettings hides planned/placeholder cards and preserves shipped components", () => {
+  for (const hiddenId of ["compat-worker", "whitebox-cli", "duckdb-cli", "rustgis-cli"]) {
+    for (const status of ["missing", "partial", "ready"]) {
+      assert.equal(
+        isRuntimeComponentVisibleInSettings({ id: hiddenId, status }),
+        false,
+        `${hiddenId} (${status}) should be hidden in Settings runtime list`,
+      );
+    }
+  }
+
+  for (const status of ["planned", "coming_soon", " PLANNED ", "Coming_Soon"]) {
+    assert.equal(
+      isRuntimeComponentVisibleInSettings({ id: "future-runtime", status }),
+      false,
+      `status ${status} should be hidden in Settings runtime list`,
+    );
+  }
+
+  for (const shippedId of [
+    "eostage-core",
+    "native-gis-runtime",
+    "vertical-grid-egm96",
+    "vertical-grid-egm2008",
+  ]) {
+    for (const status of ["ready", "partial", "missing"]) {
+      assert.equal(
+        isRuntimeComponentVisibleInSettings({ id: shippedId, status }),
+        true,
+        `${shippedId} (${status}) should stay visible in Settings runtime list`,
+      );
+    }
+  }
 });
