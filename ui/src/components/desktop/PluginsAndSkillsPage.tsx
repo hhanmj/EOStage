@@ -519,7 +519,7 @@ const NATIVE_REMOTE_SENSING_SKILL_IDS = new Set([
 
 export function getResponsiveSkillCardSpanClass(index: number, count: number): string {
   if (count <= 1) {
-    return "md:col-span-2 xl:col-span-6";
+    return "md:col-span-2 xl:col-span-12";
   }
   const mdSpan = count % 2 === 1 && index === count - 1 ? "md:col-span-2" : "md:col-span-1";
   let xlSpan: string;

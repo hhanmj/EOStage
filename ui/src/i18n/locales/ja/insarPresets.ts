@@ -98,7 +98,7 @@ export const insarPresets: Messages["insarPresets"] = {
       tropoHeightCorrGuard: "平坦盆地・火山では height_correlation が変動成分を吸収するため禁止します。",
       volcanoTropoWeatherRequired: "高起伏の火山体では外部気象モデル（PyAPS/GACOS/OPERA）が必須です。",
       alpineShadowMaskRequired: "急峻な渓谷では幾何歪みを除くためシャドウマスクが必須です。",
-      miningPhaseClosureGuard: "低冗長の鉱山ネットワークでは phase_closure を避け bridging を優先します。",
+      miningPhaseClosureGuard: "低冗長の鉱山ネットワークでは位相閉包補正を避け、ブリッジング補正を優先します。",
       miningAliasingGuard: "λ/4 エイリアシング上限（{limit} cm/px）に注意し、超過時は POT へ移行します。",
       coseismicStepDateRequired: "DEM 残差推定の偏りを防ぐため本震日付（YYYYMMDD）の指定を推奨します。",
       permafrostWinterBridgeInfo: "冬季ペアで夏季の非相関を架橋するため時間基線は制限なしを維持します。",
@@ -161,7 +161,7 @@ export const insarPresets: Messages["insarPresets"] = {
       VB_VOLCANO_STRATIFIED_TROPO: { c: "GACOS / PyAPS / OPERA（オフ不可）", l: "GACOS / PyAPS / OPERA（オフ不可）" },
       VB_VOLCANO_SHADOW_MASK: { c: "オン", l: "オン" },
       VB_PERMAFROST_NO_DERAMP: { c: "オフ", l: "オフ" },
-      VB_PERMAFROST_MIN_TIME_SPAN: { c: "≥ 2.0 年", l: "≥ 1.5 年（2.0 年以上推奨）" },
+      VB_PERMAFROST_MIN_TIME_SPAN: { c: "≥ 2.0 年", l: "≥ 1.5 年（推奨 ≥ 2.0 年）" },
       VB_PERMAFROST_WINTER_BRIDGE: { c: "制限なし（約 365 日の冬季ペアを許容）", l: "制限なし（約 365 日の冬季ペアを許容）" },
       VB_QUAKE_NO_DERAMP: { c: "必須（オフ）", l: "必須（オフ）" },
       VB_QUAKE_STEP_FUNC_DATE: { c: "本震 YYYYMMDD または YYYYMMDDTHHMM", l: "本震 YYYYMMDD または YYYYMMDDTHHMM" },
@@ -193,8 +193,8 @@ export const insarPresets: Messages["insarPresets"] = {
         mitigation: "C バンドは 24 日以下、L バンドは 48 日以下とし connNumMax=2 を維持してください。",
       },
       INSAR_WARN_PHASE_CLOSURE_LOW_REDUNDANCY: {
-        message: "低冗長ネットワーク（connNumMax ≤ 2）では phase_closure は信頼性が低下します。",
-        mitigation: "bridging（連結成分あり）を用いるか、可能であれば冗長性を確保してください。",
+        message: "低冗長ネットワーク（connNumMax ≤ 2）では位相閉包補正は信頼性が低下します。",
+        mitigation: "ブリッジング補正（連結成分あり）を用いるか、可能であれば冗長性を確保してください。",
       },
       INSAR_WARN_DERAMP_REMOVES_REGIONAL_SIGNAL: {
         message: "地震時・凍土で deramp を有効にすると広域・弾性変動信号が失われます。",
@@ -251,6 +251,6 @@ export const insarPresets: Messages["insarPresets"] = {
     nisar_zero_redundancy_coh: "標準 NISAR GUNW の非冗長連鎖では temporalCoherence の代わりに avgSpatialCoh を推奨します。",
     coseismic_missing_step_date: "DEM 誤差補正が有効です。本震や噴火の日付の指定を推奨します。",
     invalid_step_func_date: "ステップ日付の形式が不正です。YYYYMMDD または YYYY-MM-DD をカンマ区切りで入力してください。",
-    mining_phase_closure_low_redundancy: "低冗長の鉱山沈下では phase_closure を避け、bridging を優先してください。",
+    mining_phase_closure_low_redundancy: "低冗長の鉱山沈下では位相閉包補正を避け、ブリッジング補正を優先してください。",
   },
 };

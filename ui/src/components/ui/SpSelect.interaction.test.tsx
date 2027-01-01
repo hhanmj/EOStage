@@ -203,24 +203,27 @@ test("SpSelect never overlaps trigger, flips strictly above when space below is 
     assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 260);
     fireEvent.keyDown(trigger, { key: "Escape" });
 
-    // Case 3: Tight space below AND above (120px viewport, trigger top=40 bottom=68 -> spaceAbove=28, spaceBelow=40)
-    // maxHeight MUST NOT inflate past 40px and overlap trigger!
+    // Case 3: Tight space below AND above (120px viewport, trigger top=40 bottom=68 -> spaceAbove=28, spaceBelow=40 < 56px option height)
+    // Falls back to viewport-clamped anchor [margin, vh - margin] so >= 1 complete option is visible and usable.
     Object.defineProperty(window, "innerHeight", { value: 120, configurable: true });
     trigger.getBoundingClientRect = () =>
       ({ ...origRect(), top: 40, bottom: 68, left: 20, right: 220, width: 200, height: 28, x: 20, y: 40, toJSON: () => ({}) }) as DOMRect;
     fireEvent.click(trigger);
     listbox = screen.getByRole("listbox", { name: "图源选择" });
-    assert.equal(Number.parseFloat(listbox.style.top), 72);
-    assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 40, `expected maxHeight <= 40, got ${listbox.style.maxHeight}`);
+    assert.equal(Number.parseFloat(listbox.style.top), 8);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) >= 56, `expected >= 1 complete option height, got ${listbox.style.maxHeight}`);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 104, `expected maxHeight <= 104, got ${listbox.style.maxHeight}`);
     fireEvent.keyDown(trigger, { key: "Escape" });
 
-    // Case 4: Zero available space (36px viewport) -> maxHeight stays bounded numeric "0px", never undefined
+    // Case 4: Zero space below AND above (36px viewport) -> accessible non-zero bounded maxHeight inside viewport, never 0px
     Object.defineProperty(window, "innerHeight", { value: 36, configurable: true });
     trigger.getBoundingClientRect = () =>
       ({ ...origRect(), top: 4, bottom: 32, left: 20, right: 220, width: 200, height: 28, x: 20, y: 4, toJSON: () => ({}) }) as DOMRect;
     fireEvent.click(trigger);
     listbox = screen.getByRole("listbox", { name: "图源选择" });
-    assert.equal(listbox.style.maxHeight, "0px");
+    assert.equal(Number.parseFloat(listbox.style.top), 8);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) > 0, `open listbox must never render with maxHeight 0, got ${listbox.style.maxHeight}`);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 20, `expected clamped to vh - 2*margin (20), got ${listbox.style.maxHeight}`);
     assert.equal(listbox.style.overflowY, "auto");
 
     // Case 5: Keyboard navigation wires aria-activedescendant and calls scrollIntoView

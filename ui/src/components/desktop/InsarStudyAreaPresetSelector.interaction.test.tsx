@@ -274,27 +274,10 @@ test("displays volcanic height_correlation prohibition guardrail in diff preview
 });
 
 test("deduplicates alpine tropo_method warning and localizes all boundary metrics and limits in zh-CN", () => {
-  const alpine = INSAR_STUDY_AREA_PRESETS_FALLBACK.find(
-    (p) => p.id === "alpine_vegetated_landslide",
-  )!;
-  const withDupBoundary: InsarEmpiricalPresetSpec = {
-    ...alpine,
-    validityBoundaries: [
-      ...alpine.validityBoundaries,
-      {
-        code: "VB_ALPINE_NO_HEIGHT_CORRELATION",
-        metric: "tropo_method",
-        cBandLimit: "gacos | pyaps | opera (never height_correlation)",
-        lBandLimit: "gacos | pyaps | opera (never height_correlation)",
-        action: "forbid_height_correlation",
-        rationale: "Empirical phase-elevation regression (height_correlation) can absorb elevation-correlated alpine slope creep.",
-      },
-    ],
-  };
   const view = render(
     <I18nProvider initialLocale="zh-CN">
       <InsarStudyAreaPresetSelector
-        presets={[withDupBoundary]}
+        presets={INSAR_STUDY_AREA_PRESETS_FALLBACK}
         selectedPresetId="alpine_vegetated_landslide"
         onSelectPreset={() => {}}
         solidEarthTides={true}

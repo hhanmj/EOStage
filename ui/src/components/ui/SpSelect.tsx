@@ -58,32 +58,34 @@ export function SpSelect({
     const vh = window.innerHeight;
     const margin = 8;
     const gap = 4;
+    const verticalPadding = 8; // py-1 top + bottom
     const maxAllowedHeight = 304;
     const spaceBelow = Math.max(0, vh - rect.bottom - margin - gap);
     const spaceAbove = Math.max(0, rect.top - margin - gap);
+    const listEl = listboxRef.current;
+    const firstRenderedHeight =
+      listEl && listEl.children.length > 0
+        ? (listEl.children[0] as HTMLElement).offsetHeight
+        : 0;
+    const fallbackFirstOptHeight = options[0]?.description ? 48 : 34;
+    const minCompleteOptionHeight =
+      (firstRenderedHeight > 0 ? firstRenderedHeight : fallbackFirstOptHeight) + verticalPadding;
     const estimatedHeight = Math.min(
       maxAllowedHeight,
-      Math.max(44, options.reduce((sum, opt) => sum + (opt.description ? 48 : 34), 8)),
+      Math.max(minCompleteOptionHeight, options.reduce((sum, opt) => sum + (opt.description ? 48 : 34), verticalPadding)),
     );
-    const flipUp =
-      rect.top - gap >= margin &&
-      spaceBelow < estimatedHeight &&
-      spaceAbove > spaceBelow;
-    const availableSpace = Math.max(0, flipUp ? spaceAbove : spaceBelow);
-    const maxHeight = Math.min(maxAllowedHeight, availableSpace);
     const left = Math.max(margin, Math.min(rect.left, vw - margin - Math.min(rect.width, vw - margin * 2)));
+    const maxWidth = `min(460px, ${Math.max(120, vw - left - margin)}px)`;
 
-    // Snap height to whole rendered options when the menu overflows so bottom text is never sliced mid-line.
-    let snappedMaxHeight = Math.max(0, Math.floor(maxHeight));
-    const listEl = listboxRef.current;
-    if (listEl && maxHeight > 0 && listEl.children.length > 0) {
-      const verticalPadding = 8; // py-1 top + bottom
+    const snapHeight = (limit: number): number => {
+      const capped = Math.max(0, Math.floor(limit));
+      if (!listEl || capped <= 0 || listEl.children.length === 0) return capped;
       let acc = verticalPadding;
       let fittedCount = 0;
       for (let i = 0; i < listEl.children.length; i += 1) {
         const childHeight = (listEl.children[i] as HTMLElement).offsetHeight;
         if (childHeight <= 0) break;
-        if (acc + childHeight <= maxHeight) {
+        if (acc + childHeight <= capped) {
           acc += childHeight;
           fittedCount += 1;
         } else {
@@ -91,9 +93,43 @@ export function SpSelect({
         }
       }
       if (fittedCount > 0 && fittedCount < listEl.children.length) {
-        snappedMaxHeight = acc;
+        return acc;
       }
+      return capped;
+    };
+
+    // Ultra-cramped fallback: when neither above nor below can fit a single complete option,
+    // clamp cleanly inside [margin, vh - margin] so the open listbox is always usable and never 0px.
+    if (Math.max(spaceBelow, spaceAbove) < minCompleteOptionHeight) {
+      const usableViewportHeight = Math.max(0, Math.floor(vh - margin * 2));
+      const fallbackMaxHeight = Math.max(
+        1,
+        Math.min(
+          maxAllowedHeight,
+          usableViewportHeight > 0
+            ? Math.min(usableViewportHeight, Math.max(minCompleteOptionHeight, usableViewportHeight))
+            : minCompleteOptionHeight,
+        ),
+      );
+      setPopupStyle({
+        position: "fixed",
+        left,
+        top: margin,
+        minWidth: rect.width,
+        maxWidth,
+        maxHeight: snapHeight(fallbackMaxHeight),
+        overflowY: "auto",
+      });
+      return;
     }
+
+    const flipUp =
+      rect.top - gap >= margin &&
+      spaceBelow < estimatedHeight &&
+      spaceAbove > spaceBelow;
+    const availableSpace = Math.max(0, flipUp ? spaceAbove : spaceBelow);
+    const maxHeight = Math.min(maxAllowedHeight, availableSpace);
+    const snappedMaxHeight = snapHeight(maxHeight);
 
     setPopupStyle(
       flipUp
@@ -102,7 +138,7 @@ export function SpSelect({
             left,
             bottom: Math.max(margin, vh - rect.top + gap),
             minWidth: rect.width,
-            maxWidth: `min(460px, ${Math.max(120, vw - left - margin)}px)`,
+            maxWidth,
             maxHeight: snappedMaxHeight,
             overflowY: "auto",
           }
@@ -111,7 +147,7 @@ export function SpSelect({
             left,
             top: Math.max(margin, rect.bottom + gap),
             minWidth: rect.width,
-            maxWidth: `min(460px, ${Math.max(120, vw - left - margin)}px)`,
+            maxWidth,
             maxHeight: snappedMaxHeight,
             overflowY: "auto",
           },

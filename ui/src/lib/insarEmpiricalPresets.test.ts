@@ -642,13 +642,31 @@ test('all 19 contract validityBoundaries match insarEmpiricalPresets.ts and all 
     }>;
   }> = Array.isArray(raw) ? raw : raw.presets ?? raw.scenarios ?? [];
 
-  const extractNumbers = (text: string): string[] =>
-    (text.match(/\d+(?:\.\d+)?/g) ?? []).slice().sort();
+  const extractThresholdTokens = (text: string): string[] => {
+    const normalized = text
+      .replace(/≤/g, '<=')
+      .replace(/≥/g, '>=');
+    const ops = Array.from(normalized.matchAll(/(<=|>=|<|>)\s*(\d+(?:\.\d+)?)/g)).map(
+      (m) => `${m[1]}${m[2]}`,
+    );
+    const allNums = Array.from(normalized.matchAll(/\d+(?:\.\d+)?/g)).map((m) => m[0]);
+    const opNums = new Set(ops.map((o) => o.replace(/^(<=|>=|<|>)/, '')));
+    const bareNums = allNums.filter((n) => !opNums.has(n));
+    return [...ops, ...bareNums].sort();
+  };
 
   let boundaryCount = 0;
+  let fallbackBoundaryCount = 0;
   for (const cp of contractPresets) {
     const fbPreset = INSAR_STUDY_AREA_PRESETS_FALLBACK.find((p) => p.id === cp.id);
     assert.ok(fbPreset, `missing fallback preset ${cp.id}`);
+    assert.deepEqual(
+      fbPreset.validityBoundaries.map((v) => v.code).sort(),
+      cp.validityBoundaries.map((v) => v.code).sort(),
+      `fallback boundary code set mismatch for preset ${cp.id}`,
+    );
+    fallbackBoundaryCount += fbPreset.validityBoundaries.length;
+
     for (const cvb of cp.validityBoundaries) {
       boundaryCount += 1;
       const enLimits = (MESSAGES.en.insarPresets.validity.limits as Record<string, { c: string; l: string }>)[cvb.code];
@@ -656,23 +674,24 @@ test('all 19 contract validityBoundaries match insarEmpiricalPresets.ts and all 
       assert.equal(enLimits.c, cvb.cBandLimit, `en C-band mismatch for ${cvb.code}`);
       assert.equal(enLimits.l, cvb.lBandLimit, `en L-band mismatch for ${cvb.code}`);
 
-      // Fallback TS copy must match contract whenever the boundary exists in fallback
+      // Fallback TS copy must match contract with zero skips (code, metric, C/L limits).
       const fbVb = fbPreset.validityBoundaries.find((v) => v.code === cvb.code);
-      if (fbVb) {
-        assert.equal(fbVb.cBandLimit, cvb.cBandLimit, `fallback C-band mismatch for ${cvb.code}`);
-        assert.equal(fbVb.lBandLimit, cvb.lBandLimit, `fallback L-band mismatch for ${cvb.code}`);
-      }
+      assert.ok(fbVb, `fallback missing boundary ${cvb.code} in ${cp.id}`);
+      assert.equal(fbVb.metric, cvb.metric, `fallback metric mismatch for ${cvb.code}`);
+      assert.equal(fbVb.cBandLimit, cvb.cBandLimit, `fallback C-band mismatch for ${cvb.code}`);
+      assert.equal(fbVb.lBandLimit, cvb.lBandLimit, `fallback L-band mismatch for ${cvb.code}`);
 
-      // Every locale's numeric thresholds for C and L bands must match the contract verbatim
-      const cNums = extractNumbers(cvb.cBandLimit);
-      const lNums = extractNumbers(cvb.lBandLimit);
+      // Every locale's operator + numeric thresholds for C and L bands must match the contract.
+      const cTokens = extractThresholdTokens(cvb.cBandLimit);
+      const lTokens = extractThresholdTokens(cvb.lBandLimit);
       for (const locale of ['zh-CN', 'en', 'ja'] as const) {
         const locLimits = (MESSAGES[locale].insarPresets.validity.limits as Record<string, { c: string; l: string }>)[cvb.code];
         assert.ok(locLimits, `${locale} missing limits for ${cvb.code}`);
-        assert.deepEqual(extractNumbers(locLimits.c), cNums, `${locale} C-band numeric mismatch for ${cvb.code}`);
-        assert.deepEqual(extractNumbers(locLimits.l), lNums, `${locale} L-band numeric mismatch for ${cvb.code}`);
+        assert.deepEqual(extractThresholdTokens(locLimits.c), cTokens, `${locale} C-band operator/threshold mismatch for ${cvb.code}`);
+        assert.deepEqual(extractThresholdTokens(locLimits.l), lTokens, `${locale} L-band operator/threshold mismatch for ${cvb.code}`);
       }
     }
   }
   assert.equal(boundaryCount, 19);
+  assert.equal(fallbackBoundaryCount, 19);
 });
