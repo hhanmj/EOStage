@@ -44,6 +44,7 @@ mod insar_dinsar;
 mod insar_mintpy;
 pub mod insar_presets;
 mod insar_project;
+pub mod insar_ts_cf_grid;
 pub mod insar_ts_commands;
 pub mod insar_ts_engine;
 mod local_file_actions;

@@ -112,6 +112,66 @@ pub fn transform_geojson_with_wkt_standalone(value: &mut Value, wkt: &str) -> Re
     vector_projection::try_transform_geojson_with_wkt(value, wkt)
 }
 
+/// Projects a single point `(x, y)` in `wkt_or_epsg` to WGS84 `(lon_deg, lat_deg)`
+/// using built-in pure-Rust formulas (no external PROJ runtime required).
+pub fn project_point_to_wgs84_standalone(
+    x: f64,
+    y: f64,
+    wkt_or_epsg: &str,
+) -> Result<Option<(f64, f64)>, String> {
+    vector_projection::try_project_point_to_wgs84(x, y, wkt_or_epsg)
+}
+
+/// Projects a single WGS84 point `(lon_deg, lat_deg)` into native `wkt_or_epsg`
+/// coordinates `(x, y)` using built-in pure-Rust formulas.
+pub fn project_wgs84_to_crs_standalone(
+    lon_deg: f64,
+    lat_deg: f64,
+    wkt_or_epsg: &str,
+) -> Result<Option<(f64, f64)>, String> {
+    vector_projection::try_project_wgs84_to_crs(lon_deg, lat_deg, wkt_or_epsg)
+}
+
+pub use vector_projection::CrsCompatibility;
+
+/// Returns `Ok(true)` if `spec` parses as ANY geographic CRS (regardless of datum).
+pub fn is_geographic_crs_spec(spec: &str) -> Result<bool, String> {
+    vector_projection::is_geographic_crs_spec(spec)
+}
+
+/// Returns the axis linear unit scale factor (meters per native unit) for a
+/// parsed projected CRS, or `None` for geographic CRSs / unsupported shorthands.
+pub fn crs_linear_unit_to_meters(spec: &str) -> Result<Option<f64>, String> {
+    vector_projection::crs_linear_unit_to_meters(spec)
+}
+
+/// Returns `Ok(true)` if `spec` resolves to a built-in supported geographic or
+/// projected CRS, `Ok(false)` for valid unsupported EPSG shorthands or methods,
+/// and `Err(...)` for malformed WKT or mixed horizontal axis units.
+pub fn is_supported_crs_spec(spec: &str) -> Result<bool, String> {
+    vector_projection::is_supported_crs_spec(spec)
+}
+
+/// Checks whether a CRS specification (EPSG code or WKT1/WKT2) represents the
+/// exact WGS84 geographic identity (explicit WGS84 datum, ellipsoid, Greenwich
+/// prime meridian, degree units, and zero/absent Helmert shift).
+pub fn is_wgs84_geographic_identity(spec: &str) -> Result<bool, String> {
+    vector_projection::is_wgs84_geographic_identity(spec)
+}
+
+/// Tri-state semantic comparison of two CRS specs without conflating
+/// unsupported EPSG shorthands (e.g. `EPSG:5070`) with semantic conflicts.
+pub fn compare_crs_compatibility(spec_a: &str, spec_b: &str) -> CrsCompatibility {
+    vector_projection::compare_crs_compatibility(spec_a, spec_b)
+}
+
+/// Checks whether two CRS specifications (EPSG codes or WKT1/WKT2) agree on
+/// datum, ellipsoid, units, prime meridian, Helmert shift, projection method,
+/// and normalized parameters.
+pub fn are_crs_semantically_compatible(spec_a: &str, spec_b: &str) -> Result<bool, String> {
+    vector_projection::are_crs_semantically_compatible(spec_a, spec_b)
+}
+
 /// Open a regular local file read-only without following a final-component
 /// symlink or Windows reparse point.
 pub fn open_regular_file_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::File> {

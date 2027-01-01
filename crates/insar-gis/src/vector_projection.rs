@@ -27,6 +27,7 @@ impl Ellipsoid {
 
 struct Crs {
     ellipsoid: Ellipsoid,
+    datum_name: Option<String>,
     projection: Option<String>,
     central_meridian: f64,
     latitude_origin: f64,
@@ -48,6 +49,7 @@ impl Default for Crs {
                 a: WGS84_A,
                 f: 1.0 / WGS84_RF,
             },
+            datum_name: None,
             projection: None,
             central_meridian: 0.0,
             latitude_origin: 0.0,
@@ -64,16 +66,26 @@ impl Default for Crs {
     }
 }
 
+/// Tri-state result for comparing two CRS specifications without conflating
+/// unsupported EPSG shorthands (e.g. `EPSG:5070`) with semantic contradictions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrsCompatibility {
+    Compatible,
+    Incompatible(String),
+    Unsupported(String),
+}
+
 /// `Ok(false)` means the WKT is valid but its projection is not one of the
 /// built-in formulas, so the caller can try native PROJ.
 pub(crate) fn try_transform_geojson_with_wkt(value: &mut Value, wkt: &str) -> Result<bool, String> {
     let mut crs = Crs::parse(wkt)?;
-    let Some(projection) = crs.projection.as_deref() else {
-        let geographic = find_call(wkt, "GEOGCS").is_some()
-            || find_call(wkt, "GEOGCRS").is_some()
-            || find_call(wkt, "GEODCRS").is_some()
-            || wkt.trim().eq_ignore_ascii_case("EPSG:4326");
-        if !geographic {
+    let kind = if crs.projection.is_some() {
+        let Some(kind) = resolve_projection_kind(&crs)? else {
+            return Ok(false);
+        };
+        kind
+    } else {
+        if !is_geographic_wkt(wkt) {
             return Ok(false);
         }
         transform_positions(value, &|x, y| {
@@ -83,28 +95,7 @@ pub(crate) fn try_transform_geojson_with_wkt(value: &mut Value, wkt: &str) -> Re
         })?;
         return Ok(true);
     };
-    let normalized = normalize_name(projection);
-    let kind = match normalized.as_str() {
-        "transversemercator"
-        | "transversemercatorsouthorientated"
-        | "gausskruger"
-        | "tmerc"
-        | "utm" => ProjectionKind::TransverseMercator,
-        "albers" | "albersconicequalarea" => ProjectionKind::Albers,
-        "mercator"
-        | "mercator1sp"
-        | "mercator2sp"
-        | "mercatorauxiliarysphere"
-        | "popularvisualisationpseudomercator"
-        | "pseudomercator" => ProjectionKind::Mercator,
-        _ => return Ok(false),
-    };
-    if matches!(
-        normalized.as_str(),
-        "mercatorauxiliarysphere" | "popularvisualisationpseudomercator" | "pseudomercator"
-    ) {
-        crs.ellipsoid = Ellipsoid::sphere();
-    }
+    apply_spherical_mercator_override(&mut crs);
 
     transform_positions(value, &|x, y| {
         let easting = x * crs.linear_unit_to_meters;
@@ -121,7 +112,310 @@ pub(crate) fn try_transform_geojson_with_wkt(value: &mut Value, wkt: &str) -> Re
     Ok(true)
 }
 
-#[derive(Clone, Copy)]
+/// Projects a single point `(x, y)` in `wkt_or_epsg` to WGS84 `(lon_deg, lat_deg)`
+/// using the built-in pure-Rust formulas (no external PROJ runtime required).
+/// Returns `Ok(None)` when the CRS is valid but outside the built-in formulas.
+pub(crate) fn try_project_point_to_wgs84(
+    x: f64,
+    y: f64,
+    wkt_or_epsg: &str,
+) -> Result<Option<(f64, f64)>, String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("source coordinate must be finite".to_owned());
+    }
+    let mut crs = Crs::parse(wkt_or_epsg)?;
+    let kind = if crs.projection.is_some() {
+        let Some(kind) = resolve_projection_kind(&crs)? else {
+            return Ok(None);
+        };
+        kind
+    } else {
+        if !is_geographic_wkt(wkt_or_epsg) {
+            return Ok(None);
+        }
+        let longitude = x * crs.angular_unit_to_degrees + crs.prime_meridian_degrees;
+        let latitude = y * crs.angular_unit_to_degrees;
+        let [lon, lat] = apply_datum_shift(&crs, longitude, latitude)?;
+        return Ok(Some((lon, lat)));
+    };
+    apply_spherical_mercator_override(&mut crs);
+    let easting = x * crs.linear_unit_to_meters;
+    let northing = y * crs.linear_unit_to_meters;
+    let (longitude, latitude) = match kind {
+        ProjectionKind::TransverseMercator => inverse_transverse_mercator(&crs, easting, northing)?,
+        ProjectionKind::Mercator => inverse_mercator(&crs, easting, northing)?,
+        ProjectionKind::Albers => inverse_albers(&crs, easting, northing)?,
+    };
+    let [lon, lat] = apply_datum_shift(&crs, longitude + crs.prime_meridian_degrees, latitude)?;
+    if !lon.is_finite() || !lat.is_finite() {
+        return Err("projected WGS84 coordinate is non-finite".to_owned());
+    }
+    Ok(Some((lon, lat)))
+}
+
+/// Projects a single WGS84 point `(lon_deg, lat_deg)` into native `wkt_or_epsg`
+/// coordinates `(x, y)` using built-in pure-Rust formulas.
+/// Returns `Ok(None)` when the CRS uses an unsupported projection or requires an
+/// inverse Helmert `TOWGS84` datum shift (caller may fall back to native PROJ).
+pub(crate) fn try_project_wgs84_to_crs(
+    lon_deg: f64,
+    lat_deg: f64,
+    wkt_or_epsg: &str,
+) -> Result<Option<(f64, f64)>, String> {
+    if !lon_deg.is_finite() || !lat_deg.is_finite() {
+        return Err("WGS84 coordinate must be finite".to_owned());
+    }
+    if !(-180.0..=180.0).contains(&lon_deg) || !(-90.0..=90.0).contains(&lat_deg) {
+        return Err("WGS84 coordinate out of range".to_owned());
+    }
+    let mut crs = Crs::parse(wkt_or_epsg)?;
+    if crs.towgs84.is_some() {
+        return Ok(None);
+    }
+    let kind = if crs.projection.is_some() {
+        let Some(kind) = resolve_projection_kind(&crs)? else {
+            return Ok(None);
+        };
+        kind
+    } else {
+        if !is_geographic_wkt(wkt_or_epsg) {
+            return Ok(None);
+        }
+        let x = (lon_deg - crs.prime_meridian_degrees) / crs.angular_unit_to_degrees;
+        let y = lat_deg / crs.angular_unit_to_degrees;
+        return Ok(Some((x, y)));
+    };
+    apply_spherical_mercator_override(&mut crs);
+    let lon_rad = (lon_deg - crs.prime_meridian_degrees).to_radians();
+    let lat_rad = lat_deg.to_radians();
+    let (easting_m, northing_m) = match kind {
+        ProjectionKind::TransverseMercator => forward_transverse_mercator(&crs, lon_rad, lat_rad)?,
+        ProjectionKind::Mercator => forward_mercator(&crs, lon_rad, lat_rad)?,
+        ProjectionKind::Albers => forward_albers(&crs, lon_rad, lat_rad)?,
+    };
+    let x = easting_m / crs.linear_unit_to_meters;
+    let y = northing_m / crs.linear_unit_to_meters;
+    if !x.is_finite() || !y.is_finite() {
+        return Err("forward-projected coordinate is non-finite".to_owned());
+    }
+    Ok(Some((x, y)))
+}
+
+fn is_geographic_wkt(wkt: &str) -> bool {
+    find_call(wkt, "GEOGCS").is_some()
+        || find_call(wkt, "GEOGCRS").is_some()
+        || find_call(wkt, "GEODCRS").is_some()
+        || wkt.trim().eq_ignore_ascii_case("EPSG:4326")
+}
+
+fn resolve_projection_kind(crs: &Crs) -> Result<Option<ProjectionKind>, String> {
+    let Some(projection) = crs.projection.as_deref() else {
+        return Ok(None);
+    };
+    let normalized = normalize_name(projection);
+    let kind = match normalized.as_str() {
+        "transversemercator" | "gausskruger" | "tmerc" | "utm" => {
+            ProjectionKind::TransverseMercator
+        }
+        "albers" | "albersconicequalarea" | "albersequalarea" => ProjectionKind::Albers,
+        "mercator"
+        | "mercator1sp"
+        | "mercator2sp"
+        | "mercatorauxiliarysphere"
+        | "popularvisualisationpseudomercator"
+        | "pseudomercator" => ProjectionKind::Mercator,
+        _ => return Ok(None),
+    };
+    Ok(Some(kind))
+}
+
+fn apply_spherical_mercator_override(crs: &mut Crs) {
+    if let Some(projection) = crs.projection.as_deref() {
+        let normalized = normalize_name(projection);
+        if matches!(
+            normalized.as_str(),
+            "mercatorauxiliarysphere" | "popularvisualisationpseudomercator" | "pseudomercator"
+        ) {
+            crs.ellipsoid = Ellipsoid::sphere();
+        }
+    }
+}
+
+fn canonical_datum_key(raw: &str) -> String {
+    let norm = normalize_name(raw);
+    match norm.as_str() {
+        "wgs84"
+        | "wgs1984"
+        | "dwgs1984"
+        | "worldgeodeticsystem1984"
+        | "worldgeodeticsystem1984ensemble" => "wgs84".to_owned(),
+        "nad83" | "northamericandatum1983" | "dnorthamerican1983" => "nad83".to_owned(),
+        "cgcs2000" | "china2000" | "chinageodeticcoordinatesystem2000" => "cgcs2000".to_owned(),
+        "etrs89" | "europeanterrestrialreferencesystem1989" => "etrs89".to_owned(),
+        _ => norm,
+    }
+}
+
+/// Returns `Ok(true)` if `spec` parses as ANY geographic CRS (WKT or `EPSG:4326`),
+/// regardless of datum/ellipsoid/prime meridian.
+pub(crate) fn is_geographic_crs_spec(spec: &str) -> Result<bool, String> {
+    let crs = Crs::parse(spec)?;
+    Ok(crs.projection.is_none() && is_geographic_wkt(spec))
+}
+
+/// Returns the axis linear unit scale factor (meters per native axis unit) for a
+/// parsed projected CRS, or `None` for geographic CRSs / unsupported shorthands.
+pub(crate) fn crs_linear_unit_to_meters(spec: &str) -> Result<Option<f64>, String> {
+    let crs = Crs::parse(spec)?;
+    if crs.projection.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(crs.linear_unit_to_meters))
+}
+
+/// Returns `Ok(true)` if `spec` resolves to a built-in supported geographic or
+/// projected CRS, `Ok(false)` for valid unsupported EPSG shorthands or methods,
+/// and `Err(...)` for malformed WKT or mixed horizontal axis units.
+pub(crate) fn is_supported_crs_spec(spec: &str) -> Result<bool, String> {
+    let crs = Crs::parse(spec)?;
+    if crs.projection.is_some() {
+        Ok(resolve_projection_kind(&crs)?.is_some())
+    } else {
+        Ok(is_geographic_wkt(spec))
+    }
+}
+
+/// Returns `true` if `spec` parses as a WGS84 geographic CRS (EPSG:4326 identity:
+/// explicit WGS84 datum/EPSG:4326, WGS84 ellipsoid, Greenwich prime meridian,
+/// degree angular units, zero/absent Helmert shift, and no map projection).
+pub(crate) fn is_wgs84_geographic_identity(spec: &str) -> Result<bool, String> {
+    let crs = Crs::parse(spec)?;
+    if crs.projection.is_some() || !is_geographic_wkt(spec) {
+        return Ok(false);
+    }
+    let datum_ok = if spec.trim().eq_ignore_ascii_case("EPSG:4326") {
+        true
+    } else {
+        crs.datum_name
+            .as_deref()
+            .is_some_and(|d| canonical_datum_key(d) == "wgs84")
+    };
+    let ellipsoid_ok = (crs.ellipsoid.a - WGS84_A).abs() <= 1e-3
+        && (crs.ellipsoid.f - (1.0 / WGS84_RF)).abs() <= 1e-9;
+    let pm_ok = crs.prime_meridian_degrees.abs() <= 1e-9;
+    let ang_ok = (crs.angular_unit_to_degrees - 1.0).abs() <= 1e-9;
+    let towgs84_ok = match crs.towgs84 {
+        None => true,
+        Some(vals) => vals.iter().all(|v| v.abs() <= 1e-9),
+    };
+    Ok(datum_ok && ellipsoid_ok && pm_ok && ang_ok && towgs84_ok)
+}
+
+/// Compares two CRS specs (EPSG code or WKT1/WKT2), returning `Unsupported` for
+/// valid specs outside built-in formulas (such as `EPSG:5070`) rather than
+/// misclassifying them as semantic conflicts.
+pub(crate) fn compare_crs_compatibility(spec_a: &str, spec_b: &str) -> CrsCompatibility {
+    let mut a = match Crs::parse(spec_a) {
+        Ok(c) => c,
+        Err(e) => return CrsCompatibility::Incompatible(e),
+    };
+    let mut b = match Crs::parse(spec_b) {
+        Ok(c) => c,
+        Err(e) => return CrsCompatibility::Incompatible(e),
+    };
+    let kind_a = if a.projection.is_some() {
+        match resolve_projection_kind(&a) {
+            Ok(Some(k)) => Some(k),
+            Ok(None) => {
+                return CrsCompatibility::Unsupported(
+                    "first CRS uses unsupported projection method".to_owned(),
+                );
+            }
+            Err(e) => return CrsCompatibility::Incompatible(e),
+        }
+    } else if is_geographic_wkt(spec_a) {
+        None
+    } else {
+        return CrsCompatibility::Unsupported(
+            "first CRS shorthand is not supported by built-in formulas".to_owned(),
+        );
+    };
+    let kind_b = if b.projection.is_some() {
+        match resolve_projection_kind(&b) {
+            Ok(Some(k)) => Some(k),
+            Ok(None) => {
+                return CrsCompatibility::Unsupported(
+                    "second CRS uses unsupported projection method".to_owned(),
+                );
+            }
+            Err(e) => return CrsCompatibility::Incompatible(e),
+        }
+    } else if is_geographic_wkt(spec_b) {
+        None
+    } else {
+        return CrsCompatibility::Unsupported(
+            "second CRS shorthand is not supported by built-in formulas".to_owned(),
+        );
+    };
+    if kind_a != kind_b {
+        return CrsCompatibility::Incompatible("CRS projection kinds disagree".to_owned());
+    }
+    apply_spherical_mercator_override(&mut a);
+    apply_spherical_mercator_override(&mut b);
+    let approx = |x: f64, y: f64, tol: f64| (x - y).abs() <= tol;
+    if !approx(a.ellipsoid.a, b.ellipsoid.a, 1e-3) || !approx(a.ellipsoid.f, b.ellipsoid.f, 1e-9) {
+        return CrsCompatibility::Incompatible("CRS ellipsoids disagree".to_owned());
+    }
+    if let (Some(da), Some(db)) = (a.datum_name.as_deref(), b.datum_name.as_deref()) {
+        if canonical_datum_key(da) != canonical_datum_key(db) {
+            return CrsCompatibility::Incompatible(format!(
+                "CRS datums disagree ('{da}' vs '{db}')"
+            ));
+        }
+    }
+    let ta = a.towgs84.unwrap_or([0.0; 7]);
+    let tb = b.towgs84.unwrap_or([0.0; 7]);
+    if !ta.iter().zip(tb.iter()).all(|(&x, &y)| approx(x, y, 1e-9)) {
+        return CrsCompatibility::Incompatible("CRS TOWGS84 datum shifts disagree".to_owned());
+    }
+    if !approx(a.prime_meridian_degrees, b.prime_meridian_degrees, 1e-9)
+        || !approx(a.angular_unit_to_degrees, b.angular_unit_to_degrees, 1e-9)
+        || !approx(a.linear_unit_to_meters, b.linear_unit_to_meters, 1e-9)
+    {
+        return CrsCompatibility::Incompatible(
+            "CRS prime meridian or axis units disagree".to_owned(),
+        );
+    }
+    if kind_a.is_some() {
+        let fe_a = a.false_easting * a.linear_unit_to_meters;
+        let fe_b = b.false_easting * b.linear_unit_to_meters;
+        let fn_a = a.false_northing * a.linear_unit_to_meters;
+        let fn_b = b.false_northing * b.linear_unit_to_meters;
+        if !approx(a.central_meridian, b.central_meridian, 1e-9)
+            || !approx(a.latitude_origin, b.latitude_origin, 1e-9)
+            || !approx(a.scale_factor, b.scale_factor, 1e-9)
+            || !approx(fe_a, fe_b, 1e-3)
+            || !approx(fn_a, fn_b, 1e-3)
+            || !approx(a.standard_parallel_1, b.standard_parallel_1, 1e-9)
+            || !approx(a.standard_parallel_2, b.standard_parallel_2, 1e-9)
+        {
+            return CrsCompatibility::Incompatible("CRS projection parameters disagree".to_owned());
+        }
+    }
+    CrsCompatibility::Compatible
+}
+
+/// Returns `true` if two CRS specs (EPSG code or WKT1/WKT2) resolve to
+/// semantically equivalent datum, ellipsoid, units, prime meridian, Helmert
+/// shift, projection method, and projection parameters.
+pub(crate) fn are_crs_semantically_compatible(spec_a: &str, spec_b: &str) -> Result<bool, String> {
+    match compare_crs_compatibility(spec_a, spec_b) {
+        CrsCompatibility::Compatible => Ok(true),
+        CrsCompatibility::Incompatible(_) | CrsCompatibility::Unsupported(_) => Ok(false),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ProjectionKind {
     TransverseMercator,
     Mercator,
@@ -136,24 +430,35 @@ impl Crs {
             .strip_prefix("EPSG:326")
             .or_else(|| code.strip_prefix("EPSG:327"))
         {
-            if let Ok(zone) = zone.parse::<u32>() {
-                if (1..=60).contains(&zone) {
-                    crs.projection = Some("Transverse_Mercator".to_owned());
-                    crs.central_meridian = zone as f64 * 6.0 - 183.0;
-                    crs.scale_factor = 0.9996;
-                    crs.false_easting = 500_000.0;
-                    crs.false_northing = if code.starts_with("EPSG:327") {
-                        10_000_000.0
-                    } else {
-                        0.0
-                    };
+            if zone.len() == 2 && zone.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(zone_num) = zone.parse::<u32>() {
+                    if (1..=60).contains(&zone_num) {
+                        crs.datum_name = Some("WGS 84".to_owned());
+                        crs.projection = Some("Transverse_Mercator".to_owned());
+                        crs.central_meridian = zone_num as f64 * 6.0 - 183.0;
+                        crs.scale_factor = 0.9996;
+                        crs.false_easting = 500_000.0;
+                        crs.false_northing = if code.starts_with("EPSG:327") {
+                            10_000_000.0
+                        } else {
+                            0.0
+                        };
+                    }
                 }
             }
         } else if code == "EPSG:3857" || code == "EPSG:900913" {
+            crs.datum_name = Some("WGS 84".to_owned());
             crs.projection = Some("Mercator_Auxiliary_Sphere".to_owned());
             crs.ellipsoid = Ellipsoid::sphere();
+        } else if code == "EPSG:4326" {
+            crs.datum_name = Some("WGS 84".to_owned());
         }
-        if let Some(spheroid) = find_call(wkt, "SPHEROID") {
+        if let Some(datum) = find_call(wkt, "DATUM").or_else(|| find_call(wkt, "ENSEMBLE")) {
+            if !datum.name.trim().is_empty() {
+                crs.datum_name = Some(datum.name);
+            }
+        }
+        if let Some(spheroid) = find_call(wkt, "SPHEROID").or_else(|| find_call(wkt, "ELLIPSOID")) {
             let args = split_top_level(spheroid.content)?;
             if args.len() >= 3 {
                 let a = parse_number(&args[1])?;
@@ -178,9 +483,12 @@ impl Crs {
 
         let geogcs = find_call(wkt, "GEOGCS")
             .or_else(|| find_call(wkt, "GEOGCRS"))
+            .or_else(|| find_call(wkt, "BASEGEOGCRS"))
             .or_else(|| find_call(wkt, "GEODCRS"));
         if let Some(geogcs) = &geogcs {
-            if let Some(unit) = find_call(geogcs.content, "UNIT") {
+            if let Some(unit) =
+                find_call(geogcs.content, "ANGLEUNIT").or_else(|| find_call(geogcs.content, "UNIT"))
+            {
                 let args = split_top_level(unit.content)?;
                 if args.len() >= 2 {
                     let radians = parse_number(&args[1])?;
@@ -197,55 +505,205 @@ impl Crs {
             }
         }
 
-        if let Some(projection) = find_call(wkt, "PROJECTION") {
+        if let Some(projection) = find_call(wkt, "PROJECTION").or_else(|| find_call(wkt, "METHOD"))
+        {
             crs.projection = Some(projection.name);
         }
-        let parameter = |name: &str| -> Result<Option<f64>, String> {
-            let Some(call) = find_parameter(wkt, name) else {
-                return Ok(None);
-            };
-            let args = split_top_level(call.content)?;
-            if args.len() < 2 {
-                return Err(format!("Shapefile .prj PARAMETER[{name}] 缺少数值"));
-            }
-            Ok(Some(parse_number(&args[1])?))
-        };
-        if let Some(value) = parameter("central_meridian")? {
-            crs.central_meridian = value * crs.angular_unit_to_degrees;
-        }
-        if let Some(value) = parameter("latitude_of_origin")?.or(parameter("latitude_of_center")?) {
-            crs.latitude_origin = value * crs.angular_unit_to_degrees;
-        }
-        if let Some(value) = parameter("scale_factor")? {
-            crs.scale_factor = value;
-        }
-        if let Some(value) = parameter("false_easting")? {
-            crs.false_easting = value;
-        }
-        if let Some(value) = parameter("false_northing")? {
-            crs.false_northing = value;
-        }
-        if let Some(value) =
-            parameter("standard_parallel_1")?.or(parameter("latitude_of_1st_standard_parallel")?)
-        {
-            crs.standard_parallel_1 = value * crs.angular_unit_to_degrees;
-        }
-        if let Some(value) =
-            parameter("standard_parallel_2")?.or(parameter("latitude_of_2nd_standard_parallel")?)
-        {
-            crs.standard_parallel_2 = value * crs.angular_unit_to_degrees;
-        }
-
-        // ESRI WKT lists the geographic degree UNIT first and the projected
-        // linear UNIT last. Select the final UNIT for projected coordinates.
-        for unit in find_calls(wkt, "UNIT") {
-            let args = split_top_level(unit.content)?;
-            if args.len() >= 2 {
-                let factor = parse_number(&args[1])?;
-                if factor.is_finite() && factor > 0.0 {
-                    crs.linear_unit_to_meters = factor;
+        // Parse top-level projected linear unit first so WKT2 parameter-level
+        // LENGTHUNIT overrides can normalize into CRS linear units cleanly.
+        let root_proj_call = find_call(wkt, "PROJCRS").or_else(|| find_call(wkt, "PROJCS"));
+        if let Some(root_call) = &root_proj_call {
+            let root_args = split_top_level(root_call.content)?;
+            let mut found_root_unit = false;
+            for arg in root_args.iter().rev() {
+                if let Some(u) = find_call(arg, "LENGTHUNIT").or_else(|| find_call(arg, "UNIT")) {
+                    // Ensure `arg` itself starts with LENGTHUNIT/UNIT rather than a nested node.
+                    let trimmed = arg.trim_start();
+                    let upper = trimmed.to_ascii_uppercase();
+                    if upper.starts_with("LENGTHUNIT") || upper.starts_with("UNIT") {
+                        let uargs = split_top_level(u.content)?;
+                        if uargs.len() >= 2 {
+                            let factor = parse_number(&uargs[1])?;
+                            if factor.is_finite() && factor > 0.0 {
+                                crs.linear_unit_to_meters = factor;
+                                found_root_unit = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
+            if !found_root_unit {
+                if let Some(cs_call) = find_call(root_call.content, "CS") {
+                    let _ = cs_call;
+                }
+                for u in find_calls(root_call.content, "UNIT") {
+                    let uargs = split_top_level(u.content)?;
+                    if uargs.len() >= 2 {
+                        let factor = parse_number(&uargs[1])?;
+                        if factor.is_finite() && factor > 0.0 {
+                            crs.linear_unit_to_meters = factor;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Parse WKT2 AXIS[...] units independently (reject mixed horizontal axis units).
+        let axis_scope = if let Some(root_call) = &root_proj_call {
+            root_call.content
+        } else if let Some(geogcs) = &geogcs {
+            geogcs.content
+        } else {
+            wkt
+        };
+        let mut axis_linear_units: Vec<f64> = Vec::new();
+        let mut axis_angular_units: Vec<f64> = Vec::new();
+        for axis_call in find_calls(axis_scope, "AXIS") {
+            let aargs = split_top_level(axis_call.content)?;
+            for arg in aargs.iter().skip(2) {
+                if let Some(u) = find_call(arg, "LENGTHUNIT") {
+                    let uargs = split_top_level(u.content)?;
+                    if uargs.len() >= 2 {
+                        let f = parse_number(&uargs[1])?;
+                        if f.is_finite() && f > 0.0 {
+                            axis_linear_units.push(f);
+                        }
+                    }
+                }
+                if let Some(u) = find_call(arg, "ANGLEUNIT") {
+                    let uargs = split_top_level(u.content)?;
+                    if uargs.len() >= 2 {
+                        let f = parse_number(&uargs[1])?;
+                        if f.is_finite() && f > 0.0 {
+                            axis_angular_units.push(f);
+                        }
+                    }
+                }
+            }
+        }
+        if root_proj_call.is_some() {
+            if let Some(&first) = axis_linear_units.first() {
+                if axis_linear_units.iter().any(|&v| (v - first).abs() > 1e-12) {
+                    return Err(
+                        "mixed horizontal projected AXIS length units are not supported".to_owned(),
+                    );
+                }
+                crs.linear_unit_to_meters = first;
+            }
+        } else if let Some(&first) = axis_angular_units.first() {
+            if axis_angular_units
+                .iter()
+                .any(|&v| (v - first).abs() > 1e-12)
+            {
+                return Err(
+                    "mixed horizontal geographic AXIS angle units are not supported".to_owned(),
+                );
+            }
+            crs.angular_unit_to_degrees = first * 180.0 / PI;
+        }
+
+        let parameter_with_unit =
+            |name: &str, unit_keywords: &[&str]| -> Result<Option<(f64, Option<f64>)>, String> {
+                let Some(call) = find_parameter(wkt, name) else {
+                    return Ok(None);
+                };
+                let args = split_top_level(call.content)?;
+                if args.len() < 2 {
+                    return Err(format!("Shapefile .prj PARAMETER[{name}] 缺少数值"));
+                }
+                let value = parse_number(&args[1])?;
+                let mut factor = None;
+                for extra in &args[2..] {
+                    for kw in unit_keywords {
+                        if let Some(ucall) = find_call(extra, kw) {
+                            let uargs = split_top_level(ucall.content)?;
+                            if uargs.len() >= 2 {
+                                let f = parse_number(&uargs[1])?;
+                                if f.is_finite() && f > 0.0 {
+                                    factor = Some(f);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if factor.is_some() {
+                        break;
+                    }
+                }
+                Ok(Some((value, factor)))
+            };
+
+        let param_angle_deg = |names: &[&str]| -> Result<Option<f64>, String> {
+            for &name in names {
+                if let Some((value, factor_rad)) =
+                    parameter_with_unit(name, &["ANGLEUNIT", "UNIT"])?
+                {
+                    let deg_scale = factor_rad
+                        .map(|rad| rad * 180.0 / PI)
+                        .unwrap_or(crs.angular_unit_to_degrees);
+                    return Ok(Some(value * deg_scale));
+                }
+            }
+            Ok(None)
+        };
+        let param_length_crs = |names: &[&str]| -> Result<Option<f64>, String> {
+            for &name in names {
+                if let Some((value, factor_m)) = parameter_with_unit(name, &["LENGTHUNIT", "UNIT"])?
+                {
+                    let normalized = match factor_m {
+                        Some(m_per_unit) => (value * m_per_unit) / crs.linear_unit_to_meters,
+                        None => value,
+                    };
+                    return Ok(Some(normalized));
+                }
+            }
+            Ok(None)
+        };
+        let param_scale = |names: &[&str]| -> Result<Option<f64>, String> {
+            for &name in names {
+                if let Some((value, factor)) = parameter_with_unit(name, &["SCALEUNIT", "UNIT"])? {
+                    return Ok(Some(value * factor.unwrap_or(1.0)));
+                }
+            }
+            Ok(None)
+        };
+
+        if let Some(deg) = param_angle_deg(&[
+            "central_meridian",
+            "longitude_of_center",
+            "longitude_of_natural_origin",
+            "longitude_of_false_origin",
+            "longitude_of_origin",
+        ])? {
+            crs.central_meridian = deg;
+        }
+        if let Some(deg) = param_angle_deg(&[
+            "latitude_of_origin",
+            "latitude_of_center",
+            "latitude_of_natural_origin",
+            "latitude_of_false_origin",
+        ])? {
+            crs.latitude_origin = deg;
+        }
+        if let Some(sf) = param_scale(&["scale_factor", "scale_factor_at_natural_origin"])? {
+            crs.scale_factor = sf;
+        }
+        if let Some(fe) = param_length_crs(&["false_easting", "easting_at_false_origin"])? {
+            crs.false_easting = fe;
+        }
+        if let Some(fn_val) = param_length_crs(&["false_northing", "northing_at_false_origin"])? {
+            crs.false_northing = fn_val;
+        }
+        if let Some(sp1) =
+            param_angle_deg(&["standard_parallel_1", "latitude_of_1st_standard_parallel"])?
+        {
+            crs.standard_parallel_1 = sp1;
+        }
+        if let Some(sp2) =
+            param_angle_deg(&["standard_parallel_2", "latitude_of_2nd_standard_parallel"])?
+        {
+            crs.standard_parallel_2 = sp2;
         }
         if let Some(extension) = find_call(wkt, "EXTENSION") {
             let lower = extension.content.to_ascii_lowercase();
@@ -314,12 +772,20 @@ fn find_calls<'a>(input: &'a str, keyword: &str) -> Vec<Call<'a>> {
     calls
 }
 
+fn normalize_param_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 fn find_parameter<'a>(input: &'a str, name: &str) -> Option<Call<'a>> {
+    let target = normalize_param_name(name);
     find_calls(input, "PARAMETER").into_iter().find(|call| {
         split_top_level(call.content)
             .ok()
             .and_then(|args| args.first().and_then(|arg| quoted_name(arg)))
-            .is_some_and(|value| value.eq_ignore_ascii_case(name))
+            .is_some_and(|value| normalize_param_name(&value) == target)
     })
 }
 
@@ -512,7 +978,7 @@ fn inverse_transverse_mercator(crs: &Crs, x: f64, northing: f64) -> Result<(f64,
     // Refine the truncated Snyder inverse with the forward series so distant
     // Gauss-Kruger coordinates remain well below the 0.0001 degree contract.
     for _ in 0..6 {
-        let (forward_x, forward_y) = forward_transverse_mercator(crs, longitude, latitude);
+        let (forward_x, forward_y) = forward_transverse_mercator(crs, longitude, latitude)?;
         let sin_lat = latitude.sin();
         let cos_lat = latitude.cos();
         let n = ellipsoid.a / (1.0 - e2 * sin_lat.powi(2)).sqrt();
@@ -523,7 +989,16 @@ fn inverse_transverse_mercator(crs: &Crs, x: f64, northing: f64) -> Result<(f64,
     Ok((longitude.to_degrees(), latitude.to_degrees()))
 }
 
-fn forward_transverse_mercator(crs: &Crs, longitude: f64, latitude: f64) -> (f64, f64) {
+fn forward_transverse_mercator(
+    crs: &Crs,
+    longitude: f64,
+    latitude: f64,
+) -> Result<(f64, f64), String> {
+    let lon0 = crs.central_meridian.to_radians();
+    let dlon = (longitude - lon0 + PI).rem_euclid(2.0 * PI) - PI;
+    if dlon.abs() > 15.0_f64.to_radians() || latitude.abs() > 85.0_f64.to_radians() {
+        return Err("coordinate outside Transverse Mercator convergence domain".to_owned());
+    }
     let ellipsoid = crs.ellipsoid;
     let e2 = ellipsoid.e2();
     let ep2 = e2 / (1.0 - e2);
@@ -533,7 +1008,7 @@ fn forward_transverse_mercator(crs: &Crs, longitude: f64, latitude: f64) -> (f64
     let n = ellipsoid.a / (1.0 - e2 * sin_phi.powi(2)).sqrt();
     let t = tan_phi.powi(2);
     let c = ep2 * cos_phi.powi(2);
-    let a = (longitude - crs.central_meridian.to_radians()) * cos_phi;
+    let a = dlon * cos_phi;
     let m = meridional_arc(ellipsoid, latitude)
         - meridional_arc(ellipsoid, crs.latitude_origin.to_radians());
     let x = crs.false_easting * crs.linear_unit_to_meters
@@ -548,7 +1023,7 @@ fn forward_transverse_mercator(crs: &Crs, longitude: f64, latitude: f64) -> (f64
                 * (a.powi(2) / 2.0
                     + (5.0 - t + 9.0 * c + 4.0 * c.powi(2)) * a.powi(4) / 24.0
                     + (61.0 - 58.0 * t + t.powi(2) + 600.0 * c - 330.0 * ep2) * a.powi(6) / 720.0));
-    (x, y)
+    Ok((x, y))
 }
 
 fn inverse_mercator(crs: &Crs, x: f64, y: f64) -> Result<(f64, f64), String> {
@@ -578,6 +1053,61 @@ fn inverse_mercator(crs: &Crs, x: f64, y: f64) -> Result<(f64, f64), String> {
     let longitude = crs.central_meridian.to_radians()
         + (x - crs.false_easting * crs.linear_unit_to_meters) / (k0 * ellipsoid.a);
     Ok((longitude.to_degrees(), phi.to_degrees()))
+}
+
+fn forward_mercator(crs: &Crs, longitude: f64, latitude: f64) -> Result<(f64, f64), String> {
+    if latitude.abs() >= (89.999_f64).to_radians() {
+        return Err("Mercator latitude exceeds valid projection domain".to_owned());
+    }
+    let ellipsoid = crs.ellipsoid;
+    let e = ellipsoid.e2().sqrt();
+    let standard_parallel = crs.standard_parallel_1.to_radians();
+    let k0 = if standard_parallel.abs() > 1e-12 {
+        standard_parallel.cos() / (1.0 - ellipsoid.e2() * standard_parallel.sin().powi(2)).sqrt()
+    } else {
+        crs.scale_factor
+    };
+    let x = crs.false_easting * crs.linear_unit_to_meters
+        + k0 * ellipsoid.a * (longitude - crs.central_meridian.to_radians());
+    let sin_phi = latitude.sin();
+    let term = if e > 0.0 {
+        ((1.0 - e * sin_phi) / (1.0 + e * sin_phi)).powf(e / 2.0)
+    } else {
+        1.0
+    };
+    let y = crs.false_northing * crs.linear_unit_to_meters
+        + k0 * ellipsoid.a * ((PI / 4.0 + latitude / 2.0).tan() * term).ln();
+    Ok((x, y))
+}
+
+fn forward_albers(crs: &Crs, longitude: f64, latitude: f64) -> Result<(f64, f64), String> {
+    let ellipsoid = crs.ellipsoid;
+    let phi1 = crs.standard_parallel_1.to_radians();
+    let phi2 = crs.standard_parallel_2.to_radians();
+    let m1 = authalic_m(ellipsoid, phi1);
+    let m2 = authalic_m(ellipsoid, phi2);
+    let q1 = authalic_q(ellipsoid, phi1);
+    let q2 = authalic_q(ellipsoid, phi2);
+    let n = if (phi1 - phi2).abs() < 1e-12 {
+        phi1.sin()
+    } else if ellipsoid.e2().abs() < 1e-15 {
+        (phi1.sin() + phi2.sin()) / 2.0
+    } else {
+        (m1 * m1 - m2 * m2) / (q2 - q1)
+    };
+    if !n.is_finite() || n.abs() < 1e-12 {
+        return Err("Albers projection parameters are degenerate".to_owned());
+    }
+    let c = m1 * m1 + n * q1;
+    let q0 = authalic_q(ellipsoid, crs.latitude_origin.to_radians());
+    let q = authalic_q(ellipsoid, latitude);
+    let rho0 = ellipsoid.a / n * (c - n * q0).max(0.0).sqrt();
+    let rho = ellipsoid.a / n * (c - n * q).max(0.0).sqrt();
+    let theta = n * (longitude - crs.central_meridian.to_radians());
+    let x = crs.false_easting * crs.linear_unit_to_meters + crs.scale_factor * rho * theta.sin();
+    let y = crs.false_northing * crs.linear_unit_to_meters
+        + crs.scale_factor * (rho0 - rho * theta.cos());
+    Ok((x, y))
 }
 
 fn inverse_albers(crs: &Crs, x: f64, y: f64) -> Result<(f64, f64), String> {
@@ -835,5 +1365,160 @@ mod tests {
             32.0,
         );
         assert!((point[0] - 118.7).abs() < 1e-12 && (point[1] - 32.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn forward_and_inverse_point_round_trip_for_utm_mercator_and_albers() {
+        let (lon, lat) = try_project_point_to_wgs84(500_120.0, 3_449_910.0, "EPSG:32648")
+            .unwrap()
+            .unwrap();
+        let (x, y) = try_project_wgs84_to_crs(lon, lat, "EPSG:32648")
+            .unwrap()
+            .unwrap();
+        assert!((x - 500_120.0).abs() < 1e-4, "x={x}");
+        assert!((y - 3_449_910.0).abs() < 1e-4, "y={y}");
+
+        let (mx, my) = try_project_wgs84_to_crs(118.5, 31.25, "EPSG:3857")
+            .unwrap()
+            .unwrap();
+        let (mlon, mlat) = try_project_point_to_wgs84(mx, my, "EPSG:3857")
+            .unwrap()
+            .unwrap();
+        assert!((mlon - 118.5).abs() < 1e-8);
+        assert!((mlat - 31.25).abs() < 1e-8);
+
+        let albers = r#"PROJCS["Albers",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Albers_Conic_Equal_Area"],PARAMETER["False_Easting",0.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",105.0],PARAMETER["Standard_Parallel_1",25.0],PARAMETER["Standard_Parallel_2",47.0],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
+        let (ax, ay) = try_project_wgs84_to_crs(108.25, 34.75, albers)
+            .unwrap()
+            .unwrap();
+        let (alon, alat) = try_project_point_to_wgs84(ax, ay, albers).unwrap().unwrap();
+        assert!((alon - 108.25).abs() < 1e-6);
+        assert!((alat - 34.75).abs() < 1e-6);
+
+        assert_eq!(
+            try_project_point_to_wgs84(0.0, 0.0, "EPSG:27700").unwrap(),
+            None
+        );
+        assert_eq!(
+            try_project_wgs84_to_crs(0.0, 0.0, "EPSG:27700").unwrap(),
+            None
+        );
+
+        // Reject far-off TM coordinates instead of folding back onto UTM zone origin.
+        assert!(try_project_wgs84_to_crs(-158.12483585, 82.24886834, "EPSG:32648").is_err());
+
+        // 4-digit EPSG:3261 must NOT be misclassified as UTM Zone 1N.
+        assert_eq!(
+            try_project_point_to_wgs84(500_000.0, 0.0, "EPSG:3261").unwrap(),
+            None
+        );
+        assert_eq!(
+            try_project_wgs84_to_crs(-177.0, 0.0, "EPSG:3261").unwrap(),
+            None
+        );
+
+        // South-orientated Transverse Mercator fails closed instead of inverting signs.
+        let tms = r#"PROJCS["Lo19",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator_South_Orientated"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",19],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        assert_eq!(try_project_point_to_wgs84(100.0, 200.0, tms).unwrap(), None);
+
+        // WKT1_GDAL Albers EPSG:5070 uses longitude_of_center = -96.
+        let epsg5070 = r#"PROJCS["NAD83 / Conus Albers",GEOGCS["NAD83",DATUM["North_American_Datum_1983",SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Albers_Conic_Equal_Area"],PARAMETER["standard_parallel_1",29.5],PARAMETER["standard_parallel_2",45.5],PARAMETER["latitude_of_center",23],PARAMETER["longitude_of_center",-96],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let (ax5, ay5) = try_project_wgs84_to_crs(-96.0, 38.0, epsg5070)
+            .unwrap()
+            .unwrap();
+        assert!(
+            ax5.abs() < 1e-4,
+            "expected x=0 at central meridian -96, got {ax5}"
+        );
+        let (lon5, lat5) = try_project_point_to_wgs84(ax5, ay5, epsg5070)
+            .unwrap()
+            .unwrap();
+        assert!((lon5 - (-96.0)).abs() < 1e-6);
+        assert!((lat5 - 38.0).abs() < 1e-6);
+
+        // WKT2-only projected CRS (METHOD / ELLIPSOID / LENGTHUNIT / natural origin aliases).
+        let wkt2_tm = r#"PROJCRS["WGS 84 / UTM zone 48N",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],CONVERSION["UTM zone 48N",METHOD["Transverse Mercator"],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["Longitude of natural origin",105,ANGLEUNIT["degree",0.0174532925199433]],PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1]],PARAMETER["False easting",500000,LENGTHUNIT["metre",1]],PARAMETER["False northing",0,LENGTHUNIT["metre",1]]],CS[Cartesian,2],LENGTHUNIT["metre",1]]"#;
+        let (wx, wy) = try_project_wgs84_to_crs(105.0, 31.0, wkt2_tm)
+            .unwrap()
+            .unwrap();
+        assert!((wx - 500_000.0).abs() < 1e-4);
+        let (wlon, wlat) = try_project_point_to_wgs84(wx, wy, wkt2_tm)
+            .unwrap()
+            .unwrap();
+        assert!((wlon - 105.0).abs() < 1e-6);
+        assert!((wlat - 31.0).abs() < 1e-6);
+        assert!(are_crs_semantically_compatible("EPSG:32648", wkt2_tm).unwrap());
+        assert!(!is_wgs84_geographic_identity(wkt2_tm).unwrap());
+        assert!(is_wgs84_geographic_identity("EPSG:4326").unwrap());
+
+        // WKT2 "Albers Equal Area" with per-parameter radian ANGLEUNIT and kilometre LENGTHUNIT.
+        let r = std::f64::consts::PI / 180.0;
+        let wkt2_aea = format!(
+            r#"PROJCRS["Custom Albers",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],CONVERSION["AEA",METHOD["Albers Equal Area"],PARAMETER["Latitude of false origin",{lat0},ANGLEUNIT["radian",1]],PARAMETER["Longitude of false origin",{lon0},ANGLEUNIT["radian",1]],PARAMETER["Latitude of 1st standard parallel",{sp1},ANGLEUNIT["radian",1]],PARAMETER["Latitude of 2nd standard parallel",{sp2},ANGLEUNIT["radian",1]],PARAMETER["Easting at false origin",100,LENGTHUNIT["kilometre",1000]],PARAMETER["Northing at false origin",250,LENGTHUNIT["kilometre",1000]]],CS[Cartesian,2],LENGTHUNIT["metre",1]]"#,
+            lat0 = 23.0 * r,
+            lon0 = -96.0 * r,
+            sp1 = 29.5 * r,
+            sp2 = 45.5 * r,
+        );
+        let wkt1_aea = r#"PROJCS["Custom Albers WKT1",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Albers_Conic_Equal_Area"],PARAMETER["standard_parallel_1",29.5],PARAMETER["standard_parallel_2",45.5],PARAMETER["latitude_of_center",23],PARAMETER["longitude_of_center",-96],PARAMETER["false_easting",100000],PARAMETER["false_northing",250000],UNIT["metre",1]]"#;
+        assert!(are_crs_semantically_compatible(&wkt2_aea, wkt1_aea).unwrap());
+        let (ax_w2, ay_w2) = try_project_wgs84_to_crs(-96.0, 23.0, &wkt2_aea)
+            .unwrap()
+            .unwrap();
+        assert!((ax_w2 - 100_000.0).abs() < 1e-3);
+        assert!((ay_w2 - 250_000.0).abs() < 1e-3);
+        let (ax_w1, ay_w1) = try_project_wgs84_to_crs(-75.0, 35.0, wkt1_aea)
+            .unwrap()
+            .unwrap();
+        let (bx_w2, by_w2) = try_project_wgs84_to_crs(-75.0, 35.0, &wkt2_aea)
+            .unwrap()
+            .unwrap();
+        assert!((ax_w1 - bx_w2).abs() < 1e-3);
+        assert!((ay_w1 - by_w2).abs() < 1e-3);
+        let (rlon, rlat) = try_project_point_to_wgs84(bx_w2, by_w2, &wkt2_aea)
+            .unwrap()
+            .unwrap();
+        assert!((rlon - (-75.0)).abs() < 1e-6);
+        assert!((rlat - 35.0).abs() < 1e-6);
+
+        // Non-WGS84 geographic CRS (e.g. non-Greenwich prime meridian) fails WGS84 identity.
+        let paris_geog = r#"GEOGCS["NTF (Paris)",DATUM["Nouvelle_Triangulation_Francaise_Paris",SPHEROID["Clarke 1880 (IGN)",6378249.2,293.4660212936269]],PRIMEM["Paris",2.337229166666667],UNIT["degree",0.0174532925199433]]"#;
+        assert!(!is_wgs84_geographic_identity(paris_geog).unwrap());
+        assert!(!are_crs_semantically_compatible(wkt2_tm, wkt1_aea).unwrap());
+
+        // CGCS2000 / NAD83 must NOT pass WGS84 identity despite near-identical ellipsoid.
+        let cgcs2000 = r#"GEOGCS["China Geodetic Coordinate System 2000",DATUM["China_2000",SPHEROID["CGCS2000",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        assert!(!is_wgs84_geographic_identity(cgcs2000).unwrap());
+        assert!(matches!(
+            compare_crs_compatibility("EPSG:4326", cgcs2000),
+            CrsCompatibility::Incompatible(_)
+        ));
+        let shifted = r#"GEOGCS["WGS 84 Shifted",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[12,34,56,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        assert!(!is_wgs84_geographic_identity(shifted).unwrap());
+        assert!(matches!(
+            compare_crs_compatibility("EPSG:4326", shifted),
+            CrsCompatibility::Incompatible(_)
+        ));
+        // Unsupported shorthand EPSG:5070 reports Unsupported (not Incompatible).
+        assert!(!is_supported_crs_spec("EPSG:5070").unwrap());
+        assert!(matches!(
+            compare_crs_compatibility("EPSG:5070", epsg5070),
+            CrsCompatibility::Unsupported(_)
+        ));
+        // WKT2 AXIS units parsed independently; mixed horizontal AXIS units rejected.
+        let wkt2_km_axis = format!(
+            r#"PROJCRS["Albers km",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],CONVERSION["AEA",METHOD["Albers Equal Area"],PARAMETER["Latitude of false origin",{lat0},ANGLEUNIT["radian",1]],PARAMETER["Longitude of false origin",{lon0},ANGLEUNIT["radian",1]],PARAMETER["Latitude of 1st standard parallel",{sp1},ANGLEUNIT["radian",1]],PARAMETER["Latitude of 2nd standard parallel",{sp2},ANGLEUNIT["radian",1]],PARAMETER["Easting at false origin",100000,LENGTHUNIT["metre",1]],PARAMETER["Northing at false origin",250000,LENGTHUNIT["metre",1]]],CS[Cartesian,2],AXIS["easting (X)",east,ORDER[1],LENGTHUNIT["kilometre",1000]],AXIS["northing (Y)",north,ORDER[2],LENGTHUNIT["kilometre",1000]]]"#,
+            lat0 = 23.0 * r,
+            lon0 = -96.0 * r,
+            sp1 = 29.5 * r,
+            sp2 = 45.5 * r,
+        );
+        let (kx, ky) = try_project_wgs84_to_crs(-96.0, 23.0, &wkt2_km_axis)
+            .unwrap()
+            .unwrap();
+        assert!((kx - 100.0).abs() < 1e-6);
+        assert!((ky - 250.0).abs() < 1e-6);
+        let wkt2_mixed_axis = r#"PROJCRS["Bad Axis",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0]],CONVERSION["UTM",METHOD["Transverse Mercator"],PARAMETER["Longitude of natural origin",105]],CS[Cartesian,2],AXIS["easting",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["northing",north,ORDER[2],LENGTHUNIT["kilometre",1000]]]"#;
+        assert!(is_supported_crs_spec(wkt2_mixed_axis).is_err());
     }
 }

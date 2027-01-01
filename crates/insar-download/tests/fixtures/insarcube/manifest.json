@@ -1,0 +1,10 @@
+{
+  "golden_utm_i32.nc": {
+    "sha256": "8e3b3ed6cda0751a48701dfc260fa11e6fca9cfb88e396a38316e6d6cd699094",
+    "size_bytes": 52992
+  },
+  "golden_wgs84_i16.nc": {
+    "sha256": "a1ba09a9d788842381f89a131c8397c2ea726a39731af36c4f2958baeaae3e91",
+    "size_bytes": 59150
+  }
+}

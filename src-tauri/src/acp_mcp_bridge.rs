@@ -347,13 +347,14 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
         },
         McpToolSpec {
             name: "eostage_insar_ts_query_point",
-            description: "Query a single MintPy InSAR time-series pixel by (lat, lon) or (row, col) with shared Rust OLS regression (linear, linear_seasonal, linear_step) and deterministic physical-invariant flags.",
+            description: "Query a single MintPy or CF-1.8 insarcube InSAR time-series pixel by (lat, lon) or (row, col) with shared Rust OLS regression (linear, linear_seasonal, linear_step) and deterministic physical-invariant flags.",
             tier: McpToolTier::Read,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "mintpy_rel_dir": { "type": "string", "minLength": 1, "description": "Workspace-relative path to MintPy output directory" },
+                    "cf_grid_rel_path": { "type": "string", "minLength": 1, "description": "Workspace-relative path to CF-1.8 insarcube NetCDF-4 (.nc) asset" },
                     "lat": { "type": "number", "minimum": -90, "maximum": 90 },
                     "lon": { "type": "number", "minimum": -180, "maximum": 180 },
                     "row": { "type": "integer", "minimum": 0 },
@@ -363,18 +364,22 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
                     "compare_ref_lat": { "type": "number", "minimum": -90, "maximum": 90 },
                     "compare_ref_lon": { "type": "number", "minimum": -180, "maximum": 180 }
                 },
-                "required": ["mintpy_rel_dir"]
+                "oneOf": [
+                    { "required": ["mintpy_rel_dir"], "not": { "required": ["cf_grid_rel_path"] } },
+                    { "required": ["cf_grid_rel_path"], "not": { "required": ["mintpy_rel_dir"] } }
+                ]
             }),
         },
         McpToolSpec {
             name: "eostage_insar_ts_query_profile",
-            description: "Extract a read-only spatial InSAR transect between two WGS84 endpoints with geodesic distance, optional swath averaging, and Nyquist lambda/4 aliasing checks.",
+            description: "Extract a read-only spatial InSAR transect between two WGS84 endpoints with geodesic distance, optional swath averaging, and Nyquist lambda/4 aliasing checks for a MintPy workspace or CF-1.8 insarcube (.nc) asset.",
             tier: McpToolTier::Read,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "mintpy_rel_dir": { "type": "string", "minLength": 1 },
+                    "cf_grid_rel_path": { "type": "string", "minLength": 1 },
                     "start_lat": { "type": "number", "minimum": -90, "maximum": 90 },
                     "start_lon": { "type": "number", "minimum": -180, "maximum": 180 },
                     "end_lat": { "type": "number", "minimum": -90, "maximum": 90 },
@@ -383,35 +388,55 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
                     "swath_width_m": { "type": "number", "minimum": 0, "maximum": 5000, "default": 0 },
                     "epoch_date": { "type": "string", "pattern": "^[0-9]{8}$", "description": "Optional cumulative displacement snapshot date" }
                 },
-                "required": ["mintpy_rel_dir", "start_lat", "start_lon", "end_lat", "end_lon"]
+                "required": ["start_lat", "start_lon", "end_lat", "end_lon"],
+                "oneOf": [
+                    { "required": ["mintpy_rel_dir"], "not": { "required": ["cf_grid_rel_path"] } },
+                    { "required": ["cf_grid_rel_path"], "not": { "required": ["mintpy_rel_dir"] } }
+                ]
             }),
         },
         McpToolSpec {
             name: "eostage_insar_ts_workspace_summary",
-            description: "Return compact scientific metadata, grid/CRS, sensor, temporal span, reference pixel, and velocity/coherence percentiles for a MintPy workspace without dumping raster arrays.",
-            tier: McpToolTier::Read,
-            input_schema: json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "mintpy_rel_dir": { "type": "string", "minLength": 1 }
-                },
-                "required": ["mintpy_rel_dir"]
-            }),
-        },
-        McpToolSpec {
-            name: "eostage_insar_ts_audit_invariants",
-            description: "Run deterministic physical-invariant checks (INV-SIGN-001 through INV-BOUNDS-007) against a MintPy workspace or pair of ascending/descending workspaces.",
+            description: "Return compact scientific metadata, grid/CRS, sensor, temporal span, reference pixel, and velocity/coherence percentiles for a MintPy workspace or CF-1.8 insarcube (.nc) asset without dumping raster arrays.",
             tier: McpToolTier::Read,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "mintpy_rel_dir": { "type": "string", "minLength": 1 },
+                    "cf_grid_rel_path": { "type": "string", "minLength": 1 }
+                },
+                "oneOf": [
+                    { "required": ["mintpy_rel_dir"], "not": { "required": ["cf_grid_rel_path"] } },
+                    { "required": ["cf_grid_rel_path"], "not": { "required": ["mintpy_rel_dir"] } }
+                ]
+            }),
+        },
+        McpToolSpec {
+            name: "eostage_insar_ts_audit_invariants",
+            description: "Run deterministic physical-invariant checks (INV-SIGN-001 through INV-BOUNDS-007) against a MintPy workspace or CF-1.8 insarcube (.nc) asset, or a pair of ascending/descending sources.",
+            tier: McpToolTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "mintpy_rel_dir": { "type": "string", "minLength": 1 },
+                    "cf_grid_rel_path": { "type": "string", "minLength": 1 },
                     "compare_mintpy_rel_dir": { "type": "string", "minLength": 1 },
+                    "compare_cf_grid_rel_path": { "type": "string", "minLength": 1 },
                     "max_adjacent_gradient_mm_per_px": { "type": "number", "minimum": 0 }
                 },
-                "required": ["mintpy_rel_dir"]
+                "allOf": [
+                    {
+                        "oneOf": [
+                            { "required": ["mintpy_rel_dir"], "not": { "required": ["cf_grid_rel_path"] } },
+                            { "required": ["cf_grid_rel_path"], "not": { "required": ["mintpy_rel_dir"] } }
+                        ]
+                    },
+                    {
+                        "not": { "required": ["compare_mintpy_rel_dir", "compare_cf_grid_rel_path"] }
+                    }
+                ]
             }),
         },
         McpToolSpec {
@@ -1790,25 +1815,42 @@ pub fn resolve_workspace_relative_path(
         }
     }
 
-    if let Ok(ws_meta) = std::fs::symlink_metadata(workspace_root) {
-        if ws_meta.file_type().is_symlink() {
-            return Err("workspace root must not be a symlink".to_string());
+    crate::insar_ts_commands::reject_symlink_ancestors(workspace_root).map_err(|e| e.message)?;
+    let ws_canon = match std::fs::symlink_metadata(workspace_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("workspace root must not be a symlink".to_string());
+            }
+            let raw = std::fs::canonicalize(workspace_root)
+                .map_err(|e| format!("failed to canonicalize workspace root: {e}"))?;
+            Some(crate::acp_host::strip_windows_verbatim_prefix(&raw))
         }
-    }
-    let ws_canon = std::fs::canonicalize(workspace_root).ok();
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!("failed to inspect workspace root: {e}"));
+        }
+    };
 
     let mut cur = workspace_root.to_path_buf();
     let mut deepest_existing: Option<PathBuf> = None;
     for comp in p.components() {
         if let Component::Normal(seg) = comp {
             cur.push(seg);
-            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-                if meta.file_type().is_symlink() {
-                    return Err(
-                        "symlinks are forbidden inside workspace-relative paths".to_string()
-                    );
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(
+                            "symlinks are forbidden inside workspace-relative paths".to_string()
+                        );
+                    }
+                    deepest_existing = Some(cur.clone());
                 }
-                deepest_existing = Some(cur.clone());
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to inspect workspace-relative path component: {e}"
+                    ));
+                }
             }
         }
     }
@@ -1816,7 +1858,8 @@ pub fn resolve_workspace_relative_path(
     if let (Some(ws_c), Some(existing)) = (ws_canon, deepest_existing) {
         let existing_canon = std::fs::canonicalize(&existing)
             .map_err(|e| format!("failed to canonicalize path inside workspace: {e}"))?;
-        if !existing_canon.starts_with(&ws_c) {
+        let existing_clean = crate::acp_host::strip_windows_verbatim_prefix(&existing_canon);
+        if !existing_clean.starts_with(&ws_c) {
             return Err("resolved path escapes workspace root".to_string());
         }
     }
@@ -4714,18 +4757,18 @@ mod tests {
     #[test]
     fn loopback_server_dispatches_four_insar_ts_read_tools_with_invariants() {
         use crate::insar_ts_engine::{
-            CoherenceStats, CompanionGridEntry, FilesPresent, GridMetadata, RawPointPayload,
-            RawProfilePayload, RawProfileSample, RawWorkspaceSummary, ReferencePixelSummary,
-            SensorMetadata, TemporalMetadata, TsEngineError, ValidatedPointQuery,
-            ValidatedProfileQuery, VelocityStatsMmYr, DEFAULT_C_BAND_WAVELENGTH_M,
-            LOS_SIGN_POSITIVE_TOWARD_SATELLITE,
+            AuthorizedTsSource, CoherenceStats, CompanionGridEntry, FilesPresent, GridMetadata,
+            RawPointPayload, RawProfilePayload, RawProfileSample, RawWorkspaceSummary,
+            ReferencePixelSummary, SensorMetadata, TemporalMetadata, TsEngineError,
+            ValidatedPointQuery, ValidatedProfileQuery, VelocityStatsMmYr,
+            DEFAULT_C_BAND_WAVELENGTH_M, LOS_SIGN_POSITIVE_TOWARD_SATELLITE,
         };
 
         struct TsTestBackend;
         impl TimeSeriesBackend for TsTestBackend {
             fn fetch_point(
                 &self,
-                _mintpy_dir: &Path,
+                _source: &AuthorizedTsSource,
                 _req: &ValidatedPointQuery,
             ) -> Result<RawPointPayload, TsEngineError> {
                 Ok(RawPointPayload {
@@ -4750,6 +4793,8 @@ mod tests {
                     ref_ts_nonfinite: false,
                     ref_tcoh_nonfinite: false,
                     ref_dem_nonfinite: false,
+                    ref_masked: Some(false),
+                    ref_missing_or_oob: Some(false),
                     has_mask: true,
                     compare_reference_applied: false,
                     velocity_m_yr: Some(-0.025),
@@ -4772,7 +4817,7 @@ mod tests {
 
             fn fetch_profile(
                 &self,
-                _mintpy_dir: &Path,
+                _source: &AuthorizedTsSource,
                 _req: &ValidatedProfileQuery,
             ) -> Result<RawProfilePayload, TsEngineError> {
                 Ok(RawProfilePayload {
@@ -4818,7 +4863,7 @@ mod tests {
 
             fn fetch_summary(
                 &self,
-                _mintpy_dir: &Path,
+                _source: &AuthorizedTsSource,
             ) -> Result<RawWorkspaceSummary, TsEngineError> {
                 Ok(RawWorkspaceSummary {
                     files_present: FilesPresent {
@@ -5039,6 +5084,90 @@ mod tests {
             }
         }));
         assert_eq!(env_inject["result"]["isError"], json!(true), "{env_inject}");
+
+        // 0b. Reject XOR source violation (both mintpy_rel_dir and cf_grid_rel_path).
+        let xor_bad = post(json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": {
+                "name": "eostage_insar_ts_query_point",
+                "arguments": {
+                    "mintpy_rel_dir": "mintpy",
+                    "cf_grid_rel_path": "cube.nc",
+                    "row": 10, "col": 20
+                }
+            }
+        }));
+        assert_eq!(xor_bad["result"]["isError"], json!(true), "{xor_bad}");
+
+        // 0c. Verify all 4 MCP inputSchemas match contracts/v3/insar-ts-inspection.v1.json XOR fields.
+        let contract: Value = serde_json::from_str(include_str!(
+            "../../contracts/v3/insar-ts-inspection.v1.json"
+        ))
+        .unwrap();
+        for (op_key, tool_name) in [
+            ("query_point", "eostage_insar_ts_query_point"),
+            ("query_profile", "eostage_insar_ts_query_profile"),
+            ("workspace_summary", "eostage_insar_ts_workspace_summary"),
+            ("audit_invariants", "eostage_insar_ts_audit_invariants"),
+        ] {
+            let t = tools.iter().find(|t| t["name"] == tool_name).unwrap();
+            let def_ref = contract["operations"][op_key]["properties"]["input"]["$ref"]
+                .as_str()
+                .or_else(|| {
+                    contract["properties"]["operations"]["properties"][op_key]["properties"]
+                        ["input"]["$ref"]
+                        .as_str()
+                })
+                .unwrap()
+                .trim_start_matches("#/$defs/");
+            fn normalize_schema_value(v: &Value, defs: &Map<String, Value>) -> Value {
+                match v {
+                    Value::Object(map) => {
+                        if let Some(ref_str) = map.get("$ref").and_then(Value::as_str) {
+                            let key = ref_str.trim_start_matches("#/$defs/");
+                            let mut resolved = match defs.get(key) {
+                                Some(target) => match normalize_schema_value(target, defs) {
+                                    Value::Object(m) => m,
+                                    other => return other,
+                                },
+                                None => Map::new(),
+                            };
+                            for (k, val) in map {
+                                if k == "$ref" || k == "description" {
+                                    continue;
+                                }
+                                resolved.insert(k.clone(), normalize_schema_value(val, defs));
+                            }
+                            Value::Object(resolved)
+                        } else {
+                            let mut out = Map::new();
+                            for (k, val) in map {
+                                if k == "description" {
+                                    continue;
+                                }
+                                out.insert(k.clone(), normalize_schema_value(val, defs));
+                            }
+                            Value::Object(out)
+                        }
+                    }
+                    Value::Array(items) => Value::Array(
+                        items
+                            .iter()
+                            .map(|item| normalize_schema_value(item, defs))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                }
+            }
+            let defs = contract["$defs"].as_object().unwrap();
+            let def = &contract["$defs"][def_ref];
+            let schema = &t["inputSchema"];
+            assert_eq!(
+                normalize_schema_value(schema, defs),
+                normalize_schema_value(def, defs),
+                "full normalized schema drift on {tool_name}"
+            );
+        }
 
         // 1. query_point
         let pt = post(json!({

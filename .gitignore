@@ -106,6 +106,7 @@ Thumbs.db
 *.img
 *.grd
 *.nc
+!crates/insar-download/tests/fixtures/insarcube/*.nc
 *.h5
 *.hdf5
 *.he5

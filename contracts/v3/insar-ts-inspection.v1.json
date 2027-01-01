@@ -118,12 +118,16 @@
     "QueryPointInput": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mintpy_rel_dir"],
       "properties": {
         "mintpy_rel_dir": {
           "type": "string",
           "minLength": 1,
           "description": "Workspace-relative path to MintPy output directory"
+        },
+        "cf_grid_rel_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Workspace-relative path to CF-1.8 insarcube NetCDF-4 (.nc) asset"
         },
         "lat": { "type": "number", "minimum": -90, "maximum": 90 },
         "lon": { "type": "number", "minimum": -180, "maximum": 180 },
@@ -137,7 +141,11 @@
         },
         "compare_ref_lat": { "type": "number", "minimum": -90, "maximum": 90 },
         "compare_ref_lon": { "type": "number", "minimum": -180, "maximum": 180 }
-      }
+      },
+      "oneOf": [
+        { "required": ["mintpy_rel_dir"], "not": { "required": ["cf_grid_rel_path"] } },
+        { "required": ["cf_grid_rel_path"], "not": { "required": ["mintpy_rel_dir"] } }
+      ]
     },
     "QueryPointOutput": {
       "type": "object",
@@ -195,7 +203,6 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "mintpy_rel_dir",
         "start_lat",
         "start_lon",
         "end_lat",
@@ -203,6 +210,7 @@
       ],
       "properties": {
         "mintpy_rel_dir": { "type": "string", "minLength": 1 },
+        "cf_grid_rel_path": { "type": "string", "minLength": 1 },
         "start_lat": { "type": "number", "minimum": -90, "maximum": 90 },
         "start_lon": { "type": "number", "minimum": -180, "maximum": 180 },
         "end_lat": { "type": "number", "minimum": -90, "maximum": 90 },
@@ -224,7 +232,11 @@
           "pattern": "^[0-9]{8}$",
           "description": "Optional cumulative displacement snapshot date; defaults to latest epoch"
         }
-      }
+      },
+      "oneOf": [
+        { "required": ["mintpy_rel_dir"], "not": { "required": ["cf_grid_rel_path"] } },
+        { "required": ["cf_grid_rel_path"], "not": { "required": ["mintpy_rel_dir"] } }
+      ]
     },
     "ProfileSample": {
       "type": "object",
@@ -295,10 +307,14 @@
     "WorkspaceSummaryInput": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mintpy_rel_dir"],
       "properties": {
-        "mintpy_rel_dir": { "type": "string", "minLength": 1 }
-      }
+        "mintpy_rel_dir": { "type": "string", "minLength": 1 },
+        "cf_grid_rel_path": { "type": "string", "minLength": 1 }
+      },
+      "oneOf": [
+        { "required": ["mintpy_rel_dir"], "not": { "required": ["cf_grid_rel_path"] } },
+        { "required": ["cf_grid_rel_path"], "not": { "required": ["mintpy_rel_dir"] } }
+      ]
     },
     "FilesPresent": {
       "type": "object",
@@ -442,20 +458,36 @@
     "AuditInvariantsInput": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mintpy_rel_dir"],
       "properties": {
         "mintpy_rel_dir": { "type": "string", "minLength": 1 },
+        "cf_grid_rel_path": { "type": "string", "minLength": 1 },
         "compare_mintpy_rel_dir": {
           "type": "string",
           "minLength": 1,
           "description": "Optional second workspace-relative MintPy directory for multi-track orbit/wavelength audit"
+        },
+        "compare_cf_grid_rel_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional second workspace-relative CF-1.8 insarcube (.nc) asset for multi-track orbit/wavelength audit"
         },
         "max_adjacent_gradient_mm_per_px": {
           "type": "number",
           "minimum": 0,
           "description": "Optional observed maximum adjacent-pixel gradient (mm/px) for Nyquist ceiling verification"
         }
-      }
+      },
+      "allOf": [
+        {
+          "oneOf": [
+            { "required": ["mintpy_rel_dir"], "not": { "required": ["cf_grid_rel_path"] } },
+            { "required": ["cf_grid_rel_path"], "not": { "required": ["mintpy_rel_dir"] } }
+          ]
+        },
+        {
+          "not": { "required": ["compare_mintpy_rel_dir", "compare_cf_grid_rel_path"] }
+        }
+      ]
     },
     "InvariantCheckResult": {
       "type": "object",
