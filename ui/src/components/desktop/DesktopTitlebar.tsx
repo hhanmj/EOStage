@@ -1208,7 +1208,7 @@ export function DesktopTitlebar({
               setWorkspaceMenuOpen((prev) => !prev);
             }}
             title={t("shell.titlebar.switchViewTooltip")}
-            className="flex h-[24px] max-w-[160px] min-w-0 shrink-0 items-center gap-1.5 rounded-[7px] border border-black/[0.075] bg-white/92 shadow-[0_1px_2px_rgba(0,0,0,0.03)] px-2 text-[12px] font-medium text-[#18181b] transition-colors hover:bg-white cursor-pointer focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-black/20 dark:border-white/[0.08] dark:bg-[#1e1f24]/90 dark:text-[#f4f4f5] dark:hover:bg-[#27272a] dark:focus-visible:ring-white/25"
+            className="flex h-[24px] max-w-[200px] min-w-0 shrink-0 items-center gap-1.5 rounded-[7px] border border-black/[0.075] bg-white/92 shadow-[0_1px_2px_rgba(0,0,0,0.03)] px-2.5 text-[12px] font-medium text-[#18181b] transition-colors hover:bg-white cursor-pointer focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-black/20 dark:border-white/[0.08] dark:bg-[#1e1f24]/90 dark:text-[#f4f4f5] dark:hover:bg-[#27272a] dark:focus-visible:ring-white/25"
           >
             <SpringSlotTriggerValue
               routeKey={currentRouteKey}

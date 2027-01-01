@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React, { useState } from "react";
 import { render, cleanup, fireEvent } from "../../test-utils/render-harness";
-import { screen } from "@testing-library/react";
+import { screen, act } from "@testing-library/react";
 import { SpSelect, type SpSelectOption } from "./SpSelect";
 
 test.afterEach(() => {
@@ -239,6 +239,56 @@ test("SpSelect never overlaps trigger, flips strictly above when space below is 
     assert.ok(activeId && activeId.endsWith("-opt-1"), `expected -opt-1 active descendant, got ${activeId}`);
     assert.ok(scrolledIds.includes(activeId), "expected scrollIntoView on highlighted option");
   } finally {
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+  }
+});
+
+test("SpSelect re-measures trigger rect on double requestAnimationFrame after first open", () => {
+  const origInnerHeight = window.innerHeight;
+  const origRaf = window.requestAnimationFrame;
+  const origCaf = window.cancelAnimationFrame;
+  Object.defineProperty(window, "innerHeight", { value: 600, configurable: true });
+  const callbacks: FrameRequestCallback[] = [];
+  window.requestAnimationFrame = (cb) => {
+    callbacks.push(cb);
+    return callbacks.length;
+  };
+  window.cancelAnimationFrame = () => {};
+  try {
+    render(
+      <SpSelect
+        data-testid="raf-select"
+        value="sar"
+        onChange={() => {}}
+        options={OPTIONS}
+        aria-label="图源选择"
+      />
+    );
+    const trigger = screen.getByTestId("raf-select");
+    const origRect = trigger.getBoundingClientRect.bind(trigger);
+    let currentTop = 100;
+    trigger.getBoundingClientRect = () =>
+      ({ ...origRect(), top: currentTop, bottom: currentTop + 28, left: 20, right: 220, width: 200, height: 28, x: 20, y: currentTop, toJSON: () => ({}) }) as DOMRect;
+
+    fireEvent.click(trigger);
+    const listbox = screen.getByRole("listbox", { name: "图源选择" });
+    assert.equal(Number.parseFloat(listbox.style.top), 132);
+
+    // Simulate layout shift settling after navigation
+    currentTop = 180;
+    act(() => {
+      const raf1 = callbacks.shift();
+      assert.ok(raf1);
+      raf1!(16);
+      const raf2 = callbacks.shift();
+      assert.ok(raf2);
+      raf2!(32);
+    });
+    assert.equal(Number.parseFloat(listbox.style.top), 212);
+    cleanup();
+  } finally {
+    window.requestAnimationFrame = origRaf;
+    window.cancelAnimationFrame = origCaf;
     Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
   }
 });

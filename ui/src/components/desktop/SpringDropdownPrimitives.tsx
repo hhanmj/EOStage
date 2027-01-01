@@ -724,7 +724,7 @@ export function SpringSlotTriggerValue({
 
     const measureIncomingWidth = () => {
       if (!incoming) return 0;
-      const rectW = Math.ceil(incoming.getBoundingClientRect().width);
+      const rectW = Math.ceil(incoming.getBoundingClientRect().width) + 1;
       return Math.max(rectW, incoming.offsetWidth);
     };
 
@@ -882,7 +882,7 @@ export function SpringSlotTriggerValue({
         className="inline-flex h-full min-w-0 max-w-full items-center gap-1.5 whitespace-nowrap will-change-transform"
       >
         <Icon className="h-3.5 w-3.5 shrink-0 text-[#52525b] dark:text-[#a1a1aa]" />
-        <span className="min-w-0 truncate">{label}</span>
+        <span className={cn("whitespace-nowrap", outgoingGhost && "min-w-0 truncate")}>{label}</span>
       </span>
     </span>
   );

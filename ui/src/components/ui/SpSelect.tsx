@@ -98,6 +98,23 @@ export function SpSelect({
       return capped;
     };
 
+    const updateIfChanged = (next: React.CSSProperties) => {
+      setPopupStyle((prev) => {
+        if (
+          prev &&
+          prev.left === next.left &&
+          prev.top === next.top &&
+          prev.bottom === next.bottom &&
+          prev.minWidth === next.minWidth &&
+          prev.maxWidth === next.maxWidth &&
+          prev.maxHeight === next.maxHeight
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
     // Ultra-cramped fallback: when neither above nor below can fit a single complete option,
     // clamp cleanly inside [margin, vh - margin] so the open listbox is always usable and never 0px.
     if (Math.max(spaceBelow, spaceAbove) < minCompleteOptionHeight) {
@@ -111,7 +128,7 @@ export function SpSelect({
             : minCompleteOptionHeight,
         ),
       );
-      setPopupStyle({
+      updateIfChanged({
         position: "fixed",
         left,
         top: margin,
@@ -131,7 +148,7 @@ export function SpSelect({
     const maxHeight = Math.min(maxAllowedHeight, availableSpace);
     const snappedMaxHeight = snapHeight(maxHeight);
 
-    setPopupStyle(
+    updateIfChanged(
       flipUp
         ? {
             position: "fixed",
@@ -160,14 +177,22 @@ export function SpSelect({
       return;
     }
     updatePopupPosition();
-    // Second pass after listbox mounts so actual option heights can be snapped cleanly.
-    const rafId =
-      typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
-        ? window.requestAnimationFrame(() => updatePopupPosition())
-        : null;
+    // Re-measure trigger rect and rendered option heights across two animation frames
+    // so first-open after navigation/layout transitions never anchors against a stale rect.
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      return;
+    }
+    let raf2: number | null = null;
+    const raf1 = window.requestAnimationFrame(() => {
+      updatePopupPosition();
+      raf2 = window.requestAnimationFrame(() => {
+        updatePopupPosition();
+      });
+    });
     return () => {
-      if (rafId !== null && typeof window !== "undefined") {
-        window.cancelAnimationFrame(rafId);
+      window.cancelAnimationFrame?.(raf1);
+      if (raf2 !== null) {
+        window.cancelAnimationFrame?.(raf2);
       }
     };
   }, [isOpen, updatePopupPosition]);

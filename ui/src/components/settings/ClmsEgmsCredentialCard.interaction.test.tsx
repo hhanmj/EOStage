@@ -318,6 +318,12 @@ describe("ClmsEgmsCredentialCard", () => {
     assert.ok(!portalLink.className.includes("text-primary"));
     assert.ok(portalLink.className.includes("text-sp-text"));
     assert.ok(portalLink.className.includes("underline"));
+    const statusBadge = view.getByTestId("clms-egms-status-badge");
+    const headerRow = statusBadge.parentElement;
+    assert.ok(headerRow !== null);
+    assert.equal(headerRow!.className.includes("flex-wrap"), false);
+    assert.ok(statusBadge.className.includes("shrink-0"));
+    assert.ok(headerRow!.firstElementChild?.className.includes("flex-1"));
   });
 
   it("shows an error instead of cleared-success when clear returns status still set or unavailable", async () => {

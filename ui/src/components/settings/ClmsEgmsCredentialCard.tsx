@@ -304,12 +304,12 @@ export function ClmsEgmsCredentialCard({
         className,
       )}
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 items-start gap-2.5">
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
             <KeyRound className="h-4 w-4" aria-hidden="true" />
           </div>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <h3 className="text-sm font-semibold text-sp-text">{t("settings.egms.title")}</h3>
             <p className="mt-0.5 text-xs text-sp-text-muted">{t("settings.egms.subtitle")}</p>
           </div>
@@ -317,7 +317,7 @@ export function ClmsEgmsCredentialCard({
         <Badge
           variant="neutral"
           data-testid="clms-egms-status-badge"
-          className={cn(badgeClass)}
+          className={cn("shrink-0 whitespace-nowrap", badgeClass)}
         >
           {status === "loading" && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
           {status === "set" && <ShieldCheck className="h-3 w-3" aria-hidden="true" />}
