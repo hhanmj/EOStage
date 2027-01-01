@@ -118,6 +118,8 @@ export interface InsarAssistantDrawerProps {
   onPendingPromptHandled?: () => void;
   onOpenFullAgent?: (sessionId: string | null) => void;
   onOpenModelSettings?: () => void;
+  /** Active workflow family so Step 05 starter prompts match D-InSAR vs SBAS. */
+  workflowFamily?: "dinsar" | "sbas";
   /** 测试专用桥接注入 */
   bridgeOverride?: InsarAssistantBridgeSlice;
   /** 测试专用：覆盖当前激活运行的超时时间 */
@@ -437,6 +439,7 @@ export function InsarAssistantDrawer({
   onPendingPromptHandled,
   onOpenFullAgent,
   onOpenModelSettings,
+  workflowFamily,
   bridgeOverride,
   continueWaitTimeoutMs = 30_000,
 }: InsarAssistantDrawerProps) {
@@ -1264,7 +1267,14 @@ export function InsarAssistantDrawer({
         break;
       }
       case "05": {
-        const p = t("panels.hyp3.insarAssistantPrompt05A");
+        const isDinsarMode =
+          workflowFamily === "dinsar" ||
+          insarContext?.workflow?.stage === "dinsar_single_pair_analysis";
+        const p = t(
+          isDinsarMode
+            ? "panels.hyp3.insarAssistantPrompt05ADinsar"
+            : "panels.hyp3.insarAssistantPrompt05A",
+        );
         prompts.push({ label: p, prompt: p });
         break;
       }
@@ -1274,7 +1284,7 @@ export function InsarAssistantDrawer({
       }
     }
     return prompts.slice(0, 4);
-  }, [latestRecentError, statusPill.tone, stepBadge, t]);
+  }, [insarContext?.workflow?.stage, latestRecentError, statusPill.tone, stepBadge, t, workflowFamily]);
 
   if (!open) return null;
 

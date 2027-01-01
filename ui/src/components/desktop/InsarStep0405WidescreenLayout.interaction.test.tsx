@@ -18,6 +18,9 @@ import { InsarStudyAreaPresetSelector } from "./InsarStudyAreaPresetSelector";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarMintpyResultPanel, type MintpyOverviewData } from "./InsarMintpyResultPanel";
 import { InsarInversionTab } from "./InsarInversionTab";
+import { InsarWorkflowStepper } from "./InsarWorkflowStepper";
+import { InsarAssistantDrawer, type InsarAssistantBridgeSlice } from "./InsarAssistantDrawer";
+import type { AgentInsarLiveContextSnapshot } from "@/lib/generated/v3-contracts";
 
 test.afterEach(() => {
   cleanup();
@@ -434,4 +437,208 @@ test("Step 05 InsarInversionTab renders wide-screen 2-column D-InSAR hero card w
   assert.ok(hasClasses(kpiGrid, ["grid", "grid-cols-2", "gap-3"]));
   assert.ok(rightCol.contains(kpiGrid));
   assert.ok(rightCol.contains(view.getByTestId("insar-step05-hyp3-pair-bar")));
+});
+
+test("R4 P1-1: Earthdata setup pill relaxes max-width on desktop so status text does not truncate prematurely", () => {
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarWorkflowStepper
+        activeModule="05"
+        onSelectModule={() => {}}
+        earthdataReady={false}
+        creditsSummary="需配置"
+        mintpyReady={true}
+        mintpyLabel="mintpy"
+        onOpenAccountSettings={() => {}}
+        stagedCount={0}
+        activePairCount={0}
+        succeededJobCount={0}
+        activeCloudJobCount={0}
+        stackCount={0}
+        pipelineState={null}
+        hasResults={true}
+      />
+    </I18nProvider>,
+  );
+
+  const setupBtn = view.getByTestId("insar-env-setup-earthdata-btn");
+  assert.ok(hasClasses(setupBtn, ["max-w-[260px]", "lg:max-w-none"]));
+  assert.equal(setupBtn.className.includes("max-w-[180px]"), false);
+  assert.ok((view.getByTestId("hyp3-credits-badge").textContent ?? "").includes("需配置"));
+});
+
+test("R4 P1-2: D-InSAR path input shows middle-truncated basename while unfocused and stays fully editable on focus", async () => {
+  const longPath =
+    "/data/projects/insar-archive/2025/california-ridgecrest/hyp3_downloads/S1AA_20250101T140212_20250113T140211_VVP012_INT80_G_ueF_ABCD.zip";
+
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarInversionTab
+        active={true}
+        activeSubStep="05"
+        workflowFamily="dinsar"
+        activeDinsarPair={SAMPLE_DINSAR_PAIR}
+        jobs={[]}
+        selectedBatchName={null}
+        onSelectBatchName={() => {}}
+        onReopenActiveDinsarMap={() => {}}
+        onOpenLocalHyp3DinsarPair={() => {}}
+        inspectExternalGisOverride={async () => null}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => assert.ok(view.queryByTestId("insar-step05-hyp3-pair-input") !== null));
+  const input = view.getByTestId("insar-step05-hyp3-pair-input") as HTMLInputElement;
+  fireEvent.change(input, { target: { value: longPath } });
+  assert.equal(input.value, longPath);
+  assert.equal(input.getAttribute("title"), longPath);
+
+  // Unfocused: MiddleTruncateText overlay renders full prefix + basename tail.
+  const displayOverlay = view.getByTestId("insar-step05-hyp3-pair-path-display");
+  assert.ok((displayOverlay.textContent ?? "").includes("INT80_G_ueF_ABCD.zip"));
+  assert.equal(input.className.includes("text-transparent"), true);
+
+  // Focused: overlay disappears and editable input text is directly visible.
+  fireEvent.focus(input);
+  assert.ok(view.queryByTestId("insar-step05-hyp3-pair-path-display") === null);
+  assert.equal(input.className.includes("text-transparent"), false);
+
+  // Blurred again: overlay returns with preserved path value.
+  fireEvent.blur(input);
+  assert.ok(view.queryByTestId("insar-step05-hyp3-pair-path-display") !== null);
+  assert.equal(input.value, longPath);
+});
+
+test("R4 P1-3: D-InSAR mode shows D-InSAR status bar summary and D-InSAR Assistant Step 05 prompt instead of SBAS copy", async () => {
+  const statusView = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarInversionTab
+        active={true}
+        activeSubStep="05"
+        workflowFamily="dinsar"
+        activeDinsarPair={SAMPLE_DINSAR_PAIR}
+        jobs={[]}
+        selectedBatchName={null}
+        onSelectBatchName={() => {}}
+        inspectExternalGisOverride={async () => null}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => assert.ok(statusView.queryByTestId("insar-inversion-status-bar") !== null));
+  const loadedBarText = statusView.getByTestId("insar-inversion-status-bar").textContent ?? "";
+  assert.ok(loadedBarText.includes("2025-01-01 → 2025-01-13"));
+  assert.ok(loadedBarText.includes("ASCENDING"));
+  assert.ok(loadedBarText.includes("42.5 m"));
+  assert.ok(loadedBarText.includes("0.684"));
+  assert.equal(loadedBarText.includes("mintpy-work"), false);
+  cleanup();
+
+  const idleView = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarInversionTab
+        active={true}
+        activeSubStep="05"
+        workflowFamily="dinsar"
+        activeDinsarPair={null}
+        jobs={[]}
+        selectedBatchName={null}
+        onSelectBatchName={() => {}}
+        inspectExternalGisOverride={async () => null}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => assert.ok(idleView.queryByTestId("insar-inversion-status-bar") !== null));
+  const idleBarText = idleView.getByTestId("insar-inversion-status-bar").textContent ?? "";
+  assert.ok(idleBarText.includes("D-InSAR"));
+  assert.equal(idleBarText.includes("mintpy-work"), false);
+  cleanup();
+
+  const inertBridge: InsarAssistantBridgeSlice = {
+    channelsGet: async () => [],
+    disabledItemsGet: async () => ({ providers: [], models: [] }),
+    sessionsCreate: async () => ({ id: "sess-r4", title: "test" } as never),
+    send: async () => ({ run_id: "run-r4" } as never),
+    streamPoll: async () => ({ events: [], done: true } as never),
+    runCancel: async () => ({ ok: true } as never),
+  };
+
+  const step05Context = {
+    schema_version: 1,
+    captured_at: "2027-01-01T00:00:00Z",
+    workflow: {
+      active_module: "05",
+      stage: "dinsar_single_pair_analysis",
+      stage_label: "Cloud HyP3 Single-Pair D-InSAR",
+    },
+    readiness: { earthdata_ready: true, mintpy_ready: false, stack_count: 0 },
+    credits: { remaining: null, summary: "" },
+    staged: { total: 0, burst: 0, slc: 0, grd: 0 },
+    cloud_jobs: { total: 0, running: 0, succeeded: 0, failed: 0 },
+    inversion: { stack_name: null, state: null, has_results: true, result_meta: null },
+    recent_errors: [],
+    digest: "",
+    truncated: false,
+  } as unknown as AgentInsarLiveContextSnapshot;
+
+  const dinsarAssistant = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarAssistantDrawer
+        open={true}
+        onClose={() => {}}
+        workflowFamily="dinsar"
+        insarContext={step05Context}
+        currentParams={{
+          maxTemporalBaselineDays: 200,
+          maxPerpendicularBaselineMeters: 200,
+          coherenceThreshold: "0.45",
+          tropoMethod: "no",
+          unwrapErrorMethod: "no",
+          referenceLalo: "",
+        }}
+        bridgeOverride={inertBridge}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    const txt = dinsarAssistant.container.textContent ?? "";
+    assert.ok(txt.includes("解读当前单景对 D-InSAR 缠绕条纹、LOS 形变与干涉相干性"));
+    assert.equal(txt.includes("时间相干性与单点沉降曲线"), false);
+  });
+  cleanup();
+
+  const sbasAssistant = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarAssistantDrawer
+        open={true}
+        onClose={() => {}}
+        workflowFamily="sbas"
+        insarContext={{
+          ...step05Context,
+          workflow: {
+            active_module: "05",
+            stage: "result_analysis",
+            stage_label: "Result Analysis",
+          },
+        }}
+        currentParams={{
+          maxTemporalBaselineDays: 200,
+          maxPerpendicularBaselineMeters: 200,
+          coherenceThreshold: "0.45",
+          tropoMethod: "no",
+          unwrapErrorMethod: "no",
+          referenceLalo: "",
+        }}
+        bridgeOverride={inertBridge}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    const txt = sbasAssistant.container.textContent ?? "";
+    assert.ok(txt.includes("解读当前 LOS 形变速率分布、时间相干性与单点沉降曲线"));
+    assert.equal(txt.includes("缠绕条纹"), false);
+  });
 });

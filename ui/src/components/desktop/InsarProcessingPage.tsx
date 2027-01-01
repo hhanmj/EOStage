@@ -4050,6 +4050,7 @@ export function InsarProcessingPage({
         onClose={() => setAssistantOpenDocked(false)}
         insarContext={assistantInsarContext}
         currentParams={currentAssistantParams}
+        workflowFamily={workflowFamily}
         onApplyParamSuggestions={handleApplyParamSuggestions}
         pendingPromptRequest={pendingAssistantPrompt}
         onPendingPromptHandled={() => setPendingAssistantPrompt(null)}

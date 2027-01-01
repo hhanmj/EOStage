@@ -95,6 +95,7 @@ import {
 } from "@/lib/insarBaselinePlot";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon } from "@/components/ui/EmptyStateVisuals";
+import { MiddleTruncateText } from "@/components/ui/MiddleTruncateText";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import {
@@ -480,6 +481,7 @@ export function InsarInversionTab({
   const [importingLocal, setImportingLocal] = useState<boolean>(false);
   const [dinsarQuickImportOpen, setDinsarQuickImportOpen] = useState<boolean>(false);
   const [dinsarQuickPathText, setDinsarQuickPathText] = useState<string>("");
+  const [dinsarQuickPathFocused, setDinsarQuickPathFocused] = useState<boolean>(false);
   const [cfGridPanelOpen, setCfGridPanelOpen] = useState<boolean>(false);
   const [verifyingStackId, setVerifyingStackId] = useState<string | null>(null);
   const [removingStackId, setRemovingStackId] = useState<string | null>(null);
@@ -5909,14 +5911,38 @@ export function InsarInversionTab({
                       <div className="text-xs font-medium text-sp-text">
                         {t("panels.hyp3.openLocalHyp3PairBtn")}
                       </div>
-                      <input
-                        type="text"
-                        data-testid="insar-step05-hyp3-pair-input"
-                        value={dinsarQuickPathText}
-                        onChange={(e) => setDinsarQuickPathText(e.target.value)}
-                        placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
-                        className="eo-settings-input h-8 w-full px-2.5 font-mono text-xs"
-                      />
+                      <div className="relative">
+                        <input
+                          type="text"
+                          data-testid="insar-step05-hyp3-pair-input"
+                          value={dinsarQuickPathText}
+                          onChange={(e) => setDinsarQuickPathText(e.target.value)}
+                          onFocus={() => setDinsarQuickPathFocused(true)}
+                          onBlur={() => setDinsarQuickPathFocused(false)}
+                          placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
+                          title={dinsarQuickPathText || undefined}
+                          className={cn(
+                            "eo-settings-input h-8 w-full px-2.5 font-mono text-xs",
+                            !dinsarQuickPathFocused &&
+                              dinsarQuickPathText.trim() &&
+                              "text-transparent caret-transparent",
+                          )}
+                        />
+                        {!dinsarQuickPathFocused && dinsarQuickPathText.trim() && (
+                          <div
+                            data-testid="insar-step05-hyp3-pair-path-display"
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-0 flex items-center px-2.5 font-mono text-xs text-sp-text"
+                          >
+                            <MiddleTruncateText
+                              text={dinsarQuickPathText}
+                              suffixLength={28}
+                              title={dinsarQuickPathText}
+                              className="w-full"
+                            />
+                          </div>
+                        )}
+                      </div>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
                           <button
@@ -6021,14 +6047,38 @@ export function InsarInversionTab({
                       data-testid="insar-step05-hyp3-pair-bar"
                       className="w-full rounded-sp-md border border-sp-line bg-sp-canvas p-2.5 space-y-2"
                     >
-                      <input
-                        type="text"
-                        data-testid="insar-step05-hyp3-pair-input"
-                        value={dinsarQuickPathText}
-                        onChange={(e) => setDinsarQuickPathText(e.target.value)}
-                        placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
-                        className="eo-settings-input h-8 w-full px-2.5 font-mono text-xs"
-                      />
+                      <div className="relative">
+                        <input
+                          type="text"
+                          data-testid="insar-step05-hyp3-pair-input"
+                          value={dinsarQuickPathText}
+                          onChange={(e) => setDinsarQuickPathText(e.target.value)}
+                          onFocus={() => setDinsarQuickPathFocused(true)}
+                          onBlur={() => setDinsarQuickPathFocused(false)}
+                          placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
+                          title={dinsarQuickPathText || undefined}
+                          className={cn(
+                            "eo-settings-input h-8 w-full px-2.5 font-mono text-xs",
+                            !dinsarQuickPathFocused &&
+                              dinsarQuickPathText.trim() &&
+                              "text-transparent caret-transparent",
+                          )}
+                        />
+                        {!dinsarQuickPathFocused && dinsarQuickPathText.trim() && (
+                          <div
+                            data-testid="insar-step05-hyp3-pair-path-display"
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-0 flex items-center px-2.5 font-mono text-xs text-sp-text"
+                          >
+                            <MiddleTruncateText
+                              text={dinsarQuickPathText}
+                              suffixLength={28}
+                              title={dinsarQuickPathText}
+                              className="w-full"
+                            />
+                          </div>
+                        )}
+                      </div>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
                           <button
@@ -6185,37 +6235,68 @@ export function InsarInversionTab({
         className="h-7 shrink-0 border-t border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 text-xs text-sp-text-secondary"
       >
         <div className="flex items-center gap-3 min-w-0 truncate">
-          {(effectiveStack?.name || linkedWorkspaceName) && (
-            <span className="truncate text-sp-text-secondary">
-              {effectiveStack ? effectiveStack.name : linkedWorkspaceName}
-            </span>
-          )}
-          {(overviewData?.crs_epsg ?? effectiveStack?.crs_epsg) && (
-            <span>EPSG:{overviewData?.crs_epsg ?? effectiveStack?.crs_epsg}</span>
-          )}
-          {overviewData?.shape && overviewData.shape.length >= 2 && (
-            <span>
-              {overviewData.shape[1]}×{overviewData.shape[0]}
-            </span>
-          )}
-          {overviewData?.dates && overviewData.dates.length > 0 && (
-            <span>
-              {t("panels.hyp3.inversionEpochsBadge", {
-                count: String(overviewData.dates.length),
-              })}
-            </span>
-          )}
-          {overviewData?.reference_date && (
-            <span>
-              {t("panels.hyp3.inversionReferenceBadge", {
-                date: overviewData.reference_date,
-              })}
-            </span>
-          )}
-          {pipelineStatus?.timeseries_base_sha256 && (
-            <span title={`timeseries_base.h5 SHA-256: ${pipelineStatus.timeseries_base_sha256}`}>
-              base {pipelineStatus.timeseries_base_sha256.slice(0, 8)}
-            </span>
+          {workflowFamily === "dinsar" ? (
+            activeDinsarPair ? (
+              <>
+                <span className="truncate font-mono text-sp-text-secondary tabular-nums">
+                  {activeDinsarPair.reference_date && activeDinsarPair.secondary_date
+                    ? `${activeDinsarPair.reference_date} → ${activeDinsarPair.secondary_date}`
+                    : activeDinsarPair.pair_id}
+                </span>
+                {activeDinsarPair.pass_direction && (
+                  <span>{activeDinsarPair.pass_direction}</span>
+                )}
+                {typeof activeDinsarPair.baseline_m === "number" && (
+                  <span className="font-mono tabular-nums">
+                    {activeDinsarPair.baseline_m.toFixed(1)} m
+                  </span>
+                )}
+                {typeof activeDinsarPair.stats?.median_coherence === "number" && (
+                  <span className="font-mono tabular-nums">
+                    γ {activeDinsarPair.stats.median_coherence.toFixed(3)}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="truncate text-sp-text-secondary">
+                {t("panels.hyp3.statusBarDinsarIdle")}
+              </span>
+            )
+          ) : (
+            <>
+              {(effectiveStack?.name || linkedWorkspaceName) && (
+                <span className="truncate text-sp-text-secondary">
+                  {effectiveStack ? effectiveStack.name : linkedWorkspaceName}
+                </span>
+              )}
+              {(overviewData?.crs_epsg ?? effectiveStack?.crs_epsg) && (
+                <span>EPSG:{overviewData?.crs_epsg ?? effectiveStack?.crs_epsg}</span>
+              )}
+              {overviewData?.shape && overviewData.shape.length >= 2 && (
+                <span>
+                  {overviewData.shape[1]}×{overviewData.shape[0]}
+                </span>
+              )}
+              {overviewData?.dates && overviewData.dates.length > 0 && (
+                <span>
+                  {t("panels.hyp3.inversionEpochsBadge", {
+                    count: String(overviewData.dates.length),
+                  })}
+                </span>
+              )}
+              {overviewData?.reference_date && (
+                <span>
+                  {t("panels.hyp3.inversionReferenceBadge", {
+                    date: overviewData.reference_date,
+                  })}
+                </span>
+              )}
+              {pipelineStatus?.timeseries_base_sha256 && (
+                <span title={`timeseries_base.h5 SHA-256: ${pipelineStatus.timeseries_base_sha256}`}>
+                  base {pipelineStatus.timeseries_base_sha256.slice(0, 8)}
+                </span>
+              )}
+            </>
           )}
         </div>
         {diagnosticCount > 0 ? (
