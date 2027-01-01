@@ -2593,3 +2593,119 @@ test("InsarTimeSeriesDrawer renders custom emptyHint when provided", () => {
     }
   }
 });
+
+test("closeInspection invalidates pending render claims so in-flight re-render updates passively", async () => {
+  const ws = "/ws/close_mid_render";
+  const rel = "golden_wgs84_i16.nc";
+  const idA = makeCfGridLayerId(ws, rel);
+  const entryA: CfGridDiscoveryEntry = { ...SAMPLE_WGS84, rel_path: rel };
+  let resolveSecondRender: ((res: InsarTsRenderCfGridOverlayResponse) => void) | null = null;
+  let renderCount = 0;
+
+  setInsarTsTestAdapterForTests({
+    listCfGrids: async () => ({
+      workspace_dir: ws,
+      entries: [entryA],
+      truncated: false,
+      rejected_count: 0,
+    }),
+    renderCfGridOverlay: (req) => {
+      renderCount += 1;
+      if (renderCount === 1) {
+        return Promise.resolve(makeOverlay(rel, req.layer, req.epoch_date ?? undefined));
+      }
+      return new Promise<InsarTsRenderCfGridOverlayResponse>((resolve) => {
+        resolveSecondRender = resolve;
+      });
+    },
+  });
+
+  function CloseRaceHarness() {
+    const cf = useCfGridInspection({
+      mapWorkspaceId: "manual",
+      currentMapWorkspaceDir: ws,
+      authorizedWorkspaceDirs: [ws],
+    });
+    return React.createElement(
+      "div",
+      null,
+      React.createElement(
+        "span",
+        { "data-testid": "close-race-inspect" },
+        String(cf.inspectActive),
+      ),
+      React.createElement(
+        "span",
+        { "data-testid": "close-race-drawer" },
+        String(cf.drawerOpen),
+      ),
+      React.createElement(
+        "button",
+        { type: "button", "data-testid": "close-race-open", onClick: () => cf.openDrawer() },
+        "open",
+      ),
+      React.createElement(
+        "button",
+        { type: "button", "data-testid": "close-race-close", onClick: () => cf.closeInspection() },
+        "close",
+      ),
+      React.createElement(InsarCfGridMountPanel, {
+        workspaceDir: ws,
+        mapWorkspaceId: "manual",
+        ownerContext: "map",
+        activeTarget: cf.activeTarget,
+        getSelectionIntentRev: cf.getSelectionIntentRev,
+        onClearInspectSourceIfMatches: cf.clearTargetIfMatches,
+        onSelectInspectSource: (sel) =>
+          cf.selectTarget(
+            sel && sel.source.kind === "cf_grid"
+              ? {
+                  workspaceDir: sel.workspaceDir,
+                  cfGridRelPath: sel.source.cfGridRelPath,
+                  layerId: sel.layerId,
+                  ownerContext: "map",
+                }
+              : null,
+          ),
+      }),
+    );
+  }
+
+  const view = render(
+    React.createElement(I18nProvider, null, React.createElement(CloseRaceHarness)),
+  );
+  await waitFor(() => assert.ok(view.getByTestId(`cf-grid-mount-${rel}`)));
+  fireEvent.click(view.getByTestId(`cf-grid-mount-${rel}`));
+  await waitFor(() => assert.equal(view.getByTestId("close-race-inspect").textContent, "true"));
+  fireEvent.click(view.getByTestId("close-race-open"));
+  await waitFor(() => assert.equal(view.getByTestId("close-race-drawer").textContent, "true"));
+
+  const viewportBefore =
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").pendingViewportCommand;
+
+  // Start deferred cum_disp re-render, then close inspection before it resolves.
+  fireEvent.click(view.getByTestId("cf-grid-layer-cum_disp"));
+  await waitFor(() => assert.ok(resolveSecondRender));
+  fireEvent.click(view.getByTestId("close-race-close"));
+  assert.equal(view.getByTestId("close-race-inspect").textContent, "false");
+  assert.equal(view.getByTestId("close-race-drawer").textContent, "false");
+
+  const updatedOverlay = makeOverlay(rel, "cum_disp", "20240125");
+  await act(async () => {
+    resolveSecondRender?.(updatedOverlay);
+    await Promise.resolve();
+  });
+
+  await waitFor(() => {
+    const layer = unifiedMapLayerStore.getWorkspaceSnapshot("manual").layersById[idA];
+    assert.equal(layer?.payload?.renderKind, "cog_image");
+    assert.equal(layer?.payload?.imageUrl, updatedOverlay.data_url);
+    return true;
+  });
+  assert.equal(view.getByTestId("close-race-inspect").textContent, "false");
+  assert.equal(view.getByTestId("close-race-drawer").textContent, "false");
+  assert.deepEqual(
+    unifiedMapLayerStore.getWorkspaceSnapshot("manual").pendingViewportCommand,
+    viewportBefore,
+  );
+});

@@ -254,6 +254,7 @@ export function useCfGridInspection(options: UseCfGridInspectionOptions) {
   }, []);
 
   const closeInspection = useCallback(() => {
+    selectionIntentRevRef.current += 1;
     setDrawerOpen(false);
     setPickingTransectEndpoint(null);
     setInspectActive(false);
