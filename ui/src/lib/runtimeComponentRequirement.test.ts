@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   detectMissingComponentsFromError,
   findMissingRuntimeComponents,
+  hasPositiveRuntimeInstallEvidence,
   isRuntimeComponentVisibleInSettings,
   requiredComponentsForDemConversion,
   resolveRegistryPackageForHost,
@@ -262,25 +263,82 @@ test("resolveComponentEstimatedDiskBytes distinguishes darwin-arm64 from windows
   );
 });
 
-test("isRuntimeComponentVisibleInSettings hides planned/placeholder cards and preserves shipped components", () => {
-  for (const hiddenId of ["compat-worker", "whitebox-cli", "duckdb-cli", "rustgis-cli"]) {
-    for (const status of ["missing", "partial", "ready"]) {
+test("isRuntimeComponentVisibleInSettings hides uninstalled placeholders while preserving installed copies and shipped components", () => {
+  // compat-worker is always hidden regardless of status or installation evidence
+  for (const status of ["missing", "partial", "ready"]) {
+    assert.equal(
+      isRuntimeComponentVisibleInSettings({
+        id: "compat-worker",
+        status,
+        file_count: 2,
+        total_bytes: 1024,
+      }),
+      false,
+      `compat-worker (${status}) must always be hidden`,
+    );
+  }
+
+  // Uninstalled placeholder managed CLI cards are hidden when there is zero install evidence
+  for (const placeholderId of ["whitebox-cli", "duckdb-cli", "rustgis-cli"]) {
+    for (const status of ["missing", "planned", "coming_soon", "unavailable", " PLANNED "]) {
       assert.equal(
-        isRuntimeComponentVisibleInSettings({ id: hiddenId, status }),
+        isRuntimeComponentVisibleInSettings(
+          { id: placeholderId, status, file_count: 0, total_bytes: 0 },
+          { underDevelopment: true },
+        ),
         false,
-        `${hiddenId} (${status}) should be hidden in Settings runtime list`,
+        `${placeholderId} (${status}) without install evidence should be hidden`,
+      );
+    }
+
+    // Installed ready, partial, or positive file/byte/list evidence stays visible
+    for (const installed of [
+      { id: placeholderId, status: "ready", file_count: 1, total_bytes: 1024 },
+      { id: placeholderId, status: "partial", file_count: 1, total_bytes: 512 },
+      { id: placeholderId, status: "missing", file_count: 1, total_bytes: 0 },
+      { id: placeholderId, status: "missing", file_count: 0, total_bytes: 256 },
+      { id: placeholderId, status: "missing", installed_file_count: 1 },
+      { id: placeholderId, status: "missing", installed_size_bytes: 512 },
+      { id: placeholderId, status: "missing", installed_files: ["bin/tool"] },
+    ]) {
+      assert.equal(hasPositiveRuntimeInstallEvidence(installed), true);
+      assert.equal(
+        isRuntimeComponentVisibleInSettings(installed, { underDevelopment: true }),
+        true,
+        `${placeholderId} with install evidence ${JSON.stringify(installed)} must stay visible`,
       );
     }
   }
 
-  for (const status of ["planned", "coming_soon", " PLANNED ", "Coming_Soon"]) {
+  // Generic future planned/coming_soon/unavailable/underDevelopment placeholders without evidence stay hidden
+  for (const status of ["planned", "coming_soon", "unavailable", " PLANNED ", "Coming_Soon"]) {
     assert.equal(
-      isRuntimeComponentVisibleInSettings({ id: "future-runtime", status }),
+      isRuntimeComponentVisibleInSettings({
+        id: "future-runtime",
+        status,
+        file_count: 0,
+        total_bytes: 0,
+      }),
       false,
-      `status ${status} should be hidden in Settings runtime list`,
+      `status ${status} without install evidence should be hidden`,
     );
   }
+  assert.equal(
+    isRuntimeComponentVisibleInSettings(
+      { id: "future-under-dev", status: "missing", file_count: 0, total_bytes: 0 },
+      { underDevelopment: true },
+    ),
+    false,
+  );
+  assert.equal(
+    isRuntimeComponentVisibleInSettings(
+      { id: "future-under-dev", status: "partial", file_count: 1, total_bytes: 128 },
+      { underDevelopment: true },
+    ),
+    true,
+  );
 
+  // Real shipped/installable components stay visible across all standard statuses
   for (const shippedId of [
     "eostage-core",
     "native-gis-runtime",
@@ -289,7 +347,12 @@ test("isRuntimeComponentVisibleInSettings hides planned/placeholder cards and pr
   ]) {
     for (const status of ["ready", "partial", "missing"]) {
       assert.equal(
-        isRuntimeComponentVisibleInSettings({ id: shippedId, status }),
+        isRuntimeComponentVisibleInSettings({
+          id: shippedId,
+          status,
+          file_count: 0,
+          total_bytes: 0,
+        }),
         true,
         `${shippedId} (${status}) should stay visible in Settings runtime list`,
       );

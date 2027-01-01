@@ -114,6 +114,7 @@ import {
   saveExternalGisPrefs,
 } from "@/lib/bridge";
 import {
+  hasPositiveRuntimeInstallEvidence,
   isRuntimeComponentVisibleInSettings,
   resolveComponentEstimatedDiskBytes,
 } from "@/lib/runtimeComponentRequirement";
@@ -5677,10 +5678,10 @@ export function RuntimeToolsSettingsSection({
   }, [fetchRuntimeComponents, fetchExternalGis, handleLoadRegistry]);
 
   const sortedRuntimeComponents = useMemo(() => {
-    const list = (runtimeReport?.components || []).filter(
-      (comp) =>
-        isRuntimeComponentVisibleInSettings(comp) &&
-        !RUNTIME_COMPONENT_META[comp.id]?.underDevelopment,
+    const list = (runtimeReport?.components || []).filter((comp) =>
+      isRuntimeComponentVisibleInSettings(comp, {
+        underDevelopment: Boolean(RUNTIME_COMPONENT_META[comp.id]?.underDevelopment),
+      }),
     );
     return [...list].sort((a, b) => {
       const aOrder = RUNTIME_COMPONENT_META[a.id]?.sortOrder ?? 50;
@@ -6148,10 +6149,11 @@ export function RuntimeToolsSettingsSection({
         {sortedRuntimeComponents.map((comp) => {
           const isReady = comp.status === "ready";
           const isPartial = comp.status === "partial";
+          const hasInstallEvidence = hasPositiveRuntimeInstallEvidence(comp);
           const meta = RUNTIME_COMPONENT_META[comp.id];
-          const isUnderDev = Boolean(meta?.underDevelopment && !isReady);
+          const isUnderDev = Boolean(meta?.underDevelopment && !hasInstallEvidence);
           const canInstall = comp.id !== "eostage-core" && !isUnderDev;
-          const canUninstall = canInstall && (isReady || isPartial);
+          const canUninstall = canInstall && (isReady || isPartial || hasInstallEvidence);
           const mirrorEntry = componentRegistryMap.get(comp.id);
           const hostPkg = mirrorEntry
             ? resolveHostMirrorPackage(mirrorEntry, hostPlatformTag, t)
