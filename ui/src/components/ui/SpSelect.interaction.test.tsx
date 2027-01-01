@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React, { useState } from "react";
 import { render, cleanup, fireEvent } from "../../test-utils/render-harness";
-import { screen } from "@testing-library/react";
+import { screen, act } from "@testing-library/react";
 import { SpSelect, type SpSelectOption } from "./SpSelect";
 
 test.afterEach(() => {
@@ -124,4 +124,244 @@ test("SpSelect portals fixed-position popover with dynamic minWidth/maxWidth, z-
   assert.equal(listbox.className.includes("sp-modern"), true);
   const firstOpt = screen.getByRole("option", { name: /COG 云优化/ });
   assert.ok(firstOpt.getAttribute("title")?.includes("COG 云优化 GeoTIFF (.tif)"));
+  assert.equal(listbox.className.includes("eo-visible-scrollbar"), true);
+  assert.equal(listbox.className.includes("scroll-py-1"), true);
+});
+
+test("SpSelect maintains strict 4px gap, removes 88px overlap floor, and clamps ultra-cramped viewports", () => {
+  const origInnerHeight = window.innerHeight;
+  Object.defineProperty(window, "innerHeight", { value: 120, configurable: true });
+  try {
+    render(
+      <SpSelect
+        data-testid="tight-select"
+        value="sar"
+        onChange={() => {}}
+        options={OPTIONS}
+        aria-label="紧凑模式"
+      />,
+    );
+    const trigger = screen.getByTestId("tight-select");
+    const origRect = trigger.getBoundingClientRect.bind(trigger);
+    // Trigger sits near bottom so only 44px remains below (below old 88px floor) and 52px above
+    trigger.getBoundingClientRect = () =>
+      ({
+        ...origRect(),
+        top: 64,
+        bottom: 92,
+        left: 20,
+        right: 220,
+        width: 200,
+        height: 28,
+        x: 20,
+        y: 64,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    fireEvent.click(trigger);
+    const listbox = screen.getByRole("listbox", { name: "紧凑模式" });
+    const maxH = Number.parseFloat(listbox.style.maxHeight);
+    assert.ok(maxH > 0 && maxH <= 52, `expected maxHeight <= 52 (no 88px overlap floor), got ${maxH}`);
+    assert.equal(Number.parseFloat(listbox.style.bottom), 60);
+    cleanup();
+
+    // Ultra-cramped viewport: neither above nor below can fit one complete option
+    Object.defineProperty(window, "innerHeight", { value: 60, configurable: true });
+    render(
+      <SpSelect
+        data-testid="cramped-select"
+        value="sar"
+        onChange={() => {}}
+        options={OPTIONS}
+        aria-label="极小视口"
+      />,
+    );
+    const trigger2 = screen.getByTestId("cramped-select");
+    trigger2.getBoundingClientRect = () =>
+      ({
+        ...origRect(),
+        top: 20,
+        bottom: 48,
+        left: 20,
+        right: 220,
+        width: 200,
+        height: 28,
+        x: 20,
+        y: 20,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    fireEvent.click(trigger2);
+    const listbox2 = screen.getByRole("listbox", { name: "极小视口" });
+    assert.equal(Number.parseFloat(listbox2.style.top), 8);
+    assert.equal(listbox2.style.overflowY, "auto");
+    const crampedMaxH = Number.parseFloat(listbox2.style.maxHeight);
+    assert.ok(crampedMaxH > 0 && crampedMaxH <= 44, `expected clamped height in (0, 44], got ${crampedMaxH}`);
+  } finally {
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+  }
+});
+
+test("SpSelect snaps maxHeight to whole measured option rows so subtitles are not sliced", () => {
+  const origInnerHeight = window.innerHeight;
+  const origRaf = window.requestAnimationFrame;
+  const origCaf = window.cancelAnimationFrame;
+  const callbacks: FrameRequestCallback[] = [];
+  Object.defineProperty(window, "innerHeight", { value: 360, configurable: true });
+  window.requestAnimationFrame = (cb) => {
+    callbacks.push(cb);
+    return callbacks.length;
+  };
+  window.cancelAnimationFrame = () => {};
+  try {
+    const richOptions: SpSelectOption[] = Array.from({ length: 8 }, (_, idx) => ({
+      value: `src-${idx + 1}`,
+      label: `图源 ${idx + 1}`,
+      description: `子标题说明 ${idx + 1}`,
+    }));
+    render(
+      <SpSelect
+        data-testid="snap-select"
+        value="src-1"
+        onChange={() => {}}
+        options={richOptions}
+        aria-label="图源选择"
+      />,
+    );
+    const trigger = screen.getByTestId("snap-select");
+    const origRect = trigger.getBoundingClientRect.bind(trigger);
+    trigger.getBoundingClientRect = () =>
+      ({
+        ...origRect(),
+        top: 30,
+        bottom: 58,
+        left: 16,
+        right: 260,
+        width: 244,
+        height: 28,
+        x: 16,
+        y: 30,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    fireEvent.click(trigger);
+    const listbox = screen.getByRole("listbox", { name: "图源选择" });
+    // Available space below = 360 - 58 - 8 - 4 = 290; each option row = 50px + py-1(8px) => 5 full rows = 258px (never slices 6th row!)
+    for (const child of Array.from(listbox.children)) {
+      Object.defineProperty(child, "offsetHeight", { value: 50, configurable: true });
+    }
+    act(() => {
+      const raf1 = callbacks.shift();
+      assert.ok(raf1);
+      raf1!(16);
+      const raf2 = callbacks.shift();
+      assert.ok(raf2);
+      raf2!(32);
+    });
+    assert.equal(Number.parseFloat(listbox.style.top), 62);
+    assert.equal(Number.parseFloat(listbox.style.maxHeight), 258);
+    assert.equal(listbox.style.overflowY, "auto");
+  } finally {
+    window.requestAnimationFrame = origRaf;
+    window.cancelAnimationFrame = origCaf;
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+  }
+});
+
+test("SpSelect tracks aria-activedescendant and scrolls highlighted option into view", () => {
+  const origInnerHeight = window.innerHeight;
+  Object.defineProperty(window, "innerHeight", { value: 600, configurable: true });
+  try {
+    render(
+      <SpSelect
+        data-testid="scroll-select"
+        value="sar"
+        onChange={() => {}}
+        options={OPTIONS}
+        aria-label="滚动模式"
+      />,
+    );
+    const trigger = screen.getByTestId("scroll-select");
+    fireEvent.click(trigger);
+    const listbox = screen.getByRole("listbox", { name: "滚动模式" });
+    const scrolledIds: string[] = [];
+    for (const child of Array.from(listbox.children)) {
+      (child as HTMLElement).scrollIntoView = () => {
+        scrolledIds.push(child.id);
+      };
+    }
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const activeId = trigger.getAttribute("aria-activedescendant");
+    assert.ok(activeId && activeId.endsWith("-opt-1"), `expected -opt-1 active descendant, got ${activeId}`);
+    assert.ok(scrolledIds.includes(activeId), "expected scrollIntoView on highlighted option");
+  } finally {
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+  }
+});
+
+test("SpSelect re-measures trigger rect on double rAF and cancels pending frames on unmount", () => {
+  const origInnerHeight = window.innerHeight;
+  const origRaf = window.requestAnimationFrame;
+  const origCaf = window.cancelAnimationFrame;
+  Object.defineProperty(window, "innerHeight", { value: 600, configurable: true });
+  const callbacks: FrameRequestCallback[] = [];
+  const cancelledIds: number[] = [];
+  window.requestAnimationFrame = (cb) => {
+    callbacks.push(cb);
+    return callbacks.length;
+  };
+  window.cancelAnimationFrame = (id) => {
+    cancelledIds.push(id);
+  };
+  try {
+    const view = render(
+      <SpSelect
+        data-testid="raf-select"
+        value="sar"
+        onChange={() => {}}
+        options={OPTIONS}
+        aria-label="图源选择"
+      />,
+    );
+    const trigger = screen.getByTestId("raf-select");
+    const origRect = trigger.getBoundingClientRect.bind(trigger);
+    let currentTop = 100;
+    trigger.getBoundingClientRect = () =>
+      ({
+        ...origRect(),
+        top: currentTop,
+        bottom: currentTop + 28,
+        left: 20,
+        right: 220,
+        width: 200,
+        height: 28,
+        x: 20,
+        y: currentTop,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    fireEvent.click(trigger);
+    const listbox = screen.getByRole("listbox", { name: "图源选择" });
+    assert.equal(Number.parseFloat(listbox.style.top), 132);
+
+    // Simulate layout shift settling after navigation
+    currentTop = 180;
+    act(() => {
+      const raf1 = callbacks.shift();
+      assert.ok(raf1);
+      raf1!(16);
+      const raf2 = callbacks.shift();
+      assert.ok(raf2);
+      raf2!(32);
+    });
+    assert.equal(Number.parseFloat(listbox.style.top), 212);
+
+    // Re-open and unmount before frames fire -> pending raf must be cancelled
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    fireEvent.click(trigger);
+    view.unmount();
+    assert.ok(cancelledIds.length >= 1, "expected pending rAF to be cancelled on unmount");
+  } finally {
+    window.requestAnimationFrame = origRaf;
+    window.cancelAnimationFrame = origCaf;
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+  }
 });
