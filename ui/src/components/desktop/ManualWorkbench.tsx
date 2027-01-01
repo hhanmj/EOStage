@@ -416,6 +416,14 @@ export interface ManualWorkbenchProps {
   focusBoundsRequest?: { bbox: Bbox; nonce: number } | null;
   insarMapStageNonce?: number;
   insarMapBinding?: InsarMapOverlayBinding | null;
+  cfGridInspectActive?: boolean;
+  cfGridPickingTransect?: boolean;
+  onCfGridMapClick?: (lat: number, lon: number) => void;
+  cfGridTransectGeoJson?: Record<string, unknown> | null;
+  layerManagerExtraHeaderActions?: import("react").ReactNode;
+  extraMapOverlays?: import("react").ReactNode;
+  /** Optional flush-bottom dock rendered strictly inside the map canvas column (below the map, above bottom edge). */
+  mapBottomDock?: import("react").ReactNode;
   /** Unified layer-store workspace id; agent conversations pass their own bucket for strict isolation. */
   mapWorkspaceId?: MapWorkspaceId;
   /** Clears the DEM / geodata raster overlay from the unified layer manager. */
@@ -605,6 +613,13 @@ export function ManualWorkbench({
   focusBoundsRequest = null,
   insarMapStageNonce = 0,
   insarMapBinding = null,
+  cfGridInspectActive = false,
+  cfGridPickingTransect = false,
+  onCfGridMapClick,
+  cfGridTransectGeoJson = null,
+  layerManagerExtraHeaderActions,
+  extraMapOverlays,
+  mapBottomDock,
   mapWorkspaceId = "manual",
   onClearGeodataOverlay,
   onSendToAgent,
@@ -1965,6 +1980,12 @@ export function ManualWorkbench({
       onWorldBoundaryEnabledChange={onMapWorldBoundaryEnabledChange}
       onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
       insarMapBinding={insarMapBinding}
+      cfGridInspectActive={cfGridInspectActive}
+      cfGridPickingTransect={cfGridPickingTransect}
+      onCfGridMapClick={onCfGridMapClick}
+      cfGridTransectGeoJson={cfGridTransectGeoJson}
+      layerManagerExtraHeaderActions={layerManagerExtraHeaderActions}
+      extraMapOverlays={extraMapOverlays}
       extraFootprintLayers={syncedAgentLayers}
       onToggleAgentLayer={onToggleSyncedAgentLayer}
       onRemoveAgentLayer={onRemoveSyncedAgentLayer}
@@ -2250,6 +2271,14 @@ export function ManualWorkbench({
               {renderWorkbenchMap()}
             </div>
             {renderTimelineBar()}
+            {mapBottomDock && (
+              <div
+                data-testid="map-bottom-dock"
+                className="shrink-0 w-full border-t border-sp-line bg-sp-surface overflow-hidden"
+              >
+                {mapBottomDock}
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -2276,10 +2305,21 @@ export function ManualWorkbench({
           </button>
 
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-            <div className="flex-1 min-h-0 relative overflow-hidden">
+            <div
+              className="flex-1 min-h-0 relative overflow-hidden"
+              style={{ "--eo-map-overlay-safe-top": "44px" } as React.CSSProperties}
+            >
               {renderWorkbenchMap()}
             </div>
             {renderTimelineBar()}
+            {mapBottomDock && (
+              <div
+                data-testid="map-bottom-dock"
+                className="shrink-0 w-full border-t border-sp-line bg-sp-surface overflow-hidden"
+              >
+                {mapBottomDock}
+              </div>
+            )}
           </div>
         </div>
       )}

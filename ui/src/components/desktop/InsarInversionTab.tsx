@@ -126,6 +126,11 @@ import {
   type InsarTimeSeriesReferencePixel,
 } from "./InsarTimeSeriesDrawer";
 import {
+  InsarCfGridMountPanel,
+  type CfGridInspectSelection,
+} from "./InsarCfGridMountPanel";
+import type { CfGridInspectionController } from "@/lib/useCfGridInspection";
+import {
   extractFirstValidStepDate,
   formatPointSeriesCsv,
   hasInsarTsTestAdapter,
@@ -330,6 +335,12 @@ export interface InsarInversionTabProps {
   registeredWorkspaceRoots?: readonly string[];
   /** Re-pushes the active single-pair D-InSAR layer onto the Map Workbench. */
   onReopenActiveDinsarMap?: () => void;
+  /** Single shared CF-1.8 cube inspection controller owned by DesktopWorkbench. */
+  cfGridInspection?: CfGridInspectionController;
+  /** Switches back to the live Map Workbench when picking CF transect endpoints. */
+  onNavigateToMap?: () => void;
+  /** Reports active InSAR workspace roster upward so reload auto-reattach covers InSAR-only roots. */
+  onInsarWorkspaceRootsChange?: (roots: readonly string[], activeInsarWorkspaceDir: string | null) => void;
 }
 
 interface WorkspaceSummaryView {
@@ -438,6 +449,9 @@ export function InsarInversionTab({
   activeDinsarPair = null,
   registeredWorkspaceRoots,
   onReopenActiveDinsarMap,
+  cfGridInspection,
+  onNavigateToMap,
+  onInsarWorkspaceRootsChange,
 }: InsarInversionTabProps) {
   const { t } = useI18n();
   const [internalSubStep, setInternalSubStep] = useState<InsarInversionSubStep>("03");
@@ -463,6 +477,7 @@ export function InsarInversionTab({
   const [importingLocal, setImportingLocal] = useState<boolean>(false);
   const [dinsarQuickImportOpen, setDinsarQuickImportOpen] = useState<boolean>(false);
   const [dinsarQuickPathText, setDinsarQuickPathText] = useState<string>("");
+  const [cfGridPanelOpen, setCfGridPanelOpen] = useState<boolean>(false);
   const [verifyingStackId, setVerifyingStackId] = useState<string | null>(null);
   const [removingStackId, setRemovingStackId] = useState<string | null>(null);
 
@@ -1553,6 +1568,71 @@ export function InsarInversionTab({
     [activePipelineWs, pipelineStatus?.mintpy_dir, registeredWorkspaceRoots, workspaceDir],
   );
   const activeMintpyRelDir = activeTsTarget?.mintpy_rel_dir ?? null;
+
+  const cfGridAuthorizedWorkspaceDirs = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const push = (raw: string | null | undefined) => {
+      const trimmed = raw?.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      out.push(trimmed);
+    };
+    push(activeTsTarget?.workspace_dir);
+    push(activePipelineWs);
+    push(workspaceDir);
+    if (registeredWorkspaceRoots) {
+      for (const r of registeredWorkspaceRoots) push(r);
+    }
+    return out;
+  }, [activePipelineWs, activeTsTarget?.workspace_dir, registeredWorkspaceRoots, workspaceDir]);
+
+  const cfGridResolvedWorkspaceDir = cfGridAuthorizedWorkspaceDirs[0] ?? null;
+
+  const insarRootsSig = `${cfGridResolvedWorkspaceDir ?? ""}::${cfGridAuthorizedWorkspaceDirs.join("\0")}`;
+  const prevInsarRootsSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!onInsarWorkspaceRootsChange) return;
+    if (prevInsarRootsSigRef.current === insarRootsSig) return;
+    prevInsarRootsSigRef.current = insarRootsSig;
+    onInsarWorkspaceRootsChange(cfGridAuthorizedWorkspaceDirs, cfGridResolvedWorkspaceDir);
+  }, [
+    cfGridAuthorizedWorkspaceDirs,
+    cfGridResolvedWorkspaceDir,
+    insarRootsSig,
+    onInsarWorkspaceRootsChange,
+  ]);
+
+  const handleSelectCfGridInspectSource = useCallback(
+    (sel: CfGridInspectSelection | null) => {
+      if (!cfGridInspection) return;
+      if (sel && sel.source.kind === "cf_grid") {
+        cfGridInspection.selectTarget({
+          workspaceDir: sel.workspaceDir,
+          cfGridRelPath: sel.source.cfGridRelPath,
+          layerId: sel.layerId,
+          ownerContext: "insar",
+          displayName: sel.entry?.display_name,
+          entry: sel.entry,
+          overlay: sel.overlay,
+        });
+      } else {
+        cfGridInspection.selectTarget(null);
+      }
+    },
+    [cfGridInspection],
+  );
+
+  const handleRequestCfTransectPick = useCallback(
+    (endpoint: "start" | "end" | null) => {
+      if (!cfGridInspection) return;
+      cfGridInspection.setPickingTransectEndpoint(endpoint);
+      if (endpoint !== null && onNavigateToMap) {
+        onNavigateToMap();
+      }
+    },
+    [cfGridInspection, onNavigateToMap],
+  );
 
   // Pre-populate drawerStepDate from Step 04 stepFuncDate when empty.
   useEffect(() => {
@@ -5373,7 +5453,7 @@ export function InsarInversionTab({
       {currentStep === "05" && (
         <div
           data-testid="insar-module-05-view"
-          className="flex-1 min-h-0 overflow-y-auto p-4 bg-sp-surface"
+          className="flex-1 min-h-0 overflow-y-auto p-4 pb-6 bg-sp-surface"
         >
           {overviewData && activePipelineWs ? (
             <InsarMintpyResultPanel
@@ -5832,6 +5912,89 @@ export function InsarInversionTab({
                   )}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* CF-1.8 Data Cube launcher reachable in BOTH empty AND populated Module 05 */}
+          {cfGridInspection && (
+            <div className="mt-4 flex flex-col items-start gap-2 w-full">
+              {!cfGridPanelOpen && (
+                <button
+                  type="button"
+                  data-testid="insar-step05-cf-grid-toggle-btn"
+                  onClick={() => setCfGridPanelOpen(true)}
+                  className="eo-settings-btn-secondary h-8 px-3 text-xs whitespace-nowrap inline-flex items-center gap-1.5"
+                >
+                  <Layers className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t("panels.cfGrid.panelTitle")}</span>
+                </button>
+              )}
+              {cfGridPanelOpen && (
+                <InsarCfGridMountPanel
+                  workspaceDir={cfGridResolvedWorkspaceDir}
+                  mapWorkspaceId="manual"
+                  ownerContext="insar"
+                  floating={false}
+                  activeTarget={cfGridInspection.activeTarget}
+                  getSelectionIntentRev={cfGridInspection.getSelectionIntentRev}
+                  onSelectInspectSource={handleSelectCfGridInspectSource}
+                  onClearInspectSourceIfMatches={cfGridInspection.clearTargetIfMatches}
+                  onOpenDrawer={cfGridInspection.openDrawer}
+                  onClose={() => setCfGridPanelOpen(false)}
+                  className="w-full max-w-3xl"
+                />
+              )}
+              {cfGridInspection.drawerOpen &&
+                cfGridInspection.activeTarget &&
+                cfGridInspection.activeSource && (
+                  <div className="w-full space-y-1.5">
+                    {cfGridInspection.pointLoading && (
+                      <div
+                        data-testid="cf-grid-point-loading"
+                        className="rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 text-xs text-sp-text-secondary"
+                      >
+                        {t("panels.cfGrid.queryLoading")}
+                      </div>
+                    )}
+                    {cfGridInspection.pointError && (
+                      <div
+                        role="alert"
+                        data-testid="cf-grid-point-error"
+                        className="rounded-sp-sm border border-sp-danger-strong/40 bg-sp-danger-bg px-3 py-1.5 text-xs text-sp-danger-text"
+                      >
+                        {t("panels.cfGrid.queryErrorPrefix", {
+                          message: cfGridInspection.pointError,
+                        })}
+                      </div>
+                    )}
+                    <InsarTimeSeriesDrawer
+                      workspaceDir={cfGridInspection.activeTarget.workspaceDir}
+                      source={cfGridInspection.activeSource}
+                      pixelData={cfGridInspection.pixelData}
+                      emptyHint={t("panels.cfGrid.module05EmptyHint")}
+                      referencePixel={cfGridInspection.referencePixel}
+                      onSetReferencePixel={cfGridInspection.handleSetReferencePixel}
+                      onResetReferencePixel={cfGridInspection.handleResetReferencePixel}
+                      fitModel={cfGridInspection.fitModel}
+                      onChangeFitModel={cfGridInspection.handleChangeFitModel}
+                      stepDate={cfGridInspection.stepDate}
+                      appliedStepDate={cfGridInspection.appliedStepDate}
+                      onChangeStepDate={cfGridInspection.handleChangeStepDate}
+                      pinnedPoints={cfGridInspection.pinnedPoints}
+                      onChangePinnedPoints={cfGridInspection.setPinnedPoints}
+                      transectStart={cfGridInspection.transectStart}
+                      transectEnd={cfGridInspection.transectEnd}
+                      onChangeTransectStart={cfGridInspection.setTransectStart}
+                      onChangeTransectEnd={cfGridInspection.setTransectEnd}
+                      pickingTransectEndpoint={cfGridInspection.pickingTransectEndpoint}
+                      onRequestPickTransectEndpoint={
+                        onNavigateToMap ? handleRequestCfTransectPick : undefined
+                      }
+                      onClose={cfGridInspection.closeInspection}
+                      className="w-full"
+                    />
+                  </div>
+                )}
             </div>
           )}
         </div>

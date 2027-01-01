@@ -112,9 +112,94 @@ pub(crate) fn try_transform_geojson_with_wkt(value: &mut Value, wkt: &str) -> Re
     Ok(true)
 }
 
-/// Projects a single point `(x, y)` in `wkt_or_epsg` to WGS84 `(lon_deg, lat_deg)`
-/// using the built-in pure-Rust formulas (no external PROJ runtime required).
-/// Returns `Ok(None)` when the CRS is valid but outside the built-in formulas.
+/// Pre-parsed pure-Rust CRS projector so tight pixel loops never re-parse WKT strings.
+pub struct ParsedCrs {
+    crs: Crs,
+    kind: Option<ProjectionKind>,
+}
+
+impl ParsedCrs {
+    /// Parses a WKT1/WKT2 or EPSG spec once. Returns `Ok(None)` for valid specs
+    /// outside the built-in pure-Rust projection formulas.
+    pub fn parse(wkt_or_epsg: &str) -> Result<Option<Self>, String> {
+        let mut crs = Crs::parse(wkt_or_epsg)?;
+        let kind = if crs.projection.is_some() {
+            let Some(kind) = resolve_projection_kind(&crs)? else {
+                return Ok(None);
+            };
+            apply_spherical_mercator_override(&mut crs);
+            Some(kind)
+        } else if is_geographic_wkt(wkt_or_epsg) {
+            None
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Self { crs, kind }))
+    }
+
+    pub fn to_wgs84(&self, x: f64, y: f64) -> Result<(f64, f64), String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("source coordinate must be finite".to_owned());
+        }
+        let Some(kind) = self.kind else {
+            let longitude = x * self.crs.angular_unit_to_degrees + self.crs.prime_meridian_degrees;
+            let latitude = y * self.crs.angular_unit_to_degrees;
+            let [lon, lat] = apply_datum_shift(&self.crs, longitude, latitude)?;
+            return Ok((lon, lat));
+        };
+        let easting = x * self.crs.linear_unit_to_meters;
+        let northing = y * self.crs.linear_unit_to_meters;
+        let (longitude, latitude) = match kind {
+            ProjectionKind::TransverseMercator => {
+                inverse_transverse_mercator(&self.crs, easting, northing)?
+            }
+            ProjectionKind::Mercator => inverse_mercator(&self.crs, easting, northing)?,
+            ProjectionKind::Albers => inverse_albers(&self.crs, easting, northing)?,
+        };
+        let [lon, lat] = apply_datum_shift(
+            &self.crs,
+            longitude + self.crs.prime_meridian_degrees,
+            latitude,
+        )?;
+        if !lon.is_finite() || !lat.is_finite() {
+            return Err("projected WGS84 coordinate is non-finite".to_owned());
+        }
+        Ok((lon, lat))
+    }
+
+    pub fn from_wgs84(&self, lon_deg: f64, lat_deg: f64) -> Result<Option<(f64, f64)>, String> {
+        if !lon_deg.is_finite() || !lat_deg.is_finite() {
+            return Err("WGS84 coordinate must be finite".to_owned());
+        }
+        if !(-180.0..=180.0).contains(&lon_deg) || !(-90.0..=90.0).contains(&lat_deg) {
+            return Err("WGS84 coordinate out of range".to_owned());
+        }
+        if self.crs.towgs84.is_some() {
+            return Ok(None);
+        }
+        let Some(kind) = self.kind else {
+            let x = (lon_deg - self.crs.prime_meridian_degrees) / self.crs.angular_unit_to_degrees;
+            let y = lat_deg / self.crs.angular_unit_to_degrees;
+            return Ok(Some((x, y)));
+        };
+        let lon_rad = (lon_deg - self.crs.prime_meridian_degrees).to_radians();
+        let lat_rad = lat_deg.to_radians();
+        let (easting_m, northing_m) = match kind {
+            ProjectionKind::TransverseMercator => {
+                forward_transverse_mercator(&self.crs, lon_rad, lat_rad)?
+            }
+            ProjectionKind::Mercator => forward_mercator(&self.crs, lon_rad, lat_rad)?,
+            ProjectionKind::Albers => forward_albers(&self.crs, lon_rad, lat_rad)?,
+        };
+        let x = easting_m / self.crs.linear_unit_to_meters;
+        let y = northing_m / self.crs.linear_unit_to_meters;
+        if !x.is_finite() || !y.is_finite() {
+            return Err("forward-projected coordinate is non-finite".to_owned());
+        }
+        Ok(Some((x, y)))
+    }
+}
+
 pub(crate) fn try_project_point_to_wgs84(
     x: f64,
     y: f64,
@@ -123,34 +208,10 @@ pub(crate) fn try_project_point_to_wgs84(
     if !x.is_finite() || !y.is_finite() {
         return Err("source coordinate must be finite".to_owned());
     }
-    let mut crs = Crs::parse(wkt_or_epsg)?;
-    let kind = if crs.projection.is_some() {
-        let Some(kind) = resolve_projection_kind(&crs)? else {
-            return Ok(None);
-        };
-        kind
-    } else {
-        if !is_geographic_wkt(wkt_or_epsg) {
-            return Ok(None);
-        }
-        let longitude = x * crs.angular_unit_to_degrees + crs.prime_meridian_degrees;
-        let latitude = y * crs.angular_unit_to_degrees;
-        let [lon, lat] = apply_datum_shift(&crs, longitude, latitude)?;
-        return Ok(Some((lon, lat)));
+    let Some(parsed) = ParsedCrs::parse(wkt_or_epsg)? else {
+        return Ok(None);
     };
-    apply_spherical_mercator_override(&mut crs);
-    let easting = x * crs.linear_unit_to_meters;
-    let northing = y * crs.linear_unit_to_meters;
-    let (longitude, latitude) = match kind {
-        ProjectionKind::TransverseMercator => inverse_transverse_mercator(&crs, easting, northing)?,
-        ProjectionKind::Mercator => inverse_mercator(&crs, easting, northing)?,
-        ProjectionKind::Albers => inverse_albers(&crs, easting, northing)?,
-    };
-    let [lon, lat] = apply_datum_shift(&crs, longitude + crs.prime_meridian_degrees, latitude)?;
-    if !lon.is_finite() || !lat.is_finite() {
-        return Err("projected WGS84 coordinate is non-finite".to_owned());
-    }
-    Ok(Some((lon, lat)))
+    parsed.to_wgs84(x, y).map(Some)
 }
 
 /// Projects a single WGS84 point `(lon_deg, lat_deg)` into native `wkt_or_epsg`
@@ -168,37 +229,10 @@ pub(crate) fn try_project_wgs84_to_crs(
     if !(-180.0..=180.0).contains(&lon_deg) || !(-90.0..=90.0).contains(&lat_deg) {
         return Err("WGS84 coordinate out of range".to_owned());
     }
-    let mut crs = Crs::parse(wkt_or_epsg)?;
-    if crs.towgs84.is_some() {
+    let Some(parsed) = ParsedCrs::parse(wkt_or_epsg)? else {
         return Ok(None);
-    }
-    let kind = if crs.projection.is_some() {
-        let Some(kind) = resolve_projection_kind(&crs)? else {
-            return Ok(None);
-        };
-        kind
-    } else {
-        if !is_geographic_wkt(wkt_or_epsg) {
-            return Ok(None);
-        }
-        let x = (lon_deg - crs.prime_meridian_degrees) / crs.angular_unit_to_degrees;
-        let y = lat_deg / crs.angular_unit_to_degrees;
-        return Ok(Some((x, y)));
     };
-    apply_spherical_mercator_override(&mut crs);
-    let lon_rad = (lon_deg - crs.prime_meridian_degrees).to_radians();
-    let lat_rad = lat_deg.to_radians();
-    let (easting_m, northing_m) = match kind {
-        ProjectionKind::TransverseMercator => forward_transverse_mercator(&crs, lon_rad, lat_rad)?,
-        ProjectionKind::Mercator => forward_mercator(&crs, lon_rad, lat_rad)?,
-        ProjectionKind::Albers => forward_albers(&crs, lon_rad, lat_rad)?,
-    };
-    let x = easting_m / crs.linear_unit_to_meters;
-    let y = northing_m / crs.linear_unit_to_meters;
-    if !x.is_finite() || !y.is_finite() {
-        return Err("forward-projected coordinate is non-finite".to_owned());
-    }
-    Ok(Some((x, y)))
+    parsed.from_wgs84(lon_deg, lat_deg)
 }
 
 fn is_geographic_wkt(wkt: &str) -> bool {

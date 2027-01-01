@@ -90,6 +90,7 @@ import {
 export interface GisLayerManagerPanelProps {
   workspaceId: MapWorkspaceId;
   footer?: ReactNode;
+  extraHeaderActions?: ReactNode;
   footerSummary?: { basemapLabel: string; labelsLabel: string };
   swipeSupported?: boolean;
   onFocusBounds?: (bbox: Bbox) => void;
@@ -1941,6 +1942,14 @@ export function GisLayerManagerPanel(props: GisLayerManagerPanelProps) {
         </div>
       )}
     >
+      {props.extraHeaderActions && (
+        <div
+          data-testid="gis-layer-manager-extra-actions"
+          className="shrink-0 flex flex-wrap items-center gap-1.5 border-b border-sp-line bg-sp-surface/60 px-2.5 py-1.5"
+        >
+          {props.extraHeaderActions}
+        </div>
+      )}
       {hasAnySwipe && (
         <div
           data-testid="gis-layer-swipe-bar"

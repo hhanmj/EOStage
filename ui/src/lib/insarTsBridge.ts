@@ -55,10 +55,118 @@ export interface InsarTsInvariantCheckResult {
   remediation?: string | null;
 }
 
+export type InsarTsSource =
+  | { kind: "mintpy"; mintpyRelDir: string }
+  | { kind: "cf_grid"; cfGridRelPath: string };
+
+export type CfGridRenderLayer = "velocity" | "cum_disp" | "temp_coh" | "dem_height";
+
+export interface CfGridAvailableLayers {
+  velocity: boolean;
+  velocity_var?: string | null;
+  cum_disp: boolean;
+  temp_coh: boolean;
+  dem_height: boolean;
+  valid_mask: boolean;
+  velocity_std: boolean;
+}
+
+export interface CfGridRenderableLayers {
+  velocity: boolean;
+  cum_disp: boolean;
+  temp_coh: boolean;
+  dem_height: boolean;
+}
+
+export interface CfGridDiscoveryEntry {
+  rel_path: string;
+  display_name: string;
+  file_size_bytes: number;
+  grid_shape: [number, number];
+  n_epochs: number;
+  crs_epsg?: number | null;
+  crs_is_geographic: boolean;
+  bounds_wgs84?: [number, number, number, number] | null;
+  available_layers: CfGridAvailableLayers;
+  renderable_layers?: CfGridRenderableLayers;
+  dates: string[];
+  reference_date: string;
+  orbit_direction: string;
+  look_direction: string;
+  wavelength_m: number;
+  los_sign: string;
+  reference_row?: number | null;
+  reference_col?: number | null;
+  reference_lat?: number | null;
+  reference_lon?: number | null;
+  compatible: boolean;
+  warning_code?: string | null;
+}
+
+export interface InsarTsListCfGridsRequest {
+  workspace_dir: string;
+  max_depth?: number;
+}
+
+export interface InsarTsListCfGridsResponse {
+  entries: CfGridDiscoveryEntry[];
+  truncated: boolean;
+  scanned_entries: number;
+  rejected_count: number;
+}
+
+export interface CfGridColorbarStop {
+  position: number;
+  value: number;
+  hex: string;
+}
+
+export interface InsarTsRenderCfGridOverlayRequest {
+  workspace_dir: string;
+  cf_grid_rel_path: string;
+  layer: CfGridRenderLayer;
+  epoch_date?: string;
+  min_coherence?: number;
+  use_valid_mask?: boolean;
+  vabs_override?: number;
+  max_dim?: number;
+  colormap_override?: string;
+}
+
+export interface InsarTsRenderCfGridOverlayResponse {
+  data_url: string;
+  width: number;
+  height: number;
+  bounds_wgs84: [number, number, number, number];
+  corners_wgs84: [[number, number], [number, number], [number, number], [number, number]];
+  layer_used: CfGridRenderLayer;
+  source_var: string;
+  epoch_date?: string | null;
+  units_display: string;
+  colormap_id: string;
+  zero_anchored: boolean;
+  vmin: number;
+  vmax: number;
+  p95_abs?: number | null;
+  valid_pixels: number;
+  total_pixels: number;
+  coherence_filter_applied?: number | null;
+  valid_mask_applied?: boolean;
+  crs_epsg?: number | null;
+  los_sign: string;
+  reference_date: string;
+  reference_lat?: number | null;
+  reference_lon?: number | null;
+  dates: string[];
+  colorbar_stops: CfGridColorbarStop[];
+  palette_hex: string[];
+}
+
 export interface InsarTsQueryPointRequest {
   workspace_dir: string;
   conda_env_path?: string | null;
-  mintpy_rel_dir: string;
+  mintpy_rel_dir?: string;
+  cf_grid_rel_path?: string;
   lat?: number;
   lon?: number;
   row?: number;
@@ -105,7 +213,8 @@ export interface InsarTsQueryPointResponse {
 export interface InsarTsQueryProfileRequest {
   workspace_dir: string;
   conda_env_path?: string | null;
-  mintpy_rel_dir: string;
+  mintpy_rel_dir?: string;
+  cf_grid_rel_path?: string;
   start_lat: number;
   start_lon: number;
   end_lat: number;
@@ -152,7 +261,8 @@ export interface InsarTsQueryProfileResponse {
 export interface InsarTsWorkspaceSummaryRequest {
   workspace_dir: string;
   conda_env_path?: string | null;
-  mintpy_rel_dir: string;
+  mintpy_rel_dir?: string;
+  cf_grid_rel_path?: string;
 }
 
 export interface InsarTsWorkspaceSummaryResponse {
@@ -228,8 +338,10 @@ export interface InsarTsWorkspaceSummaryResponse {
 export interface InsarTsAuditInvariantsRequest {
   workspace_dir: string;
   conda_env_path?: string | null;
-  mintpy_rel_dir: string;
+  mintpy_rel_dir?: string;
+  cf_grid_rel_path?: string;
   compare_mintpy_rel_dir?: string;
+  compare_cf_grid_rel_path?: string;
   max_adjacent_gradient_mm_per_px?: number;
 }
 
@@ -252,6 +364,12 @@ export interface InsarTsTestAdapter {
   auditInvariants?: (
     request: InsarTsAuditInvariantsRequest,
   ) => Promise<InsarTsAuditInvariantsResponse>;
+  listCfGrids?: (
+    request: InsarTsListCfGridsRequest,
+  ) => Promise<InsarTsListCfGridsResponse>;
+  renderCfGridOverlay?: (
+    request: InsarTsRenderCfGridOverlayRequest,
+  ) => Promise<InsarTsRenderCfGridOverlayResponse>;
 }
 
 let testAdapter: InsarTsTestAdapter | null = null;
@@ -429,18 +547,73 @@ function normalizeAliasingRisk(raw: unknown): InsarTsAliasingRisk {
   return "none";
 }
 
+/** Resolves the XOR selector arguments from a discriminated `InsarTsSource` or fallback MintPy dir. */
+export function resolveTsSourcePayloadArgs(
+  source?: InsarTsSource | null,
+  fallbackMintpyRelDir?: string | null,
+): { mintpy_rel_dir?: string; cf_grid_rel_path?: string } {
+  if (source?.kind === "cf_grid") {
+    const rel = source.cfGridRelPath.trim();
+    if (!rel) {
+      throw new Error("INVALID_SOURCE_SELECTOR: cf_grid_rel_path must not be empty.");
+    }
+    return { cf_grid_rel_path: rel };
+  }
+  if (source?.kind === "mintpy") {
+    const rel = source.mintpyRelDir.trim();
+    if (!rel) {
+      throw new Error("INVALID_SOURCE_SELECTOR: mintpy_rel_dir must not be empty.");
+    }
+    return { mintpy_rel_dir: rel };
+  }
+  return { mintpy_rel_dir: (fallbackMintpyRelDir ?? "").trim() || "mintpy" };
+}
+
+function buildSourceSelectorFields(
+  mintpyRelDir?: string,
+  cfGridRelPath?: string,
+): { mintpy_rel_dir?: string; cf_grid_rel_path?: string } {
+  const hasMintpy = mintpyRelDir !== undefined;
+  const hasCf = cfGridRelPath !== undefined;
+  if (hasMintpy && hasCf) {
+    throw new Error(
+      "INVALID_SOURCE_SELECTOR: provide either mintpy_rel_dir or cf_grid_rel_path, not both.",
+    );
+  }
+  if (hasCf) {
+    const cleanCf = cfGridRelPath.trim();
+    if (!cleanCf) {
+      throw new Error("INVALID_SOURCE_SELECTOR: cf_grid_rel_path must not be empty.");
+    }
+    return { cf_grid_rel_path: cleanCf };
+  }
+  if (hasMintpy) {
+    const cleanMintpy = mintpyRelDir.trim();
+    if (!cleanMintpy) {
+      throw new Error("INVALID_SOURCE_SELECTOR: mintpy_rel_dir must not be empty.");
+    }
+    return { mintpy_rel_dir: cleanMintpy };
+  }
+  throw new Error(
+    "INVALID_SOURCE_SELECTOR: must provide exactly one of mintpy_rel_dir or cf_grid_rel_path.",
+  );
+}
+
 /**
  * Builds the exact IPC payload expected by Rust `insar_ts_query_point`
  * (`InsarTsQueryPointIpcRequest` with `#[serde(flatten)]` + `deny_unknown_fields`).
- * Enforces mutual exclusivity between complete `(lat, lon)` and complete `(row, col)`
- * pairs, omits undefined optional keys, and strictly preserves finite `0` / `0.0`.
+ *
+ * Strict XOR contract: callers must provide **exactly one** non-empty selector
+ * (`mintpy_rel_dir` or `cf_grid_rel_path`). Empty or whitespace-only explicit
+ * selectors are rejected immediately (mirroring Rust `validate_ts_source`).
+ * Legacy omitted MintPy callers should resolve defaults via `resolveTsSourcePayloadArgs`.
  */
 export function buildQueryPointPayload(
   request: InsarTsQueryPointRequest,
 ): InsarTsQueryPointRequest {
   const payload: InsarTsQueryPointRequest = {
     workspace_dir: request.workspace_dir.trim(),
-    mintpy_rel_dir: request.mintpy_rel_dir.trim() || "mintpy",
+    ...buildSourceSelectorFields(request.mintpy_rel_dir, request.cf_grid_rel_path),
   };
   if (typeof request.conda_env_path === "string" && request.conda_env_path.trim().length > 0) {
     payload.conda_env_path = request.conda_env_path.trim();
@@ -476,6 +649,9 @@ export function buildQueryPointPayload(
 /**
  * Builds the exact IPC payload expected by Rust `insar_ts_query_profile`
  * (`InsarTsQueryProfileIpcRequest` with `#[serde(flatten)]` + `deny_unknown_fields`).
+ *
+ * Strict XOR contract: callers must provide **exactly one** non-empty selector
+ * (`mintpy_rel_dir` or `cf_grid_rel_path`); whitespace-only explicit selectors fail closed.
  */
 export function buildQueryProfilePayload(
   request: InsarTsQueryProfileRequest,
@@ -491,7 +667,7 @@ export function buildQueryProfilePayload(
     : 0;
   const payload: InsarTsQueryProfileRequest = {
     workspace_dir: request.workspace_dir.trim(),
-    mintpy_rel_dir: request.mintpy_rel_dir.trim() || "mintpy",
+    ...buildSourceSelectorFields(request.mintpy_rel_dir, request.cf_grid_rel_path),
     start_lat: request.start_lat,
     start_lon: request.start_lon,
     end_lat: request.end_lat,
@@ -514,7 +690,7 @@ export function buildWorkspaceSummaryPayload(
 ): InsarTsWorkspaceSummaryRequest {
   const payload: InsarTsWorkspaceSummaryRequest = {
     workspace_dir: request.workspace_dir.trim(),
-    mintpy_rel_dir: request.mintpy_rel_dir.trim() || "mintpy",
+    ...buildSourceSelectorFields(request.mintpy_rel_dir, request.cf_grid_rel_path),
   };
   if (typeof request.conda_env_path === "string" && request.conda_env_path.trim().length > 0) {
     payload.conda_env_path = request.conda_env_path.trim();
@@ -527,22 +703,84 @@ export function buildAuditInvariantsPayload(
 ): InsarTsAuditInvariantsRequest {
   const payload: InsarTsAuditInvariantsRequest = {
     workspace_dir: request.workspace_dir.trim(),
-    mintpy_rel_dir: request.mintpy_rel_dir.trim() || "mintpy",
+    ...buildSourceSelectorFields(request.mintpy_rel_dir, request.cf_grid_rel_path),
   };
   if (typeof request.conda_env_path === "string" && request.conda_env_path.trim().length > 0) {
     payload.conda_env_path = request.conda_env_path.trim();
   }
-  if (
-    typeof request.compare_mintpy_rel_dir === "string" &&
-    request.compare_mintpy_rel_dir.trim().length > 0
-  ) {
-    payload.compare_mintpy_rel_dir = request.compare_mintpy_rel_dir.trim();
+  const hasCompareMintpy = request.compare_mintpy_rel_dir !== undefined;
+  const hasCompareCf = request.compare_cf_grid_rel_path !== undefined;
+  if (hasCompareMintpy && hasCompareCf) {
+    throw new Error(
+      "INVALID_SOURCE_SELECTOR: provide either compare_mintpy_rel_dir or compare_cf_grid_rel_path, not both.",
+    );
+  }
+  if (typeof request.compare_cf_grid_rel_path === "string") {
+    const clean = request.compare_cf_grid_rel_path.trim();
+    if (!clean) {
+      throw new Error("INVALID_SOURCE_SELECTOR: compare_cf_grid_rel_path must not be empty.");
+    }
+    payload.compare_cf_grid_rel_path = clean;
+  } else if (typeof request.compare_mintpy_rel_dir === "string") {
+    const clean = request.compare_mintpy_rel_dir.trim();
+    if (clean.length > 0) {
+      payload.compare_mintpy_rel_dir = clean;
+    }
   }
   if (
     isFiniteNumber(request.max_adjacent_gradient_mm_per_px) &&
     request.max_adjacent_gradient_mm_per_px >= 0
   ) {
     payload.max_adjacent_gradient_mm_per_px = request.max_adjacent_gradient_mm_per_px;
+  }
+  return payload;
+}
+
+export function buildListCfGridsPayload(
+  request: InsarTsListCfGridsRequest,
+): InsarTsListCfGridsRequest {
+  const payload: InsarTsListCfGridsRequest = {
+    workspace_dir: request.workspace_dir.trim(),
+  };
+  if (isFiniteNumber(request.max_depth)) {
+    payload.max_depth = Math.max(1, Math.min(4, Math.trunc(request.max_depth)));
+  }
+  return payload;
+}
+
+export function buildRenderCfGridOverlayPayload(
+  request: InsarTsRenderCfGridOverlayRequest,
+): InsarTsRenderCfGridOverlayRequest {
+  const rel = request.cf_grid_rel_path.trim();
+  if (!rel) {
+    throw new Error("INVALID_SOURCE_SELECTOR: cf_grid_rel_path must not be empty.");
+  }
+  const payload: InsarTsRenderCfGridOverlayRequest = {
+    workspace_dir: request.workspace_dir.trim(),
+    cf_grid_rel_path: rel,
+    layer: request.layer,
+  };
+  if (request.epoch_date !== undefined && request.epoch_date.trim().length > 0) {
+    const norm = normalizeYyyyMmDd(request.epoch_date);
+    if (!norm) {
+      throw new Error("INVALID_EPOCH_DATE: epoch_date must be YYYYMMDD or YYYY-MM-DD.");
+    }
+    payload.epoch_date = norm;
+  }
+  if (isFiniteNumber(request.min_coherence)) {
+    payload.min_coherence = request.min_coherence;
+  }
+  if (typeof request.use_valid_mask === "boolean") {
+    payload.use_valid_mask = request.use_valid_mask;
+  }
+  if (isFiniteNumber(request.vabs_override)) {
+    payload.vabs_override = request.vabs_override;
+  }
+  if (isFiniteNumber(request.max_dim)) {
+    payload.max_dim = Math.max(64, Math.min(1024, Math.trunc(request.max_dim)));
+  }
+  if (typeof request.colormap_override === "string" && request.colormap_override.trim().length > 0) {
+    payload.colormap_override = request.colormap_override.trim();
   }
   return payload;
 }
@@ -862,6 +1100,30 @@ export async function insarTsAuditInvariants(
     return testAdapter.auditInvariants(payload);
   }
   return invokeInsarTs<InsarTsAuditInvariantsResponse>("insar_ts_audit_invariants", {
+    request: payload,
+  });
+}
+
+export async function insarTsListCfGrids(
+  request: InsarTsListCfGridsRequest,
+): Promise<InsarTsListCfGridsResponse> {
+  const payload = buildListCfGridsPayload(request);
+  if (testAdapter?.listCfGrids) {
+    return testAdapter.listCfGrids(payload);
+  }
+  return invokeInsarTs<InsarTsListCfGridsResponse>("insar_ts_list_cf_grids", {
+    request: payload,
+  });
+}
+
+export async function insarTsRenderCfGridOverlay(
+  request: InsarTsRenderCfGridOverlayRequest,
+): Promise<InsarTsRenderCfGridOverlayResponse> {
+  const payload = buildRenderCfGridOverlayPayload(request);
+  if (testAdapter?.renderCfGridOverlay) {
+    return testAdapter.renderCfGridOverlay(payload);
+  }
+  return invokeInsarTs<InsarTsRenderCfGridOverlayResponse>("insar_ts_render_cf_grid_overlay", {
     request: payload,
   });
 }
