@@ -482,6 +482,12 @@ export function InsarInversionTab({
   const [dinsarQuickImportOpen, setDinsarQuickImportOpen] = useState<boolean>(false);
   const [dinsarQuickPathText, setDinsarQuickPathText] = useState<string>("");
   const [dinsarQuickPathFocused, setDinsarQuickPathFocused] = useState<boolean>(false);
+  const activeDinsarPairKey = activeDinsarPair
+    ? `${activeDinsarPair.pair_id}:${activeDinsarPair.workspace_dir}`
+    : "";
+  useEffect(() => {
+    setDinsarQuickPathFocused(false);
+  }, [activeDinsarPairKey, currentStep, workflowFamily]);
   const [cfGridPanelOpen, setCfGridPanelOpen] = useState<boolean>(false);
   const [verifyingStackId, setVerifyingStackId] = useState<string | null>(null);
   const [removingStackId, setRemovingStackId] = useState<string | null>(null);
@@ -5954,6 +5960,7 @@ export function InsarInversionTab({
                               const picked = await pickDirectory(t("panels.hyp3.openLocalHyp3PairBtn"));
                               if (picked?.ok && picked.path) {
                                 setDinsarQuickPathText(picked.path);
+                                setDinsarQuickPathFocused(false);
                                 void onOpenLocalHyp3DinsarPair(picked.path);
                               }
                             }}
@@ -5973,6 +5980,7 @@ export function InsarInversionTab({
                               );
                               if (picked?.ok && picked.path) {
                                 setDinsarQuickPathText(picked.path);
+                                setDinsarQuickPathFocused(false);
                                 void onOpenLocalHyp3DinsarPair(picked.path);
                               }
                             }}
@@ -5985,7 +5993,10 @@ export function InsarInversionTab({
                           type="button"
                           data-testid="insar-step05-hyp3-pair-submit-btn"
                           disabled={openingLocalHyp3Pair || !dinsarQuickPathText.trim()}
-                          onClick={() => void onOpenLocalHyp3DinsarPair(dinsarQuickPathText.trim())}
+                          onClick={() => {
+                            setDinsarQuickPathFocused(false);
+                            void onOpenLocalHyp3DinsarPair(dinsarQuickPathText.trim());
+                          }}
                           className="eo-settings-btn-secondary h-7 px-3 text-xs disabled:opacity-45"
                         >
                           {openingLocalHyp3Pair && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -6092,6 +6103,7 @@ export function InsarInversionTab({
                               );
                               if (picked?.ok && picked.path) {
                                 setDinsarQuickPathText(picked.path);
+                                setDinsarQuickPathFocused(false);
                                 void onOpenLocalHyp3DinsarPair(picked.path);
                               }
                             }}
@@ -6111,6 +6123,7 @@ export function InsarInversionTab({
                               );
                               if (picked?.ok && picked.path) {
                                 setDinsarQuickPathText(picked.path);
+                                setDinsarQuickPathFocused(false);
                                 void onOpenLocalHyp3DinsarPair(picked.path);
                               }
                             }}
@@ -6123,7 +6136,10 @@ export function InsarInversionTab({
                           type="button"
                           data-testid="insar-step05-hyp3-pair-submit-btn"
                           disabled={openingLocalHyp3Pair || !dinsarQuickPathText.trim()}
-                          onClick={() => void onOpenLocalHyp3DinsarPair(dinsarQuickPathText.trim())}
+                          onClick={() => {
+                            setDinsarQuickPathFocused(false);
+                            void onOpenLocalHyp3DinsarPair(dinsarQuickPathText.trim());
+                          }}
                           className="eo-settings-btn-primary h-7 px-3 text-xs disabled:opacity-45"
                         >
                           {openingLocalHyp3Pair && <Loader2 className="h-3.5 w-3.5 animate-spin" />}

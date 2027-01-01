@@ -641,4 +641,92 @@ test("R4 P1-3: D-InSAR mode shows D-InSAR status bar summary and D-InSAR Assista
     assert.ok(txt.includes("解读当前 LOS 形变速率分布、时间相干性与单点沉降曲线"));
     assert.equal(txt.includes("缠绕条纹"), false);
   });
+  cleanup();
+
+  // Explicit workflowFamily="sbas" overrides stale dinsar_single_pair_analysis context stage.
+  const staleStageSbasAssistant = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarAssistantDrawer
+        open={true}
+        onClose={() => {}}
+        workflowFamily="sbas"
+        insarContext={step05Context}
+        currentParams={{
+          maxTemporalBaselineDays: 200,
+          maxPerpendicularBaselineMeters: 200,
+          coherenceThreshold: "0.45",
+          tropoMethod: "no",
+          unwrapErrorMethod: "no",
+          referenceLalo: "",
+        }}
+        bridgeOverride={inertBridge}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => {
+    const txt = staleStageSbasAssistant.container.textContent ?? "";
+    assert.ok(txt.includes("解读当前 LOS 形变速率分布、时间相干性与单点沉降曲线"));
+    assert.equal(txt.includes("缠绕条纹"), false);
+  });
+});
+
+test("R5 P1: empty-state D-InSAR path focus resets when transitioning to loaded Hero Card without blur", async () => {
+  const longPath =
+    "/data/projects/insar-archive/2025/california-ridgecrest/hyp3_downloads/S1AA_20250101T140212_20250113T140211_VVP012_INT80_G_ueF_WXYZ.zip";
+  const submitted: string[] = [];
+
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarInversionTab
+        active={true}
+        activeSubStep="05"
+        workflowFamily="dinsar"
+        activeDinsarPair={null}
+        jobs={[]}
+        selectedBatchName={null}
+        onSelectBatchName={() => {}}
+        onOpenLocalHyp3DinsarPair={(p) => {
+          submitted.push(p);
+        }}
+        inspectExternalGisOverride={async () => null}
+      />
+    </I18nProvider>,
+  );
+
+  // Open the empty-state quick loader, focus input, type long path, and submit WITHOUT firing blur.
+  await waitFor(() => assert.ok(view.queryByTestId("insar-step05-open-hyp3-pair-btn") !== null));
+  fireEvent.click(view.getByTestId("insar-step05-open-hyp3-pair-btn"));
+  const emptyInput = view.getByTestId("insar-step05-hyp3-pair-input") as HTMLInputElement;
+  fireEvent.focus(emptyInput);
+  fireEvent.change(emptyInput, { target: { value: longPath } });
+  assert.ok(view.queryByTestId("insar-step05-hyp3-pair-path-display") === null);
+
+  fireEvent.click(view.getByTestId("insar-step05-hyp3-pair-submit-btn"));
+  assert.deepEqual(submitted, [longPath]);
+
+  // Transition activeDinsarPair from null -> loaded (unmounts empty-state input without onBlur).
+  view.rerender(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarInversionTab
+        active={true}
+        activeSubStep="05"
+        workflowFamily="dinsar"
+        activeDinsarPair={SAMPLE_DINSAR_PAIR}
+        jobs={[]}
+        selectedBatchName={null}
+        onSelectBatchName={() => {}}
+        onOpenLocalHyp3DinsarPair={(p) => {
+          submitted.push(p);
+        }}
+        inspectExternalGisOverride={async () => null}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => assert.ok(view.queryByTestId("insar-step05-dinsar-summary-card") !== null));
+  const displayOverlay = view.getByTestId("insar-step05-hyp3-pair-path-display");
+  assert.ok((displayOverlay.textContent ?? "").includes("INT80_G_ueF_WXYZ.zip"));
+  const loadedInput = view.getByTestId("insar-step05-hyp3-pair-input") as HTMLInputElement;
+  assert.equal(loadedInput.className.includes("text-transparent"), true);
 });

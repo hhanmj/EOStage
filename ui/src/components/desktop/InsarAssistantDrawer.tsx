@@ -1267,9 +1267,9 @@ export function InsarAssistantDrawer({
         break;
       }
       case "05": {
-        const isDinsarMode =
-          workflowFamily === "dinsar" ||
-          insarContext?.workflow?.stage === "dinsar_single_pair_analysis";
+        const isDinsarMode = workflowFamily
+          ? workflowFamily === "dinsar"
+          : insarContext?.workflow?.stage === "dinsar_single_pair_analysis";
         const p = t(
           isDinsarMode
             ? "panels.hyp3.insarAssistantPrompt05ADinsar"
