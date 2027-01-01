@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import traceback
 from pathlib import Path
@@ -22,6 +23,46 @@ from typing import Any, Callable
 FIXED_DBF_VECTOR_COLS = 7
 MAX_DBF_COLUMNS = 255
 MAX_DBF_EPOCH_COLS = MAX_DBF_COLUMNS - FIXED_DBF_VECTOR_COLS  # 248
+MAX_RUN_STATUS_BYTES = 2 * 1024 * 1024
+
+
+def read_bounded_run_status_json(
+    run_status_path: Path, max_bytes: int = MAX_RUN_STATUS_BYTES
+) -> dict[str, Any] | None:
+    """Read a regular, non-symlink run_status.json strictly capped at max_bytes."""
+    try:
+        rs_stat = os.lstat(run_status_path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(rs_stat.st_mode) or rs_stat.st_size > max_bytes:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(run_status_path, flags)
+    except OSError:
+        return None
+    try:
+        fd_stat = os.fstat(fd)
+        if not stat.S_ISREG(fd_stat.st_mode) or fd_stat.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "rb") as fp:
+            fd = -1
+            raw = fp.read(max_bytes + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > max_bytes:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 MIN_NUMPY2_COMPATIBLE_MINTPY_VERSION = (1, 6, 1, 1)
 LOOPBACK_NO_PROXY_HOSTS = ("127.0.0.1", "localhost", "::1")
 _PEP440_PRERELEASE_MARKERS = frozenset(
@@ -8430,12 +8471,9 @@ def mode_query_result(cfg: dict[str, Any]) -> dict[str, Any]:
         pass
     base_sha = None
     run_status_path = mintpy_dir / "eostage_meta" / "run_status.json"
-    if run_status_path.is_file():
-        try:
-            rs = json.loads(run_status_path.read_text(encoding="utf-8"))
-            base_sha = rs.get("timeseries_base_sha256")
-        except Exception:
-            base_sha = None
+    rs = read_bounded_run_status_json(run_status_path)
+    if rs is not None:
+        base_sha = rs.get("timeseries_base_sha256")
 
     provenance = {
         "engine": "MintPy",

@@ -2860,6 +2860,8 @@ export function InsarInversionTab({
           pipelineStatus,
           deramp: corrDeramp,
           troposphere: pipelineStatus ? executedTropo : tropoMethod,
+          correctionsTroposphere: correctionsReport?.troposphere,
+          executedTroposphere: pipelineStatus ? executedTropo : undefined,
           topographicResidual: corrTopoRes,
         });
         if (overlay) {
@@ -2962,6 +2964,7 @@ export function InsarInversionTab({
           pipelineStatus: freshStatus,
           deramp: corrDeramp,
           troposphere: freshStatus ? freshExecutedTropo : tropoMethod,
+          executedTroposphere: freshStatus ? freshExecutedTropo : undefined,
           topographicResidual: corrTopoRes,
         });
         if (overlay && mountedRef.current && hydrateGenRef.current === gen) {
@@ -5749,6 +5752,8 @@ export function InsarInversionTab({
                         pipelineStatus,
                         deramp: corrDeramp,
                         troposphere: pipelineStatus ? executedTropo : tropoMethod,
+                        correctionsTroposphere: correctionsReport?.troposphere,
+                        executedTroposphere: pipelineStatus ? executedTropo : undefined,
                         topographicResidual: corrTopoRes,
                         deformationTifPath:
                           lastExportInfo?.format === "geotiff"

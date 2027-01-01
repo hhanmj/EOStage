@@ -742,6 +742,13 @@ export function InsarMintpyResultPanel({
       sourceKind,
       deramp,
       troposphere: troposphereUnknown ? null : troposphere,
+      executedTroposphere: troposphereUnknown
+        ? null
+        : resolveExecutedTroposphere(
+            overview.provenance?.troposphere,
+            undefined,
+            troposphere,
+          ),
       topographicResidual,
       deformationTifPath,
       coherenceTifPath,

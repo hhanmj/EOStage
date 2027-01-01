@@ -268,4 +268,66 @@ test("resolveExecutedTroposphere and buildInsarMapOverlayFromResult agree when c
   assert.equal(unknownStep05, null);
   assert.ok(unknownOverlay !== null);
   assert.equal(unknownOverlay.provenance.troposphere, null);
+
+  // Authoritative correctionsReport.troposphere ("height_correlation") overrides
+  // custom_cfg_tropo ("no") when mode_quality and overview provenance are absent.
+  const cfgOnlyStatus = {
+    run_id: "r3",
+    workspace_dir: "/tmp/ws_tropo_corr_report",
+    mintpy_dir: "/tmp/ws_tropo_corr_report/mintpy",
+    state: "completed",
+    current_step: null,
+    stages: [],
+    cfg_path: "",
+    updated_at: "2026-01-01T00:00:00Z",
+    logs_tail: [],
+    custom_cfg_tropo: "no",
+  } as unknown as Parameters<typeof resolveExecutedTroposphere>[1];
+
+  const corrStep05 = resolveExecutedTroposphere(
+    undefined,
+    cfgOnlyStatus,
+    undefined,
+    "height_correlation",
+  );
+  const corrOverlayViaExecuted = buildInsarMapOverlayFromResult({
+    overview: {
+      map_overlay_png_data_url: "data:image/png;base64,AAAA",
+      map_overlay_bounds_latlon: [31.5, 117.0, 32.0, 117.5],
+      provenance: {},
+    },
+    workspaceDir: "/tmp/ws_tropo_corr_report",
+    pipelineStatus: cfgOnlyStatus,
+    troposphere: corrStep05,
+    executedTroposphere: corrStep05,
+  });
+  const corrOverlayViaField = buildInsarMapOverlayFromResult({
+    overview: {
+      map_overlay_png_data_url: "data:image/png;base64,AAAA",
+      map_overlay_bounds_latlon: [31.5, 117.0, 32.0, 117.5],
+      provenance: {},
+    },
+    workspaceDir: "/tmp/ws_tropo_corr_report",
+    pipelineStatus: cfgOnlyStatus,
+    correctionsTroposphere: "height_correlation",
+  });
+  assert.equal(corrStep05, "height_correlation");
+  assert.ok(corrOverlayViaExecuted !== null);
+  assert.equal(corrOverlayViaExecuted.provenance.troposphere, "height_correlation");
+  assert.ok(corrOverlayViaField !== null);
+  assert.equal(corrOverlayViaField.provenance.troposphere, "height_correlation");
+
+  // Explicit executedTroposphere: null MUST stay null even if custom_cfg_tropo is set.
+  const explicitUnknownOverlay = buildInsarMapOverlayFromResult({
+    overview: {
+      map_overlay_png_data_url: "data:image/png;base64,AAAA",
+      map_overlay_bounds_latlon: [31.5, 117.0, 32.0, 117.5],
+      provenance: {},
+    },
+    workspaceDir: "/tmp/ws_tropo_explicit_unknown",
+    pipelineStatus: cfgOnlyStatus,
+    executedTroposphere: null,
+  });
+  assert.ok(explicitUnknownOverlay !== null);
+  assert.equal(explicitUnknownOverlay.provenance.troposphere, null);
 });

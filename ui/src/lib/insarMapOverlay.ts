@@ -278,6 +278,10 @@ export interface BuildInsarMapOverlayParams {
   pipelineStatus?: InsarPipelineRunStatus | null;
   deramp?: string | null;
   troposphere?: string | null;
+  /** Applied corrections report troposphere (takes precedence over `custom_cfg_tropo`). */
+  correctionsTroposphere?: string | null;
+  /** Authoritative resolved executed troposphere (strictly top priority; `null` = explicit unknown). */
+  executedTroposphere?: string | null;
   topographicResidual?: boolean | null;
   deformationTifPath?: string | null;
   coherenceTifPath?: string | null;
@@ -407,11 +411,15 @@ export function buildInsarMapOverlayFromResult(
       gdalVersion: prov?.gdal_version ?? null,
       algorithm: prov?.algorithm || "SBAS",
       deramp: prov?.deramp ?? params.deramp ?? null,
-      troposphere: resolveExecutedTroposphere(
-        prov?.troposphere,
-        params.pipelineStatus,
-        params.troposphere,
-      ),
+      troposphere:
+        params.executedTroposphere !== undefined
+          ? normalizeExecutedTroposphere(params.executedTroposphere)
+          : resolveExecutedTroposphere(
+              prov?.troposphere,
+              params.pipelineStatus,
+              params.troposphere,
+              params.correctionsTroposphere,
+            ),
       topographicResidual:
         prov?.topographic_residual ??
         (params.topographicResidual != null ? String(params.topographicResidual) : null),

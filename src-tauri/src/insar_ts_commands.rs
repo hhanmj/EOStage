@@ -568,6 +568,7 @@ pub(crate) fn resolve_authoritative_mintpy_target(
 /// Shared confined MintPy directory resolver delegating to
 /// [`resolve_authoritative_mintpy_target`]. Returns `None` on symlinked/invalid
 /// nested `<ws>/mintpy` so callers never fall back to flat `<ws>`.
+#[cfg(test)]
 pub(crate) fn resolve_confined_mintpy_dir(ws_root_canon: &Path) -> Option<PathBuf> {
     resolve_authoritative_mintpy_target(ws_root_canon)
         .ok()
@@ -646,65 +647,117 @@ fn resolve_moved_workspace_mintpy_rel_dir(
     ws_root: &Path,
     requested: Option<&str>,
     cf_grid_rel_path: Option<&str>,
-) -> Option<String> {
+) -> Result<Option<String>, TsEngineError> {
     if cf_grid_rel_path.is_some() {
-        return None;
+        return Ok(None);
     }
-    let raw = requested.map(str::trim).filter(|s| !s.is_empty())?;
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
     if raw.contains('\0') {
-        return None;
+        return Ok(None);
     }
     let raw_path = Path::new(raw);
     if raw_path
         .components()
         .any(|c| matches!(c, Component::ParentDir))
     {
-        return None;
+        return Ok(None);
     }
-    let ws_root_canon = canonicalize_authorized_entry(ws_root)?;
+    let Some(ws_root_canon) = canonicalize_authorized_entry(ws_root) else {
+        return Ok(None);
+    };
 
     if raw_path.is_absolute() {
         let normalized_raw = raw.replace('\\', "/").trim_end_matches('/').to_owned();
+        let target_canon = match std::fs::symlink_metadata(raw_path) {
+            Ok(meta) if meta.file_type().is_symlink() => None,
+            Ok(_) => std::fs::canonicalize(raw_path)
+                .ok()
+                .map(|c| crate::acp_host::strip_windows_verbatim_prefix(&c)),
+            Err(_) => None,
+        };
+        let target_missing_or_outside = target_canon
+            .as_ref()
+            .is_none_or(|c| !c.starts_with(&ws_root_canon));
+        // If caller explicitly passed the flat workspace root while `<ws>/mintpy` is
+        // authoritative, rebind to `"mintpy"` (and fail closed if `<ws>/mintpy` is a symlink).
+        if !target_missing_or_outside && target_canon.as_deref() == Some(ws_root_canon.as_path()) {
+            if let Some(resolved) = resolve_authoritative_mintpy_target(&ws_root_canon)? {
+                if resolved != ws_root_canon {
+                    return Ok(Some("mintpy".to_owned()));
+                }
+            }
+            return Ok(None);
+        }
         let is_stale_from_status = read_persisted_run_status_mintpy_dirs(&ws_root_canon)
             .into_iter()
             .any(|recorded| recorded.replace('\\', "/").trim_end_matches('/') == normalized_raw);
-        if !is_stale_from_status {
-            return None;
+        if !is_stale_from_status || !target_missing_or_outside {
+            return Ok(None);
         }
-        let target_missing_or_outside = match std::fs::symlink_metadata(raw_path) {
-            Err(_) => true,
-            Ok(meta) if meta.file_type().is_symlink() => true,
-            Ok(_) => std::fs::canonicalize(raw_path)
-                .ok()
-                .map(|c| crate::acp_host::strip_windows_verbatim_prefix(&c))
-                .is_none_or(|c| !c.starts_with(&ws_root_canon)),
-        };
-        if !target_missing_or_outside {
-            return None;
-        }
-        if let Some(resolved) = resolve_confined_mintpy_dir(&ws_root_canon) {
-            return Some(if resolved == ws_root_canon {
+        if let Some(resolved) = resolve_authoritative_mintpy_target(&ws_root_canon)? {
+            return Ok(Some(if resolved == ws_root_canon {
                 ".".to_owned()
             } else {
                 "mintpy".to_owned()
-            });
+            }));
         }
-        return None;
+        return Ok(None);
     }
 
-    // Relative path: refuse recovery if any existing entry or symlink is present.
+    // Relative path: reject symlink ancestors explicitly.
     let normalized_rel = raw.replace('\\', "/").trim_end_matches('/').to_owned();
     let joined = ws_root_canon.join(&normalized_rel);
     if reject_symlink_ancestors(&joined).is_err() {
-        return None;
+        return Ok(None);
     }
+
+    // Stale flat root `"."` when nested `<ws>/mintpy` is authoritative (or symlinked -> fail closed).
+    if normalized_rel == "." {
+        if let Some(resolved) = resolve_authoritative_mintpy_target(&ws_root_canon)? {
+            if resolved != ws_root_canon {
+                return Ok(Some("mintpy".to_owned()));
+            }
+        }
+        return Ok(None);
+    }
+
+    // Existing relative nested run dir `<sub_rel>` (not `mintpy` / `*/mintpy`):
+    // if `<sub_rel>/mintpy` is authoritative, rebind to `<sub_rel>/mintpy` (symlink fails closed).
+    if normalized_rel != "mintpy" && !normalized_rel.ends_with("/mintpy") {
+        if let Ok(meta) = std::fs::symlink_metadata(&joined) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                let sub_canon = crate::acp_host::strip_windows_verbatim_prefix(
+                    &std::fs::canonicalize(&joined).map_err(|e| {
+                        TsEngineError::new(
+                            "INV-BOUNDS-007",
+                            format!("failed to canonicalize MintPy run directory: {e}"),
+                        )
+                    })?,
+                );
+                if sub_canon.starts_with(&ws_root_canon) {
+                    if let Some(resolved) = resolve_authoritative_mintpy_target(&sub_canon)? {
+                        if resolved != sub_canon {
+                            return Ok(Some(format!("{normalized_rel}/mintpy")));
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+    }
+
+    // Relative path: refuse recovery if any existing entry or symlink is present.
     if std::fs::symlink_metadata(&joined).is_ok() {
-        return None;
+        return Ok(None);
     }
 
     // Root-level flat workspace (`"mintpy"` missing, outputs directly at `ws_root_canon`).
     if normalized_rel == "mintpy" {
-        return has_confined_mintpy_output(&ws_root_canon, &ws_root_canon).then(|| ".".to_owned());
+        return Ok(
+            has_confined_mintpy_output(&ws_root_canon, &ws_root_canon).then(|| ".".to_owned())
+        );
     }
 
     // Nested run flat workspace (`"<sub_rel>/mintpy"` missing -> check ONLY `"<sub_rel>"`,
@@ -718,26 +771,29 @@ fn resolve_moved_workspace_mintpy_rel_dir(
                 )
             })
         {
-            return None;
+            return Ok(None);
         }
         let sub_dir = ws_root_canon.join(sub_rel);
         if has_confined_mintpy_output(&sub_dir, &ws_root_canon) {
-            return Some(sub_rel.to_owned());
+            return Ok(Some(sub_rel.to_owned()));
         }
     }
-    None
+    Ok(None)
 }
 
 fn maybe_recover_moved_mintpy_rel_dir(
     ws_root: &Path,
     mintpy_rel_dir: &mut Option<String>,
     cf_grid_rel_path: Option<&str>,
-) {
-    if let Some(recovered) =
-        resolve_moved_workspace_mintpy_rel_dir(ws_root, mintpy_rel_dir.as_deref(), cf_grid_rel_path)
-    {
+) -> Result<(), TsEngineError> {
+    if let Some(recovered) = resolve_moved_workspace_mintpy_rel_dir(
+        ws_root,
+        mintpy_rel_dir.as_deref(),
+        cf_grid_rel_path,
+    )? {
         *mintpy_rel_dir = Some(recovered);
     }
+    Ok(())
 }
 
 async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
@@ -761,7 +817,8 @@ pub async fn insar_ts_query_point(
             &ws_root,
             &mut query.mintpy_rel_dir,
             query.cf_grid_rel_path.as_deref(),
-        );
+        )
+        .map_err(map_ts_error)?;
         let data_dir =
             crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
         default_engine_with_trusted_env(data_dir, request.conda_env_path)
@@ -786,7 +843,8 @@ pub async fn insar_ts_query_profile(
             &ws_root,
             &mut query.mintpy_rel_dir,
             query.cf_grid_rel_path.as_deref(),
-        );
+        )
+        .map_err(map_ts_error)?;
         let data_dir =
             crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
         default_engine_with_trusted_env(data_dir, request.conda_env_path)
@@ -811,7 +869,8 @@ pub async fn insar_ts_workspace_summary(
             &ws_root,
             &mut query.mintpy_rel_dir,
             query.cf_grid_rel_path.as_deref(),
-        );
+        )
+        .map_err(map_ts_error)?;
         let data_dir =
             crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
         default_engine_with_trusted_env(data_dir, request.conda_env_path)
@@ -836,7 +895,8 @@ pub async fn insar_ts_audit_invariants(
             &ws_root,
             &mut query.mintpy_rel_dir,
             query.cf_grid_rel_path.as_deref(),
-        );
+        )
+        .map_err(map_ts_error)?;
         let data_dir =
             crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
         default_engine_with_trusted_env(data_dir, request.conda_env_path)
@@ -1350,7 +1410,7 @@ mod tests {
                 Some(old_abs_mintpy.to_str().expect("utf8")),
                 None,
             ),
-            Some("mintpy".to_owned())
+            Ok(Some("mintpy".to_owned()))
         );
 
         // Arbitrary outside path NOT matching run_status.json is NEVER recovered.
@@ -1360,17 +1420,17 @@ mod tests {
                 Some(arbitrary_outside.to_str().expect("utf8")),
                 None,
             ),
-            None
+            Ok(None)
         );
 
         // Traversal and XOR cf_grid_rel_path are NEVER recovered.
         assert_eq!(
             resolve_moved_workspace_mintpy_rel_dir(&copied_ws, Some("../escape"), None),
-            None
+            Ok(None)
         );
         assert_eq!(
             resolve_moved_workspace_mintpy_rel_dir(&copied_ws, Some("sub/../mintpy"), None,),
-            None
+            Ok(None)
         );
         assert_eq!(
             resolve_moved_workspace_mintpy_rel_dir(
@@ -1378,7 +1438,7 @@ mod tests {
                 Some(old_abs_mintpy.to_str().expect("utf8")),
                 Some("cube.nc"),
             ),
-            None
+            Ok(None)
         );
 
         // Flat workspace fallback ("mintpy" missing, velocity.h5 directly at ws root -> ".").
@@ -1387,7 +1447,7 @@ mod tests {
         fs::write(flat_ws.join("timeseries.h5"), b"stub").expect("write ts");
         assert_eq!(
             resolve_moved_workspace_mintpy_rel_dir(&flat_ws, Some("mintpy"), None),
-            Some(".".to_owned())
+            Ok(Some(".".to_owned()))
         );
 
         // Empty workspace without any MintPy HDF5 outputs does NOT recover.
@@ -1395,7 +1455,7 @@ mod tests {
         fs::create_dir_all(&empty_ws).expect("create empty ws");
         assert_eq!(
             resolve_moved_workspace_mintpy_rel_dir(&empty_ws, Some("mintpy"), None),
-            None
+            Ok(None)
         );
 
         // Symlinked mintpy directory and symlinked HDF5 marker are rejected fail-closed.
@@ -1409,7 +1469,11 @@ mod tests {
             std::os::unix::fs::symlink(&ext_mintpy, sym_ws.join("mintpy")).expect("symlink dir");
             assert_eq!(
                 resolve_moved_workspace_mintpy_rel_dir(&sym_ws, Some("mintpy"), None),
-                None
+                Ok(None)
+            );
+            assert!(
+                resolve_moved_workspace_mintpy_rel_dir(&sym_ws, Some("."), None).is_err(),
+                "requesting flat '.' when nested mintpy is a symlink must fail closed"
             );
 
             let sym_file_ws = root.join("sym_file_ws");
@@ -1443,7 +1507,7 @@ mod tests {
                     Some(old_abs_mintpy.to_str().expect("utf8")),
                     None,
                 ),
-                None
+                Ok(None)
             );
         }
 
@@ -1470,7 +1534,7 @@ mod tests {
                 Some("04_Inversion_Runs/run_flat/mintpy"),
                 None,
             ),
-            Some("04_Inversion_Runs/run_flat".to_owned())
+            Ok(Some("04_Inversion_Runs/run_flat".to_owned()))
         );
 
         // Nested run missing outputs MUST NOT climb up to parent project's mintpy.
@@ -1480,7 +1544,35 @@ mod tests {
                 Some("04_Inversion_Runs/run_empty/mintpy"),
                 None,
             ),
-            None
+            Ok(None)
+        );
+
+        // Dual-layout workspace (both nested `<ws>/mintpy` and flat `<ws>`) MUST rebind
+        // stale flat `"."`, stale flat absolute path, and stale flat `"<sub_rel>"` to nested!
+        let dual_ws = root.join("dual_rebind_ws");
+        fs::create_dir_all(dual_ws.join("mintpy")).expect("create dual nested");
+        fs::write(dual_ws.join("velocity.h5"), b"flat").expect("flat vel");
+        fs::write(dual_ws.join("mintpy").join("velocity.h5"), b"nested").expect("nested vel");
+        assert_eq!(
+            resolve_moved_workspace_mintpy_rel_dir(&dual_ws, Some("."), None),
+            Ok(Some("mintpy".to_owned()))
+        );
+        assert_eq!(
+            resolve_moved_workspace_mintpy_rel_dir(
+                &dual_ws,
+                Some(dual_ws.to_str().expect("utf8")),
+                None,
+            ),
+            Ok(Some("mintpy".to_owned()))
+        );
+        let run_dual = proj.join("04_Inversion_Runs").join("run_dual");
+        fs::create_dir_all(run_dual.join("mintpy")).expect("create run_dual nested");
+        fs::write(run_dual.join("velocity.h5"), b"flat").expect("run_dual flat vel");
+        fs::write(run_dual.join("mintpy").join("velocity.h5"), b"nested")
+            .expect("run_dual nested vel");
+        assert_eq!(
+            resolve_moved_workspace_mintpy_rel_dir(&proj, Some("04_Inversion_Runs/run_dual"), None),
+            Ok(Some("04_Inversion_Runs/run_dual/mintpy".to_owned()))
         );
 
         // Oversized run_status.json (> 2 MiB) is rejected by bounded reader.
@@ -1502,7 +1594,7 @@ mod tests {
                 Some(old_dir.to_str().expect("utf8")),
                 None,
             ),
-            None
+            Ok(None)
         );
 
         let _ = fs::remove_dir_all(&root);

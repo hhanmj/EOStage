@@ -4863,6 +4863,7 @@ fn sync_runtime_mode_quality(
     let Some(mut status) = read_persisted_run_status(mintpy_dir) else {
         return Ok(());
     };
+    status.mintpy_dir = mintpy_dir.to_string_lossy().to_string();
     validate_status_quality_consistency(mintpy_dir, &mut status)?;
     persist_run_status(mintpy_dir, &status);
     runtime.record_status(&workspace_dir.to_string_lossy(), &status);
@@ -6343,12 +6344,14 @@ pub fn get_run_status(
         ws_canon.clone()
     };
 
+    let mintpy_dir_str = mintpy_dir.to_string_lossy().to_string();
     let persisted_res = read_persisted_run_status_checked(&mintpy_dir);
     let persisted = match persisted_res {
         Ok(opt) => opt,
         Err(err) if err.code != "INSAR_SERDE_ERROR" => return Err(err),
         Err(err) => {
             if let Some(mut cached) = runtime.cached_status(&key) {
+                cached.mintpy_dir = mintpy_dir_str.clone();
                 validate_status_quality_consistency(&mintpy_dir, &mut cached)?;
                 runtime.record_status(&key, &cached);
                 return Ok(cached);
@@ -6362,12 +6365,14 @@ pub fn get_run_status(
                 && (cached.mode_quality.is_none() || latest.updated_at > cached.updated_at)
             {
                 let mut latest = latest;
+                latest.mintpy_dir = mintpy_dir_str.clone();
                 validate_status_quality_consistency(&mintpy_dir, &mut latest)?;
                 runtime.record_status(&key, &latest);
                 return Ok(latest);
             }
         }
         let mut cached = cached;
+        cached.mintpy_dir = mintpy_dir_str;
         validate_status_quality_consistency(&mintpy_dir, &mut cached)?;
         runtime.record_status(&key, &cached);
         return Ok(cached);
@@ -6421,6 +6426,7 @@ pub fn get_run_status(
             "该工作区尚无 MintPy 运行状态记录。",
         ));
     };
+    status.mintpy_dir = mintpy_dir_str;
     validate_status_quality_consistency(&mintpy_dir, &mut status)?;
     runtime.record_status(&key, &status);
     Ok(status)
@@ -6724,6 +6730,12 @@ pub fn query_result(
     )?;
     canonicalize_result_mode_quality(&mintpy_dir, &mut val, true)?;
     sync_runtime_mode_quality(runtime, &ws, &mintpy_dir)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "mintpy_dir".to_owned(),
+            serde_json::json!(mintpy_dir.to_string_lossy().to_string()),
+        );
+    }
     let derived_dir_canon = fs::canonicalize(&derived_dir).ok();
     for (path_key, url_key) in [
         ("preview_png_path", "preview_png_data_url"),
@@ -12442,9 +12454,9 @@ with tempfile.TemporaryDirectory() as tmp:
         };
         fs::write(
             dual_nested.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME),
-            make_status("run_nested_auth", &dual_nested),
+            make_status("run_nested_auth", &dual_ws),
         )
-        .expect("write nested status");
+        .expect("write nested status with stale flat mintpy_dir");
         fs::write(
             dual_ws.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME),
             make_status("run_flat_stale", &dual_ws),
@@ -12462,6 +12474,19 @@ with tempfile.TemporaryDirectory() as tmp:
         let status = get_run_status(&runtime, &dual_ws.to_string_lossy())
             .expect("dual layout status must resolve nested");
         assert_eq!(status.run_id, "run_nested_auth");
+        // Returned status mintpy_dir MUST be rebound to the authoritative nested directory.
+        assert_eq!(
+            PathBuf::from(&status.mintpy_dir),
+            dual_nested_canon,
+            "persisted stale flat mintpy_dir must be rebound to authoritative nested dir"
+        );
+        // Even if cached status carries a stale flat mintpy_dir, get_run_status MUST rebind it.
+        let mut stale_cached = status.clone();
+        stale_cached.mintpy_dir = dual_ws.to_string_lossy().to_string();
+        runtime.record_status(&dual_ws.to_string_lossy(), &stale_cached);
+        let rebound_cached = get_run_status(&runtime, &dual_ws.to_string_lossy())
+            .expect("cached status must rebind");
+        assert_eq!(PathBuf::from(&rebound_cached.mintpy_dir), dual_nested_canon);
         assert_eq!(
             resolve_authoritative_mintpy_dir_checked(&dual_ws_canon).expect("overview/pixel dir"),
             dual_nested_canon
