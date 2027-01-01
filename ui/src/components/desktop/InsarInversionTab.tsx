@@ -4996,10 +4996,10 @@ export function InsarInversionTab({
 
               <div
                 data-testid="insar-step04-paired-tropo-unwrap"
-                className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start"
+                className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end"
               >
                 <div className="space-y-1 min-w-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-h-[26px] flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <label className="text-[12px] font-medium text-sp-text-secondary">
                         {t("panels.hyp3.inversionTropoMethodLabel")}
@@ -5027,7 +5027,7 @@ export function InsarInversionTab({
                 </div>
 
                 <div className="space-y-1 min-w-0">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-h-[26px] items-center justify-between gap-2">
                     <label className="text-[12px] font-medium text-sp-text-secondary">
                       {t("panels.hyp3.inversionUnwrapMethodLabel")}
                     </label>
@@ -5960,7 +5960,7 @@ export function InsarInversionTab({
                           data-testid="insar-step05-hyp3-pair-submit-btn"
                           disabled={openingLocalHyp3Pair || !dinsarQuickPathText.trim()}
                           onClick={() => void onOpenLocalHyp3DinsarPair(dinsarQuickPathText.trim())}
-                          className="eo-settings-btn-primary h-7 px-3 text-xs disabled:opacity-45"
+                          className="eo-settings-btn-secondary h-7 px-3 text-xs disabled:opacity-45"
                         >
                           {openingLocalHyp3Pair && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                           <span>{t("panels.hyp3.openLocalHyp3PairSubmit")}</span>
@@ -6089,7 +6089,13 @@ export function InsarInversionTab({
 
           {/* CF-1.8 Data Cube launcher reachable in BOTH empty AND populated Module 05 */}
           {cfGridInspection && (
-            <div className="mx-auto mt-4 flex w-full max-w-[1440px] flex-col items-start gap-2">
+            <div
+              data-testid="insar-step05-cf-grid-container"
+              className={cn(
+                "mx-auto mt-4 flex w-full flex-col items-start gap-2",
+                showDinsarResult ? "max-w-[1280px]" : "max-w-[1440px]",
+              )}
+            >
               {!cfGridPanelOpen && (
                 <button
                   type="button"

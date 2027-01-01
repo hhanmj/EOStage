@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
+import { Checkbox } from "@/components/ui/checkbox";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { InsarPresetDiffPreview } from "./InsarPresetDiffPreview";
 import {
@@ -639,7 +640,7 @@ export function InsarStudyAreaPresetSelector({
                 {t("insarPresets.validity.sectionTitle")}
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {dedupedBoundaries.map(({ primary: vb, extras }) => {
+                {dedupedBoundaries.map(({ primary: vb, extras }, idx) => {
                   const limitKeys = BOUNDARY_LIMIT_KEYS[vb.code];
                   const limitText = limitKeys
                     ? t(activeBand === "l_band" ? limitKeys.l : limitKeys.c)
@@ -652,11 +653,17 @@ export function InsarStudyAreaPresetSelector({
                     const key = BOUNDARY_KEYS[entry.code];
                     return key ? t(key) : entry.rationale;
                   });
+                  const spanFullOddTail =
+                    idx === dedupedBoundaries.length - 1 &&
+                    dedupedBoundaries.length % 2 === 1;
                   return (
                     <div
                       key={vb.code}
                       data-testid={`insar-preset-validity-${vb.code}`}
-                      className="rounded-sp-sm border border-sp-line bg-sp-surface/70 px-2 py-1 text-xs leading-snug"
+                      className={cn(
+                        "rounded-sp-sm border border-sp-line bg-sp-surface/70 px-2 py-1 text-xs leading-snug",
+                        spanFullOddTail && "sm:col-span-2",
+                      )}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-1">
                         <span className="text-xs font-semibold text-sp-text">
@@ -794,24 +801,20 @@ export function InsarStudyAreaPresetSelector({
         </div>
 
         <div className="rounded-sp-sm border border-sp-line bg-sp-card/60 px-2.5 py-2 space-y-1.5 min-w-0">
-          <label className="flex items-center gap-2 cursor-pointer select-none text-xs text-sp-text">
-            <input
-              type="checkbox"
+          <label className="group flex items-center gap-2 cursor-pointer select-none text-xs text-sp-text">
+            <Checkbox
               data-testid="insar-solid-earth-tides-toggle"
               checked={solidEarthTides}
               onChange={(e) => onChangeSolidEarthTides(e.target.checked)}
-              className="h-3.5 w-3.5 accent-sp-accent-fill"
             />
             <span>{t("insarPresets.solidEarthTidesLabel")}</span>
           </label>
 
-          <label className="flex items-center gap-2 cursor-pointer select-none text-xs text-sp-text">
-            <input
-              type="checkbox"
+          <label className="group flex items-center gap-2 cursor-pointer select-none text-xs text-sp-text">
+            <Checkbox
               data-testid="insar-topo-residual-toggle"
               checked={topographicResidual}
               onChange={(e) => onChangeTopographicResidual(e.target.checked)}
-              className="h-3.5 w-3.5 accent-sp-accent-fill"
             />
             <span>{t("insarPresets.topoResidualLabel")}</span>
           </label>

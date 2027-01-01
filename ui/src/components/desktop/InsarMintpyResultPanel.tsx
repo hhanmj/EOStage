@@ -51,6 +51,7 @@ import {
 import { InsarVelocityColorbar } from "./InsarVelocityColorbar";
 import { ColormapPickerPopover } from "./ColormapPickerPopover";
 import { StretchRangeControl } from "./StretchRangeControl";
+import { Checkbox } from "@/components/ui/checkbox";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarMapPreview } from "./InsarMapPreview";
@@ -1940,9 +1941,9 @@ export function InsarMintpyResultPanel({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <label className="inline-flex items-center gap-2 text-[13px] text-sp-text-secondary cursor-pointer">
-            <input
-              type="checkbox"
+          <label className="group inline-flex items-center gap-2 text-[13px] text-sp-text-secondary cursor-pointer select-none">
+            <Checkbox
+              data-testid="insar-result-topo-residual-toggle"
               checked={topographicResidual}
               onChange={(e) => onChangeTopographicResidual(e.target.checked)}
             />

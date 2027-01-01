@@ -2,7 +2,7 @@ import "@/test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { I18nProvider } from "@/i18n";
 import { INSAR_STUDY_AREA_PRESETS_FALLBACK } from "@/lib/insarEmpiricalPresets";
 import {
@@ -138,7 +138,9 @@ function hasClasses(el: Element, tokens: readonly string[]): boolean {
   return tokens.every((tok) => cls.includes(tok));
 }
 
-test("Step 04 preset selector uses 3-col presets, 2-col validity boundaries, and paired deramp/toggles", () => {
+test("Step 04 preset selector uses 3-col presets, 2-col validity boundaries with odd-tail span, and custom accessible checkboxes", () => {
+  const tidesChanges: boolean[] = [];
+  const topoChanges: boolean[] = [];
   const view = render(
     <I18nProvider initialLocale="zh-CN">
       <InsarStudyAreaPresetSelector
@@ -146,11 +148,11 @@ test("Step 04 preset selector uses 3-col presets, 2-col validity boundaries, and
         selectedPresetId="urban_subsidence"
         onSelectPreset={() => {}}
         solidEarthTides={false}
-        onChangeSolidEarthTides={() => {}}
+        onChangeSolidEarthTides={(v) => tidesChanges.push(v)}
         deramp="linear"
         onChangeDeramp={() => {}}
         topographicResidual={true}
-        onChangeTopographicResidual={() => {}}
+        onChangeTopographicResidual={(v) => topoChanges.push(v)}
         stepFuncDate=""
         onChangeStepFuncDate={() => {}}
         tropoMethod="pyaps"
@@ -175,10 +177,13 @@ test("Step 04 preset selector uses 3-col presets, 2-col validity boundaries, and
     hasClasses(boundaryGrid, ["grid", "grid-cols-1", "sm:grid-cols-2", "gap-2"]),
     `expected 2-col validity boundary grid, got: ${boundaryGrid.className}`,
   );
+  // urban_subsidence has 3 validity boundaries; the trailing odd card spans full 2 columns.
+  assert.equal(boundaryGrid.children.length, 3);
+  assert.ok(hasClasses(boundaryGrid.children[2], ["sm:col-span-2"]));
 
   const derampSelect = view.getByTestId("insar-deramp-select");
-  const solidTidesToggle = view.getByTestId("insar-solid-earth-tides-toggle");
-  const topoResToggle = view.getByTestId("insar-topo-residual-toggle");
+  const solidTidesToggle = view.getByTestId("insar-solid-earth-tides-toggle") as HTMLInputElement;
+  const topoResToggle = view.getByTestId("insar-topo-residual-toggle") as HTMLInputElement;
   const derampGrid = derampSelect.closest(".grid");
   assert.ok(derampGrid !== null);
   assert.ok(
@@ -187,6 +192,16 @@ test("Step 04 preset selector uses 3-col presets, 2-col validity boundaries, and
   );
   assert.ok(derampGrid.contains(solidTidesToggle));
   assert.ok(derampGrid.contains(topoResToggle));
+
+  // Verify explicit theme-token rounded-square checkbox visual and working toggle callbacks.
+  assert.ok(solidTidesToggle.parentElement?.querySelector('[data-checkbox-shape="rounded-square"]') !== null);
+  assert.ok(topoResToggle.parentElement?.querySelector('[data-checkbox-shape="rounded-square"]') !== null);
+  assert.equal(solidTidesToggle.checked, false);
+  assert.equal(topoResToggle.checked, true);
+  fireEvent.click(solidTidesToggle);
+  fireEvent.click(topoResToggle);
+  assert.deepEqual(tidesChanges, [true]);
+  assert.deepEqual(topoChanges, [false]);
 });
 
 test("InsarModeQualityCard uses 2x2/4-col gap-3 grid without forced nowrap overflow", () => {
@@ -211,6 +226,7 @@ test("InsarModeQualityCard uses 2x2/4-col gap-3 grid without forced nowrap overf
 test("Step 05 InsarMintpyResultPanel places 4-col KPI grid and consolidated inline display bar at full width", () => {
   for (const hideInline of [false, true]) {
     cleanup();
+    const topoChanges: boolean[] = [];
     const view = render(
       <I18nProvider initialLocale="zh-CN">
         <InsarMintpyResultPanel
@@ -233,7 +249,7 @@ test("Step 05 InsarMintpyResultPanel places 4-col KPI grid and consolidated inli
           hideInlinePixelTimeSeries={hideInline}
           onChangeDeramp={() => {}}
           onChangeTroposphere={() => {}}
-          onChangeTopographicResidual={() => {}}
+          onChangeTopographicResidual={(v) => topoChanges.push(v)}
           onChangeTempCohThreshold={() => {}}
           onChangeReferenceLalo={() => {}}
           onChangeReferenceDate={() => {}}
@@ -271,6 +287,12 @@ test("Step 05 InsarMintpyResultPanel places 4-col KPI grid and consolidated inli
       hasClasses(stretchControl, ["flex", "flex-wrap", "items-center", "gap-2"]),
       `expected compact inline stretch control, got: ${stretchControl.className}`,
     );
+
+    const topoCheckbox = view.getByTestId("insar-result-topo-residual-toggle") as HTMLInputElement;
+    assert.ok(topoCheckbox.parentElement?.querySelector('[data-checkbox-shape="rounded-square"]') !== null);
+    assert.equal(topoCheckbox.checked, true);
+    fireEvent.click(topoCheckbox);
+    assert.deepEqual(topoChanges, [false]);
   }
 });
 
@@ -351,13 +373,17 @@ test("Step 04 InsarInversionTab uses centered 50/50 wide-screen split with paire
   assert.ok(cohRefGrid.contains(view.getByTestId("insar-ref-lalo-input")));
 
   const tropoUnwrapGrid = view.getByTestId("insar-step04-paired-tropo-unwrap");
-  assert.ok(hasClasses(tropoUnwrapGrid, ["grid", "grid-cols-1", "sm:grid-cols-2", "gap-3"]));
+  assert.ok(hasClasses(tropoUnwrapGrid, ["grid", "grid-cols-1", "sm:grid-cols-2", "gap-3", "items-end"]));
   assert.ok(tropoUnwrapGrid.contains(view.getByTestId("insar-tropo-method-select")));
   assert.ok(tropoUnwrapGrid.contains(view.getByTestId("insar-unwrap-method-select")));
   assert.ok(tropoUnwrapGrid.querySelector(".sm\\:col-span-2") !== null);
+  const leftLabelRow = tropoUnwrapGrid.children[0]?.firstElementChild;
+  const rightLabelRow = tropoUnwrapGrid.children[1]?.firstElementChild;
+  assert.ok(leftLabelRow !== null && leftLabelRow !== undefined && hasClasses(leftLabelRow, ["min-h-[26px]"]));
+  assert.ok(rightLabelRow !== null && rightLabelRow !== undefined && hasClasses(rightLabelRow, ["min-h-[26px]"]));
 });
 
-test("Step 05 InsarInversionTab renders wide-screen 2-column D-InSAR hero card", async () => {
+test("Step 05 InsarInversionTab renders wide-screen 2-column D-InSAR hero card with aligned CF-1.8 bar and secondary loader CTA", async () => {
   const view = render(
     <I18nProvider initialLocale="zh-CN">
       <InsarInversionTab
@@ -370,6 +396,7 @@ test("Step 05 InsarInversionTab renders wide-screen 2-column D-InSAR hero card",
         onSelectBatchName={() => {}}
         onReopenActiveDinsarMap={() => {}}
         onOpenLocalHyp3DinsarPair={() => {}}
+        cfGridInspection={{} as never}
         inspectExternalGisOverride={async () => null}
       />
     </I18nProvider>,
@@ -383,6 +410,10 @@ test("Step 05 InsarInversionTab renders wide-screen 2-column D-InSAR hero card",
   const card = view.getByTestId("insar-step05-dinsar-summary-card");
   assert.ok(hasClasses(card, ["mx-auto", "w-full", "max-w-[1280px]"]));
 
+  const cfContainer = view.getByTestId("insar-step05-cf-grid-container");
+  assert.ok(hasClasses(cfContainer, ["mx-auto", "w-full", "max-w-[1280px]"]));
+  assert.equal(cfContainer.className.includes("max-w-[1440px]"), false);
+
   const heroGrid = view.getByTestId("insar-step05-dinsar-hero-grid");
   assert.ok(hasClasses(heroGrid, ["grid", "grid-cols-1", "@5xl:grid-cols-12", "gap-6"]));
 
@@ -391,7 +422,13 @@ test("Step 05 InsarInversionTab renders wide-screen 2-column D-InSAR hero card",
   assert.ok(hasClasses(leftCol, ["@5xl:col-span-7"]));
   assert.ok(hasClasses(rightCol, ["@5xl:col-span-5"]));
   assert.ok(leftCol.contains(view.getByTestId("insar-step05-dinsar-preview-img")));
-  assert.ok(rightCol.contains(view.getByTestId("insar-step05-reopen-dinsar-map-btn")));
+  const heroCta = view.getByTestId("insar-step05-reopen-dinsar-map-btn");
+  assert.ok(rightCol.contains(heroCta));
+  assert.ok(hasClasses(heroCta, ["eo-settings-btn-primary"]));
+
+  const pairSubmitBtn = view.getByTestId("insar-step05-hyp3-pair-submit-btn");
+  assert.ok(hasClasses(pairSubmitBtn, ["eo-settings-btn-secondary"]));
+  assert.equal(pairSubmitBtn.className.includes("eo-settings-btn-primary"), false);
 
   const kpiGrid = view.getByTestId("insar-step05-dinsar-kpi-grid");
   assert.ok(hasClasses(kpiGrid, ["grid", "grid-cols-2", "gap-3"]));
