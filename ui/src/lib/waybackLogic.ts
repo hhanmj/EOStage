@@ -452,6 +452,7 @@ export function syncWaybackRowsWithZoomEstimate(
     modeFlag?: string;
     pyrFlag?: string;
     toolOptions?: Record<string, unknown>;
+    aoiGeometry?: Json | null;
   },
 ): readonly SceneRow[] {
   const normalizedEst =
@@ -470,6 +471,8 @@ export function syncWaybackRowsWithZoomEstimate(
   const zoomSig = normalizedZooms.join(",");
   const nextToolOptsSig =
     extra?.toolOptions !== undefined ? stableOptionsSignature(extra.toolOptions) : null;
+  const nextAoiGeomSig =
+    extra?.aoiGeometry !== undefined ? stableOptionsSignature(extra.aoiGeometry) : null;
 
   let changed = false;
   const nextRows = rows.map((row) => {
@@ -489,13 +492,18 @@ export function syncWaybackRowsWithZoomEstimate(
       nextToolOptsSig !== null
         ? stableOptionsSignature(prevProv?.toolOptions ?? null)
         : null;
+    const prevAoiGeomSig =
+      nextAoiGeomSig !== null
+        ? stableOptionsSignature(prevProv?.aoiGeometry ?? null)
+        : null;
     const sizeChanged = row.file_size_remote !== normalizedEst;
     const provChanged =
       prevProv !== null &&
       (prevZoomSig !== zoomSig ||
         (extra?.modeFlag !== undefined && prevProv.modeFlag !== extra.modeFlag) ||
         (extra?.pyrFlag !== undefined && prevProv.pyrFlag !== extra.pyrFlag) ||
-        (nextToolOptsSig !== null && prevToolOptsSig !== nextToolOptsSig));
+        (nextToolOptsSig !== null && prevToolOptsSig !== nextToolOptsSig) ||
+        (nextAoiGeomSig !== null && prevAoiGeomSig !== nextAoiGeomSig));
     if (!sizeChanged && !provChanged) {
       return row;
     }
@@ -510,6 +518,13 @@ export function syncWaybackRowsWithZoomEstimate(
               ...(extra?.modeFlag !== undefined ? { modeFlag: extra.modeFlag } : {}),
               ...(extra?.pyrFlag !== undefined ? { pyrFlag: extra.pyrFlag } : {}),
               ...(extra?.toolOptions !== undefined ? { toolOptions: { ...extra.toolOptions } } : {}),
+              ...(extra?.aoiGeometry !== undefined
+                ? {
+                    aoiGeometry: extra.aoiGeometry
+                      ? structuredClone(extra.aoiGeometry)
+                      : null,
+                  }
+                : {}),
             },
           }
         : row.native_metadata;

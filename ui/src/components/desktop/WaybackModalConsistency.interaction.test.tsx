@@ -6,6 +6,7 @@ import { act, waitFor } from "@testing-library/react";
 import { cleanup, render, fireEvent } from "../../test-utils/render-harness";
 import { DownloadDestinationConfirmation } from "../DownloadDestinationConfirmation";
 import { createDownloadAcquisitionDraft } from "../../lib/downloadDestinationConfirmation";
+import { createRouteRevisionController } from "../../lib/routeRevisionGuard";
 import {
   buildWaybackSceneRows,
   canStartWaybackRowDownload,
@@ -34,7 +35,7 @@ function make200Versions(): WaybackVersion[] {
   });
 }
 
-test("selecting 1 release out of 200 filters scenes to count=1 and renders only that release in the confirm modal", () => {
+test("selecting 1 release out of 200 filters scenes to count=1 and multi-group selection unions all group periods", () => {
   const aoi = { west: 116.3, south: 39.85, east: 116.45, north: 39.96, crs: "EPSG:4326" as const };
   const estZ8 = estimateXyzTilesForBbox(aoi, [8], { source: "esri_wayback", maxZoomOverride: 19 });
   assert.ok(estZ8);
@@ -53,6 +54,20 @@ test("selecting 1 release out of 200 filters scenes to count=1 and renders only 
   ]);
   assert.equal(selectedRows.length, 1);
   assert.equal(selectedRows[0]?.scene_id, "wayback::10042");
+
+  // Multi-group checked-row confirmation unions periods across every snapshot group
+  const multiSnaps = [
+    { waybackPeriods: [{ releaseNum: "10042", dateLabel: "2025-01-15" }] },
+    { waybackPeriods: [{ releaseNum: "10099", dateLabel: "2025-01-16" }] },
+  ];
+  const unionRows = filterWaybackScenesForPeriods(
+    all200Rows,
+    multiSnaps.flatMap((s) => s.waybackPeriods),
+  );
+  assert.deepEqual(
+    unionRows.map((r) => r.scene_id).sort(),
+    ["wayback::10042", "wayback::10099"],
+  );
 
   const draft = createDownloadAcquisitionDraft({
     sourceBatchId: "geodata-direct-auxiliary.xyz-tiles.v1",
@@ -121,7 +136,7 @@ test("clearing zooms to [] records zoomList=[] with null byte estimate and block
         zoomList: [15],
         modeFlag: "mosaic",
         pyrFlag: "nopyramids",
-        toolOptions: { xyzTileMaxQps: 4, xyzTileExportFormat: "geotiff" },
+        toolOptions: { xyzTileMaxQps: 4, xyzTileExportFormat: "geotiff", xyzTileAllowMissingTiles: false },
       },
     },
   }));
@@ -134,7 +149,7 @@ test("clearing zooms to [] records zoomList=[] with null byte estimate and block
   const clearedRows = syncWaybackRowsWithZoomEstimate(rowsZ15, null, [], {
     modeFlag: "mosaic",
     pyrFlag: "nopyramids",
-    toolOptions: { xyzTileMaxQps: 4, xyzTileExportFormat: "geotiff" },
+    toolOptions: { xyzTileMaxQps: 4, xyzTileExportFormat: "geotiff", xyzTileAllowMissingTiles: false },
   });
   assert.notEqual(clearedRows, rowsZ15);
   assert.equal(clearedRows[0]?.file_size_remote, null);
@@ -143,16 +158,25 @@ test("clearing zooms to [] records zoomList=[] with null byte estimate and block
   assert.equal(canStartWaybackRowDownload(clearedProv), false);
 });
 
-test("changing only xyzTileMaxQps updates frozen row toolOptions even when byte estimate and zoom stay identical", () => {
+test("changing xyzTileMaxQps, xyzTileAllowMissingTiles, or polygon aoiGeometry inside same bbox always refreshes row provenance", () => {
   const aoi = { west: 116.3, south: 39.85, east: 116.45, north: 39.96, crs: "EPSG:4326" as const };
   const estZ8 = estimateXyzTilesForBbox(aoi, [8], { source: "esri_wayback", maxZoomOverride: 19 });
   assert.ok(estZ8);
+
+  const polyA = {
+    type: "Polygon",
+    coordinates: [[[116.3, 39.85], [116.45, 39.85], [116.45, 39.96], [116.3, 39.96], [116.3, 39.85]]],
+  };
+  const polyB = {
+    type: "Polygon",
+    coordinates: [[[116.3, 39.85], [116.45, 39.85], [116.4, 39.96], [116.3, 39.9], [116.3, 39.85]]],
+  };
 
   const initialRows = buildWaybackSceneRows({
     versions: make200Versions().slice(0, 1),
     scanResult: null,
     workingAoi: aoi,
-    workingGeometry: null,
+    workingGeometry: polyA,
     estimatedPerPeriodBytes: estZ8.totalEstimatedOutputBytes,
   }).map((r) => ({
     ...r,
@@ -162,98 +186,146 @@ test("changing only xyzTileMaxQps updates frozen row toolOptions even when byte 
         zoomList: [8],
         modeFlag: "mosaic",
         pyrFlag: "nopyramids",
-        toolOptions: { xyzTileMaxQps: 4, xyzTileExportFormat: "geotiff" },
+        aoiGeometry: polyA,
+        toolOptions: { xyzTileMaxQps: 4, xyzTileExportFormat: "geotiff", xyzTileAllowMissingTiles: false },
       },
     },
   }));
 
-  const updated = syncWaybackRowsWithZoomEstimate(
-    initialRows,
-    estZ8.totalEstimatedOutputBytes,
-    [8],
-    {
-      modeFlag: "mosaic",
-      pyrFlag: "nopyramids",
-      toolOptions: { xyzTileMaxQps: 12, xyzTileExportFormat: "geotiff" },
-    },
-  );
-  assert.notEqual(updated, initialRows);
-  assert.equal(updated[0]?.file_size_remote, Math.round(estZ8.totalEstimatedOutputBytes));
-  const updatedOpts = (updated[0]?.native_metadata as Record<string, any>).xyz_row_provenance.toolOptions;
-  assert.equal(updatedOpts.xyzTileMaxQps, 12);
+  // 1) max_qps only
+  const afterQps = syncWaybackRowsWithZoomEstimate(initialRows, estZ8.totalEstimatedOutputBytes, [8], {
+    modeFlag: "mosaic",
+    pyrFlag: "nopyramids",
+    aoiGeometry: polyA,
+    toolOptions: { xyzTileMaxQps: 12, xyzTileExportFormat: "geotiff", xyzTileAllowMissingTiles: false },
+  });
+  assert.notEqual(afterQps, initialRows);
+  assert.equal((afterQps[0]?.native_metadata as Record<string, any>).xyz_row_provenance.toolOptions.xyzTileMaxQps, 12);
 
-  // Bailout when toolOptions signature is identical
-  const unchanged = syncWaybackRowsWithZoomEstimate(
-    updated,
-    estZ8.totalEstimatedOutputBytes,
-    [8],
-    {
-      modeFlag: "mosaic",
-      pyrFlag: "nopyramids",
-      toolOptions: { xyzTileExportFormat: "geotiff", xyzTileMaxQps: 12 },
-    },
+  // 2) allowMissingTiles only
+  const afterAllowMissing = syncWaybackRowsWithZoomEstimate(afterQps, estZ8.totalEstimatedOutputBytes, [8], {
+    modeFlag: "mosaic",
+    pyrFlag: "nopyramids",
+    aoiGeometry: polyA,
+    toolOptions: { xyzTileMaxQps: 12, xyzTileExportFormat: "geotiff", xyzTileAllowMissingTiles: true },
+  });
+  assert.notEqual(afterAllowMissing, afterQps);
+  assert.equal(
+    (afterAllowMissing[0]?.native_metadata as Record<string, any>).xyz_row_provenance.toolOptions.xyzTileAllowMissingTiles,
+    true,
   );
-  assert.equal(unchanged, updated);
+
+  // 3) aoiGeometry polygon shape change inside the same bbox
+  const afterPoly = syncWaybackRowsWithZoomEstimate(afterAllowMissing, estZ8.totalEstimatedOutputBytes, [8], {
+    modeFlag: "mosaic",
+    pyrFlag: "nopyramids",
+    aoiGeometry: polyB,
+    toolOptions: { xyzTileMaxQps: 12, xyzTileExportFormat: "geotiff", xyzTileAllowMissingTiles: true },
+  });
+  assert.notEqual(afterPoly, afterAllowMissing);
+  assert.deepEqual(
+    (afterPoly[0]?.native_metadata as Record<string, any>).xyz_row_provenance.aoiGeometry,
+    polyB,
+  );
+
+  // 4) Bailout when everything matches (even with reordered object keys)
+  const unchanged = syncWaybackRowsWithZoomEstimate(afterPoly, estZ8.totalEstimatedOutputBytes, [8], {
+    modeFlag: "mosaic",
+    pyrFlag: "nopyramids",
+    aoiGeometry: polyB,
+    toolOptions: { xyzTileAllowMissingTiles: true, xyzTileExportFormat: "geotiff", xyzTileMaxQps: 12 },
+  });
+  assert.equal(unchanged, afterPoly);
 });
 
-test("route transition invalidates in-flight async download drafts and clears clip sessions so modal never reopens after navigation", async () => {
-  let resolvePendingDraft!: (value: string) => void;
-  const pendingDraftPromise = new Promise<string>((resolve) => {
-    resolvePendingDraft = resolve;
-  });
+test("production createRouteRevisionController blocks late Optical Clip, DEM, optical draft, and all-match callbacks after route change", async () => {
+  const controller = createRouteRevisionController<"manual" | "downloads">("manual");
+  assert.equal(controller.onRouteChange("manual"), false);
+
+  const startRev = controller.getRouteRevision();
+  const opticalSeq = controller.nextOpticalDraftSeq();
+  const previewSeq = controller.nextAllMatchPreviewSeq();
+
+  assert.equal(controller.isRouteCurrent(startRev), true);
+  assert.equal(controller.isOpticalDraftCurrent(startRev, opticalSeq), true);
+  assert.equal(controller.isAllMatchPreviewCurrent(startRev, previewSeq), true);
+
+  let resolveClip!: (v: string) => void;
+  let resolveDem!: (v: string) => void;
+  let resolveOptical!: (v: string) => void;
+  let resolveAllMatch!: (v: string) => void;
+  const clipP = new Promise<string>((r) => { resolveClip = r; });
+  const demP = new Promise<string>((r) => { resolveDem = r; });
+  const opticalP = new Promise<string>((r) => { resolveOptical = r; });
+  const allMatchP = new Promise<string>((r) => { resolveAllMatch = r; });
 
   function Harness() {
     const [route, setRoute] = useState<"manual" | "downloads">("manual");
-    const [draftOpen, setDraftOpen] = useState<string | null>(null);
-    const [clipOpen, setClipOpen] = useState(true);
-    const routeRevRef = useRef(0);
-    const draftSeqRef = useRef(0);
-    const prevRouteRef = useRef(route);
+    const guardRef = useRef(controller);
+    const [clipState, setClipState] = useState<string | null>(null);
+    const [demState, setDemState] = useState<string | null>(null);
+    const [opticalState, setOpticalState] = useState<string | null>(null);
+    const [allMatchState, setAllMatchState] = useState<string | null>(null);
 
     useEffect(() => {
-      if (prevRouteRef.current !== route) {
-        prevRouteRef.current = route;
-        routeRevRef.current += 1;
-        draftSeqRef.current += 1;
-        setDraftOpen(null);
-        setClipOpen(false);
+      if (guardRef.current.onRouteChange(route)) {
+        setClipState(null);
+        setDemState(null);
+        setOpticalState(null);
+        setAllMatchState(null);
       }
     }, [route]);
 
-    const startAsyncDraft = () => {
-      const reqRev = routeRevRef.current;
-      const reqSeq = ++draftSeqRef.current;
-      void pendingDraftPromise.then((label) => {
-        if (routeRevRef.current !== reqRev || draftSeqRef.current !== reqSeq) return;
-        setDraftOpen(label);
+    useEffect(() => {
+      void clipP.then((v) => {
+        if (!guardRef.current.isRouteCurrent(startRev)) return;
+        setClipState(v);
       });
-    };
+      void demP.then((v) => {
+        if (!guardRef.current.isRouteCurrent(startRev)) return;
+        setDemState(v);
+      });
+      void opticalP.then((v) => {
+        if (!guardRef.current.isOpticalDraftCurrent(startRev, opticalSeq)) return;
+        setOpticalState(v);
+      });
+      void allMatchP.then((v) => {
+        if (!guardRef.current.isAllMatchPreviewCurrent(startRev, previewSeq)) return;
+        setAllMatchState(v);
+      });
+    }, []);
 
     return (
       <div>
-        <button type="button" data-testid="start-draft" onClick={startAsyncDraft}>start</button>
         <button type="button" data-testid="go-downloads" onClick={() => setRoute("downloads")}>go</button>
         <div data-testid="route">{route}</div>
-        <div data-testid="draft-state">{draftOpen ?? "closed"}</div>
-        <div data-testid="clip-state">{clipOpen ? "open" : "closed"}</div>
+        <div data-testid="clip">{clipState ?? "closed"}</div>
+        <div data-testid="dem">{demState ?? "closed"}</div>
+        <div data-testid="optical">{opticalState ?? "closed"}</div>
+        <div data-testid="allmatch">{allMatchState ?? "closed"}</div>
       </div>
     );
   }
 
   const view = render(<Harness />);
-  assert.equal(view.getByTestId("clip-state").textContent, "open");
-  fireEvent.click(view.getByTestId("start-draft"));
   fireEvent.click(view.getByTestId("go-downloads"));
-
   await waitFor(() => {
     assert.equal(view.getByTestId("route").textContent, "downloads");
-    assert.equal(view.getByTestId("clip-state").textContent, "closed");
   });
 
   await act(async () => {
-    resolvePendingDraft("stale-draft");
+    resolveClip("late-clip");
+    resolveDem("late-dem");
+    resolveOptical("late-optical");
+    resolveAllMatch("late-allmatch");
     await Promise.resolve();
   });
 
-  assert.equal(view.getByTestId("draft-state").textContent, "closed");
+  assert.equal(controller.isRouteCurrent(startRev), false);
+  assert.equal(controller.isOpticalDraftCurrent(startRev, opticalSeq), false);
+  assert.equal(controller.isAllMatchPreviewCurrent(startRev, previewSeq), false);
+  assert.equal(view.getByTestId("clip").textContent, "closed");
+  assert.equal(view.getByTestId("dem").textContent, "closed");
+  assert.equal(view.getByTestId("optical").textContent, "closed");
+  assert.equal(view.getByTestId("allmatch").textContent, "closed");
 });

@@ -49,6 +49,7 @@ import {
   syncWaybackRowsWithZoomEstimate,
   waybackTileUrlTemplate,
 } from "@/lib/waybackClient";
+import { createRouteRevisionController } from "@/lib/routeRevisionGuard";
 
 import { DesktopActivityRail, SHELL_FONT_SIZES, MIN_SHELL_FONT_SIZE, MAX_SHELL_FONT_SIZE, DEFAULT_SHELL_FONT_SIZE } from "./DesktopActivityRail";
 import { notifyMapResizeSettledNextFrame } from "@/lib/deferredMapResize";
@@ -2358,7 +2359,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const loadMoreInFlightRef = useRef(false);
   const sourceSwitchGenerationRef = useRef(0);
   const modeSwitchGenerationRef = useRef(0);
-  const opticalDraftRequestSeqRef = useRef(0);
   const scientificModeRef = useRef(scientificMode);
   scientificModeRef.current = scientificMode;
   const activeSearchOwnerRef = useRef(0);
@@ -2507,15 +2507,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [checkedScenes]);
   const [storageRequiredPrompt, setStorageRequiredPrompt] = useState<boolean>(false);
   const [storagePickingBusy, setStoragePickingBusy] = useState<boolean>(false);
-  const allMatchPreviewSeqRef = useRef<number>(0);
-  const routeRevisionRef = useRef<number>(0);
-  const prevRouteForModalRef = useRef<ShellRoute>(route);
+  const routeGuardRef = useRef(createRouteRevisionController<ShellRoute>(route));
   useEffect(() => {
-    if (prevRouteForModalRef.current !== route) {
-      prevRouteForModalRef.current = route;
-      routeRevisionRef.current += 1;
-      opticalDraftRequestSeqRef.current += 1;
-      allMatchPreviewSeqRef.current += 1;
+    if (routeGuardRef.current.onRouteChange(route)) {
       setDownloadConfirmationDraft(null);
       setLandsatDownloadRequest(null);
       setOpticalAoiClipSession(null);
@@ -6784,6 +6778,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const capturedSourceGen = sourceSwitchGenerationRef.current;
     const capturedModeGen = modeSwitchGenerationRef.current;
     const capturedResultVer = geodataResultVersionRef.current;
+    const capturedRouteRev = routeGuardRef.current.getRouteRevision();
+    const isRouteCurrentForModal = () =>
+      isMountedRef.current && routeGuardRef.current.isRouteCurrent(capturedRouteRev);
     const hasFrozenDownload = Boolean(
       isExplicitDownload && (frozenSnap || frozenXyz || frozenDem || frozenOrbit),
     );
@@ -7537,7 +7534,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               frozenSelectedScenes: execOpts?.frozenSelectedScenes
                 ? [...execOpts.frozenSelectedScenes]
                 : isWayback
-                  ? filterWaybackScenesForPeriods(scenesRef.current, waybackPeriods)
+                  ? filterWaybackScenesForPeriods(
+                      scenesRef.current,
+                      multiSnaps
+                        ? multiSnaps.flatMap((s) => s.waybackPeriods)
+                        : waybackPeriods,
+                    )
                   : [],
               acquisition: {
                 kind: "generic_sar",
@@ -9307,6 +9309,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               finishSearchBusy();
               return false;
             }
+            if (!isRouteCurrentForModal()) {
+              finishSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-dem-gee",
               sourceBatchRevision: 0,
@@ -9639,6 +9645,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               finishSearchBusy();
               return false;
             }
+            if (!isRouteCurrentForModal()) {
+              finishSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: `geodata-direct-dem-${effectiveDemSource}`,
               sourceBatchRevision: 0,
@@ -9844,6 +9854,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
               finishCurrentSearchBusy();
+              return false;
+            }
+            if (!isRouteCurrentForModal()) {
+              finishSearchBusy();
               return false;
             }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
@@ -11517,6 +11531,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const openOpticalAoiClipModal = useCallback(
     (targetScenes: readonly SceneRow[]) => {
       const startGeneration = sourceSwitchGenerationRef.current;
+      const startRouteRev = routeGuardRef.current.getRouteRevision();
       const currentView = batchFor(activeResourceIdRef.current);
       if (!currentView?.batch_id || displayedBatchRef.current !== currentView.batch_id) {
         return;
@@ -11551,13 +11566,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         aoiLabel: aoiLabel || null,
       };
       void ensureRuntimeComponentsReady(["native-gis-runtime"], "optical_aoi_clip", {
-        onInstalledContinue: () => openOpticalAoiClipModal(targetScenes),
+        onInstalledContinue: () => {
+          if (!routeGuardRef.current.isRouteCurrent(startRouteRev)) return;
+          openOpticalAoiClipModal(targetScenes);
+        },
       }).then(async (ready) => {
         if (!ready) return;
         const freshLastDir = await hydrateLastDownloadDirFromDesktop();
         const latestView = batchFor(activeResourceIdRef.current);
         if (
-          sourceSwitchGenerationRef.current !== startGeneration
+          !routeGuardRef.current.isRouteCurrent(startRouteRev)
+          || sourceSwitchGenerationRef.current !== startGeneration
           || !latestView?.batch_id
           || latestView.batch_id !== nextSession.batchId
           || displayedBatchRef.current !== nextSession.batchId
@@ -12035,6 +12054,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       modeFlag: wbModeFlag,
       pyrFlag: wbPyrFlag,
       toolOptions: { ...toolOpts } as unknown as Record<string, unknown>,
+      aoiGeometry: workingGeometry ?? null,
     };
     setScenes((prev) => {
       const next = syncWaybackRowsWithZoomEstimate(prev, estPerPeriodBytes, zoomList, extra);
@@ -12174,6 +12194,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const capturedSourceGen = sourceSwitchGenerationRef.current;
     const capturedModeGen = modeSwitchGenerationRef.current;
     const capturedResultVer = geodataResultVersionRef.current;
+    const capturedRouteRev = routeGuardRef.current.getRouteRevision();
+    const isRouteCurrentForModal = () =>
+      isMountedRef.current && routeGuardRef.current.isRouteCurrent(capturedRouteRev);
     const canUpdateGeeRowView = () =>
       isMountedRef.current &&
       searchRunTokenRef.current === reqSearchToken &&
@@ -12726,9 +12749,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (isBandSelectableOpticalResource(targetResourceId)) {
         const reqSourceGen = sourceSwitchGenerationRef.current;
         const reqModeGen = modeSwitchGenerationRef.current;
-        const reqRouteRev = routeRevisionRef.current;
+        const reqRouteRev = routeGuardRef.current.getRouteRevision();
         const reqAgentSessionId = activeAgentSessionIdRef.current;
-        const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
+        const reqOpticalSeq = routeGuardRef.current.nextOpticalDraftSeq();
         const opticalDraft = await buildOpticalDownloadDraft({
           resourceId: targetResourceId,
           batchId: currentView.batch_id,
@@ -12758,8 +12781,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             activeAgentSessionIdRef.current !== reqAgentSessionId);
         if (
           !isMountedRef.current ||
-          routeRevisionRef.current !== reqRouteRev ||
-          opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
+          !routeGuardRef.current.isOpticalDraftCurrent(reqRouteRev, reqOpticalSeq) ||
           staleNonAgent ||
           staleAgent
         ) {
@@ -12955,8 +12977,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           return;
         }
         if (isBandSelectableOpticalResource(grp.resourceId)) {
-          const reqRouteRev = routeRevisionRef.current;
-          const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
+          const reqRouteRev = routeGuardRef.current.getRouteRevision();
+          const reqOpticalSeq = routeGuardRef.current.nextOpticalDraftSeq();
           const opticalDraft = await buildOpticalDownloadDraft({
             resourceId: grp.resourceId,
             batchId: grp.batchId,
@@ -12973,8 +12995,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           });
           if (
             !isMountedRef.current ||
-            routeRevisionRef.current !== reqRouteRev ||
-            opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
+            !routeGuardRef.current.isOpticalDraftCurrent(reqRouteRev, reqOpticalSeq) ||
             effectivePageRouteRef.current !== "agent" ||
             activeAgentSessionIdRef.current !== agentSid
           ) {
@@ -13442,8 +13463,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const targetResourceId = activeResourceId;
         const reqSourceGen = sourceSwitchGenerationRef.current;
         const reqModeGen = modeSwitchGenerationRef.current;
-        const reqRouteRev = routeRevisionRef.current;
-        const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
+        const reqRouteRev = routeGuardRef.current.getRouteRevision();
+        const reqOpticalSeq = routeGuardRef.current.nextOpticalDraftSeq();
         const opticalDraft = await buildOpticalDownloadDraft({
           resourceId: targetResourceId,
           batchId: currentView.batch_id,
@@ -13458,8 +13479,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         });
         if (
           !isMountedRef.current ||
-          routeRevisionRef.current !== reqRouteRev ||
-          opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
+          !routeGuardRef.current.isOpticalDraftCurrent(reqRouteRev, reqOpticalSeq) ||
           sourceSwitchGenerationRef.current !== reqSourceGen ||
           modeSwitchGenerationRef.current !== reqModeGen ||
           activeResourceIdRef.current !== targetResourceId
@@ -13505,8 +13525,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const revision = currentView.revision ?? 0;
       const generation = sourceSwitchGenerationRef.current;
       const excludedIds = Array.from(excludedSceneIds);
-      const reqRouteRev = routeRevisionRef.current;
-      const previewReqSeq = ++allMatchPreviewSeqRef.current;
+      const reqRouteRev = routeGuardRef.current.getRouteRevision();
+      const previewReqSeq = routeGuardRef.current.nextAllMatchPreviewSeq();
       const batchSettings = confirmedDownloadSettings?.batchId === batchId
         ? confirmedDownloadSettings
         : null;
@@ -13603,8 +13623,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const latest = batchFor(activeResourceIdRef.current);
         return (
           isMountedRef.current &&
-          routeRevisionRef.current === reqRouteRev &&
-          allMatchPreviewSeqRef.current === previewReqSeq &&
+          routeGuardRef.current.isAllMatchPreviewCurrent(reqRouteRev, previewReqSeq) &&
           generation === sourceSwitchGenerationRef.current &&
           displayedBatchRef.current === batchId &&
           latest?.batch_id === batchId &&
@@ -13752,8 +13771,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const targetResourceId = activeResourceId;
       const reqSourceGen = sourceSwitchGenerationRef.current;
       const reqModeGen = modeSwitchGenerationRef.current;
-      const reqRouteRev = routeRevisionRef.current;
-      const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
+      const reqRouteRev = routeGuardRef.current.getRouteRevision();
+      const reqOpticalSeq = routeGuardRef.current.nextOpticalDraftSeq();
       const opticalDraft = await buildOpticalDownloadDraft({
         resourceId: targetResourceId,
         batchId: currentView.batch_id,
@@ -13768,8 +13787,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       });
       if (
         !isMountedRef.current ||
-        routeRevisionRef.current !== reqRouteRev ||
-        opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
+        !routeGuardRef.current.isOpticalDraftCurrent(reqRouteRev, reqOpticalSeq) ||
         sourceSwitchGenerationRef.current !== reqSourceGen ||
         modeSwitchGenerationRef.current !== reqModeGen ||
         activeResourceIdRef.current !== targetResourceId
@@ -18853,7 +18871,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }}
           onAllMatchPredicateChange={(predicate) => {
             if (!downloadConfirmationDraft || downloadConfirmationDraft.selectionScope !== "all_matching") return;
-            const previewSeq = ++allMatchPreviewSeqRef.current;
+            const reqRouteRev = routeGuardRef.current.getRouteRevision();
+            const previewSeq = routeGuardRef.current.nextAllMatchPreviewSeq();
             const targetBatchId = downloadConfirmationDraft.sourceBatchId;
             const targetRevision = downloadConfirmationDraft.sourceBatchRevision;
             const excludedIds = downloadConfirmationDraft.excludedProductIds
@@ -18871,7 +18890,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               excluded_item_ids: excludedIds,
             })
               .then((resolved) => {
-                if (previewSeq !== allMatchPreviewSeqRef.current) return;
+                if (!routeGuardRef.current.isAllMatchPreviewCurrent(reqRouteRev, previewSeq)) return;
                 setDownloadConfirmationDraft((prev) =>
                   prev && prev.sourceBatchId === targetBatchId && prev.selectionScope === "all_matching"
                     ? {
@@ -18885,7 +18904,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 );
               })
               .catch(() => {
-                if (previewSeq !== allMatchPreviewSeqRef.current) return;
+                if (!routeGuardRef.current.isAllMatchPreviewCurrent(reqRouteRev, previewSeq)) return;
                 setDownloadConfirmationDraft((prev) =>
                   prev && prev.sourceBatchId === targetBatchId && prev.selectionScope === "all_matching"
                     ? { ...prev, allMatchPreviewLoading: false }
@@ -18894,8 +18913,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               });
           }}
           onCancel={() => {
-            opticalDraftRequestSeqRef.current += 1;
-            allMatchPreviewSeqRef.current += 1;
+            routeGuardRef.current.invalidateAllPendingDrafts();
             setDownloadConfirmationDraft(null);
           }}
           onOpenAccountSettings={(accountId) => {
@@ -20029,7 +20047,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             if (!agentConfirmBatchMatch && confirmed.outputRoot.trim()) {
               deferredOptimisticDirToken = beginOptimisticLastDownloadDir(confirmed.outputRoot.trim());
             }
-            opticalDraftRequestSeqRef.current += 1;
+            routeGuardRef.current.invalidateOpticalDrafts();
             setConfirmedDownloadSettings(nextConfirmedSettings);
             setPendingDownloadPreparations((prev) => [
               {
@@ -20254,6 +20272,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               return picked && picked.ok && picked.path ? picked.path : null;
             }}
             onSubmit={async (request) => {
+              const submitRouteRev = routeGuardRef.current.getRouteRevision();
               const optimisticDirToken = request.output_root?.trim()
                 ? beginOptimisticLastDownloadDir(request.output_root.trim())
                 : null;
@@ -20272,6 +20291,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     missingComponents: missing,
                     reason: "optical_aoi_clip",
                     onInstalledContinue: () => {
+                      if (!routeGuardRef.current.isRouteCurrent(submitRouteRev)) return;
                       setOpticalAoiClipSession(session);
                     },
                   });
@@ -20291,6 +20311,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     missingComponents: missing,
                     reason: "optical_aoi_clip",
                     onInstalledContinue: () => {
+                      if (!routeGuardRef.current.isRouteCurrent(submitRouteRev)) return;
                       setOpticalAoiClipSession(session);
                     },
                   });

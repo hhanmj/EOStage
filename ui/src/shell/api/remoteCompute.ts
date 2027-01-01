@@ -314,13 +314,19 @@ export function extractRemoteComputeError(err: unknown): ParsedRemoteComputeErro
 export function formatRemoteComputeError(
   err: unknown,
   t: (key: string, params?: Record<string, string | number>) => string,
+  options?: { distroName?: string | null },
 ): LocalizedRemoteComputeError {
   const parsed = extractRemoteComputeError(err);
   const embeddedWsl2Code =
     (isWsl2DiagnosticCode(parsed.code) ? parsed.code : null) ??
     extractAnyWsl2Code(parsed.message);
   if (embeddedWsl2Code) {
-    const localizedWsl2 = formatWsl2BlockerMessage(parsed.message || embeddedWsl2Code, t);
+    const distroName = options?.distroName?.trim() || undefined;
+    const localizedWsl2 = formatWsl2BlockerMessage(
+      parsed.message || embeddedWsl2Code,
+      t,
+      distroName,
+    );
     return {
       code: embeddedWsl2Code,
       summary: localizedWsl2.message,

@@ -233,6 +233,10 @@ export function InsarRemoteComputePanel({
     | null
   >(null);
 
+  const activeDistroName =
+    profiles.find((p) => p.profile_id === selectedProfileId)?.wsl2_target?.distro_name?.trim() ||
+    undefined;
+
   const resolvedError = useMemo(() => {
     if (!errorState) return null;
     if (errorState.kind === "validation") {
@@ -241,13 +245,14 @@ export function InsarRemoteComputePanel({
     const formatted = formatRemoteComputeError(
       errorState.err,
       t as (key: string, params?: Record<string, string | number>) => string,
+      { distroName: activeDistroName },
     );
     return {
       text: t("panels.insarRemote.errorPrefix", { error: formatted.summary }),
       code: formatted.code,
       detail: formatted.detail,
     };
-  }, [errorState, t]);
+  }, [activeDistroName, errorState, t]);
 
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
@@ -1383,7 +1388,7 @@ export function InsarRemoteComputePanel({
         const localizedBlockers = preflightResult.preflight.blockers.map((b) => {
           const wsl2Code = extractAnyWsl2Code(b);
           return wsl2Code
-            ? formatWsl2BlockerMessage(b, translateDynamic)
+            ? formatWsl2BlockerMessage(b, translateDynamic, activeDistroName)
             : { code: null as string | null, message: b, raw: b };
         });
         const rawWsl2Diagnostics = localizedBlockers

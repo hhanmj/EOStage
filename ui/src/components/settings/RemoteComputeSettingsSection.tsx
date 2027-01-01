@@ -164,12 +164,19 @@ export const RemoteComputeSettingsSection: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [forceDeleteId, setForceDeleteId] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [notice, setNotice] = useState<{
+    kind: "ok" | "error";
+    text: string;
+    code?: string | null;
+    detail?: string | null;
+  } | null>(null);
 
   const [probeEngine, setProbeEngine] = useState<RemoteInsarEngineKind>("isce2_tops_stack");
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<RemotePreflightResponse | null>(null);
   const [probeErrorRaw, setProbeErrorRaw] = useState<unknown>(null);
+
+  const activeDistroName = draft.wsl2_target?.distro_name?.trim() || undefined;
 
   const probeError = useMemo(
     () =>
@@ -177,9 +184,10 @@ export const RemoteComputeSettingsSection: React.FC = () => {
         ? formatRemoteComputeError(
             probeErrorRaw,
             t as (key: string, params?: Record<string, string | number>) => string,
+            { distroName: activeDistroName },
           )
         : null,
-    [probeErrorRaw, t],
+    [activeDistroName, probeErrorRaw, t],
   );
 
   const loadProfiles = useCallback(
@@ -201,14 +209,19 @@ export const RemoteComputeSettingsSection: React.FC = () => {
         const formatted = formatRemoteComputeError(
           err,
           t as (key: string, params?: Record<string, string | number>) => string,
+          { distroName: activeDistroName },
         );
+        const isWsl2Err = isWsl2DiagnosticCode(formatted.code);
         setNotice({
           kind: "error",
           text: t("settings.remoteCompute.loadFailed", {
-            error: formatted.code
-              ? `${formatted.summary} (${formatted.code})`
-              : formatted.summary,
+            error:
+              !isWsl2Err && formatted.code
+                ? `${formatted.summary} (${formatted.code})`
+                : formatted.summary,
           }),
+          code: isWsl2Err ? formatted.code : null,
+          detail: isWsl2Err ? (formatted.detail ?? formatted.code) : null,
         });
       } finally {
         setLoading(false);
@@ -325,14 +338,19 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       const formatted = formatRemoteComputeError(
         err,
         t as (key: string, params?: Record<string, string | number>) => string,
+        { distroName: activeDistroName },
       );
+      const isWsl2Err = isWsl2DiagnosticCode(formatted.code);
       setNotice({
         kind: "error",
         text: t("settings.remoteCompute.saveFailed", {
-          error: formatted.code
-            ? `${formatted.summary} (${formatted.code})`
-            : formatted.summary,
+          error:
+            !isWsl2Err && formatted.code
+              ? `${formatted.summary} (${formatted.code})`
+              : formatted.summary,
         }),
+        code: isWsl2Err ? formatted.code : null,
+        detail: isWsl2Err ? (formatted.detail ?? formatted.code) : null,
       });
     } finally {
       setSaving(false);
@@ -362,14 +380,19 @@ export const RemoteComputeSettingsSection: React.FC = () => {
         const formatted = formatRemoteComputeError(
           err,
           t as (key: string, params?: Record<string, string | number>) => string,
+          { distroName: activeDistroName },
         );
+        const isWsl2Err = isWsl2DiagnosticCode(formatted.code);
         setNotice({
           kind: "error",
           text: t("settings.remoteCompute.deleteFailed", {
-            error: formatted.code
-              ? `${formatted.summary} (${formatted.code})`
-              : formatted.summary,
+            error:
+              !isWsl2Err && formatted.code
+                ? `${formatted.summary} (${formatted.code})`
+                : formatted.summary,
           }),
+          code: isWsl2Err ? formatted.code : null,
+          detail: isWsl2Err ? (formatted.detail ?? formatted.code) : null,
         });
       }
     } finally {
@@ -517,18 +540,31 @@ export const RemoteComputeSettingsSection: React.FC = () => {
         <div
           role="status"
           data-testid="remote-profile-notice"
-          className={`flex items-center gap-2 rounded-lg border border-sp-line px-3 py-2 text-xs ${
+          title={notice.detail ?? undefined}
+          className={`rounded-lg border border-sp-line px-3 py-2 space-y-1 text-xs ${
             notice.kind === "ok"
               ? "bg-sp-success-bg text-sp-success-text"
               : "bg-sp-danger-bg text-sp-danger-text"
           }`}
         >
-          {notice.kind === "ok" ? (
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
-          ) : (
-            <XCircle className="h-4 w-4 shrink-0" />
+          <div className="flex items-center gap-2">
+            {notice.kind === "ok" ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+            ) : (
+              <XCircle className="h-4 w-4 shrink-0" />
+            )}
+            <span>{notice.text}</span>
+          </div>
+          {notice.detail && (
+            <details className="pl-6 text-sp-text-muted">
+              <summary className="cursor-pointer select-none text-xs hover:text-sp-text-secondary">
+                {t("settings.remoteCompute.wsl2.diagnosticCodeLabel")}
+              </summary>
+              <code className="mt-1 block font-mono text-xs break-all">
+                {notice.detail}
+              </code>
+            </details>
           )}
-          <span>{notice.text}</span>
         </div>
       )}
 
@@ -1139,7 +1175,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                     const localizedBlockers = probeResult.preflight.blockers.map((b) => {
                       const wsl2Code = extractAnyWsl2Code(b);
                       return wsl2Code
-                        ? formatWsl2BlockerMessage(b, translateDynamic)
+                        ? formatWsl2BlockerMessage(b, translateDynamic, activeDistroName)
                         : { code: null as string | null, message: b, raw: b };
                     });
                     const rawWsl2Diagnostics = localizedBlockers

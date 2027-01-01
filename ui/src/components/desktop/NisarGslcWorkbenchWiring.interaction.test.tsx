@@ -726,14 +726,28 @@ describe("NISAR GSLC gating, workbench execution wiring, and LocalWSL2 settings 
       connect_timeout_secs: 20,
     };
 
-    let mode: "error" | "blocked" = "error";
+    let mode: "error" | "blocked" | "save_wsl2_err" = "error";
     setRemoteComputeTestAdapterForTests({
-      listProfiles: async () => [localWsl2Profile],
+      listProfiles: async () => [
+        {
+          ...localWsl2Profile,
+          wsl2_target: {
+            ...localWsl2Profile.wsl2_target!,
+            distro_name: "EOStage-CustomDev",
+          },
+        },
+      ],
+      upsertProfile: async () => {
+        if (mode === "save_wsl2_err") {
+          throw { code: "WSL2_INVALID_INSTALL_DIR", context: "bad dir" };
+        }
+        return localWsl2Profile;
+      },
       preflight: async (spec) => {
         if (mode === "error") {
           throw {
-            code: "WSL2_TRANSPORT_INIT",
-            context: "wsl.exe unavailable",
+            code: "WSL2_DISTRO_NOT_INSTALLED",
+            context: "EOStage-CustomDev missing",
           };
         }
         return {
@@ -761,13 +775,14 @@ describe("NISAR GSLC gating, workbench execution wiring, and LocalWSL2 settings 
     const view = render(<RemoteComputeSettingsSection />);
     await waitFor(() => view.getByTestId("remote-preflight-test-btn"));
 
-    // 1) probeError with WSL2_TRANSPORT_INIT
+    // 1) probeError with custom distro_name & WSL2_DISTRO_NOT_INSTALLED
     fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
     const probeErr = await waitFor(() => view.getByTestId("remote-probe-error"));
-    assert.ok(probeErr.textContent?.includes("传输通道"));
+    assert.ok(probeErr.textContent?.includes("EOStage-CustomDev"), `expected custom distro name, got: ${probeErr.textContent}`);
+    assert.equal(probeErr.textContent?.includes("EOStage-ISCE3"), false);
     const errDetails = probeErr.querySelector("details");
     assert.ok(errDetails !== null && errDetails.open === false);
-    assert.ok(errDetails.textContent?.includes("WSL2_TRANSPORT_INIT"));
+    assert.ok(errDetails.textContent?.includes("WSL2_DISTRO_NOT_INSTALLED"));
 
     // 2) probeResult.preflight.blockers with WSL2_INTEROP_NOT_HARDENED
     mode = "blocked";
@@ -779,6 +794,18 @@ describe("NISAR GSLC gating, workbench execution wiring, and LocalWSL2 settings 
     });
     assert.ok(blockerItem.textContent?.includes("安全加固"));
     assert.equal(blockerItem.textContent?.includes("WSL2_INTEROP_NOT_HARDENED"), false);
+
+    // 3) Profile save notice omits raw WSL2 code suffix from main text, tucked inside collapsed <details>
+    mode = "save_wsl2_err";
+    fireEvent.submit(view.getByTestId("remote-profile-form"));
+    const noticeEl = await waitFor(() => view.getByTestId("remote-profile-notice"));
+    assert.ok(noticeEl.textContent?.includes("安装目录路径"));
+    const noticeMainSpan = noticeEl.querySelector("div > span");
+    assert.ok(noticeMainSpan !== null);
+    assert.equal(noticeMainSpan.textContent?.includes("WSL2_INVALID_INSTALL_DIR"), false);
+    const noticeDetails = noticeEl.querySelector("details");
+    assert.ok(noticeDetails !== null && noticeDetails.open === false);
+    assert.ok(noticeDetails.textContent?.includes("WSL2_INVALID_INSTALL_DIR"));
   });
 
   it("InsarStandardWorkbenchView explicitly rejects mixed NISAR HDF5 + Sentinel-1 TIFF/XML SBAS stacks in both preflight and launch", async () => {

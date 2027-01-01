@@ -1099,6 +1099,15 @@ test("InsarRemoteComputePanel localizes WSL2_* errors (direct & embedded in REMO
     assert.ok(res.detail && res.detail.includes(expectedCode));
   }
 
+  // Custom distro_name must appear truthfully instead of hardcoded EOStage-ISCE3
+  const customDistroRes = formatRemoteComputeError(
+    { code: "REMOTE_PREFLIGHT_FAILED", context: "WSL2_DISTRO_NOT_INSTALLED: EOStage-Lab" },
+    tZh,
+    { distroName: "EOStage-Lab" },
+  );
+  assert.ok(customDistroRes.summary.includes("EOStage-Lab"));
+  assert.equal(customDistroRes.summary.includes("EOStage-ISCE3"), false);
+
   setCurrentLocale("zh-CN");
   const {
     setWsl2PlatformOverrideForTests,
