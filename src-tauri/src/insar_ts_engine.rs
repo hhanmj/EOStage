@@ -2424,6 +2424,13 @@ fn valid_positive_wavelength(wl: Option<f64>) -> Option<f64> {
     wl.filter(|v| v.is_finite() && *v > 0.0)
 }
 
+fn format_wavelength_display(wl: Option<f64>) -> String {
+    match wl.filter(|v| v.is_finite() && *v > 0.0) {
+        Some(v) => format!("{v:.6} m"),
+        None => "unknown".to_owned(),
+    }
+}
+
 /// `INV-ORBIT-006`: Orbit pass (`ASCENDING` vs `DESCENDING`) and wavelength consistency
 /// across multi-track workspaces.
 pub fn evaluate_orbit_consistency_invariant(
@@ -2441,13 +2448,13 @@ pub fn evaluate_orbit_consistency_invariant(
         } else {
             AuditStatus::Info
         };
+        let wl_label = format_wavelength_display(p_wl);
         return InvariantCheckResult {
             code: INV_ORBIT_006.to_owned(),
             name: "Orbit Pass & Wavelength Consistency".to_owned(),
             status,
             message: format!(
-                "Single-track workspace audit (orbit={orbit_label}, wavelength={:?} m).",
-                p_wl
+                "Single-track workspace audit (orbit={orbit_label}, wavelength={wl_label})."
             ),
             measured_value: Some(json!(orbit_label)),
             threshold: Some(json!(
@@ -2475,16 +2482,16 @@ pub fn evaluate_orbit_consistency_invariant(
     };
 
     if orbit_mismatch || wavelength_mismatch {
+        let p_wl_label = format_wavelength_display(primary.wavelength_m);
+        let s_wl_label = format_wavelength_display(other.wavelength_m);
         return InvariantCheckResult {
             code: INV_ORBIT_006.to_owned(),
             name: "Orbit Pass & Wavelength Consistency".to_owned(),
             status: AuditStatus::Fail,
             message: format!(
-                "ORBIT_GEOMETRY_MISMATCH: primary (orbit={}, wavelength={:?} m) vs comparison (orbit={}, wavelength={:?} m).",
+                "ORBIT_GEOMETRY_MISMATCH: primary (orbit={}, wavelength={p_wl_label}) vs comparison (orbit={}, wavelength={s_wl_label}).",
                 p_orbit.unwrap_or("unknown_or_invalid"),
-                primary.wavelength_m,
                 s_orbit.unwrap_or("unknown_or_invalid"),
-                other.wavelength_m,
             ),
             measured_value: Some(json!({
                 "primary_orbit": p_orbit,
@@ -4611,20 +4618,19 @@ mod tests {
         // INV-ORBIT-006: non-canonical orbit or non-positive wavelength -> Info (single) / Fail (dual).
         let mut bad_orbit = s.sensor.clone();
         bad_orbit.orbit_direction = Some("UNKNOWN".to_owned());
-        assert_eq!(
-            evaluate_orbit_consistency_invariant(&bad_orbit, None).status,
-            AuditStatus::Info
-        );
-        assert_eq!(
-            evaluate_orbit_consistency_invariant(&bad_orbit, Some(&bad_orbit)).status,
-            AuditStatus::Fail
-        );
+        let bad_orbit_single = evaluate_orbit_consistency_invariant(&bad_orbit, None);
+        assert_eq!(bad_orbit_single.status, AuditStatus::Info);
+        assert!(!bad_orbit_single.message.contains("Some("));
+        assert!(!bad_orbit_single.message.contains("None m"));
+        let bad_orbit_dual = evaluate_orbit_consistency_invariant(&bad_orbit, Some(&bad_orbit));
+        assert_eq!(bad_orbit_dual.status, AuditStatus::Fail);
+        assert!(!bad_orbit_dual.message.contains("Some("));
+        assert!(!bad_orbit_dual.message.contains("None m"));
         let mut zero_wl = s.sensor.clone();
         zero_wl.wavelength_m = Some(0.0);
-        assert_eq!(
-            evaluate_orbit_consistency_invariant(&zero_wl, None).status,
-            AuditStatus::Info
-        );
+        let zero_wl_single = evaluate_orbit_consistency_invariant(&zero_wl, None);
+        assert_eq!(zero_wl_single.status, AuditStatus::Info);
+        assert!(zero_wl_single.message.contains("wavelength=unknown"));
         assert_eq!(
             evaluate_orbit_consistency_invariant(&zero_wl, Some(&s.sensor)).status,
             AuditStatus::Fail

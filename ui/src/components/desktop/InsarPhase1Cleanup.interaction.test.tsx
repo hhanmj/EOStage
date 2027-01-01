@@ -32,7 +32,7 @@ import { InsarProcessingPage } from "./InsarProcessingPage";
 import type { ExternalGisInspectReport } from "@/lib/bridge";
 import { InsarMapHudAndInspector } from "./InsarMapOverlay";
 import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
-import type { MintpyPixelData } from "./InsarMintpyResultPanel";
+import { InsarMintpyResultPanel, type MintpyPixelData } from "./InsarMintpyResultPanel";
 
 // DesktopWorkbench is imported through the same scoped-hook loader used by the
 // other workbench interaction suites so `import.meta.env` exists in Node.
@@ -1288,6 +1288,62 @@ test("Phase 1 (f6): correct_troposphere failure attributes failed to Stage 7 whi
       assert.equal(view.queryByTestId("insar-step04-completion-summary"), null);
     });
   } finally {
+    cleanup();
+  }
+});
+
+test("R2 P1-3: InsarMintpyResultPanel renders localized Unknown (not recorded) when executed troposphere mode is missing", () => {
+  setCurrentLocale("zh-CN");
+  const view = render(
+    React.createElement(InsarMintpyResultPanel, {
+      workspaceDir: "/tmp/mintpy_unknown_tropo",
+      overview: {
+        preview_png_data_url: "data:image/png;base64,AAAA",
+        shape: [10, 10],
+        dates: ["20240101", "20240201"],
+        provenance: {},
+        stats: { min_mm_yr: -5, max_mm_yr: 5, p98_abs_mm_yr: 5 },
+      },
+      pixelData: null,
+      correctionsReport: null,
+      weatherReport: null,
+      queryingPixel: false,
+      applyingCorrections: false,
+      applyCorrectionsDisabled: true,
+      checkingWeather: false,
+      exportingFormat: null,
+      deramp: "linear",
+      troposphere: "height_correlation",
+      troposphereLocked: true,
+      troposphereUnknown: true,
+      topographicResidual: true,
+      tempCohThreshold: "0.7",
+      referenceLalo: "",
+      referenceDate: "",
+      fitModel: "linear",
+      onChangeDeramp: () => {},
+      onChangeTroposphere: () => {},
+      onChangeTopographicResidual: () => {},
+      onChangeTempCohThreshold: () => {},
+      onChangeReferenceLalo: () => {},
+      onChangeReferenceDate: () => {},
+      onChangeFitModel: () => {},
+      onPickPixel: () => {},
+      onApplyCorrections: () => {},
+      onCheckWeather: () => {},
+      onExportFormat: () => {},
+    }),
+  );
+  try {
+    const tropoSelect = view.getByTestId("insar-tropo-select") as HTMLButtonElement;
+    assert.equal(tropoSelect.disabled, true);
+    assert.ok(tropoSelect.textContent?.includes("未知（未记录）"), tropoSelect.textContent ?? "");
+    assert.equal(tropoSelect.textContent?.includes("高程相关"), false);
+    const lockedHint = view.getByTestId("insar-tropo-locked-hint");
+    assert.ok(lockedHint.textContent?.includes("未记录已执行的对流层改正模式"), lockedHint.textContent ?? "");
+    assert.equal((view.getByTestId("insar-apply-corrections-btn") as HTMLButtonElement).disabled, true);
+  } finally {
+    view.unmount();
     cleanup();
   }
 });

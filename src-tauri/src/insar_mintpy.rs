@@ -6640,10 +6640,28 @@ pub fn query_pixel(
     req: &InsarQueryPixelRequest,
 ) -> Result<serde_json::Value, ShellError> {
     let ws = validate_insar_dir(&req.workspace_dir, true, "工作区目录")?;
-    let mintpy_dir = resolve_mintpy_dir_for_query(&ws);
+    let ws_canon = fs::canonicalize(&ws)
+        .map_err(|_| insar_err("INSAR_WORKSPACE_DENIED", "工作区目录不可访问"))?;
+    let mintpy_dir = resolve_mintpy_dir_for_query(&ws_canon);
+    if let Ok(meta) = fs::symlink_metadata(&mintpy_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(insar_err(
+                "INSAR_SYMLINK_REJECTED",
+                "MintPy 输出目录禁止符号链接",
+            ));
+        }
+    }
+    let mintpy_canon = fs::canonicalize(&mintpy_dir)
+        .map_err(|_| insar_err("INSAR_WORKSPACE_DENIED", "MintPy 输出目录不可访问"))?;
+    if !mintpy_canon.starts_with(&ws_canon) {
+        return Err(insar_err(
+            "INSAR_WORKSPACE_DENIED",
+            "MintPy 输出目录越出已授权工作区边界",
+        ));
+    }
     let controller = ProcessTreeController::new();
     let cfg = serde_json::json!({
-        "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
+        "mintpy_dir": mintpy_canon.to_string_lossy().to_string(),
         "lat": req.lat,
         "lon": req.lon,
         "row": req.row,
@@ -12151,5 +12169,31 @@ with tempfile.TemporaryDirectory() as tmp:
         assert!(validate_apply_corrections_params(&bad_req).is_err());
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_pixel_rejects_symlinked_mintpy_directory_before_worker() {
+        let root =
+            std::env::temp_dir().join(format!("eostage_mintpy_qp_sym_{}", std::process::id()));
+        let ws = root.join("ws");
+        let ext = root.join("ext");
+        fs::create_dir_all(&ws).expect("create ws");
+        fs::create_dir_all(&ext).expect("create ext");
+        std::os::unix::fs::symlink(&ext, ws.join("mintpy")).expect("symlink mintpy");
+
+        let req = InsarQueryPixelRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            conda_env_path: None,
+            row: Some(0),
+            col: Some(0),
+            lat: None,
+            lon: None,
+            fit_model: None,
+            compare_reference_lalo: None,
+        };
+        let err = query_pixel(&root, &req).expect_err("symlinked mintpy dir must fail");
+        assert_eq!(err.code, "INSAR_SYMLINK_REJECTED");
+        let _ = fs::remove_dir_all(&root);
     }
 }

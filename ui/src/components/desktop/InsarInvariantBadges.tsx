@@ -104,6 +104,16 @@ function localizeInvariantValue(
         return t("panels.hyp3.invValContained");
       case "non-finite":
         return t("panels.hyp3.invValNonFinite");
+      case "unknown":
+        return t("panels.hyp3.invValUnknown");
+      case "in_bounds reference pixel":
+        return t("panels.hyp3.invThreshRefInBounds");
+      case "unmasked reference pixel":
+        return t("panels.hyp3.invThreshRefUnmasked");
+      case "maskTempCoh.h5 present":
+        return t("panels.hyp3.invThreshRefMaskPresent");
+      case "0 <= row < n_rows, 0 <= col < n_cols":
+        return t("panels.hyp3.invThreshBoundsGridRange");
       case "matching dimensions, transform, and CRS across companion layers":
         return t("panels.hyp3.invThreshCrsMatching");
       case "explicit EPSG/UTM_ZONE and X_FIRST/Y_FIRST/X_STEP/Y_STEP":
@@ -152,6 +162,35 @@ function formatRawInvariantValue(val: unknown): string {
   }
 }
 
+function localizeOrbitDir(raw: string, t: ReturnType<typeof useI18n>["t"]): string {
+  const norm = raw.trim().toUpperCase();
+  if (norm === "ASCENDING") return t("panels.hyp3.invOrbitAscending");
+  if (norm === "DESCENDING") return t("panels.hyp3.invOrbitDescending");
+  if (norm === "UNKNOWN" || norm === "UNKNOWN_OR_INVALID" || !norm) {
+    return t("panels.hyp3.invValUnknown");
+  }
+  return raw.trim();
+}
+
+function localizeWavelengthToken(raw: string, t: ReturnType<typeof useI18n>["t"]): string {
+  let cleaned = raw.trim();
+  // Unwrap legacy Rust Debug Option<f64> formatting like "Some(0.05546576) m" or "None m".
+  const someMatch = cleaned.match(/^Some\(\s*([0-9.eE+-]+)\s*\)(?:\s*m)?$/);
+  if (someMatch) {
+    const n = Number.parseFloat(someMatch[1]);
+    return Number.isFinite(n) && n > 0 ? `${n.toFixed(6)} m` : t("panels.hyp3.invValUnknown");
+  }
+  if (/^None(?:\s*m)?$/i.test(cleaned) || /^unknown$/i.test(cleaned)) {
+    return t("panels.hyp3.invValUnknown");
+  }
+  cleaned = cleaned.replace(/\s*m$/i, "").trim();
+  const parsed = Number.parseFloat(cleaned);
+  if (Number.isFinite(parsed) && parsed > 0) {
+    return `${parsed.toFixed(6)} m`;
+  }
+  return t("panels.hyp3.invValUnknown");
+}
+
 function localizeInvariantMessage(
   code: string,
   rawMsg: string,
@@ -188,6 +227,16 @@ function localizeInvariantMessage(
     if (msg.includes("no companion MintPy HDF5 layers were supplied")) {
       return t("panels.hyp3.invMsgCrsNoCompanions");
     }
+    const mismatchMatch = msg.match(
+      /^GRID_OR_CRS_MISMATCH:\s*companion layer\(s\) disagree with primary grid (\S+)\s*\(crs=([^)]+)\):\s*(.+)$/,
+    );
+    if (mismatchMatch) {
+      return t("panels.hyp3.invMsgCrsMismatch", {
+        grid: mismatchMatch[1],
+        crs: mismatchMatch[2],
+        details: mismatchMatch[3],
+      });
+    }
     if (msg.includes("CRS or affine transform metadata is incomplete")) {
       const m = msg.match(/across (\d+) companion/);
       return t("panels.hyp3.invMsgCrsIncomplete", { count: m?.[1] ?? "0" });
@@ -201,6 +250,27 @@ function localizeInvariantMessage(
     if (msg.includes("REF_Y/REF_X metadata is missing")) {
       return t("panels.hyp3.invMsgRefMissing");
     }
+    if (msg.includes("Reference pixel is missing or out of grid bounds")) {
+      return t("panels.hyp3.invMsgRefMissingOrOob");
+    }
+    if (msg.includes("Reference pixel is masked (valid_mask == 0 or fill)")) {
+      return t("panels.hyp3.invMsgRefMaskedGeneric");
+    }
+    if (msg.includes("Reference pixel mask status was not reported by backend")) {
+      return t("panels.hyp3.invMsgRefMaskUnreported");
+    }
+    if (msg.includes("Mask file is absent; reference and target masking could not be verified")) {
+      return t("panels.hyp3.invMsgRefMaskAbsent");
+    }
+    if (msg.includes("Reference pixel REF_DATE displacement is non-finite")) {
+      return t("panels.hyp3.invMsgRefNoTsGeneric");
+    }
+    if (msg.includes("Reference pixel temporal coherence is non-finite")) {
+      return t("panels.hyp3.invMsgRefNoTcohGeneric");
+    }
+    if (msg.includes("Reference pixel DEM height is non-finite")) {
+      return t("panels.hyp3.invMsgRefNoDemGeneric");
+    }
     let m = msg.match(/Reference pixel \(([^)]+)\) is out of grid bounds \(([^)]+)\)/);
     if (m) return t("panels.hyp3.invMsgRefOob", { pixel: m[1], grid: m[2] });
     m = msg.match(/Reference pixel \(([^)]+)\) is masked or contains non-finite/);
@@ -210,10 +280,14 @@ function localizeInvariantMessage(
     if (msg.includes("REF_DATE attribute is missing")) {
       return t("panels.hyp3.invMsgRefNoDate");
     }
+    m = msg.match(/Reference pixel residual \|ts\[ref_date,\s*([^\]]+)\]\|\s*=\s*([^\s]+)\s*m exceeds 1e-6 m tolerance/);
+    if (m) return t("panels.hyp3.invMsgRefResidual", { pixel: m[1], value: m[2] });
     m = msg.match(/Reference pixel \(([^)]+)\) has missing or non-finite REF_DATE displacement/);
     if (m) return t("panels.hyp3.invMsgRefNoTs", { pixel: m[1] });
     m = msg.match(/Reference pixel \(([^)]+)\) has missing or non-finite temporal coherence/);
     if (m) return t("panels.hyp3.invMsgRefNoTcoh", { pixel: m[1] });
+    m = msg.match(/temporal coherence \(([\d.]+)\) fails >= ([\d.]+) check/);
+    if (m) return t("panels.hyp3.invMsgRefLowTcoh", { tcoh: m[1], min: m[2] });
     m = msg.match(/temporal coherence \(([\d.]+)\) is below recommended ([\d.]+)/);
     if (m) return t("panels.hyp3.invMsgRefLowTcoh", { tcoh: m[1], min: m[2] });
     m = msg.match(/companion check\(s\) could not be evaluated \(missing: ([^)]+)\)/);
@@ -228,21 +302,45 @@ function localizeInvariantMessage(
     if (msg.includes("Epoch date list is empty")) {
       return t("panels.hyp3.invMsgEpochEmpty");
     }
+    let m = msg.match(/Epoch at index (\d+) \('([^']*)'\) is not a valid Gregorian YYYYMMDD date/);
+    if (m) return t("panels.hyp3.invMsgEpochInvalidDate", { idx: m[1], date: m[2] });
+    m = msg.match(/Epochs are not strictly monotonic at index (\d+) \('([^']*)'\)/);
+    if (m) return t("panels.hyp3.invMsgEpochNonMonotonic", { idx: m[1], date: m[2] });
+    m = msg.match(/Time-series length \((\d+)\) does not match epoch count \((\d+)\)/);
+    if (m) return t("panels.hyp3.invMsgEpochLengthMismatch", { seriesLen: m[1], epochCount: m[2] });
     if (msg.includes("per-pixel finiteness is evaluated on point queries")) {
-      const m = msg.match(/^(\d+) epochs/);
-      return t("panels.hyp3.invMsgEpochSummary", { count: m?.[1] ?? "0" });
+      const m2 = msg.match(/^(\d+) epochs/);
+      return t("panels.hyp3.invMsgEpochSummary", { count: m2?.[1] ?? "0" });
     }
     if (msg.includes("finite values preserved")) {
-      const m = msg.match(/^(\d+) epochs/);
-      return t("panels.hyp3.invMsgEpochPass", { count: m?.[1] ?? "0" });
+      const m2 = msg.match(/^(\d+) epochs/);
+      return t("panels.hyp3.invMsgEpochPass", { count: m2?.[1] ?? "0" });
     }
     if (msg.includes("contains NaN/Inf values")) {
       return t("panels.hyp3.invMsgEpochNonFinite");
     }
   }
   if (code === "INV-ORBIT-006") {
-    const m = msg.match(/Single-track workspace audit \(orbit=([^,]+), wavelength=([^)]+)\)/);
-    if (m) return t("panels.hyp3.invMsgOrbitSingle", { orbit: m[1], wavelength: m[2] });
+    const singleMatch = msg.match(
+      /^Single-track workspace audit \(orbit=([^,]+),\s*wavelength=(.+)\)\.$/,
+    );
+    if (singleMatch) {
+      return t("panels.hyp3.invMsgOrbitSingle", {
+        orbit: localizeOrbitDir(singleMatch[1], t),
+        wavelength: localizeWavelengthToken(singleMatch[2], t),
+      });
+    }
+    const dualMismatch = msg.match(
+      /^ORBIT_GEOMETRY_MISMATCH:\s*primary \(orbit=([^,]+),\s*wavelength=([^)]+)\)\s*vs comparison \(orbit=([^,]+),\s*wavelength=([^)]+)\)\.$/,
+    );
+    if (dualMismatch) {
+      return t("panels.hyp3.invMsgOrbitDualMismatch", {
+        primaryOrbit: localizeOrbitDir(dualMismatch[1], t),
+        primaryWavelength: localizeWavelengthToken(dualMismatch[2], t),
+        compOrbit: localizeOrbitDir(dualMismatch[3], t),
+        compWavelength: localizeWavelengthToken(dualMismatch[4], t),
+      });
+    }
     if (msg.includes("share matching canonical orbit pass direction")) {
       return t("panels.hyp3.invMsgOrbitDualPass");
     }
@@ -292,8 +390,55 @@ function localizeInvariantRemediation(
   if (rem.includes("Consider moving the reference point to bedrock")) {
     return t("panels.hyp3.invRemRefLowTcoh");
   }
+  if (rem.includes("Re-run reference_point stage on a stable coherent pixel")) {
+    return t("panels.hyp3.invRemRefRerun");
+  }
+  if (rem.includes("Select a valid reference pixel strictly inside the raster grid")) {
+    return t("panels.hyp3.invRemRefInsideGrid");
+  }
+  if (rem.includes("Relocate the reference point to an unmasked, stable coherent scatterer") ||
+      rem.includes("Relocate reference pixel to an unmasked, coherent scatterer")) {
+    return t("panels.hyp3.invRemRefUnmasked");
+  }
+  if (rem.includes("Relocate the reference point to a pixel with valid DEM elevation") ||
+      rem.includes("Relocate reference pixel to valid DEM coverage")) {
+    return t("panels.hyp3.invRemRefDem");
+  }
+  if (rem.includes("Update REF_DATE to a valid epoch present in timeseries.h5")) {
+    return t("panels.hyp3.invRemRefDate");
+  }
+  if (rem.includes("Re-reference timeseries.h5 to (REF_DATE, REF_Y, REF_X)")) {
+    return t("panels.hyp3.invRemRefRereference");
+  }
+  if (rem.includes("Re-reference timeseries.h5 to a valid unmasked pixel at REF_DATE")) {
+    return t("panels.hyp3.invRemRefValidUnmasked");
+  }
+  if (rem.includes("Relocate the reference point to a coherent pixel") ||
+      rem.includes("Relocate reference pixel to a coherent scatterer") ||
+      rem.includes("Relocate reference pixel to a finite coherent scatterer") ||
+      rem.includes("Select a coherent reference pixel (>= 0.70)")) {
+    return t("panels.hyp3.invRemRefCoherent");
+  }
+  if (rem.includes("Verify timeseries.h5 contains a non-empty 'date' dataset")) {
+    return t("panels.hyp3.invRemEpochNonEmpty");
+  }
+  if (rem.includes("Rebuild timeseries.h5 date vector with valid YYYYMMDD epochs")) {
+    return t("panels.hyp3.invRemEpochRebuildDates");
+  }
+  if (rem.includes("Sort and deduplicate epochs in timeseries.h5")) {
+    return t("panels.hyp3.invRemEpochSortDedup");
+  }
+  if (rem.includes("Rebuild timeseries.h5 so displacement samples align 1-to-1 with dates")) {
+    return t("panels.hyp3.invRemEpochAlignSamples");
+  }
+  if (rem.includes("Choose an unmasked pixel or inspect maskTempCoh.h5")) {
+    return t("panels.hyp3.invRemEpochUnmasked");
+  }
   if (rem.includes("Populate canonical ORBIT_DIRECTION")) {
     return t("panels.hyp3.invRemOrbitMetadata");
+  }
+  if (rem.includes("Never directly difference or average ascending and descending LOS rasters")) {
+    return t("panels.hyp3.invRemOrbitDualDecomp");
   }
   if (code === "INV-BOUNDS-007" && rem.includes("Query coordinates strictly")) {
     return t("panels.hyp3.invRemBoundsInside");

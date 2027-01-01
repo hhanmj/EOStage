@@ -894,6 +894,17 @@ test("R1 P2-1 & P2-3: unlocked Step 05 renders honest single-pair D-InSAR summar
     // Reopen CTA pushes layer again
     fireEvent.click(view.getByTestId("insar-step05-reopen-dinsar-map-btn"));
     assert.equal(pushedLayers.length, 2);
+
+    // Switch back to unrun SBAS -> Step 04 unskipped, Step 05 shows SBAS empty state (never stale D-InSAR card)
+    fireEvent.click(view.getByTestId("insar-classic-family-sbas-btn"));
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("insar-step05-dinsar-summary-card"), null);
+      assert.ok(view.queryByTestId("insar-step05-goto-pipeline-btn") !== null);
+    });
+    assert.equal(
+      view.getByTestId("insar-module-04-btn").getAttribute("data-skipped"),
+      null,
+    );
   } finally {
     setHyp3TestAdapter(null);
     setInsarDinsarTestAdapterForTests(null);

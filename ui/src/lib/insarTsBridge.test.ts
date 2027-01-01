@@ -21,6 +21,7 @@ import {
   insarTsWorkspaceSummary,
   isBoundsAuthError,
   isFiniteNumber,
+  isWorkspaceConfinementError,
   normalizePointResponse,
   normalizeProfileResponse,
   normalizeYyyyMmDd,
@@ -217,6 +218,20 @@ test("extractShellErrorText parses structured ShellError objects without [object
   );
   assert.equal(isBoundsAuthError({ code: "INSAR_TS_ERROR", context: "INV-BOUNDS-007: denied" }), true);
   assert.equal(isBoundsAuthError({ code: "OTHER", context: "nope" }), false);
+  for (const tok of [
+    "INV-BOUNDS-007",
+    "WORKSPACE_UNAUTHORIZED",
+    "SYMLINK_REJECTED",
+    "PATH_TRAVERSAL",
+    "OUTSIDE_WORKSPACE",
+    "INSAR_WORKSPACE_DENIED",
+    "INSAR_SYMLINK_REJECTED",
+    "INSAR_TS_HOST_UNAVAILABLE",
+  ]) {
+    assert.equal(isWorkspaceConfinementError({ code: tok, message: "blocked" }), true, tok);
+    assert.equal(isWorkspaceConfinementError({ code: "ERR", context: `${tok}: denied` }), true, tok);
+  }
+  assert.equal(isWorkspaceConfinementError({ code: "NETWORK_TIMEOUT", message: "timeout" }), false);
 });
 
 test("payload builders match Rust deny_unknown_fields contract, enforce coord exclusivity, and preserve zero values", () => {
@@ -668,9 +683,30 @@ test("Slice 3b i18n keys exist across zh-CN, en, and ja with zero banned words",
     "invBounds007Title",
     "invValAssumedPositiveToward",
     "invValPositiveToward",
+    "invValUnknown",
+    "invOrbitAscending",
+    "invOrbitDescending",
     "invMsgAliasNoPairs",
     "invMsgSignDefault",
     "invMsgCrsNoCompanions",
+    "invMsgCrsMismatch",
+    "invMsgOrbitSingle",
+    "invMsgOrbitDualMismatch",
+    "invMsgRefMissingOrOob",
+    "invMsgRefMaskAbsent",
+    "invMsgRefResidual",
+    "invMsgEpochInvalidDate",
+    "invMsgEpochNonMonotonic",
+    "invMsgEpochLengthMismatch",
+    "invThreshRefInBounds",
+    "invThreshRefUnmasked",
+    "invThreshRefMaskPresent",
+    "invThreshBoundsGridRange",
+    "invRemOrbitDualDecomp",
+    "inversionTropoUnknownNotRecorded",
+    "inversionTropoUnknownReapplyBlocked",
+    "step05DinsarEmptyTitle",
+    "step05DinsarEmptyDesc",
     "weatherEra5AttributionArco",
     "weatherEra5AttributionEcmwf",
     "dinsarCoherenceThresholdLabel",

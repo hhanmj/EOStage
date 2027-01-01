@@ -8662,9 +8662,21 @@ pub async fn insar_mintpy_query_pixel(
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let ws_root =
+            crate::insar_ts_commands::authorize_workspace_root(&app, &request.workspace_dir)
+                .map_err(|err| {
+                    let mut shell_err =
+                        ShellError::with_code("INSAR_WORKSPACE_DENIED", "insar_mintpy.error");
+                    shell_err.context = Some(crate::external_gis_bridge::redact_sensitive_text(
+                        &err.to_string(),
+                    ));
+                    shell_err
+                })?;
         let data_dir =
             crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
-        crate::insar_mintpy::query_pixel(&data_dir, &request)
+        let mut confined_req = request;
+        confined_req.workspace_dir = ws_root.to_string_lossy().to_string();
+        crate::insar_mintpy::query_pixel(&data_dir, &confined_req)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?

@@ -438,6 +438,39 @@ export function isBoundsAuthError(err: unknown): boolean {
   return text.includes("INV-BOUNDS-007");
 }
 
+const WORKSPACE_CONFINEMENT_ERROR_TOKENS = [
+  "INV-BOUNDS-007",
+  "WORKSPACE_UNAUTHORIZED",
+  "SYMLINK_REJECTED",
+  "PATH_TRAVERSAL",
+  "OUTSIDE_WORKSPACE",
+  "INSAR_WORKSPACE_DENIED",
+  "INSAR_SYMLINK_REJECTED",
+  "INSAR_TS_HOST_UNAVAILABLE",
+] as const;
+
+/**
+ * Returns true when an error represents a terminal workspace-confinement,
+ * authorization, or symlink rejection that must NEVER fall back to an
+ * alternative reader.
+ */
+export function isWorkspaceConfinementError(err: unknown): boolean {
+  const text = extractShellErrorText(err, "");
+  if (WORKSPACE_CONFINEMENT_ERROR_TOKENS.some((tok) => text.includes(tok))) {
+    return true;
+  }
+  if (err && typeof err === "object") {
+    const code = (err as Record<string, unknown>).code;
+    if (
+      typeof code === "string" &&
+      WORKSPACE_CONFINEMENT_ERROR_TOKENS.some((tok) => code.includes(tok))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizeStatus(raw: unknown): InsarTsQueryStatus {
   if (raw === "masked_nodata") return "masked_nodata";
   if (raw === "out_of_bounds") return "out_of_bounds";

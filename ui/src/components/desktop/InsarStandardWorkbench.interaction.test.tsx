@@ -5934,6 +5934,7 @@ test("Codex R3-1 + R3-2: post-correction rebuild honors concurrent jet_r click a
     timeseries_base_path: null,
     timeseries_base_sha256: null,
     peak_memory_bytes: null,
+    custom_cfg_tropo: "no",
     updated_at: "2026-12-25T00:00:00Z",
     error: null,
     logs_tail: [],

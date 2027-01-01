@@ -191,6 +191,8 @@ export interface InsarMintpyResultPanelProps {
   deramp: "no" | "linear" | "quadratic";
   troposphere: Hyp3MintpyTropoMethod;
   troposphereLocked?: boolean;
+  /** True when a completed run_status.json omitted or stored an unrecognized tropo mode. */
+  troposphereUnknown?: boolean;
   topographicResidual: boolean;
   tempCohThreshold: string;
   referenceLalo: string;
@@ -295,6 +297,7 @@ export function InsarMintpyResultPanel({
   deramp,
   troposphere,
   troposphereLocked = false,
+  troposphereUnknown = false,
   topographicResidual,
   tempCohThreshold,
   referenceLalo,
@@ -737,7 +740,7 @@ export function InsarMintpyResultPanel({
       stackName,
       sourceKind,
       deramp,
-      troposphere: troposphere,
+      troposphere: troposphereUnknown ? null : troposphere,
       topographicResidual,
       deformationTifPath,
       coherenceTifPath,
@@ -801,7 +804,8 @@ export function InsarMintpyResultPanel({
         gdalVersion: overview.provenance?.gdal_version ?? null,
         algorithm: overview.provenance?.algorithm || "SBAS",
         deramp: overview.provenance?.deramp ?? deramp,
-        troposphere: overview.provenance?.troposphere ?? troposphere,
+        troposphere:
+          overview.provenance?.troposphere ?? (troposphereUnknown ? null : troposphere),
         topographicResidual:
           overview.provenance?.topographic_residual ?? String(topographicResidual),
         activeVelocityFile: overview.provenance?.active_velocity_file ?? null,
@@ -829,6 +833,7 @@ export function InsarMintpyResultPanel({
     stackName,
     topographicResidual,
     troposphere,
+    troposphereUnknown,
     validPixelCount,
     velocityMinSpatialCoh,
     workspaceDir,
@@ -1820,10 +1825,22 @@ export function InsarMintpyResultPanel({
             </label>
             <SpSelect
               data-testid="insar-tropo-select"
-              value={troposphere}
-              onChange={(v) => onChangeTroposphere(v as Hyp3MintpyTropoMethod)}
+              value={troposphereUnknown ? "__unknown__" : troposphere}
+              onChange={(v) => {
+                if (v !== "__unknown__") {
+                  onChangeTroposphere(v as Hyp3MintpyTropoMethod);
+                }
+              }}
               disabled={troposphereLocked}
               options={[
+                ...(troposphereUnknown
+                  ? [
+                      {
+                        value: "__unknown__",
+                        label: t("panels.hyp3.inversionTropoUnknownNotRecorded"),
+                      },
+                    ]
+                  : []),
                 { value: "pyaps", label: t("panels.hyp3.inversionTropoPyaps") },
                 { value: "opera", label: t("panels.hyp3.inversionTropoOpera") },
                 { value: "gacos", label: t("panels.hyp3.inversionTropoGacos") },
@@ -1834,7 +1851,9 @@ export function InsarMintpyResultPanel({
             {troposphereLocked && (
               <div className="space-y-1">
                 <p data-testid="insar-tropo-locked-hint" className="text-xs text-sp-text-muted leading-snug">
-                  {t("panels.hyp3.inversionTropoLockedHint")}
+                  {troposphereUnknown
+                    ? t("panels.hyp3.inversionTropoUnknownReapplyBlocked")
+                    : t("panels.hyp3.inversionTropoLockedHint")}
                 </p>
                 {onReturnToStep04 && (
                   <button
