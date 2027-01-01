@@ -201,6 +201,28 @@ test("resolveAuthorizedTsTargetWithMovedFallback recovers stale absolute mintpy_
       mintpy_rel_dir: "04_Inversion_Runs/run1/mintpy",
     },
   );
+  // dot R2 P1-1: copied runB under shared registered root /proj carrying stale
+  // sibling /proj/runA/mintpy MUST bind to runB/mintpy (NEVER query sibling runA!).
+  assert.equal(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/proj/runB",
+      "/proj/runA/mintpy",
+      ["/proj"],
+    ),
+    null,
+  );
+  assert.deepEqual(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/proj/runB",
+      "/proj/runA/mintpy",
+      ["/proj"],
+      { allowMovedAbsoluteFallback: true },
+    ),
+    {
+      workspace_dir: "/proj",
+      mintpy_rel_dir: "runB/mintpy",
+    },
+  );
 });
 
 test("extractShellErrorText parses structured ShellError objects without [object Object]", () => {
@@ -684,6 +706,9 @@ test("Slice 3b i18n keys exist across zh-CN, en, and ja with zero banned words",
     "invValAssumedPositiveToward",
     "invValPositiveToward",
     "invValUnknown",
+    "invValTrue",
+    "invValFalse",
+    "invValOrbitStruct",
     "invOrbitAscending",
     "invOrbitDescending",
     "invMsgAliasNoPairs",
@@ -707,6 +732,7 @@ test("Slice 3b i18n keys exist across zh-CN, en, and ja with zero banned words",
     "inversionTropoUnknownReapplyBlocked",
     "step05DinsarEmptyTitle",
     "step05DinsarEmptyDesc",
+    "step05DinsarEmptyCtaBtn",
     "weatherEra5AttributionArco",
     "weatherEra5AttributionEcmwf",
     "dinsarCoherenceThresholdLabel",

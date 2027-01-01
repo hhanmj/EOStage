@@ -2083,25 +2083,34 @@ export function InsarProcessingPage({
         }
       : null;
 
+    const isDinsarFamily = workflowFamily === "dinsar";
     const summaryParts: string[] = [];
-    if (inversionRuntime?.activeStackName) {
-      summaryParts.push(`${inversionRuntime.epochCount} epochs / ${inversionRuntime.pairCount} pairs`);
-    }
-    if (baselineNetwork) {
+    if (isDinsarFamily) {
+      summaryParts.push("workflow=dinsar");
+      if (activeDinsarPair) {
+        summaryParts.push(
+          `pair=${activeDinsarPair.reference_date || "?"}->${activeDinsarPair.secondary_date || "?"}`,
+        );
+      }
+    } else {
+      if (inversionRuntime?.activeStackName) {
+        summaryParts.push(`${inversionRuntime.epochCount} epochs / ${inversionRuntime.pairCount} pairs`);
+      }
+      if (baselineNetwork) {
+        summaryParts.push(
+          `components=${baselineNetwork.componentCount} (${baselineNetwork.componentCount <= 1 ? "connected" : "disconnected"})`
+        );
+      }
+      summaryParts.push(`pairing=${pairingMode}`);
+      if (pairingMode !== "manual") {
+        summaryParts.push(`maxTemp=${maxTemporalDaysText.trim() || "0"}d`);
+        summaryParts.push(`maxBperp=${maxPerpBaselineText.trim() || "0"}m`);
+      }
       summaryParts.push(
-        `components=${baselineNetwork.componentCount} (${baselineNetwork.componentCount <= 1 ? "connected" : "disconnected"})`
+        `step04(tropo=${step04Params.tropoMethod}, unwrap=${step04Params.unwrapErrorMethod}, coh=${step04Params.coherenceThreshold.trim() || "0.4"}, ref=${step04Params.referenceLalo.trim() || "auto"})`
       );
     }
-    summaryParts.push(`pairing=${pairingMode}`);
-    if (pairingMode !== "manual") {
-      summaryParts.push(`maxTemp=${maxTemporalDaysText.trim() || "0"}d`);
-      summaryParts.push(`maxBperp=${maxPerpBaselineText.trim() || "0"}m`);
-    }
-    summaryParts.push(
-      `step04(tropo=${step04Params.tropoMethod}, unwrap=${step04Params.unwrapErrorMethod}, coh=${step04Params.coherenceThreshold.trim() || "0.4"}, ref=${step04Params.referenceLalo.trim() || "auto"})`
-    );
 
-    const isDinsarFamily = workflowFamily === "dinsar";
     const activeDinsarForContext = isDinsarFamily ? activeDinsarPair : null;
     const activeSbasOverview = isDinsarFamily ? null : overviewMetrics;
     const activeSbasResults = isDinsarFamily ? null : resultMetrics;

@@ -88,9 +88,42 @@ function localizeInvariantValue(
     }
     return String(val);
   }
-  if (typeof val === "boolean") return val ? "true" : "false";
+  if (typeof val === "boolean") {
+    return val ? t("panels.hyp3.invValTrue") : t("panels.hyp3.invValFalse");
+  }
+  if (typeof val === "object" && !Array.isArray(val)) {
+    const rec = val as Record<string, unknown>;
+    if ("primary_orbit" in rec || "comparison_orbit" in rec) {
+      const primaryOrbit =
+        typeof rec.primary_orbit === "string"
+          ? localizeOrbitDir(rec.primary_orbit, t)
+          : t("panels.hyp3.invValUnknown");
+      const compOrbit =
+        typeof rec.comparison_orbit === "string"
+          ? localizeOrbitDir(rec.comparison_orbit, t)
+          : t("panels.hyp3.invValUnknown");
+      const primaryWl =
+        typeof rec.primary_wavelength_m === "number" && Number.isFinite(rec.primary_wavelength_m) && rec.primary_wavelength_m > 0
+          ? `${rec.primary_wavelength_m.toFixed(6)} m`
+          : t("panels.hyp3.invValUnknown");
+      const compWl =
+        typeof rec.comparison_wavelength_m === "number" && Number.isFinite(rec.comparison_wavelength_m) && rec.comparison_wavelength_m > 0
+          ? `${rec.comparison_wavelength_m.toFixed(6)} m`
+          : t("panels.hyp3.invValUnknown");
+      return t("panels.hyp3.invValOrbitStruct", {
+        primaryOrbit,
+        primaryWavelength: primaryWl,
+        compOrbit,
+        compWavelength: compWl,
+      });
+    }
+  }
   if (typeof val === "string") {
     const trimmed = val.trim();
+    const upper = trimmed.toUpperCase();
+    if (upper === "ASCENDING") return t("panels.hyp3.invOrbitAscending");
+    if (upper === "DESCENDING") return t("panels.hyp3.invOrbitDescending");
+    if (upper === "UNKNOWN_OR_INVALID") return t("panels.hyp3.invValUnknown");
     switch (trimmed) {
       case "assumed_positive_toward_satellite":
         return t("panels.hyp3.invValAssumedPositiveToward");

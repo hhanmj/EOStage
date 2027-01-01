@@ -400,7 +400,7 @@ pub(crate) fn authorize_workspace_root(
     authorize_workspace_root_from_sources(raw_workspace_dir, &v2_roots, &materialized)
 }
 
-fn has_confined_mintpy_output(candidate_dir: &Path, ws_root_canon: &Path) -> bool {
+pub(crate) fn has_confined_mintpy_output(candidate_dir: &Path, ws_root_canon: &Path) -> bool {
     let Ok(dir_meta) = std::fs::symlink_metadata(candidate_dir) else {
         return false;
     };
@@ -433,6 +433,63 @@ fn has_confined_mintpy_output(candidate_dir: &Path, ws_root_canon: &Path) -> boo
             .map(|c| crate::acp_host::strip_windows_verbatim_prefix(&c))
             .is_some_and(|c| c.starts_with(&cand_canon) && c.starts_with(ws_root_canon))
     })
+}
+
+/// Shared confined MintPy directory resolver used by both `insar_ts_commands` and
+/// `insar_mintpy`: checks `<ws>/mintpy` first, then flat `<ws>` ONLY when it
+/// contains confined non-symlink MintPy HDF5 outputs, and never climbs above `<ws>`.
+pub(crate) fn resolve_confined_mintpy_dir(ws_root_canon: &Path) -> Option<PathBuf> {
+    let nested_mintpy = ws_root_canon.join("mintpy");
+    if has_confined_mintpy_output(&nested_mintpy, ws_root_canon) {
+        return Some(crate::acp_host::strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(nested_mintpy).ok()?,
+        ));
+    }
+    if has_confined_mintpy_output(ws_root_canon, ws_root_canon) {
+        return Some(crate::acp_host::strip_windows_verbatim_prefix(
+            ws_root_canon,
+        ));
+    }
+    None
+}
+
+/// Validates that `mintpy_dir` is a non-symlink canonical directory strictly
+/// inside `ws_root_canon` and that none of its confined subdirectories or HDF5
+/// artifacts are symlinks or escape confinement.
+pub(crate) fn verify_confined_mintpy_artifacts(
+    mintpy_dir: &Path,
+    ws_root_canon: &Path,
+) -> Result<PathBuf, TsEngineError> {
+    let ws_canon = crate::acp_host::strip_windows_verbatim_prefix(ws_root_canon);
+    let meta = std::fs::symlink_metadata(mintpy_dir).map_err(|_| {
+        TsEngineError::new(
+            "INV-BOUNDS-007",
+            "MintPy output directory does not exist or is inaccessible",
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "symlinks are forbidden for MintPy output directory",
+        ));
+    }
+    reject_symlink_ancestors(mintpy_dir)?;
+    let mintpy_canon = crate::acp_host::strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(mintpy_dir).map_err(|_| {
+            TsEngineError::new(
+                "INV-BOUNDS-007",
+                "failed to canonicalize MintPy output directory",
+            )
+        })?,
+    );
+    if !mintpy_canon.is_dir() || !mintpy_canon.starts_with(&ws_canon) {
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "MintPy output directory escapes authorized workspace root",
+        ));
+    }
+    crate::insar_ts_engine::verify_no_mintpy_symlinks(&mintpy_canon)?;
+    Ok(mintpy_canon)
 }
 
 fn read_persisted_run_status_mintpy_dirs(ws_root_canon: &Path) -> Vec<String> {
@@ -504,12 +561,12 @@ fn resolve_moved_workspace_mintpy_rel_dir(
         if !target_missing_or_outside {
             return None;
         }
-        let nested_mintpy = ws_root_canon.join("mintpy");
-        if has_confined_mintpy_output(&nested_mintpy, &ws_root_canon) {
-            return Some("mintpy".to_owned());
-        }
-        if has_confined_mintpy_output(&ws_root_canon, &ws_root_canon) {
-            return Some(".".to_owned());
+        if let Some(resolved) = resolve_confined_mintpy_dir(&ws_root_canon) {
+            return Some(if resolved == ws_root_canon {
+                ".".to_owned()
+            } else {
+                "mintpy".to_owned()
+            });
         }
         return None;
     }

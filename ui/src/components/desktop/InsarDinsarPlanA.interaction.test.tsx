@@ -912,3 +912,91 @@ test("R1 P2-1 & P2-3: unlocked Step 05 renders honest single-pair D-InSAR summar
     cleanup();
   }
 });
+
+test("dot R2 P2-3: empty D-InSAR Step 05 CTA routes to Step 02 Cloud Jobs and Assistant context omits SBAS/Step04 draft params", async () => {
+  setHyp3TestAdapter({
+    getState: async () => ({
+      earthdata_readiness: "ready",
+      prefs: { deployment: "basic", default_output_dir: "/tmp/hyp3" },
+      jobs: [],
+      active_downloads: [],
+    }),
+  });
+  const capturedContexts: Array<Record<string, unknown>> = [];
+  const view = render(
+    React.createElement(InsarProcessingPage, {
+      scenes: [],
+      initialViewMode: "classic_steps",
+      onOpenAccountSettings: () => {},
+      assistantBridgeOverride: {
+        channelsGet: async () => [{
+          id: "dinsar-r2-openai",
+          display_name: "D-InSAR R2",
+          protocol: "openai_chat_completions",
+          base_url: "https://example.invalid/v1",
+          model: "dinsar-model",
+          models: [{ id: "dinsar-model", input_types: ["text"], reasoning_levels: [] }],
+          key_ready: true,
+          is_default: true,
+        }],
+        disabledItemsGet: async () => ({
+          disabled_providers: [],
+          disabled_models: [],
+          disabled_skills: [],
+        }),
+        sessionsList: async () => [],
+        sessionsCreate: async () => ({ session_id: "sess-dinsar-r2", ephemeral: true }) as never,
+        send: async (_sessionId, _text, context) => {
+          if (context?.insar_context) {
+            capturedContexts.push(context.insar_context as Record<string, unknown>);
+          }
+          return "run-dinsar-r2";
+        },
+        streamPoll: async (_sessionId, cursor) => ({
+          cursor: cursor + 1,
+          events: [{
+            seq: cursor + 1,
+            kind: "conclusion",
+            payload: { run_id: "run-dinsar-r2", text: "ok", claims: [] },
+          }],
+        }),
+        runCancel: async () => true,
+      },
+    }),
+  );
+  try {
+    fireEvent.click(view.getByTestId("insar-classic-family-dinsar-btn"));
+    fireEvent.click(view.getByTestId("insar-module-05-btn"));
+    const cta = await waitFor(() => view.getByTestId("insar-step05-dinsar-goto-jobs-btn"));
+    assert.equal(view.queryByTestId("insar-step05-goto-pipeline-btn"), null);
+
+    // Open Assistant and send a prompt to inspect the live D-InSAR context snapshot.
+    fireEvent.click(view.getByTestId("insar-assistant-trigger"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("insar-assistant-status-capsule"));
+      assert.equal(view.queryByTestId("insar-assistant-no-model-banner"), null);
+    });
+    const input = await waitFor(() => view.getByTestId("insar-assistant-input"));
+    fireEvent.change(input, { target: { value: "status" } });
+    fireEvent.click(view.getByTestId("insar-assistant-send-btn"));
+    await waitFor(() => assert.ok(capturedContexts.length >= 1));
+    const netSummary = String(
+      ((capturedContexts[0].inversion as Record<string, unknown> | undefined)?.network_summary as
+        | string
+        | undefined) ?? "",
+    );
+    assert.ok(netSummary.includes("workflow=dinsar"), JSON.stringify(capturedContexts[0]));
+    assert.equal(netSummary.includes("step04("), false, netSummary);
+    assert.equal(netSummary.includes("pairing="), false, netSummary);
+    assert.equal(netSummary.includes("epochs /"), false, netSummary);
+
+    fireEvent.click(cta);
+    await waitFor(() => {
+      assert.equal(view.getByTestId("insar-compose-subview-jobs").getAttribute("data-active"), "true");
+    });
+  } finally {
+    setHyp3TestAdapter(null);
+    view.unmount();
+    cleanup();
+  }
+});

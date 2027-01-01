@@ -400,18 +400,30 @@ export function resolveAuthorizedTsTargetWithMovedFallback(
   registeredWorkspaceRoots?: readonly string[],
   options?: { allowMovedAbsoluteFallback?: boolean },
 ): { workspace_dir: string; mintpy_rel_dir: string } | null {
-  const direct = resolveAuthorizedTsTarget(pipelineWs, mintpyDir, registeredWorkspaceRoots);
-  if (direct) return direct;
-  if (!options?.allowMovedAbsoluteFallback) return null;
+  const cleanPipeline = pipelineWs.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!cleanPipeline) return null;
 
   const rawMintpy = (mintpyDir ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
-  if (!rawMintpy || rawMintpy.includes("\0")) return null;
-  // Never recover from relative parent-traversal attempts.
-  const isAbsolute = rawMintpy.startsWith("/") || /^[A-Za-z]:\//.test(rawMintpy);
-  if (!isAbsolute) return null;
-  if (rawMintpy.split("/").some((seg) => seg === "..")) return null;
+  if (rawMintpy.includes("\0")) return null;
 
-  return resolveAuthorizedTsTarget(pipelineWs, "mintpy", registeredWorkspaceRoots);
+  // Bind candidate `mintpyDir` strictly to the ACTIVE run directory FIRST so a
+  // copied run `/proj/runB` carrying stale sibling `/proj/runA/mintpy` under a
+  // shared registered parent `/proj` NEVER silently queries sibling `runA`.
+  if (rawMintpy) {
+    const isAbsolute = rawMintpy.startsWith("/") || /^[A-Za-z]:\//.test(rawMintpy);
+    const hasParentTraversal = rawMintpy.split("/").some((seg) => seg === "..");
+    if (hasParentTraversal) return null;
+    if (isAbsolute) {
+      const insideActiveRun =
+        rawMintpy === cleanPipeline || rawMintpy.startsWith(`${cleanPipeline}/`);
+      if (!insideActiveRun) {
+        if (!options?.allowMovedAbsoluteFallback) return null;
+        return resolveAuthorizedTsTarget(pipelineWs, "mintpy", registeredWorkspaceRoots);
+      }
+    }
+  }
+
+  return resolveAuthorizedTsTarget(pipelineWs, mintpyDir, registeredWorkspaceRoots);
 }
 
 /** Extracts readable diagnostic text from strings, Errors, or structured Tauri ShellErrors. */

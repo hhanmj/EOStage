@@ -5,6 +5,7 @@ import {
   createInsarMapGenerationTracker,
   formatInsarMetricNumber,
   getInsarOverlayCapabilities,
+  normalizeExecutedTroposphere,
   parseBoundsLatLonToBbox,
   type InsarMapOverlayLayer,
 } from "./insarMapOverlay.ts";
@@ -157,4 +158,49 @@ test("getInsarOverlayCapabilities decouples hyp3_dinsar from local_burst_dinsar 
   assert.equal(mintpyCaps.supportsPixelQuery, true);
   assert.equal(mintpyCaps.supportsDisplayControls, true);
   assert.equal(mintpyCaps.supportsRefRepick, true);
+});
+
+test("normalizeExecutedTroposphere and buildInsarMapOverlayFromResult never leak unnormalized provenance strings", () => {
+  assert.equal(normalizeExecutedTroposphere("pyaps"), "pyaps");
+  assert.equal(normalizeExecutedTroposphere("ERA5"), "pyaps");
+  assert.equal(normalizeExecutedTroposphere("none"), "no");
+  assert.equal(normalizeExecutedTroposphere("height_correlation"), "height_correlation");
+  assert.equal(normalizeExecutedTroposphere("bogus_unrecognized"), null);
+  assert.equal(normalizeExecutedTroposphere(""), null);
+
+  const overlay = buildInsarMapOverlayFromResult({
+    overview: {
+      map_overlay_png_data_url: "data:image/png;base64,AAAA",
+      map_overlay_bounds_latlon: [31.5, 117.0, 32.0, 117.5],
+      provenance: { troposphere: "unrecognized_custom_mode" },
+    },
+    workspaceDir: "/tmp/ws_tropo",
+    troposphere: "height_correlation",
+  });
+  assert.ok(overlay !== null);
+  assert.equal(overlay.provenance.troposphere, "height_correlation");
+
+  const unknownOverlay = buildInsarMapOverlayFromResult({
+    overview: {
+      map_overlay_png_data_url: "data:image/png;base64,AAAA",
+      map_overlay_bounds_latlon: [31.5, 117.0, 32.0, 117.5],
+      provenance: { troposphere: "unrecognized_custom_mode" },
+    },
+    workspaceDir: "/tmp/ws_tropo_unknown",
+    troposphere: null,
+  });
+  assert.ok(unknownOverlay !== null);
+  assert.equal(unknownOverlay.provenance.troposphere, null);
+
+  const normalizedOverlay = buildInsarMapOverlayFromResult({
+    overview: {
+      map_overlay_png_data_url: "data:image/png;base64,AAAA",
+      map_overlay_bounds_latlon: [31.5, 117.0, 32.0, 117.5],
+      provenance: { troposphere: "ERA5" },
+    },
+    workspaceDir: "/tmp/ws_tropo_era5",
+    troposphere: "no",
+  });
+  assert.ok(normalizedOverlay !== null);
+  assert.equal(normalizedOverlay.provenance.troposphere, "pyaps");
 });

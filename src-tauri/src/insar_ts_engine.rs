@@ -2593,7 +2593,7 @@ const CONFINED_MINTPY_FILES: &[&str] = &[
 
 /// Verifies no candidate MintPy subdirectory or HDF5/marker file is a symlink
 /// escaping confinement BEFORE spawning any subprocess or writing any temp file.
-fn verify_no_mintpy_symlinks(mintpy_dir: &Path) -> Result<(), TsEngineError> {
+pub(crate) fn verify_no_mintpy_symlinks(mintpy_dir: &Path) -> Result<(), TsEngineError> {
     let root_canon = fs::canonicalize(mintpy_dir).map_err(|_| {
         TsEngineError::new(
             INV_BOUNDS_007,

@@ -100,6 +100,7 @@ import { emitTopToast } from "@/components/ui/TopCenterToast";
 import {
   buildInsarMapOverlayFromResult,
   createInsarMapGenerationTracker,
+  normalizeExecutedTroposphere,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
 import type { Hyp3DinsarPairResult } from "@/shell/api/insarDinsar";
@@ -976,18 +977,7 @@ export function InsarInversionTab({
       ? overviewMeta.data
       : null;
 
-  const normalizePersistedTropo = useCallback(
-    (raw: string | null | undefined): Hyp3MintpyTropoMethod | null => {
-      const val = (raw ?? "").trim().toLowerCase();
-      if (val === "pyaps" || val === "era5") return "pyaps";
-      if (val === "opera") return "opera";
-      if (val === "gacos") return "gacos";
-      if (val === "height_correlation") return "height_correlation";
-      if (val === "no" || val === "none") return "no";
-      return null;
-    },
-    [],
-  );
+  const normalizePersistedTropo = normalizeExecutedTroposphere;
 
   const executedTropo = useMemo<Hyp3MintpyTropoMethod | null>(
     () =>
@@ -5869,9 +5859,21 @@ export function InsarInversionTab({
                     : t("panels.hyp3.step05EmptyDesc")
                 }
                 primaryAction={{
-                  label: t("panels.hyp3.step05BackToPipelineBtn"),
-                  onClick: () => selectSubStep("04"),
-                  testId: "insar-step05-goto-pipeline-btn",
+                  label: isDinsarView
+                    ? t("panels.hyp3.step05DinsarEmptyCtaBtn")
+                    : t("panels.hyp3.step05BackToPipelineBtn"),
+                  onClick: () => {
+                    if (isDinsarView && onGoToJobs) {
+                      onGoToJobs();
+                    } else if (isDinsarView) {
+                      selectSubStep("03");
+                    } else {
+                      selectSubStep("04");
+                    }
+                  },
+                  testId: isDinsarView
+                    ? "insar-step05-dinsar-goto-jobs-btn"
+                    : "insar-step05-goto-pipeline-btn",
                 }}
               />
               {onOpenLocalHyp3DinsarPair && (

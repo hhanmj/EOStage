@@ -975,7 +975,12 @@ test("InsarInvariantBadges handles INV-ORBIT-006 clean/legacy strings and all IN
                 code: "INV-ORBIT-006",
                 severity: "fail",
                 message: "ORBIT_GEOMETRY_MISMATCH: primary (orbit=ASCENDING, wavelength=0.055466 m) vs comparison (orbit=DESCENDING, wavelength=unknown).",
-                measured_value: null,
+                measured_value: {
+                  primary_orbit: "ASCENDING",
+                  comparison_orbit: "DESCENDING",
+                  primary_wavelength_m: 0.055466,
+                  comparison_wavelength_m: null,
+                },
                 threshold: "same canonical orbit direction and positive wavelength band for raw LOS comparison",
                 remediation: "Never directly difference or average ascending and descending LOS rasters; verify canonical ORBIT_DIRECTION and positive WAVELENGTH on both tracks and run 2D East-West / Vertical decomposition using incidenceAngle and azimuthAngle on a common grid.",
               },
@@ -1038,6 +1043,14 @@ test("InsarInvariantBadges handles INV-ORBIT-006 clean/legacy strings and all IN
       assert.ok(!panelText.includes("Mask file is absent"), `${locale}: leaked raw mask absent`);
       assert.ok(!panelText.includes("Epochs are not strictly monotonic"), `${locale}: leaked raw epoch`);
       assert.ok(!panelText.includes("Never directly difference"), `${locale}: leaked raw remediation`);
+      assert.ok(!panelText.includes("primary_orbit"), `${locale}: leaked raw orbit JSON: ${panelText}`);
+      assert.ok(!panelText.includes(": DESCENDING"), `${locale}: leaked raw DESCENDING measured value: ${panelText}`);
+      assert.ok(!panelText.includes(": ASCENDING"), `${locale}: leaked raw ASCENDING measured value: ${panelText}`);
+      assert.ok(!panelText.includes(": false"), `${locale}: leaked raw boolean false: ${panelText}`);
+      assert.ok(
+        panelText.includes(locale === "zh-CN" ? "降轨" : "降交軌道"),
+        `${locale}: missing localized descending orbit: ${panelText}`,
+      );
       assert.ok(panelText.includes("0.055466 m"), `${locale}: expected clean wavelength`);
     } finally {
       view.unmount();
