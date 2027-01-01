@@ -6360,6 +6360,7 @@ pub fn get_run_status(
         }
     };
     if let Some(cached) = runtime.cached_status(&key) {
+        let has_persisted = persisted.is_some();
         if let Some(latest) = persisted {
             if latest.mode_quality.is_some()
                 && (cached.mode_quality.is_none() || latest.updated_at > cached.updated_at)
@@ -6372,8 +6373,15 @@ pub fn get_run_status(
             }
         }
         let mut cached = cached;
-        cached.mintpy_dir = mintpy_dir_str;
-        validate_status_quality_consistency(&mintpy_dir, &mut cached)?;
+        let rebind_dir = if authoritative_confined.is_none() && !nested_exists && !has_persisted {
+            resolve_safe_remote_handoff_velocity(&ws)
+                .map(|(_, vel_dir, _)| vel_dir)
+                .unwrap_or_else(|| mintpy_dir.clone())
+        } else {
+            mintpy_dir.clone()
+        };
+        cached.mintpy_dir = rebind_dir.to_string_lossy().to_string();
+        validate_status_quality_consistency(&rebind_dir, &mut cached)?;
         runtime.record_status(&key, &cached);
         return Ok(cached);
     }
@@ -9767,6 +9775,18 @@ with h5py.File(d / "velocity.h5", "w") as f:
             .logs_tail
             .iter()
             .any(|l| l.contains("Remote HPC pullback ready")));
+
+        // Second (cached) query MUST preserve the verified remote-handoff mintpy_dir
+        // and match the authoritative directory used by overview/query_result.
+        let status_cached = get_run_status(&runtime, &ws.to_string_lossy())
+            .expect("cached remote handoff status should succeed");
+        let ws_canon = crate::acp_host::strip_windows_verbatim_prefix(
+            &fs::canonicalize(&ws).expect("canon remote ws"),
+        );
+        let overview_dir =
+            resolve_authoritative_mintpy_dir_checked(&ws_canon).expect("overview dir");
+        assert_eq!(PathBuf::from(&status_cached.mintpy_dir), derived);
+        assert_eq!(PathBuf::from(&status_cached.mintpy_dir), overview_dir);
 
         // Verify outside-of-project direct_velocity_h5 is rejected.
         let outside_vel = outside_dir.join("geo_velocity.h5");
