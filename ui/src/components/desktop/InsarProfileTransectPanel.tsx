@@ -522,9 +522,9 @@ export function InsarProfileTransectPanel({
     <div data-testid="insar-profile-transect-panel" className={cn(compact ? "space-y-2" : "space-y-3", className)}>
       {/* Controls Grid */}
       <div className={cn("grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_auto] rounded-sp-sm border border-sp-line bg-sp-surface", compact ? "gap-1.5 p-2" : "gap-2.5 p-2.5")}>
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 min-w-0">
           {/* Start endpoint */}
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <div className="flex items-center justify-between gap-1">
               <span className="text-xs font-medium text-sp-text-secondary">
                 {t("panels.hyp3.tsProfileStartLabel")}
@@ -562,7 +562,7 @@ export function InsarProfileTransectPanel({
                 value={startLatText}
                 onChange={(e) => setStartLatText(e.target.value)}
                 onBlur={() => commitStart(startLatText, startLonText)}
-                className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
+                className="eo-settings-input h-7 w-full min-w-0 px-2 font-mono text-xs tabular-nums"
               />
               <input
                 type="text"
@@ -573,13 +573,13 @@ export function InsarProfileTransectPanel({
                 value={startLonText}
                 onChange={(e) => setStartLonText(e.target.value)}
                 onBlur={() => commitStart(startLatText, startLonText)}
-                className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
+                className="eo-settings-input h-7 w-full min-w-0 px-2 font-mono text-xs tabular-nums"
               />
             </div>
           </div>
 
           {/* End endpoint */}
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <div className="flex items-center justify-between gap-1">
               <span className="text-xs font-medium text-sp-text-secondary">
                 {t("panels.hyp3.tsProfileEndLabel")}
@@ -617,7 +617,7 @@ export function InsarProfileTransectPanel({
                 value={endLatText}
                 onChange={(e) => setEndLatText(e.target.value)}
                 onBlur={() => commitEnd(endLatText, endLonText)}
-                className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
+                className="eo-settings-input h-7 w-full min-w-0 px-2 font-mono text-xs tabular-nums"
               />
               <input
                 type="text"
@@ -628,13 +628,13 @@ export function InsarProfileTransectPanel({
                 value={endLonText}
                 onChange={(e) => setEndLonText(e.target.value)}
                 onBlur={() => commitEnd(endLatText, endLonText)}
-                className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
+                className="eo-settings-input h-7 w-full min-w-0 px-2 font-mono text-xs tabular-nums"
               />
             </div>
           </div>
 
           {/* Samples + Swath */}
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-2 min-w-0">
             <label className="space-y-1">
               <span className="flex items-center justify-between text-xs font-medium text-sp-text-secondary">
                 <span>{t("panels.hyp3.tsProfileSamplesLabel")}</span>

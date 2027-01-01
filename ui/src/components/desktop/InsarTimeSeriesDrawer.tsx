@@ -187,6 +187,8 @@ export interface InsarTimeSeriesDrawerProps {
   atmosphericSeries?: readonly InsarAtmosphericEpochPoint[] | null;
   /** Compact layout for the Map Workbench bottom dock so curve + KPIs + actions fit without scroll. */
   compact?: boolean;
+  /** Flush edge-to-edge bottom dock appearance (zero outer rounded corners, side/bottom borders, or shadow). */
+  docked?: boolean;
   /** Custom empty-state hint (used in Module 05 where no map canvas is directly visible). */
   emptyHint?: string;
   svgTestId?: string;
@@ -248,6 +250,7 @@ export function InsarTimeSeriesDrawer({
   onExportProfileCsvOverride,
   atmosphericSeries = null,
   compact = false,
+  docked = false,
   emptyHint,
   svgTestId = "insar-pixel-timeseries-svg",
   onClose,
@@ -856,8 +859,10 @@ export function InsarTimeSeriesDrawer({
       data-testid="insar-timeseries-drawer"
       aria-label={t("panels.hyp3.tsDrawerTitle")}
       className={cn(
-        "rounded-sp-md border border-sp-line bg-sp-card",
-        compact ? "p-2.5 space-y-1.5" : "p-3.5 space-y-2.5",
+        docked
+          ? "w-full rounded-none border-0 shadow-none bg-sp-surface max-h-[45vh] overflow-y-auto px-3 py-2"
+          : "rounded-sp-md border border-sp-line bg-sp-card",
+        docked ? (compact ? "space-y-1.5" : "space-y-2") : compact ? "p-2.5 space-y-1.5" : "p-3.5 space-y-2.5",
         className,
       )}
     >

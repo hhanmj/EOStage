@@ -17465,26 +17465,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       cfGridInspection.activeTarget &&
       cfGridInspection.activeSource,
   );
-  const cfDrawerBoxRef = useRef<HTMLDivElement | null>(null);
-  const [cfDrawerSafeBottomPx, setCfDrawerSafeBottomPx] = useState(0);
-
-  useEffect(() => {
-    if (!cfDrawerVisible) {
-      setCfDrawerSafeBottomPx(0);
-      return;
-    }
-    const el = cfDrawerBoxRef.current;
-    if (!el) return;
-    const update = () => {
-      const h = el.getBoundingClientRect().height;
-      setCfDrawerSafeBottomPx(h > 0 ? Math.ceil(h) + 16 : 0);
-    };
-    update();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [cfDrawerVisible]);
 
   // Centrally enforce mutual exclusion: whenever CF inspection or transect picking
   // becomes active from either Map Workbench or Module 05, release legacy inspection.
@@ -18458,11 +18438,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 cfGridPanelOpen ? (
                   <div
                     data-testid="cf-grid-safe-bounds"
-                    className="pointer-events-none absolute inset-x-0 z-[795]"
-                    style={{
-                      top: "var(--eo-map-overlay-safe-top, 0px)",
-                      bottom: cfDrawerSafeBottomPx,
-                    }}
+                    className="pointer-events-none absolute inset-x-0 bottom-0 z-[795]"
+                    style={{ top: "var(--eo-map-overlay-safe-top, 0px)" }}
                   >
                     <InsarCfGridMountPanel
                       workspaceDir={cfGridWorkspaceDir}
@@ -18478,6 +18455,57 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       onOpenDrawer={cfGridInspection.openDrawer}
                       onClose={() => setCfGridPanelOpen(false)}
                       className="pointer-events-auto"
+                    />
+                  </div>
+                ) : null
+              }
+              mapBottomDock={
+                cfDrawerVisible &&
+                cfGridInspection.activeTarget &&
+                cfGridInspection.activeSource ? (
+                  <div data-testid="cf-grid-drawer-dock" className="w-full">
+                    {cfGridInspection.pointLoading && (
+                      <div
+                        data-testid="cf-grid-point-loading"
+                        className="border-b border-sp-line bg-sp-surface px-3 py-1 text-xs text-sp-text-secondary"
+                      >
+                        {translate("panels.cfGrid.queryLoading")}
+                      </div>
+                    )}
+                    {cfGridInspection.pointError && (
+                      <div
+                        role="alert"
+                        data-testid="cf-grid-point-error"
+                        className="border-b border-sp-danger-strong/40 bg-sp-danger-bg px-3 py-1 text-xs text-sp-danger-text"
+                      >
+                        {translate("panels.cfGrid.queryErrorPrefix", {
+                          message: cfGridInspection.pointError,
+                        })}
+                      </div>
+                    )}
+                    <InsarTimeSeriesDrawer
+                      docked
+                      compact
+                      workspaceDir={cfGridInspection.activeTarget.workspaceDir}
+                      source={cfGridInspection.activeSource}
+                      pixelData={cfGridInspection.pixelData}
+                      referencePixel={cfGridInspection.referencePixel}
+                      onSetReferencePixel={cfGridInspection.handleSetReferencePixel}
+                      onResetReferencePixel={cfGridInspection.handleResetReferencePixel}
+                      fitModel={cfGridInspection.fitModel}
+                      onChangeFitModel={cfGridInspection.handleChangeFitModel}
+                      stepDate={cfGridInspection.stepDate}
+                      appliedStepDate={cfGridInspection.appliedStepDate}
+                      onChangeStepDate={cfGridInspection.handleChangeStepDate}
+                      pinnedPoints={cfGridInspection.pinnedPoints}
+                      onChangePinnedPoints={cfGridInspection.setPinnedPoints}
+                      transectStart={cfGridInspection.transectStart}
+                      transectEnd={cfGridInspection.transectEnd}
+                      onChangeTransectStart={cfGridInspection.setTransectStart}
+                      onChangeTransectEnd={cfGridInspection.setTransectEnd}
+                      pickingTransectEndpoint={cfGridInspection.pickingTransectEndpoint}
+                      onRequestPickTransectEndpoint={cfGridInspection.setPickingTransectEndpoint}
+                      onClose={cfGridInspection.closeInspection}
                     />
                   </div>
                 ) : null
@@ -18551,60 +18579,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 });
               }}
             />
-            {cfDrawerVisible &&
-              cfGridInspection.activeTarget &&
-              cfGridInspection.activeSource && (
-                <div className="pointer-events-none absolute inset-0 z-[805]">
-                  <div
-                    ref={cfDrawerBoxRef}
-                    data-testid="cf-grid-drawer-dock"
-                    className="pointer-events-auto absolute bottom-3 left-3 right-3 max-h-[46vh] overflow-y-auto shadow-overlay rounded-sp-md space-y-1.5 bg-sp-card/95 backdrop-blur-md"
-                  >
-                    {cfGridInspection.pointLoading && (
-                      <div
-                        data-testid="cf-grid-point-loading"
-                        className="rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 text-xs text-sp-text-secondary"
-                      >
-                        {translate("panels.cfGrid.queryLoading")}
-                      </div>
-                    )}
-                    {cfGridInspection.pointError && (
-                      <div
-                        role="alert"
-                        data-testid="cf-grid-point-error"
-                        className="rounded-sp-sm border border-sp-danger-strong/40 bg-sp-danger-bg px-3 py-1.5 text-xs text-sp-danger-text"
-                      >
-                        {translate("panels.cfGrid.queryErrorPrefix", {
-                          message: cfGridInspection.pointError,
-                        })}
-                      </div>
-                    )}
-                    <InsarTimeSeriesDrawer
-                      compact
-                      workspaceDir={cfGridInspection.activeTarget.workspaceDir}
-                      source={cfGridInspection.activeSource}
-                      pixelData={cfGridInspection.pixelData}
-                      referencePixel={cfGridInspection.referencePixel}
-                      onSetReferencePixel={cfGridInspection.handleSetReferencePixel}
-                      onResetReferencePixel={cfGridInspection.handleResetReferencePixel}
-                      fitModel={cfGridInspection.fitModel}
-                      onChangeFitModel={cfGridInspection.handleChangeFitModel}
-                      stepDate={cfGridInspection.stepDate}
-                      appliedStepDate={cfGridInspection.appliedStepDate}
-                      onChangeStepDate={cfGridInspection.handleChangeStepDate}
-                      pinnedPoints={cfGridInspection.pinnedPoints}
-                      onChangePinnedPoints={cfGridInspection.setPinnedPoints}
-                      transectStart={cfGridInspection.transectStart}
-                      transectEnd={cfGridInspection.transectEnd}
-                      onChangeTransectStart={cfGridInspection.setTransectStart}
-                      onChangeTransectEnd={cfGridInspection.setTransectEnd}
-                      pickingTransectEndpoint={cfGridInspection.pickingTransectEndpoint}
-                      onRequestPickTransectEndpoint={cfGridInspection.setPickingTransectEndpoint}
-                      onClose={cfGridInspection.closeInspection}
-                    />
-                  </div>
-                </div>
-              )}
             </div>
           )}
 

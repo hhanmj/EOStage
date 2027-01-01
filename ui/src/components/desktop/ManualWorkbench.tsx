@@ -422,6 +422,8 @@ export interface ManualWorkbenchProps {
   cfGridTransectGeoJson?: Record<string, unknown> | null;
   layerManagerExtraHeaderActions?: import("react").ReactNode;
   extraMapOverlays?: import("react").ReactNode;
+  /** Optional flush-bottom dock rendered strictly inside the map canvas column (below the map, above bottom edge). */
+  mapBottomDock?: import("react").ReactNode;
   /** Unified layer-store workspace id; agent conversations pass their own bucket for strict isolation. */
   mapWorkspaceId?: MapWorkspaceId;
   /** Clears the DEM / geodata raster overlay from the unified layer manager. */
@@ -617,6 +619,7 @@ export function ManualWorkbench({
   cfGridTransectGeoJson = null,
   layerManagerExtraHeaderActions,
   extraMapOverlays,
+  mapBottomDock,
   mapWorkspaceId = "manual",
   onClearGeodataOverlay,
   onSendToAgent,
@@ -2268,6 +2271,14 @@ export function ManualWorkbench({
               {renderWorkbenchMap()}
             </div>
             {renderTimelineBar()}
+            {mapBottomDock && (
+              <div
+                data-testid="map-bottom-dock"
+                className="shrink-0 w-full border-t border-sp-line bg-sp-surface overflow-hidden"
+              >
+                {mapBottomDock}
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -2301,6 +2312,14 @@ export function ManualWorkbench({
               {renderWorkbenchMap()}
             </div>
             {renderTimelineBar()}
+            {mapBottomDock && (
+              <div
+                data-testid="map-bottom-dock"
+                className="shrink-0 w-full border-t border-sp-line bg-sp-surface overflow-hidden"
+              >
+                {mapBottomDock}
+              </div>
+            )}
           </div>
         </div>
       )}
