@@ -188,6 +188,7 @@ test("1. Settings runtime_tools section renders external GIS toolchains, saves c
 
   assert.ok(view.getByTestId("external-gis-panel"));
   assert.ok(view.getByTestId("external-gis-card-rustgis"));
+  assert.ok(view.getByTestId("external-gis-card-geolibre"));
   assert.ok(view.getByTestId("external-gis-card-qgis"));
   assert.ok(view.getByTestId("external-gis-card-arcgis_pro"));
   assert.equal(view.queryByTestId("register-rustgis-mcp-btn"), null);

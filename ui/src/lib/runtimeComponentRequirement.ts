@@ -248,3 +248,102 @@ export function resolveComponentEstimatedDiskBytes(
   if (entry?.size && entry.size > 0) return entry.size;
   return 0;
 }
+
+const ALWAYS_HIDDEN_SETTINGS_RUNTIME_COMPONENT_IDS: ReadonlySet<string> = new Set([
+  "compat-worker",
+]);
+
+const UNSHIPPED_PLACEHOLDER_RUNTIME_COMPONENT_IDS: ReadonlySet<string> = new Set([
+  "whitebox-cli",
+  "duckdb-cli",
+  "rustgis-cli",
+]);
+
+const UNSHIPPED_RUNTIME_COMPONENT_STATUSES: ReadonlySet<string> = new Set([
+  "planned",
+  "coming_soon",
+  "unavailable",
+]);
+
+export interface RuntimeComponentVisibilityInput {
+  id: string;
+  status?: string | null;
+  file_count?: number | null;
+  total_bytes?: number | null;
+  installed_file_count?: number | null;
+  installed_size_bytes?: number | null;
+  installed_files?: readonly unknown[] | null;
+}
+
+/**
+ * Check whether a runtime component carries positive evidence of being
+ * installed on disk (ready/partial status or non-zero installed files/bytes).
+ */
+export function hasPositiveRuntimeInstallEvidence(
+  component: Omit<RuntimeComponentVisibilityInput, "id">,
+): boolean {
+  const status = String(component.status || "").trim().toLowerCase();
+  if (status === "ready" || status === "partial") {
+    return true;
+  }
+  if (typeof component.file_count === "number" && component.file_count > 0) {
+    return true;
+  }
+  if (typeof component.total_bytes === "number" && component.total_bytes > 0) {
+    return true;
+  }
+  if (
+    typeof component.installed_file_count === "number" &&
+    component.installed_file_count > 0
+  ) {
+    return true;
+  }
+  if (
+    typeof component.installed_size_bytes === "number" &&
+    component.installed_size_bytes > 0
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(component.installed_files) &&
+    component.installed_files.length > 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Determine whether a runtime component reported by the host should be shown
+ * in Settings -> Runtime & Tools.
+ * - `compat-worker` is always hidden.
+ * - Components with positive installation evidence (`ready`/`partial` or
+ *   non-zero installed files/bytes) stay visible so users can inspect, repair,
+ *   or uninstall existing installations.
+ * - Uninstalled placeholder managed CLI cards (`whitebox-cli`, `duckdb-cli`,
+ *   `rustgis-cli`, or `underDevelopment: true`) and uninstalled
+ *   `planned`/`coming_soon`/`unavailable` statuses are hidden.
+ */
+export function isRuntimeComponentVisibleInSettings(
+  component: RuntimeComponentVisibilityInput,
+  options?: { underDevelopment?: boolean },
+): boolean {
+  const id = String(component.id || "").trim();
+  if (ALWAYS_HIDDEN_SETTINGS_RUNTIME_COMPONENT_IDS.has(id)) {
+    return false;
+  }
+  if (hasPositiveRuntimeInstallEvidence(component)) {
+    return true;
+  }
+  const status = String(component.status || "").trim().toLowerCase();
+  if (UNSHIPPED_RUNTIME_COMPONENT_STATUSES.has(status)) {
+    return false;
+  }
+  if (
+    UNSHIPPED_PLACEHOLDER_RUNTIME_COMPONENT_IDS.has(id) ||
+    Boolean(options?.underDevelopment)
+  ) {
+    return false;
+  }
+  return true;
+}
