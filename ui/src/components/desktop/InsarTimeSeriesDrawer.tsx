@@ -35,6 +35,11 @@ import {
   type InsarTsWorkspaceSummaryResponse,
 } from "@/lib/insarTsBridge";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
+import {
+  extractCalendarYyyyMmDd,
+  parseStrictUtcTimestamp,
+  type InsarAtmosphericEpochPoint,
+} from "@/shell/api/weather";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
 import { InsarInvariantBadges } from "./InsarInvariantBadges";
 import {
@@ -175,6 +180,8 @@ export interface InsarTimeSeriesDrawerProps {
   pickingTransectEndpoint?: "start" | "end" | null;
   onRequestPickTransectEndpoint?: (target: "start" | "end" | null) => void;
   onExportProfileCsvOverride?: (csv: string, filename: string) => void;
+  /** Verified per-epoch atmospheric sounding points for optional ERA5 Wet Delay overlay. */
+  atmosphericSeries?: readonly InsarAtmosphericEpochPoint[] | null;
   svgTestId?: string;
   onClose?: () => void;
   className?: string;
@@ -231,6 +238,7 @@ export function InsarTimeSeriesDrawer({
   pickingTransectEndpoint = null,
   onRequestPickTransectEndpoint,
   onExportProfileCsvOverride,
+  atmosphericSeries = null,
   svgTestId = "insar-pixel-timeseries-svg",
   onClose,
   className,
@@ -239,6 +247,7 @@ export function InsarTimeSeriesDrawer({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [chartWidth, setChartWidth] = useState<number>(DEFAULT_CHART_W);
   const [showDataTable, setShowDataTable] = useState(false);
+  const [showEra5Overlay, setShowEra5Overlay] = useState(false);
   const [internalPinnedPoints, setInternalPinnedPoints] = useState<PinnedPixelSeriesInput[]>([]);
   const [internalTab, setInternalTab] = useState<"point" | "profile">("point");
   const [internalStepDate, setInternalStepDate] = useState("");
@@ -324,6 +333,7 @@ export function InsarTimeSeriesDrawer({
     setAuditError(null);
     setProfileFlags([]);
     setActiveProfileResult(null);
+    setShowEra5Overlay(false);
   }, [condaEnvPath, workspaceDir, resolvedMintpyRelDir]);
 
   const series = useMemo(
@@ -509,6 +519,166 @@ export function InsarTimeSeriesDrawer({
       zeroY: mapY(0),
     };
   }, [chartWidth, fittedSeries, pinnedPoints, rawByDate, series]);
+
+  const era5Overlay = useMemo(() => {
+    if (!geometry || !atmosphericSeries || atmosphericSeries.length === 0) {
+      return null;
+    }
+    const formatSource = (sources: readonly string[]) => {
+      const unique = Array.from(new Set(sources.map((s) => s.trim()).filter(Boolean)));
+      if (unique.length !== 1) return "Atmospheric";
+      const raw = unique[0];
+      if (raw === "arco_era5") return "ARCO-ERA5";
+      if (raw === "ecmwf_open_data") return "ECMWF Open Data";
+      if (raw === "cds_api_v2") return "CDS ERA5";
+      if (raw === "open_meteo_fallback") return "Open-Meteo";
+      return raw;
+    };
+
+    const zwdByExact = new Map<string, { val: number; source: string }>();
+    const zwdExactCollisions = new Set<string>();
+    const zwdByDate = new Map<string, Array<{ val: number; source: string; exact: string | null }>>();
+    const losByExact = new Map<string, { val: number; source: string }>();
+    const losExactCollisions = new Set<string>();
+    const losByDate = new Map<string, Array<{ val: number; source: string; exact: string | null }>>();
+    for (const s of atmosphericSeries) {
+      const key = extractCalendarYyyyMmDd(s.epoch_utc) ?? normalizeDateKey(s.epoch_utc);
+      const exact = parseStrictUtcTimestamp(s.epoch_utc);
+      if (isFiniteNumber(s.zwd_mm)) {
+        if (exact) {
+          if (zwdByExact.has(exact)) {
+            zwdExactCollisions.add(exact);
+            zwdByExact.delete(exact);
+          } else if (!zwdExactCollisions.has(exact)) {
+            zwdByExact.set(exact, { val: s.zwd_mm, source: s.source });
+          }
+        }
+        const list = zwdByDate.get(key) ?? [];
+        list.push({ val: s.zwd_mm, source: s.source, exact });
+        zwdByDate.set(key, list);
+      }
+      if (isFiniteNumber(s.los_delay_est_mm)) {
+        if (exact) {
+          if (losByExact.has(exact)) {
+            losExactCollisions.add(exact);
+            losByExact.delete(exact);
+          } else if (!losExactCollisions.has(exact)) {
+            losByExact.set(exact, { val: s.los_delay_est_mm, source: s.source });
+          }
+        }
+        const list = losByDate.get(key) ?? [];
+        list.push({ val: s.los_delay_est_mm, source: s.source, exact });
+        losByDate.set(key, list);
+      }
+    }
+    const useZwd = zwdByDate.size > 0;
+    const exactMap = useZwd ? zwdByExact : losByExact;
+    const exactCollisions = useZwd ? zwdExactCollisions : losExactCollisions;
+    const dateMap = useZwd ? zwdByDate : losByDate;
+    if (dateMap.size === 0) return null;
+
+    // Map plotted X positions by normalized key (exact UTC when available, else calendar day).
+    const pointByExact = new Map<string, (typeof geometry.points)[number]>();
+    const pointByDate = new Map<string, (typeof geometry.points)[number]>();
+    for (const pt of geometry.points) {
+      const ptExact = parseStrictUtcTimestamp(pt.date);
+      if (ptExact) pointByExact.set(ptExact, pt);
+      pointByDate.set(normalizeDateKey(pt.date), pt);
+    }
+    const fullTimeline: Array<{ raw: string; key: string; exact: string | null }> = [];
+    const seenTimeline = new Set<string>();
+    const sourceDates =
+      pixelData?.dates && pixelData.dates.length > 0
+        ? pixelData.dates
+        : geometry.points.map((p) => p.date);
+    for (const d of sourceDates) {
+      const exact = parseStrictUtcTimestamp(d);
+      const dedupeKey = exact ?? normalizeDateKey(d);
+      if (!seenTimeline.has(dedupeKey)) {
+        seenTimeline.add(dedupeKey);
+        fullTimeline.push({ raw: d, key: normalizeDateKey(d), exact });
+      }
+    }
+
+    const usedSources: string[] = [];
+    let ambiguousDayCount = 0;
+    const alignedEntries = fullTimeline.map(({ key, exact }) => {
+      const pt = exact ? (pointByExact.get(exact) ?? null) : (pointByDate.get(key) ?? null);
+      if (!pt) return null;
+      let resolved: { val: number; source: string } | null = null;
+      if (exact) {
+        if (exactCollisions.has(exact)) {
+          ambiguousDayCount += 1;
+          return null;
+        }
+        resolved = exactMap.has(exact) ? exactMap.get(exact)! : null;
+      } else {
+        const sameDay = dateMap.get(key) ?? [];
+        if (sameDay.length === 1) {
+          resolved = { val: sameDay[0].val, source: sameDay[0].source };
+        } else if (sameDay.length > 1) {
+          ambiguousDayCount += 1;
+          return null;
+        }
+      }
+      if (!resolved || !isFiniteNumber(resolved.val)) {
+        return null;
+      }
+      usedSources.push(resolved.source);
+      return { pt, valueMm: resolved.val };
+    });
+    const finiteVals = alignedEntries
+      .filter((e): e is { pt: (typeof geometry.points)[number]; valueMm: number } => e !== null)
+      .map((e) => e.valueMm);
+    if (finiteVals.length === 0) {
+      if (ambiguousDayCount > 0) {
+        return {
+          path: "",
+          points: [] as Array<{ x: number; y: number; valueMm: number; date: string }>,
+          minMm: 0,
+          maxMm: 0,
+          metric: useZwd ? "zwd" : "los",
+          sourceLabel: formatSource(
+            atmosphericSeries.map((s) => s.source),
+          ),
+          ambiguousDayCount,
+        };
+      }
+      return null;
+    }
+
+    const rawMin = Math.min(...finiteVals);
+    const rawMax = Math.max(...finiteVals);
+    const span = rawMax - rawMin;
+    const minV = span > 1e-9 ? rawMin : rawMin - 1;
+    const maxV = span > 1e-9 ? rawMax : rawMax + 1;
+    const innerH = CHART_H - PAD_T - PAD_B;
+    const mapEra5Y = (v: number) => PAD_T + ((maxV - v) / (maxV - minV)) * innerH;
+
+    let segOpen = false;
+    const dParts: string[] = [];
+    const pts: Array<{ x: number; y: number; valueMm: number; date: string }> = [];
+    for (const entry of alignedEntries) {
+      if (!entry) {
+        segOpen = false;
+        continue;
+      }
+      const x = entry.pt.x;
+      const y = mapEra5Y(entry.valueMm);
+      dParts.push(`${segOpen ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`);
+      pts.push({ x, y, valueMm: entry.valueMm, date: entry.pt.date });
+      segOpen = true;
+    }
+    return {
+      path: dParts.join(" "),
+      points: pts,
+      minMm: rawMin,
+      maxMm: rawMax,
+      metric: useZwd ? "zwd" : "los",
+      sourceLabel: formatSource(usedSources),
+      ambiguousDayCount,
+    };
+  }, [atmosphericSeries, geometry, pixelData?.dates]);
 
   const combinedFlags = useMemo(
     () =>
@@ -834,6 +1004,25 @@ export function InsarTimeSeriesDrawer({
               >
                 <Table2 className="h-3.5 w-3.5" strokeWidth={1.75} />
               </button>
+
+              {era5Overlay && era5Overlay.points.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="insar-ts-era5-overlay-toggle"
+                  aria-pressed={showEra5Overlay}
+                  onClick={() => setShowEra5Overlay((prev) => !prev)}
+                  className={cn(
+                    "eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap",
+                    showEra5Overlay && "border-sp-warning-text/60 bg-sp-warning-bg text-sp-warning-text",
+                  )}
+                >
+                  <span>
+                    {t("panels.hyp3.tsEra5OverlayToggle", {
+                      source: era5Overlay.sourceLabel,
+                    })}
+                  </span>
+                </button>
+              )}
             </>
           )}
 
@@ -1109,6 +1298,57 @@ export function InsarTimeSeriesDrawer({
                               <span>{activeFitLegendLabel}</span>
                             </span>
                           )}
+                          {era5Overlay && era5Overlay.ambiguousDayCount > 0 && (!showEra5Overlay || era5Overlay.points.length === 0) && (
+                            <span
+                              data-testid="insar-ts-era5-ambiguous-note"
+                              className="text-xs text-sp-warning-text"
+                            >
+                              {t("panels.hyp3.tsEra5AmbiguousSkipped", {
+                                count: era5Overlay.ambiguousDayCount,
+                              })}
+                            </span>
+                          )}
+                          {showEra5Overlay && era5Overlay && era5Overlay.points.length > 0 && (
+                            <span
+                              data-testid="insar-ts-era5-legend"
+                              className="inline-flex items-center gap-1.5 text-sp-warning-text"
+                            >
+                              <svg className="h-3 w-5 shrink-0" viewBox="0 0 20 12" aria-hidden="true">
+                                <line
+                                  x1={1}
+                                  y1={6}
+                                  x2={19}
+                                  y2={6}
+                                  stroke="var(--sp-warning-text)"
+                                  strokeDasharray="3,2"
+                                  strokeWidth={1.6}
+                                />
+                              </svg>
+                              <span>
+                                {era5Overlay.metric === "zwd"
+                                  ? t("panels.hyp3.tsEra5OverlayLegendZwd", {
+                                      source: era5Overlay.sourceLabel,
+                                      min: era5Overlay.minMm.toFixed(1),
+                                      max: era5Overlay.maxMm.toFixed(1),
+                                    })
+                                  : t("panels.hyp3.tsEra5OverlayLegendLos", {
+                                      source: era5Overlay.sourceLabel,
+                                      min: era5Overlay.minMm.toFixed(1),
+                                      max: era5Overlay.maxMm.toFixed(1),
+                                    })}
+                              </span>
+                              {era5Overlay.ambiguousDayCount > 0 && (
+                                <span
+                                  data-testid="insar-ts-era5-ambiguous-note"
+                                  className="text-xs text-sp-warning-text"
+                                >
+                                  ({t("panels.hyp3.tsEra5AmbiguousSkipped", {
+                                    count: era5Overlay.ambiguousDayCount,
+                                  })})
+                                </span>
+                              )}
+                            </span>
+                          )}
                         </div>
                         {pinnedPoints.length > 0 && (
                           <div className="flex flex-wrap items-center gap-1">
@@ -1198,6 +1438,28 @@ export function InsarTimeSeriesDrawer({
                             strokeDasharray="4,3"
                             strokeWidth={1.75}
                           />
+                        )}
+                        {showEra5Overlay && era5Overlay && era5Overlay.path && (
+                          <g data-testid="insar-ts-era5-overlay-group">
+                            <path
+                              data-testid="insar-ts-era5-overlay-path"
+                              d={era5Overlay.path}
+                              fill="none"
+                              stroke="var(--sp-warning-text)"
+                              strokeDasharray="3,3"
+                              strokeWidth={1.6}
+                            />
+                            {era5Overlay.points.map((ep, eIdx) => (
+                              <circle
+                                key={`era5-${ep.date}-${eIdx}`}
+                                data-testid={`insar-ts-era5-point-${eIdx}`}
+                                cx={ep.x}
+                                cy={ep.y}
+                                r={2.4}
+                                fill="var(--sp-warning-text)"
+                              />
+                            ))}
+                          </g>
                         )}
                         <path
                           data-testid="insar-ts-drawer-line"

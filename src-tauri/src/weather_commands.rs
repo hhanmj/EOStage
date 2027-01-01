@@ -83,6 +83,13 @@ const CALLER_SUPPLIED_ATTRIBUTION: &str =
 /// `weather_crosscheck_gacos_era5` so staged output is always readable back.
 const MAX_STAGED_ERA5_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STAGED_JSON_READ_BYTES: u64 = MAX_STAGED_ERA5_BYTES as u64;
+const MAX_DIR_SCAN_ENTRIES: usize = 1024;
+const MAX_STAGED_ENTRIES: usize = 256;
+const MAX_WARNINGS: usize = 64;
+const MAX_AGGREGATE_READ_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SIDECAR_JSON_BYTES: u64 = 256 * 1024;
+const MAX_MINTPY_CFG_BYTES: u64 = 1024 * 1024;
+const SPATIAL_MATCH_TOLERANCE_DEG: f64 = 0.25;
 const WEATHER_DIR_SEGMENTS: [&str; 2] = ["weather", "ERA5"];
 const SIDECAR_SUFFIX: &str = ".meta.json";
 
@@ -360,6 +367,8 @@ pub struct WeatherCrosscheckRequest {
     pub era5_ztd_mm: Option<Vec<f64>>,
     #[serde(default)]
     pub era5_staged_rel_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub total_stack_epochs: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -381,6 +390,55 @@ pub struct WeatherCrosscheckResponse {
     pub pairs: Vec<WeatherCrosscheckEpochPair>,
     pub outlier_epochs: Vec<String>,
     pub attribution: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_epochs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_requested_epochs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_lat: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_lon: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WeatherListStagedEra5Request {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StagedEra5Summary {
+    pub rel_path: String,
+    pub epoch_utc: String,
+    pub provider: String,
+    pub ztd_mm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zwd_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub los_delay_est_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lat: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lon: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f64; 4]>,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeatherListStagedEra5Response {
+    pub ok: bool,
+    pub workspace_id: String,
+    pub entries: Vec<StagedEra5Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gacos_rel_dir: Option<String>,
+    pub gacos_dir_outside_workspace: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1658,6 +1716,15 @@ fn parse_gacos_rsc_text(text: &str) -> Result<GacosRscMeta, ShellError> {
 }
 
 fn read_bounded_file_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ShellError> {
+    let mut unused = u64::MAX;
+    read_bounded_file_bytes_with_budget(path, max_bytes, &mut unused)
+}
+
+fn read_bounded_file_bytes_with_budget(
+    path: &Path,
+    max_bytes: u64,
+    aggregate_bytes_remaining: &mut u64,
+) -> Result<Vec<u8>, ShellError> {
     let file = open_read_nofollow(path)?;
     let meta = file.metadata().map_err(|err| {
         weather_err(
@@ -1677,14 +1744,29 @@ fn read_bounded_file_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Shell
             format!("file exceeds limit of {max_bytes} bytes"),
         ));
     }
+    if meta.len() > *aggregate_bytes_remaining {
+        return Err(weather_err(
+            "WEATHER_QUOTA_EXCEEDED",
+            "aggregate read byte budget exceeded",
+        ));
+    }
+    let cap = max_bytes.min(*aggregate_bytes_remaining);
     let mut out = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut out)
+    let read_res = file.take(cap.saturating_add(1)).read_to_end(&mut out);
+    let read_len = out.len() as u64;
+    *aggregate_bytes_remaining = aggregate_bytes_remaining.saturating_sub(read_len);
+    read_res
         .map_err(|err| weather_err("WEATHER_IO_ERROR", format!("failed to read file: {err}")))?;
-    if (out.len() as u64) > max_bytes {
+    if read_len > max_bytes {
         return Err(weather_err(
             "WEATHER_QUOTA_EXCEEDED",
             format!("file read exceeded limit of {max_bytes} bytes"),
+        ));
+    }
+    if read_len > cap {
+        return Err(weather_err(
+            "WEATHER_QUOTA_EXCEEDED",
+            "aggregate read byte budget exceeded",
         ));
     }
     Ok(out)
@@ -1764,8 +1846,9 @@ fn stream_gacos_mean_ztd_mm<R: Read>(
 fn read_gacos_sample_ztd_mm(
     workspace_root_canon: &Path,
     spec: &WeatherGacosSampleSpec,
+    expected_epoch_utc: DateTime<Utc>,
     aggregate_mean_bytes_remaining: &mut u64,
-) -> Result<f64, ShellError> {
+) -> Result<(PathBuf, f64), ShellError> {
     // Reject partial coordinates instead of silently falling back to whole-grid mean.
     match (spec.latitude, spec.longitude) {
         (Some(_), None) | (None, Some(_)) => {
@@ -1778,13 +1861,55 @@ fn read_gacos_sample_ztd_mm(
     }
 
     let ztd_path = resolve_confined_relative_file(workspace_root_canon, &spec.gacos_ztd_rel_path)?;
+    let ztd_fname = ztd_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            weather_err(
+                "WEATHER_INVALID_PAYLOAD",
+                "GACOS .ztd filename is not valid UTF-8",
+            )
+        })?;
+    let Some(ztd_date_tok) = ztd_fname.strip_suffix(".ztd") else {
+        return Err(weather_err(
+            "WEATHER_INVALID_PAYLOAD",
+            "GACOS ZTD file must use canonical YYYYMMDD.ztd filename",
+        ));
+    };
+    if ztd_date_tok.len() != 8 || !ztd_date_tok.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(weather_err(
+            "WEATHER_INVALID_PAYLOAD",
+            "GACOS ZTD filename must use canonical YYYYMMDD.ztd format",
+        ));
+    }
+    let expected_date_tok = expected_epoch_utc.format("%Y%m%d").to_string();
+    if ztd_date_tok != expected_date_tok {
+        return Err(weather_err(
+            "WEATHER_EPOCH_MISMATCH",
+            format!(
+                "GACOS file '{ztd_fname}' calendar date does not match epoch_utc date '{expected_date_tok}'"
+            ),
+        ));
+    }
+
+    let expected_rsc_path = ztd_path.with_file_name(format!("{ztd_fname}.rsc"));
     let rsc_rel = spec
         .gacos_rsc_rel_path
         .clone()
         .unwrap_or_else(|| format!("{}.rsc", spec.gacos_ztd_rel_path.trim()));
     let rsc_path = resolve_confined_relative_file(workspace_root_canon, &rsc_rel)?;
+    if rsc_path != expected_rsc_path {
+        return Err(weather_err(
+            "WEATHER_INVALID_PAYLOAD",
+            format!("explicit gacos_rsc_rel_path must match sibling '{ztd_fname}.rsc'"),
+        ));
+    }
 
-    let rsc_bytes = read_bounded_file_bytes(&rsc_path, MAX_GACOS_RSC_BYTES)?;
+    let rsc_bytes = read_bounded_file_bytes_with_budget(
+        &rsc_path,
+        MAX_GACOS_RSC_BYTES,
+        aggregate_mean_bytes_remaining,
+    )?;
     let rsc_text = std::str::from_utf8(&rsc_bytes)
         .map_err(|_| weather_err("WEATHER_GACOS_PARSE", "GACOS .ztd.rsc is not valid UTF-8"))?;
     let meta = parse_gacos_rsc_text(rsc_text)?;
@@ -1819,7 +1944,7 @@ fn read_gacos_sample_ztd_mm(
         ));
     }
 
-    if let (Some(lat), Some(lon)) = (spec.latitude, spec.longitude) {
+    let ztd_mm = if let (Some(lat), Some(lon)) = (spec.latitude, spec.longitude) {
         if !(lat.is_finite()
             && lon.is_finite()
             && (-90.0..=90.0).contains(&lat)
@@ -1853,6 +1978,13 @@ fn read_gacos_sample_ztd_mm(
                 format!("failed to seek GACOS .ztd: {err}"),
             )
         })?;
+        if 4 > *aggregate_mean_bytes_remaining {
+            return Err(weather_err(
+                "WEATHER_QUOTA_EXCEEDED",
+                format!("aggregate GACOS read exceeds {MAX_GACOS_AGGREGATE_BYTES} byte budget"),
+            ));
+        }
+        *aggregate_mean_bytes_remaining = aggregate_mean_bytes_remaining.saturating_sub(4);
         let mut buf = [0_u8; 4];
         file.read_exact(&mut buf).map_err(|err| {
             weather_err(
@@ -1866,7 +1998,7 @@ fn read_gacos_sample_ztd_mm(
                 "WEATHER_GACOS_NODATA",
                 format!("GACOS pixel at ({lat}, {lon}) is NoData or unphysical"),
             )
-        })
+        })?
     } else {
         if expected_bytes > *aggregate_mean_bytes_remaining {
             return Err(weather_err(
@@ -1878,33 +2010,384 @@ fn read_gacos_sample_ztd_mm(
         }
         *aggregate_mean_bytes_remaining =
             aggregate_mean_bytes_remaining.saturating_sub(expected_bytes);
-        stream_gacos_mean_ztd_mm(&mut file, expected_bytes, &meta)
-    }
+        stream_gacos_mean_ztd_mm(&mut file, expected_bytes, &meta)?
+    };
+    Ok((ztd_path, ztd_mm))
 }
 
+#[derive(Debug, Clone)]
 struct StagedEra5Entry {
     epoch_utc: DateTime<Utc>,
     ztd_mm: f64,
+    zwd_mm: Option<f64>,
+    los_delay_est_mm: Option<f64>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    bbox: Option<[f64; 4]>,
     provider_id: String,
+    sha256: String,
 }
 
-fn read_staged_era5_entry(
+fn bbox_approx_eq(a: [f64; 4], b: [f64; 4]) -> bool {
+    (a[0] - b[0]).abs() <= 1e-6
+        && (a[1] - b[1]).abs() <= 1e-6
+        && (a[2] - b[2]).abs() <= 1e-6
+        && (a[3] - b[3]).abs() <= 1e-6
+}
+
+fn point_in_bbox(lat: f64, lon: f64, [west, south, east, north]: [f64; 4]) -> bool {
+    let in_lat = lat >= south && lat <= north;
+    let in_lon = if east >= west {
+        lon >= west && lon <= east
+    } else {
+        lon >= west || lon <= east
+    };
+    in_lat && in_lon
+}
+
+fn parse_strict_bbox_value(val: &serde_json::Value, label: &str) -> Result<[f64; 4], ShellError> {
+    let arr = val.as_array().ok_or_else(|| {
+        weather_err(
+            "WEATHER_INVALID_PAYLOAD",
+            format!("{label} bbox must be a 4-element numeric array"),
+        )
+    })?;
+    if arr.len() != 4 {
+        return Err(weather_err(
+            "WEATHER_INVALID_PAYLOAD",
+            format!("{label} bbox must contain exactly 4 elements"),
+        ));
+    }
+    let mut nums = [0.0_f64; 4];
+    for (i, item) in arr.iter().enumerate() {
+        let Some(v) = item.as_f64() else {
+            return Err(weather_err(
+                "WEATHER_INVALID_PAYLOAD",
+                format!("{label} bbox element {i} must be a finite number"),
+            ));
+        };
+        if !v.is_finite() {
+            return Err(weather_err(
+                "WEATHER_INVALID_PAYLOAD",
+                format!("{label} bbox element {i} must be finite"),
+            ));
+        }
+        nums[i] = v;
+    }
+    AoiBbox::from_array(nums).map_err(|err| {
+        weather_err(
+            "WEATHER_INVALID_PAYLOAD",
+            format!("{label} bbox invalid: {err}"),
+        )
+    })?;
+    Ok(nums)
+}
+
+fn parse_strict_coord_alias(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    primary: &str,
+    alias: &str,
+    min: f64,
+    max: f64,
+    label: &str,
+) -> Result<Option<f64>, ShellError> {
+    let mut found: Option<f64> = None;
+    for key in [primary, alias] {
+        if let Some(val) = obj.get(key) {
+            if val.is_null() {
+                continue;
+            }
+            let Some(v) = val.as_f64() else {
+                return Err(weather_err(
+                    "WEATHER_INVALID_PAYLOAD",
+                    format!("{label} field '{key}' must be a finite number"),
+                ));
+            };
+            if !v.is_finite() || !(min..=max).contains(&v) {
+                return Err(weather_err(
+                    "WEATHER_INVALID_PAYLOAD",
+                    format!("{label} field '{key}' is out of range [{min}, {max}]"),
+                ));
+            }
+            if let Some(prev) = found {
+                if (prev - v).abs() > 1e-6 {
+                    return Err(weather_err(
+                        "WEATHER_INVALID_PAYLOAD",
+                        format!("{label} fields '{primary}' and '{alias}' disagree"),
+                    ));
+                }
+            } else {
+                found = Some(v);
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn parse_strict_optional_lat_lon(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    label: &str,
+) -> Result<Option<(f64, f64)>, ShellError> {
+    let lat = parse_strict_coord_alias(obj, "latitude", "lat", -90.0, 90.0, label)?;
+    let lon = parse_strict_coord_alias(obj, "longitude", "lon", -180.0, 180.0, label)?;
+    match (lat, lon) {
+        (Some(la), Some(lo)) => Ok(Some((la, lo))),
+        (None, None) => Ok(None),
+        _ => Err(weather_err(
+            "WEATHER_INVALID_PAYLOAD",
+            format!("{label} must provide both latitude and longitude, or neither"),
+        )),
+    }
+}
+
+fn sha256_hex_lower(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn push_bounded_warning(warnings: &mut Vec<String>, msg: String) {
+    if warnings.len() < MAX_WARNINGS {
+        warnings.push(msg);
+    }
+}
+
+fn canonical_era5_filename_token(rel_path: &str) -> Result<String, ShellError> {
+    let norm = rel_path.trim().replace('\\', "/");
+    let Some(fname) = norm.strip_prefix("weather/ERA5/") else {
+        return Err(weather_err(
+            "WEATHER_PATH_INVALID",
+            "staged ERA5 file must reside directly under weather/ERA5/",
+        ));
+    };
+    if fname.contains('/') || fname.ends_with(SIDECAR_SUFFIX) {
+        return Err(weather_err(
+            "WEATHER_PATH_INVALID",
+            "staged ERA5 file must be a canonical ERA5_YYYYMMDD_HH.json payload",
+        ));
+    }
+    let Some(rest) = fname.strip_prefix("ERA5_") else {
+        return Err(weather_err(
+            "WEATHER_PATH_INVALID",
+            "staged ERA5 filename must start with ERA5_",
+        ));
+    };
+    let Some(token) = rest.strip_suffix(".json") else {
+        return Err(weather_err(
+            "WEATHER_PATH_INVALID",
+            "staged ERA5 filename must end with .json",
+        ));
+    };
+    validate_epoch_token_utc(token)
+}
+
+#[derive(Debug)]
+struct PayloadIdentityForSidecar<'a> {
+    filename: &'a str,
+    sha256: &'a str,
+    epoch_utc: DateTime<Utc>,
+    provider_id: &'a str,
+    bbox: Option<[f64; 4]>,
+    lat_lon: Option<(f64, f64)>,
+}
+
+fn verify_sibling_sidecar(
+    resolved_payload: &Path,
+    expected: &PayloadIdentityForSidecar<'_>,
+    aggregate_bytes_remaining: &mut u64,
+) -> Result<(), ShellError> {
+    let sidecar_path =
+        resolved_payload.with_file_name(format!("{}{SIDECAR_SUFFIX}", expected.filename));
+    let meta = match fs::symlink_metadata(&sidecar_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(weather_err(
+                "WEATHER_INTEGRITY_MISMATCH",
+                "staged ERA5 file is missing required sibling .meta.json sidecar",
+            ));
+        }
+        Err(err) => {
+            return Err(weather_err(
+                "WEATHER_IO_ERROR",
+                format!("failed to inspect staged sidecar metadata: {err}"),
+            ));
+        }
+    };
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        return Err(weather_err(
+            "WEATHER_SYMLINK_REJECTED",
+            "staged ERA5 sidecar must be a regular non-symlink file",
+        ));
+    }
+    let sidecar_bytes = read_bounded_file_bytes_with_budget(
+        &sidecar_path,
+        MAX_SIDECAR_JSON_BYTES,
+        aggregate_bytes_remaining,
+    )?;
+    let sidecar_val: serde_json::Value = serde_json::from_slice(&sidecar_bytes).map_err(|err| {
+        weather_err(
+            "WEATHER_METADATA_ERROR",
+            format!("invalid staged ERA5 sidecar JSON: {err}"),
+        )
+    })?;
+    let sidecar_obj = sidecar_val.as_object().ok_or_else(|| {
+        weather_err(
+            "WEATHER_METADATA_ERROR",
+            "staged ERA5 sidecar JSON must be an object",
+        )
+    })?;
+
+    // 1. Verify sha256 digest matches payload bytes
+    let sidecar_sha = sidecar_obj
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| {
+            weather_err(
+                "WEATHER_METADATA_ERROR",
+                "staged ERA5 sidecar JSON is missing sha256 digest",
+            )
+        })?;
+    if !sidecar_sha.eq_ignore_ascii_case(expected.sha256) {
+        return Err(weather_err(
+            "WEATHER_INTEGRITY_MISMATCH",
+            "staged ERA5 payload sha256 does not match sibling .meta.json sidecar",
+        ));
+    }
+
+    // 2. Verify canonical filename matches
+    let sidecar_fname = sidecar_obj
+        .get("filename")
+        .or_else(|| sidecar_obj.get("file_name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| {
+            weather_err(
+                "WEATHER_METADATA_ERROR",
+                "staged ERA5 sidecar JSON is missing filename",
+            )
+        })?;
+    if sidecar_fname != expected.filename {
+        return Err(weather_err(
+            "WEATHER_INTEGRITY_MISMATCH",
+            "staged ERA5 sidecar filename does not match payload filename",
+        ));
+    }
+
+    // 3. Verify epoch_utc matches
+    let sidecar_epoch_raw = sidecar_obj
+        .get("epoch_utc")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            weather_err(
+                "WEATHER_METADATA_ERROR",
+                "staged ERA5 sidecar JSON is missing epoch_utc",
+            )
+        })?;
+    let sidecar_epoch = AcquisitionEpoch::parse(sidecar_epoch_raw)
+        .map_err(map_weather_error)?
+        .utc;
+    if sidecar_epoch != expected.epoch_utc {
+        return Err(weather_err(
+            "WEATHER_INTEGRITY_MISMATCH",
+            "staged ERA5 sidecar epoch_utc does not match payload epoch_utc",
+        ));
+    }
+
+    // 4. Verify provider matches when recorded in sidecar
+    if let Some(sidecar_prov) = sidecar_obj
+        .get("provider_id")
+        .or_else(|| sidecar_obj.get("provider"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if sidecar_prov != expected.provider_id {
+            return Err(weather_err(
+                "WEATHER_INTEGRITY_MISMATCH",
+                "staged ERA5 sidecar provider_id does not match payload provider_id",
+            ));
+        }
+    }
+
+    // 5. Verify spatial metadata matches between payload and sidecar
+    let sidecar_bbox = match sidecar_obj.get("bbox") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(parse_strict_bbox_value(v, "sidecar")?),
+    };
+    if sidecar_bbox != expected.bbox {
+        match (sidecar_bbox, expected.bbox) {
+            (Some(sb), Some(pb)) if bbox_approx_eq(sb, pb) => {}
+            _ => {
+                return Err(weather_err(
+                    "WEATHER_INTEGRITY_MISMATCH",
+                    "staged ERA5 sidecar bbox does not match payload bbox",
+                ));
+            }
+        }
+    }
+    let sidecar_ll = parse_strict_optional_lat_lon(sidecar_obj, "sidecar")?;
+    match (sidecar_ll, expected.lat_lon) {
+        (Some((slat, slon)), Some((plat, plon))) => {
+            if (slat - plat).abs() > 1e-6 || (slon - plon).abs() > 1e-6 {
+                return Err(weather_err(
+                    "WEATHER_INTEGRITY_MISMATCH",
+                    "staged ERA5 sidecar lat/lon does not match payload lat/lon",
+                ));
+            }
+        }
+        (None, None) => {}
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(weather_err(
+                "WEATHER_INTEGRITY_MISMATCH",
+                "staged ERA5 sidecar lat/lon presence does not match payload lat/lon",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn read_staged_era5_entry_strict(
     workspace_root_canon: &Path,
     rel_path: &str,
+    aggregate_bytes_remaining: &mut u64,
 ) -> Result<StagedEra5Entry, ShellError> {
+    let fname_token = canonical_era5_filename_token(rel_path)?;
+    let fname_epoch_rfc = epoch_token_to_rfc3339(&fname_token)?;
+    let fname_epoch = AcquisitionEpoch::parse(&fname_epoch_rfc)
+        .map_err(map_weather_error)?
+        .utc;
+    let canonical_fname = format!("ERA5_{fname_token}.json");
+
     let resolved = resolve_confined_relative_file(workspace_root_canon, rel_path)?;
-    let bytes = read_bounded_file_bytes(&resolved, MAX_STAGED_JSON_READ_BYTES)?;
+    let bytes = read_bounded_file_bytes_with_budget(
+        &resolved,
+        MAX_STAGED_JSON_READ_BYTES,
+        aggregate_bytes_remaining,
+    )?;
+    let sha256 = sha256_hex_lower(&bytes);
+
     let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
         weather_err(
             "WEATHER_METADATA_ERROR",
             format!("invalid staged ERA5 JSON: {err}"),
         )
     })?;
-    let epoch_utc = if let Some(raw_ep) = val.get("epoch_utc").and_then(serde_json::Value::as_str) {
+    let obj = val.as_object().ok_or_else(|| {
+        weather_err(
+            "WEATHER_INVALID_PAYLOAD",
+            "staged ERA5 JSON payload must be an object",
+        )
+    })?;
+    let epoch_utc = if let Some(raw_ep) = obj.get("epoch_utc").and_then(serde_json::Value::as_str) {
         AcquisitionEpoch::parse(raw_ep)
             .map_err(map_weather_error)?
             .utc
-    } else if let Some(raw_tok) = val
+    } else if let Some(raw_tok) = obj
         .get("epoch_token_utc")
         .and_then(serde_json::Value::as_str)
     {
@@ -1919,7 +2402,17 @@ fn read_staged_era5_entry(
             "staged ERA5 JSON is missing epoch_utc/epoch_token_utc for verified pairing",
         ));
     };
-    let raw_ztd = val
+    if epoch_utc != fname_epoch {
+        return Err(weather_err(
+            "WEATHER_EPOCH_MISMATCH",
+            format!(
+                "staged ERA5 filename token '{fname_token}' does not match JSON epoch_utc '{}'",
+                epoch_utc.to_rfc3339()
+            ),
+        ));
+    }
+
+    let raw_ztd = obj
         .get("ztd_mm")
         .or_else(|| val.pointer("/tropo/ztd_mm"))
         .and_then(serde_json::Value::as_f64)
@@ -1930,19 +2423,576 @@ fn read_staged_era5_entry(
             )
         })?;
     let ztd_mm = validate_physical_ztd_mm(raw_ztd, "staged ztd_mm")?;
-    let provider_id = val
+    let zwd_mm = obj
+        .get("zwd_mm")
+        .or_else(|| val.pointer("/tropo/zwd_mm"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite());
+    let los_delay_est_mm = obj
+        .get("los_delay_est_mm")
+        .or_else(|| val.pointer("/tropo/los_delay_est_mm"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite());
+    let lat_lon = parse_strict_optional_lat_lon(obj, "staged ERA5 payload")?;
+    let bbox = match obj.get("bbox") {
+        None => None,
+        Some(v) => Some(parse_strict_bbox_value(v, "staged ERA5 payload")?),
+    };
+    if let (Some((la, lo)), Some(b)) = (lat_lon, bbox) {
+        if !point_in_bbox(la, lo, b) {
+            return Err(weather_err(
+                "WEATHER_INVALID_PAYLOAD",
+                "staged ERA5 payload lat/lon lies outside its declared bbox",
+            ));
+        }
+    }
+
+    let provider_id = obj
         .get("provider_id")
+        .or_else(|| obj.get("provider"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("arco_era5")
+        .ok_or_else(|| {
+            weather_err(
+                "WEATHER_METADATA_ERROR",
+                "staged ERA5 JSON is missing explicit provider_id/provider",
+            )
+        })?
         .to_owned();
     let _ = provider_attribution(&provider_id)?;
+
+    verify_sibling_sidecar(
+        &resolved,
+        &PayloadIdentityForSidecar {
+            filename: &canonical_fname,
+            sha256: &sha256,
+            epoch_utc,
+            provider_id: &provider_id,
+            bbox,
+            lat_lon,
+        },
+        aggregate_bytes_remaining,
+    )?;
+
     Ok(StagedEra5Entry {
         epoch_utc,
         ztd_mm,
+        zwd_mm,
+        los_delay_est_mm,
+        lat: lat_lon.map(|p| p.0),
+        lon: lat_lon.map(|p| p.1),
+        bbox,
         provider_id,
+        sha256,
     })
+}
+
+fn check_existing_prefix_no_symlinks(root_canon: &Path, rel: &Path) -> Result<(), ShellError> {
+    let mut cursor = root_canon.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            cursor.push(seg);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse_point(&meta) {
+                        return Err(weather_err(
+                            "WEATHER_SYMLINK_REJECTED",
+                            "GACOS directory path must not traverse or target a symlink",
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(err) => {
+                    return Err(weather_err(
+                        "WEATHER_IO_ERROR",
+                        format!("failed to inspect GACOS path: {err}"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the active GACOS relative directory using the exact same rules as
+/// `insar_mintpy::resolve_gacos_dir_for_cfg`, refusing symlinks, `~`, and any
+/// path escaping the authorized workspace root.
+fn resolve_gacos_rel_dir_in_workspace(root_canon: &Path) -> (Option<String>, bool, Vec<String>) {
+    let mut warnings = Vec::new();
+    let cfg_rel = Path::new("mintpy").join("smallbaselineApp.cfg");
+    if let Err(err) = check_existing_prefix_no_symlinks(root_canon, &cfg_rel) {
+        warnings.push(format!("GACOS config rejected: {err}"));
+        return (None, true, warnings);
+    }
+    let cfg_path = root_canon.join(&cfg_rel);
+    if !cfg_path.exists() {
+        let default_rel = Path::new("GACOS");
+        if let Err(err) = check_existing_prefix_no_symlinks(root_canon, default_rel) {
+            warnings.push(format!("Default GACOS directory rejected: {err}"));
+            return (None, true, warnings);
+        }
+        return (Some("GACOS".to_owned()), false, warnings);
+    }
+
+    let cfg_bytes = match read_bounded_file_bytes(&cfg_path, MAX_MINTPY_CFG_BYTES) {
+        Ok(b) => b,
+        Err(err) => {
+            warnings.push(format!("Failed to read mintpy/smallbaselineApp.cfg: {err}"));
+            return (None, false, warnings);
+        }
+    };
+    let cfg_text = match std::str::from_utf8(&cfg_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            warnings.push("mintpy/smallbaselineApp.cfg is not valid UTF-8".to_owned());
+            return (None, false, warnings);
+        }
+    };
+
+    let mut raw_opt: Option<String> = None;
+    for raw_line in cfg_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim() == "mintpy.troposphericDelay.gacosDir" {
+                let cleaned = val.trim();
+                if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case("auto") {
+                    raw_opt = Some(cleaned.to_owned());
+                } else {
+                    raw_opt = None;
+                }
+                break;
+            }
+        }
+    }
+
+    let raw = match raw_opt {
+        Some(s) => s.trim().to_owned(),
+        None => {
+            let rel = PathBuf::from("mintpy").join("GACOS");
+            if let Err(err) = check_existing_prefix_no_symlinks(root_canon, &rel) {
+                push_bounded_warning(
+                    &mut warnings,
+                    format!("MintPy default GACOS directory rejected: {err}"),
+                );
+                return (None, true, warnings);
+            }
+            return (Some("mintpy/GACOS".to_owned()), false, warnings);
+        }
+    };
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        let rel = PathBuf::from("mintpy").join("GACOS");
+        if let Err(err) = check_existing_prefix_no_symlinks(root_canon, &rel) {
+            push_bounded_warning(
+                &mut warnings,
+                format!("MintPy default GACOS directory rejected: {err}"),
+            );
+            return (None, true, warnings);
+        }
+        return (Some("mintpy/GACOS".to_owned()), false, warnings);
+    }
+
+    if raw == "~" || raw.starts_with("~/") || (cfg!(windows) && raw.starts_with("~\\")) {
+        push_bounded_warning(
+            &mut warnings,
+            "Configured gacosDir uses home prefix outside workspace".to_owned(),
+        );
+        return (None, true, warnings);
+    }
+
+    let candidate = Path::new(&raw);
+    // Walk platform-native components checking symlinks BEFORE collapsing `..`!
+    let resolved_rel: PathBuf = if candidate.is_absolute() {
+        let Ok(stripped) = candidate.strip_prefix(root_canon) else {
+            push_bounded_warning(
+                &mut warnings,
+                "Configured absolute gacosDir is outside workspace".to_owned(),
+            );
+            return (None, true, warnings);
+        };
+        let mut stack: Vec<std::ffi::OsString> = Vec::new();
+        for comp in stripped.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let next_rel: PathBuf = stack
+                        .iter()
+                        .chain(std::iter::once(&seg.to_os_string()))
+                        .collect();
+                    if let Err(err) = check_existing_prefix_no_symlinks(root_canon, &next_rel) {
+                        push_bounded_warning(
+                            &mut warnings,
+                            format!("Configured gacosDir rejected: {err}"),
+                        );
+                        return (None, true, warnings);
+                    }
+                    stack.push(seg.to_os_string());
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if stack.pop().is_none() {
+                        push_bounded_warning(
+                            &mut warnings,
+                            "Configured absolute gacosDir escapes workspace".to_owned(),
+                        );
+                        return (None, true, warnings);
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return (None, true, warnings);
+                }
+            }
+        }
+        if stack.is_empty() {
+            return (None, true, warnings);
+        }
+        stack.iter().collect()
+    } else {
+        let mut stack: Vec<std::ffi::OsString> = vec![std::ffi::OsString::from("mintpy")];
+        for comp in candidate.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let next_rel: PathBuf = stack
+                        .iter()
+                        .chain(std::iter::once(&seg.to_os_string()))
+                        .collect();
+                    if let Err(err) = check_existing_prefix_no_symlinks(root_canon, &next_rel) {
+                        push_bounded_warning(
+                            &mut warnings,
+                            format!("Configured gacosDir rejected: {err}"),
+                        );
+                        return (None, true, warnings);
+                    }
+                    stack.push(seg.to_os_string());
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if stack.pop().is_none() {
+                        push_bounded_warning(
+                            &mut warnings,
+                            "Configured relative gacosDir escapes workspace".to_owned(),
+                        );
+                        return (None, true, warnings);
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    push_bounded_warning(
+                        &mut warnings,
+                        "Configured relative gacosDir uses absolute prefix".to_owned(),
+                    );
+                    return (None, true, warnings);
+                }
+            }
+        }
+        if stack.is_empty() {
+            push_bounded_warning(
+                &mut warnings,
+                "Configured relative gacosDir resolves to workspace root".to_owned(),
+            );
+            return (None, true, warnings);
+        }
+        stack.iter().collect()
+    };
+
+    if let Err(err) = check_existing_prefix_no_symlinks(root_canon, &resolved_rel) {
+        push_bounded_warning(
+            &mut warnings,
+            format!("Configured gacosDir rejected: {err}"),
+        );
+        return (None, true, warnings);
+    }
+    let mut segs = Vec::new();
+    for c in resolved_rel.components() {
+        if let Component::Normal(s) = c {
+            let Some(seg) = s.to_str() else {
+                push_bounded_warning(
+                    &mut warnings,
+                    "Configured gacosDir contains non-UTF-8 path segment".to_owned(),
+                );
+                return (None, true, warnings);
+            };
+            if seg.contains('\\') {
+                push_bounded_warning(
+                    &mut warnings,
+                    "Configured gacosDir contains backslash character not safe for cross-platform relative paths".to_owned(),
+                );
+                return (None, true, warnings);
+            }
+            segs.push(seg);
+        }
+    }
+    let rel_str = segs.join("/");
+    if rel_str.is_empty() {
+        return (None, true, warnings);
+    }
+    (Some(rel_str), false, warnings)
+}
+
+fn list_staged_era5_core(
+    workspace_id: &str,
+    workspace_root: &Path,
+) -> Result<WeatherListStagedEra5Response, ShellError> {
+    let root_canon = canonicalize_confined_workspace_root(workspace_root)?;
+    let (gacos_rel_dir, gacos_dir_outside_workspace, mut warnings) =
+        resolve_gacos_rel_dir_in_workspace(&root_canon);
+
+    let mut era5_dir = root_canon.clone();
+    let mut dir_ok = true;
+    for seg in WEATHER_DIR_SEGMENTS {
+        era5_dir.push(seg);
+        match fs::symlink_metadata(&era5_dir) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    warnings.push("Refusing to traverse symlink inside weather/ERA5".to_owned());
+                    dir_ok = false;
+                    break;
+                }
+                if !meta.is_dir() {
+                    warnings.push("weather/ERA5 exists but is not a directory".to_owned());
+                    dir_ok = false;
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                dir_ok = false;
+                break;
+            }
+            Err(err) => {
+                warnings.push(format!("Failed to inspect weather/ERA5 directory: {err}"));
+                dir_ok = false;
+                break;
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    let mut aggregate_bytes_remaining = MAX_AGGREGATE_READ_BYTES;
+    if dir_ok {
+        let mut names = Vec::new();
+        let mut dir_scan_truncated = false;
+        match fs::read_dir(&era5_dir) {
+            Ok(rd) => {
+                for (scanned, item) in rd.enumerate() {
+                    if scanned >= MAX_DIR_SCAN_ENTRIES {
+                        dir_scan_truncated = true;
+                        push_bounded_warning(
+                            &mut warnings,
+                            format!(
+                                "Staged ERA5 directory exceeds {MAX_DIR_SCAN_ENTRIES} scanned entries; scan stopped"
+                            ),
+                        );
+                        break;
+                    }
+                    let Ok(dir_entry) = item else {
+                        push_bounded_warning(
+                            &mut warnings,
+                            "Skipped unreadable entry in weather/ERA5".to_owned(),
+                        );
+                        continue;
+                    };
+                    let Ok(fname) = dir_entry.file_name().into_string() else {
+                        continue;
+                    };
+                    if !fname.starts_with("ERA5_")
+                        || !fname.ends_with(".json")
+                        || fname.ends_with(SIDECAR_SUFFIX)
+                    {
+                        continue;
+                    }
+                    let Ok(meta) = fs::symlink_metadata(dir_entry.path()) else {
+                        continue;
+                    };
+                    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+                        push_bounded_warning(
+                            &mut warnings,
+                            format!("Skipped symlink/non-file '{fname}'"),
+                        );
+                        continue;
+                    }
+                    names.push(fname);
+                }
+            }
+            Err(err) => {
+                push_bounded_warning(
+                    &mut warnings,
+                    format!("Failed to list weather/ERA5 directory: {err}"),
+                );
+            }
+        }
+        names.sort();
+        let total_candidates = names.len();
+        for (idx, fname) in names.into_iter().enumerate() {
+            if entries.len() >= MAX_STAGED_ENTRIES {
+                if !dir_scan_truncated {
+                    push_bounded_warning(
+                        &mut warnings,
+                        format!(
+                            "Reached limit of {MAX_STAGED_ENTRIES} valid staged ERA5 entries; {} remaining candidate(s) were not loaded",
+                            total_candidates.saturating_sub(idx)
+                        ),
+                    );
+                }
+                break;
+            }
+            if aggregate_bytes_remaining == 0 {
+                push_bounded_warning(
+                    &mut warnings,
+                    "Aggregate staged ERA5 read budget exhausted; scan stopped".to_owned(),
+                );
+                break;
+            }
+            let rel_path = format!("weather/ERA5/{fname}");
+            match read_staged_era5_entry_strict(
+                &root_canon,
+                &rel_path,
+                &mut aggregate_bytes_remaining,
+            ) {
+                Ok(parsed) => {
+                    entries.push(StagedEra5Summary {
+                        rel_path,
+                        epoch_utc: parsed.epoch_utc.to_rfc3339(),
+                        provider: parsed.provider_id,
+                        ztd_mm: parsed.ztd_mm,
+                        zwd_mm: parsed.zwd_mm,
+                        los_delay_est_mm: parsed.los_delay_est_mm,
+                        lat: parsed.lat,
+                        lon: parsed.lon,
+                        bbox: parsed.bbox,
+                        sha256: parsed.sha256,
+                    });
+                }
+                Err(err) => {
+                    push_bounded_warning(
+                        &mut warnings,
+                        format!(
+                            "Skipped invalid staged file '{fname}': {}",
+                            err.context.unwrap_or_else(|| err.code.clone())
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.epoch_utc
+            .cmp(&b.epoch_utc)
+            .then(a.rel_path.cmp(&b.rel_path))
+    });
+
+    Ok(WeatherListStagedEra5Response {
+        ok: true,
+        workspace_id: workspace_id.to_owned(),
+        entries,
+        gacos_rel_dir,
+        gacos_dir_outside_workspace,
+        warnings,
+    })
+}
+
+fn validate_spatial_comparability(
+    spec: &WeatherGacosSampleSpec,
+    entry: &StagedEra5Entry,
+) -> Result<(), ShellError> {
+    let (Some(lat), Some(lon)) = (spec.latitude, spec.longitude) else {
+        return Err(weather_err(
+            "WEATHER_SPATIAL_MISMATCH",
+            "GACOS sampling requires explicit finite latitude and longitude for spatial comparability",
+        ));
+    };
+    if entry.bbox.is_none() && (entry.lat.is_none() || entry.lon.is_none()) {
+        return Err(weather_err(
+            "WEATHER_SPATIAL_MISMATCH",
+            "staged ERA5 payload lacks bbox/lat/lon spatial metadata for verified comparison",
+        ));
+    }
+    if let Some(bbox) = entry.bbox {
+        if !point_in_bbox(lat, lon, bbox) {
+            let [west, south, east, north] = bbox;
+            return Err(weather_err(
+                "WEATHER_SPATIAL_MISMATCH",
+                format!(
+                    "GACOS sample ({lat:.4}, {lon:.4}) lies outside staged ERA5 bbox [{west:.4}, {south:.4}, {east:.4}, {north:.4}]"
+                ),
+            ));
+        }
+    }
+    if let (Some(elat), Some(elon)) = (entry.lat, entry.lon) {
+        let d_lat = (lat - elat).abs();
+        let raw_dlon = (lon - elon).abs();
+        let d_lon = raw_dlon.min(360.0 - raw_dlon);
+        if d_lat > SPATIAL_MATCH_TOLERANCE_DEG || d_lon > SPATIAL_MATCH_TOLERANCE_DEG {
+            return Err(weather_err(
+                "WEATHER_SPATIAL_MISMATCH",
+                format!(
+                    "GACOS sample ({lat:.4}, {lon:.4}) exceeds {SPATIAL_MATCH_TOLERANCE_DEG}° tolerance from staged ERA5 ({elat:.4}, {elon:.4})"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_staged_era5_for_epoch<'a>(
+    target: DateTime<Utc>,
+    spec: &WeatherGacosSampleSpec,
+    staged_by_epoch: &'a BTreeMap<DateTime<Utc>, StagedEra5Entry>,
+) -> Result<(f64, Vec<&'a StagedEra5Entry>), ShellError> {
+    if let Some(exact) = staged_by_epoch.get(&target) {
+        validate_spatial_comparability(spec, exact)?;
+        return Ok((exact.ztd_mm, vec![exact]));
+    }
+    // Strictly require exact floor_hour(target) and floor_hour(target) + 3600s endpoints.
+    let target_secs = target.timestamp();
+    let floor_secs = target_secs.div_euclid(3600) * 3600;
+    let ceil_secs = floor_secs + 3600;
+    let Some(t0) = DateTime::from_timestamp(floor_secs, 0) else {
+        return Err(weather_err(
+            "WEATHER_EPOCH_MISMATCH",
+            "invalid floor hour timestamp for bracketing",
+        ));
+    };
+    let Some(t1) = DateTime::from_timestamp(ceil_secs, 0) else {
+        return Err(weather_err(
+            "WEATHER_EPOCH_MISMATCH",
+            "invalid ceiling hour timestamp for bracketing",
+        ));
+    };
+    let Some(e0) = staged_by_epoch.get(&t0) else {
+        return Err(weather_err(
+            "WEATHER_EPOCH_MISMATCH",
+            format!(
+                "missing exact lower hourly bracket '{}' for GACOS epoch '{}'",
+                t0.to_rfc3339(),
+                target.to_rfc3339()
+            ),
+        ));
+    };
+    let Some(e1) = staged_by_epoch.get(&t1) else {
+        return Err(weather_err(
+            "WEATHER_EPOCH_MISMATCH",
+            format!(
+                "missing exact upper hourly bracket '{}' for GACOS epoch '{}'",
+                t1.to_rfc3339(),
+                target.to_rfc3339()
+            ),
+        ));
+    };
+    if e0.provider_id != e1.provider_id {
+        return Err(weather_err(
+            "WEATHER_PROVIDER_MISMATCH",
+            format!(
+                "bracketing staged ERA5 endpoints use different providers ('{}' vs '{}')",
+                e0.provider_id, e1.provider_id
+            ),
+        ));
+    }
+    validate_spatial_comparability(spec, e0)?;
+    validate_spatial_comparability(spec, e1)?;
+    let weight = ((target - t0).num_milliseconds() as f64) / 3_600_000.0;
+    let interp_ztd = e0.ztd_mm * (1.0 - weight) + e1.ztd_mm * weight;
+    Ok((interp_ztd, vec![e0, e1]))
 }
 
 fn resolve_crosscheck_attribution(provider_ids: &BTreeSet<String>) -> String {
@@ -1976,11 +3026,33 @@ fn crosscheck_gacos_era5_core(
             "at least one GACOS sample is required for cross-checking",
         ));
     }
+    if request.gacos_samples.len() > MAX_STAGED_ENTRIES {
+        return Err(weather_err(
+            "WEATHER_QUOTA_EXCEEDED",
+            format!("gacos_samples exceeds maximum limit of {MAX_STAGED_ENTRIES}"),
+        ));
+    }
+    if let Some(staged_paths) = &request.era5_staged_rel_paths {
+        if staged_paths.len() > MAX_STAGED_ENTRIES {
+            return Err(weather_err(
+                "WEATHER_QUOTA_EXCEEDED",
+                format!("era5_staged_rel_paths exceeds maximum limit of {MAX_STAGED_ENTRIES}"),
+            ));
+        }
+    }
     let root_canon = canonicalize_confined_workspace_root(workspace_root)?;
 
     let mut aggregate_budget = MAX_GACOS_AGGREGATE_BYTES;
     let mut gacos_by_epoch: BTreeMap<DateTime<Utc>, f64> = BTreeMap::new();
+    let mut seen_gacos_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut spec_by_epoch: BTreeMap<DateTime<Utc>, &WeatherGacosSampleSpec> = BTreeMap::new();
     let mut ordered_epochs = Vec::with_capacity(request.gacos_samples.len());
+    let total_requested_epochs = request
+        .total_stack_epochs
+        .unwrap_or(request.gacos_samples.len())
+        .max(request.gacos_samples.len());
+    let sampling_lat = request.gacos_samples.first().and_then(|s| s.latitude);
+    let sampling_lon = request.gacos_samples.first().and_then(|s| s.longitude);
     for spec in &request.gacos_samples {
         let ep = AcquisitionEpoch::parse(&spec.epoch_utc)
             .map_err(map_weather_error)?
@@ -1991,73 +3063,84 @@ fn crosscheck_gacos_era5_core(
                 format!("duplicate GACOS epoch_utc '{}'", ep.to_rfc3339()),
             ));
         }
-        let ztd = read_gacos_sample_ztd_mm(&root_canon, spec, &mut aggregate_budget)?;
+        let (resolved_ztd_path, ztd) =
+            read_gacos_sample_ztd_mm(&root_canon, spec, ep, &mut aggregate_budget)?;
+        if !seen_gacos_paths.insert(resolved_ztd_path) {
+            return Err(weather_err(
+                "WEATHER_AMBIGUOUS_GACOS_EPOCH",
+                format!(
+                    "multiple distinct epochs reference the same daily GACOS file '{}'",
+                    spec.gacos_ztd_rel_path
+                ),
+            ));
+        }
         gacos_by_epoch.insert(ep, ztd);
+        spec_by_epoch.insert(ep, spec);
         ordered_epochs.push(ep);
     }
 
     let mut provider_ids = BTreeSet::new();
-    let (era5_source, gacos_ztd_mm, era5_ztd_mm, epoch_labels) =
-        if let Some(staged_paths) = &request.era5_staged_rel_paths {
-            let mut staged_by_epoch: BTreeMap<DateTime<Utc>, StagedEra5Entry> = BTreeMap::new();
-            for rel in staged_paths {
-                let entry = read_staged_era5_entry(&root_canon, rel)?;
-                if staged_by_epoch.contains_key(&entry.epoch_utc) {
-                    return Err(weather_err(
-                        "WEATHER_INVALID_REQUEST",
-                        format!(
-                            "duplicate staged ERA5 epoch_utc '{}'",
-                            entry.epoch_utc.to_rfc3339()
-                        ),
-                    ));
-                }
-                staged_by_epoch.insert(entry.epoch_utc, entry);
-            }
-            let mut g_vals = Vec::with_capacity(ordered_epochs.len());
-            let mut e_vals = Vec::with_capacity(ordered_epochs.len());
-            let mut labels = Vec::with_capacity(ordered_epochs.len());
-            for ep in ordered_epochs {
-                let entry = staged_by_epoch.get(&ep).ok_or_else(|| {
-                    weather_err(
-                        "WEATHER_EPOCH_MISMATCH",
-                        format!(
-                            "no staged ERA5 payload found matching GACOS epoch '{}'",
-                            ep.to_rfc3339()
-                        ),
-                    )
-                })?;
-                let g_ztd = gacos_by_epoch.get(&ep).copied().ok_or_else(|| {
-                    weather_err("WEATHER_EPOCH_MISMATCH", "missing GACOS epoch entry")
-                })?;
-                provider_ids.insert(entry.provider_id.clone());
-                g_vals.push(g_ztd);
-                e_vals.push(entry.ztd_mm);
-                labels.push(ep.to_rfc3339());
-            }
-            ("staged_verified", g_vals, e_vals, labels)
-        } else if let Some(explicit) = &request.era5_ztd_mm {
-            if explicit.len() != ordered_epochs.len() {
+    let mut staged_read_budget = MAX_AGGREGATE_READ_BYTES;
+    let (era5_source, gacos_ztd_mm, era5_ztd_mm, epoch_labels) = if let Some(staged_paths) =
+        &request.era5_staged_rel_paths
+    {
+        let mut staged_by_epoch: BTreeMap<DateTime<Utc>, StagedEra5Entry> = BTreeMap::new();
+        for rel in staged_paths {
+            let entry = read_staged_era5_entry_strict(&root_canon, rel, &mut staged_read_budget)?;
+            if staged_by_epoch.contains_key(&entry.epoch_utc) {
                 return Err(weather_err(
                     "WEATHER_INVALID_REQUEST",
-                    "era5_ztd_mm length must match gacos_samples length",
+                    format!(
+                        "duplicate staged ERA5 epoch_utc '{}'",
+                        entry.epoch_utc.to_rfc3339()
+                    ),
                 ));
             }
-            let mut e_vals = Vec::with_capacity(explicit.len());
-            for &v in explicit {
-                e_vals.push(validate_physical_ztd_mm(v, "caller era5_ztd_mm")?);
+            staged_by_epoch.insert(entry.epoch_utc, entry);
+        }
+        let mut g_vals = Vec::with_capacity(ordered_epochs.len());
+        let mut e_vals = Vec::with_capacity(ordered_epochs.len());
+        let mut labels = Vec::with_capacity(ordered_epochs.len());
+        for ep in ordered_epochs {
+            let spec = spec_by_epoch.get(&ep).copied().ok_or_else(|| {
+                weather_err("WEATHER_EPOCH_MISMATCH", "missing GACOS sample spec")
+            })?;
+            let (interp_ztd, used_entries) =
+                resolve_staged_era5_for_epoch(ep, spec, &staged_by_epoch)?;
+            let g_ztd = gacos_by_epoch.get(&ep).copied().ok_or_else(|| {
+                weather_err("WEATHER_EPOCH_MISMATCH", "missing GACOS epoch entry")
+            })?;
+            for e in used_entries {
+                provider_ids.insert(e.provider_id.clone());
             }
-            let g_vals: Vec<f64> = ordered_epochs
-                .iter()
-                .filter_map(|ep| gacos_by_epoch.get(ep).copied())
-                .collect();
-            let labels: Vec<String> = ordered_epochs.iter().map(DateTime::to_rfc3339).collect();
-            ("caller_supplied", g_vals, e_vals, labels)
-        } else {
+            g_vals.push(g_ztd);
+            e_vals.push(interp_ztd);
+            labels.push(ep.to_rfc3339());
+        }
+        ("staged_verified", g_vals, e_vals, labels)
+    } else if let Some(explicit) = &request.era5_ztd_mm {
+        if explicit.len() != ordered_epochs.len() {
             return Err(weather_err(
                 "WEATHER_INVALID_REQUEST",
-                "either era5_ztd_mm or era5_staged_rel_paths must be provided",
+                "era5_ztd_mm length must match gacos_samples length",
             ));
-        };
+        }
+        let mut e_vals = Vec::with_capacity(explicit.len());
+        for &v in explicit {
+            e_vals.push(validate_physical_ztd_mm(v, "caller era5_ztd_mm")?);
+        }
+        let g_vals: Vec<f64> = ordered_epochs
+            .iter()
+            .filter_map(|ep| gacos_by_epoch.get(ep).copied())
+            .collect();
+        let labels: Vec<String> = ordered_epochs.iter().map(DateTime::to_rfc3339).collect();
+        ("caller_supplied", g_vals, e_vals, labels)
+    } else {
+        return Err(weather_err(
+            "WEATHER_INVALID_REQUEST",
+            "either era5_ztd_mm or era5_staged_rel_paths must be provided",
+        ));
+    };
 
     let attribution = resolve_crosscheck_attribution(&provider_ids);
     let stats = crosscheck_gacos_vs_era5(&gacos_ztd_mm, &era5_ztd_mm).map_err(map_weather_error)?;
@@ -2083,6 +3166,13 @@ fn crosscheck_gacos_era5_core(
         });
     }
 
+    let provider = match provider_ids.len() {
+        0 => None,
+        1 => provider_ids.iter().next().cloned(),
+        _ => Some("mixed".to_owned()),
+    };
+    let matched_epochs = pairs.len();
+
     Ok(WeatherCrosscheckResponse {
         ok: true,
         workspace_id: workspace_id.to_owned(),
@@ -2091,6 +3181,11 @@ fn crosscheck_gacos_era5_core(
         pairs,
         outlier_epochs,
         attribution,
+        provider,
+        matched_epochs: Some(matched_epochs),
+        total_requested_epochs: Some(total_requested_epochs),
+        sampling_lat,
+        sampling_lon,
     })
 }
 
@@ -2142,6 +3237,9 @@ fn stage_mintpy_era5_core(
         validate_physical_ztd_mm(ztd, "ztd_mm")?;
     }
 
+    let mut effective_bbox: Option<[f64; 4]> = request.bbox;
+    let mut effective_lat_lon: Option<(f64, f64)> = None;
+
     let payload_bytes: Vec<u8> = match request.payload_format {
         StagedPayloadFormat::Json => {
             let mut obj = match &request.payload_json {
@@ -2162,6 +3260,31 @@ fn stage_mintpy_era5_core(
             validate_or_insert_json_identity_field(&mut obj, "epoch_utc", &epoch_utc)?;
             validate_or_insert_json_identity_field(&mut obj, "provider_id", provider_id)?;
             validate_or_insert_json_identity_field(&mut obj, "attribution", attribution)?;
+            if let Some(existing_bbox_val) = obj.get("bbox") {
+                let payload_bbox = parse_strict_bbox_value(existing_bbox_val, "payload")?;
+                if let Some(req_bbox) = request.bbox {
+                    if !bbox_approx_eq(payload_bbox, req_bbox) {
+                        return Err(weather_err(
+                            "WEATHER_INVALID_PAYLOAD",
+                            "staged JSON field 'bbox' conflicts with request bbox",
+                        ));
+                    }
+                }
+                effective_bbox = Some(payload_bbox);
+            } else if let Some(req_bbox) = request.bbox {
+                obj.insert("bbox".to_owned(), serde_json::json!(req_bbox));
+                effective_bbox = Some(req_bbox);
+            }
+            let payload_ll = parse_strict_optional_lat_lon(&obj, "payload")?;
+            if let (Some((la, lo)), Some(b)) = (payload_ll, effective_bbox) {
+                if !point_in_bbox(la, lo, b) {
+                    return Err(weather_err(
+                        "WEATHER_INVALID_PAYLOAD",
+                        "staged JSON lat/lon lies outside bbox",
+                    ));
+                }
+            }
+            effective_lat_lon = payload_ll;
             if let Some(existing_ztd) = obj.get("ztd_mm") {
                 let Some(val) = existing_ztd.as_f64() else {
                     return Err(weather_err(
@@ -2254,7 +3377,9 @@ fn stage_mintpy_era5_core(
         "filename": filename,
         "bytes_written": payload_bytes.len(),
         "sha256": sha256,
-        "bbox": request.bbox,
+        "bbox": effective_bbox,
+        "latitude": effective_lat_lon.map(|p| p.0),
+        "longitude": effective_lat_lon.map(|p| p.1),
         "variables": request.variables,
         "ztd_mm": request.ztd_mm,
         "attribution": attribution,
@@ -2631,6 +3756,28 @@ pub async fn weather_stage_mintpy_era5(
             verified_dirs.record(parent);
         }
         Ok(res)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn weather_list_staged_era5(
+    window: WebviewWindow,
+    state: State<'_, ApplicationServiceState>,
+    request: WeatherListStagedEra5Request,
+) -> Result<WeatherListStagedEra5Response, ShellError> {
+    validate_application_window(&window)?;
+    let default_export_root = crate::agent::default_agent_export_root(&state);
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (workspace_id, workspace_root) = resolve_authorized_workspace(
+            &app,
+            default_export_root.as_deref(),
+            request.workspace_id.as_deref(),
+            request.workspace_dir.as_deref(),
+        )?;
+        list_staged_era5_core(&workspace_id, &workspace_root)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -3015,7 +4162,7 @@ mod tests {
                     payload_format: StagedPayloadFormat::Json,
                     payload_json: Some(serde_json::json!({ "ztd_mm": ztd_mm })),
                     payload_base64: None,
-                    bbox: None,
+                    bbox: Some([-123.0, 37.0, -121.0, 39.0]),
                     variables: vec!["ztd".to_owned()],
                     provider_id: Some("arco_era5".to_owned()),
                     ztd_mm: Some(ztd_mm),
@@ -3052,10 +4199,13 @@ mod tests {
                     "weather/ERA5/ERA5_20250726_13.json".to_owned(),
                     "weather/ERA5/ERA5_20250714_13.json".to_owned(),
                 ]),
+                total_stack_epochs: Some(4),
             },
         )
         .expect("epoch-verified crosscheck succeeds");
         assert_eq!(cc.era5_source, "staged_verified");
+        assert_eq!(cc.matched_epochs, Some(2));
+        assert_eq!(cc.total_requested_epochs, Some(4));
         assert_eq!(cc.pairs[0].era5_ztd_mm, 2405.0);
         assert_eq!(cc.pairs[1].era5_ztd_mm, 2420.0);
         assert_eq!(cc.stats.outlier_epoch_indices, vec![1]);
@@ -3076,6 +4226,7 @@ mod tests {
                 }],
                 era5_ztd_mm: Some(vec![2400.0]),
                 era5_staged_rel_paths: None,
+                total_stack_epochs: None,
             },
         )
         .expect_err("must reject 0.0 NoData pixel");
@@ -3097,10 +4248,119 @@ mod tests {
                 }],
                 era5_ztd_mm: Some(vec![2400.0]),
                 era5_staged_rel_paths: None,
+                total_stack_epochs: None,
             },
         )
         .expect_err("must reject partial coordinates");
         assert_eq!(partial_err.code, "WEATHER_INVALID_REQUEST");
+
+        // Same-day multi-epoch reuse of one daily GACOS .ztd file is rejected
+        let reuse_err = crosscheck_gacos_era5_core(
+            "ws-cc",
+            &ws,
+            &WeatherCrosscheckRequest {
+                workspace_id: Some("ws-cc".to_owned()),
+                workspace_dir: None,
+                gacos_samples: vec![
+                    WeatherGacosSampleSpec {
+                        epoch_utc: "2025-07-14T06:00:00Z".to_owned(),
+                        gacos_ztd_rel_path: "gacos/20250714.ztd".to_owned(),
+                        gacos_rsc_rel_path: None,
+                        latitude: Some(38.0),
+                        longitude: Some(-122.0),
+                    },
+                    WeatherGacosSampleSpec {
+                        epoch_utc: "2025-07-14T18:00:00Z".to_owned(),
+                        gacos_ztd_rel_path: "gacos/20250714.ztd".to_owned(),
+                        gacos_rsc_rel_path: None,
+                        latitude: Some(38.0),
+                        longitude: Some(-122.0),
+                    },
+                ],
+                era5_ztd_mm: Some(vec![2400.0, 2405.0]),
+                era5_staged_rel_paths: None,
+                total_stack_epochs: None,
+            },
+        )
+        .expect_err("must reject reusing one daily GACOS file for two epochs");
+        assert_eq!(reuse_err.code, "WEATHER_AMBIGUOUS_GACOS_EPOCH");
+
+        // Orphan ERA5 JSON without sibling .meta.json sidecar is rejected by crosscheck
+        fs::write(
+            ws.join("weather/ERA5/ERA5_20250714_15.json"),
+            serde_json::json!({
+                "epoch_utc": "2025-07-14T15:00:00Z",
+                "provider_id": "arco_era5",
+                "ztd_mm": 2405.0,
+                "bbox": [-123.0, 37.0, -121.0, 39.0]
+            })
+            .to_string(),
+        )
+        .expect("write orphan json");
+        let orphan_err = crosscheck_gacos_era5_core(
+            "ws-cc",
+            &ws,
+            &WeatherCrosscheckRequest {
+                workspace_id: Some("ws-cc".to_owned()),
+                workspace_dir: None,
+                gacos_samples: vec![WeatherGacosSampleSpec {
+                    epoch_utc: "2025-07-14T15:00:00Z".to_owned(),
+                    gacos_ztd_rel_path: "gacos/20250714.ztd".to_owned(),
+                    gacos_rsc_rel_path: None,
+                    latitude: Some(38.0),
+                    longitude: Some(-122.0),
+                }],
+                era5_ztd_mm: None,
+                era5_staged_rel_paths: Some(vec!["weather/ERA5/ERA5_20250714_15.json".to_owned()]),
+                total_stack_epochs: None,
+            },
+        )
+        .expect_err("must reject orphan ERA5 JSON without .meta.json sidecar");
+        assert_eq!(orphan_err.code, "WEATHER_INTEGRITY_MISMATCH");
+
+        // Wrong-date GACOS .ztd filename is rejected fail-closed
+        let wrong_date_err = crosscheck_gacos_era5_core(
+            "ws-cc",
+            &ws,
+            &WeatherCrosscheckRequest {
+                workspace_id: Some("ws-cc".to_owned()),
+                workspace_dir: None,
+                gacos_samples: vec![WeatherGacosSampleSpec {
+                    epoch_utc: "2025-07-14T13:00:00Z".to_owned(),
+                    gacos_ztd_rel_path: "gacos/20250726.ztd".to_owned(),
+                    gacos_rsc_rel_path: None,
+                    latitude: Some(38.0),
+                    longitude: Some(-122.0),
+                }],
+                era5_ztd_mm: Some(vec![2400.0]),
+                era5_staged_rel_paths: None,
+                total_stack_epochs: None,
+            },
+        )
+        .expect_err("must reject mismatched GACOS .ztd calendar date");
+        assert_eq!(wrong_date_err.code, "WEATHER_EPOCH_MISMATCH");
+
+        // Mismatched explicit .rsc path is rejected fail-closed
+        let wrong_rsc_err = crosscheck_gacos_era5_core(
+            "ws-cc",
+            &ws,
+            &WeatherCrosscheckRequest {
+                workspace_id: Some("ws-cc".to_owned()),
+                workspace_dir: None,
+                gacos_samples: vec![WeatherGacosSampleSpec {
+                    epoch_utc: "2025-07-14T13:00:00Z".to_owned(),
+                    gacos_ztd_rel_path: "gacos/20250714.ztd".to_owned(),
+                    gacos_rsc_rel_path: Some("gacos/20250726.ztd.rsc".to_owned()),
+                    latitude: Some(38.0),
+                    longitude: Some(-122.0),
+                }],
+                era5_ztd_mm: Some(vec![2400.0]),
+                era5_staged_rel_paths: None,
+                total_stack_epochs: None,
+            },
+        )
+        .expect_err("must reject mismatched explicit .rsc path");
+        assert_eq!(wrong_rsc_err.code, "WEATHER_INVALID_PAYLOAD");
 
         let _ = fs::remove_dir_all(&ws);
     }
@@ -3198,5 +4458,334 @@ mod tests {
         assert!((meta.x_step - 0.25).abs() < 1e-9);
         assert!((meta.y_step - (-0.25)).abs() < 1e-9);
         assert!((meta.z_scale - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn list_staged_era5_handles_gacos_cfg_rules_and_skips_invalid_entries() {
+        let ws = temp_workspace("list-staged-era5");
+        // Without smallbaselineApp.cfg -> default "GACOS"
+        let res_no_cfg = list_staged_era5_core("ws-1", &ws).expect("list without cfg");
+        assert_eq!(res_no_cfg.gacos_rel_dir.as_deref(), Some("GACOS"));
+        assert!(!res_no_cfg.gacos_dir_outside_workspace);
+        assert!(res_no_cfg.entries.is_empty());
+
+        // With mintpy/smallbaselineApp.cfg omitting gacosDir -> "mintpy/GACOS"
+        let mintpy_dir = ws.join("mintpy");
+        fs::create_dir_all(&mintpy_dir).unwrap();
+        let cfg_path = mintpy_dir.join("smallbaselineApp.cfg");
+        fs::write(&cfg_path, "mintpy.troposphericDelay.method = gacos\n").unwrap();
+        let res_auto_cfg = list_staged_era5_core("ws-1", &ws).expect("list auto cfg");
+        assert_eq!(res_auto_cfg.gacos_rel_dir.as_deref(), Some("mintpy/GACOS"));
+        assert!(!res_auto_cfg.gacos_dir_outside_workspace);
+
+        // With gacosDir = ~/outside -> outside_workspace=true, gacos_rel_dir=None
+        fs::write(
+            &cfg_path,
+            "mintpy.troposphericDelay.gacosDir = ~/outside_gacos\n",
+        )
+        .unwrap();
+        let res_tilde = list_staged_era5_core("ws-1", &ws).expect("list tilde cfg");
+        assert_eq!(res_tilde.gacos_rel_dir, None);
+        assert!(res_tilde.gacos_dir_outside_workspace);
+
+        // Populate valid (with sidecar via stage_mintpy_era5_core) + orphan + missing-provider + malformed ERA5 files
+        fs::write(&cfg_path, "mintpy.troposphericDelay.gacosDir = ../GACOS\n").unwrap();
+        stage_mintpy_era5_core(
+            "ws-1",
+            &ws,
+            &WeatherStageMintpyEra5Request {
+                workspace_id: Some("ws-1".to_owned()),
+                workspace_dir: None,
+                epoch_token_utc: "20250714_13".to_owned(),
+                payload_format: StagedPayloadFormat::Json,
+                payload_json: Some(serde_json::json!({
+                    "ztd_mm": 2400.0,
+                    "zwd_mm": 120.0,
+                    "bbox": [-100.0, 19.0, -98.0, 20.0]
+                })),
+                payload_base64: None,
+                bbox: Some([-100.0, 19.0, -98.0, 20.0]),
+                variables: vec!["ztd".to_owned()],
+                provider_id: Some("arco_era5".to_owned()),
+                ztd_mm: Some(2400.0),
+            },
+        )
+        .expect("stage valid entry with sidecar");
+        let era5_dir = ws.join("weather").join("ERA5");
+        fs::write(
+            era5_dir.join("ERA5_20250714_14.json"),
+            serde_json::json!({
+                "epoch_utc": "2025-07-14T14:00:00Z",
+                "ztd_mm": 2436.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(era5_dir.join("ERA5_20250714_15.json"), "{bad json").unwrap();
+        // Orphan JSON with valid schema + provider but NO sibling .meta.json sidecar MUST be rejected
+        fs::write(
+            era5_dir.join("ERA5_20250714_16.json"),
+            serde_json::json!({
+                "epoch_utc": "2025-07-14T16:00:00Z",
+                "provider_id": "arco_era5",
+                "ztd_mm": 2410.0,
+                "bbox": [-100.0, 19.0, -98.0, 20.0]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let res_list = list_staged_era5_core("ws-1", &ws).expect("list staged files");
+        assert_eq!(res_list.gacos_rel_dir.as_deref(), Some("GACOS"));
+        assert_eq!(res_list.entries.len(), 1);
+        assert_eq!(res_list.entries[0].provider, "arco_era5");
+        assert_eq!(res_list.entries[0].zwd_mm, Some(120.0));
+        assert!(res_list.warnings.len() >= 3);
+        assert!(res_list
+            .warnings
+            .iter()
+            .any(|w| w.contains("ERA5_20250714_16.json") && w.contains("sidecar")));
+
+        // Literal quotes in gacosDir are NOT stripped (matches MintPy runtime chain verbatim)
+        fs::write(
+            &cfg_path,
+            "mintpy.troposphericDelay.gacosDir = \"../GACOS\"\n",
+        )
+        .unwrap();
+        let res_quoted = list_staged_era5_core("ws-1", &ws).expect("list quoted cfg");
+        assert_eq!(
+            res_quoted.gacos_rel_dir.as_deref(),
+            Some("mintpy/\"../GACOS\"")
+        );
+        assert!(!res_quoted.gacos_dir_outside_workspace);
+
+        // On POSIX, backslash inside a path component is rejected fail-closed
+        #[cfg(unix)]
+        {
+            fs::write(&cfg_path, "mintpy.troposphericDelay.gacosDir = a\\b\n").unwrap();
+            let res_bs = list_staged_era5_core("ws-1", &ws).expect("backslash cfg");
+            assert_eq!(res_bs.gacos_rel_dir, None);
+            assert!(res_bs.gacos_dir_outside_workspace);
+        }
+
+        // Symlink inside subdir/link/../GACOS MUST be rejected BEFORE resolving `..`
+        #[cfg(unix)]
+        {
+            let ext_dir = temp_workspace("ext-gacos-link");
+            let sub = mintpy_dir.join("subdir");
+            fs::create_dir_all(&sub).unwrap();
+            let _ = std::os::unix::fs::symlink(&ext_dir, sub.join("link"));
+            fs::write(
+                &cfg_path,
+                "mintpy.troposphericDelay.gacosDir = subdir/link/../GACOS\n",
+            )
+            .unwrap();
+            let res_sym = list_staged_era5_core("ws-1", &ws).expect("symlink cfg");
+            assert_eq!(res_sym.gacos_rel_dir, None);
+            assert!(res_sym.gacos_dir_outside_workspace);
+            let _ = fs::remove_dir_all(&ext_dir);
+        }
+
+        // Tampered sidecar sha256 rejects file cleanly
+        fs::write(&cfg_path, "mintpy.troposphericDelay.gacosDir = ../GACOS\n").unwrap();
+        fs::write(
+            era5_dir.join("ERA5_20250714_13.json.meta.json"),
+            serde_json::json!({
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "filename": "ERA5_20250714_13.json",
+                "epoch_utc": "2025-07-14T13:00:00Z",
+                "bbox": [-100.0, 19.0, -98.0, 20.0]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let res_tampered = list_staged_era5_core("ws-1", &ws).expect("tampered sidecar");
+        assert!(res_tampered.entries.is_empty());
+        assert!(res_tampered
+            .warnings
+            .iter()
+            .any(|w| w.contains("sha256") || w.contains("sidecar")));
+
+        // Stage rejects mismatched request-vs-payload bbox and malformed/partial lat/lon
+        assert_eq!(
+            stage_mintpy_era5_core(
+                "ws-1",
+                &ws,
+                &WeatherStageMintpyEra5Request {
+                    workspace_id: Some("ws-1".to_owned()),
+                    workspace_dir: None,
+                    epoch_token_utc: "20250714_18".to_owned(),
+                    payload_format: StagedPayloadFormat::Json,
+                    payload_json: Some(serde_json::json!({
+                        "ztd_mm": 2400.0,
+                        "bbox": [-120.0, 35.0, -119.0, 36.0]
+                    })),
+                    payload_base64: None,
+                    bbox: Some([-100.0, 19.0, -98.0, 20.0]),
+                    variables: vec!["ztd".to_owned()],
+                    provider_id: Some("arco_era5".to_owned()),
+                    ztd_mm: Some(2400.0),
+                },
+            )
+            .expect_err("must reject mismatched request vs payload bbox")
+            .code,
+            "WEATHER_INVALID_PAYLOAD"
+        );
+        assert_eq!(
+            stage_mintpy_era5_core(
+                "ws-1",
+                &ws,
+                &WeatherStageMintpyEra5Request {
+                    workspace_id: Some("ws-1".to_owned()),
+                    workspace_dir: None,
+                    epoch_token_utc: "20250714_19".to_owned(),
+                    payload_format: StagedPayloadFormat::Json,
+                    payload_json: Some(serde_json::json!({
+                        "ztd_mm": 2400.0,
+                        "lat": 19.5
+                    })),
+                    payload_base64: None,
+                    bbox: Some([-100.0, 19.0, -98.0, 20.0]),
+                    variables: vec!["ztd".to_owned()],
+                    provider_id: Some("arco_era5".to_owned()),
+                    ztd_mm: Some(2400.0),
+                },
+            )
+            .expect_err("must reject partial lat without lon")
+            .code,
+            "WEATHER_INVALID_PAYLOAD"
+        );
+        assert_eq!(
+            stage_mintpy_era5_core(
+                "ws-1",
+                &ws,
+                &WeatherStageMintpyEra5Request {
+                    workspace_id: Some("ws-1".to_owned()),
+                    workspace_dir: None,
+                    epoch_token_utc: "20250714_20".to_owned(),
+                    payload_format: StagedPayloadFormat::Json,
+                    payload_json: Some(serde_json::json!({
+                        "ztd_mm": 2400.0,
+                        "lat": "bad",
+                        "lon": -99.0
+                    })),
+                    payload_base64: None,
+                    bbox: Some([-100.0, 19.0, -98.0, 20.0]),
+                    variables: vec!["ztd".to_owned()],
+                    provider_id: Some("arco_era5".to_owned()),
+                    ztd_mm: Some(2400.0),
+                },
+            )
+            .expect_err("must reject malformed lat")
+            .code,
+            "WEATHER_INVALID_PAYLOAD"
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn crosscheck_sub_hour_bracketing_and_spatial_comparability() {
+        let mut staged = BTreeMap::new();
+        let t13 = DateTime::parse_from_rfc3339("2025-07-14T13:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t14 = DateTime::parse_from_rfc3339("2025-07-14T14:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        staged.insert(
+            t13,
+            StagedEra5Entry {
+                epoch_utc: t13,
+                ztd_mm: 2400.0,
+                zwd_mm: Some(120.0),
+                los_delay_est_mm: None,
+                lat: None,
+                lon: None,
+                bbox: Some([-100.0, 19.0, -98.0, 20.0]),
+                provider_id: "arco_era5".to_owned(),
+                sha256: "a".to_owned(),
+            },
+        );
+        staged.insert(
+            t14,
+            StagedEra5Entry {
+                epoch_utc: t14,
+                ztd_mm: 2436.0,
+                zwd_mm: Some(140.0),
+                los_delay_est_mm: None,
+                lat: None,
+                lon: None,
+                bbox: Some([-100.0, 19.0, -98.0, 20.0]),
+                provider_id: "arco_era5".to_owned(),
+                sha256: "b".to_owned(),
+            },
+        );
+
+        let target = DateTime::parse_from_rfc3339("2025-07-14T13:21:42Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let good_spec = WeatherGacosSampleSpec {
+            epoch_utc: target.to_rfc3339(),
+            gacos_ztd_rel_path: "GACOS/20250714.ztd".to_owned(),
+            gacos_rsc_rel_path: None,
+            latitude: Some(19.43),
+            longitude: Some(-99.13),
+        };
+        let (interp, used) =
+            resolve_staged_era5_for_epoch(target, &good_spec, &staged).expect("bracketed");
+        let w = (21.0 * 60.0 + 42.0) / 3600.0;
+        let expected = 2400.0 * (1.0 - w) + 2436.0 * w;
+        assert!((interp - expected).abs() < 1e-6);
+        assert_eq!(used.len(), 2);
+
+        // Outside bbox -> WEATHER_SPATIAL_MISMATCH
+        let bad_spec = WeatherGacosSampleSpec {
+            latitude: Some(35.0),
+            longitude: Some(139.0),
+            ..good_spec.clone()
+        };
+        let err = resolve_staged_era5_for_epoch(target, &bad_spec, &staged).unwrap_err();
+        assert_eq!(err.code, "WEATHER_SPATIAL_MISMATCH");
+
+        // Missing upper bracket -> fail closed
+        staged.remove(&t14);
+        let err_missing = resolve_staged_era5_for_epoch(target, &good_spec, &staged).unwrap_err();
+        assert_eq!(err_missing.code, "WEATHER_EPOCH_MISMATCH");
+
+        // Mismatched provider across brackets -> fail closed
+        staged.insert(
+            t14,
+            StagedEra5Entry {
+                epoch_utc: t14,
+                ztd_mm: 2436.0,
+                zwd_mm: Some(140.0),
+                los_delay_est_mm: None,
+                lat: None,
+                lon: None,
+                bbox: Some([-100.0, 19.0, -98.0, 20.0]),
+                provider_id: "ecmwf_open_data".to_owned(),
+                sha256: "c".to_owned(),
+            },
+        );
+        let err_prov = resolve_staged_era5_for_epoch(target, &good_spec, &staged).unwrap_err();
+        assert_eq!(err_prov.code, "WEATHER_PROVIDER_MISMATCH");
+
+        // Staged entry with NO spatial metadata -> fail closed
+        staged.insert(
+            t13,
+            StagedEra5Entry {
+                epoch_utc: t13,
+                ztd_mm: 2400.0,
+                zwd_mm: Some(120.0),
+                los_delay_est_mm: None,
+                lat: None,
+                lon: None,
+                bbox: None,
+                provider_id: "arco_era5".to_owned(),
+                sha256: "d".to_owned(),
+            },
+        );
+        let err_nosp = resolve_staged_era5_for_epoch(t13, &good_spec, &staged).unwrap_err();
+        assert_eq!(err_nosp.code, "WEATHER_SPATIAL_MISMATCH");
     }
 }

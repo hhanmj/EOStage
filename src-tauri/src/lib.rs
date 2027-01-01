@@ -3165,6 +3165,7 @@ fn run_desktop_with_application_service(
             weather_commands::weather_fetch_insar_sounding,
             weather_commands::weather_crosscheck_gacos_era5,
             weather_commands::weather_stage_mintpy_era5,
+            weather_commands::weather_list_staged_era5,
             terrain_shading::generate_mdow_hillshade,
             qgis_interop::export_insar_qgis_project,
             commands::ui_smoke_status,

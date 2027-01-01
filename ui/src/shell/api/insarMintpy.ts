@@ -521,19 +521,31 @@ export interface InsarTransitWeatherRequest {
   workspace_dir?: string;
 }
 
+export interface InsarTransitWeatherSample {
+  date: string;
+  precipitation_mm: number | null;
+  temperature_mean_c: number | null;
+  wind_speed_max_kmh: number | null;
+  atmospheric_risk: string;
+}
+
 export interface InsarTransitWeatherReport {
   ok: boolean;
   latitude: number;
   longitude: number;
-  samples: Array<{
-    date: string;
-    precipitation_mm: number | null;
-    temperature_mean_c: number | null;
-    wind_speed_max_kmh: number | null;
-    atmospheric_risk: string;
-  }>;
+  samples: InsarTransitWeatherSample[];
   flagged_dates: string[];
   summary_note: string;
+  provider?: string | null;
+  native_catalog_tier_available?: string | null;
+  tcwv_kg_m2?: number | null;
+  surface_pressure_hpa?: number | null;
+  zhd_mm?: number | null;
+  zwd_mm?: number | null;
+  ztd_mm?: number | null;
+  los_delay_est_mm?: number | null;
+  stratified_gradient_mm_km?: number | null;
+  precip_6h_mm?: number | null;
 }
 
 export const SHP_DBF_FIXED_COLUMNS = 7;
