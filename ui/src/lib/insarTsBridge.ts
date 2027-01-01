@@ -505,6 +505,45 @@ export function resolveAuthorizedTsTarget(
   return { workspace_dir: pipelineWs.trim(), mintpy_rel_dir: rel };
 }
 
+/**
+ * Same as `resolveAuthorizedTsTarget`, plus safe recovery for a copied/moved
+ * MintPy workspace whose `.eostage/run_status.json` still records an old
+ * absolute `mintpy_dir`. Strictly refuses relative `..` traversal attempts and
+ * only falls back to `<workspace>/mintpy` inside the authorized workspace when
+ * the caller confirms the workspace already rendered valid Step 05 outputs.
+ */
+export function resolveAuthorizedTsTargetWithMovedFallback(
+  pipelineWs: string,
+  mintpyDir?: string | null,
+  registeredWorkspaceRoots?: readonly string[],
+  options?: { allowMovedAbsoluteFallback?: boolean },
+): { workspace_dir: string; mintpy_rel_dir: string } | null {
+  const cleanPipeline = pipelineWs.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!cleanPipeline) return null;
+
+  const rawMintpy = (mintpyDir ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (rawMintpy.includes("\0")) return null;
+
+  // Bind candidate `mintpyDir` strictly to the ACTIVE run directory FIRST so a
+  // copied run `/proj/runB` carrying stale sibling `/proj/runA/mintpy` under a
+  // shared registered parent `/proj` NEVER silently queries sibling `runA`.
+  if (rawMintpy) {
+    const isAbsolute = rawMintpy.startsWith("/") || /^[A-Za-z]:\//.test(rawMintpy);
+    const hasParentTraversal = rawMintpy.split("/").some((seg) => seg === "..");
+    if (hasParentTraversal) return null;
+    if (isAbsolute) {
+      const insideActiveRun =
+        rawMintpy === cleanPipeline || rawMintpy.startsWith(`${cleanPipeline}/`);
+      if (!insideActiveRun) {
+        if (!options?.allowMovedAbsoluteFallback) return null;
+        return resolveAuthorizedTsTarget(pipelineWs, "mintpy", registeredWorkspaceRoots);
+      }
+    }
+  }
+
+  return resolveAuthorizedTsTarget(pipelineWs, mintpyDir, registeredWorkspaceRoots);
+}
+
 /** Extracts readable diagnostic text from strings, Errors, or structured Tauri ShellErrors. */
 export function extractShellErrorText(err: unknown, fallback = "Operation failed"): string {
   if (typeof err === "string" && err.trim()) return err.trim();
@@ -527,6 +566,39 @@ export function extractShellErrorText(err: unknown, fallback = "Operation failed
 export function isBoundsAuthError(err: unknown): boolean {
   const text = extractShellErrorText(err, "");
   return text.includes("INV-BOUNDS-007");
+}
+
+const WORKSPACE_CONFINEMENT_ERROR_TOKENS = [
+  "INV-BOUNDS-007",
+  "WORKSPACE_UNAUTHORIZED",
+  "SYMLINK_REJECTED",
+  "PATH_TRAVERSAL",
+  "OUTSIDE_WORKSPACE",
+  "INSAR_WORKSPACE_DENIED",
+  "INSAR_SYMLINK_REJECTED",
+  "INSAR_TS_HOST_UNAVAILABLE",
+] as const;
+
+/**
+ * Returns true when an error represents a terminal workspace-confinement,
+ * authorization, or symlink rejection that must NEVER fall back to an
+ * alternative reader.
+ */
+export function isWorkspaceConfinementError(err: unknown): boolean {
+  const text = extractShellErrorText(err, "");
+  if (WORKSPACE_CONFINEMENT_ERROR_TOKENS.some((tok) => text.includes(tok))) {
+    return true;
+  }
+  if (err && typeof err === "object") {
+    const code = (err as Record<string, unknown>).code;
+    if (
+      typeof code === "string" &&
+      WORKSPACE_CONFINEMENT_ERROR_TOKENS.some((tok) => code.includes(tok))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function normalizeStatus(raw: unknown): InsarTsQueryStatus {

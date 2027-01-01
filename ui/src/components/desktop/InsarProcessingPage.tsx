@@ -2107,28 +2107,43 @@ export function InsarProcessingPage({
         }
       : null;
 
+    const isDinsarFamily = workflowFamily === "dinsar";
     const summaryParts: string[] = [];
-    if (inversionRuntime?.activeStackName) {
-      summaryParts.push(`${inversionRuntime.epochCount} epochs / ${inversionRuntime.pairCount} pairs`);
-    }
-    if (baselineNetwork) {
+    if (isDinsarFamily) {
+      summaryParts.push("workflow=dinsar");
+      if (activeDinsarPair) {
+        summaryParts.push(
+          `pair=${activeDinsarPair.reference_date || "?"}->${activeDinsarPair.secondary_date || "?"}`,
+        );
+      }
+    } else {
+      if (inversionRuntime?.activeStackName) {
+        summaryParts.push(`${inversionRuntime.epochCount} epochs / ${inversionRuntime.pairCount} pairs`);
+      }
+      if (baselineNetwork) {
+        summaryParts.push(
+          `components=${baselineNetwork.componentCount} (${baselineNetwork.componentCount <= 1 ? "connected" : "disconnected"})`
+        );
+      }
+      summaryParts.push(`pairing=${pairingMode}`);
+      if (pairingMode !== "manual") {
+        summaryParts.push(`maxTemp=${maxTemporalDaysText.trim() || "0"}d`);
+        summaryParts.push(`maxBperp=${maxPerpBaselineText.trim() || "0"}m`);
+      }
       summaryParts.push(
-        `components=${baselineNetwork.componentCount} (${baselineNetwork.componentCount <= 1 ? "connected" : "disconnected"})`
+        `step04(tropo=${step04Params.tropoMethod}, unwrap=${step04Params.unwrapErrorMethod}, coh=${step04Params.coherenceThreshold.trim() || "0.4"}, ref=${step04Params.referenceLalo.trim() || "auto"})`
       );
     }
-    summaryParts.push(`pairing=${pairingMode}`);
-    if (pairingMode !== "manual") {
-      summaryParts.push(`maxTemp=${maxTemporalDaysText.trim() || "0"}d`);
-      summaryParts.push(`maxBperp=${maxPerpBaselineText.trim() || "0"}m`);
-    }
-    summaryParts.push(
-      `step04(tropo=${step04Params.tropoMethod}, unwrap=${step04Params.unwrapErrorMethod}, coh=${step04Params.coherenceThreshold.trim() || "0.4"}, ref=${step04Params.referenceLalo.trim() || "auto"})`
-    );
+
+    const activeDinsarForContext = isDinsarFamily ? activeDinsarPair : null;
+    const activeSbasOverview = isDinsarFamily ? null : overviewMetrics;
+    const activeSbasResults = isDinsarFamily ? null : resultMetrics;
+    const activeSbasQuality = isDinsarFamily ? null : (inversionRuntime?.modeQuality ?? null);
 
     return buildInsarLiveContextSnapshot({
       activeModule,
-      stage: activeDinsarPair ? "dinsar_single_pair_analysis" : undefined,
-      stageLabel: activeDinsarPair ? "Cloud HyP3 Single-Pair D-InSAR" : stepHeaderTitle,
+      stage: activeDinsarForContext ? "dinsar_single_pair_analysis" : undefined,
+      stageLabel: activeDinsarForContext ? "Cloud HyP3 Single-Pair D-InSAR" : stepHeaderTitle,
       earthdataReady,
       earthdataStatus: readiness,
       mintpyReady: effectiveMintpyReady,
@@ -2143,37 +2158,43 @@ export function InsarProcessingPage({
       samplePairs,
       countsByStatus,
       recentJobs,
-      // Real stack readiness / network identity from InsarInversionTab, never
-      // a stack name or the staged scene list.
-      stackReady: inversionRuntime?.stackReady ?? Boolean(activeDinsarPair),
+      // Real stack readiness / network identity strictly from the active workflow family.
+      stackReady: isDinsarFamily
+        ? Boolean(activeDinsarForContext)
+        : (inversionRuntime?.stackReady ?? false),
       networkSummary: summaryParts.join("; "),
-      pipelineStatus: inversionRuntime?.pipelineState ?? (activeDinsarPair ? "completed" : "idle"),
-      completedSteps,
+      pipelineStatus: isDinsarFamily
+        ? (activeDinsarForContext ? "completed" : "idle")
+        : (inversionRuntime?.pipelineState ?? "idle"),
+      completedSteps: isDinsarFamily ? [] : completedSteps,
       activeProjectId: effectiveProjectId,
-      overviewMetrics,
-      dinsarPair: activeDinsarPair
+      overviewMetrics: activeSbasOverview,
+      dinsarPair: activeDinsarForContext
         ? {
-            pairId: activeDinsarPair.pair_id,
-            referenceDate: activeDinsarPair.reference_date,
-            secondaryDate: activeDinsarPair.secondary_date,
-            passDirection: activeDinsarPair.pass_direction,
-            baselineM: activeDinsarPair.baseline_m,
-            activeLayerKind: activeDinsarPair.active_layer_kind,
-            wrappedSource: activeDinsarPair.wrapped_source,
-            fringeScale: activeDinsarPair.fringe_scale,
-            fringeMm: activeDinsarPair.fringe_mm,
-            minMm: activeDinsarPair.stats?.min_mm,
-            maxMm: activeDinsarPair.stats?.max_mm,
-            p98Mm: activeDinsarPair.stats?.p98_mm,
-            medianCoherence: activeDinsarPair.stats?.median_coherence,
-            validRatio: activeDinsarPair.stats?.valid_ratio,
-            referenceLat: activeDinsarPair.reference_lat,
-            referenceLon: activeDinsarPair.reference_lon,
+            pairId: activeDinsarForContext.pair_id,
+            referenceDate: activeDinsarForContext.reference_date,
+            secondaryDate: activeDinsarForContext.secondary_date,
+            passDirection: activeDinsarForContext.pass_direction,
+            baselineM: activeDinsarForContext.baseline_m,
+            activeLayerKind: activeDinsarForContext.active_layer_kind,
+            wrappedSource: activeDinsarForContext.wrapped_source,
+            fringeScale: activeDinsarForContext.fringe_scale,
+            fringeMm: activeDinsarForContext.fringe_mm,
+            minMm: activeDinsarForContext.stats?.min_mm,
+            maxMm: activeDinsarForContext.stats?.max_mm,
+            p98Mm: activeDinsarForContext.stats?.p98_mm,
+            medianCoherence: activeDinsarForContext.stats?.median_coherence,
+            validRatio: activeDinsarForContext.stats?.valid_ratio,
+            referenceLat: activeDinsarForContext.reference_lat,
+            referenceLon: activeDinsarForContext.reference_lon,
           }
         : null,
-      resultMetrics,
-      modeQuality: inversionRuntime?.modeQuality ?? null,
-      recentErrors: insarErrorLog,
+      resultMetrics: activeSbasResults,
+      modeQuality: activeSbasQuality,
+      recentErrors:
+        activeModule === "05"
+          ? insarErrorLog.filter((item) => item.module === "05")
+          : insarErrorLog,
     });
   };
   const assistantInsarContext = computeAssistantInsarContext();
@@ -2281,6 +2302,7 @@ export function InsarProcessingPage({
               onSendToInversion={(batchName, allJobs) => {
                 setLocalJobs(allJobs);
                 setSelectedInversionBatch(batchName);
+                setWorkflowFamily("sbas");
                 setActiveModule("03");
                 setViewMode("classic_steps");
               }}
@@ -2488,8 +2510,12 @@ export function InsarProcessingPage({
           activeCloudJobCount={activeCloudJobCount}
           stackCount={effectiveStackCount}
           pipelineState={inversionRuntime?.pipelineState ?? null}
-          hasResults={Boolean(inversionRuntime?.hasResults || activeDinsarPair)}
-          dinsarSinglePairMode={workflowFamily === "dinsar" || Boolean(activeDinsarPair)}
+          hasResults={
+            workflowFamily === "dinsar"
+              ? Boolean(activeDinsarPair)
+              : Boolean(inversionRuntime?.hasResults)
+          }
+          dinsarSinglePairMode={workflowFamily === "dinsar"}
         />
 
         <header className="h-10 shrink-0 border-b border-sp-line bg-sp-canvas/70 px-3 flex items-center justify-between gap-2">
@@ -2752,6 +2778,7 @@ export function InsarProcessingPage({
             onOpenLocalHyp3DinsarPair={(inputPath) => void handleOpenHyp3DinsarPair(inputPath)}
             openingLocalHyp3Pair={openingLocalHyp3Pair}
             activeDinsarPair={activeDinsarPair}
+            workflowFamily={workflowFamily}
             registeredWorkspaceRoots={registeredWorkspaceRoots}
             onReopenActiveDinsarMap={
               activeDinsarPair && onPushToMap ? handleReopenActiveDinsarMap : undefined
@@ -2784,6 +2811,7 @@ export function InsarProcessingPage({
               onSendToInversion={(batchName, allJobs) => {
                 setLocalJobs(allJobs);
                 setSelectedInversionBatch(batchName);
+                setWorkflowFamily("sbas");
                 setActiveModule("03");
               }}
               onOpenDinsarMap={(tracked, savedPath) =>

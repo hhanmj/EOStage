@@ -100,6 +100,7 @@ import { emitTopToast } from "@/components/ui/TopCenterToast";
 import {
   buildInsarMapOverlayFromResult,
   createInsarMapGenerationTracker,
+  resolveExecutedTroposphere,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
 import type { Hyp3DinsarPairResult } from "@/shell/api/insarDinsar";
@@ -135,11 +136,10 @@ import {
   formatPointSeriesCsv,
   hasInsarTsTestAdapter,
   insarTsQueryPoint,
-  isBoundsAuthError,
   isFiniteNumber,
   isInsarTsDesktopRuntimeAvailable,
   normalizeYyyyMmDd,
-  resolveAuthorizedTsTarget,
+  resolveAuthorizedTsTargetWithMovedFallback,
   type InsarTsFitModel,
 } from "@/lib/insarTsBridge";
 import {
@@ -331,6 +331,8 @@ export interface InsarInversionTabProps {
   openingLocalHyp3Pair?: boolean;
   /** Active Cloud HyP3 single-pair D-InSAR result (renders honest summary on unlocked Step 05). */
   activeDinsarPair?: Hyp3DinsarPairResult | null;
+  /** Active workflow family (`dinsar` vs `sbas`) so Step 05 renders the matching result view. */
+  workflowFamily?: "dinsar" | "sbas";
   /** Optional list of registered V2 workspace root_dir paths for nested MintPy resolution. */
   registeredWorkspaceRoots?: readonly string[];
   /** Re-pushes the active single-pair D-InSAR layer onto the Map Workbench. */
@@ -447,6 +449,7 @@ export function InsarInversionTab({
   onOpenLocalHyp3DinsarPair,
   openingLocalHyp3Pair = false,
   activeDinsarPair = null,
+  workflowFamily = "sbas",
   registeredWorkspaceRoots,
   onReopenActiveDinsarMap,
   cfGridInspection,
@@ -988,6 +991,24 @@ export function InsarInversionTab({
         overviewMeta.stackId === effectiveStack.stack_id)
       ? overviewMeta.data
       : null;
+
+  const executedTropo = useMemo<Hyp3MintpyTropoMethod | null>(
+    () =>
+      resolveExecutedTroposphere(
+        overviewData?.provenance?.troposphere,
+        pipelineStatus,
+        undefined,
+        correctionsReport?.troposphere,
+      ),
+    [
+      correctionsReport?.troposphere,
+      overviewData?.provenance?.troposphere,
+      pipelineStatus,
+    ],
+  );
+  const step05TropoUnknown = Boolean(pipelineStatus && !executedTropo);
+  const step05EffectiveTropo: Hyp3MintpyTropoMethod =
+    pipelineStatus && executedTropo ? executedTropo : tropoMethod;
 
   const activeSourceKind = activeStack?.source_kind ?? null;
   const handleChangeRadarBand = useCallback(
@@ -1560,12 +1581,19 @@ export function InsarInversionTab({
 
   const activeTsTarget = useMemo(
     () =>
-      resolveAuthorizedTsTarget(
+      resolveAuthorizedTsTargetWithMovedFallback(
         activePipelineWs || workspaceDir,
         pipelineStatus?.mintpy_dir,
         registeredWorkspaceRoots,
+        { allowMovedAbsoluteFallback: Boolean(overviewData) },
       ),
-    [activePipelineWs, pipelineStatus?.mintpy_dir, registeredWorkspaceRoots, workspaceDir],
+    [
+      activePipelineWs,
+      overviewData,
+      pipelineStatus?.mintpy_dir,
+      registeredWorkspaceRoots,
+      workspaceDir,
+    ],
   );
   const activeMintpyRelDir = activeTsTarget?.mintpy_rel_dir ?? null;
 
@@ -1671,10 +1699,11 @@ export function InsarInversionTab({
       // Avoid crashing with MISSING_STEP_DATE while awaiting a valid step date.
       const effectiveModel: InsarTsFitModel =
         model === "linear_step" && !normalizedStep ? "linear" : model;
-      const tsTarget = resolveAuthorizedTsTarget(
+      const tsTarget = resolveAuthorizedTsTargetWithMovedFallback(
         wsPath,
         pipelineStatus?.mintpy_dir,
         registeredWorkspaceRoots,
+        { allowMovedAbsoluteFallback: Boolean(overviewData) },
       );
       const effectiveRef = refOverride === undefined ? drawerReferencePixel : refOverride;
       const compareRefParams =
@@ -1703,15 +1732,8 @@ export function InsarInversionTab({
             ...compareRefParams,
           })) as MintpyPixelData;
         } catch (err) {
-          // Graceful fallback only for unregistered standalone directories on non-step models.
-          if (effectiveModel !== "linear_step" && isBoundsAuthError(err)) {
-            return (await insarMintpyQueryPixel({
-              workspace_dir: wsPath,
-              conda_env_path: effectiveCondaPrefix,
-              ...target,
-              fit_model: effectiveModel === "linear_seasonal" ? "linear_seasonal" : "linear",
-            })) as unknown as MintpyPixelData;
-          }
+          // Workspace confinement, authorization, and symlink rejections are terminal:
+          // never fall back to the legacy pixel reader on security denials.
           throw err;
         }
       }
@@ -1722,7 +1744,14 @@ export function InsarInversionTab({
         fit_model: effectiveModel === "linear_seasonal" ? "linear_seasonal" : "linear",
       })) as unknown as MintpyPixelData;
     },
-    [drawerReferencePixel, drawerStepDate, effectiveCondaPrefix, pipelineStatus?.mintpy_dir, registeredWorkspaceRoots],
+    [
+      drawerReferencePixel,
+      drawerStepDate,
+      effectiveCondaPrefix,
+      overviewData,
+      pipelineStatus?.mintpy_dir,
+      registeredWorkspaceRoots,
+    ],
   );
 
   const loadPixelSeries = useCallback(
@@ -2830,7 +2859,9 @@ export function InsarInversionTab({
           sourceKind: mapStack?.source_kind ?? "hyp3",
           pipelineStatus,
           deramp: corrDeramp,
-          troposphere: tropoMethod,
+          troposphere: pipelineStatus ? executedTropo : tropoMethod,
+          correctionsTroposphere: correctionsReport?.troposphere,
+          executedTroposphere: pipelineStatus ? executedTropo : undefined,
           topographicResidual: corrTopoRes,
         });
         if (overlay) {
@@ -2919,6 +2950,10 @@ export function InsarInversionTab({
           preferredTitle?.trim() && (!rawStackName || rawStackName.toLowerCase() === "interferograms")
             ? preferredTitle.trim()
             : rawStackName || preferredTitle?.trim() || null;
+        const freshExecutedTropo = resolveExecutedTroposphere(
+          freshOverview.provenance?.troposphere,
+          freshStatus,
+        );
         const overlay = buildInsarMapOverlayFromResult({
           overview: freshOverview,
           workspaceDir: trimmed,
@@ -2928,7 +2963,8 @@ export function InsarInversionTab({
           sourceKind: sourceKindOverride?.trim() || matchedForPush?.source_kind || "hyp3",
           pipelineStatus: freshStatus,
           deramp: corrDeramp,
-          troposphere: tropoMethod,
+          troposphere: freshStatus ? freshExecutedTropo : tropoMethod,
+          executedTroposphere: freshStatus ? freshExecutedTropo : undefined,
           topographicResidual: corrTopoRes,
         });
         if (overlay && mountedRef.current && hydrateGenRef.current === gen) {
@@ -3025,6 +3061,13 @@ export function InsarInversionTab({
   const handleReapplyCorrections = async () => {
     const capturedWorkspace = activePipelineWs.trim();
     if (!capturedWorkspace) return;
+    if (pipelineStatus && !executedTropo) {
+      setPipelineError(t("panels.hyp3.inversionTropoUnknownReapplyBlocked"));
+      setPipelineErrorCode("INSAR_TROPO_MODE_UNKNOWN");
+      return;
+    }
+    const effectiveCorrTropo: Hyp3MintpyTropoMethod =
+      pipelineStatus && executedTropo ? executedTropo : tropoMethod;
     const hGen = hydrateGenRef.current;
     const opId = ++applyingCorrectionsOpRef.current;
     setApplyingCorrections(true);
@@ -3038,7 +3081,7 @@ export function InsarInversionTab({
         reference_lalo: corrRefLalo.trim() || "auto",
         reference_date: corrRefDate.trim() || "auto",
         deramp: corrDeramp,
-        troposphere: tropoMethod,
+        troposphere: effectiveCorrTropo,
         topographic_residual: corrTopoRes,
         step_func_date:
           normalizeStepFuncDateForMintpy(stepFuncDate) ?? (stepFuncDate.trim() || null),
@@ -3786,6 +3829,39 @@ export function InsarInversionTab({
   const hasBlockingRedline = useMemo(
     () => activePresetRedlines.some((w) => w.severity === "error"),
     [activePresetRedlines],
+  );
+  const step05PresetRedlines = useMemo(
+    () =>
+      evaluateInsarPresetRedlines({
+        presetId: selectedPresetId,
+        sourceKind: activeStack?.source_kind ?? null,
+        deramp: corrDeramp,
+        tropoMethod: pipelineStatus ? (executedTropo ?? "") : tropoMethod,
+        topographicResidual: corrTopoRes,
+        topographicResidualStepFuncDate: stepFuncDate,
+        unwrapErrorMethod,
+        nisarApplyIonosphere: nisarApplyIono,
+        inversionMaskDataset: inversionMaskDataset || null,
+      }),
+    [
+      selectedPresetId,
+      activeStack?.source_kind,
+      corrDeramp,
+      pipelineStatus,
+      executedTropo,
+      tropoMethod,
+      corrTopoRes,
+      stepFuncDate,
+      unwrapErrorMethod,
+      nisarApplyIono,
+      inversionMaskDataset,
+    ],
+  );
+  const step05HasBlockingRedline = useMemo(
+    () =>
+      Boolean(pipelineStatus && !executedTropo) ||
+      step05PresetRedlines.some((w) => w.severity === "error"),
+    [executedTropo, pipelineStatus, step05PresetRedlines],
   );
   const currentCompareRefKey = useMemo(
     () =>
@@ -4976,18 +5052,35 @@ export function InsarInversionTab({
                           ? era5PlanState
                           : null;
                       if (!activePlan) return null;
-                      return (
+                        const planStatsText = t("panels.hyp3.weatherEra5PlanStats", {
+                          arco: activePlan.plan.arco_epoch_count,
+                          ecmwf: activePlan.plan.ecmwf_epoch_count,
+                          cds: activePlan.plan.cds_epoch_count,
+                          size: formatBytes(activePlan.plan.estimated_total_bytes),
+                        });
+                        const lastDotIdx = planStatsText.lastIndexOf(" · ");
+                        const rawAttr = activePlan.plan.attribution || "";
+                        const localizedAttr = /ARCO-ERA5/i.test(rawAttr)
+                          ? t("panels.hyp3.weatherEra5AttributionArco")
+                          : /ECMWF/i.test(rawAttr) && /CC-BY-4\.0/i.test(rawAttr)
+                            ? t("panels.hyp3.weatherEra5AttributionEcmwf")
+                            : rawAttr;
+                        return (
                         <div
                           data-testid="insar-era5-stage-summary"
                           className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 space-y-1 text-xs text-sp-text-secondary"
                         >
                           <div className="font-mono tabular-nums text-sp-text">
-                            {t("panels.hyp3.weatherEra5PlanStats", {
-                              arco: activePlan.plan.arco_epoch_count,
-                              ecmwf: activePlan.plan.ecmwf_epoch_count,
-                              cds: activePlan.plan.cds_epoch_count,
-                              size: formatBytes(activePlan.plan.estimated_total_bytes),
-                            })}
+                            {lastDotIdx >= 0 ? (
+                              <>
+                                <span>{planStatsText.slice(0, lastDotIdx + 3)}</span>
+                                <span className="whitespace-nowrap">
+                                  {planStatsText.slice(lastDotIdx + 3)}
+                                </span>
+                              </>
+                            ) : (
+                              planStatsText
+                            )}
                           </div>
                           {activePlan.isDateEstimate && (
                             <div
@@ -4998,7 +5091,9 @@ export function InsarInversionTab({
                               <span>{t("panels.hyp3.weatherEra5DateEstimateWarning")}</span>
                             </div>
                           )}
-                          <div className="text-xs text-sp-text-muted">{activePlan.plan.attribution}</div>
+                          <div className="text-xs text-sp-text-muted" title={rawAttr || undefined}>
+                            {localizedAttr}
+                          </div>
                         </div>
                       );
                     })()}
@@ -5450,12 +5545,17 @@ export function InsarInversionTab({
       )}
 
       {/* MODULE 05: Full-Width Analytical Deformation Results & Export Canvas */}
-      {currentStep === "05" && (
+      {currentStep === "05" && (() => {
+        const isDinsarView = workflowFamily === "dinsar";
+        const showSbasResult = !isDinsarView && Boolean(overviewData && activePipelineWs);
+        const showDinsarResult = isDinsarView && Boolean(activeDinsarPair);
+
+        return (
         <div
           data-testid="insar-module-05-view"
           className="flex-1 min-h-0 overflow-y-auto p-4 pb-6 bg-sp-surface"
         >
-          {overviewData && activePipelineWs ? (
+          {showSbasResult && overviewData ? (
             <InsarMintpyResultPanel
               bottomSlot={
                 <InsarTimeSeriesDrawer
@@ -5554,7 +5654,7 @@ export function InsarInversionTab({
               weatherReport={weatherReport}
               queryingPixel={queryingPixel}
               applyingCorrections={applyingCorrections}
-              applyCorrectionsDisabled={hasBlockingRedline}
+              applyCorrectionsDisabled={step05HasBlockingRedline}
               checkingWeather={checkingWeather}
               onLoadStagedEra5Files={() => void handleLoadStagedEra5Files()}
               loadingStagedEra5={loadingStagedEra5}
@@ -5568,8 +5668,9 @@ export function InsarInversionTab({
               stagedEra5Notice={stagedEra5Notice}
               exportingFormat={exportingFormat}
               deramp={corrDeramp}
-              troposphere={tropoMethod}
+              troposphere={step05EffectiveTropo}
               troposphereLocked={Boolean(pipelineStatus)}
+              troposphereUnknown={step05TropoUnknown}
               topographicResidual={corrTopoRes}
               tempCohThreshold={tempCohText}
               referenceLalo={corrRefLalo}
@@ -5650,7 +5751,9 @@ export function InsarInversionTab({
                         sourceKind: effectiveStack?.source_kind ?? "hyp3",
                         pipelineStatus,
                         deramp: corrDeramp,
-                        troposphere: tropoMethod,
+                        troposphere: pipelineStatus ? executedTropo : tropoMethod,
+                        correctionsTroposphere: correctionsReport?.troposphere,
+                        executedTroposphere: pipelineStatus ? executedTropo : undefined,
                         topographicResidual: corrTopoRes,
                         deformationTifPath:
                           lastExportInfo?.format === "geotiff"
@@ -5664,7 +5767,7 @@ export function InsarInversionTab({
                   : undefined
               }
             />
-          ) : activeDinsarPair ? (
+          ) : showDinsarResult && activeDinsarPair ? (
             <div
               data-testid="insar-step05-dinsar-summary-card"
               className="mx-auto max-w-3xl space-y-4 rounded-sp-md border border-sp-line bg-sp-card p-5"
@@ -5825,12 +5928,32 @@ export function InsarInversionTab({
                 kind="first-use"
                 size="page"
                 visual={<EmptyStateIcon name="layers" size={48} />}
-                title={t("panels.hyp3.step05EmptyTitle")}
-                description={t("panels.hyp3.step05EmptyDesc")}
+                title={
+                  isDinsarView
+                    ? t("panels.hyp3.step05DinsarEmptyTitle")
+                    : t("panels.hyp3.step05EmptyTitle")
+                }
+                description={
+                  isDinsarView
+                    ? t("panels.hyp3.step05DinsarEmptyDesc")
+                    : t("panels.hyp3.step05EmptyDesc")
+                }
                 primaryAction={{
-                  label: t("panels.hyp3.step05BackToPipelineBtn"),
-                  onClick: () => selectSubStep("04"),
-                  testId: "insar-step05-goto-pipeline-btn",
+                  label: isDinsarView
+                    ? t("panels.hyp3.step05DinsarEmptyCtaBtn")
+                    : t("panels.hyp3.step05BackToPipelineBtn"),
+                  onClick: () => {
+                    if (isDinsarView && onGoToJobs) {
+                      onGoToJobs();
+                    } else if (isDinsarView) {
+                      selectSubStep("03");
+                    } else {
+                      selectSubStep("04");
+                    }
+                  },
+                  testId: isDinsarView
+                    ? "insar-step05-dinsar-goto-jobs-btn"
+                    : "insar-step05-goto-pipeline-btn",
                 }}
               />
               {onOpenLocalHyp3DinsarPair && (
@@ -5998,7 +6121,8 @@ export function InsarInversionTab({
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* Clean scientific status summary */}
       <footer

@@ -25,10 +25,12 @@ import {
   insarTsWorkspaceSummary,
   isBoundsAuthError,
   isFiniteNumber,
+  isWorkspaceConfinementError,
   normalizePointResponse,
   normalizeProfileResponse,
   normalizeYyyyMmDd,
   resolveAuthorizedTsTarget,
+  resolveAuthorizedTsTargetWithMovedFallback,
   resolveMintpyRelDir,
   resolveTsSourcePayloadArgs,
   sanitizeProfileCsvFilename,
@@ -148,6 +150,86 @@ test("resolveMintpyRelDir and resolveAuthorizedTsTarget fail closed without subs
   );
 });
 
+test("resolveAuthorizedTsTargetWithMovedFallback recovers stale absolute mintpy_dir only when opted in", () => {
+  // Without opt-in, stays strictly fail-closed.
+  assert.equal(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/new/copied_ws",
+      "/old/machine_ws/mintpy",
+      [],
+    ),
+    null,
+  );
+  // With opt-in (Step 05 verified overview loaded), recovers strictly inside workspace.
+  assert.deepEqual(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/new/copied_ws",
+      "/old/machine_ws/mintpy",
+      [],
+      { allowMovedAbsoluteFallback: true },
+    ),
+    {
+      workspace_dir: "/new/copied_ws",
+      mintpy_rel_dir: "mintpy",
+    },
+  );
+  // Relative parent traversal is NEVER recovered even when opted in.
+  assert.equal(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/new/copied_ws",
+      "../escape/mintpy",
+      [],
+      { allowMovedAbsoluteFallback: true },
+    ),
+    null,
+  );
+  // Absolute path containing '..' segment is NEVER recovered.
+  assert.equal(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/new/copied_ws",
+      "/old/../escape/mintpy",
+      [],
+      { allowMovedAbsoluteFallback: true },
+    ),
+    null,
+  );
+  // Nested inside a registered V2 root anchors back to that root.
+  assert.deepEqual(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/v2/proj/04_Inversion_Runs/run1",
+      "/old/machine_ws/mintpy",
+      ["/v2/proj"],
+      { allowMovedAbsoluteFallback: true },
+    ),
+    {
+      workspace_dir: "/v2/proj",
+      mintpy_rel_dir: "04_Inversion_Runs/run1/mintpy",
+    },
+  );
+  // dot R2 P1-1: copied runB under shared registered root /proj carrying stale
+  // sibling /proj/runA/mintpy MUST bind to runB/mintpy (NEVER query sibling runA!).
+  assert.equal(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/proj/runB",
+      "/proj/runA/mintpy",
+      ["/proj"],
+    ),
+    null,
+  );
+  assert.deepEqual(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/proj/runB",
+      "/proj/runA/mintpy",
+      ["/proj"],
+      { allowMovedAbsoluteFallback: true },
+    ),
+    {
+      workspace_dir: "/proj",
+      mintpy_rel_dir: "runB/mintpy",
+    },
+  );
+});
+
 test("extractShellErrorText parses structured ShellError objects without [object Object]", () => {
   assert.equal(
     extractShellErrorText({ code: "INSAR_TS_ERROR", context: "INV-BOUNDS-007: denied" }),
@@ -163,6 +245,20 @@ test("extractShellErrorText parses structured ShellError objects without [object
   );
   assert.equal(isBoundsAuthError({ code: "INSAR_TS_ERROR", context: "INV-BOUNDS-007: denied" }), true);
   assert.equal(isBoundsAuthError({ code: "OTHER", context: "nope" }), false);
+  for (const tok of [
+    "INV-BOUNDS-007",
+    "WORKSPACE_UNAUTHORIZED",
+    "SYMLINK_REJECTED",
+    "PATH_TRAVERSAL",
+    "OUTSIDE_WORKSPACE",
+    "INSAR_WORKSPACE_DENIED",
+    "INSAR_SYMLINK_REJECTED",
+    "INSAR_TS_HOST_UNAVAILABLE",
+  ]) {
+    assert.equal(isWorkspaceConfinementError({ code: tok, message: "blocked" }), true, tok);
+    assert.equal(isWorkspaceConfinementError({ code: "ERR", context: `${tok}: denied` }), true, tok);
+  }
+  assert.equal(isWorkspaceConfinementError({ code: "NETWORK_TIMEOUT", message: "timeout" }), false);
 });
 
 test("payload builders match Rust deny_unknown_fields contract, enforce coord exclusivity, and preserve zero values", () => {
@@ -612,6 +708,40 @@ test("Slice 3b i18n keys exist across zh-CN, en, and ja with zero banned words",
     "invEpoch005Title",
     "invOrbit006Title",
     "invBounds007Title",
+    "invValAssumedPositiveToward",
+    "invValPositiveToward",
+    "invValUnknown",
+    "invValTrue",
+    "invValFalse",
+    "invValOrbitStruct",
+    "invOrbitAscending",
+    "invOrbitDescending",
+    "invMsgAliasNoPairs",
+    "invMsgSignDefault",
+    "invMsgCrsNoCompanions",
+    "invMsgCrsMismatch",
+    "invMsgOrbitSingle",
+    "invMsgOrbitDualMismatch",
+    "invMsgRefMissingOrOob",
+    "invMsgRefMaskAbsent",
+    "invMsgRefResidual",
+    "invMsgEpochInvalidDate",
+    "invMsgEpochNonMonotonic",
+    "invMsgEpochLengthMismatch",
+    "invThreshRefInBounds",
+    "invThreshRefUnmasked",
+    "invThreshRefMaskPresent",
+    "invThreshBoundsGridRange",
+    "invRemOrbitDualDecomp",
+    "inversionTropoUnknownNotRecorded",
+    "inversionTropoUnknownReapplyBlocked",
+    "step05DinsarEmptyTitle",
+    "step05DinsarEmptyDesc",
+    "step05DinsarEmptyCtaBtn",
+    "weatherEra5AttributionArco",
+    "weatherEra5AttributionEcmwf",
+    "dinsarCoherenceThresholdLabel",
+    "dinsarCoherenceThresholdTooltip",
   ] as const;
 
   for (const locale of ["zh-CN", "en", "ja"] as const) {

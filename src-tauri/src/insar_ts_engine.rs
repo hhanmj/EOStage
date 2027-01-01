@@ -2424,6 +2424,13 @@ fn valid_positive_wavelength(wl: Option<f64>) -> Option<f64> {
     wl.filter(|v| v.is_finite() && *v > 0.0)
 }
 
+fn format_wavelength_display(wl: Option<f64>) -> String {
+    match wl.filter(|v| v.is_finite() && *v > 0.0) {
+        Some(v) => format!("{v:.6} m"),
+        None => "unknown".to_owned(),
+    }
+}
+
 /// `INV-ORBIT-006`: Orbit pass (`ASCENDING` vs `DESCENDING`) and wavelength consistency
 /// across multi-track workspaces.
 pub fn evaluate_orbit_consistency_invariant(
@@ -2441,13 +2448,13 @@ pub fn evaluate_orbit_consistency_invariant(
         } else {
             AuditStatus::Info
         };
+        let wl_label = format_wavelength_display(p_wl);
         return InvariantCheckResult {
             code: INV_ORBIT_006.to_owned(),
             name: "Orbit Pass & Wavelength Consistency".to_owned(),
             status,
             message: format!(
-                "Single-track workspace audit (orbit={orbit_label}, wavelength={:?} m).",
-                p_wl
+                "Single-track workspace audit (orbit={orbit_label}, wavelength={wl_label})."
             ),
             measured_value: Some(json!(orbit_label)),
             threshold: Some(json!(
@@ -2475,16 +2482,16 @@ pub fn evaluate_orbit_consistency_invariant(
     };
 
     if orbit_mismatch || wavelength_mismatch {
+        let p_wl_label = format_wavelength_display(primary.wavelength_m);
+        let s_wl_label = format_wavelength_display(other.wavelength_m);
         return InvariantCheckResult {
             code: INV_ORBIT_006.to_owned(),
             name: "Orbit Pass & Wavelength Consistency".to_owned(),
             status: AuditStatus::Fail,
             message: format!(
-                "ORBIT_GEOMETRY_MISMATCH: primary (orbit={}, wavelength={:?} m) vs comparison (orbit={}, wavelength={:?} m).",
+                "ORBIT_GEOMETRY_MISMATCH: primary (orbit={}, wavelength={p_wl_label}) vs comparison (orbit={}, wavelength={s_wl_label}).",
                 p_orbit.unwrap_or("unknown_or_invalid"),
-                primary.wavelength_m,
                 s_orbit.unwrap_or("unknown_or_invalid"),
-                other.wavelength_m,
             ),
             measured_value: Some(json!({
                 "primary_orbit": p_orbit,
@@ -2584,43 +2591,93 @@ const CONFINED_MINTPY_FILES: &[&str] = &[
     "inputs/geometryRadar.h5",
 ];
 
-/// Verifies no candidate MintPy subdirectory or HDF5/marker file is a symlink
-/// escaping confinement BEFORE spawning any subprocess or writing any temp file.
-fn verify_no_mintpy_symlinks(mintpy_dir: &Path) -> Result<(), TsEngineError> {
-    let root_canon = fs::canonicalize(mintpy_dir).map_err(|_| {
-        TsEngineError::new(
-            INV_BOUNDS_007,
-            "failed to canonicalize MintPy workspace directory",
-        )
-    })?;
+/// Verifies no candidate MintPy subdirectory or HDF5/marker file is a symlink,
+/// wrong file type, unreadable, or escaping confinement BEFORE spawning any
+/// subprocess or writing any temp file. Distinguishes genuinely absent entries
+/// (`io::ErrorKind::NotFound`) from invalid artifacts (fail-closed `Err`).
+pub(crate) fn verify_no_mintpy_symlinks(mintpy_dir: &Path) -> Result<(), TsEngineError> {
+    let root_canon = crate::acp_host::strip_windows_verbatim_prefix(
+        &fs::canonicalize(mintpy_dir).map_err(|_| {
+            TsEngineError::new(
+                INV_BOUNDS_007,
+                "failed to canonicalize MintPy workspace directory",
+            )
+        })?,
+    );
     for sub in CONFINED_MINTPY_SUBDIRS {
         let p = mintpy_dir.join(sub);
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_symlink() {
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
                 return Err(TsEngineError::new(
                     INV_BOUNDS_007,
-                    format!("symlinks are forbidden for MintPy subdirectory '{sub}'"),
+                    format!("failed to inspect MintPy subdirectory '{sub}': {e}"),
                 ));
             }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("symlinks are forbidden for MintPy subdirectory '{sub}'"),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("MintPy subdirectory '{sub}' must be a regular directory"),
+            ));
+        }
+        let canon =
+            crate::acp_host::strip_windows_verbatim_prefix(&fs::canonicalize(&p).map_err(|e| {
+                TsEngineError::new(
+                    INV_BOUNDS_007,
+                    format!("failed to canonicalize MintPy subdirectory '{sub}': {e}"),
+                )
+            })?);
+        if !canon.starts_with(&root_canon) {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("MintPy subdirectory '{sub}' escapes confined directory"),
+            ));
         }
     }
     for rel in CONFINED_MINTPY_FILES {
         let p = mintpy_dir.join(rel);
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_symlink() {
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
                 return Err(TsEngineError::new(
                     INV_BOUNDS_007,
-                    format!("symlinks are forbidden for MintPy artifact '{rel}'"),
+                    format!("failed to inspect MintPy artifact '{rel}': {e}"),
                 ));
             }
-            if let Ok(canon) = fs::canonicalize(&p) {
-                if !canon.starts_with(&root_canon) {
-                    return Err(TsEngineError::new(
-                        INV_BOUNDS_007,
-                        format!("MintPy artifact '{rel}' escapes confined directory"),
-                    ));
-                }
-            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("symlinks are forbidden for MintPy artifact '{rel}'"),
+            ));
+        }
+        if !meta.is_file() {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("MintPy artifact '{rel}' must be a regular file"),
+            ));
+        }
+        let canon =
+            crate::acp_host::strip_windows_verbatim_prefix(&fs::canonicalize(&p).map_err(|e| {
+                TsEngineError::new(
+                    INV_BOUNDS_007,
+                    format!("failed to canonicalize MintPy artifact '{rel}': {e}"),
+                )
+            })?);
+        if !canon.starts_with(&root_canon) {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("MintPy artifact '{rel}' escapes confined directory"),
+            ));
         }
     }
     Ok(())
@@ -4611,20 +4668,19 @@ mod tests {
         // INV-ORBIT-006: non-canonical orbit or non-positive wavelength -> Info (single) / Fail (dual).
         let mut bad_orbit = s.sensor.clone();
         bad_orbit.orbit_direction = Some("UNKNOWN".to_owned());
-        assert_eq!(
-            evaluate_orbit_consistency_invariant(&bad_orbit, None).status,
-            AuditStatus::Info
-        );
-        assert_eq!(
-            evaluate_orbit_consistency_invariant(&bad_orbit, Some(&bad_orbit)).status,
-            AuditStatus::Fail
-        );
+        let bad_orbit_single = evaluate_orbit_consistency_invariant(&bad_orbit, None);
+        assert_eq!(bad_orbit_single.status, AuditStatus::Info);
+        assert!(!bad_orbit_single.message.contains("Some("));
+        assert!(!bad_orbit_single.message.contains("None m"));
+        let bad_orbit_dual = evaluate_orbit_consistency_invariant(&bad_orbit, Some(&bad_orbit));
+        assert_eq!(bad_orbit_dual.status, AuditStatus::Fail);
+        assert!(!bad_orbit_dual.message.contains("Some("));
+        assert!(!bad_orbit_dual.message.contains("None m"));
         let mut zero_wl = s.sensor.clone();
         zero_wl.wavelength_m = Some(0.0);
-        assert_eq!(
-            evaluate_orbit_consistency_invariant(&zero_wl, None).status,
-            AuditStatus::Info
-        );
+        let zero_wl_single = evaluate_orbit_consistency_invariant(&zero_wl, None);
+        assert_eq!(zero_wl_single.status, AuditStatus::Info);
+        assert!(zero_wl_single.message.contains("wavelength=unknown"));
         assert_eq!(
             evaluate_orbit_consistency_invariant(&zero_wl, Some(&s.sensor)).status,
             AuditStatus::Fail
@@ -4723,5 +4779,48 @@ mod tests {
         assert!(!scrubbed.contains("/home/"));
         assert!(!scrubbed.contains("C:\\Users\\"));
         assert_eq!(scrubbed.matches("<path>").count(), 3);
+    }
+
+    #[test]
+    fn verify_no_mintpy_symlinks_allows_absent_optional_and_rejects_invalid_entries() {
+        let base =
+            std::env::temp_dir().join(format!("eostage_ts_opt_artifact_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws_clean = base.join("ws_clean");
+        fs::create_dir_all(&ws_clean).unwrap();
+        fs::write(ws_clean.join("velocity.h5"), b"stub").unwrap();
+        // Absent optional artifacts (maskTempCoh.h5, temporalCoherence.h5, derived/...) are allowed.
+        verify_no_mintpy_symlinks(&ws_clean).unwrap();
+
+        // Directory placed at optional artifact filename must fail closed.
+        let ws_dir_art = base.join("ws_dir_art");
+        fs::create_dir_all(ws_dir_art.join("maskTempCoh.h5")).unwrap();
+        let err_dir_art = verify_no_mintpy_symlinks(&ws_dir_art).unwrap_err();
+        assert_eq!(err_dir_art.code, INV_BOUNDS_007);
+        assert!(err_dir_art.message.contains("regular file"));
+
+        // Regular file placed at confined subdirectory name must fail closed.
+        let ws_file_sub = base.join("ws_file_sub");
+        fs::create_dir_all(&ws_file_sub).unwrap();
+        fs::write(ws_file_sub.join("derived"), b"not_a_dir").unwrap();
+        let err_file_sub = verify_no_mintpy_symlinks(&ws_file_sub).unwrap_err();
+        assert_eq!(err_file_sub.code, INV_BOUNDS_007);
+        assert!(err_file_sub.message.contains("regular directory"));
+
+        #[cfg(unix)]
+        {
+            let ext = base.join("ext");
+            fs::create_dir_all(&ext).unwrap();
+            let ext_mask = ext.join("maskTempCoh.h5");
+            fs::write(&ext_mask, b"ext").unwrap();
+            let ws_sym = base.join("ws_sym");
+            fs::create_dir_all(&ws_sym).unwrap();
+            std::os::unix::fs::symlink(&ext_mask, ws_sym.join("maskTempCoh.h5")).unwrap();
+            let err_sym = verify_no_mintpy_symlinks(&ws_sym).unwrap_err();
+            assert_eq!(err_sym.code, INV_BOUNDS_007);
+            assert!(err_sym.message.contains("symlink"));
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -4198,11 +4198,41 @@ fn persist_run_status(mintpy_dir: &Path, status: &InsarPipelineRunStatus) {
     let _ = write_atomic_json(&target, status);
 }
 
+fn map_confinement_err(err: crate::insar_ts_engine::TsEngineError) -> ShellError {
+    let msg = err.to_string();
+    let code = if msg.contains("symlink") {
+        "INSAR_SYMLINK_REJECTED"
+    } else if msg.contains("exceeds maximum size") {
+        "INSAR_METADATA_TOO_LARGE"
+    } else {
+        "INSAR_WORKSPACE_DENIED"
+    };
+    insar_err(code, &msg)
+}
+
+fn read_persisted_run_status_checked(
+    mintpy_dir: &Path,
+) -> Result<Option<InsarPipelineRunStatus>, ShellError> {
+    let path = mintpy_dir.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME);
+    crate::insar_ts_commands::read_non_symlink_json_file_bounded_checked(
+        &path,
+        crate::insar_ts_commands::MAX_RUN_STATUS_BYTES,
+    )
+    .map_err(|err| {
+        if err.code == "INSAR_SERDE_ERROR" {
+            insar_err("INSAR_SERDE_ERROR", &format!("解析运行状态失败: {err}"))
+        } else {
+            map_confinement_err(err)
+        }
+    })
+}
+
 fn read_persisted_run_status(mintpy_dir: &Path) -> Option<InsarPipelineRunStatus> {
     let path = mintpy_dir.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME);
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+    crate::insar_ts_commands::read_non_symlink_json_file_bounded(
+        &path,
+        crate::insar_ts_commands::MAX_RUN_STATUS_BYTES,
+    )
 }
 
 fn mode_quality_path(mintpy_dir: &Path) -> PathBuf {
@@ -4833,6 +4863,7 @@ fn sync_runtime_mode_quality(
     let Some(mut status) = read_persisted_run_status(mintpy_dir) else {
         return Ok(());
     };
+    status.mintpy_dir = mintpy_dir.to_string_lossy().to_string();
     validate_status_quality_consistency(mintpy_dir, &mut status)?;
     persist_run_status(mintpy_dir, &status);
     runtime.record_status(&workspace_dir.to_string_lossy(), &status);
@@ -6223,14 +6254,46 @@ fn resolve_safe_remote_handoff_velocity(ws: &Path) -> Option<(PathBuf, PathBuf, 
     Some((canon_vel, vel_dir, run_id))
 }
 
-fn resolve_mintpy_dir_for_query(ws: &Path) -> PathBuf {
-    let standard = ws.join("mintpy");
-    if standard.is_dir() {
-        return standard;
+fn resolve_authoritative_mintpy_dir_checked(ws_canon: &Path) -> Result<PathBuf, ShellError> {
+    if let Some(confined) = crate::insar_ts_commands::resolve_authoritative_mintpy_target(ws_canon)
+        .map_err(map_confinement_err)?
+    {
+        return Ok(confined);
     }
-    resolve_safe_remote_handoff_velocity(ws)
+    let standard = ws_canon.join("mintpy");
+    match fs::symlink_metadata(&standard) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(insar_err(
+                "INSAR_SYMLINK_REJECTED",
+                "MintPy 输出目录不允许使用符号链接",
+            ));
+        }
+        Ok(meta) if meta.is_dir() => return Ok(standard),
+        Ok(_) => {
+            return Err(insar_err(
+                "INSAR_WORKSPACE_DENIED",
+                "MintPy 输出路径必须是常规目录",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(insar_err(
+                "INSAR_WORKSPACE_DENIED",
+                &format!("无法检查 MintPy 输出目录: {e}"),
+            ));
+        }
+    }
+    Ok(resolve_safe_remote_handoff_velocity(ws_canon)
         .map(|(_, vel_dir, _)| vel_dir)
-        .unwrap_or(standard)
+        .unwrap_or(standard))
+}
+
+fn resolve_mintpy_dir_for_query(ws: &Path) -> PathBuf {
+    let ws_canon = fs::canonicalize(ws)
+        .ok()
+        .map(|c| crate::acp_host::strip_windows_verbatim_prefix(&c))
+        .unwrap_or_else(|| ws.to_path_buf());
+    resolve_authoritative_mintpy_dir_checked(&ws_canon).unwrap_or_else(|_| ws_canon.join("mintpy"))
 }
 
 pub fn get_run_status(
@@ -6238,80 +6301,140 @@ pub fn get_run_status(
     workspace_dir: &str,
 ) -> Result<InsarPipelineRunStatus, ShellError> {
     let ws = validate_insar_dir(workspace_dir, true, "工作区目录")?;
+    crate::insar_ts_commands::reject_symlink_ancestors(&ws)
+        .map_err(|_| insar_err("INSAR_SYMLINK_REJECTED", "工作区路径包含禁止的符号链接"))?;
     let key = ws.to_string_lossy().to_string();
-    let mintpy_dir = ws.join("mintpy");
-    let persisted = read_persisted_run_status(&mintpy_dir);
+    let ws_canon = crate::acp_host::strip_windows_verbatim_prefix(
+        &fs::canonicalize(&ws)
+            .map_err(|_| insar_err("INSAR_WORKSPACE_DENIED", "工作区目录不可访问"))?,
+    );
+    let authoritative_confined =
+        crate::insar_ts_commands::resolve_authoritative_mintpy_target(&ws_canon)
+            .map_err(map_confinement_err)?;
+    let nested_mintpy = ws_canon.join("mintpy");
+    let nested_exists = match fs::symlink_metadata(&nested_mintpy) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(insar_err(
+                "INSAR_SYMLINK_REJECTED",
+                "MintPy 输出目录不允许使用符号链接",
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(insar_err(
+                "INSAR_WORKSPACE_DENIED",
+                "MintPy 输出路径必须是常规目录",
+            ));
+        }
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(insar_err(
+                "INSAR_WORKSPACE_DENIED",
+                &format!("无法检查 MintPy 输出目录: {e}"),
+            ));
+        }
+    };
+    let mintpy_dir = if let Some(dir) = authoritative_confined.clone() {
+        crate::insar_ts_commands::verify_confined_mintpy_artifacts(&dir, &ws_canon)
+            .map_err(map_confinement_err)?
+    } else if nested_exists {
+        crate::insar_ts_commands::verify_confined_mintpy_artifacts(&nested_mintpy, &ws_canon)
+            .map_err(map_confinement_err)?
+    } else {
+        ws_canon.clone()
+    };
+
+    let mintpy_dir_str = mintpy_dir.to_string_lossy().to_string();
+    let persisted_res = read_persisted_run_status_checked(&mintpy_dir);
+    let persisted = match persisted_res {
+        Ok(opt) => opt,
+        Err(err) if err.code != "INSAR_SERDE_ERROR" => return Err(err),
+        Err(err) => {
+            if let Some(mut cached) = runtime.cached_status(&key) {
+                cached.mintpy_dir = mintpy_dir_str.clone();
+                validate_status_quality_consistency(&mintpy_dir, &mut cached)?;
+                runtime.record_status(&key, &cached);
+                return Ok(cached);
+            }
+            return Err(err);
+        }
+    };
     if let Some(cached) = runtime.cached_status(&key) {
+        let has_persisted = persisted.is_some();
         if let Some(latest) = persisted {
             if latest.mode_quality.is_some()
                 && (cached.mode_quality.is_none() || latest.updated_at > cached.updated_at)
             {
                 let mut latest = latest;
+                latest.mintpy_dir = mintpy_dir_str.clone();
                 validate_status_quality_consistency(&mintpy_dir, &mut latest)?;
                 runtime.record_status(&key, &latest);
                 return Ok(latest);
             }
         }
         let mut cached = cached;
-        validate_status_quality_consistency(&mintpy_dir, &mut cached)?;
+        let rebind_dir = if authoritative_confined.is_none() && !nested_exists && !has_persisted {
+            resolve_safe_remote_handoff_velocity(&ws)
+                .map(|(_, vel_dir, _)| vel_dir)
+                .unwrap_or_else(|| mintpy_dir.clone())
+        } else {
+            mintpy_dir.clone()
+        };
+        cached.mintpy_dir = rebind_dir.to_string_lossy().to_string();
+        validate_status_quality_consistency(&rebind_dir, &mut cached)?;
         runtime.record_status(&key, &cached);
         return Ok(cached);
     }
-    let persisted_path = ws
-        .join("mintpy")
-        .join(EOSTAGE_META_DIR)
-        .join(RUN_STATUS_FILENAME);
-    if !persisted_path.is_file() {
-        if let Some((vel_path, vel_dir, run_id)) = resolve_safe_remote_handoff_velocity(&ws) {
-            let updated_at = fs::metadata(&vel_path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
-                .unwrap_or_else(|| Utc::now().to_rfc3339());
-            let cfg_candidate = ws.join("recommended_mintpy.cfg");
-            let cfg_path = if cfg_candidate.is_file() {
-                cfg_candidate.to_string_lossy().to_string()
-            } else {
-                String::new()
-            };
-            let synthesized_run_id = if run_id.starts_with("remote_") {
-                run_id
-            } else {
-                format!("remote_{run_id}")
-            };
-            let status = InsarPipelineRunStatus {
-                run_id: synthesized_run_id,
-                workspace_dir: key.clone(),
-                mintpy_dir: vel_dir.to_string_lossy().to_string(),
-                state: "completed".to_owned(),
-                current_step: None,
-                stages: Vec::new(),
-                cfg_path,
-                timeseries_base_path: None,
-                timeseries_base_sha256: None,
-                peak_memory_bytes: None,
-                mode_quality: None,
-                custom_cfg_hash: None,
-                custom_cfg_tropo: None,
-                updated_at,
-                error: None,
-                logs_tail: vec![format!(
-                    "Remote HPC pullback ready: direct velocity product landed at {}",
-                    vel_path.display()
-                )],
-            };
-            runtime.record_status(&key, &status);
-            return Ok(status);
+    let Some(mut status) = persisted else {
+        if authoritative_confined.is_none() && !nested_exists {
+            if let Some((vel_path, vel_dir, run_id)) = resolve_safe_remote_handoff_velocity(&ws) {
+                let updated_at = fs::metadata(&vel_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+                    .unwrap_or_else(|| Utc::now().to_rfc3339());
+                let cfg_candidate = ws.join("recommended_mintpy.cfg");
+                let cfg_path = if cfg_candidate.is_file() {
+                    cfg_candidate.to_string_lossy().to_string()
+                } else {
+                    String::new()
+                };
+                let synthesized_run_id = if run_id.starts_with("remote_") {
+                    run_id
+                } else {
+                    format!("remote_{run_id}")
+                };
+                let status = InsarPipelineRunStatus {
+                    run_id: synthesized_run_id,
+                    workspace_dir: key.clone(),
+                    mintpy_dir: vel_dir.to_string_lossy().to_string(),
+                    state: "completed".to_owned(),
+                    current_step: None,
+                    stages: Vec::new(),
+                    cfg_path,
+                    timeseries_base_path: None,
+                    timeseries_base_sha256: None,
+                    peak_memory_bytes: None,
+                    mode_quality: None,
+                    custom_cfg_hash: None,
+                    custom_cfg_tropo: None,
+                    updated_at,
+                    error: None,
+                    logs_tail: vec![format!(
+                        "Remote HPC pullback ready: direct velocity product landed at {}",
+                        vel_path.display()
+                    )],
+                };
+                runtime.record_status(&key, &status);
+                return Ok(status);
+            }
         }
         return Err(insar_err(
             "INSAR_RUN_NOT_FOUND",
             "该工作区尚无 MintPy 运行状态记录。",
         ));
-    }
-    let text = fs::read_to_string(&persisted_path)
-        .map_err(|e| insar_err("INSAR_IO_ERROR", &format!("读取运行状态失败: {e}")))?;
-    let mut status: InsarPipelineRunStatus = serde_json::from_str(&text)
-        .map_err(|e| insar_err("INSAR_SERDE_ERROR", &format!("解析运行状态失败: {e}")))?;
+    };
+    status.mintpy_dir = mintpy_dir_str;
     validate_status_quality_consistency(&mintpy_dir, &mut status)?;
     runtime.record_status(&key, &status);
     Ok(status)
@@ -6541,7 +6664,33 @@ pub fn query_result(
 
     let allow_temp = cfg!(test);
     let ws = validate_insar_dir(&req.workspace_dir, allow_temp, "工作区目录")?;
-    let mintpy_dir = resolve_mintpy_dir_for_query(&ws);
+    crate::insar_ts_commands::reject_symlink_ancestors(&ws)
+        .map_err(|_| insar_err("INSAR_SYMLINK_REJECTED", "工作区路径包含禁止的符号链接"))?;
+    let ws_canon = crate::acp_host::strip_windows_verbatim_prefix(
+        &fs::canonicalize(&ws)
+            .map_err(|_| insar_err("INSAR_WORKSPACE_DENIED", "工作区目录不可访问"))?,
+    );
+    let authoritative_confined =
+        crate::insar_ts_commands::resolve_authoritative_mintpy_target(&ws_canon)
+            .map_err(map_confinement_err)?;
+    let mintpy_dir = if let Some(confined) = authoritative_confined {
+        crate::insar_ts_commands::verify_confined_mintpy_artifacts(&confined, &ws_canon)
+            .map_err(map_confinement_err)?
+    } else {
+        let candidate = resolve_authoritative_mintpy_dir_checked(&ws_canon)?;
+        if candidate.starts_with(&ws_canon) {
+            if fs::symlink_metadata(&candidate).is_ok() {
+                crate::insar_ts_commands::verify_confined_mintpy_artifacts(&candidate, &ws_canon)
+                    .map_err(map_confinement_err)?
+            } else {
+                candidate
+            }
+        } else {
+            crate::insar_ts_engine::verify_no_mintpy_symlinks(&candidate)
+                .map_err(map_confinement_err)?;
+            candidate
+        }
+    };
     let derived_dir = mintpy_dir.join("derived");
     let req_uid = format!(
         "{}_{}",
@@ -6589,6 +6738,12 @@ pub fn query_result(
     )?;
     canonicalize_result_mode_quality(&mintpy_dir, &mut val, true)?;
     sync_runtime_mode_quality(runtime, &ws, &mintpy_dir)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "mintpy_dir".to_owned(),
+            serde_json::json!(mintpy_dir.to_string_lossy().to_string()),
+        );
+    }
     let derived_dir_canon = fs::canonicalize(&derived_dir).ok();
     for (path_key, url_key) in [
         ("preview_png_path", "preview_png_data_url"),
@@ -6640,10 +6795,19 @@ pub fn query_pixel(
     req: &InsarQueryPixelRequest,
 ) -> Result<serde_json::Value, ShellError> {
     let ws = validate_insar_dir(&req.workspace_dir, true, "工作区目录")?;
-    let mintpy_dir = resolve_mintpy_dir_for_query(&ws);
+    crate::insar_ts_commands::reject_symlink_ancestors(&ws)
+        .map_err(|_| insar_err("INSAR_SYMLINK_REJECTED", "工作区路径包含禁止的符号链接"))?;
+    let ws_canon = crate::acp_host::strip_windows_verbatim_prefix(
+        &fs::canonicalize(&ws)
+            .map_err(|_| insar_err("INSAR_WORKSPACE_DENIED", "工作区目录不可访问"))?,
+    );
+    let mintpy_dir = resolve_authoritative_mintpy_dir_checked(&ws_canon)?;
+    let mintpy_canon =
+        crate::insar_ts_commands::verify_confined_mintpy_artifacts(&mintpy_dir, &ws_canon)
+            .map_err(map_confinement_err)?;
     let controller = ProcessTreeController::new();
     let cfg = serde_json::json!({
-        "mintpy_dir": mintpy_dir.to_string_lossy().to_string(),
+        "mintpy_dir": mintpy_canon.to_string_lossy().to_string(),
         "lat": req.lat,
         "lon": req.lon,
         "row": req.row,
@@ -9612,6 +9776,18 @@ with h5py.File(d / "velocity.h5", "w") as f:
             .iter()
             .any(|l| l.contains("Remote HPC pullback ready")));
 
+        // Second (cached) query MUST preserve the verified remote-handoff mintpy_dir
+        // and match the authoritative directory used by overview/query_result.
+        let status_cached = get_run_status(&runtime, &ws.to_string_lossy())
+            .expect("cached remote handoff status should succeed");
+        let ws_canon = crate::acp_host::strip_windows_verbatim_prefix(
+            &fs::canonicalize(&ws).expect("canon remote ws"),
+        );
+        let overview_dir =
+            resolve_authoritative_mintpy_dir_checked(&ws_canon).expect("overview dir");
+        assert_eq!(PathBuf::from(&status_cached.mintpy_dir), derived);
+        assert_eq!(PathBuf::from(&status_cached.mintpy_dir), overview_dir);
+
         // Verify outside-of-project direct_velocity_h5 is rejected.
         let outside_vel = outside_dir.join("geo_velocity.h5");
         fs::write(&outside_vel, b"outside_h5").unwrap();
@@ -12151,5 +12327,278 @@ with tempfile.TemporaryDirectory() as tmp:
         assert!(validate_apply_corrections_params(&bad_req).is_err());
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_pixel_rejects_symlinked_mintpy_directory_before_worker() {
+        let root =
+            std::env::temp_dir().join(format!("eostage_mintpy_qp_sym_{}", std::process::id()));
+        let ws = root.join("ws");
+        let ext = root.join("ext");
+        fs::create_dir_all(&ws).expect("create ws");
+        fs::create_dir_all(&ext).expect("create ext");
+        std::os::unix::fs::symlink(&ext, ws.join("mintpy")).expect("symlink mintpy");
+
+        let req = InsarQueryPixelRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            conda_env_path: None,
+            row: Some(0),
+            col: Some(0),
+            lat: None,
+            lon: None,
+            fit_model: None,
+            compare_reference_lalo: None,
+        };
+        let err = query_pixel(&root, &req).expect_err("symlinked mintpy dir must fail");
+        assert_eq!(err.code, "INSAR_SYMLINK_REJECTED");
+
+        // Symlinked HDF5 artifact inside a real mintpy dir must also fail closed.
+        let ws_art = root.join("ws_art");
+        let ws_art_mintpy = ws_art.join("mintpy");
+        fs::create_dir_all(&ws_art_mintpy).expect("create ws_art_mintpy");
+        let ext_h5 = ext.join("velocity.h5");
+        fs::write(&ext_h5, b"stub").expect("write ext h5");
+        std::os::unix::fs::symlink(&ext_h5, ws_art_mintpy.join("velocity.h5"))
+            .expect("symlink h5 artifact");
+        let req_art = InsarQueryPixelRequest {
+            workspace_dir: ws_art.to_string_lossy().to_string(),
+            conda_env_path: None,
+            row: Some(0),
+            col: Some(0),
+            lat: None,
+            lon: None,
+            fit_model: None,
+            compare_reference_lalo: None,
+        };
+        let err_art = query_pixel(&root, &req_art).expect_err("symlinked artifact must fail");
+        assert_eq!(err_art.code, "INSAR_SYMLINK_REJECTED");
+
+        // Symlinked `derived` subdirectory must also fail closed.
+        let ws_sub = root.join("ws_sub");
+        let ws_sub_mintpy = ws_sub.join("mintpy");
+        fs::create_dir_all(&ws_sub_mintpy).expect("create ws_sub_mintpy");
+        std::os::unix::fs::symlink(&ext, ws_sub_mintpy.join("derived")).expect("symlink derived");
+        let req_sub = InsarQueryPixelRequest {
+            workspace_dir: ws_sub.to_string_lossy().to_string(),
+            conda_env_path: None,
+            row: Some(0),
+            col: Some(0),
+            lat: None,
+            lon: None,
+            fit_model: None,
+            compare_reference_lalo: None,
+        };
+        let err_sub = query_pixel(&root, &req_sub).expect_err("symlinked subdir must fail");
+        assert_eq!(err_sub.code, "INSAR_SYMLINK_REJECTED");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_mintpy_dir_matches_shared_confined_resolver_for_nested_and_flat_layouts() {
+        let root =
+            std::env::temp_dir().join(format!("eostage_mintpy_unified_res_{}", std::process::id()));
+        let proj = root.join("proj");
+        let nested_ws = proj.join("run_nested");
+        let flat_ws = proj.join("run_flat");
+        let empty_child = proj.join("run_empty");
+        fs::create_dir_all(nested_ws.join("mintpy")).expect("create nested mintpy");
+        fs::create_dir_all(&flat_ws).expect("create flat ws");
+        fs::create_dir_all(&empty_child).expect("create empty child");
+        fs::create_dir_all(proj.join("mintpy")).expect("create parent mintpy");
+        fs::write(nested_ws.join("mintpy").join("velocity.h5"), b"stub").expect("nested vel");
+        fs::write(flat_ws.join("velocity.h5"), b"stub").expect("flat vel");
+        fs::write(proj.join("mintpy").join("velocity.h5"), b"stub").expect("parent vel");
+
+        let nested_canon = crate::acp_host::strip_windows_verbatim_prefix(
+            &fs::canonicalize(&nested_ws).expect("canon nested"),
+        );
+        let flat_canon = crate::acp_host::strip_windows_verbatim_prefix(
+            &fs::canonicalize(&flat_ws).expect("canon flat"),
+        );
+        let empty_canon = crate::acp_host::strip_windows_verbatim_prefix(
+            &fs::canonicalize(&empty_child).expect("canon empty"),
+        );
+
+        assert_eq!(
+            resolve_mintpy_dir_for_query(&nested_canon),
+            crate::insar_ts_commands::resolve_confined_mintpy_dir(&nested_canon)
+                .expect("nested must resolve")
+        );
+        assert_eq!(resolve_mintpy_dir_for_query(&flat_canon), flat_canon);
+        assert_eq!(
+            crate::insar_ts_commands::resolve_confined_mintpy_dir(&flat_canon),
+            Some(flat_canon)
+        );
+        // Empty nested run must NEVER climb up to parent proj/mintpy.
+        assert_eq!(
+            crate::insar_ts_commands::resolve_confined_mintpy_dir(&empty_canon),
+            None
+        );
+        assert_eq!(
+            resolve_mintpy_dir_for_query(&empty_canon),
+            empty_canon.join("mintpy")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dual_layout_workspace_unifies_all_four_resolvers_and_fails_closed_on_invalid_artifacts() {
+        let root =
+            std::env::temp_dir().join(format!("eostage_mintpy_dual_layout_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        // Workspace containing BOTH nested `<ws>/mintpy` AND flat `<ws>` outputs + status.
+        let dual_ws = root.join("dual_ws");
+        let dual_nested = dual_ws.join("mintpy");
+        fs::create_dir_all(dual_nested.join(EOSTAGE_META_DIR)).expect("create nested meta");
+        fs::create_dir_all(dual_ws.join(EOSTAGE_META_DIR)).expect("create flat meta");
+        fs::write(dual_nested.join("velocity.h5"), b"nested").expect("nested vel");
+        fs::write(dual_ws.join("velocity.h5"), b"flat").expect("flat vel");
+
+        let make_status = |run_id: &str, mintpy_dir: &Path| {
+            serde_json::json!({
+                "run_id": run_id,
+                "workspace_dir": dual_ws.to_string_lossy(),
+                "mintpy_dir": mintpy_dir.to_string_lossy(),
+                "state": "completed",
+                "current_step": null,
+                "stages": [],
+                "cfg_path": "",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "logs_tail": [],
+            })
+            .to_string()
+        };
+        fs::write(
+            dual_nested.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME),
+            make_status("run_nested_auth", &dual_ws),
+        )
+        .expect("write nested status with stale flat mintpy_dir");
+        fs::write(
+            dual_ws.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME),
+            make_status("run_flat_stale", &dual_ws),
+        )
+        .expect("write flat status");
+
+        let dual_ws_canon = crate::acp_host::strip_windows_verbatim_prefix(
+            &fs::canonicalize(&dual_ws).expect("canon dual ws"),
+        );
+        let dual_nested_canon = crate::acp_host::strip_windows_verbatim_prefix(
+            &fs::canonicalize(&dual_nested).expect("canon dual nested"),
+        );
+
+        let runtime = InsarMintpyRuntimeState::new();
+        let status = get_run_status(&runtime, &dual_ws.to_string_lossy())
+            .expect("dual layout status must resolve nested");
+        assert_eq!(status.run_id, "run_nested_auth");
+        // Returned status mintpy_dir MUST be rebound to the authoritative nested directory.
+        assert_eq!(
+            PathBuf::from(&status.mintpy_dir),
+            dual_nested_canon,
+            "persisted stale flat mintpy_dir must be rebound to authoritative nested dir"
+        );
+        // Even if cached status carries a stale flat mintpy_dir, get_run_status MUST rebind it.
+        let mut stale_cached = status.clone();
+        stale_cached.mintpy_dir = dual_ws.to_string_lossy().to_string();
+        runtime.record_status(&dual_ws.to_string_lossy(), &stale_cached);
+        let rebound_cached = get_run_status(&runtime, &dual_ws.to_string_lossy())
+            .expect("cached status must rebind");
+        assert_eq!(PathBuf::from(&rebound_cached.mintpy_dir), dual_nested_canon);
+        assert_eq!(
+            resolve_authoritative_mintpy_dir_checked(&dual_ws_canon).expect("overview/pixel dir"),
+            dual_nested_canon
+        );
+        assert_eq!(
+            crate::insar_ts_commands::resolve_confined_mintpy_dir(&dual_ws_canon),
+            Some(dual_nested_canon.clone())
+        );
+
+        // Even when nested `<ws>/mintpy` lacks run_status.json, status MUST NOT cross into flat `<ws>`.
+        fs::remove_file(dual_nested.join(EOSTAGE_META_DIR).join(RUN_STATUS_FILENAME))
+            .expect("remove nested status");
+        let rt_fresh = InsarMintpyRuntimeState::new();
+        let err_missing = get_run_status(&rt_fresh, &dual_ws.to_string_lossy())
+            .expect_err("must not fall back to flat run_status.json when nested mintpy exists");
+        assert_eq!(err_missing.code, "INSAR_RUN_NOT_FOUND");
+
+        // Oversized run_status.json (> 2 MiB) fails closed in get_run_status.
+        let huge_ws = root.join("huge_ws");
+        fs::create_dir_all(huge_ws.join("mintpy").join(EOSTAGE_META_DIR)).expect("huge meta");
+        fs::write(huge_ws.join("mintpy").join("velocity.h5"), b"stub").expect("huge vel");
+        let pad = "x".repeat((crate::insar_ts_commands::MAX_RUN_STATUS_BYTES as usize) + 64);
+        fs::write(
+            huge_ws
+                .join("mintpy")
+                .join(EOSTAGE_META_DIR)
+                .join(RUN_STATUS_FILENAME),
+            format!("{{\"pad\":\"{pad}\"}}"),
+        )
+        .expect("write huge status");
+        let err_huge = get_run_status(&InsarMintpyRuntimeState::new(), &huge_ws.to_string_lossy())
+            .expect_err("oversized run_status.json must fail closed");
+        assert_eq!(err_huge.code, "INSAR_METADATA_TOO_LARGE");
+
+        // Directory placed at optional artifact filename fails closed in legacy query_pixel preflight.
+        let dir_art_ws = root.join("dir_art_ws");
+        fs::create_dir_all(dir_art_ws.join("mintpy").join("maskTempCoh.h5"))
+            .expect("create dir at optional artifact");
+        fs::write(dir_art_ws.join("mintpy").join("velocity.h5"), b"stub").expect("vel");
+        let err_dir_art = query_pixel(
+            &root,
+            &InsarQueryPixelRequest {
+                workspace_dir: dir_art_ws.to_string_lossy().to_string(),
+                conda_env_path: None,
+                row: Some(0),
+                col: Some(0),
+                lat: None,
+                lon: None,
+                fit_model: None,
+                compare_reference_lalo: None,
+            },
+        )
+        .expect_err("directory at optional artifact filename must fail closed");
+        assert_eq!(err_dir_art.code, "INSAR_WORKSPACE_DENIED");
+
+        #[cfg(unix)]
+        {
+            // Symlinked `<ws>/mintpy` fails closed in get_run_status and query_result even if flat velocity.h5 exists.
+            let ext = root.join("ext_sym_target");
+            fs::create_dir_all(&ext).expect("create ext target");
+            fs::write(ext.join("velocity.h5"), b"ext").expect("ext vel");
+            let sym_ws = root.join("sym_dual_ws");
+            fs::create_dir_all(&sym_ws).expect("create sym dual ws");
+            fs::write(sym_ws.join("velocity.h5"), b"flat").expect("flat vel");
+            std::os::unix::fs::symlink(&ext, sym_ws.join("mintpy")).expect("symlink mintpy");
+
+            let err_sym_status =
+                get_run_status(&InsarMintpyRuntimeState::new(), &sym_ws.to_string_lossy())
+                    .expect_err("symlinked mintpy must fail closed in get_run_status");
+            assert_eq!(err_sym_status.code, "INSAR_SYMLINK_REJECTED");
+
+            let err_sym_overview = query_result(
+                &InsarMintpyRuntimeState::new(),
+                &root,
+                &InsarQueryResultRequest {
+                    workspace_dir: sym_ws.to_string_lossy().to_string(),
+                    conda_env_path: None,
+                    preview_path: None,
+                    signal_mask: None,
+                    colormap: None,
+                    min_spatial_coh: None,
+                    max_velocity_std_mm_yr: None,
+                    vabs_override_mm_yr: None,
+                    stretch_mode: None,
+                    vmin_override_mm_yr: None,
+                    vmax_override_mm_yr: None,
+                },
+            )
+            .expect_err("symlinked mintpy must fail closed in query_result");
+            assert_eq!(err_sym_overview.code, "INSAR_SYMLINK_REJECTED");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

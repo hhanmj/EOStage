@@ -868,6 +868,197 @@ test("InsarTimeSeriesDrawer Profile Transect tab queries backend, breaks NaN SVG
   assert.ok(view.getByTestId("insar-audit-check-INV-REF-004"));
 });
 
+test("InsarInvariantBadges localizes INV-* messages/values and renders mm/px unit on INV-ALIAS-002", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarTimeSeriesDrawer
+        pixelData={{
+          status: "ok",
+          row: 1,
+          col: 2,
+          lat: 39.9,
+          lon: 116.4,
+          los_sign: "positive_toward_satellite",
+          dates: ["20240101", "20240701", "20250101"],
+          corrected_mm: [0, -10, -20],
+          fitted_mm: [0, -10, -20],
+          fit_rms_mm: 0.1,
+          velocity_mm_yr: -20,
+          fitted_velocity_mm_yr: -20,
+          invariant_flags: [
+            {
+              code: "INV-SIGN-001",
+              severity: "info",
+              message:
+                "LOS displacement sign convention uses default MintPy positive_toward_satellite (not explicitly declared in HDF5 attributes).",
+              measured_value: "assumed_positive_toward_satellite",
+              threshold: "positive_toward_satellite",
+              remediation:
+                "Record explicit LOS sign metadata in HDF5 attributes when exchanging products across processors.",
+            },
+            {
+              code: "INV-ALIAS-002",
+              severity: "info",
+              message:
+                "Unevaluated: no valid adjacent-pixel gradient pairs supplied (heuristic proxy for per-interferogram lambda/4 aliasing).",
+              measured_value: null,
+              threshold: 13.866,
+              remediation: null,
+            },
+          ],
+        }}
+        referencePixel={null}
+        onSetReferencePixel={() => {}}
+        onResetReferencePixel={() => {}}
+        workspaceDir="/tmp/ws"
+      />
+    </I18nProvider>,
+  );
+  try {
+    fireEvent.click(view.getByTestId("insar-invariant-toggle-details-btn"));
+    const signDetail = view.getByTestId("insar-invariant-detail-INV-SIGN-001").textContent ?? "";
+    assert.ok(signDetail.includes("默认正值朝向卫星"), signDetail);
+    assert.ok(!signDetail.includes("assumed_positive_toward_satellite"), signDetail);
+    const aliasDetail = view.getByTestId("insar-invariant-detail-INV-ALIAS-002").textContent ?? "";
+    assert.ok(aliasDetail.includes("13.866 mm/px"), aliasDetail);
+    assert.ok(!aliasDetail.includes("Unevaluated:"), aliasDetail);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("InsarInvariantBadges handles INV-ORBIT-006 clean/legacy strings and all INV-* Fail variants in zh-CN and ja", () => {
+  for (const locale of ["zh-CN", "ja"] as const) {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    const view = render(
+      <I18nProvider initialLocale={locale}>
+        <InsarTimeSeriesDrawer
+          pixelData={{
+            status: "ok",
+            row: 1,
+            col: 2,
+            lat: 39.9,
+            lon: 116.4,
+            los_sign: "positive_toward_satellite",
+            dates: ["20240101", "20240701", "20250101"],
+            corrected_mm: [0, -10, -20],
+            fitted_mm: [0, -10, -20],
+            fit_rms_mm: 0.1,
+            velocity_mm_yr: -20,
+            fitted_velocity_mm_yr: -20,
+            invariant_flags: [
+              {
+                code: "INV-ORBIT-006",
+                severity: "info",
+                message: "Single-track workspace audit (orbit=ASCENDING, wavelength=Some(0.05546576) m).",
+                measured_value: "unknown",
+                threshold: "canonical ASCENDING/DESCENDING and positive finite wavelength",
+                remediation: "Populate canonical ORBIT_DIRECTION and positive WAVELENGTH attributes for dual-track comparisons.",
+              },
+              {
+                code: "INV-ORBIT-006",
+                severity: "info",
+                message: "Single-track workspace audit (orbit=unknown, wavelength=None m).",
+                measured_value: "unknown",
+                threshold: "canonical ASCENDING/DESCENDING and positive finite wavelength",
+              },
+              {
+                code: "INV-ORBIT-006",
+                severity: "info",
+                message: "Single-track workspace audit (orbit=DESCENDING, wavelength=0.055466 m).",
+                measured_value: "DESCENDING",
+                threshold: "canonical ASCENDING/DESCENDING and positive finite wavelength",
+              },
+              {
+                code: "INV-ORBIT-006",
+                severity: "fail",
+                message: "ORBIT_GEOMETRY_MISMATCH: primary (orbit=ASCENDING, wavelength=0.055466 m) vs comparison (orbit=DESCENDING, wavelength=unknown).",
+                measured_value: {
+                  primary_orbit: "ASCENDING",
+                  comparison_orbit: "DESCENDING",
+                  primary_wavelength_m: 0.055466,
+                  comparison_wavelength_m: null,
+                },
+                threshold: "same canonical orbit direction and positive wavelength band for raw LOS comparison",
+                remediation: "Never directly difference or average ascending and descending LOS rasters; verify canonical ORBIT_DIRECTION and positive WAVELENGTH on both tracks and run 2D East-West / Vertical decomposition using incidenceAngle and azimuthAngle on a common grid.",
+              },
+              {
+                code: "INV-CRS-003",
+                severity: "fail",
+                message: "GRID_OR_CRS_MISMATCH: companion layer(s) disagree with primary grid 100x200 (crs=EPSG:32645): mask (99x200, crs=missing)",
+                measured_value: ["mask"],
+                threshold: "100x200, crs=EPSG:32645",
+                remediation: "Re-align or re-geocode companion MintPy HDF5 layers onto a common grid and CRS before mixing values.",
+              },
+              {
+                code: "INV-REF-004",
+                severity: "info",
+                message: "Mask file is absent; reference and target masking could not be verified.",
+                measured_value: false,
+                threshold: "maskTempCoh.h5 present",
+              },
+              {
+                code: "INV-REF-004",
+                severity: "fail",
+                message: "Reference pixel residual |ts[ref_date, 10, 20]| = 2.000e-3 m exceeds 1e-6 m tolerance.",
+                measured_value: 0.002,
+                threshold: 1e-6,
+                remediation: "Re-reference timeseries.h5 to (REF_DATE, REF_Y, REF_X) so displacement is exact 0.0.",
+              },
+              {
+                code: "INV-EPOCH-005",
+                severity: "fail",
+                message: "Epochs are not strictly monotonic at index 2 ('20240101').",
+                measured_value: "20240101",
+                threshold: "dates[i] < dates[i+1]",
+                remediation: "Sort and deduplicate epochs in timeseries.h5.",
+              },
+              {
+                code: "INV-BOUNDS-007",
+                severity: "fail",
+                message: "Requested coordinate is out of bounds and was NOT clamped: row=999",
+                measured_value: "out_of_bounds",
+                threshold: "0 <= row < n_rows, 0 <= col < n_cols",
+                remediation: "Query coordinates strictly within the raster grid footprint.",
+              },
+            ],
+          }}
+          referencePixel={null}
+          onSetReferencePixel={() => {}}
+          onResetReferencePixel={() => {}}
+          workspaceDir="/tmp/ws"
+        />
+      </I18nProvider>,
+    );
+    try {
+      const panelText = view.getByTestId("insar-invariant-details-panel").textContent ?? "";
+      assert.ok(!panelText.includes("Some("), `${locale}: leaked Some(: ${panelText}`);
+      assert.ok(!panelText.includes("None m"), `${locale}: leaked None m: ${panelText}`);
+      assert.ok(!panelText.includes("m m"), `${locale}: duplicated unit m m: ${panelText}`);
+      assert.ok(!panelText.includes("Single-track workspace audit"), `${locale}: leaked raw English`);
+      assert.ok(!panelText.includes("ORBIT_GEOMETRY_MISMATCH"), `${locale}: leaked raw ORBIT_GEOMETRY_MISMATCH`);
+      assert.ok(!panelText.includes("GRID_OR_CRS_MISMATCH"), `${locale}: leaked raw GRID_OR_CRS_MISMATCH`);
+      assert.ok(!panelText.includes("Mask file is absent"), `${locale}: leaked raw mask absent`);
+      assert.ok(!panelText.includes("Epochs are not strictly monotonic"), `${locale}: leaked raw epoch`);
+      assert.ok(!panelText.includes("Never directly difference"), `${locale}: leaked raw remediation`);
+      assert.ok(!panelText.includes("primary_orbit"), `${locale}: leaked raw orbit JSON: ${panelText}`);
+      assert.ok(!panelText.includes(": DESCENDING"), `${locale}: leaked raw DESCENDING measured value: ${panelText}`);
+      assert.ok(!panelText.includes(": ASCENDING"), `${locale}: leaked raw ASCENDING measured value: ${panelText}`);
+      assert.ok(!panelText.includes(": false"), `${locale}: leaked raw boolean false: ${panelText}`);
+      assert.ok(
+        panelText.includes(locale === "zh-CN" ? "降轨" : "降交軌道"),
+        `${locale}: missing localized descending orbit: ${panelText}`,
+      );
+      assert.ok(panelText.includes("0.055466 m"), `${locale}: expected clean wavelength`);
+    } finally {
+      view.unmount();
+      cleanup();
+    }
+  }
+});
+
 test("InsarTimeSeriesDrawer enforces unknown los_sign warning, empty fitted_mm honesty, and collapsible fail audit", async () => {
   window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
 

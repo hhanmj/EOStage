@@ -228,6 +228,46 @@ export function createInsarMapGenerationTracker(): InsarMapGenerationTracker {
   };
 }
 
+export type NormalizedTropoMethod =
+  | "pyaps"
+  | "opera"
+  | "gacos"
+  | "height_correlation"
+  | "no";
+
+/**
+ * Single canonical normalizer for persisted/executed MintPy troposphere mode.
+ * Returns `null` when missing or unrecognized so raw unnormalized tokens never
+ * leak into Step 05 UI, map overlays, or QGIS export metadata.
+ */
+export function normalizeExecutedTroposphere(
+  raw: string | null | undefined,
+): NormalizedTropoMethod | null {
+  const val = (raw ?? "").trim().toLowerCase();
+  if (val === "pyaps" || val === "era5") return "pyaps";
+  if (val === "opera") return "opera";
+  if (val === "gacos") return "gacos";
+  if (val === "height_correlation") return "height_correlation";
+  if (val === "no" || val === "none") return "no";
+  return null;
+}
+
+export function resolveExecutedTroposphere(
+  provenanceTropo: string | null | undefined,
+  pipelineStatus: InsarPipelineRunStatus | null | undefined,
+  fallbackTropo?: string | null | undefined,
+  correctionsTropo?: string | null | undefined,
+): NormalizedTropoMethod | null {
+  return (
+    normalizeExecutedTroposphere(provenanceTropo) ??
+    normalizeExecutedTroposphere(correctionsTropo) ??
+    normalizeExecutedTroposphere(pipelineStatus?.mode_quality?.corrected_mode) ??
+    normalizeExecutedTroposphere(pipelineStatus?.mode_quality?.mode) ??
+    normalizeExecutedTroposphere(pipelineStatus?.custom_cfg_tropo) ??
+    normalizeExecutedTroposphere(fallbackTropo)
+  );
+}
+
 export interface BuildInsarMapOverlayParams {
   overview: MintpyOverviewData;
   workspaceDir: string;
@@ -238,6 +278,10 @@ export interface BuildInsarMapOverlayParams {
   pipelineStatus?: InsarPipelineRunStatus | null;
   deramp?: string | null;
   troposphere?: string | null;
+  /** Applied corrections report troposphere (takes precedence over `custom_cfg_tropo`). */
+  correctionsTroposphere?: string | null;
+  /** Authoritative resolved executed troposphere (strictly top priority; `null` = explicit unknown). */
+  executedTroposphere?: string | null;
   topographicResidual?: boolean | null;
   deformationTifPath?: string | null;
   coherenceTifPath?: string | null;
@@ -367,7 +411,15 @@ export function buildInsarMapOverlayFromResult(
       gdalVersion: prov?.gdal_version ?? null,
       algorithm: prov?.algorithm || "SBAS",
       deramp: prov?.deramp ?? params.deramp ?? null,
-      troposphere: prov?.troposphere ?? params.troposphere ?? null,
+      troposphere:
+        params.executedTroposphere !== undefined
+          ? normalizeExecutedTroposphere(params.executedTroposphere)
+          : resolveExecutedTroposphere(
+              prov?.troposphere,
+              params.pipelineStatus,
+              params.troposphere,
+              params.correctionsTroposphere,
+            ),
       topographicResidual:
         prov?.topographic_residual ??
         (params.topographicResidual != null ? String(params.topographicResidual) : null),
