@@ -9,6 +9,7 @@ import {
   isValidWaybackSourceKey,
   isValidWaybackVersionId,
   joinOutputSubdir,
+  mergeWaybackPeriodsUnion,
   resolveExplicitXyzZoomList,
   scaleWaybackEstimateForPeriods,
   syncWaybackSceneRowsOptions,
@@ -278,4 +279,111 @@ test("syncWaybackSceneRowsOptions updates size, max_qps, and preserves empty zoo
   assert.equal(emptied.rows[0]?.file_size_remote, null);
   const emptyProv = (emptied.rows[0]?.native_metadata as Record<string, any>).xyz_row_provenance;
   assert.deepEqual(emptyProv.zoomList, []);
+
+  // Toggling xyzTileAllowMissingTiles must trigger sync even with identical bbox & size
+  const allowMissingChanged = syncWaybackSceneRowsOptions(first.rows, {
+    workingAoi: aoi,
+    workingGeometry: null,
+    estimatedPerPeriodBytes: 4096,
+    zoomList: [15],
+    modeFlag: "mosaic",
+    pyrFlag: "pyramids",
+    toolOptions: { ...baseToolOpts, xyzTileAllowMissingTiles: true },
+    extractPeriod,
+  });
+  assert.equal(allowMissingChanged.changed, true);
+  const allowMissingProv = (allowMissingChanged.rows[0]?.native_metadata as Record<string, any>).xyz_row_provenance;
+  assert.equal(allowMissingProv.toolOptions.xyzTileAllowMissingTiles, true);
+
+  // Changing aoiGeometry polygon shape within the EXACT same bbox must trigger sync
+  const triangleA = {
+    type: "Polygon",
+    coordinates: [[[117.25, 31.84], [117.27, 31.84], [117.25, 31.86], [117.25, 31.84]]],
+  };
+  const triangleB = {
+    type: "Polygon",
+    coordinates: [[[117.25, 31.84], [117.27, 31.84], [117.27, 31.86], [117.25, 31.84]]],
+  };
+  const withGeomA = syncWaybackSceneRowsOptions(allowMissingChanged.rows, {
+    workingAoi: aoi,
+    workingGeometry: triangleA,
+    estimatedPerPeriodBytes: 4096,
+    zoomList: [15],
+    modeFlag: "mosaic",
+    pyrFlag: "pyramids",
+    toolOptions: { ...baseToolOpts, xyzTileAllowMissingTiles: true },
+    extractPeriod,
+  });
+  assert.equal(withGeomA.changed, true);
+  const withGeomSame = syncWaybackSceneRowsOptions(withGeomA.rows, {
+    workingAoi: aoi,
+    workingGeometry: triangleA,
+    estimatedPerPeriodBytes: 4096,
+    zoomList: [15],
+    modeFlag: "mosaic",
+    pyrFlag: "pyramids",
+    toolOptions: { ...baseToolOpts, xyzTileAllowMissingTiles: true },
+    extractPeriod,
+  });
+  assert.equal(withGeomSame.changed, false);
+  const withGeomB = syncWaybackSceneRowsOptions(withGeomA.rows, {
+    workingAoi: aoi,
+    workingGeometry: triangleB,
+    estimatedPerPeriodBytes: 4096,
+    zoomList: [15],
+    modeFlag: "mosaic",
+    pyrFlag: "pyramids",
+    toolOptions: { ...baseToolOpts, xyzTileAllowMissingTiles: true },
+    extractPeriod,
+  });
+  assert.equal(withGeomB.changed, true);
+  const geomBProv = (withGeomB.rows[0]?.native_metadata as Record<string, any>).xyz_row_provenance;
+  assert.deepEqual(geomBProv.aoiGeometry, triangleB);
+
+  // Additional planner fields (rectifyGcj02, customHeadersText, gibsDate) must also invalidate signature
+  const extraFieldChanged = syncWaybackSceneRowsOptions(withGeomB.rows, {
+    workingAoi: aoi,
+    workingGeometry: triangleB,
+    estimatedPerPeriodBytes: 4096,
+    zoomList: [15],
+    modeFlag: "mosaic",
+    pyrFlag: "pyramids",
+    toolOptions: {
+      ...baseToolOpts,
+      xyzTileAllowMissingTiles: true,
+      xyzTileRectifyGcj02: true,
+      xyzTileCustomHeadersText: "X-Test: 1",
+      xyzTileGibsDate: "2026-10-15",
+    },
+    extractPeriod,
+  });
+  assert.equal(extraFieldChanged.changed, true);
+});
+
+test("mergeWaybackPeriodsUnion and filterWaybackFrozenScenes preserve all groups in multi-group selection", () => {
+  const rows = buildWaybackSceneRows({
+    versions: [
+      { release_num: "1001", release_date: "2025-01-01", label: "WB 1001", item_url: "", metadata_layer_url: "", layer_identifier: "WB_1001", tile_url_template: "" },
+      { release_num: "2002", release_date: "2026-01-01", label: "WB 2002", item_url: "", metadata_layer_url: "", layer_identifier: "WB_2002", tile_url_template: "" },
+      { release_num: "3003", release_date: "2026-06-01", label: "WB 3003", item_url: "", metadata_layer_url: "", layer_identifier: "WB_3003", tile_url_template: "" },
+    ],
+    scanResult: null,
+    workingAoi: null,
+    workingGeometry: null,
+  });
+  const group1 = [{ releaseNum: "1001", dateLabel: "2025-01-01" }];
+  const group2 = [
+    { releaseNum: "2002", dateLabel: "2026-01-01" },
+    { releaseNum: "1001", dateLabel: "2025-01-01" },
+  ];
+  const unionPeriods = mergeWaybackPeriodsUnion([group1, group2]);
+  assert.deepEqual(
+    unionPeriods.map((p) => p.releaseNum),
+    ["1001", "2002"],
+  );
+  const frozen = filterWaybackFrozenScenes(rows, unionPeriods, true);
+  assert.deepEqual(
+    frozen.map((s) => s.scene_id),
+    ["wayback::1001", "wayback::2002"],
+  );
 });

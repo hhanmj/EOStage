@@ -58,23 +58,47 @@ export function SpSelect({
     const vh = window.innerHeight;
     const margin = 8;
     const gap = 4;
-    const verticalPadding = 8; // py-1 top + bottom
     const maxAllowedHeight = 304;
     const spaceBelow = Math.max(0, vh - rect.bottom - margin - gap);
     const spaceAbove = Math.max(0, rect.top - margin - gap);
     const listEl = listboxRef.current;
+    const measureRowHeight = (el: HTMLElement | undefined): number => {
+      if (!el) return 0;
+      const rectH =
+        typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect().height : 0;
+      return rectH > 0 ? rectH : el.offsetHeight;
+    };
+    const parseCssPx = (val: string | undefined): number => {
+      const n = Number.parseFloat(val ?? "");
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    };
+    const computedChrome =
+      listEl && typeof window.getComputedStyle === "function"
+        ? (() => {
+            const cs = window.getComputedStyle(listEl);
+            return (
+              parseCssPx(cs.paddingTop) +
+              parseCssPx(cs.paddingBottom) +
+              parseCssPx(cs.borderTopWidth) +
+              parseCssPx(cs.borderBottomWidth)
+            );
+          })()
+        : 0;
+    // Measure actual list padding + border (preserving fractional DPI scaling);
+    // fall back to 8px (py-1) before the portal mounts or under CSS-less jsdom.
+    const verticalChrome = computedChrome > 0 ? computedChrome : 8;
     const firstRenderedHeight =
       listEl && listEl.children.length > 0
-        ? (listEl.children[0] as HTMLElement).offsetHeight
+        ? measureRowHeight(listEl.children[0] as HTMLElement)
         : 0;
     const fallbackFirstOptHeight = options[0]?.description ? 48 : 34;
     const minCompleteOptionHeight =
-      (firstRenderedHeight > 0 ? firstRenderedHeight : fallbackFirstOptHeight) + verticalPadding;
+      (firstRenderedHeight > 0 ? firstRenderedHeight : fallbackFirstOptHeight) + verticalChrome;
     const estimatedHeight = Math.min(
       maxAllowedHeight,
       Math.max(
         minCompleteOptionHeight,
-        options.reduce((sum, opt) => sum + (opt.description ? 48 : 34), verticalPadding),
+        options.reduce((sum, opt) => sum + (opt.description ? 48 : 34), verticalChrome),
       ),
     );
     const left = Math.max(margin, Math.min(rect.left, vw - margin - Math.min(rect.width, vw - margin * 2)));
@@ -83,20 +107,21 @@ export function SpSelect({
     const snapHeight = (limit: number): number => {
       const capped = Math.max(0, Math.floor(limit));
       if (!listEl || capped <= 0 || listEl.children.length === 0) return capped;
-      let acc = verticalPadding;
+      let acc = verticalChrome;
       let fittedCount = 0;
       for (let i = 0; i < listEl.children.length; i += 1) {
-        const childHeight = (listEl.children[i] as HTMLElement).offsetHeight;
+        const childHeight = measureRowHeight(listEl.children[i] as HTMLElement);
         if (childHeight <= 0) break;
-        if (acc + childHeight <= capped) {
-          acc += childHeight;
+        const nextTotal = acc + childHeight;
+        if (Math.ceil(nextTotal) <= capped) {
+          acc = nextTotal;
           fittedCount += 1;
         } else {
           break;
         }
       }
       if (fittedCount > 0 && fittedCount < listEl.children.length) {
-        return acc;
+        return Math.ceil(acc);
       }
       return capped;
     };

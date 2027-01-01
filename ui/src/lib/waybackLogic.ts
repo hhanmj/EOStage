@@ -420,9 +420,31 @@ export function filterWaybackFrozenScenes<T extends SceneRow>(
   return matched;
 }
 
+/**
+ * Merge Wayback release selections across multiple snapshot groups, preserving
+ * first-seen order and deduplicating by trimmed `releaseNum`.
+ */
+export function mergeWaybackPeriodsUnion(
+  groups: readonly (readonly WaybackPeriodSelection[])[],
+): WaybackPeriodSelection[] {
+  const seen = new Set<string>();
+  const union: WaybackPeriodSelection[] = [];
+  for (const group of groups) {
+    for (const p of group) {
+      const id = String(p.releaseNum ?? "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      union.push(p);
+    }
+  }
+  return union;
+}
+
 export interface WaybackRowToolOptionsLike {
   xyzTileSource: string;
   xyzTileCustomUrl: string;
+  xyzTileCustomHeadersText?: string;
+  xyzTileGibsDate?: string;
   xyzTileCoordSys: string;
   xyzTileZoom: number;
   xyzTileZooms?: number[];
@@ -435,7 +457,9 @@ export interface WaybackRowToolOptionsLike {
   xyzTileResume: boolean;
   xyzTileOutputCrs: string;
   xyzTileOverlaySource: string;
+  xyzTileRectifyGcj02?: boolean;
   xyzTileGridSplitMaxPx?: number | null;
+  xyzTileAllowMissingTiles?: boolean;
   xyzWaybackProbedMaxZoom?: number | null;
 }
 
@@ -461,6 +485,7 @@ function buildWaybackDownloadOptionsSignature(
   modeFlag: string,
   pyrFlag: string,
   aoi: Bbox | null,
+  aoiGeometry: Json | null,
   toolOpts: WaybackRowToolOptionsLike,
 ): string {
   return JSON.stringify({
@@ -469,8 +494,11 @@ function buildWaybackDownloadOptionsSignature(
     modeFlag,
     pyrFlag,
     aoi: aoi ? [aoi.west, aoi.south, aoi.east, aoi.north] : null,
+    aoiGeometry: aoiGeometry ?? null,
     xyzTileSource: toolOpts.xyzTileSource,
     xyzTileCustomUrl: toolOpts.xyzTileCustomUrl,
+    xyzTileCustomHeadersText: toolOpts.xyzTileCustomHeadersText ?? "",
+    xyzTileGibsDate: toolOpts.xyzTileGibsDate ?? "",
     xyzTileCoordSys: toolOpts.xyzTileCoordSys,
     xyzTileZoom: toolOpts.xyzTileZoom,
     xyzTileZooms: Array.isArray(toolOpts.xyzTileZooms) ? toolOpts.xyzTileZooms : null,
@@ -483,14 +511,17 @@ function buildWaybackDownloadOptionsSignature(
     xyzTileResume: toolOpts.xyzTileResume,
     xyzTileOutputCrs: toolOpts.xyzTileOutputCrs,
     xyzTileOverlaySource: toolOpts.xyzTileOverlaySource,
+    xyzTileRectifyGcj02: Boolean(toolOpts.xyzTileRectifyGcj02),
     xyzTileGridSplitMaxPx: toolOpts.xyzTileGridSplitMaxPx ?? null,
+    xyzTileAllowMissingTiles: Boolean(toolOpts.xyzTileAllowMissingTiles),
     xyzWaybackProbedMaxZoom: toolOpts.xyzWaybackProbedMaxZoom ?? null,
   });
 }
 
 /**
  * Synchronize existing right-hand Wayback scene rows with updated zoom, estimated size,
- * and download-relevant `tool_options` (including `max_qps` and empty `zoomList: []`).
+ * geometry, and download-relevant `tool_options` (including `max_qps`, `allowMissingTiles`,
+ * and empty `zoomList: []`).
  * Returns `{ rows, changed }` so callers can skip React state updates when unchanged.
  */
 export function syncWaybackSceneRowsOptions<TOpts extends WaybackRowToolOptionsLike>(
@@ -519,6 +550,7 @@ export function syncWaybackSceneRowsOptions<TOpts extends WaybackRowToolOptionsL
     input.modeFlag,
     input.pyrFlag,
     input.workingAoi,
+    input.workingGeometry ?? null,
     input.toolOptions,
   );
   let changed = false;
@@ -535,6 +567,7 @@ export function syncWaybackSceneRowsOptions<TOpts extends WaybackRowToolOptionsL
           existingProv.modeFlag ?? "",
           existingProv.pyrFlag ?? "",
           existingProv.aoi ?? null,
+          existingProv.aoiGeometry ?? null,
           existingProv.toolOptions,
         )
       : buildWaybackDownloadOptionsSignature(
@@ -542,6 +575,7 @@ export function syncWaybackSceneRowsOptions<TOpts extends WaybackRowToolOptionsL
           [],
           "",
           "",
+          null,
           null,
           input.toolOptions,
         );

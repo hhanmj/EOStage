@@ -43,6 +43,7 @@ import {
   formatWaybackSubfolderName,
   isValidWaybackVersionId,
   joinOutputSubdir,
+  mergeWaybackPeriodsUnion,
   resolveExplicitXyzZoomList,
   scaleWaybackEstimateForPeriods,
   syncWaybackSceneRowsOptions,
@@ -2191,6 +2192,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const modeSwitchGenerationRef = useRef(0);
   const opticalDraftRequestSeqRef = useRef(0);
   const opticalAoiClipRequestSeqRef = useRef(0);
+  const routeRevisionRef = useRef(0);
   const scientificModeRef = useRef(scientificMode);
   scientificModeRef.current = scientificMode;
   const activeSearchOwnerRef = useRef(0);
@@ -4143,12 +4145,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     if (prevRouteRef.current !== route) {
       // Dismiss download confirmation modals and invalidate any in-flight async drafts
       // so late responses cannot reopen a modal after navigating away (e.g. to #/downloads).
+      routeRevisionRef.current += 1;
       opticalDraftRequestSeqRef.current += 1;
       allMatchPreviewSeqRef.current += 1;
       opticalAoiClipRequestSeqRef.current += 1;
       setDownloadConfirmationDraft(null);
       setLandsatDownloadRequest(null);
       setOpticalAoiClipSession(null);
+      setNisarSubsetConfirmation(null);
+      setNisarSubsetWorkspaceSession(null);
+      if (!nisarMultiLevelSubmittedTaskRef.current) {
+        setNisarMultiLevelModalSession(null);
+      }
     }
     if (prevRouteRef.current === "settings" && route !== "settings") {
       setSettingsOpen(false);
@@ -5254,6 +5262,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const capturedSourceGen = sourceSwitchGenerationRef.current;
     const capturedModeGen = modeSwitchGenerationRef.current;
     const capturedResultVer = geodataResultVersionRef.current;
+    const startRouteRev = routeRevisionRef.current;
+    const isCurrentRoute = () => isMountedRef.current && routeRevisionRef.current === startRouteRev;
     const hasFrozenDownload = Boolean(
       isExplicitDownload && (frozenSnap || frozenXyz || frozenDem || frozenOrbit),
     );
@@ -5641,6 +5651,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
 
           if (!explicitOverrideOutputDir) {
+            if (!isCurrentRoute()) {
+              finishCurrentSearchBusy();
+              return false;
+            }
             const prefillOrbitDir = resolvePreferredDownloadDir({
               defaultRoot:
                 nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
@@ -5988,8 +6002,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               : isWayback
                 ? waybackPeriods.flatMap((p) => zoomList.map((z) => `wayback-${p.releaseNum}-z${z}`))
                 : zoomList.map((z) => `xyz-tile-z${z}`);
+            const confirmPeriods = multiSnaps
+              ? mergeWaybackPeriodsUnion(multiSnaps.map((snap) => snap.waybackPeriods))
+              : waybackPeriods;
             const confirmLabel = isWayback
-              ? `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${waybackPeriods.length} 期 · ${zoomLabel})`
+              ? `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${confirmPeriods.length} 期 · ${zoomLabel})`
               : `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${zoomLabel})`;
             const singleSnapshot: FrozenXyzSnapshot = {
               resourceId: "auxiliary.xyz-tiles.v1",
@@ -6006,13 +6023,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               pyrFlag,
               toolOptions: { ...toolOpts },
             };
+            if (!isCurrentRoute()) {
+              finishCurrentSearchBusy();
+              return false;
+            }
             const rawFrozenScenes = execOpts?.frozenSelectedScenes
               ? [...execOpts.frozenSelectedScenes]
               : [...scenesRef.current];
             const resolvedFrozenScenes = isWayback
               ? filterWaybackFrozenScenes(
                   rawFrozenScenes,
-                  waybackPeriods,
+                  confirmPeriods,
                   Boolean(execOpts?.frozenSelectedScenes),
                 )
               : rawFrozenScenes;
@@ -7738,6 +7759,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           const toolOpts = getWorkbenchToolOptions();
           if (!explicitOverrideOutputDir) {
+            if (!isCurrentRoute()) {
+              finishSearchBusy();
+              return false;
+            }
             const prefillDemDir = resolvePreferredDownloadDir({
               defaultRoot:
                 nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
@@ -8081,6 +8106,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           });
           setInlineToolResult({ ok: true, message: planMsg });
           if (!explicitOverrideOutputDir) {
+            if (!isCurrentRoute()) {
+              finishSearchBusy();
+              return false;
+            }
             if (!targetDemDir) {
               pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
@@ -8266,6 +8295,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             return;
           }
           if (!explicitOverrideOutputDir) {
+            if (!isCurrentRoute()) {
+              finishCurrentSearchBusy();
+              return false;
+            }
             const prefillOrbitDir = resolvePreferredDownloadDir({
               defaultRoot:
                 nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
@@ -9936,6 +9969,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const openOpticalAoiClipModal = useCallback(
     (targetScenes: readonly SceneRow[]) => {
       const startGeneration = sourceSwitchGenerationRef.current;
+      const startRouteRev = routeRevisionRef.current;
       const reqClipSeq = ++opticalAoiClipRequestSeqRef.current;
       const currentView = batchFor(activeResourceIdRef.current);
       if (!currentView?.batch_id || displayedBatchRef.current !== currentView.batch_id) {
@@ -9971,13 +10005,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         aoiLabel: aoiLabel || null,
       };
       void ensureRuntimeComponentsReady(["native-gis-runtime"], "optical_aoi_clip", {
-        onInstalledContinue: () => openOpticalAoiClipModal(targetScenes),
+        onInstalledContinue: () => {
+          if (routeRevisionRef.current === startRouteRev) {
+            openOpticalAoiClipModal(targetScenes);
+          }
+        },
       }).then(async (ready) => {
         if (!ready) return;
         const freshLastDir = await hydrateLastDownloadDirFromDesktop();
         const latestView = batchFor(activeResourceIdRef.current);
         if (
-          opticalAoiClipRequestSeqRef.current !== reqClipSeq
+          routeRevisionRef.current !== startRouteRev
+          || opticalAoiClipRequestSeqRef.current !== reqClipSeq
           || sourceSwitchGenerationRef.current !== startGeneration
           || !latestView?.batch_id
           || latestView.batch_id !== nextSession.batchId
@@ -10027,6 +10066,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setNisarSubsetPrepareError("裁剪草稿不完整，请重新检查 AOI、Frequency 和 Polarization。");
       return;
     }
+    const startRouteRev = routeRevisionRef.current;
     setNisarSubsetPrepareBusy(true);
     setNisarSubsetPrepareError(null);
     setNisarSubsetWorkspaceSession({ ...session, rows: structuredClone(checkedRows), draft: structuredClone(draft) });
@@ -10043,6 +10083,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         selected_polarizations: [...draft.selectedPolarizations],
       });
       if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
+      if (routeRevisionRef.current !== startRouteRev) return;
       const taskId = `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
       const taskRequest: DesktopNisarConfirmSubsetBatchTaskV2Request = {
         source_batch_id: preparedResult.prepared.source_batch_id,
@@ -17702,6 +17743,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               return picked && picked.ok && picked.path ? picked.path : null;
             }}
             onSubmit={async (request) => {
+              const submitRouteRev = routeRevisionRef.current;
               const optimisticDirToken = request.output_root?.trim()
                 ? beginOptimisticLastDownloadDir(request.output_root.trim())
                 : null;
@@ -17715,14 +17757,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 const missing = detectMissingComponentsFromError(submitErr);
                 if (missing.length > 0) {
                   setOpticalAoiClipSession((current) => current === session ? null : current);
-                  setRuntimeComponentPrompt({
-                    open: true,
-                    missingComponents: missing,
-                    reason: "optical_aoi_clip",
-                    onInstalledContinue: () => {
-                      setOpticalAoiClipSession(session);
-                    },
-                  });
+                  if (routeRevisionRef.current === submitRouteRev) {
+                    setRuntimeComponentPrompt({
+                      open: true,
+                      missingComponents: missing,
+                      reason: "optical_aoi_clip",
+                      onInstalledContinue: () => {
+                        if (routeRevisionRef.current === submitRouteRev) {
+                          setOpticalAoiClipSession(session);
+                        }
+                      },
+                    });
+                  }
                   return;
                 }
                 throw submitErr;
@@ -17734,14 +17780,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 const missing = detectMissingComponentsFromError(res);
                 if (missing.length > 0) {
                   setOpticalAoiClipSession((current) => current === session ? null : current);
-                  setRuntimeComponentPrompt({
-                    open: true,
-                    missingComponents: missing,
-                    reason: "optical_aoi_clip",
-                    onInstalledContinue: () => {
-                      setOpticalAoiClipSession(session);
-                    },
-                  });
+                  if (routeRevisionRef.current === submitRouteRev) {
+                    setRuntimeComponentPrompt({
+                      open: true,
+                      missingComponents: missing,
+                      reason: "optical_aoi_clip",
+                      onInstalledContinue: () => {
+                        if (routeRevisionRef.current === submitRouteRev) {
+                          setOpticalAoiClipSession(session);
+                        }
+                      },
+                    });
+                  }
                   return;
                 }
                 throw new Error(res.error || translate("mapWorkbench.landsat.createFailed"));

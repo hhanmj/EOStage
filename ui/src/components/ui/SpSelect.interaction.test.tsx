@@ -266,6 +266,98 @@ test("SpSelect snaps maxHeight to whole measured option rows so subtitles are no
   }
 });
 
+test("SpSelect measures fractional getBoundingClientRect heights and list chrome under 110% DPI", () => {
+  const origInnerHeight = window.innerHeight;
+  const origRaf = window.requestAnimationFrame;
+  const origCaf = window.cancelAnimationFrame;
+  const origGetComputedStyle = window.getComputedStyle;
+  const callbacks: FrameRequestCallback[] = [];
+  Object.defineProperty(window, "innerHeight", { value: 360, configurable: true });
+  window.requestAnimationFrame = (cb) => {
+    callbacks.push(cb);
+    return callbacks.length;
+  };
+  window.cancelAnimationFrame = () => {};
+  try {
+    const richOptions: SpSelectOption[] = Array.from({ length: 8 }, (_, idx) => ({
+      value: `dpi-${idx + 1}`,
+      label: `源 ${idx + 1}`,
+      description: `DPI 说明 ${idx + 1}`,
+    }));
+    render(
+      <SpSelect
+        data-testid="dpi-select"
+        value="dpi-1"
+        onChange={() => {}}
+        options={richOptions}
+        aria-label="DPI 图源选择"
+      />,
+    );
+    const trigger = screen.getByTestId("dpi-select");
+    const origRect = trigger.getBoundingClientRect.bind(trigger);
+    trigger.getBoundingClientRect = () =>
+      ({
+        ...origRect(),
+        top: 30,
+        bottom: 58,
+        left: 16,
+        right: 260,
+        width: 244,
+        height: 28,
+        x: 16,
+        y: 30,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    fireEvent.click(trigger);
+    const listbox = screen.getByRole("listbox", { name: "DPI 图源选择" });
+    window.getComputedStyle = ((el: Element) => {
+      if (el === listbox) {
+        return {
+          ...origGetComputedStyle(el),
+          paddingTop: "4.4px",
+          paddingBottom: "4.4px",
+          borderTopWidth: "1.1px",
+          borderBottomWidth: "1.1px",
+        } as CSSStyleDeclaration;
+      }
+      return origGetComputedStyle(el);
+    }) as typeof window.getComputedStyle;
+
+    // Integer offsetHeight = 49 would under-measure by 0.4px per row (2px across 5 rows).
+    // With fractional rect height = 49.4 and chrome = 11.0 => 5 rows = 258.0px (<= 290px).
+    for (const child of Array.from(listbox.children)) {
+      Object.defineProperty(child, "offsetHeight", { value: 49, configurable: true });
+      (child as HTMLElement).getBoundingClientRect = () =>
+        ({
+          top: 0,
+          bottom: 49.4,
+          left: 0,
+          right: 244,
+          width: 244,
+          height: 49.4,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+    }
+    act(() => {
+      const raf1 = callbacks.shift();
+      assert.ok(raf1);
+      raf1!(16);
+      const raf2 = callbacks.shift();
+      assert.ok(raf2);
+      raf2!(32);
+    });
+    assert.equal(Number.parseFloat(listbox.style.maxHeight), 258);
+  } finally {
+    window.getComputedStyle = origGetComputedStyle;
+    window.requestAnimationFrame = origRaf;
+    window.cancelAnimationFrame = origCaf;
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+  }
+});
+
 test("SpSelect tracks aria-activedescendant and scrolls highlighted option into view", () => {
   const origInnerHeight = window.innerHeight;
   Object.defineProperty(window, "innerHeight", { value: 600, configurable: true });

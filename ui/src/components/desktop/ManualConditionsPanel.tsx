@@ -1250,9 +1250,18 @@ export function ManualConditionsPanel({
     const rawOptsZooms = Array.isArray(toolOptions.xyzTileZooms)
       ? toolOptions.xyzTileZooms
       : [toolOptions.xyzTileZoom];
+    const optsIsExplicitEmpty =
+      Array.isArray(toolOptions.xyzTileZooms) && toolOptions.xyzTileZooms.length === 0;
     const hasOutOfRangeOpts =
       rawOptsZooms.some((z) => z > xyzSourceMaxZoom) || toolOptions.xyzTileZoom > xyzSourceMaxZoom;
-    if (hasOutOfRangeOpts) {
+    if (optsIsExplicitEmpty) {
+      // Preserve explicitly cleared zoom list when an async Wayback zoom probe resolves.
+      if (toolOptions.xyzTileZoom > xyzSourceMaxZoom) {
+        updateWorkbenchToolOptions({
+          xyzTileZoom: Math.min(15, xyzSourceMaxZoom),
+        });
+      }
+    } else if (hasOutOfRangeOpts) {
       const clippedOpts = normalizeXyzZooms(rawOptsZooms, Math.min(15, xyzSourceMaxZoom), xyzSourceMaxZoom);
       const nextPrimary = clippedOpts[clippedOpts.length - 1] ?? Math.min(15, xyzSourceMaxZoom);
       updateWorkbenchToolOptions({
@@ -1263,6 +1272,7 @@ export function ManualConditionsPanel({
 
     const draftZoomsRaw = (opticalDraft as (SearchFilterDraft & { xyz_zooms?: unknown }) | undefined)?.xyz_zooms;
     const draftSingleRaw = Number((opticalDraft as Record<string, unknown> | undefined)?.xyz_zoom);
+    const draftIsExplicitEmpty = Array.isArray(draftZoomsRaw) && draftZoomsRaw.length === 0;
     const hasOutOfRangeDraft =
       (Array.isArray(draftZoomsRaw) && draftZoomsRaw.some((z) => Number(z) > xyzSourceMaxZoom)) ||
       (Number.isFinite(draftSingleRaw) && draftSingleRaw > xyzSourceMaxZoom);
@@ -1271,16 +1281,24 @@ export function ManualConditionsPanel({
       lastClippedDraftRef.current?.ceiling === xyzSourceMaxZoom;
     if (hasOutOfRangeDraft && !alreadyHandledDraft && onOpticalDraftChange) {
       lastClippedDraftRef.current = { draft: opticalDraft, ceiling: xyzSourceMaxZoom };
-      const draftSource = Array.isArray(draftZoomsRaw)
-        ? draftZoomsRaw.map((z) => Number(z))
-        : rawOptsZooms;
-      const clippedDraft = normalizeXyzZooms(draftSource, Math.min(15, xyzSourceMaxZoom), xyzSourceMaxZoom);
-      const nextDraftPrimary = clippedDraft[clippedDraft.length - 1] ?? Math.min(15, xyzSourceMaxZoom);
-      onOpticalDraftChange({
-        ...(opticalDraft ?? {}),
-        xyz_zooms: clippedDraft as unknown as SearchFilterDraft[string],
-        xyz_zoom: String(nextDraftPrimary),
-      });
+      if (draftIsExplicitEmpty) {
+        onOpticalDraftChange({
+          ...(opticalDraft ?? {}),
+          xyz_zooms: [] as unknown as SearchFilterDraft[string],
+          xyz_zoom: String(Math.min(15, xyzSourceMaxZoom)),
+        });
+      } else {
+        const draftSource = Array.isArray(draftZoomsRaw)
+          ? draftZoomsRaw.map((z) => Number(z))
+          : rawOptsZooms;
+        const clippedDraft = normalizeXyzZooms(draftSource, Math.min(15, xyzSourceMaxZoom), xyzSourceMaxZoom);
+        const nextDraftPrimary = clippedDraft[clippedDraft.length - 1] ?? Math.min(15, xyzSourceMaxZoom);
+        onOpticalDraftChange({
+          ...(opticalDraft ?? {}),
+          xyz_zooms: clippedDraft as unknown as SearchFilterDraft[string],
+          xyz_zoom: String(nextDraftPrimary),
+        });
+      }
     }
   }, [
     isWaybackSource,
