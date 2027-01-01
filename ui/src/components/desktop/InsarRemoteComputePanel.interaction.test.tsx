@@ -1068,3 +1068,150 @@ test("P1-2: Local WSL2 target keeps job form, preflight, submit, and supervisor 
     setWsl2RuntimeTestAdapterForTests(null);
   }
 });
+
+test("InsarRemoteComputePanel localizes WSL2_* errors (direct & embedded in REMOTE_PREFLIGHT_FAILED) and preflight blockers with raw codes tucked inside collapsed details", async () => {
+  const { formatRemoteComputeError } = await import("../../shell/api/remoteCompute");
+  const { setCurrentLocale } = await import("../../i18n");
+  const tZh = (key: string, params?: Record<string, string | number>) => {
+    const map: Record<string, string> = {
+      "settings.remoteCompute.wsl2.blockers.WSL2_SANDBOX_UNAVAILABLE": "发行版内缺少可用的 bubblewrap（bwrap）只读沙箱，无法安全挂载数据。",
+      "settings.remoteCompute.wsl2.blockers.WSL2_INTEROP_NOT_HARDENED": "wsl.conf 安全加固未完成，请点击重新安装或检查发行版配置。",
+      "settings.remoteCompute.wsl2.blockers.WSL2_TRANSPORT_INIT": "无法初始化 WSL2 本地传输通道，请确认发行版可正常启动。",
+      "settings.remoteCompute.wsl2.blockers.WSL2_DISTRO_NOT_INSTALLED": `尚未安装专用发行版「${params?.distro ?? "EOStage-ISCE3"}」，请点击下方一键安装或导入离线镜像包。`,
+    };
+    return map[key] ?? key;
+  };
+
+  for (const [input, expectedCode, expectedSnippet] of [
+    [new Error("WSL2_SANDBOX_UNAVAILABLE: bubblewrap missing"), "WSL2_SANDBOX_UNAVAILABLE", "bubblewrap"],
+    ["WSL2_INTEROP_NOT_HARDENED: appendWindowsPath=true", "WSL2_INTEROP_NOT_HARDENED", "安全加固"],
+    [{ code: "WSL2_TRANSPORT_INIT", context: "wsl.exe exited 1" }, "WSL2_TRANSPORT_INIT", "传输通道"],
+    [
+      { code: "REMOTE_PREFLIGHT_FAILED", context: "WSL2_DISTRO_NOT_INSTALLED: EOStage-ISCE3 missing" },
+      "WSL2_DISTRO_NOT_INSTALLED",
+      "尚未安装专用发行版",
+    ],
+  ] as const) {
+    const res = formatRemoteComputeError(input, tZh);
+    assert.equal(res.code, expectedCode);
+    assert.ok(res.summary.includes(expectedSnippet), `${expectedCode}: ${res.summary}`);
+    assert.equal(res.summary.includes(expectedCode), false);
+    assert.ok(res.detail && res.detail.includes(expectedCode));
+  }
+
+  // Custom distro_name must appear truthfully instead of hardcoded EOStage-ISCE3
+  const customDistroRes = formatRemoteComputeError(
+    { code: "REMOTE_PREFLIGHT_FAILED", context: "WSL2_DISTRO_NOT_INSTALLED: EOStage-Lab" },
+    tZh,
+    { distroName: "EOStage-Lab" },
+  );
+  assert.ok(customDistroRes.summary.includes("EOStage-Lab"));
+  assert.equal(customDistroRes.summary.includes("EOStage-ISCE3"), false);
+
+  setCurrentLocale("zh-CN");
+  const {
+    setWsl2PlatformOverrideForTests,
+    setWsl2RuntimeTestAdapterForTests,
+    DEFAULT_WSL2_DISTRO_NAME,
+  } = await import("@/shell/api/wsl2Runtime");
+  setWsl2PlatformOverrideForTests(true);
+  setWsl2RuntimeTestAdapterForTests({
+    preflight: async () => ({
+      available: true,
+      host_supported: true,
+      target_distro: DEFAULT_WSL2_DISTRO_NAME,
+      distro_state: "stopped",
+      distro_version: 2,
+      sandbox_enforcement: "bwrap_ro_zone_r",
+      bwrap_ro_verified: true,
+      wsl_conf_hardened: true,
+      ext4_free_gb: 90,
+      gpu_available: false,
+      detected_packages: {},
+      host_report: {
+        available: true,
+        host_supported: true,
+        target_distro: DEFAULT_WSL2_DISTRO_NAME,
+        distro_state: "stopped",
+        host_status: { virtualization_disabled: false, wsl_version: "2.3.0", kernel_version: "5.15.167", kernel_semver: [5, 15, 167] },
+        installed_distros: [],
+        supports_gpu: false,
+        supports_dockerless_linux: true,
+        blockers: [],
+        warnings: [],
+      },
+      blockers: [],
+      warnings: [],
+    }),
+  });
+  let mode: "error" | "blocked" = "error";
+  setRemoteComputeTestAdapterForTests({
+    listProfiles: async () => [SAMPLE_PROFILE],
+    listJobs: async () => ({ jobs: [], reconcile_warnings: [] }),
+    preflight: async (spec) => {
+      if (mode === "error") {
+        throw {
+          code: "REMOTE_PREFLIGHT_FAILED",
+          context: "WSL2_DISTRO_NOT_INSTALLED: EOStage-ISCE3 missing",
+        };
+      }
+      return {
+        plan: {
+          plan_digest_sha256: "d1",
+          slurm_job_name: "j1",
+          slurm_submit_argv: ["sbatch"],
+          stage_chain_count: 1,
+          zone_w_run_dir: spec.zone_w_run_dir,
+          script_previews: {},
+        },
+        preflight: {
+          passed: false,
+          engine: spec.engine,
+          detected_binaries: {},
+          zone_w_free_gb: 100,
+          gpu_available: false,
+          blockers: ["WSL2_SANDBOX_UNAVAILABLE: bubblewrap (bwrap) not found in LocalWsl2 PATH"],
+          warnings: [],
+        },
+      };
+    },
+  });
+
+  try {
+    const view = render(
+      <InsarRemoteComputePanel
+        projectId="proj-wsl2-loc"
+        projectRoot="/tmp/proj-wsl2-loc"
+        projectAoiBbox={[-118.5, 34.0, -117.5, 35.0]}
+      />,
+    );
+    await waitFor(() => view.getByTestId("remote-panel-preflight-btn"));
+    fireEvent.change(view.getByTestId("remote-panel-zone-r-slc"), { target: { value: "/data/slc" } });
+    fireEvent.change(view.getByTestId("remote-panel-zone-r-dem"), { target: { value: "/data/dem.tif" } });
+    fireEvent.change(view.getByTestId("remote-panel-zone-w-run"), { target: { value: "/scratch/run" } });
+    fireEvent.change(view.getByTestId("remote-panel-partition"), { target: { value: "compute" } });
+
+    // 1) REMOTE_PREFLIGHT_FAILED embedding WSL2_DISTRO_NOT_INSTALLED -> natural zh-CN text + collapsed <details>
+    fireEvent.click(view.getByTestId("remote-panel-preflight-btn"));
+    const errEl = await waitFor(() => view.getByTestId("remote-panel-error"));
+    assert.ok(errEl.textContent?.includes("尚未安装专用发行版"));
+    const errDetails = errEl.querySelector("details");
+    assert.ok(errDetails !== null && errDetails.open === false);
+    assert.ok(errDetails.textContent?.includes("WSL2_DISTRO_NOT_INSTALLED"));
+
+    // 2) preflight.blockers with WSL2_SANDBOX_UNAVAILABLE -> natural zh-CN text + collapsed <details>
+    mode = "blocked";
+    fireEvent.click(view.getByTestId("remote-panel-preflight-btn"));
+    const blockedEl = await waitFor(() => view.getByTestId("remote-preflight-blocked"));
+    assert.ok(blockedEl.textContent?.includes("bubblewrap（bwrap）只读沙箱"));
+    const blockerRow = blockedEl.querySelector("[data-blocker-code='WSL2_SANDBOX_UNAVAILABLE']");
+    assert.ok(blockerRow !== null);
+    assert.equal(blockerRow.textContent?.includes("WSL2_SANDBOX_UNAVAILABLE"), false);
+    const blockedDetails = blockedEl.querySelector("details");
+    assert.ok(blockedDetails !== null && blockedDetails.open === false);
+    assert.ok(blockedDetails.textContent?.includes("WSL2_SANDBOX_UNAVAILABLE"));
+  } finally {
+    setWsl2PlatformOverrideForTests(null);
+    setWsl2RuntimeTestAdapterForTests(null);
+  }
+});

@@ -6,9 +6,11 @@ import { formatPixelSeriesTsv } from "./insarMintpyPlot.ts";
 import {
   INSAR_TS_INVARIANT_CODES,
   buildAuditInvariantsPayload,
+  buildListCfGridsPayload,
   buildProfilePathSegments,
   buildQueryPointPayload,
   buildQueryProfilePayload,
+  buildRenderCfGridOverlayPayload,
   buildWorkspaceSummaryPayload,
   escapeCsvStringCell,
   extractFirstValidStepDate,
@@ -16,8 +18,10 @@ import {
   formatPointSeriesCsv,
   formatProfileSamplesCsv,
   insarTsAuditInvariants,
+  insarTsListCfGrids,
   insarTsQueryPoint,
   insarTsQueryProfile,
+  insarTsRenderCfGridOverlay,
   insarTsWorkspaceSummary,
   isBoundsAuthError,
   isFiniteNumber,
@@ -28,6 +32,7 @@ import {
   resolveAuthorizedTsTarget,
   resolveAuthorizedTsTargetWithMovedFallback,
   resolveMintpyRelDir,
+  resolveTsSourcePayloadArgs,
   sanitizeProfileCsvFilename,
   setInsarTsTestAdapterForTests,
   type InsarTsQueryPointResponse,
@@ -746,5 +751,187 @@ test("Slice 3b i18n keys exist across zh-CN, en, and ja with zero banned words",
       assert.ok(hyp3[key].trim().length > 0, `${locale}.panels.hyp3.${key} empty`);
       assert.doesNotMatch(hyp3[key], /脚印|足迹/, `${locale}.panels.hyp3.${key} has banned word`);
     }
+  }
+});
+
+test("CF-1.8 XOR source selectors and overlay/list payload builders behave strictly", async () => {
+  assert.deepEqual(resolveTsSourcePayloadArgs({ kind: "cf_grid", cfGridRelPath: "cube.nc" }, "mintpy"), {
+    cf_grid_rel_path: "cube.nc",
+  });
+  assert.deepEqual(resolveTsSourcePayloadArgs({ kind: "mintpy", mintpyRelDir: "run1" }, "fallback"), {
+    mintpy_rel_dir: "run1",
+  });
+  assert.deepEqual(resolveTsSourcePayloadArgs(null, "mintpy"), {
+    mintpy_rel_dir: "mintpy",
+  });
+
+  // Providing both mintpy_rel_dir and cf_grid_rel_path must fail closed.
+  assert.throws(() =>
+    buildQueryPointPayload({
+      workspace_dir: "/ws",
+      mintpy_rel_dir: "mintpy",
+      cf_grid_rel_path: "cube.nc",
+      lat: 31.0,
+      lon: 109.0,
+    }),
+  );
+  // Providing neither must fail closed.
+  assert.throws(() =>
+    buildWorkspaceSummaryPayload({ workspace_dir: "/ws" }),
+  );
+  // Providing both compare selectors on audit must fail closed.
+  assert.throws(() =>
+    buildAuditInvariantsPayload({
+      workspace_dir: "/ws",
+      cf_grid_rel_path: "a.nc",
+      compare_mintpy_rel_dir: "m",
+      compare_cf_grid_rel_path: "b.nc",
+    }),
+  );
+
+  // Valid CF-grid payloads omit mintpy_rel_dir completely.
+  const pt = buildQueryPointPayload({
+    workspace_dir: " /ws ",
+    cf_grid_rel_path: " golden_wgs84_i16.nc ",
+    row: 0,
+    col: 0,
+  });
+  assert.equal("mintpy_rel_dir" in pt, false);
+  assert.equal(pt.cf_grid_rel_path, "golden_wgs84_i16.nc");
+  assert.equal(pt.row, 0);
+  assert.equal(pt.col, 0);
+
+  const prof = buildQueryProfilePayload({
+    workspace_dir: "/ws",
+    cf_grid_rel_path: "golden_utm_i32.nc",
+    start_lat: 31.0,
+    start_lon: 109.0,
+    end_lat: 31.1,
+    end_lon: 109.1,
+  });
+  assert.equal("mintpy_rel_dir" in prof, false);
+  assert.equal(prof.cf_grid_rel_path, "golden_utm_i32.nc");
+
+  const listPayload = buildListCfGridsPayload({ workspace_dir: " /ws ", max_depth: 99 });
+  assert.deepEqual(listPayload, { workspace_dir: "/ws", max_depth: 4 });
+
+  const renderPayload = buildRenderCfGridOverlayPayload({
+    workspace_dir: " /ws ",
+    cf_grid_rel_path: " golden_wgs84_i16.nc ",
+    layer: "cum_disp",
+    epoch_date: "2024-01-13",
+    min_coherence: 0,
+    use_valid_mask: true,
+    max_dim: 2048,
+  });
+  assert.equal(renderPayload.epoch_date, "20240113");
+  assert.equal(renderPayload.min_coherence, 0);
+  assert.equal(renderPayload.max_dim, 1024);
+
+  assert.throws(() =>
+    buildRenderCfGridOverlayPayload({
+      workspace_dir: "/ws",
+      cf_grid_rel_path: "cube.nc",
+      layer: "cum_disp",
+      epoch_date: "bad-date",
+    }),
+  );
+
+  // Test adapter dispatches list & render cleanly.
+  setInsarTsTestAdapterForTests({
+    listCfGrids: async (req) => ({
+      entries: [
+        {
+          rel_path: "golden_wgs84_i16.nc",
+          display_name: "golden_wgs84_i16",
+          file_size_bytes: 59150,
+          grid_shape: [8, 10],
+          n_epochs: 6,
+          crs_epsg: 4326,
+          crs_is_geographic: true,
+          bounds_wgs84: [108.9995, 30.9925, 109.0095, 31.0005],
+          available_layers: {
+            velocity: true,
+            velocity_var: "vel_sbas",
+            cum_disp: true,
+            temp_coh: true,
+            dem_height: true,
+            valid_mask: true,
+            velocity_std: true,
+          },
+          renderable_layers: {
+            velocity: true,
+            cum_disp: true,
+            temp_coh: true,
+            dem_height: true,
+          },
+          dates: ["20240101", "20240113"],
+          reference_date: "20240101",
+          orbit_direction: "ASCENDING",
+          look_direction: "RIGHT",
+          wavelength_m: 0.055465,
+          los_sign: "positive_toward_satellite",
+          compatible: true,
+        },
+      ],
+      truncated: false,
+      scanned_entries: 1,
+      rejected_count: 0,
+    }),
+    renderCfGridOverlay: async (req) => ({
+      data_url: "data:image/png;base64,iVBORw0KGgo=",
+      width: 64,
+      height: 60,
+      bounds_wgs84: [108.9995, 30.9925, 109.0095, 31.0005],
+      corners_wgs84: [
+        [108.9995, 31.0005],
+        [109.0095, 31.0005],
+        [109.0095, 30.9925],
+        [108.9995, 30.9925],
+      ],
+      layer_used: req.layer,
+      source_var: req.layer === "cum_disp" ? "cum_disp" : "vel_sbas",
+      epoch_date: req.epoch_date ?? null,
+      units_display: req.layer === "cum_disp" ? "mm" : "mm/yr",
+      colormap_id: "roma",
+      zero_anchored: true,
+      vmin: -25,
+      vmax: 25,
+      p95_abs: 18,
+      valid_pixels: 79,
+      total_pixels: 80,
+      crs_epsg: 4326,
+      los_sign: "positive_toward_satellite",
+      reference_date: "20240101",
+      dates: ["20240101", "20240113"],
+      colorbar_stops: [{ position: 0, value: -25, hex: "#7e1700" }],
+      palette_hex: ["#7e1700", "#1a3399"],
+    }),
+  });
+  const listed = await insarTsListCfGrids({ workspace_dir: "/ws" });
+  assert.equal(listed.entries.length, 1);
+  const rendered = await insarTsRenderCfGridOverlay({
+    workspace_dir: "/ws",
+    cf_grid_rel_path: "golden_wgs84_i16.nc",
+    layer: "cum_disp",
+    epoch_date: "20240113",
+  });
+  assert.equal(rendered.epoch_date, "20240113");
+  assert.equal(rendered.colormap_id, "roma");
+});
+
+test("panels.cfGrid i18n keys satisfy 3-locale parity, zero CJK in en, zero banned words", () => {
+  const zh = MESSAGES["zh-CN"].panels.cfGrid as Record<string, string>;
+  const en = MESSAGES.en.panels.cfGrid as Record<string, string>;
+  const ja = MESSAGES.ja.panels.cfGrid as Record<string, string>;
+  const keys = Object.keys(zh).sort();
+  assert.ok(keys.length >= 20);
+  assert.deepEqual(Object.keys(en).sort(), keys);
+  assert.deepEqual(Object.keys(ja).sort(), keys);
+  for (const key of keys) {
+    assert.doesNotMatch(en[key], /[\u4e00-\u9fff]/, `en.panels.cfGrid.${key} has CJK`);
+    assert.doesNotMatch(zh[key], /脚印|足迹/);
+    assert.doesNotMatch(en[key], /脚印|足迹/);
+    assert.doesNotMatch(ja[key], /脚印|足迹/);
   }
 });

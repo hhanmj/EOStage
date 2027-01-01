@@ -45,6 +45,7 @@ mod insar_mintpy;
 pub mod insar_presets;
 mod insar_project;
 pub mod insar_ts_cf_grid;
+pub mod insar_ts_cf_overlay;
 pub mod insar_ts_commands;
 pub mod insar_ts_engine;
 mod local_file_actions;
@@ -3088,6 +3089,8 @@ fn run_desktop_with_application_service(
             insar_ts_commands::insar_ts_query_profile,
             insar_ts_commands::insar_ts_workspace_summary,
             insar_ts_commands::insar_ts_audit_invariants,
+            insar_ts_commands::insar_ts_list_cf_grids,
+            insar_ts_commands::insar_ts_render_cf_grid_overlay,
             insar_dinsar::insar_dinsar_prepare_hyp3_pair,
             insar_dinsar::insar_dinsar_render_overlay,
             insar_dinsar::insar_dinsar_query_pixel,

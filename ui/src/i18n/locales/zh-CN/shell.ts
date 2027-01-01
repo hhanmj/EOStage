@@ -74,6 +74,7 @@ export const shell = {
     externalGisSubtitle: "自动发现本机已安装的 RustGIS、GeoLibre、QGIS 与 ArcGIS Pro（Windows），支持自定义路径、MCP 接入与 .qgs 工程一键交付。",
     externalGisRefresh: "探测版本",
     externalGisCustomPathPlaceholder: "输入可执行文件绝对路径（如 /Applications/QGIS.app 或 rustgis）…",
+    externalGisCustomPathPlaceholderWindows: "输入可执行文件绝对路径（如 C:\\Program Files\\QGIS 3.34\\bin\\qgis-bin.exe 或 rustgis.exe）…",
     externalGisSavePath: "保存路径",
     externalGisRegisterMcp: "写入 MCP 连接",
     externalGisMcpRegistered: "MCP 已连接",

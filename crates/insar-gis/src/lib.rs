@@ -132,7 +132,7 @@ pub fn project_wgs84_to_crs_standalone(
     vector_projection::try_project_wgs84_to_crs(lon_deg, lat_deg, wkt_or_epsg)
 }
 
-pub use vector_projection::CrsCompatibility;
+pub use vector_projection::{CrsCompatibility, ParsedCrs};
 
 /// Returns `Ok(true)` if `spec` parses as ANY geographic CRS (regardless of datum).
 pub fn is_geographic_crs_spec(spec: &str) -> Result<bool, String> {

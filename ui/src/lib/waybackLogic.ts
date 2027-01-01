@@ -361,3 +361,199 @@ export function scaleWaybackEstimateForPeriods(
     exceedsHardLimit: estimate.exceedsHardLimit,
   };
 }
+
+/**
+ * Resolve the effective XYZ zoom list from the optical draft and workbench tool
+ * options using the same precedence order as ManualConditionsPanel.
+ */
+export function resolveEffectiveXyzZooms(input: {
+  draft?: Record<string, unknown> | null;
+  toolZooms?: readonly number[] | null;
+  toolZoom?: number | null;
+  maxZoom: number;
+}): number[] {
+  const maxZ = Math.max(1, Math.round(input.maxZoom));
+  const rawDraftZooms = input.draft?.xyz_zooms;
+  const rawDraftSingle = Number(input.draft?.xyz_zoom);
+  const sanitize = (values: readonly unknown[]): number[] =>
+    Array.from(
+      new Set(
+        values
+          .map((z) => Math.round(Number(z)))
+          .filter((z) => Number.isFinite(z) && z >= 1 && z <= maxZ),
+      ),
+    ).sort((a, b) => a - b);
+
+  if (Array.isArray(rawDraftZooms)) {
+    return sanitize(rawDraftZooms);
+  }
+  if (Number.isFinite(rawDraftSingle) && rawDraftSingle >= 1) {
+    return sanitize([rawDraftSingle]);
+  }
+  if (Array.isArray(input.toolZooms)) {
+    return sanitize(input.toolZooms);
+  }
+  if (typeof input.toolZoom === "number" && Number.isFinite(input.toolZoom)) {
+    return sanitize([input.toolZoom]);
+  }
+  return [];
+}
+
+function stableOptionsSignature(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map(stableOptionsSignature).join(",")}]`;
+  }
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableOptionsSignature(rec[k])}`).join(",")}}`;
+}
+
+/**
+ * Filter a scene list down to the rows matching the explicitly selected Wayback
+ * release periods so confirmation dialogs display the selected count rather than
+ * all loaded releases.
+ */
+export function filterWaybackScenesForPeriods(
+  scenes: readonly SceneRow[],
+  periods: readonly WaybackPeriodSelection[],
+): SceneRow[] {
+  const selectedIds = new Set(periods.map((p) => `wayback::${p.releaseNum}`));
+  return scenes.filter(
+    (s) =>
+      selectedIds.has(s.scene_id) ||
+      (s.product_key ? selectedIds.has(s.product_key) : false),
+  );
+}
+
+/**
+ * Union Wayback release periods across multiple snapshot groups, deduplicating
+ * by `releaseNum` so visible counts and filters reflect all selected releases.
+ */
+export function aggregateWaybackGroupPeriods(
+  groups: readonly { isWayback: boolean; waybackPeriods: readonly WaybackPeriodSelection[] }[],
+): WaybackPeriodSelection[] {
+  const seen = new Set<string>();
+  const out: WaybackPeriodSelection[] = [];
+  for (const g of groups) {
+    if (!g.isWayback) continue;
+    for (const p of g.waybackPeriods) {
+      if (seen.has(p.releaseNum)) continue;
+      seen.add(p.releaseNum);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+/**
+ * Return false when a row's frozen XYZ provenance explicitly records an empty
+ * zoom selection (`[]`), preventing download submission with zero zooms.
+ */
+export function canStartWaybackRowDownload(
+  rowProvenance: { zoomList?: readonly number[] } | null | undefined,
+): boolean {
+  if (!rowProvenance || !Array.isArray(rowProvenance.zoomList)) return true;
+  return rowProvenance.zoomList.length > 0;
+}
+
+/**
+ * Synchronize existing `wayback::*` result rows with updated per-period byte
+ * estimates, zoom provenance (including explicit empty `[]`), and ALL
+ * download-relevant `toolOptions` (e.g. `max_qps`, compression, CRS, format).
+ * Returns the original array reference when nothing actually changed.
+ */
+export function syncWaybackRowsWithZoomEstimate(
+  rows: readonly SceneRow[],
+  estimatedPerPeriodBytes: number | null,
+  zoomList: readonly number[],
+  extra?: {
+    modeFlag?: string;
+    pyrFlag?: string;
+    toolOptions?: Record<string, unknown>;
+    aoiGeometry?: Json | null;
+  },
+): readonly SceneRow[] {
+  const normalizedEst =
+    typeof estimatedPerPeriodBytes === "number" &&
+    Number.isFinite(estimatedPerPeriodBytes) &&
+    estimatedPerPeriodBytes > 0
+      ? Math.round(estimatedPerPeriodBytes)
+      : null;
+  const normalizedZooms = Array.from(
+    new Set(
+      zoomList
+        .map((z) => Math.round(Number(z)))
+        .filter((z) => Number.isFinite(z) && z >= 1),
+    ),
+  ).sort((a, b) => a - b);
+  const zoomSig = normalizedZooms.join(",");
+  const nextToolOptsSig =
+    extra?.toolOptions !== undefined ? stableOptionsSignature(extra.toolOptions) : null;
+  const nextAoiGeomSig =
+    extra?.aoiGeometry !== undefined ? stableOptionsSignature(extra.aoiGeometry) : null;
+
+  let changed = false;
+  const nextRows = rows.map((row) => {
+    if (!row.scene_id.startsWith("wayback::")) return row;
+    const prevMeta =
+      row.native_metadata && typeof row.native_metadata === "object"
+        ? (row.native_metadata as Record<string, unknown>)
+        : null;
+    const prevProv =
+      prevMeta?.xyz_row_provenance && typeof prevMeta.xyz_row_provenance === "object"
+        ? (prevMeta.xyz_row_provenance as Record<string, unknown>)
+        : null;
+    const prevZoomSig = Array.isArray(prevProv?.zoomList)
+      ? prevProv.zoomList.join(",")
+      : "";
+    const prevToolOptsSig =
+      nextToolOptsSig !== null
+        ? stableOptionsSignature(prevProv?.toolOptions ?? null)
+        : null;
+    const prevAoiGeomSig =
+      nextAoiGeomSig !== null
+        ? stableOptionsSignature(prevProv?.aoiGeometry ?? null)
+        : null;
+    const sizeChanged = row.file_size_remote !== normalizedEst;
+    const provChanged =
+      prevProv !== null &&
+      (prevZoomSig !== zoomSig ||
+        (extra?.modeFlag !== undefined && prevProv.modeFlag !== extra.modeFlag) ||
+        (extra?.pyrFlag !== undefined && prevProv.pyrFlag !== extra.pyrFlag) ||
+        (nextToolOptsSig !== null && prevToolOptsSig !== nextToolOptsSig) ||
+        (nextAoiGeomSig !== null && prevAoiGeomSig !== nextAoiGeomSig));
+    if (!sizeChanged && !provChanged) {
+      return row;
+    }
+    changed = true;
+    const updatedMeta =
+      prevProv !== null
+        ? {
+            ...prevMeta,
+            xyz_row_provenance: {
+              ...prevProv,
+              zoomList: [...normalizedZooms],
+              ...(extra?.modeFlag !== undefined ? { modeFlag: extra.modeFlag } : {}),
+              ...(extra?.pyrFlag !== undefined ? { pyrFlag: extra.pyrFlag } : {}),
+              ...(extra?.toolOptions !== undefined ? { toolOptions: { ...extra.toolOptions } } : {}),
+              ...(extra?.aoiGeometry !== undefined
+                ? {
+                    aoiGeometry: extra.aoiGeometry
+                      ? structuredClone(extra.aoiGeometry)
+                      : null,
+                  }
+                : {}),
+            },
+          }
+        : row.native_metadata;
+    return {
+      ...row,
+      file_size_remote: normalizedEst,
+      native_metadata: updatedMeta,
+    };
+  });
+
+  return changed ? nextRows : rows;
+}

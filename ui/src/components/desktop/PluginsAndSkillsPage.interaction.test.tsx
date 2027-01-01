@@ -1445,3 +1445,133 @@ test("AgentComposer - 技能与工作流真实注入测试", async (t) => {
     });
   });
 });
+
+test("RuntimeToolsSettingsSection strips Windows verbatim prefixes for display and switches external GIS placeholders by platform", async () => {
+  const { setWsl2PlatformOverrideForTests } = await import("../../shell/api/wsl2Runtime");
+  const { createBrowserFixtureDesktopShellBridge } = await import("@/lib/desktopShellBridgeFixture");
+  const { registerTestDesktopShellBridge, clearTestDesktopShellBridge } = await import("@/lib/desktopShellBridge");
+
+  const base = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      externalGisInspect: async () => ({
+        ok: true,
+        platform: "windows",
+        prefs: { custom_paths: {}, preferred_toolchain: null },
+        log_dehydrator: {
+          mode: "auto",
+          active_backend: "shared_rtk",
+          builtin_ready: true,
+          shared_rtk: {
+            installed: true,
+            version: "0.9.1",
+            executable_path: "\\\\?\\C:\\Tools\\rtk\\rtk.exe",
+            source: "system_path",
+            detail: "ok",
+          },
+        },
+        toolchains: [
+          {
+            id: "qgis",
+            display_name: "QGIS",
+            installed: true,
+            source: "system_path",
+            executable_path: "\\\\?\\C:\\Program Files\\QGIS 3.34\\bin\\qgis-bin.exe",
+            gui_path: null,
+            version: "3.34.0",
+            mcp_capable: true,
+            headless_capable: true,
+            gui_capable: true,
+            capabilities: ["qgs_project"],
+            detail: "Found QGIS",
+          },
+        ],
+      }),
+    },
+  });
+
+  try {
+    setWsl2PlatformOverrideForTests(true);
+    const winView = render(
+      <RuntimeToolsSettingsSection
+        getRuntimeComponentsOverride={async () => ({
+          ok: true,
+          install_root: "\\\\?\\C:\\Program Files\\EOStage",
+          manifest_found: true,
+          app_version: "0.2.0",
+          components: [
+            {
+              id: "native-gis-runtime",
+              name: "Native GIS",
+              kind: "runtime",
+              version: "1.0.0",
+              install_root: "\\\\?\\C:\\Program Files\\EOStage\\runtime\\gis",
+              status: "ready",
+              file_count: 10,
+              total_bytes: 1024,
+              verified: true,
+              detail: "GIS runtime",
+              capabilities: ["gdal"],
+            },
+            {
+              id: "eostage-core",
+              name: "EOStage Core",
+              kind: "application",
+              version: "0.2.0",
+              install_root: ".",
+              status: "ready",
+              file_count: 1,
+              total_bytes: 2048,
+              verified: true,
+              detail: "Core",
+              capabilities: ["desktop-ui"],
+            },
+          ],
+        })}
+      />,
+    );
+
+    await waitFor(() => {
+      assert.ok(winView.getByTestId("external-gis-path-input-qgis"));
+    });
+
+    const panelText = winView.getByTestId("runtime-panel").textContent || "";
+    assert.ok(panelText.includes("C:\\Program Files\\EOStage"));
+    assert.ok(panelText.includes("C:\\Tools\\rtk\\rtk.exe"));
+    assert.equal(panelText.includes("\\\\?\\C:\\"), false, "must strip verbatim prefix from display text");
+    assert.ok(panelText.includes("内置（随主程序）"));
+
+    const winPlaceholder =
+      winView.getByTestId("external-gis-path-input-qgis").getAttribute("placeholder") || "";
+    assert.ok(winPlaceholder.includes("C:\\Program Files\\QGIS"), `expected Windows placeholder, got: ${winPlaceholder}`);
+    assert.equal(winPlaceholder.includes("/Applications/QGIS.app"), false);
+    winView.unmount();
+
+    setWsl2PlatformOverrideForTests(false);
+    const macView = render(
+      <RuntimeToolsSettingsSection
+        getRuntimeComponentsOverride={async () => ({
+          ok: true,
+          install_root: "/Applications/EOStage.app/Contents/Resources",
+          manifest_found: true,
+          app_version: "0.2.0",
+          components: [],
+        })}
+      />,
+    );
+
+    await waitFor(() => {
+      assert.ok(macView.getByTestId("external-gis-path-input-qgis"));
+    });
+    const macPlaceholder =
+      macView.getByTestId("external-gis-path-input-qgis").getAttribute("placeholder") || "";
+    assert.ok(macPlaceholder.includes("/Applications/QGIS.app"), `expected macOS placeholder, got: ${macPlaceholder}`);
+    macView.unmount();
+  } finally {
+    setWsl2PlatformOverrideForTests(null);
+    clearTestDesktopShellBridge();
+  }
+});

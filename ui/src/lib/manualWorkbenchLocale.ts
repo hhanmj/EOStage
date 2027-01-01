@@ -227,6 +227,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       waybackPeriodRequiredErr: string;
       invalidCustomHeadersErr: string;
       zoomRangeExceededErr: string;
+      emptyZoomSelectionErr: string;
       zoomSupportNote: string;
       exportFormatTitle: string;
       exportFormatLabel: string;
@@ -810,6 +811,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       waybackPeriodRequiredErr: "请先在 Wayback 面板选择一个或多个有效的历史版本期次。",
       invalidCustomHeadersErr: "自定义 HTTP 请求头无效：{error}",
       zoomRangeExceededErr: "当前图源 {source} 仅支持 Z1–Z{maxZoom} 缩放级别，请调整已选层级后重试。",
+      emptyZoomSelectionErr: "请至少选择一个缩放级别后再下载。",
       zoomSupportNote: "当前图源支持 Z1–Z{maxZoom}；高于上限的层级已自动禁用。若高倍率局部区域无原生切片，支持范围内的父级高清瓦片会自动回退裁剪补全。",
       exportFormatTitle: "导出栅格格式：{label}",
       exportFormatLabel: "导出栅格 / 归档格式",
@@ -1392,6 +1394,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       waybackPeriodRequiredErr: "Select one or more valid Esri Wayback historical releases first.",
       invalidCustomHeadersErr: "Invalid custom HTTP headers: {error}",
       zoomRangeExceededErr: "Source {source} supports only Z1–Z{maxZoom}. Adjust selected zoom levels and retry.",
+      emptyZoomSelectionErr: "Select at least one zoom level before downloading.",
       zoomSupportNote: "Supports Z1–Z{maxZoom}; zooms above cap fall back or remain disabled.",
       exportFormatTitle: "Output Format: {label}",
       exportFormatLabel: "Output Raster / Archive Format",
@@ -1974,6 +1977,7 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       waybackPeriodRequiredErr: "Wayback パネルで有効な履歴リリースを 1 つ以上選択してください。",
       invalidCustomHeadersErr: "カスタム HTTP ヘッダが無効です：{error}",
       zoomRangeExceededErr: "現在のソース {source} は Z1–Z{maxZoom} のみ対応しています。ズームレベルを調整して再試行してください。",
+      emptyZoomSelectionErr: "ダウンロードする前にズームレベルを 1 つ以上選択してください。",
       zoomSupportNote: "最大 Z{maxZoom} まで対応。高倍率タイルが欠損する領域は上位レベルから自動補間されます。",
       exportFormatTitle: "出力形式：{label}",
       exportFormatLabel: "出力ラスタ / アーカイブ形式",

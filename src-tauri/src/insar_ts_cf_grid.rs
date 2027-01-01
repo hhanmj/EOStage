@@ -16,7 +16,7 @@ use insar_download::cf_grid_reader::{
 use insar_gis::{
     compare_crs_compatibility, crs_linear_unit_to_meters, is_geographic_crs_spec,
     is_supported_crs_spec, is_wgs84_geographic_identity, project_point_to_wgs84_standalone,
-    project_wgs84_to_crs_standalone, CrsCompatibility,
+    project_wgs84_to_crs_standalone, CrsCompatibility, ParsedCrs,
 };
 
 use crate::insar_ts_engine::{
@@ -37,7 +37,7 @@ impl CfGridBackend {
     }
 }
 
-fn map_cf_err(err: CfGridError) -> TsEngineError {
+pub(crate) fn map_cf_err(err: CfGridError) -> TsEngineError {
     TsEngineError::new(err.code, scrub_host_paths(&err.message))
 }
 
@@ -62,7 +62,11 @@ fn crs_label_for_projection(axes: &CfGridAxisMeta) -> Result<String, TsEngineErr
     ))
 }
 
-fn native_to_wgs84(axes: &CfGridAxisMeta, x: f64, y: f64) -> Result<(f64, f64), TsEngineError> {
+pub(crate) fn native_to_wgs84(
+    axes: &CfGridAxisMeta,
+    x: f64,
+    y: f64,
+) -> Result<(f64, f64), TsEngineError> {
     if axes.crs.is_geographic {
         return Ok((y, x)); // (lat, lon)
     }
@@ -79,7 +83,7 @@ fn native_to_wgs84(axes: &CfGridAxisMeta, x: f64, y: f64) -> Result<(f64, f64), 
     ))
 }
 
-fn wgs84_to_native(
+pub(crate) fn wgs84_to_native(
     axes: &CfGridAxisMeta,
     lat: f64,
     lon: f64,
@@ -120,7 +124,7 @@ fn wgs84_to_native(
     }
 }
 
-fn ensure_compatible_los_sign(los_sign: &str) -> Result<(), TsEngineError> {
+pub(crate) fn ensure_compatible_los_sign(los_sign: &str) -> Result<(), TsEngineError> {
     if los_sign.trim() != LOS_SIGN_POSITIVE_TOWARD_SATELLITE {
         return Err(TsEngineError::new(
             INV_SIGN_001,
@@ -130,6 +134,30 @@ fn ensure_compatible_los_sign(los_sign: &str) -> Result<(), TsEngineError> {
         ));
     }
     Ok(())
+}
+
+pub(crate) fn normalize_orbit_direction(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "ASCENDING" => "ASCENDING".to_owned(),
+        "DESCENDING" => "DESCENDING".to_owned(),
+        _ => "UNKNOWN".to_owned(),
+    }
+}
+
+pub(crate) fn normalize_look_direction(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "RIGHT" => "RIGHT".to_owned(),
+        "LEFT" => "LEFT".to_owned(),
+        _ => "UNKNOWN".to_owned(),
+    }
+}
+
+pub(crate) fn normalize_los_sign(raw: &str) -> String {
+    match raw.trim() {
+        LOS_SIGN_POSITIVE_TOWARD_SATELLITE => LOS_SIGN_POSITIVE_TOWARD_SATELLITE.to_owned(),
+        "positive_away_from_satellite" => "positive_away_from_satellite".to_owned(),
+        _ => "unknown".to_owned(),
+    }
 }
 
 fn build_crs_candidates(axes: &CfGridAxisMeta) -> Result<Vec<String>, TsEngineError> {
@@ -165,25 +193,222 @@ fn utm_zone_from_epsg(epsg: Option<i64>) -> Option<String> {
     }
 }
 
-fn compute_bounds_wgs84(axes: &CfGridAxisMeta) -> Option<[f64; 4]> {
+/// Resolved CRS candidate list built once per cube so per-pixel overlay warps
+/// never rebuild or re-scan `epsg_code` / `spatial_ref` / `crs_wkt`.
+pub(crate) struct CachedCfCrsProjector {
+    is_geographic: bool,
+    primary_idx: Option<usize>,
+    parsed: Vec<ParsedCrs>,
+}
+
+impl CachedCfCrsProjector {
+    pub(crate) fn from_axes(axes: &CfGridAxisMeta) -> Result<Self, TsEngineError> {
+        if axes.crs.is_geographic {
+            return Ok(Self {
+                is_geographic: true,
+                primary_idx: None,
+                parsed: Vec::new(),
+            });
+        }
+        let candidates = build_crs_candidates(axes)?;
+        let mut parsed = Vec::with_capacity(candidates.len());
+        for spec in &candidates {
+            if let Ok(Some(crs)) = ParsedCrs::parse(spec) {
+                parsed.push(crs);
+            }
+        }
+        let (xmin, ymin, xmax, ymax) = axes.outer_bounds();
+        let mid_x = 0.5 * (xmin + xmax);
+        let mid_y = 0.5 * (ymin + ymax);
+        let mut primary_idx = None;
+        if let Ok((lat, lon)) = native_to_wgs84(axes, mid_x, mid_y) {
+            for (idx, crs) in parsed.iter().enumerate() {
+                if let Ok(Some((x, y))) = crs.from_wgs84(lon, lat) {
+                    if let Ok((lon_rt, lat_rt)) = crs.to_wgs84(x, y) {
+                        let dlon = (lon_rt - lon + 180.0).rem_euclid(360.0) - 180.0;
+                        if dlon.abs() < 1e-4 && (lat_rt - lat).abs() < 1e-4 {
+                            primary_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            is_geographic: false,
+            primary_idx,
+            parsed,
+        })
+    }
+
+    pub(crate) fn wgs84_to_native(
+        &self,
+        lat: f64,
+        lon: f64,
+    ) -> Result<Option<(f64, f64)>, TsEngineError> {
+        if self.is_geographic {
+            return Ok(Some((lon, lat)));
+        }
+        let mut saw_domain_reject = false;
+        let primary = self.primary_idx.into_iter();
+        let rest = (0..self.parsed.len()).filter(|i| self.primary_idx != Some(*i));
+        for idx in primary.chain(rest) {
+            let crs = &self.parsed[idx];
+            match crs.from_wgs84(lon, lat) {
+                Ok(Some((x, y))) => {
+                    if let Ok((lon_rt, lat_rt)) = crs.to_wgs84(x, y) {
+                        let dlon = (lon_rt - lon + 180.0).rem_euclid(360.0) - 180.0;
+                        if dlon.abs() < 1e-4 && (lat_rt - lat).abs() < 1e-4 {
+                            return Ok(Some((x, y)));
+                        }
+                        saw_domain_reject = true;
+                    } else {
+                        saw_domain_reject = true;
+                    }
+                }
+                Ok(None) => continue,
+                Err(_) => {
+                    saw_domain_reject = true;
+                }
+            }
+        }
+        if saw_domain_reject {
+            Ok(None)
+        } else {
+            Err(TsEngineError::new(
+                "CF_GRID_UNSUPPORTED_CRS",
+                "projected cube CRS is outside built-in pure-Rust projection formulas",
+            ))
+        }
+    }
+}
+
+pub(crate) fn compute_bounds_wgs84_checked(
+    axes: &CfGridAxisMeta,
+) -> Result<[f64; 4], TsEngineError> {
     let (xmin, ymin, xmax, ymax) = axes.outer_bounds();
-    let corners = [(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)];
+    if !([xmin, ymin, xmax, ymax].iter().all(|v| v.is_finite()) && xmin < xmax && ymin < ymax) {
+        return Err(TsEngineError::new(
+            "CF_GRID_INVALID_BOUNDS",
+            "cube native outer bounds are invalid or degenerate",
+        ));
+    }
+    if axes.crs.is_geographic {
+        let [west, south, east, north] = [xmin, ymin, xmax, ymax];
+        if !(west < east
+            && south < north
+            && (-180.0..=180.0).contains(&west)
+            && (-180.0..=180.0).contains(&east)
+            && (-90.0..=90.0).contains(&south)
+            && (-90.0..=90.0).contains(&north))
+        {
+            return Err(TsEngineError::new(
+                "CF_GRID_INVALID_BOUNDS",
+                "geographic CF-1.8 cube bounds are outside valid WGS84 range",
+            ));
+        }
+        return Ok([west, south, east, north]);
+    }
+
+    // Sample all 4 outer edges uniformly (16 intervals per edge = 64 perimeter points)
+    // so curved conic/Albers latitude apexes outside the 4 corners are captured accurately.
+    const SEGMENTS_PER_EDGE: usize = 16;
+    let mut ring: Vec<(f64, f64)> = Vec::with_capacity(SEGMENTS_PER_EDGE * 4);
+    for i in 0..SEGMENTS_PER_EDGE {
+        let t = i as f64 / SEGMENTS_PER_EDGE as f64;
+        ring.push((xmin + t * (xmax - xmin), ymin));
+    }
+    for i in 0..SEGMENTS_PER_EDGE {
+        let t = i as f64 / SEGMENTS_PER_EDGE as f64;
+        ring.push((xmax, ymin + t * (ymax - ymin)));
+    }
+    for i in 0..SEGMENTS_PER_EDGE {
+        let t = i as f64 / SEGMENTS_PER_EDGE as f64;
+        ring.push((xmax - t * (xmax - xmin), ymax));
+    }
+    for i in 0..SEGMENTS_PER_EDGE {
+        let t = i as f64 / SEGMENTS_PER_EDGE as f64;
+        ring.push((xmin, ymax - t * (ymax - ymin)));
+    }
+
     let mut west = f64::INFINITY;
     let mut south = f64::INFINITY;
     let mut east = f64::NEG_INFINITY;
     let mut north = f64::NEG_INFINITY;
-    for (cx, cy) in corners {
-        let (lat, lon) = native_to_wgs84(axes, cx, cy).ok()?;
+    let mut prev_pt: Option<(f64, f64)> = None;
+    let mut first_pt: Option<(f64, f64)> = None;
+    let mut max_step_lon = 0.0_f64;
+    let mut max_step_lat = 0.0_f64;
+
+    for (cx, cy) in ring {
+        let (lat, lon) = native_to_wgs84(axes, cx, cy)?;
+        if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) {
+            return Err(TsEngineError::new(
+                "CF_GRID_INVALID_BOUNDS",
+                "projected cube perimeter transformed to non-finite WGS84 coordinates",
+            ));
+        }
+        if let Some((plon, plat)) = prev_pt {
+            let dlon = (lon - plon).abs();
+            if dlon > 180.0 {
+                return Err(TsEngineError::new(
+                    "CF_GRID_ANTIMERIDIAN_UNSUPPORTED",
+                    "projected CF-1.8 cube crosses the antimeridian and cannot be rendered as a single planar overlay",
+                ));
+            }
+            max_step_lon = max_step_lon.max(dlon);
+            max_step_lat = max_step_lat.max((lat - plat).abs());
+        } else {
+            first_pt = Some((lon, lat));
+        }
+        prev_pt = Some((lon, lat));
         west = west.min(lon);
         east = east.max(lon);
         south = south.min(lat);
         north = north.max(lat);
     }
-    if [west, south, east, north].iter().all(|v| v.is_finite()) {
-        Some([west, south, east, north])
-    } else {
-        None
+    if let (Some((flon, flat)), Some((plon, plat))) = (first_pt, prev_pt) {
+        let dlon = (flon - plon).abs();
+        if dlon > 180.0 {
+            return Err(TsEngineError::new(
+                "CF_GRID_ANTIMERIDIAN_UNSUPPORTED",
+                "projected CF-1.8 cube crosses the antimeridian and cannot be rendered as a single planar overlay",
+            ));
+        }
+        max_step_lon = max_step_lon.max(dlon);
+        max_step_lat = max_step_lat.max((flat - plat).abs());
     }
+    // Expand slightly by half the max adjacent perimeter step (capped at 1 deg)
+    // so curved conic/TM extrema between discrete edge samples are enclosed.
+    let pad_lon = (0.5 * max_step_lon).min(1.0);
+    let pad_lat = (0.5 * max_step_lat).min(1.0);
+    west = (west - pad_lon).max(-180.0);
+    east = (east + pad_lon).min(180.0);
+    south = (south - pad_lat).max(-90.0);
+    north = (north + pad_lat).min(90.0);
+    if !(west.is_finite()
+        && south.is_finite()
+        && east.is_finite()
+        && north.is_finite()
+        && west < east
+        && south < north)
+    {
+        return Err(TsEngineError::new(
+            "CF_GRID_INVALID_BOUNDS",
+            "projected cube WGS84 perimeter bounds are degenerate",
+        ));
+    }
+    if (east - west) > 180.0 {
+        return Err(TsEngineError::new(
+            "CF_GRID_ANTIMERIDIAN_UNSUPPORTED",
+            "projected CF-1.8 cube spans more than 180 degrees longitude",
+        ));
+    }
+    Ok([west, south, east, north])
+}
+
+pub(crate) fn compute_bounds_wgs84(axes: &CfGridAxisMeta) -> Option<[f64; 4]> {
+    compute_bounds_wgs84_checked(axes).ok()
 }
 
 fn files_present_from_meta(meta: &CfGridMetadata) -> FilesPresent {
@@ -283,7 +508,9 @@ fn extract_top_level_epsg_from_wkt(wkt: &str) -> Option<i64> {
     None
 }
 
-fn validate_crs_semantic_consistency(axes: &CfGridAxisMeta) -> Result<(), TsEngineError> {
+pub(crate) fn validate_crs_semantic_consistency(
+    axes: &CfGridAxisMeta,
+) -> Result<(), TsEngineError> {
     let candidates = build_crs_candidates(axes)?;
     if axes.crs.is_geographic {
         for spec in &candidates {
@@ -416,7 +643,7 @@ fn validate_crs_semantic_consistency(axes: &CfGridAxisMeta) -> Result<(), TsEngi
     Ok(())
 }
 
-fn validate_cross_system_reference_coords(
+pub(crate) fn validate_cross_system_reference_coords(
     root: &CfGridRootAttrs,
     axes: &CfGridAxisMeta,
 ) -> Result<(), TsEngineError> {
@@ -687,10 +914,10 @@ impl TimeSeriesBackend for CfGridBackend {
                 col: col_opt,
                 lat: lat_opt,
                 lon: lon_opt,
-                los_sign: Some(root.los_sign.clone()),
+                los_sign: Some(normalize_los_sign(&root.los_sign)),
                 los_sign_explicit: true,
                 wavelength_m: Some(root.wavelength_m),
-                orbit_direction: Some(root.orbit_direction.clone()),
+                orbit_direction: Some(normalize_orbit_direction(&root.orbit_direction)),
                 reference_date: Some(root.reference_date_yyyymmdd.clone()),
                 reference_y: ref_rc.map(|(r, _)| r),
                 reference_x: ref_rc.map(|(_, c)| c),
@@ -800,10 +1027,10 @@ impl TimeSeriesBackend for CfGridBackend {
             col: col_opt,
             lat: lat_opt,
             lon: lon_opt,
-            los_sign: Some(root.los_sign.clone()),
+            los_sign: Some(normalize_los_sign(&root.los_sign)),
             los_sign_explicit: true,
             wavelength_m: Some(root.wavelength_m),
-            orbit_direction: Some(root.orbit_direction.clone()),
+            orbit_direction: Some(normalize_orbit_direction(&root.orbit_direction)),
             reference_date: Some(root.reference_date_yyyymmdd.clone()),
             reference_y: eff_ref_y,
             reference_x: eff_ref_x,
@@ -1087,13 +1314,13 @@ impl TimeSeriesBackend for CfGridBackend {
 
         Ok(RawProfilePayload {
             status,
-            los_sign: Some(root.los_sign.clone()),
+            los_sign: Some(normalize_los_sign(&root.los_sign)),
             los_sign_explicit: true,
             epoch_date: Some(epoch_date),
             effective_swath_width_m: Some(effective_swath_width_m),
             max_segment_gradient_mm_per_px: max_seg_grad_mm_per_px,
             wavelength_m: Some(root.wavelength_m),
-            orbit_direction: Some(root.orbit_direction.clone()),
+            orbit_direction: Some(normalize_orbit_direction(&root.orbit_direction)),
             samples,
             dates: axes.dates_yyyymmdd.clone(),
         })
@@ -1202,10 +1429,10 @@ impl TimeSeriesBackend for CfGridBackend {
             sensor: SensorMetadata {
                 platform: root.platform.clone().or_else(|| root.sensor.clone()),
                 wavelength_m: Some(root.wavelength_m),
-                orbit_direction: Some(root.orbit_direction.clone()),
+                orbit_direction: Some(normalize_orbit_direction(&root.orbit_direction)),
                 track_number: root.track_number.clone(),
-                look_direction: Some(root.look_direction.clone()),
-                los_sign: root.los_sign.clone(),
+                look_direction: Some(normalize_look_direction(&root.look_direction)),
+                los_sign: normalize_los_sign(&root.los_sign),
                 los_sign_explicit: true,
             },
             temporal: TemporalMetadata {

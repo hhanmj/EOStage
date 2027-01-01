@@ -25,10 +25,12 @@ import {
   insarTsQueryProfile,
   isFiniteNumber,
   normalizeYyyyMmDd,
+  resolveTsSourcePayloadArgs,
   sanitizeProfileCsvFilename,
   type InsarTsInvariantFlag,
   type InsarTsProfileSample,
   type InsarTsQueryProfileResponse,
+  type InsarTsSource,
 } from "@/lib/insarTsBridge";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 
@@ -40,6 +42,7 @@ export interface TransectEndpoint {
 export interface InsarProfileTransectPanelProps {
   workspaceDir: string | null;
   mintpyRelDir: string;
+  source?: InsarTsSource | null;
   condaEnvPath?: string | null;
   startPoint?: TransectEndpoint | null;
   endPoint?: TransectEndpoint | null;
@@ -50,6 +53,8 @@ export interface InsarProfileTransectPanelProps {
   onInvariantFlagsChange?: (flags: InsarTsInvariantFlag[]) => void;
   onProfileResult?: (result: InsarTsQueryProfileResponse | null) => void;
   onExportCsvOverride?: (csv: string, filename: string) => void;
+  /** Dense layout for Map Workbench bottom dock so curve + KPIs + controls fit without scrolling. */
+  compact?: boolean;
   className?: string;
 }
 
@@ -74,6 +79,7 @@ function parseFiniteCoord(raw: string, min: number, max: number): number | null 
 export function InsarProfileTransectPanel({
   workspaceDir,
   mintpyRelDir,
+  source = null,
   condaEnvPath = null,
   startPoint = null,
   endPoint = null,
@@ -84,9 +90,11 @@ export function InsarProfileTransectPanel({
   onInvariantFlagsChange,
   onProfileResult,
   onExportCsvOverride,
+  compact = false,
   className,
 }: InsarProfileTransectPanelProps) {
   const { t } = useI18n();
+  const chartH = compact ? 142 : CHART_H;
   const [startLatText, setStartLatText] = useState(
     startPoint ? startPoint.lat.toFixed(5) : "",
   );
@@ -120,11 +128,16 @@ export function InsarProfileTransectPanel({
   const lastCommittedEndRef = useRef<{ lat: number; lon: number } | null>(endPoint);
   const mountedRef = useRef(true);
 
+  const sourceKey =
+    source?.kind === "cf_grid"
+      ? `cf:${source.cfGridRelPath.trim()}`
+      : `mp:${(source?.mintpyRelDir ?? mintpyRelDir) || "mintpy"}`;
+
   const currentRequestKey = useMemo(
     () =>
       [
         workspaceDir ?? "",
-        mintpyRelDir || "mintpy",
+        sourceKey,
         condaEnvPath ?? "",
         startLatText.trim(),
         startLonText.trim(),
@@ -139,7 +152,7 @@ export function InsarProfileTransectPanel({
       endLatText,
       endLonText,
       epochDateText,
-      mintpyRelDir,
+      sourceKey,
       nSamples,
       startLatText,
       startLonText,
@@ -169,7 +182,7 @@ export function InsarProfileTransectPanel({
     setHoverIdx(null);
     onInvariantFlagsChange?.([]);
     onProfileResult?.(null);
-  }, [condaEnvPath, mintpyRelDir, onInvariantFlagsChange, onProfileResult, workspaceDir]);
+  }, [condaEnvPath, sourceKey, onInvariantFlagsChange, onProfileResult, workspaceDir]);
 
   // Clear parent invariant flags whenever inputs diverge from the stored profile key.
   useEffect(() => {
@@ -339,7 +352,7 @@ export function InsarProfileTransectPanel({
       const resp = await insarTsQueryProfile({
         workspace_dir: workspaceDir.trim(),
         conda_env_path: condaEnvPath,
-        mintpy_rel_dir: mintpyRelDir || "mintpy",
+        ...resolveTsSourcePayloadArgs(source, mintpyRelDir),
         start_lat: sLat,
         start_lon: sLon,
         end_lat: eLat,
@@ -397,7 +410,7 @@ export function InsarProfileTransectPanel({
   const geometry = useMemo(() => {
     if (!profile || profile.samples.length === 0) return null;
     const innerW = chartWidth - PAD_L - PAD_R;
-    const innerH = CHART_H - PAD_T - PAD_B;
+    const innerH = chartH - PAD_T - PAD_B;
     const maxDist = Math.max(
       profile.total_distance_km,
       ...profile.samples.map((s) => (isFiniteNumber(s.distance_km) ? s.distance_km : 0)),
@@ -498,7 +511,7 @@ export function InsarProfileTransectPanel({
       hasInvalidGaps,
       aliasingPoints,
     };
-  }, [chartWidth, metric, profile, showDem]);
+  }, [chartH, chartWidth, metric, profile, showDem]);
 
   const activeHover: InsarTsProfileSample | null =
     profile && hoverIdx !== null && hoverIdx >= 0 && hoverIdx < profile.samples.length
@@ -506,12 +519,12 @@ export function InsarProfileTransectPanel({
       : null;
 
   return (
-    <div data-testid="insar-profile-transect-panel" className={cn("space-y-3", className)}>
+    <div data-testid="insar-profile-transect-panel" className={cn(compact ? "space-y-2" : "space-y-3", className)}>
       {/* Controls Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_auto] gap-2.5 rounded-sp-sm border border-sp-line bg-sp-surface p-2.5">
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
+      <div className={cn("grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_auto] rounded-sp-sm border border-sp-line bg-sp-surface", compact ? "gap-1.5 p-2" : "gap-2.5 p-2.5")}>
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 min-w-0">
           {/* Start endpoint */}
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <div className="flex items-center justify-between gap-1">
               <span className="text-xs font-medium text-sp-text-secondary">
                 {t("panels.hyp3.tsProfileStartLabel")}
@@ -549,7 +562,7 @@ export function InsarProfileTransectPanel({
                 value={startLatText}
                 onChange={(e) => setStartLatText(e.target.value)}
                 onBlur={() => commitStart(startLatText, startLonText)}
-                className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
+                className="eo-settings-input h-7 w-full min-w-0 px-2 font-mono text-xs tabular-nums"
               />
               <input
                 type="text"
@@ -560,13 +573,13 @@ export function InsarProfileTransectPanel({
                 value={startLonText}
                 onChange={(e) => setStartLonText(e.target.value)}
                 onBlur={() => commitStart(startLatText, startLonText)}
-                className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
+                className="eo-settings-input h-7 w-full min-w-0 px-2 font-mono text-xs tabular-nums"
               />
             </div>
           </div>
 
           {/* End endpoint */}
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <div className="flex items-center justify-between gap-1">
               <span className="text-xs font-medium text-sp-text-secondary">
                 {t("panels.hyp3.tsProfileEndLabel")}
@@ -604,7 +617,7 @@ export function InsarProfileTransectPanel({
                 value={endLatText}
                 onChange={(e) => setEndLatText(e.target.value)}
                 onBlur={() => commitEnd(endLatText, endLonText)}
-                className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
+                className="eo-settings-input h-7 w-full min-w-0 px-2 font-mono text-xs tabular-nums"
               />
               <input
                 type="text"
@@ -615,13 +628,13 @@ export function InsarProfileTransectPanel({
                 value={endLonText}
                 onChange={(e) => setEndLonText(e.target.value)}
                 onBlur={() => commitEnd(endLatText, endLonText)}
-                className="eo-settings-input h-7 px-2 font-mono text-xs tabular-nums"
+                className="eo-settings-input h-7 w-full min-w-0 px-2 font-mono text-xs tabular-nums"
               />
             </div>
           </div>
 
           {/* Samples + Swath */}
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-2 min-w-0">
             <label className="space-y-1">
               <span className="flex items-center justify-between text-xs font-medium text-sp-text-secondary">
                 <span>{t("panels.hyp3.tsProfileSamplesLabel")}</span>
@@ -779,13 +792,13 @@ export function InsarProfileTransectPanel({
       )}
 
       {profile && (
-        <div className="space-y-2.5">
+        <div className={compact ? "space-y-1.5" : "space-y-2.5"}>
           {/* Summary Bar */}
           <div
             data-testid="insar-profile-summary-bar"
-            className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs"
+            className={cn("grid grid-cols-2 sm:grid-cols-4 text-xs", compact ? "gap-1.5" : "gap-2")}
           >
-            <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
+            <div className={cn("rounded-sp-sm border border-sp-line bg-sp-surface px-2.5", compact ? "py-1" : "py-1.5")}>
               <div className="text-sp-text-muted">{t("panels.hyp3.tsProfileDistanceLabel")}</div>
               <div
                 data-testid="insar-profile-total-distance"
@@ -794,7 +807,7 @@ export function InsarProfileTransectPanel({
                 {profile.total_distance_km.toFixed(2)} km
               </div>
             </div>
-            <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
+            <div className={cn("rounded-sp-sm border border-sp-line bg-sp-surface px-2.5", compact ? "py-1" : "py-1.5")}>
               <div className="text-sp-text-muted">{t("panels.hyp3.tsProfileNyquistLabel")}</div>
               <div
                 data-testid="insar-profile-nyquist"
@@ -805,7 +818,7 @@ export function InsarProfileTransectPanel({
                   : "--"}
               </div>
             </div>
-            <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
+            <div className={cn("rounded-sp-sm border border-sp-line bg-sp-surface px-2.5", compact ? "py-1" : "py-1.5")}>
               <div className="text-sp-text-muted">{t("panels.hyp3.tsProfileMaxGradLabel")}</div>
               <div
                 data-testid="insar-profile-max-grad"
@@ -818,7 +831,8 @@ export function InsarProfileTransectPanel({
             </div>
             <div
               className={cn(
-                "rounded-sp-sm border px-2.5 py-1.5",
+                "rounded-sp-sm border px-2.5",
+                compact ? "py-1" : "py-1.5",
                 profile.aliasing_warning_count > 0
                   ? "border-sp-warning-text/40 bg-sp-warning-bg text-sp-warning-text"
                   : "border-sp-line bg-sp-surface text-sp-text",
@@ -958,8 +972,8 @@ export function InsarProfileTransectPanel({
               <div ref={chartContainerRef} className="w-full min-w-0">
                 <svg
                   data-testid="insar-profile-svg"
-                  viewBox={`0 0 ${chartWidth} ${CHART_H}`}
-                  className="block w-full h-[228px] select-none"
+                  viewBox={`0 0 ${chartWidth} ${chartH}`}
+                  className={cn("block w-full", compact ? "h-[142px]" : "h-[228px]", "select-none")}
                   role="img"
                   aria-label={t("panels.hyp3.tsProfileChartAria")}
                   onMouseLeave={() => setHoverIdx(null)}
@@ -1008,7 +1022,7 @@ export function InsarProfileTransectPanel({
                     <text
                       key={`px-${idx}`}
                       x={tick.x}
-                      y={CHART_H - 13}
+                      y={chartH - 13}
                       textAnchor={
                         idx === 0
                           ? "start"
@@ -1077,7 +1091,7 @@ export function InsarProfileTransectPanel({
 
                   <text
                     x={chartWidth / 2}
-                    y={CHART_H - 2}
+                    y={chartH - 2}
                     textAnchor="middle"
                     fontSize={9}
                     fill="var(--sp-text-muted)"

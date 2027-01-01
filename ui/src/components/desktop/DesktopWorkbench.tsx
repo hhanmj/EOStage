@@ -38,13 +38,19 @@ import {
   type WaybackPeriodSelection,
   type WaybackSyncedResultsPayload,
   type WaybackVersion,
+  aggregateWaybackGroupPeriods,
   buildWaybackSceneRows,
+  canStartWaybackRowDownload,
+  filterWaybackScenesForPeriods,
   formatWaybackSubfolderName,
   isValidWaybackVersionId,
   joinOutputSubdir,
+  resolveEffectiveXyzZooms,
   scaleWaybackEstimateForPeriods,
+  syncWaybackRowsWithZoomEstimate,
   waybackTileUrlTemplate,
 } from "@/lib/waybackClient";
+import { createRouteRevisionController } from "@/lib/routeRevisionGuard";
 
 import { DesktopActivityRail, SHELL_FONT_SIZES, MIN_SHELL_FONT_SIZE, MAX_SHELL_FONT_SIZE, DEFAULT_SHELL_FONT_SIZE } from "./DesktopActivityRail";
 import { notifyMapResizeSettledNextFrame } from "@/lib/deferredMapResize";
@@ -771,8 +777,13 @@ import { Loader2, KeyRound,
   Download as DownloadIcon,
   Settings as SettingsIcon,
   Blocks,
+  Box,
   Layers,
 } from "lucide-react";
+import { InsarCfGridMountPanel } from "./InsarCfGridMountPanel";
+import { InsarTimeSeriesDrawer } from "./InsarTimeSeriesDrawer";
+import { useCfGridInspection } from "@/lib/useCfGridInspection";
+import { listInsarProjects } from "@/shell/api/insarProject";
 import { InsarFringesIcon } from "@/components/icons/InsarIcons";
 import {
   buildUnifiedSearchRequest,
@@ -2110,6 +2121,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   // 光学数据源 draft 状态按 source_id 隔离维护（切换恢复，重置清空）
   const [opticalDrafts, setOpticalDrafts] = useState<Record<string, SearchFilterDraft>>({});
+  const opticalDraftsRef = useRef(opticalDrafts);
+  opticalDraftsRef.current = opticalDrafts;
   const handleOpticalDraftChange = useCallback((draft: SearchFilterDraft) => {
     setOpticalDrafts((prev) => ({
       ...prev,
@@ -2163,6 +2176,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [insarMapApplyingRef, setInsarMapApplyingRef] = useState<boolean>(false);
   const [insarMapFocusRequest, setInsarMapFocusRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const [insarMapStageNonce, setInsarMapStageNonce] = useState(0);
+  const [cfGridPanelOpen, setCfGridPanelOpen] = useState(false);
   const insarMapGenTrackerRef = useRef(createInsarMapGenerationTracker());
   const insarMapDisplayGenRef = useRef(0);
   const insarMapOverlayActiveIdRef = useRef<string | null>(null);
@@ -2352,7 +2366,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const loadMoreInFlightRef = useRef(false);
   const sourceSwitchGenerationRef = useRef(0);
   const modeSwitchGenerationRef = useRef(0);
-  const opticalDraftRequestSeqRef = useRef(0);
   const scientificModeRef = useRef(scientificMode);
   scientificModeRef.current = scientificMode;
   const activeSearchOwnerRef = useRef(0);
@@ -2501,7 +2514,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [checkedScenes]);
   const [storageRequiredPrompt, setStorageRequiredPrompt] = useState<boolean>(false);
   const [storagePickingBusy, setStoragePickingBusy] = useState<boolean>(false);
-  const allMatchPreviewSeqRef = useRef<number>(0);
+  const routeGuardRef = useRef(createRouteRevisionController<ShellRoute>(route));
+  useEffect(() => {
+    if (routeGuardRef.current.onRouteChange(route)) {
+      setDownloadConfirmationDraft(null);
+      setLandsatDownloadRequest(null);
+      setOpticalAoiClipSession(null);
+    }
+  }, [route]);
   type TriggerSearchExecOpts = {
     forceDownload?: boolean;
     targetItemId?: string;
@@ -5316,6 +5336,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         managedByInsarMapBinding: true,
       });
       setInsarMapInspectMode(caps.supportsPixelQuery ? "query" : "off");
+      if (caps.supportsPixelQuery) {
+        cfGridInspection.setPickingTransectEndpoint(null);
+        cfGridInspection.setInspectActive(false);
+      }
       setInsarMapPixelData(null);
       setInsarMapDinsarPixelData(null);
       setInsarMapInspectError(null);
@@ -5419,7 +5443,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               managedByInsarMapBinding: true,
             });
           }
-          setInsarMapInspectMode("query");
+          if (!cfGridTakesMapClicksRef.current) {
+            setInsarMapInspectMode("query");
+          }
           await queryInsarMapPixel(mergedRefOverlay, lat, lon);
           return;
         }
@@ -5555,7 +5581,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         );
         if (px && px.status === "ok") {
           setInsarMapCompareRefLalo(candRef);
-          setInsarMapInspectMode("query");
+          if (!cfGridTakesMapClicksRef.current) {
+            setInsarMapInspectMode("query");
+          }
         }
         return;
       }
@@ -5951,7 +5979,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           unifiedMapLayerStore.setLayerOpacity("manual", insarMapOverlay.id, opacity);
         }
       },
-      onChangeInspectMode: setInsarMapInspectMode,
+      onChangeInspectMode: (mode) => {
+        if (mode !== "off") {
+          cfGridInspection.setPickingTransectEndpoint(null);
+          cfGridInspection.setInspectActive(false);
+        }
+        setInsarMapInspectMode(mode);
+      },
       onLocateLayer: () => {
         setInsarMapFocusRequest((prev) => ({
           bbox: insarMapOverlay.boundsWgs84,
@@ -6765,6 +6799,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const capturedSourceGen = sourceSwitchGenerationRef.current;
     const capturedModeGen = modeSwitchGenerationRef.current;
     const capturedResultVer = geodataResultVersionRef.current;
+    const capturedRouteRev = routeGuardRef.current.getRouteRevision();
+    const isRouteCurrentForModal = () =>
+      isMountedRef.current && routeGuardRef.current.isRouteCurrent(capturedRouteRev);
     const hasFrozenDownload = Boolean(
       isExplicitDownload && (frozenSnap || frozenXyz || frozenDem || frozenOrbit),
     );
@@ -7163,6 +7200,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               finishCurrentSearchBusy();
               return false;
             }
+            if (!isRouteCurrentForModal()) {
+              finishCurrentSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-orbit",
               sourceBatchRevision: 0,
@@ -7429,9 +7470,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               : undefined;
           if (!precheck || zoomList.length === 0 || zoomList.some((z) => z < 1 || z > sourceMaxZoom)) {
             setSearchError(
-              xyzLocaleText.zoomRangeExceededErr
-                .replace("{source}", toolOpts.xyzTileSource)
-                .replace("{maxZoom}", String(sourceMaxZoom)),
+              zoomList.length === 0
+                ? xyzLocaleText.emptyZoomSelectionErr
+                : xyzLocaleText.zoomRangeExceededErr
+                    .replace("{source}", toolOpts.xyzTileSource)
+                    .replace("{maxZoom}", String(sourceMaxZoom)),
             );
             finishCurrentSearchBusy();
             return false;
@@ -7475,9 +7518,37 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               ? Array.from(new Set(multiSnaps.flatMap((s) => s.zoomList))).sort((a, b) => a - b)
               : zoomList;
             const zoomLabel = combinedZooms.map((z) => `Z${z}`).join(",");
-            const scaledBatch = isWayback
-              ? scaleWaybackEstimateForPeriods(precheck, waybackPeriods.length)
+            const allWaybackPeriods = multiSnaps
+              ? aggregateWaybackGroupPeriods(multiSnaps)
+              : waybackPeriods;
+            const scaledBatch = isWayback && !multiSnaps
+              ? scaleWaybackEstimateForPeriods(precheck, allWaybackPeriods.length)
               : null;
+            const aggregateEstimatedBytes = multiSnaps
+              ? multiSnaps.reduce((sum, snap) => {
+                  const snapEst = estimateXyzTilesForBbox(snap.aoi, snap.zoomList, {
+                    source: snap.toolOptions.xyzTileSource,
+                    exportFormat: snap.toolOptions.xyzTileExportFormat,
+                    stitchMosaic: snap.toolOptions.xyzTileStitchMosaic,
+                    compression: snap.toolOptions.xyzTileCompression,
+                    includeOverviews: snap.toolOptions.xyzTileBuildPyramids,
+                    maxZoomOverride: snap.isWayback ? snap.toolOptions.xyzWaybackProbedMaxZoom : undefined,
+                    aoiGeometry: snap.aoiGeometry,
+                    clipToAoi: snap.toolOptions.xyzTileClipToAoi,
+                    coordSys: snap.toolOptions.xyzTileCoordSys,
+                    overlaySource: snap.toolOptions.xyzTileOverlaySource,
+                    customUrl: snap.customUrl,
+                    gridSplitMaxPx: snap.toolOptions.xyzTileGridSplitMaxPx ?? null,
+                  });
+                  if (!snapEst) return sum;
+                  const mult = snap.isWayback
+                    ? Math.max(1, new Set(snap.waybackPeriods.map((p) => p.releaseNum)).size)
+                    : 1;
+                  return sum + snapEst.totalEstimatedOutputBytes * mult;
+                }, 0)
+              : scaledBatch
+                ? scaledBatch.totalEstimatedOutputBytes
+                : precheck.totalEstimatedOutputBytes;
             const confirmProductIds = multiSnaps
               ? multiSnaps.flatMap((snap, idx) =>
                   snap.isWayback && snap.waybackPeriods.length > 0
@@ -7485,10 +7556,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     : snap.zoomList.map((z) => `xyz-tile-z${z}-${idx}`),
                 )
               : isWayback
-                ? waybackPeriods.flatMap((p) => zoomList.map((z) => `wayback-${p.releaseNum}-z${z}`))
+                ? allWaybackPeriods.flatMap((p) => zoomList.map((z) => `wayback-${p.releaseNum}-z${z}`))
                 : zoomList.map((z) => `xyz-tile-z${z}`);
             const confirmLabel = isWayback
-              ? `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${waybackPeriods.length} 期 · ${zoomLabel})`
+              ? `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${allWaybackPeriods.length} 期 · ${zoomLabel})`
               : `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${zoomLabel})`;
             const singleSnapshot: FrozenXyzSnapshot = {
               resourceId: "auxiliary.xyz-tiles.v1",
@@ -7515,7 +7586,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               frozenAoiGeometry: xyzGeometry ? structuredClone(xyzGeometry) : null,
               frozenSelectedScenes: execOpts?.frozenSelectedScenes
                 ? [...execOpts.frozenSelectedScenes]
-                : [...scenesRef.current],
+                : isWayback
+                  ? filterWaybackScenesForPeriods(scenesRef.current, allWaybackPeriods)
+                  : [],
               acquisition: {
                 kind: "generic_sar",
                 frozenParameters: {
@@ -7534,9 +7607,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   output_crs: requestedOutputCrs,
                   overlay_source: requestedOverlaySource,
                   custom_header_names: customHeaderNames.length > 0 ? customHeaderNames : undefined,
-                  estimated_total_bytes: scaledBatch
-                    ? scaledBatch.totalEstimatedOutputBytes
-                    : precheck.totalEstimatedOutputBytes,
+                  estimated_total_bytes: aggregateEstimatedBytes,
                 },
               },
               destinationPrefill: prefillOut,
@@ -9284,6 +9355,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               finishSearchBusy();
               return false;
             }
+            if (!isRouteCurrentForModal()) {
+              finishSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-dem-gee",
               sourceBatchRevision: 0,
@@ -9448,6 +9523,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 : undefined,
               onFallbackAction: !isAntimeridianDem
                 ? () => {
+                    if (!isRouteCurrentForModal()) return;
                     setAutoConvertEllipsoid(false);
                     setExportSarscape(false);
                     void handleTriggerSearch({
@@ -9458,6 +9534,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   }
                 : undefined,
               onInstalledContinue: async () => {
+                  if (!isRouteCurrentForModal()) return;
                   await handleTriggerSearch(execOpts);
                 },
             },
@@ -9616,6 +9693,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               finishSearchBusy();
               return false;
             }
+            if (!isRouteCurrentForModal()) {
+              finishSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: `geodata-direct-dem-${effectiveDemSource}`,
               sourceBatchRevision: 0,
@@ -9721,6 +9802,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     : undefined,
                   onFallbackAction: !isAntimeridianDem
                     ? () => {
+                        if (!isRouteCurrentForModal()) return;
                         setAutoConvertEllipsoid(false);
                         setExportSarscape(false);
                         void handleTriggerSearch({
@@ -9731,6 +9813,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       }
                     : undefined,
                   onInstalledContinue: async () => {
+                  if (!isRouteCurrentForModal()) return;
                   await handleTriggerSearch(execOpts);
                 },
                 });
@@ -9747,6 +9830,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               missingComponents: missing,
               reason: isAntimeridianDem ? "dem_antimeridian" : "dem_download_convert",
               onInstalledContinue: async () => {
+                  if (!isRouteCurrentForModal()) return;
                   await handleTriggerSearch(execOpts);
                 },
             });
@@ -9821,6 +9905,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
               finishCurrentSearchBusy();
+              return false;
+            }
+            if (!isRouteCurrentForModal()) {
+              finishSearchBusy();
               return false;
             }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
@@ -11494,6 +11582,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const openOpticalAoiClipModal = useCallback(
     (targetScenes: readonly SceneRow[]) => {
       const startGeneration = sourceSwitchGenerationRef.current;
+      const startRouteRev = routeGuardRef.current.getRouteRevision();
       const currentView = batchFor(activeResourceIdRef.current);
       if (!currentView?.batch_id || displayedBatchRef.current !== currentView.batch_id) {
         return;
@@ -11528,13 +11617,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         aoiLabel: aoiLabel || null,
       };
       void ensureRuntimeComponentsReady(["native-gis-runtime"], "optical_aoi_clip", {
-        onInstalledContinue: () => openOpticalAoiClipModal(targetScenes),
+        onInstalledContinue: () => {
+          if (!routeGuardRef.current.isRouteCurrent(startRouteRev)) return;
+          openOpticalAoiClipModal(targetScenes);
+        },
       }).then(async (ready) => {
         if (!ready) return;
         const freshLastDir = await hydrateLastDownloadDirFromDesktop();
         const latestView = batchFor(activeResourceIdRef.current);
         if (
-          sourceSwitchGenerationRef.current !== startGeneration
+          !routeGuardRef.current.isRouteCurrent(startRouteRev)
+          || sourceSwitchGenerationRef.current !== startGeneration
           || !latestView?.batch_id
           || latestView.batch_id !== nextSession.batchId
           || displayedBatchRef.current !== nextSession.batchId
@@ -11871,33 +11964,33 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       waybackVersionsCacheRef.current = payload.versions;
       let estPerPeriodBytes: number | null = null;
-      if (workingAoi) {
-        const staticMax = getXyzSourceMaxZoom("esri_wayback");
-        const maxZ =
-          typeof toolOpts.xyzWaybackProbedMaxZoom === "number" &&
-          Number.isFinite(toolOpts.xyzWaybackProbedMaxZoom)
-            ? Math.min(staticMax, Math.max(1, Math.round(toolOpts.xyzWaybackProbedMaxZoom)))
-            : staticMax;
-        const rawZooms = Array.isArray(toolOpts.xyzTileZooms)
-          ? toolOpts.xyzTileZooms
-          : [toolOpts.xyzTileZoom];
-        const zoomList = normalizeXyzZooms(rawZooms, Math.min(15, maxZ), maxZ);
-        if (zoomList.length > 0) {
-          const est = estimateXyzTilesForBbox(workingAoi, zoomList, {
-            source: "esri_wayback",
-            exportFormat: toolOpts.xyzTileExportFormat,
-            stitchMosaic: toolOpts.xyzTileStitchMosaic,
-            compression: toolOpts.xyzTileCompression,
-            includeOverviews: toolOpts.xyzTileBuildPyramids,
-            maxZoomOverride: toolOpts.xyzWaybackProbedMaxZoom,
-            aoiGeometry: workingGeometry,
-            clipToAoi: toolOpts.xyzTileClipToAoi,
-            coordSys: toolOpts.xyzTileCoordSys,
-            overlaySource: toolOpts.xyzTileOverlaySource,
-          });
-          if (est && est.totalEstimatedOutputBytes > 0) {
-            estPerPeriodBytes = est.totalEstimatedOutputBytes;
-          }
+      const staticMax = getXyzSourceMaxZoom("esri_wayback");
+      const maxZ =
+        typeof toolOpts.xyzWaybackProbedMaxZoom === "number" &&
+        Number.isFinite(toolOpts.xyzWaybackProbedMaxZoom)
+          ? Math.min(staticMax, Math.max(1, Math.round(toolOpts.xyzWaybackProbedMaxZoom)))
+          : staticMax;
+      const wbZoomList = resolveEffectiveXyzZooms({
+        draft: opticalDraftsRef.current["auxiliary.xyz-tiles.v1"] as Record<string, unknown> | undefined,
+        toolZooms: toolOpts.xyzTileZooms,
+        toolZoom: toolOpts.xyzTileZoom,
+        maxZoom: maxZ,
+      });
+      if (workingAoi && wbZoomList.length > 0) {
+        const est = estimateXyzTilesForBbox(workingAoi, wbZoomList, {
+          source: "esri_wayback",
+          exportFormat: toolOpts.xyzTileExportFormat,
+          stitchMosaic: toolOpts.xyzTileStitchMosaic,
+          compression: toolOpts.xyzTileCompression,
+          includeOverviews: toolOpts.xyzTileBuildPyramids,
+          maxZoomOverride: toolOpts.xyzWaybackProbedMaxZoom,
+          aoiGeometry: workingGeometry,
+          clipToAoi: toolOpts.xyzTileClipToAoi,
+          coordSys: toolOpts.xyzTileCoordSys,
+          overlaySource: toolOpts.xyzTileOverlaySource,
+        });
+        if (est && est.totalEstimatedOutputBytes > 0) {
+          estPerPeriodBytes = est.totalEstimatedOutputBytes;
         }
       }
       const wbSingleArchive =
@@ -11905,11 +11998,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         toolOpts.xyzTileExportFormat === "pmtiles";
       const wbModeFlag = wbSingleArchive || !toolOpts.xyzTileStitchMosaic ? "nomosaic" : "mosaic";
       const wbPyrFlag = toolOpts.xyzTileBuildPyramids ? "pyramids" : "nopyramids";
-      const wbZoomList = normalizeXyzZooms(
-        Array.isArray(toolOpts.xyzTileZooms) ? toolOpts.xyzTileZooms : [toolOpts.xyzTileZoom],
-        Math.min(15, getXyzSourceMaxZoom("esri_wayback")),
-        getXyzSourceMaxZoom("esri_wayback"),
-      );
       const rows = buildWaybackSceneRows({
         versions: payload.versions,
         scanResult: payload.scanResult,
@@ -11924,7 +12012,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           aoi: { ...workingAoi },
           aoiGeometry: workingGeometry ? structuredClone(workingGeometry) : null,
           endDate: "",
-          zoomList: wbZoomList.length > 0 ? [...wbZoomList] : [toolOpts.xyzTileZoom],
+          zoomList: [...wbZoomList],
           isWayback: true,
           waybackPeriods: p ? [{ ...p }] : [],
           isCustom: false,
@@ -11972,6 +12060,64 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     },
     [workingAoi, workingGeometry],
   );
+
+  useEffect(() => {
+    if (activeResourceId !== "auxiliary.xyz-tiles.v1") return;
+    const toolOpts = getWorkbenchToolOptions();
+    if (toolOpts.xyzTileSource !== "esri_wayback") return;
+    if (!scenesRef.current.some((s) => s.scene_id.startsWith("wayback::"))) return;
+    const staticMax = getXyzSourceMaxZoom("esri_wayback");
+    const maxZ =
+      typeof toolOpts.xyzWaybackProbedMaxZoom === "number" &&
+      Number.isFinite(toolOpts.xyzWaybackProbedMaxZoom)
+        ? Math.min(staticMax, Math.max(1, Math.round(toolOpts.xyzWaybackProbedMaxZoom)))
+        : staticMax;
+    const zoomList = resolveEffectiveXyzZooms({
+      draft: opticalDrafts["auxiliary.xyz-tiles.v1"] as Record<string, unknown> | undefined,
+      toolZooms: toolOpts.xyzTileZooms,
+      toolZoom: toolOpts.xyzTileZoom,
+      maxZoom: maxZ,
+    });
+    let estPerPeriodBytes: number | null = null;
+    if (workingAoi && zoomList.length > 0) {
+      const est = estimateXyzTilesForBbox(workingAoi, zoomList, {
+        source: "esri_wayback",
+        exportFormat: toolOpts.xyzTileExportFormat,
+        stitchMosaic: toolOpts.xyzTileStitchMosaic,
+        compression: toolOpts.xyzTileCompression,
+        includeOverviews: toolOpts.xyzTileBuildPyramids,
+        maxZoomOverride: toolOpts.xyzWaybackProbedMaxZoom,
+        aoiGeometry: workingGeometry,
+        clipToAoi: toolOpts.xyzTileClipToAoi,
+        coordSys: toolOpts.xyzTileCoordSys,
+        overlaySource: toolOpts.xyzTileOverlaySource,
+      });
+      if (est && est.totalEstimatedOutputBytes > 0) {
+        estPerPeriodBytes = est.totalEstimatedOutputBytes;
+      }
+    }
+    const wbSingleArchive =
+      toolOpts.xyzTileExportFormat === "mbtiles" ||
+      toolOpts.xyzTileExportFormat === "pmtiles";
+    const wbModeFlag = wbSingleArchive || !toolOpts.xyzTileStitchMosaic ? "nomosaic" : "mosaic";
+    const wbPyrFlag = toolOpts.xyzTileBuildPyramids ? "pyramids" : "nopyramids";
+    const extra = {
+      modeFlag: wbModeFlag,
+      pyrFlag: wbPyrFlag,
+      toolOptions: { ...toolOpts } as unknown as Record<string, unknown>,
+      aoiGeometry: workingGeometry ?? null,
+    };
+    setScenes((prev) => {
+      const next = syncWaybackRowsWithZoomEstimate(prev, estPerPeriodBytes, zoomList, extra);
+      if (next === prev) return prev;
+      for (const row of next) {
+        if (checkedScenesRef.current.has(row.scene_id)) {
+          checkedScenesRef.current.set(row.scene_id, row);
+        }
+      }
+      return next as SceneRow[];
+    });
+  }, [activeResourceId, workingAoi, workingGeometry, opticalDrafts, toolOptionsNonce]);
 
   const handleSelectManualScene = useCallback((sceneId: string | null) => {
     setSelectedSceneId(sceneId);
@@ -12099,6 +12245,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const capturedSourceGen = sourceSwitchGenerationRef.current;
     const capturedModeGen = modeSwitchGenerationRef.current;
     const capturedResultVer = geodataResultVersionRef.current;
+    const capturedRouteRev = routeGuardRef.current.getRouteRevision();
+    const isRouteCurrentForModal = () =>
+      isMountedRef.current && routeGuardRef.current.isRouteCurrent(capturedRouteRev);
     const canUpdateGeeRowView = () =>
       isMountedRef.current &&
       searchRunTokenRef.current === reqSearchToken &&
@@ -12408,6 +12557,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           const frozenPeriod = extractWaybackPeriodFromScene(rowScene);
           const rowProvenance = (rowScene?.native_metadata as Record<string, any> | undefined)
             ?.xyz_row_provenance as FrozenXyzSnapshot | undefined;
+          if (!canStartWaybackRowDownload(rowProvenance)) {
+            const msg = WORKBENCH_LOCALE_TEXT[locale].xyz.emptyZoomSelectionErr;
+            setSearchError(msg);
+            setTaskOutcomeNotice({ tone: "danger", text: msg });
+            return;
+          }
           setCreatingItemIds((prev) => withCreatePending(prev, itemId));
           try {
             await handleTriggerSearch({
@@ -12645,8 +12800,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (isBandSelectableOpticalResource(targetResourceId)) {
         const reqSourceGen = sourceSwitchGenerationRef.current;
         const reqModeGen = modeSwitchGenerationRef.current;
+        const reqRouteRev = routeGuardRef.current.getRouteRevision();
         const reqAgentSessionId = activeAgentSessionIdRef.current;
-        const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
+        const reqOpticalSeq = routeGuardRef.current.nextOpticalDraftSeq();
         const opticalDraft = await buildOpticalDownloadDraft({
           resourceId: targetResourceId,
           batchId: currentView.batch_id,
@@ -12676,7 +12832,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             activeAgentSessionIdRef.current !== reqAgentSessionId);
         if (
           !isMountedRef.current ||
-          opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
+          !routeGuardRef.current.isOpticalDraftCurrent(reqRouteRev, reqOpticalSeq) ||
           staleNonAgent ||
           staleAgent
         ) {
@@ -12872,7 +13028,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           return;
         }
         if (isBandSelectableOpticalResource(grp.resourceId)) {
-          const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
+          const reqRouteRev = routeGuardRef.current.getRouteRevision();
+          const reqOpticalSeq = routeGuardRef.current.nextOpticalDraftSeq();
           const opticalDraft = await buildOpticalDownloadDraft({
             resourceId: grp.resourceId,
             batchId: grp.batchId,
@@ -12889,7 +13046,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           });
           if (
             !isMountedRef.current ||
-            opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
+            !routeGuardRef.current.isOpticalDraftCurrent(reqRouteRev, reqOpticalSeq) ||
             effectivePageRouteRef.current !== "agent" ||
             activeAgentSessionIdRef.current !== agentSid
           ) {
@@ -13357,7 +13514,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const targetResourceId = activeResourceId;
         const reqSourceGen = sourceSwitchGenerationRef.current;
         const reqModeGen = modeSwitchGenerationRef.current;
-        const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
+        const reqRouteRev = routeGuardRef.current.getRouteRevision();
+        const reqOpticalSeq = routeGuardRef.current.nextOpticalDraftSeq();
         const opticalDraft = await buildOpticalDownloadDraft({
           resourceId: targetResourceId,
           batchId: currentView.batch_id,
@@ -13372,7 +13530,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         });
         if (
           !isMountedRef.current ||
-          opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
+          !routeGuardRef.current.isOpticalDraftCurrent(reqRouteRev, reqOpticalSeq) ||
           sourceSwitchGenerationRef.current !== reqSourceGen ||
           modeSwitchGenerationRef.current !== reqModeGen ||
           activeResourceIdRef.current !== targetResourceId
@@ -13418,7 +13576,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const revision = currentView.revision ?? 0;
       const generation = sourceSwitchGenerationRef.current;
       const excludedIds = Array.from(excludedSceneIds);
-      const previewReqSeq = ++allMatchPreviewSeqRef.current;
+      const reqRouteRev = routeGuardRef.current.getRouteRevision();
+      const previewReqSeq = routeGuardRef.current.nextAllMatchPreviewSeq();
       const batchSettings = confirmedDownloadSettings?.batchId === batchId
         ? confirmedDownloadSettings
         : null;
@@ -13515,7 +13674,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const latest = batchFor(activeResourceIdRef.current);
         return (
           isMountedRef.current &&
-          allMatchPreviewSeqRef.current === previewReqSeq &&
+          routeGuardRef.current.isAllMatchPreviewCurrent(reqRouteRev, previewReqSeq) &&
           generation === sourceSwitchGenerationRef.current &&
           displayedBatchRef.current === batchId &&
           latest?.batch_id === batchId &&
@@ -13663,7 +13822,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const targetResourceId = activeResourceId;
       const reqSourceGen = sourceSwitchGenerationRef.current;
       const reqModeGen = modeSwitchGenerationRef.current;
-      const reqOpticalSeq = ++opticalDraftRequestSeqRef.current;
+      const reqRouteRev = routeGuardRef.current.getRouteRevision();
+      const reqOpticalSeq = routeGuardRef.current.nextOpticalDraftSeq();
       const opticalDraft = await buildOpticalDownloadDraft({
         resourceId: targetResourceId,
         batchId: currentView.batch_id,
@@ -13678,7 +13838,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       });
       if (
         !isMountedRef.current ||
-        opticalDraftRequestSeqRef.current !== reqOpticalSeq ||
+        !routeGuardRef.current.isOpticalDraftCurrent(reqRouteRev, reqOpticalSeq) ||
         sourceSwitchGenerationRef.current !== reqSourceGen ||
         modeSwitchGenerationRef.current !== reqModeGen ||
         activeResourceIdRef.current !== targetResourceId
@@ -17338,6 +17498,151 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return null;
   }, [activeAgentSessionId, activeWorkspaceV2Id, agentOpenSessionId, paletteSessions, paletteWorkspaces]);
 
+  const [insarReportedRoots, setInsarReportedRoots] = useState<readonly string[]>([]);
+  const [preloadedProjectRoots, setPreloadedProjectRoots] = useState<readonly string[]>([]);
+  const [activeInsarWorkspaceDir, setActiveInsarWorkspaceDir] = useState<string | null>(null);
+
+  // Cold map-route preload of persisted InSAR project roots so project-only
+  // pending_reattach CF-grid layers restore before visiting the InSAR page.
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const list = await listInsarProjects();
+        if (!active || !Array.isArray(list)) return;
+        const roots = list
+          .map((item) => item?.root_dir?.trim())
+          .filter((dir): dir is string => Boolean(dir));
+        setPreloadedProjectRoots((prev) => {
+          if (prev.length === roots.length && prev.every((v, i) => v === roots[i])) {
+            return prev;
+          }
+          return roots;
+        });
+      } catch {
+        // Non-fatal in non-Tauri or unit-test environments without project registry.
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+  const handleInsarWorkspaceRootsChange = useCallback(
+    (roots: readonly string[], activeWsDir: string | null) => {
+      setInsarReportedRoots((prev) => {
+        if (prev.length === roots.length && prev.every((v, i) => v === roots[i])) {
+          return prev;
+        }
+        return roots;
+      });
+      setActiveInsarWorkspaceDir((prev) => (prev === activeWsDir ? prev : activeWsDir));
+    },
+    [],
+  );
+
+  const cfGridAuthorizedWorkspaceDirs = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const push = (raw: string | null | undefined) => {
+      const trimmed = raw?.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      out.push(trimmed);
+    };
+    push(activeWorkspace?.folder);
+    push(insarMapOverlay?.workspaceDir);
+    push(activeInsarWorkspaceDir);
+    for (const r of insarReportedRoots) {
+      push(r);
+    }
+    for (const r of preloadedProjectRoots) {
+      push(r);
+    }
+    for (const ws of paletteWorkspaces) {
+      push(ws.folder);
+    }
+    return out;
+  }, [
+    activeInsarWorkspaceDir,
+    activeWorkspace?.folder,
+    insarMapOverlay?.workspaceDir,
+    insarReportedRoots,
+    paletteWorkspaces,
+    preloadedProjectRoots,
+  ]);
+
+  const cfGridMapWorkspaceDir = useMemo(() => {
+    const ws = activeWorkspace?.folder?.trim();
+    if (ws) return ws;
+    const legacy = insarMapOverlay?.workspaceDir?.trim();
+    if (legacy) return legacy;
+    for (const w of paletteWorkspaces) {
+      const f = w.folder?.trim();
+      if (f) return f;
+    }
+    for (const r of preloadedProjectRoots) {
+      const f = r.trim();
+      if (f) return f;
+    }
+    return null;
+  }, [activeWorkspace?.folder, insarMapOverlay?.workspaceDir, paletteWorkspaces, preloadedProjectRoots]);
+
+  const cfGridWorkspaceDir = cfGridMapWorkspaceDir;
+
+  const cfGridInspection = useCfGridInspection({
+    mapWorkspaceId: "manual",
+    currentMapWorkspaceDir: cfGridMapWorkspaceDir,
+    currentInsarWorkspaceDir: activeInsarWorkspaceDir,
+    authorizedWorkspaceDirs: cfGridAuthorizedWorkspaceDirs,
+  });
+
+  const cfGridTakesMapClicksRef = useRef(false);
+  cfGridTakesMapClicksRef.current =
+    cfGridInspection.inspectActive || cfGridInspection.pickingTransectEndpoint !== null;
+
+  const cfDrawerVisible = Boolean(
+    cfGridInspection.drawerOpen &&
+      cfGridInspection.activeTarget &&
+      cfGridInspection.activeSource,
+  );
+
+  // Centrally enforce mutual exclusion: whenever CF inspection or transect picking
+  // becomes active from either Map Workbench or Module 05, release legacy inspection.
+  useEffect(() => {
+    if (cfGridInspection.inspectActive || cfGridInspection.pickingTransectEndpoint !== null) {
+      setInsarMapInspectMode("off");
+    }
+  }, [cfGridInspection.inspectActive, cfGridInspection.pickingTransectEndpoint]);
+
+  const handleSelectCfGridInspectSource = useCallback(
+    (sel: Parameters<NonNullable<React.ComponentProps<typeof InsarCfGridMountPanel>["onSelectInspectSource"]>>[0]) => {
+      if (sel && sel.source.kind === "cf_grid") {
+        setInsarMapInspectMode("off");
+        cfGridInspection.selectTarget({
+          workspaceDir: sel.workspaceDir,
+          cfGridRelPath: sel.source.cfGridRelPath,
+          layerId: sel.layerId,
+          ownerContext: "map",
+          displayName: sel.entry?.display_name,
+          entry: sel.entry,
+          overlay: sel.overlay,
+        });
+      } else {
+        cfGridInspection.selectTarget(null);
+      }
+    },
+    [cfGridInspection.selectTarget],
+  );
+
+  const handleNavigateToMapFromInsar = useCallback(() => {
+    setDownloadDrawerOpen(false);
+    navigate("workbench");
+  }, [navigate]);
+
+  const handleCfGridFocusBounds = useCallback((bbox: Bbox) => {
+    setInsarMapFocusRequest((prev) => ({ bbox, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
+
   const catalogWorkspaceId = useMemo(() => {
     if (effectivePageRoute === "agent") {
       const sessId = agentOpenSessionId ?? activeAgentSessionId;
@@ -17904,7 +18209,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           {workbenchMountReady && (
             <div
               data-testid="map-workbench-page"
-              className={cn("flex flex-1 min-w-0 h-full overflow-hidden flex-col", (route === "settings" || effectivePageRoute !== "workbench") && "hidden")}
+              className={cn("relative flex flex-1 min-w-0 h-full overflow-hidden flex-col", (route === "settings" || effectivePageRoute !== "workbench") && "hidden")}
             >
               {/* Failover Banner */}
               {failoverBanner && (
@@ -18240,6 +18545,111 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onPreviewWaybackOverlay={setWaybackPreviewOverlay}
               insarMapStageNonce={insarMapStageNonce}
               insarMapBinding={insarMapBinding}
+              cfGridInspectActive={Boolean(
+                cfGridInspection.activeTarget &&
+                  (cfGridInspection.pickingTransectEndpoint !== null ||
+                    (cfGridInspection.inspectActive && cfGridInspection.activeLayerVisible)),
+              )}
+              cfGridPickingTransect={cfGridInspection.pickingTransectEndpoint !== null}
+              onCfGridMapClick={(lat, lon) => {
+                void cfGridInspection.handleMapClick(lat, lon);
+              }}
+              cfGridTransectGeoJson={cfGridInspection.transectGeoJson}
+              layerManagerExtraHeaderActions={
+                <button
+                  type="button"
+                  data-testid="map-cf-grid-toggle-btn"
+                  aria-pressed={cfGridPanelOpen}
+                  title={translate("panels.cfGrid.triggerTitle")}
+                  aria-label={translate("panels.cfGrid.triggerTitle")}
+                  onClick={() => setCfGridPanelOpen((prev) => !prev)}
+                  className={cn(
+                    "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-sp-sm border px-1.5 text-xs transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                    cfGridPanelOpen
+                      ? "border-sp-accent bg-sp-accent/15 text-sp-accent font-medium"
+                      : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                  )}
+                >
+                  <Box className="h-3 w-3 shrink-0" />
+                  <span>{translate("panels.cfGrid.triggerButton")}</span>
+                </button>
+              }
+              extraMapOverlays={
+                cfGridPanelOpen ? (
+                  <div
+                    data-testid="cf-grid-safe-bounds"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 z-[795]"
+                    style={{ top: "var(--eo-map-overlay-safe-top, 0px)" }}
+                  >
+                    <InsarCfGridMountPanel
+                      workspaceDir={cfGridWorkspaceDir}
+                      mapWorkspaceId="manual"
+                      ownerContext="map"
+                      floating={true}
+                      insets={{ top: 12, right: 12, bottom: 12, left: 12 }}
+                      onFocusBounds={handleCfGridFocusBounds}
+                      activeTarget={cfGridInspection.activeTarget}
+                      getSelectionIntentRev={cfGridInspection.getSelectionIntentRev}
+                      onSelectInspectSource={handleSelectCfGridInspectSource}
+                      onClearInspectSourceIfMatches={cfGridInspection.clearTargetIfMatches}
+                      onOpenDrawer={cfGridInspection.openDrawer}
+                      onClose={() => setCfGridPanelOpen(false)}
+                      className="pointer-events-auto"
+                    />
+                  </div>
+                ) : null
+              }
+              mapBottomDock={
+                cfDrawerVisible &&
+                cfGridInspection.activeTarget &&
+                cfGridInspection.activeSource ? (
+                  <div data-testid="cf-grid-drawer-dock" className="w-full">
+                    {cfGridInspection.pointLoading && (
+                      <div
+                        data-testid="cf-grid-point-loading"
+                        className="border-b border-sp-line bg-sp-surface px-3 py-1 text-xs text-sp-text-secondary"
+                      >
+                        {translate("panels.cfGrid.queryLoading")}
+                      </div>
+                    )}
+                    {cfGridInspection.pointError && (
+                      <div
+                        role="alert"
+                        data-testid="cf-grid-point-error"
+                        className="border-b border-sp-danger-strong/40 bg-sp-danger-bg px-3 py-1 text-xs text-sp-danger-text"
+                      >
+                        {translate("panels.cfGrid.queryErrorPrefix", {
+                          message: cfGridInspection.pointError,
+                        })}
+                      </div>
+                    )}
+                    <InsarTimeSeriesDrawer
+                      docked
+                      compact
+                      workspaceDir={cfGridInspection.activeTarget.workspaceDir}
+                      source={cfGridInspection.activeSource}
+                      pixelData={cfGridInspection.pixelData}
+                      referencePixel={cfGridInspection.referencePixel}
+                      onSetReferencePixel={cfGridInspection.handleSetReferencePixel}
+                      onResetReferencePixel={cfGridInspection.handleResetReferencePixel}
+                      fitModel={cfGridInspection.fitModel}
+                      onChangeFitModel={cfGridInspection.handleChangeFitModel}
+                      stepDate={cfGridInspection.stepDate}
+                      appliedStepDate={cfGridInspection.appliedStepDate}
+                      onChangeStepDate={cfGridInspection.handleChangeStepDate}
+                      pinnedPoints={cfGridInspection.pinnedPoints}
+                      onChangePinnedPoints={cfGridInspection.setPinnedPoints}
+                      transectStart={cfGridInspection.transectStart}
+                      transectEnd={cfGridInspection.transectEnd}
+                      onChangeTransectStart={cfGridInspection.setTransectStart}
+                      onChangeTransectEnd={cfGridInspection.setTransectEnd}
+                      pickingTransectEndpoint={cfGridInspection.pickingTransectEndpoint}
+                      onRequestPickTransectEndpoint={cfGridInspection.setPickingTransectEndpoint}
+                      onClose={cfGridInspection.closeInspection}
+                    />
+                  </div>
+                ) : null
+              }
               localPmTiles={activeLocalPmTiles}
               onLocalPmTilesChange={applyActiveLocalPmTiles}
               inlineLoginError={inlineLoginError}
@@ -18368,6 +18778,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }}
                 onPushToMap={handlePushInsarToMap}
                 onPreviewExportOnMap={handlePreviewInsarExportOnMap}
+                cfGridInspection={cfGridInspection}
+                onNavigateToMap={handleNavigateToMapFromInsar}
+                onInsarWorkspaceRootsChange={handleInsarWorkspaceRootsChange}
+                preloadedWorkspaceRoots={preloadedProjectRoots}
                 onSubmitted={() => void taskOverviewSource.refreshNow()}
                 onDownloadCompleted={() => void taskOverviewSource.refreshNow()}
               />
@@ -18762,7 +19176,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }}
           onAllMatchPredicateChange={(predicate) => {
             if (!downloadConfirmationDraft || downloadConfirmationDraft.selectionScope !== "all_matching") return;
-            const previewSeq = ++allMatchPreviewSeqRef.current;
+            const reqRouteRev = routeGuardRef.current.getRouteRevision();
+            const previewSeq = routeGuardRef.current.nextAllMatchPreviewSeq();
             const targetBatchId = downloadConfirmationDraft.sourceBatchId;
             const targetRevision = downloadConfirmationDraft.sourceBatchRevision;
             const excludedIds = downloadConfirmationDraft.excludedProductIds
@@ -18780,7 +19195,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               excluded_item_ids: excludedIds,
             })
               .then((resolved) => {
-                if (previewSeq !== allMatchPreviewSeqRef.current) return;
+                if (!routeGuardRef.current.isAllMatchPreviewCurrent(reqRouteRev, previewSeq)) return;
                 setDownloadConfirmationDraft((prev) =>
                   prev && prev.sourceBatchId === targetBatchId && prev.selectionScope === "all_matching"
                     ? {
@@ -18794,7 +19209,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 );
               })
               .catch(() => {
-                if (previewSeq !== allMatchPreviewSeqRef.current) return;
+                if (!routeGuardRef.current.isAllMatchPreviewCurrent(reqRouteRev, previewSeq)) return;
                 setDownloadConfirmationDraft((prev) =>
                   prev && prev.sourceBatchId === targetBatchId && prev.selectionScope === "all_matching"
                     ? { ...prev, allMatchPreviewLoading: false }
@@ -18803,8 +19218,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               });
           }}
           onCancel={() => {
-            opticalDraftRequestSeqRef.current += 1;
-            allMatchPreviewSeqRef.current += 1;
+            routeGuardRef.current.invalidateAllPendingDrafts();
             setDownloadConfirmationDraft(null);
           }}
           onOpenAccountSettings={(accountId) => {
@@ -19938,7 +20352,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             if (!agentConfirmBatchMatch && confirmed.outputRoot.trim()) {
               deferredOptimisticDirToken = beginOptimisticLastDownloadDir(confirmed.outputRoot.trim());
             }
-            opticalDraftRequestSeqRef.current += 1;
+            routeGuardRef.current.invalidateOpticalDrafts();
             setConfirmedDownloadSettings(nextConfirmedSettings);
             setPendingDownloadPreparations((prev) => [
               {
@@ -20163,6 +20577,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               return picked && picked.ok && picked.path ? picked.path : null;
             }}
             onSubmit={async (request) => {
+              const submitRouteRev = routeGuardRef.current.getRouteRevision();
               const optimisticDirToken = request.output_root?.trim()
                 ? beginOptimisticLastDownloadDir(request.output_root.trim())
                 : null;
@@ -20181,6 +20596,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     missingComponents: missing,
                     reason: "optical_aoi_clip",
                     onInstalledContinue: () => {
+                      if (!routeGuardRef.current.isRouteCurrent(submitRouteRev)) return;
                       setOpticalAoiClipSession(session);
                     },
                   });
@@ -20200,6 +20616,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     missingComponents: missing,
                     reason: "optical_aoi_clip",
                     onInstalledContinue: () => {
+                      if (!routeGuardRef.current.isRouteCurrent(submitRouteRev)) return;
                       setOpticalAoiClipSession(session);
                     },
                   });

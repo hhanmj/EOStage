@@ -14429,6 +14429,93 @@ pub fn dispatch_macos_cdp_command(
                 )),
             }
         }
+        "insar_ts_query_point" => {
+            let arg_req: crate::insar_ts_commands::InsarTsQueryPointIpcRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(crate::insar_ts_commands::insar_ts_query_point(
+                window.clone(),
+                arg_req,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_ts_query_profile" => {
+            let arg_req: crate::insar_ts_commands::InsarTsQueryProfileIpcRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(crate::insar_ts_commands::insar_ts_query_profile(
+                window.clone(),
+                arg_req,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_ts_workspace_summary" => {
+            let arg_req: crate::insar_ts_commands::InsarTsWorkspaceSummaryIpcRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(
+                crate::insar_ts_commands::insar_ts_workspace_summary(window.clone(), arg_req),
+            ) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_ts_audit_invariants" => {
+            let arg_req: crate::insar_ts_commands::InsarTsAuditInvariantsIpcRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(
+                crate::insar_ts_commands::insar_ts_audit_invariants(window.clone(), arg_req),
+            ) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_ts_list_cf_grids" => {
+            let arg_req: crate::insar_ts_commands::InsarTsListCfGridsIpcRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(crate::insar_ts_commands::insar_ts_list_cf_grids(
+                window.clone(),
+                arg_req,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "insar_ts_render_cf_grid_overlay" => {
+            let arg_req: crate::insar_ts_commands::InsarTsRenderCfGridOverlayIpcRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(
+                crate::insar_ts_commands::insar_ts_render_cf_grid_overlay(window.clone(), arg_req),
+            ) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
         other => Err(
             serde_json::json!({"code": "UNKNOWN_CMD", "message": format!("unknown command: {other}")}),
         ),

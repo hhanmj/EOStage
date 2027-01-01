@@ -698,6 +698,183 @@ describe("NISAR GSLC gating, workbench execution wiring, and LocalWSL2 settings 
     assert.equal(probedSpecs[0].slurm_account, null);
   });
 
+  it("RemoteComputeSettingsSection localizes WSL2_* probe errors and blockers with collapsed diagnostic details", async () => {
+    const localWsl2Profile: RemoteSshProfileRecord = {
+      profile_id: DEFAULT_WSL2_PROFILE_ID,
+      display_name: "Local WSL2 (EOStage-ISCE3)",
+      target_kind: "local_wsl2",
+      wsl2_target: {
+        id: `local_wsl2:${DEFAULT_WSL2_DISTRO_NAME}`,
+        distro_name: DEFAULT_WSL2_DISTRO_NAME,
+        install_dir_win: "C:\\EOStage\\wsl2-isce3",
+        work_root_posix: "/var/eostage",
+        conda_env_dir: "/opt/eostage-env",
+        gpu_enabled: false,
+        network_policy: "deny",
+      },
+      host: "",
+      port: 22,
+      user: "",
+      auth: { mode: "ssh_agent" },
+      host_key_policy: "strict_yes",
+      known_hosts_file: null,
+      proxy_jump: null,
+      default_zone_r_root: "/mnt/c/eostage",
+      default_zone_w_root: "/var/eostage",
+      default_partition: DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
+      default_account: null,
+      connect_timeout_secs: 20,
+    };
+
+    let mode: "error" | "blocked" | "save_wsl2_err" = "error";
+    setRemoteComputeTestAdapterForTests({
+      listProfiles: async () => [
+        {
+          ...localWsl2Profile,
+          wsl2_target: {
+            ...localWsl2Profile.wsl2_target!,
+            distro_name: "EOStage-CustomDev",
+          },
+        },
+      ],
+      upsertProfile: async () => {
+        if (mode === "save_wsl2_err") {
+          throw { code: "WSL2_INVALID_INSTALL_DIR", context: "bad dir" };
+        }
+        return localWsl2Profile;
+      },
+      preflight: async (spec) => {
+        if (mode === "error") {
+          throw {
+            code: "WSL2_DISTRO_NOT_INSTALLED",
+            context: "EOStage-CustomDev missing",
+          };
+        }
+        return {
+          plan: {
+            plan_digest_sha256: "d2",
+            slurm_job_name: "j2",
+            slurm_submit_argv: ["wsl.exe"],
+            stage_chain_count: 1,
+            zone_w_run_dir: spec.zone_w_run_dir,
+            script_previews: {},
+          },
+          preflight: {
+            passed: false,
+            engine: spec.engine,
+            detected_binaries: {},
+            zone_w_free_gb: 50,
+            gpu_available: false,
+            blockers: ["WSL2_INTEROP_NOT_HARDENED: wsl.conf missing appendWindowsPath=false"],
+            warnings: [],
+          },
+        };
+      },
+    });
+
+    const view = render(<RemoteComputeSettingsSection />);
+    await waitFor(() => view.getByTestId("remote-preflight-test-btn"));
+
+    // 1) probeError with custom distro_name & WSL2_DISTRO_NOT_INSTALLED
+    fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
+    const probeErr = await waitFor(() => view.getByTestId("remote-probe-error"));
+    assert.ok(probeErr.textContent?.includes("EOStage-CustomDev"), `expected custom distro name, got: ${probeErr.textContent}`);
+    assert.equal(probeErr.textContent?.includes("EOStage-ISCE3"), false);
+    const errDetails = probeErr.querySelector("details");
+    assert.ok(errDetails !== null && errDetails.open === false);
+    assert.ok(errDetails.textContent?.includes("WSL2_DISTRO_NOT_INSTALLED"));
+
+    // 2) probeResult.preflight.blockers with WSL2_INTEROP_NOT_HARDENED
+    mode = "blocked";
+    fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
+    const blockerItem = await waitFor(() => {
+      const el = view.container.querySelector("[data-blocker-code='WSL2_INTEROP_NOT_HARDENED']");
+      assert.ok(el !== null);
+      return el;
+    });
+    assert.ok(blockerItem.textContent?.includes("安全加固"));
+    assert.equal(blockerItem.textContent?.includes("WSL2_INTEROP_NOT_HARDENED"), false);
+
+    // 3) Profile save notice omits raw WSL2 code suffix from main text, tucked inside collapsed <details>
+    mode = "save_wsl2_err";
+    fireEvent.submit(view.getByTestId("remote-profile-form"));
+    const noticeEl = await waitFor(() => view.getByTestId("remote-profile-notice"));
+    assert.ok(noticeEl.textContent?.includes("安装目录路径"));
+    const noticeMainSpan = noticeEl.querySelector("div > span");
+    assert.ok(noticeMainSpan !== null);
+    assert.equal(noticeMainSpan.textContent?.includes("WSL2_INVALID_INSTALL_DIR"), false);
+    const noticeDetails = noticeEl.querySelector("details");
+    assert.ok(noticeDetails !== null && noticeDetails.open === false);
+    assert.ok(noticeDetails.textContent?.includes("WSL2_INVALID_INSTALL_DIR"));
+  });
+
+  it("RemoteComputeSettingsSection drops late probe errors when switching from distro A to distro B", async () => {
+    const profileA: RemoteSshProfileRecord = {
+      profile_id: "wsl2-alpha",
+      display_name: "Alpha WSL2",
+      target_kind: "local_wsl2",
+      wsl2_target: {
+        id: "local_wsl2:EOStage-Alpha",
+        distro_name: "EOStage-Alpha",
+        install_dir_win: "C:\\EOStage\\alpha",
+        work_root_posix: "/var/eostage",
+        conda_env_dir: "/opt/eostage-env",
+        gpu_enabled: false,
+        network_policy: "deny",
+      },
+      host: "",
+      port: 22,
+      user: "",
+      auth: { mode: "ssh_agent" },
+      host_key_policy: "strict_yes",
+      known_hosts_file: null,
+      proxy_jump: null,
+      default_zone_r_root: "/mnt/c/eostage",
+      default_zone_w_root: "/var/eostage",
+      default_partition: DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
+      default_account: null,
+      connect_timeout_secs: 20,
+    };
+    const profileB: RemoteSshProfileRecord = {
+      ...profileA,
+      profile_id: "wsl2-beta",
+      display_name: "Beta WSL2",
+      wsl2_target: {
+        ...profileA.wsl2_target!,
+        id: "local_wsl2:EOStage-Beta",
+        distro_name: "EOStage-Beta",
+      },
+    };
+
+    let rejectAlpha!: (err: unknown) => void;
+    setRemoteComputeTestAdapterForTests({
+      listProfiles: async () => [profileA, profileB],
+      preflight: async (spec) => {
+        if (spec.target_profile_id === "wsl2-alpha") {
+          return new Promise((_, reject) => {
+            rejectAlpha = reject;
+          });
+        }
+        throw new Error("unexpected beta probe");
+      },
+    });
+
+    const view = render(<RemoteComputeSettingsSection />);
+    await waitFor(() => view.getByTestId("remote-preflight-test-btn"));
+
+    // Start probe on Alpha, then switch to Beta before Alpha rejects
+    fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
+    fireEvent.click(view.getByTestId("remote-profile-item-wsl2-beta"));
+
+    await act(async () => {
+      rejectAlpha({ code: "WSL2_DISTRO_NOT_INSTALLED", context: "EOStage-Alpha missing" });
+      await Promise.resolve();
+    });
+
+    // Late Alpha rejection must NOT appear while Beta is selected
+    assert.equal(view.queryByTestId("remote-probe-error"), null);
+  });
+
   it("InsarStandardWorkbenchView explicitly rejects mixed NISAR HDF5 + Sentinel-1 TIFF/XML SBAS stacks in both preflight and launch", async () => {
     const invoked: string[] = [];
     let recipeUpdates = 0;

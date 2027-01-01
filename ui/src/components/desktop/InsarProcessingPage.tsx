@@ -161,6 +161,7 @@ function resolveModuleFromFocus(
   return "01";
 }
 
+import type { CfGridInspectionController } from "@/lib/useCfGridInspection";
 export interface InsarProcessingPageProps {
   scenes: readonly SceneRow[];
   /** Whether the InSAR route is currently visible (false while hidden behind #/settings). */
@@ -186,6 +187,14 @@ export interface InsarProcessingPageProps {
   onOpenGacosRequest?: () => void;
   onPushToMap?: (layer: InsarMapOverlayLayer) => void;
   onPreviewExportOnMap?: (filePath: string) => void | Promise<void>;
+  /** Shared CF-1.8 cube inspection controller owned by DesktopWorkbench. */
+  cfGridInspection?: CfGridInspectionController;
+  /** Switches back to the live Map Workbench (used when picking transect endpoints). */
+  onNavigateToMap?: () => void;
+  /** Reports active InSAR project/pipeline workspace roots upward for CF-1.8 auth/scope sync. */
+  onInsarWorkspaceRootsChange?: (roots: readonly string[], activeInsarWorkspaceDir: string | null) => void;
+  /** Preloaded persisted project roots so Module 05 discovers cubes on cold project-only boot. */
+  preloadedWorkspaceRoots?: readonly string[];
   onSubmitted?: () => void;
   onDownloadCompleted?: () => void;
   inspectExternalGisOverride?: () => Promise<ExternalGisInspectReport | null>;
@@ -233,6 +242,10 @@ export function InsarProcessingPage({
   onOpenGacosRequest,
   onPushToMap,
   onPreviewExportOnMap,
+  cfGridInspection,
+  onNavigateToMap,
+  onInsarWorkspaceRootsChange,
+  preloadedWorkspaceRoots,
   onSubmitted,
   onDownloadCompleted,
   inspectExternalGisOverride,
@@ -311,10 +324,21 @@ export function InsarProcessingPage({
   const activeProjectRef = useRef<InsarProjectInspection | null>(null);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [activeProjectRootDir, setActiveProjectRootDir] = useState<string | null>(null);
-  const registeredWorkspaceRoots = useMemo(
-    () => (activeProjectRootDir ? [activeProjectRootDir] : []),
-    [activeProjectRootDir],
-  );
+  const registeredWorkspaceRoots = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const push = (raw?: string | null) => {
+      const trimmed = raw?.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      out.push(trimmed);
+    };
+    push(activeProjectRootDir);
+    if (preloadedWorkspaceRoots) {
+      for (const r of preloadedWorkspaceRoots) push(r);
+    }
+    return out;
+  }, [activeProjectRootDir, preloadedWorkspaceRoots]);
 
   const refreshEntryStackCount = useCallback(async () => {
     if (!(isTauriDesktopHost() || hasIfgManifestTestAdapterForTests())) return;
@@ -2734,6 +2758,9 @@ export function InsarProcessingPage({
             onOpenGacosRequest={onOpenGacosRequest}
             onPushToMap={onPushToMap}
             onPreviewExportOnMap={onPreviewExportOnMap}
+            cfGridInspection={cfGridInspection}
+            onNavigateToMap={onNavigateToMap}
+            onInsarWorkspaceRootsChange={onInsarWorkspaceRootsChange}
             inspectExternalGisOverride={inspectExternalGisOverride}
             onRecommendTropoMode={() => triggerAssistantScenario("tropo_mode")}
             onDiagnosePipelineError={(summary) =>

@@ -175,9 +175,11 @@ export function buildContinuousLegendVisual(entry: {
     (entry.zeroAnchored === true ||
       (entry.zeroAnchored !== false && hasCrameri && isCrameriZeroAnchored(entry.colormapId!)));
   const zeroPct = isZeroAnchored ? ((-entry.min) / (entry.max - entry.min)) * 100 : null;
-  const gradientCss = hasCrameri
-    ? getCrameriLegendGradient(entry.colormapId!, zeroPct)
-    : `linear-gradient(90deg, ${entry.palette.map(normalizePaletteColor).join(", ")})`;
+  const useExactPaletteStops = entry.palette.length >= 32;
+  const gradientCss =
+    !useExactPaletteStops && hasCrameri
+      ? getCrameriLegendGradient(entry.colormapId!, zeroPct)
+      : `linear-gradient(90deg, ${entry.palette.map(normalizePaletteColor).join(", ")})`;
   return { gradientCss, zeroPct, isZeroAnchored };
 }
 
@@ -247,7 +249,7 @@ export function RasterColorbarLegendCard({
     <div
       data-testid="raster-colorbar-legend-card"
       style={{ bottom: `${bottomOffsetPx}px` }}
-      className="pointer-events-auto absolute left-3 z-[540] w-[240px] max-w-[calc(100%-1.5rem)] rounded-sp-card border border-sp-line bg-sp-surface/95 text-sp-text shadow-overlay backdrop-blur-md"
+      className="pointer-events-auto absolute left-[58px] z-[540] w-[240px] max-w-[calc(100%-4.5rem)] rounded-sp-card border border-sp-line bg-sp-surface/95 text-sp-text shadow-overlay backdrop-blur-md"
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >

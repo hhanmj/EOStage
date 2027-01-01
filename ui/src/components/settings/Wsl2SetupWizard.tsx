@@ -38,6 +38,12 @@ import {
   type Wsl2BootstrapPreflightReport,
   type Wsl2InstallReceipt,
 } from "../../shell/api/wsl2Runtime";
+import {
+  formatWsl2BlockerMessage,
+  formatWsl2DistroStateLabel,
+  formatWsl2SandboxStateLabel,
+  formatWsl2WarningMessage,
+} from "../../lib/wsl2Localization";
 
 export interface Wsl2SetupWizardProps {
   compact?: boolean;
@@ -608,8 +614,17 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                   })}
                 </span>
               </span>
-              <span className="font-mono text-sp-text-secondary shrink-0">
-                {report ? report.distro_state : "—"}
+              <span
+                className="text-sp-text-secondary shrink-0"
+                data-raw-state={report?.distro_state ?? undefined}
+                title={report?.distro_state ?? undefined}
+              >
+                {report
+                  ? formatWsl2DistroStateLabel(
+                      report.distro_state,
+                      t as (key: string, params?: Record<string, string | number>) => string,
+                    )
+                  : "—"}
               </span>
             </li>
 
@@ -622,11 +637,18 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                 {stepIcon(steps.sandbox)}
                 <span className="truncate">{t("settings.remoteCompute.wsl2.stepSandboxLabel")}</span>
               </span>
-              <span className="font-mono text-sp-text-secondary shrink-0">
+              <span
+                className="text-sp-text-secondary shrink-0"
+                data-raw-state={report?.sandbox_enforcement ?? undefined}
+                title={report?.sandbox_enforcement ?? undefined}
+              >
                 {report
                   ? report.bwrap_ro_verified && report.wsl_conf_hardened
                     ? t("settings.remoteCompute.wsl2.sandboxVerified")
-                    : report.sandbox_enforcement
+                    : formatWsl2SandboxStateLabel(
+                        report.sandbox_enforcement,
+                        t as (key: string, params?: Record<string, string | number>) => string,
+                      )
                   : "—"}
               </span>
             </li>
@@ -679,24 +701,52 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
           )}
 
           {/* Blockers */}
-          {allBlockers.length > 0 && (
-            <div
-              role="alert"
-              data-testid="wsl2-blockers-box"
-              className="rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 space-y-1 text-xs text-sp-danger-text"
-            >
-              <div className="font-semibold">
-                {t("settings.remoteCompute.wsl2.blockersHeading")}
+          {allBlockers.length > 0 && (() => {
+            const targetDistroName = report?.target_distro ?? DEFAULT_WSL2_DISTRO_NAME;
+            const translateDynamic = t as (key: string, params?: Record<string, string | number>) => string;
+            const uniqueBlockers = Array.from(new Set(allBlockers));
+            const localizedBlockers = uniqueBlockers.map((blocker) =>
+              formatWsl2BlockerMessage(blocker, translateDynamic, targetDistroName),
+            );
+            const rawCodes = localizedBlockers
+              .map((entry) => entry.raw)
+              .filter(Boolean);
+            return (
+              <div
+                role="alert"
+                data-testid="wsl2-blockers-box"
+                className="rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 space-y-1 text-xs text-sp-danger-text"
+              >
+                <div className="font-semibold">
+                  {t("settings.remoteCompute.wsl2.blockersHeading")}
+                </div>
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {localizedBlockers.map((entry, idx) => (
+                    <li
+                      key={idx}
+                      className="break-words"
+                      title={entry.raw}
+                      data-blocker-code={entry.code ?? undefined}
+                    >
+                      {entry.message}
+                    </li>
+                  ))}
+                </ul>
+                {rawCodes.length > 0 && (
+                  <details className="pt-1 text-sp-text-muted">
+                    <summary className="cursor-pointer select-none text-xs hover:text-sp-text-secondary">
+                      {t("settings.remoteCompute.wsl2.diagnosticCodeLabel")}
+                    </summary>
+                    <ul className="mt-1 space-y-0.5 font-mono text-xs break-all">
+                      {rawCodes.map((raw, idx) => (
+                        <li key={idx}>{raw}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
               </div>
-              <ul className="list-disc pl-4 space-y-0.5">
-                {Array.from(new Set(allBlockers)).map((blocker, idx) => (
-                  <li key={idx} className="break-words font-mono">
-                    {blocker}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Warnings */}
           {report && report.warnings.length > 0 && (
@@ -704,11 +754,17 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
               data-testid="wsl2-warnings-box"
               className="rounded-lg border border-sp-line bg-sp-warning-bg px-3 py-2 space-y-1 text-xs text-sp-warning-text"
             >
-              {report.warnings.map((w, idx) => (
-                <div key={idx} className="break-words">
-                  • {w}
-                </div>
-              ))}
+              {report.warnings.map((w, idx) => {
+                const localized = formatWsl2WarningMessage(
+                  w,
+                  t as (key: string, params?: Record<string, string | number>) => string,
+                );
+                return (
+                  <div key={idx} className="break-words" title={localized.raw}>
+                    • {localized.message}
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -724,20 +780,39 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
           )}
 
           {/* Error Banner */}
-          {errorText && (
-            <div
-              role="alert"
-              data-testid="wsl2-error-banner"
-              className="flex flex-wrap items-center gap-2 rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
-            >
-              <span className="break-words">{errorText}</span>
-              {errorCode && (
-                <code className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-surface/60 px-1.5 py-0.5 font-mono text-xs text-sp-text-muted">
-                  {errorCode}
-                </code>
-              )}
-            </div>
-          )}
+          {errorText && (() => {
+            const targetDistroName = report?.target_distro ?? DEFAULT_WSL2_DISTRO_NAME;
+            const translateDynamic = t as (key: string, params?: Record<string, string | number>) => string;
+            const localizedError = formatWsl2BlockerMessage(
+              errorCode || errorText,
+              translateDynamic,
+              targetDistroName,
+            );
+            const primaryText = localizedError.code ? localizedError.message : errorText;
+            const rawDetail = errorCode && errorText && errorText !== errorCode
+              ? `${errorCode}: ${errorText}`
+              : (errorCode ?? errorText);
+            return (
+              <div
+                role="alert"
+                data-testid="wsl2-error-banner"
+                title={rawDetail}
+                className="rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 space-y-1 text-xs text-sp-danger-text"
+              >
+                <div className="break-words">{primaryText}</div>
+                {localizedError.code && (
+                  <details className="text-sp-text-muted">
+                    <summary className="cursor-pointer select-none text-xs hover:text-sp-text-secondary">
+                      {t("settings.remoteCompute.wsl2.diagnosticCodeLabel")}
+                    </summary>
+                    <code className="mt-1 block font-mono text-xs break-all">
+                      {rawDetail}
+                    </code>
+                  </details>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Install Progress — mutating actions remain locked until active import settles */}
           {installing && (
@@ -800,6 +875,8 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                   <button
                     type="button"
                     data-testid="wsl2-browse-dir-btn"
+                    aria-label={t("settings.remoteCompute.wsl2.browseInstallDirAria")}
+                    title={t("settings.remoteCompute.wsl2.browseInstallDirAria")}
                     disabled={uninstalling}
                     onClick={() => {
                       void pickWsl2InstallDir().then((picked) => {
@@ -808,7 +885,7 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                     }}
                     className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0 disabled:opacity-50"
                   >
-                    <FolderOpen className="h-3.5 w-3.5" />
+                    <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                 </div>
               </div>
@@ -846,6 +923,8 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                       />
                       <button
                         type="button"
+                        aria-label={t("settings.remoteCompute.wsl2.browseOfflineArchiveAria")}
+                        title={t("settings.remoteCompute.wsl2.browseOfflineArchiveAria")}
                         disabled={uninstalling}
                         onClick={() => {
                           void pickWsl2OfflineArchive().then((picked) => {
@@ -854,7 +933,7 @@ export const Wsl2SetupWizard: React.FC<Wsl2SetupWizardProps> = ({
                         }}
                         className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0 disabled:opacity-50"
                       >
-                        <FolderOpen className="h-3.5 w-3.5" />
+                        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                     </div>
                   </div>

@@ -305,6 +305,29 @@ pub struct CfGridPixelSample2d {
     pub dem_height_m: Option<f64>,
 }
 
+/// Target 2D data layer selector for bounded chunk-batched overlay reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CfGridOverlayLayerKind {
+    Velocity,
+    CumDisp { epoch_idx: usize },
+    TempCoh,
+    DemHeight,
+}
+
+/// Decoded single-layer 2D batch result preserving valid zeros and separating
+/// optional mask/coherence arrays for caller-side filtering policies.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CfGrid2dBatchResult {
+    /// Physical values in canonical SI units (`m/yr` for velocity, `m` for
+    /// displacement/DEM, `[0, 1]` for temporal coherence). Only native
+    /// `_FillValue` or non-finite entries are `None`; valid `0.0` is `Some(0.0)`.
+    pub values: Vec<Option<f64>>,
+    /// Parallel temporal coherence values when requested and present.
+    pub temp_coh: Option<Vec<Option<f64>>>,
+    /// Parallel `valid_mask` booleans when requested and present.
+    pub valid_mask: Option<Vec<bool>>,
+}
+
 /// Bounded streaming velocity statistics in `mm/yr`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CfGridStatsSummary {
@@ -405,6 +428,14 @@ pub struct Deadline {
 impl Deadline {
     pub fn new_query() -> Result<Self, CfGridError> {
         Self::new(QUERY_DEADLINE)
+    }
+
+    pub fn from_duration(duration: Duration) -> Result<Self, CfGridError> {
+        Self::new(duration)
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.expires_at.saturating_duration_since(Instant::now())
     }
 
     fn new(duration: Duration) -> Result<Self, CfGridError> {
@@ -526,6 +557,28 @@ pub fn open_cf_grid_from_workspace_bound(
     let (pinned_file, file, open_report) =
         open_pinned_hdf5_from_workspace(workspace_root, rel_path, expected_root_dev_ino)?;
     finish_open_cf_grid(pinned_file, file, open_report, &deadline)
+}
+
+/// Same as [`open_cf_grid_from_workspace_bound`], honoring a caller-owned
+/// remaining `Deadline` (capped at `METADATA_DEADLINE`).
+pub fn open_cf_grid_from_workspace_bound_with_deadline(
+    workspace_root: &Path,
+    rel_path: &str,
+    expected_root_dev_ino: Option<(u64, u64)>,
+    deadline: &Deadline,
+) -> Result<CfGridCube, CfGridError> {
+    if !hdf5_plugin_loading_disabled() {
+        return Err(CfGridError::new(
+            "CF_GRID_PLUGIN_ISOLATION_UNAVAILABLE",
+            "HDF5 dynamic plugin isolation must be established before reading CF-1.8 cubes",
+        ));
+    }
+    deadline.check()?;
+    let remaining = deadline.remaining().min(METADATA_DEADLINE);
+    let effective = Deadline::new(remaining)?;
+    let (pinned_file, file, open_report) =
+        open_pinned_hdf5_from_workspace(workspace_root, rel_path, expected_root_dev_ino)?;
+    finish_open_cf_grid(pinned_file, file, open_report, &effective)
 }
 
 /// Opens and strictly validates an `insarcube-cf18-1.0` NetCDF-4 cube from disk.
@@ -1155,6 +1208,273 @@ impl CfGridCube {
         Ok(out)
     }
 
+    /// Reads a single 2D layer slice (and optionally `valid_mask` / `temp_coh`)
+    /// for a bounded list of in-bounds `(row, col)` pixels.
+    ///
+    /// Unlike [`read_profile_pixels_with_budget`], this method skips unused
+    /// layers and charges **unique touched HDF5 chunks** against `QueryBudget`
+    /// read ops so up to `1024 x 1024` overlays stay within budget while still
+    /// honoring `Deadline`, plugin isolation, and cumulative byte caps.
+    pub fn read_layer_2d_with_budget(
+        &self,
+        layer: CfGridOverlayLayerKind,
+        coords: &[(usize, usize)],
+        need_mask: bool,
+        need_coh: bool,
+        deadline: &Deadline,
+        budget: &mut QueryBudget,
+    ) -> Result<CfGrid2dBatchResult, CfGridError> {
+        let axes = &self.metadata.axes;
+        if coords.len() > MAX_WINDOW_CELLS {
+            return Err(CfGridError::new(
+                "CF_GRID_BUDGET_EXCEEDED",
+                format!(
+                    "overlay pixel count {} exceeds cap {MAX_WINDOW_CELLS}",
+                    coords.len()
+                ),
+            ));
+        }
+        if let CfGridOverlayLayerKind::CumDisp { epoch_idx } = layer {
+            if epoch_idx >= axes.n_time {
+                return Err(CfGridError::new(
+                    "INVALID_EPOCH_DATE",
+                    format!("epoch index {epoch_idx} out of range (nt={})", axes.n_time),
+                ));
+            }
+        }
+        for &(r, c) in coords {
+            if r >= axes.n_rows || c >= axes.n_cols {
+                return Err(CfGridError::new(
+                    "CF_GRID_OUT_OF_BOUNDS",
+                    format!(
+                        "pixel ({r}, {c}) is outside grid shape ({}, {})",
+                        axes.n_rows, axes.n_cols
+                    ),
+                ));
+            }
+        }
+        let primary_spec_2d = match layer {
+            CfGridOverlayLayerKind::Velocity => {
+                Some(self.velocity_spec.as_ref().ok_or_else(|| {
+                    CfGridError::new(
+                        "CF_GRID_LAYER_MISSING",
+                        "cube does not contain a velocity layer",
+                    )
+                })?)
+            }
+            CfGridOverlayLayerKind::TempCoh => {
+                Some(self.temp_coh_spec.as_ref().ok_or_else(|| {
+                    CfGridError::new(
+                        "CF_GRID_LAYER_MISSING",
+                        "cube does not contain a temp_coh layer",
+                    )
+                })?)
+            }
+            CfGridOverlayLayerKind::DemHeight => {
+                Some(self.dem_height_spec.as_ref().ok_or_else(|| {
+                    CfGridError::new(
+                        "CF_GRID_LAYER_MISSING",
+                        "cube does not contain a dem_height layer",
+                    )
+                })?)
+            }
+            CfGridOverlayLayerKind::CumDisp { .. } => None,
+        };
+
+        if coords.is_empty() {
+            return Ok(CfGrid2dBatchResult {
+                values: Vec::new(),
+                temp_coh: (need_coh && self.temp_coh_spec.is_some()).then(Vec::new),
+                valid_mask: (need_mask && self.valid_mask_spec.is_some()).then(Vec::new),
+            });
+        }
+
+        deadline.check()?;
+
+        // Pre-charge all unique touched chunks (or bounded contiguous row-strips)
+        // across primary + optional aux layers BEFORE any HDF5 dataset I/O.
+        let mut total_ops = 0usize;
+        let read_mask_spec = if need_mask {
+            self.valid_mask_spec.as_ref()
+        } else {
+            None
+        };
+        let read_coh_spec = if need_coh && !matches!(layer, CfGridOverlayLayerKind::TempCoh) {
+            self.temp_coh_spec.as_ref()
+        } else {
+            None
+        };
+
+        let any_contiguous = match layer {
+            CfGridOverlayLayerKind::CumDisp { .. } => self.cum_disp_spec.chunk_dims.is_none(),
+            _ => primary_spec_2d.is_some_and(|s| s.chunk_dims.is_none()),
+        } || read_mask_spec.is_some_and(|s| s.chunk_dims.is_none())
+            || read_coh_spec.is_some_and(|s| s.chunk_dims.is_none());
+        let strips = if any_contiguous {
+            group_contiguous_row_strips(coords, axes.n_cols)
+        } else {
+            Vec::new()
+        };
+
+        match layer {
+            CfGridOverlayLayerKind::CumDisp { epoch_idx } => {
+                let ops = if self.cum_disp_spec.chunk_dims.is_none() {
+                    charge_contiguous_strips(&self.cum_disp_spec, &strips, axes.n_cols, budget)?
+                } else {
+                    charge_unique_chunks_3d(&self.cum_disp_spec, epoch_idx, coords, budget)?
+                };
+                total_ops = total_ops.checked_add(ops).ok_or_else(|| {
+                    CfGridError::new("CF_GRID_BUDGET_EXCEEDED", "overlay op budget overflow")
+                })?;
+            }
+            _ => {
+                if let Some(spec) = primary_spec_2d {
+                    let ops = if spec.chunk_dims.is_none() {
+                        charge_contiguous_strips(spec, &strips, axes.n_cols, budget)?
+                    } else {
+                        charge_unique_chunks_2d(spec, coords, budget)?
+                    };
+                    total_ops = total_ops.checked_add(ops).ok_or_else(|| {
+                        CfGridError::new("CF_GRID_BUDGET_EXCEEDED", "overlay op budget overflow")
+                    })?;
+                }
+            }
+        }
+        if let Some(spec) = read_mask_spec {
+            let ops = if spec.chunk_dims.is_none() {
+                charge_contiguous_strips(spec, &strips, axes.n_cols, budget)?
+            } else {
+                charge_unique_chunks_2d(spec, coords, budget)?
+            };
+            total_ops = total_ops.checked_add(ops).ok_or_else(|| {
+                CfGridError::new("CF_GRID_BUDGET_EXCEEDED", "overlay op budget overflow")
+            })?;
+        }
+        if let Some(spec) = read_coh_spec {
+            let ops = if spec.chunk_dims.is_none() {
+                charge_contiguous_strips(spec, &strips, axes.n_cols, budget)?
+            } else {
+                charge_unique_chunks_2d(spec, coords, budget)?
+            };
+            total_ops = total_ops.checked_add(ops).ok_or_else(|| {
+                CfGridError::new("CF_GRID_BUDGET_EXCEEDED", "overlay op budget overflow")
+            })?;
+        }
+        budget.charge_ops(total_ops.max(1), "overlay 2d read")?;
+
+        deadline.check()?;
+        let raw_values = match layer {
+            CfGridOverlayLayerKind::CumDisp { epoch_idx } => {
+                let ds = self.open_dataset(&self.cum_disp_spec.name)?;
+                if self.cum_disp_spec.chunk_dims.is_none() {
+                    read_contiguous_strips_3d_epoch(
+                        &ds,
+                        &self.cum_disp_spec,
+                        epoch_idx,
+                        coords,
+                        &strips,
+                        axes.n_cols,
+                        deadline,
+                    )?
+                } else {
+                    read_batched_3d_epoch_cells(
+                        &ds,
+                        &self.cum_disp_spec,
+                        epoch_idx,
+                        coords,
+                        axes.n_rows,
+                        axes.n_cols,
+                        deadline,
+                    )?
+                }
+            }
+            _ => {
+                let spec = primary_spec_2d.ok_or_else(|| {
+                    CfGridError::new("CF_GRID_LAYER_MISSING", "requested layer is unavailable")
+                })?;
+                let ds = self.open_dataset(&spec.name)?;
+                if spec.chunk_dims.is_none() {
+                    read_contiguous_strips_2d(&ds, spec, coords, &strips, axes.n_cols, deadline)?
+                } else {
+                    read_batched_2d_cells(&ds, spec, coords, axes.n_rows, axes.n_cols, deadline)?
+                }
+            }
+        };
+        let values: Vec<Option<f64>> = raw_values
+            .into_iter()
+            .map(|opt| opt.filter(|v| v.is_finite()))
+            .collect();
+
+        let valid_mask = match read_mask_spec {
+            Some(spec) => {
+                deadline.check()?;
+                let ds = self.open_dataset(&spec.name)?;
+                Some(if spec.chunk_dims.is_none() {
+                    read_contiguous_strips_2d_mask(
+                        &ds,
+                        spec,
+                        coords,
+                        &strips,
+                        axes.n_cols,
+                        deadline,
+                    )?
+                } else {
+                    read_batched_2d_mask_cells(
+                        &ds,
+                        spec,
+                        coords,
+                        axes.n_rows,
+                        axes.n_cols,
+                        deadline,
+                    )?
+                })
+            }
+            None => None,
+        };
+
+        let temp_coh = if need_coh && matches!(layer, CfGridOverlayLayerKind::TempCoh) {
+            Some(values.clone())
+        } else {
+            match read_coh_spec {
+                Some(spec) => {
+                    deadline.check()?;
+                    let ds = self.open_dataset(&spec.name)?;
+                    let raw = if spec.chunk_dims.is_none() {
+                        read_contiguous_strips_2d(
+                            &ds,
+                            spec,
+                            coords,
+                            &strips,
+                            axes.n_cols,
+                            deadline,
+                        )?
+                    } else {
+                        read_batched_2d_cells(
+                            &ds,
+                            spec,
+                            coords,
+                            axes.n_rows,
+                            axes.n_cols,
+                            deadline,
+                        )?
+                    };
+                    Some(
+                        raw.into_iter()
+                            .map(|opt| opt.filter(|v| v.is_finite()))
+                            .collect(),
+                    )
+                }
+                None => None,
+            }
+        };
+
+        Ok(CfGrid2dBatchResult {
+            values,
+            temp_coh,
+            valid_mask,
+        })
+    }
+
     /// Computes summary statistics strictly in bounded 2D row-strips and reads
     /// only a single scalar from `cum_disp` at `(ref_t, ref_row, ref_col)`.
     pub fn read_summary(&self) -> Result<CfGridSummaryData, CfGridError> {
@@ -1596,6 +1916,243 @@ fn aligned_strip_chunk_bytes(
         })
 }
 
+fn group_contiguous_row_strips(coords: &[(usize, usize)], n_cols: usize) -> Vec<(usize, usize)> {
+    if coords.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<usize> = coords.iter().map(|&(r, _)| r).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    let max_h = max_strip_rows(n_cols);
+    let mut strips = Vec::new();
+    let mut start = rows[0];
+    let mut end = start + 1;
+    for &r in &rows[1..] {
+        if r == end && (end - start) < max_h {
+            end += 1;
+        } else {
+            strips.push((start, end));
+            start = r;
+            end = r + 1;
+        }
+    }
+    strips.push((start, end));
+    strips
+}
+
+fn charge_contiguous_strips(
+    spec: &VarDecodeSpec,
+    strips: &[(usize, usize)],
+    n_cols: usize,
+    budget: &mut QueryBudget,
+) -> Result<usize, CfGridError> {
+    let mut total_bytes = 0usize;
+    for &(r0, r1) in strips {
+        let strip_bytes = (r1 - r0)
+            .checked_mul(n_cols)
+            .and_then(|n| n.checked_mul(spec.dtype_size.max(1)))
+            .ok_or_else(|| {
+                CfGridError::new(
+                    "CF_GRID_BUDGET_EXCEEDED",
+                    format!("contiguous strip byte overflow on '{}'", spec.name),
+                )
+            })?;
+        total_bytes = total_bytes.checked_add(strip_bytes).ok_or_else(|| {
+            CfGridError::new(
+                "CF_GRID_BUDGET_EXCEEDED",
+                format!("contiguous strip total byte overflow on '{}'", spec.name),
+            )
+        })?;
+    }
+    budget.charge_bytes(total_bytes, &format!("contiguous strip {}", spec.name))?;
+    Ok(strips.len())
+}
+
+fn bucket_coords_by_strip(
+    coords: &[(usize, usize)],
+    strips: &[(usize, usize)],
+) -> Vec<Vec<(usize, usize, usize)>> {
+    let mut buckets = vec![Vec::new(); strips.len()];
+    for (i, &(r, c)) in coords.iter().enumerate() {
+        if let Ok(idx) = strips.binary_search_by(|&(r0, r1)| {
+            if r < r0 {
+                std::cmp::Ordering::Greater
+            } else if r >= r1 {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }) {
+            buckets[idx].push((i, r, c));
+        }
+    }
+    buckets
+}
+
+fn read_contiguous_strips_2d(
+    ds: &Dataset,
+    spec: &VarDecodeSpec,
+    coords: &[(usize, usize)],
+    strips: &[(usize, usize)],
+    n_cols: usize,
+    deadline: &Deadline,
+) -> Result<Vec<Option<f64>>, CfGridError> {
+    let mut out = vec![None; coords.len()];
+    let buckets = bucket_coords_by_strip(coords, strips);
+    for (&(r0, r1), items) in strips.iter().zip(buckets) {
+        if items.is_empty() {
+            continue;
+        }
+        deadline.check()?;
+        match spec.kind {
+            NumericKind::I16 => {
+                let arr = ds
+                    .read_slice_2d::<i16, _>(s![r0..r1, 0..n_cols])
+                    .map_err(|e| {
+                        CfGridError::new("CF_GRID_READ_FAILED", format!("strip read failed: {e}"))
+                    })?;
+                for (i, r, c) in items {
+                    out[i] = Some(decode_i16(arr[[r - r0, c]], spec));
+                }
+            }
+            NumericKind::I32 => {
+                let arr = ds
+                    .read_slice_2d::<i32, _>(s![r0..r1, 0..n_cols])
+                    .map_err(|e| {
+                        CfGridError::new("CF_GRID_READ_FAILED", format!("strip read failed: {e}"))
+                    })?;
+                for (i, r, c) in items {
+                    out[i] = Some(decode_i32(arr[[r - r0, c]], spec));
+                }
+            }
+            NumericKind::F32 => {
+                let arr = ds
+                    .read_slice_2d::<f32, _>(s![r0..r1, 0..n_cols])
+                    .map_err(|e| {
+                        CfGridError::new("CF_GRID_READ_FAILED", format!("strip read failed: {e}"))
+                    })?;
+                for (i, r, c) in items {
+                    out[i] = Some(decode_f32(arr[[r - r0, c]], spec));
+                }
+            }
+            NumericKind::F64 | NumericKind::U8 => {
+                return Err(CfGridError::new(
+                    "CF_GRID_UNSUPPORTED_DTYPE",
+                    "f64/u8 are not permitted for 2D raster layers",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_contiguous_strips_2d_mask(
+    ds: &Dataset,
+    spec: &VarDecodeSpec,
+    coords: &[(usize, usize)],
+    strips: &[(usize, usize)],
+    n_cols: usize,
+    deadline: &Deadline,
+) -> Result<Vec<bool>, CfGridError> {
+    let mut out = vec![false; coords.len()];
+    let buckets = bucket_coords_by_strip(coords, strips);
+    for (&(r0, r1), items) in strips.iter().zip(buckets) {
+        if items.is_empty() {
+            continue;
+        }
+        deadline.check()?;
+        let arr = ds
+            .read_slice_2d::<u8, _>(s![r0..r1, 0..n_cols])
+            .map_err(|e| {
+                CfGridError::new(
+                    "CF_GRID_READ_FAILED",
+                    format!("mask strip read failed: {e}"),
+                )
+            })?;
+        for (i, r, c) in items {
+            let val = arr[[r - r0, c]];
+            if matches!(spec.fill, FillValue::U8(fv) if val == fv) || val == 0 {
+                out[i] = false;
+            } else if val == 1 {
+                out[i] = true;
+            } else {
+                return Err(CfGridError::new(
+                    "CF_GRID_INVALID_MASK",
+                    format!("valid_mask value {val} outside allowed domain {{0, 1, 255}}"),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_contiguous_strips_3d_epoch(
+    ds: &Dataset,
+    spec: &VarDecodeSpec,
+    epoch_idx: usize,
+    coords: &[(usize, usize)],
+    strips: &[(usize, usize)],
+    n_cols: usize,
+    deadline: &Deadline,
+) -> Result<Vec<Option<f64>>, CfGridError> {
+    let mut out = vec![None; coords.len()];
+    let buckets = bucket_coords_by_strip(coords, strips);
+    for (&(r0, r1), items) in strips.iter().zip(buckets) {
+        if items.is_empty() {
+            continue;
+        }
+        deadline.check()?;
+        match spec.kind {
+            NumericKind::I16 => {
+                let arr = ds
+                    .read_slice_2d::<i16, _>(s![epoch_idx, r0..r1, 0..n_cols])
+                    .map_err(|e| {
+                        CfGridError::new(
+                            "CF_GRID_READ_FAILED",
+                            format!("3D strip read failed: {e}"),
+                        )
+                    })?;
+                for (i, r, c) in items {
+                    out[i] = Some(decode_i16(arr[[r - r0, c]], spec));
+                }
+            }
+            NumericKind::I32 => {
+                let arr = ds
+                    .read_slice_2d::<i32, _>(s![epoch_idx, r0..r1, 0..n_cols])
+                    .map_err(|e| {
+                        CfGridError::new(
+                            "CF_GRID_READ_FAILED",
+                            format!("3D strip read failed: {e}"),
+                        )
+                    })?;
+                for (i, r, c) in items {
+                    out[i] = Some(decode_i32(arr[[r - r0, c]], spec));
+                }
+            }
+            NumericKind::F32 => {
+                let arr = ds
+                    .read_slice_2d::<f32, _>(s![epoch_idx, r0..r1, 0..n_cols])
+                    .map_err(|e| {
+                        CfGridError::new(
+                            "CF_GRID_READ_FAILED",
+                            format!("3D strip read failed: {e}"),
+                        )
+                    })?;
+                for (i, r, c) in items {
+                    out[i] = Some(decode_f32(arr[[r - r0, c]], spec));
+                }
+            }
+            NumericKind::F64 | NumericKind::U8 => {
+                return Err(CfGridError::new(
+                    "CF_GRID_UNSUPPORTED_DTYPE",
+                    "f64/u8 are not permitted for 3D cum_disp",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 type ChunkCellGroups = BTreeMap<(usize, usize), Vec<(usize, usize, usize)>>;
 
 fn read_batched_2d_cells(
@@ -1868,7 +2425,7 @@ fn charge_unique_chunks_2d(
     spec: &VarDecodeSpec,
     coords: &[(usize, usize)],
     budget: &mut QueryBudget,
-) -> Result<(), CfGridError> {
+) -> Result<usize, CfGridError> {
     let Some(cbytes) = chunk_byte_size(spec)? else {
         let total = coords
             .len()
@@ -1876,10 +2433,11 @@ fn charge_unique_chunks_2d(
             .ok_or_else(|| {
                 CfGridError::new("CF_GRID_BUDGET_EXCEEDED", "contiguous read byte overflow")
             })?;
-        return budget.charge_bytes(total, &format!("profile contiguous {}", spec.name));
+        budget.charge_bytes(total, &format!("profile contiguous {}", spec.name))?;
+        return Ok(1);
     };
     let Some(ref dims) = spec.chunk_dims else {
-        return Ok(());
+        return Ok(1);
     };
     if dims.len() != 2 || dims[0] == 0 || dims[1] == 0 {
         return Err(CfGridError::new(
@@ -1897,7 +2455,8 @@ fn charge_unique_chunks_2d(
             format!("dataset '{}' chunk budget overflow", spec.name),
         )
     })?;
-    budget.charge_bytes(est, &format!("profile {}", spec.name))
+    budget.charge_bytes(est, &format!("profile {}", spec.name))?;
+    Ok(touched.len().max(1))
 }
 
 fn charge_unique_chunks_3d(
@@ -1905,7 +2464,7 @@ fn charge_unique_chunks_3d(
     epoch_idx: usize,
     coords: &[(usize, usize)],
     budget: &mut QueryBudget,
-) -> Result<(), CfGridError> {
+) -> Result<usize, CfGridError> {
     let Some(cbytes) = chunk_byte_size(spec)? else {
         let total = coords
             .len()
@@ -1913,10 +2472,11 @@ fn charge_unique_chunks_3d(
             .ok_or_else(|| {
                 CfGridError::new("CF_GRID_BUDGET_EXCEEDED", "contiguous read byte overflow")
             })?;
-        return budget.charge_bytes(total, &format!("profile contiguous {}", spec.name));
+        budget.charge_bytes(total, &format!("profile contiguous {}", spec.name))?;
+        return Ok(1);
     };
     let Some(ref dims) = spec.chunk_dims else {
-        return Ok(());
+        return Ok(1);
     };
     if dims.len() != 3 || dims[0] == 0 || dims[1] == 0 || dims[2] == 0 {
         return Err(CfGridError::new(
@@ -1935,7 +2495,8 @@ fn charge_unique_chunks_3d(
             format!("dataset '{}' chunk budget overflow", spec.name),
         )
     })?;
-    budget.charge_bytes(est, &format!("profile {}", spec.name))
+    budget.charge_bytes(est, &format!("profile {}", spec.name))?;
+    Ok(touched.len().max(1))
 }
 
 #[cfg(target_os = "macos")]
@@ -5486,6 +6047,136 @@ mod tests {
             "CF_GRID_BUDGET_EXCEEDED"
         );
     }
+
+    #[test]
+    fn contiguous_row_strip_batch_reads_and_enforces_budget_and_oob() {
+        let _guard = crate::hdf5_plugin_isolation::HDF5_TEST_LOCK.lock().unwrap();
+        crate::establish_hdf5_plugin_isolation().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contig.nc");
+        {
+            let f = File::create(&path).unwrap();
+            write_varlen_attr(&f, "Conventions", "CF-1.8");
+            write_varlen_attr(&f, "schema_version", "insarcube-cf18-1.0");
+            write_varlen_attr(&f, "los_sign", "positive_toward_satellite");
+            f.new_attr::<f64>()
+                .create("wavelength_m")
+                .unwrap()
+                .write_scalar(&0.055465)
+                .unwrap();
+            write_varlen_attr(&f, "orbit_direction", "ASCENDING");
+            write_varlen_attr(&f, "look_direction", "RIGHT");
+            write_varlen_attr(&f, "reference_date", "2024-01-01");
+            write_varlen_attr(&f, "reference_method", "single_pixel");
+            f.new_attr::<i64>()
+                .create("reference_row")
+                .unwrap()
+                .write_scalar(&0_i64)
+                .unwrap();
+            f.new_attr::<i64>()
+                .create("reference_col")
+                .unwrap()
+                .write_scalar(&0_i64)
+                .unwrap();
+            let t = f
+                .new_dataset_builder()
+                .with_data(&Array1::from_vec(vec![19723.0_f64]))
+                .create("time")
+                .unwrap();
+            write_varlen_attr(&t, "units", CF_GRID_TIME_UNITS);
+            write_varlen_attr(&t, "calendar", "standard");
+            let lat = f
+                .new_dataset_builder()
+                .with_data(&Array1::from_vec(
+                    (0..10).map(|r| 31.0 - r as f64 * 0.001).collect::<Vec<_>>(),
+                ))
+                .create("lat")
+                .unwrap();
+            write_varlen_attr(&lat, "units", "degrees_north");
+            let lon = f
+                .new_dataset_builder()
+                .with_data(&Array1::from_vec(
+                    (0..8).map(|c| 109.0 + c as f64 * 0.001).collect::<Vec<_>>(),
+                ))
+                .create("lon")
+                .unwrap();
+            write_varlen_attr(&lon, "units", "degrees_east");
+            let crs = f.new_dataset::<i32>().shape(()).create("crs").unwrap();
+            crs.write_scalar(&0_i32).unwrap();
+            write_varlen_attr(&crs, "grid_mapping_name", "latitude_longitude");
+            write_varlen_attr(
+                &crs,
+                "crs_wkt",
+                "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]",
+            );
+            write_varlen_attr(
+                &crs,
+                "spatial_ref",
+                "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]",
+            );
+            write_varlen_attr(&crs, "GeoTransform", "108.9995 0.001 0 31.0005 0 -0.001");
+            // Explicitly contiguous layout (no .chunk()) for cum_disp and vel_ols.
+            let cum_data = vec![0.0_f32; 80];
+            let cum = f
+                .new_dataset::<f32>()
+                .shape((1, 10, 8))
+                .create("cum_disp")
+                .unwrap();
+            cum.write_raw(&cum_data).unwrap();
+            write_varlen_attr(&cum, "units", "m");
+            write_varlen_attr(&cum, "grid_mapping", "crs");
+
+            let vel_data: Vec<f32> = (0..80).map(|i| i as f32 * 0.001).collect();
+            let vel = f
+                .new_dataset::<f32>()
+                .shape((10, 8))
+                .create("vel_ols")
+                .unwrap();
+            vel.write_raw(&vel_data).unwrap();
+            write_varlen_attr(&vel, "units", "m/yr");
+            write_varlen_attr(&vel, "grid_mapping", "crs");
+        }
+
+        let cube = open_cf_grid(&path).unwrap();
+        let deadline = Deadline::new_query().unwrap();
+        let mut budget = QueryBudget::new();
+        // Touch rows 0..=1 and 8..=9 (leaving a gap across rows 2..=7 -> 2 strips!).
+        let strips = group_contiguous_row_strips(&[(0, 0), (1, 3), (8, 2), (9, 7)], 8);
+        assert_eq!(strips, vec![(0, 2), (8, 10)]);
+
+        let res = cube
+            .read_layer_2d_with_budget(
+                CfGridOverlayLayerKind::Velocity,
+                &[(0, 0), (1, 3), (8, 2), (9, 7)],
+                false,
+                false,
+                &deadline,
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(res.values[0], Some(0.0));
+        assert!((res.values[1].unwrap() - 0.011).abs() < 1e-6);
+        assert!((res.values[2].unwrap() - 0.066).abs() < 1e-6);
+        assert!((res.values[3].unwrap() - 0.079).abs() < 1e-6);
+        // 2 strips * 2 rows/strip * 8 cols * 4 bytes = 128 bytes, 2 ops.
+        assert_eq!(budget.bytes_used(), 128);
+
+        // Out-of-bounds pixel must fail closed before reading.
+        let mut b2 = QueryBudget::new();
+        assert_eq!(
+            cube.read_layer_2d_with_budget(
+                CfGridOverlayLayerKind::Velocity,
+                &[(10, 0)],
+                false,
+                false,
+                &deadline,
+                &mut b2,
+            )
+            .unwrap_err()
+            .code,
+            "CF_GRID_OUT_OF_BOUNDS"
+        );
+    }
 }
 
 /// Pure-Rust HDF5 fixture writers compiled strictly under tests or the
@@ -5744,6 +6435,89 @@ pub mod test_support {
             .with_data(
                 &ndarray::Array2::from_shape_vec((2, 2), vec![0.30_f32, 0.95, 0.40, 0.92])
                     .expect("tc shape"),
+            )
+            .create("temp_coh")
+            .expect("create temp_coh");
+        write_vlen(&tc, "units", "1");
+        write_vlen(&tc, "grid_mapping", "crs");
+    }
+
+    /// Writes a minimal valid CF-1.8 `.nc` cube strictly north of EPSG:3857 max
+    /// latitude (`87.5..=88.5` deg N) with untrusted raw enum metadata strings
+    /// so discovery tests verify runtime Mercator rejection and strict enum allowlisting.
+    pub fn write_polar_wgs84_cube(path: &Path) {
+        let file = File::create(path).expect("create polar cube");
+        write_vlen(&file, "Conventions", "CF-1.8");
+        write_vlen(&file, "schema_version", "insarcube-cf18-1.0");
+        write_vlen(&file, "los_sign", "custom_untrusted_sign");
+        file.new_attr::<f64>()
+            .create("wavelength_m")
+            .expect("create wavelength")
+            .write_scalar(&0.055_465_76_f64)
+            .expect("write wavelength");
+        write_vlen(&file, "orbit_direction", "ARBITRARY/HOST/STR");
+        write_vlen(&file, "look_direction", "SIDEWAYS_INVALID");
+        write_vlen(&file, "reference_date", "2024-01-01");
+        write_vlen(&file, "reference_method", "single_pixel");
+        file.new_attr::<i64>()
+            .create("reference_row")
+            .expect("create ref row")
+            .write_scalar(&0_i64)
+            .expect("write ref row");
+        file.new_attr::<i64>()
+            .create("reference_col")
+            .expect("create ref col")
+            .write_scalar(&0_i64)
+            .expect("write ref col");
+
+        let time = file
+            .new_dataset_builder()
+            .with_data(&Array1::from_vec(vec![19723.0_f64, 19735.0_f64]))
+            .create("time")
+            .expect("create time");
+        write_vlen(&time, "units", CF_GRID_TIME_UNITS);
+        write_vlen(&time, "calendar", "standard");
+        let lat = file
+            .new_dataset_builder()
+            .with_data(&Array1::from_vec(vec![88.5_f64, 88.0, 87.5]))
+            .create("lat")
+            .expect("create lat");
+        write_vlen(&lat, "units", "degrees_north");
+        let lon = file
+            .new_dataset_builder()
+            .with_data(&Array1::from_vec(vec![10.0_f64, 10.5]))
+            .create("lon")
+            .expect("create lon");
+        write_vlen(&lon, "units", "degrees_east");
+        let crs = file
+            .new_dataset::<i32>()
+            .shape(())
+            .create("crs")
+            .expect("create crs");
+        crs.write_scalar(&0_i32).expect("write crs");
+        crs.new_attr::<i32>()
+            .create("epsg_code")
+            .expect("create epsg")
+            .write_scalar(&4326_i32)
+            .expect("write epsg");
+        write_vlen(&crs, "grid_mapping_name", "latitude_longitude");
+        let wkt = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        write_vlen(&crs, "crs_wkt", wkt);
+        write_vlen(&crs, "spatial_ref", wkt);
+        write_vlen(&crs, "GeoTransform", "9.75 0.5 0 88.75 0 -0.5");
+
+        let cum = file
+            .new_dataset_builder()
+            .with_data(&Array3::from_shape_vec((2, 3, 2), vec![0.0_f32; 12]).expect("cum shape"))
+            .create("cum_disp")
+            .expect("create cum_disp");
+        write_vlen(&cum, "units", "mm");
+        write_vlen(&cum, "grid_mapping", "crs");
+
+        let tc = file
+            .new_dataset_builder()
+            .with_data(
+                &ndarray::Array2::from_shape_vec((3, 2), vec![0.9_f32; 6]).expect("tc shape"),
             )
             .create("temp_coh")
             .expect("create temp_coh");
