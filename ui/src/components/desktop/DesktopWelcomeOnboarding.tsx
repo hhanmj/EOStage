@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { detectSystemLocale, type Locale, useI18n } from "@/i18n";
+import { stripWindowsVerbatimPrefix } from "@/lib/displayPath";
 import {
   AtlasEarthCanvas,
   type GlobeClickPick,
@@ -167,9 +168,9 @@ function formatFriendlyCachePath(
   displayPath: string;
   fullPath: string;
 } {
-  const custom = (cacheDir || "").trim();
-  const defaultClean = (defaultCacheDir || "").trim();
-  const installClean = (installRootDir || "").trim();
+  const custom = stripWindowsVerbatimPrefix((cacheDir || "").trim());
+  const defaultClean = stripWindowsVerbatimPrefix((defaultCacheDir || "").trim());
+  const installClean = stripWindowsVerbatimPrefix((installRootDir || "").trim());
   const raw = custom || defaultClean || installClean;
 
   if (!raw) {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -37,6 +37,11 @@ import {
   DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
   DEFAULT_WSL2_WORK_ROOT_POSIX,
 } from "../../shell/api/wsl2Runtime";
+import {
+  extractAnyWsl2Code,
+  formatWsl2BlockerMessage,
+  isWsl2DiagnosticCode,
+} from "../../lib/wsl2Localization";
 import { Wsl2SetupWizard } from "./Wsl2SetupWizard";
 
 interface ProfileDraft {
@@ -159,22 +164,50 @@ export const RemoteComputeSettingsSection: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [forceDeleteId, setForceDeleteId] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [notice, setNotice] = useState<{
+    kind: "ok" | "error";
+    text: string;
+    code?: string | null;
+    detail?: string | null;
+  } | null>(null);
 
   const [probeEngine, setProbeEngine] = useState<RemoteInsarEngineKind>("isce2_tops_stack");
   const [probing, setProbing] = useState(false);
-  const [probeResult, setProbeResult] = useState<RemotePreflightResponse | null>(null);
-  const [probeErrorRaw, setProbeErrorRaw] = useState<unknown>(null);
+  const [probeResultState, setProbeResultState] = useState<{
+    res: RemotePreflightResponse;
+    profileId: string;
+    distroName?: string;
+  } | null>(null);
+  const [probeErrorState, setProbeErrorState] = useState<{
+    err: unknown;
+    profileId: string;
+    distroName?: string;
+  } | null>(null);
+  const probeOpRef = useRef(0);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+
+  const probeResult =
+    probeResultState && probeResultState.profileId === selectedId
+      ? probeResultState.res
+      : null;
+  const probeResultDistroName =
+    probeResultState && probeResultState.profileId === selectedId
+      ? probeResultState.distroName
+      : undefined;
+
+  const activeDistroName = draft.wsl2_target?.distro_name?.trim() || undefined;
 
   const probeError = useMemo(
     () =>
-      probeErrorRaw !== null
+      probeErrorState && probeErrorState.profileId === selectedId
         ? formatRemoteComputeError(
-            probeErrorRaw,
+            probeErrorState.err,
             t as (key: string, params?: Record<string, string | number>) => string,
+            { distroName: probeErrorState.distroName },
           )
         : null,
-    [probeErrorRaw, t],
+    [probeErrorState, selectedId, t],
   );
 
   const loadProfiles = useCallback(
@@ -196,14 +229,19 @@ export const RemoteComputeSettingsSection: React.FC = () => {
         const formatted = formatRemoteComputeError(
           err,
           t as (key: string, params?: Record<string, string | number>) => string,
+          { distroName: activeDistroName },
         );
+        const isWsl2Err = isWsl2DiagnosticCode(formatted.code);
         setNotice({
           kind: "error",
           text: t("settings.remoteCompute.loadFailed", {
-            error: formatted.code
-              ? `${formatted.summary} (${formatted.code})`
-              : formatted.summary,
+            error:
+              !isWsl2Err && formatted.code
+                ? `${formatted.summary} (${formatted.code})`
+                : formatted.summary,
           }),
+          code: isWsl2Err ? formatted.code : null,
+          detail: isWsl2Err ? (formatted.detail ?? formatted.code) : null,
         });
       } finally {
         setLoading(false);
@@ -217,20 +255,24 @@ export const RemoteComputeSettingsSection: React.FC = () => {
   }, [loadProfiles]);
 
   const handleSelectProfile = (record: RemoteSshProfileRecord) => {
+    probeOpRef.current += 1;
+    setProbing(false);
     setSelectedId(record.profile_id);
     setDraft(recordToDraft(record));
     setForceDeleteId(null);
-    setProbeResult(null);
-    setProbeErrorRaw(null);
+    setProbeResultState(null);
+    setProbeErrorState(null);
     setNotice(null);
   };
 
   const handleNewProfile = () => {
+    probeOpRef.current += 1;
+    setProbing(false);
     setSelectedId(null);
     setDraft(createBlankDraft());
     setForceDeleteId(null);
-    setProbeResult(null);
-    setProbeErrorRaw(null);
+    setProbeResultState(null);
+    setProbeErrorState(null);
     setNotice(null);
   };
 
@@ -320,14 +362,19 @@ export const RemoteComputeSettingsSection: React.FC = () => {
       const formatted = formatRemoteComputeError(
         err,
         t as (key: string, params?: Record<string, string | number>) => string,
+        { distroName: activeDistroName },
       );
+      const isWsl2Err = isWsl2DiagnosticCode(formatted.code);
       setNotice({
         kind: "error",
         text: t("settings.remoteCompute.saveFailed", {
-          error: formatted.code
-            ? `${formatted.summary} (${formatted.code})`
-            : formatted.summary,
+          error:
+            !isWsl2Err && formatted.code
+              ? `${formatted.summary} (${formatted.code})`
+              : formatted.summary,
         }),
+        code: isWsl2Err ? formatted.code : null,
+        detail: isWsl2Err ? (formatted.detail ?? formatted.code) : null,
       });
     } finally {
       setSaving(false);
@@ -340,9 +387,11 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     setNotice(null);
     try {
       await deleteRemoteProfile(selectedId, force);
+      probeOpRef.current += 1;
+      setProbing(false);
       setForceDeleteId(null);
-      setProbeResult(null);
-      setProbeErrorRaw(null);
+      setProbeResultState(null);
+      setProbeErrorState(null);
       await loadProfiles();
       setNotice({ kind: "ok", text: t("settings.remoteCompute.deletedNotice") });
     } catch (err) {
@@ -357,14 +406,19 @@ export const RemoteComputeSettingsSection: React.FC = () => {
         const formatted = formatRemoteComputeError(
           err,
           t as (key: string, params?: Record<string, string | number>) => string,
+          { distroName: activeDistroName },
         );
+        const isWsl2Err = isWsl2DiagnosticCode(formatted.code);
         setNotice({
           kind: "error",
           text: t("settings.remoteCompute.deleteFailed", {
-            error: formatted.code
-              ? `${formatted.summary} (${formatted.code})`
-              : formatted.summary,
+            error:
+              !isWsl2Err && formatted.code
+                ? `${formatted.summary} (${formatted.code})`
+                : formatted.summary,
           }),
+          code: isWsl2Err ? formatted.code : null,
+          detail: isWsl2Err ? (formatted.detail ?? formatted.code) : null,
         });
       }
     } finally {
@@ -379,9 +433,11 @@ export const RemoteComputeSettingsSection: React.FC = () => {
   const handleProbe = async () => {
     const activeProfileId = selectedId;
     if (!activeProfileId) return;
+    const opId = ++probeOpRef.current;
+    const capturedDistroName = draft.wsl2_target?.distro_name?.trim() || undefined;
     setProbing(true);
-    setProbeErrorRaw(null);
-    setProbeResult(null);
+    setProbeErrorState(null);
+    setProbeResultState(null);
 
     const engineMeta =
       REMOTE_ENGINE_OPTIONS.find((opt) => opt.engine === effectiveProbeEngine) ??
@@ -423,11 +479,27 @@ export const RemoteComputeSettingsSection: React.FC = () => {
 
     try {
       const res = await preflightRemoteCompute(spec);
-      setProbeResult(res);
+      if (probeOpRef.current !== opId || selectedIdRef.current !== activeProfileId) {
+        return;
+      }
+      setProbeResultState({
+        res,
+        profileId: activeProfileId,
+        distroName: capturedDistroName,
+      });
     } catch (err) {
-      setProbeErrorRaw(err);
+      if (probeOpRef.current !== opId || selectedIdRef.current !== activeProfileId) {
+        return;
+      }
+      setProbeErrorState({
+        err,
+        profileId: activeProfileId,
+        distroName: capturedDistroName,
+      });
     } finally {
-      setProbing(false);
+      if (probeOpRef.current === opId) {
+        setProbing(false);
+      }
     }
   };
 
@@ -512,18 +584,31 @@ export const RemoteComputeSettingsSection: React.FC = () => {
         <div
           role="status"
           data-testid="remote-profile-notice"
-          className={`flex items-center gap-2 rounded-lg border border-sp-line px-3 py-2 text-xs ${
+          title={notice.detail ?? undefined}
+          className={`rounded-lg border border-sp-line px-3 py-2 space-y-1 text-xs ${
             notice.kind === "ok"
               ? "bg-sp-success-bg text-sp-success-text"
               : "bg-sp-danger-bg text-sp-danger-text"
           }`}
         >
-          {notice.kind === "ok" ? (
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
-          ) : (
-            <XCircle className="h-4 w-4 shrink-0" />
+          <div className="flex items-center gap-2">
+            {notice.kind === "ok" ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+            ) : (
+              <XCircle className="h-4 w-4 shrink-0" />
+            )}
+            <span>{notice.text}</span>
+          </div>
+          {notice.detail && (
+            <details className="pl-6 text-sp-text-muted">
+              <summary className="cursor-pointer select-none text-xs hover:text-sp-text-secondary">
+                {t("settings.remoteCompute.wsl2.diagnosticCodeLabel")}
+              </summary>
+              <code className="mt-1 block font-mono text-xs break-all">
+                {notice.detail}
+              </code>
+            </details>
           )}
-          <span>{notice.text}</span>
         </div>
       )}
 
@@ -1054,26 +1139,45 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                 ))}
               </div>
 
-              {probeError && (
-                <div
-                  role="alert"
-                  data-testid="remote-probe-error"
-                  title={probeError.detail ?? undefined}
-                  className="flex flex-wrap items-center gap-2 rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
-                >
-                  <span className="break-words">
-                    {t("settings.remoteCompute.probeFailed", { error: probeError.summary })}
-                  </span>
-                  {probeError.code && (
-                    <code
-                      data-testid="remote-probe-error-code"
-                      className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-surface/60 px-1.5 py-0.5 font-mono text-xs text-sp-text-muted shrink-0"
-                    >
-                      {probeError.code}
-                    </code>
-                  )}
-                </div>
-              )}
+              {probeError && (() => {
+                const isWsl2Err = isWsl2DiagnosticCode(probeError.code);
+                const rawDiag = probeError.detail ?? probeError.code ?? undefined;
+                return (
+                  <div
+                    role="alert"
+                    data-testid="remote-probe-error"
+                    title={rawDiag}
+                    className="rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 space-y-1 text-xs text-sp-danger-text"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="break-words">
+                        {t("settings.remoteCompute.probeFailed", { error: probeError.summary })}
+                      </span>
+                      {probeError.code && !isWsl2Err && (
+                        <code
+                          data-testid="remote-probe-error-code"
+                          className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-surface/60 px-1.5 py-0.5 font-mono text-xs text-sp-text-muted shrink-0"
+                        >
+                          {probeError.code}
+                        </code>
+                      )}
+                    </div>
+                    {isWsl2Err && rawDiag && (
+                      <details className="text-sp-text-muted">
+                        <summary className="cursor-pointer select-none text-xs hover:text-sp-text-secondary">
+                          {t("settings.remoteCompute.wsl2.diagnosticCodeLabel")}
+                        </summary>
+                        <code
+                          data-testid="remote-probe-error-code"
+                          className="mt-1 block font-mono text-xs break-all"
+                        >
+                          {rawDiag}
+                        </code>
+                      </details>
+                    )}
+                  </div>
+                );
+              })()}
 
               {probeResult && (
                 <div className="space-y-2 rounded-lg border border-sp-line bg-sp-card p-3 text-xs">
@@ -1110,13 +1214,45 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                     </span>
                   </div>
 
-                  {probeResult.preflight.blockers.length > 0 && (
-                    <ul className="list-disc pl-4 space-y-0.5 text-sp-danger-text">
-                      {probeResult.preflight.blockers.map((b, i) => (
-                        <li key={i}>{b}</li>
-                      ))}
-                    </ul>
-                  )}
+                  {probeResult.preflight.blockers.length > 0 && (() => {
+                    const translateDynamic = t as (key: string, params?: Record<string, string | number>) => string;
+                    const localizedBlockers = probeResult.preflight.blockers.map((b) => {
+                      const wsl2Code = extractAnyWsl2Code(b);
+                      return wsl2Code
+                        ? formatWsl2BlockerMessage(b, translateDynamic, probeResultDistroName)
+                        : { code: null as string | null, message: b, raw: b };
+                    });
+                    const rawWsl2Diagnostics = localizedBlockers
+                      .filter((entry) => Boolean(entry.code))
+                      .map((entry) => entry.raw);
+                    return (
+                      <div className="space-y-1">
+                        <ul className="list-disc pl-4 space-y-0.5 text-sp-danger-text">
+                          {localizedBlockers.map((entry, i) => (
+                            <li
+                              key={i}
+                              title={entry.code ? entry.raw : undefined}
+                              data-blocker-code={entry.code ?? undefined}
+                            >
+                              {entry.message}
+                            </li>
+                          ))}
+                        </ul>
+                        {rawWsl2Diagnostics.length > 0 && (
+                          <details className="text-sp-text-muted">
+                            <summary className="cursor-pointer select-none text-xs hover:text-sp-text-secondary">
+                              {t("settings.remoteCompute.wsl2.diagnosticCodeLabel")}
+                            </summary>
+                            <ul className="mt-1 space-y-0.5 font-mono text-xs break-all">
+                              {rawWsl2Diagnostics.map((raw, i) => (
+                                <li key={i}>{raw}</li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {probeResult.preflight.warnings.length > 0 && (
                     <ul className="list-disc pl-4 space-y-0.5 text-sp-warning-text">
