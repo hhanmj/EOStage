@@ -276,20 +276,31 @@ test("Step 05 InsarMintpyResultPanel places 4-col KPI grid and consolidated inli
 
 test("Step 04 InsarInversionTab uses centered 50/50 wide-screen split with paired parameter rows", async () => {
   setIfgManifestTestAdapterForTests({
-    listStacks: async () => ({ stacks: [SAMPLE_STACK] }),
-    importLocalDir: async () => ({ stack: SAMPLE_STACK }),
-    verifyStack: async () => ({ stack: SAMPLE_STACK }),
-    removeStack: async () => ({ removed: true }),
+    listManifests: async () => ({
+      stacks: [SAMPLE_STACK],
+      manifest_path: "/tmp/manifests/index.json",
+      reconciled_hyp3_count: 0,
+    }),
+    importLocalDir: async () => SAMPLE_STACK,
+    verifyStack: async () => SAMPLE_STACK,
+    removeStack: async () => true,
     prepareWorkspace: async () => ({
       stack_id: SAMPLE_STACK.stack_id,
+      effective_input_dir: "/tmp/stacks/mexico",
       workspace_dir: "/tmp/ws/mexico",
       unpacked_pair_count: 3,
       total_pair_count: 3,
       valid_bperp_count: 3,
+      cfg_path: "/tmp/ws/mexico/smallbaselineApp.cfg",
+      prep_script_path: "/tmp/ws/mexico/prepare.py",
+      bperp_file_path: "/tmp/ws/mexico/bperp.txt",
+      plot_script_path: "/tmp/ws/mexico/plot.py",
+      run_script_sh_path: "/tmp/ws/mexico/run.sh",
+      run_script_ps1_path: "/tmp/ws/mexico/run.ps1",
       generated_files: [],
       warnings: [],
     }),
-    openDir: async () => {},
+    openDir: async () => ({ opened: true, path: "/tmp/ws/mexico" }),
   });
 
   const view = render(
@@ -305,12 +316,23 @@ test("Step 04 InsarInversionTab uses centered 50/50 wide-screen split with paire
     </I18nProvider>,
   );
 
-  await waitFor(() => assert.ok(view.queryByTestId("insar-module-04-view") !== null));
+  await waitFor(() => {
+    const batchStatus = view.queryByTestId("insar-step04-batch-status");
+    assert.ok(batchStatus !== null);
+    assert.ok((batchStatus.textContent ?? "").includes(SAMPLE_STACK.name));
+  });
 
   const root = view.getByTestId("insar-module-04-view");
   assert.ok(hasClasses(root, ["@container"]));
+  assert.equal(root.className.includes("@5xl:overflow-hidden"), false);
+
+  const scrollShell = view.getByTestId("insar-step04-scroll-shell");
+  assert.ok(root !== scrollShell);
+  assert.ok(root.contains(scrollShell));
+  assert.ok(hasClasses(scrollShell, ["overflow-y-auto", "@5xl:overflow-hidden"]));
 
   const layoutGrid = view.getByTestId("insar-step04-layout-grid");
+  assert.ok(scrollShell.contains(layoutGrid));
   assert.ok(
     hasClasses(layoutGrid, ["max-w-[1560px]", "grid", "grid-cols-1", "@5xl:grid-cols-12", "gap-5"]),
     `expected balanced Step 04 layout grid, got: ${layoutGrid.className}`,

@@ -4803,8 +4803,12 @@ export function InsarInversionTab({
       {currentStep === "04" && (
         <div
           data-testid="insar-module-04-view"
-          className="flex-1 min-h-0 flex flex-col overflow-y-auto @5xl:overflow-hidden bg-sp-surface @container"
+          className="flex-1 min-h-0 flex flex-col overflow-hidden bg-sp-surface @container"
         >
+          <div
+            data-testid="insar-step04-scroll-shell"
+            className="flex-1 min-h-0 flex flex-col overflow-y-auto @5xl:overflow-hidden"
+          >
           <div
             data-testid="insar-step04-layout-grid"
             className="mx-auto w-full max-w-[1560px] @5xl:flex-1 @5xl:min-h-0 px-4 py-4 @5xl:px-5 grid grid-cols-1 @5xl:grid-cols-12 gap-5 items-start @5xl:items-stretch"
@@ -5565,6 +5569,7 @@ export function InsarInversionTab({
                 selectedStageKey={selectedLogStageKey}
               />
             </section>
+          </div>
           </div>
           </div>
         </div>
