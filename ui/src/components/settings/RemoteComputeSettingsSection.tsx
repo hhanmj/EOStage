@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -173,21 +173,41 @@ export const RemoteComputeSettingsSection: React.FC = () => {
 
   const [probeEngine, setProbeEngine] = useState<RemoteInsarEngineKind>("isce2_tops_stack");
   const [probing, setProbing] = useState(false);
-  const [probeResult, setProbeResult] = useState<RemotePreflightResponse | null>(null);
-  const [probeErrorRaw, setProbeErrorRaw] = useState<unknown>(null);
+  const [probeResultState, setProbeResultState] = useState<{
+    res: RemotePreflightResponse;
+    profileId: string;
+    distroName?: string;
+  } | null>(null);
+  const [probeErrorState, setProbeErrorState] = useState<{
+    err: unknown;
+    profileId: string;
+    distroName?: string;
+  } | null>(null);
+  const probeOpRef = useRef(0);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+
+  const probeResult =
+    probeResultState && probeResultState.profileId === selectedId
+      ? probeResultState.res
+      : null;
+  const probeResultDistroName =
+    probeResultState && probeResultState.profileId === selectedId
+      ? probeResultState.distroName
+      : undefined;
 
   const activeDistroName = draft.wsl2_target?.distro_name?.trim() || undefined;
 
   const probeError = useMemo(
     () =>
-      probeErrorRaw !== null
+      probeErrorState && probeErrorState.profileId === selectedId
         ? formatRemoteComputeError(
-            probeErrorRaw,
+            probeErrorState.err,
             t as (key: string, params?: Record<string, string | number>) => string,
-            { distroName: activeDistroName },
+            { distroName: probeErrorState.distroName },
           )
         : null,
-    [activeDistroName, probeErrorRaw, t],
+    [probeErrorState, selectedId, t],
   );
 
   const loadProfiles = useCallback(
@@ -235,20 +255,24 @@ export const RemoteComputeSettingsSection: React.FC = () => {
   }, [loadProfiles]);
 
   const handleSelectProfile = (record: RemoteSshProfileRecord) => {
+    probeOpRef.current += 1;
+    setProbing(false);
     setSelectedId(record.profile_id);
     setDraft(recordToDraft(record));
     setForceDeleteId(null);
-    setProbeResult(null);
-    setProbeErrorRaw(null);
+    setProbeResultState(null);
+    setProbeErrorState(null);
     setNotice(null);
   };
 
   const handleNewProfile = () => {
+    probeOpRef.current += 1;
+    setProbing(false);
     setSelectedId(null);
     setDraft(createBlankDraft());
     setForceDeleteId(null);
-    setProbeResult(null);
-    setProbeErrorRaw(null);
+    setProbeResultState(null);
+    setProbeErrorState(null);
     setNotice(null);
   };
 
@@ -363,9 +387,11 @@ export const RemoteComputeSettingsSection: React.FC = () => {
     setNotice(null);
     try {
       await deleteRemoteProfile(selectedId, force);
+      probeOpRef.current += 1;
+      setProbing(false);
       setForceDeleteId(null);
-      setProbeResult(null);
-      setProbeErrorRaw(null);
+      setProbeResultState(null);
+      setProbeErrorState(null);
       await loadProfiles();
       setNotice({ kind: "ok", text: t("settings.remoteCompute.deletedNotice") });
     } catch (err) {
@@ -407,9 +433,11 @@ export const RemoteComputeSettingsSection: React.FC = () => {
   const handleProbe = async () => {
     const activeProfileId = selectedId;
     if (!activeProfileId) return;
+    const opId = ++probeOpRef.current;
+    const capturedDistroName = draft.wsl2_target?.distro_name?.trim() || undefined;
     setProbing(true);
-    setProbeErrorRaw(null);
-    setProbeResult(null);
+    setProbeErrorState(null);
+    setProbeResultState(null);
 
     const engineMeta =
       REMOTE_ENGINE_OPTIONS.find((opt) => opt.engine === effectiveProbeEngine) ??
@@ -451,11 +479,27 @@ export const RemoteComputeSettingsSection: React.FC = () => {
 
     try {
       const res = await preflightRemoteCompute(spec);
-      setProbeResult(res);
+      if (probeOpRef.current !== opId || selectedIdRef.current !== activeProfileId) {
+        return;
+      }
+      setProbeResultState({
+        res,
+        profileId: activeProfileId,
+        distroName: capturedDistroName,
+      });
     } catch (err) {
-      setProbeErrorRaw(err);
+      if (probeOpRef.current !== opId || selectedIdRef.current !== activeProfileId) {
+        return;
+      }
+      setProbeErrorState({
+        err,
+        profileId: activeProfileId,
+        distroName: capturedDistroName,
+      });
     } finally {
-      setProbing(false);
+      if (probeOpRef.current === opId) {
+        setProbing(false);
+      }
     }
   };
 
@@ -1175,7 +1219,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                     const localizedBlockers = probeResult.preflight.blockers.map((b) => {
                       const wsl2Code = extractAnyWsl2Code(b);
                       return wsl2Code
-                        ? formatWsl2BlockerMessage(b, translateDynamic, activeDistroName)
+                        ? formatWsl2BlockerMessage(b, translateDynamic, probeResultDistroName)
                         : { code: null as string | null, message: b, raw: b };
                     });
                     const rawWsl2Diagnostics = localizedBlockers

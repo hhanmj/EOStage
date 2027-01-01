@@ -8,6 +8,7 @@ import { DownloadDestinationConfirmation } from "../DownloadDestinationConfirmat
 import { createDownloadAcquisitionDraft } from "../../lib/downloadDestinationConfirmation";
 import { createRouteRevisionController } from "../../lib/routeRevisionGuard";
 import {
+  aggregateWaybackGroupPeriods,
   buildWaybackSceneRows,
   canStartWaybackRowDownload,
   filterWaybackScenesForPeriods,
@@ -55,15 +56,21 @@ test("selecting 1 release out of 200 filters scenes to count=1 and multi-group s
   assert.equal(selectedRows.length, 1);
   assert.equal(selectedRows[0]?.scene_id, "wayback::10042");
 
-  // Multi-group checked-row confirmation unions periods across every snapshot group
+  // Multi-group checked-row confirmation unions and deduplicates periods across every snapshot group
   const multiSnaps = [
-    { waybackPeriods: [{ releaseNum: "10042", dateLabel: "2025-01-15" }] },
-    { waybackPeriods: [{ releaseNum: "10099", dateLabel: "2025-01-16" }] },
+    { isWayback: true, waybackPeriods: [{ releaseNum: "10042", dateLabel: "2025-01-15" }] },
+    {
+      isWayback: true,
+      waybackPeriods: [
+        { releaseNum: "10042", dateLabel: "2025-01-15" },
+        { releaseNum: "10099", dateLabel: "2025-01-16" },
+      ],
+    },
+    { isWayback: false, waybackPeriods: [{ releaseNum: "99999", dateLabel: "2025-01-20" }] },
   ];
-  const unionRows = filterWaybackScenesForPeriods(
-    all200Rows,
-    multiSnaps.flatMap((s) => s.waybackPeriods),
-  );
+  const aggregatedPeriods = aggregateWaybackGroupPeriods(multiSnaps);
+  assert.equal(aggregatedPeriods.length, 2);
+  const unionRows = filterWaybackScenesForPeriods(all200Rows, aggregatedPeriods);
   assert.deepEqual(
     unionRows.map((r) => r.scene_id).sort(),
     ["wayback::10042", "wayback::10099"],

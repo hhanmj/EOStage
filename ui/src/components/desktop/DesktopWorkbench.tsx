@@ -38,6 +38,7 @@ import {
   type WaybackPeriodSelection,
   type WaybackSyncedResultsPayload,
   type WaybackVersion,
+  aggregateWaybackGroupPeriods,
   buildWaybackSceneRows,
   canStartWaybackRowDownload,
   filterWaybackScenesForPeriods,
@@ -7179,6 +7180,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               finishCurrentSearchBusy();
               return false;
             }
+            if (!isRouteCurrentForModal()) {
+              finishCurrentSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-orbit",
               sourceBatchRevision: 0,
@@ -7493,9 +7498,37 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               ? Array.from(new Set(multiSnaps.flatMap((s) => s.zoomList))).sort((a, b) => a - b)
               : zoomList;
             const zoomLabel = combinedZooms.map((z) => `Z${z}`).join(",");
-            const scaledBatch = isWayback
-              ? scaleWaybackEstimateForPeriods(precheck, waybackPeriods.length)
+            const allWaybackPeriods = multiSnaps
+              ? aggregateWaybackGroupPeriods(multiSnaps)
+              : waybackPeriods;
+            const scaledBatch = isWayback && !multiSnaps
+              ? scaleWaybackEstimateForPeriods(precheck, allWaybackPeriods.length)
               : null;
+            const aggregateEstimatedBytes = multiSnaps
+              ? multiSnaps.reduce((sum, snap) => {
+                  const snapEst = estimateXyzTilesForBbox(snap.aoi, snap.zoomList, {
+                    source: snap.toolOptions.xyzTileSource,
+                    exportFormat: snap.toolOptions.xyzTileExportFormat,
+                    stitchMosaic: snap.toolOptions.xyzTileStitchMosaic,
+                    compression: snap.toolOptions.xyzTileCompression,
+                    includeOverviews: snap.toolOptions.xyzTileBuildPyramids,
+                    maxZoomOverride: snap.isWayback ? snap.toolOptions.xyzWaybackProbedMaxZoom : undefined,
+                    aoiGeometry: snap.aoiGeometry,
+                    clipToAoi: snap.toolOptions.xyzTileClipToAoi,
+                    coordSys: snap.toolOptions.xyzTileCoordSys,
+                    overlaySource: snap.toolOptions.xyzTileOverlaySource,
+                    customUrl: snap.customUrl,
+                    gridSplitMaxPx: snap.toolOptions.xyzTileGridSplitMaxPx ?? null,
+                  });
+                  if (!snapEst) return sum;
+                  const mult = snap.isWayback
+                    ? Math.max(1, new Set(snap.waybackPeriods.map((p) => p.releaseNum)).size)
+                    : 1;
+                  return sum + snapEst.totalEstimatedOutputBytes * mult;
+                }, 0)
+              : scaledBatch
+                ? scaledBatch.totalEstimatedOutputBytes
+                : precheck.totalEstimatedOutputBytes;
             const confirmProductIds = multiSnaps
               ? multiSnaps.flatMap((snap, idx) =>
                   snap.isWayback && snap.waybackPeriods.length > 0
@@ -7503,10 +7536,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     : snap.zoomList.map((z) => `xyz-tile-z${z}-${idx}`),
                 )
               : isWayback
-                ? waybackPeriods.flatMap((p) => zoomList.map((z) => `wayback-${p.releaseNum}-z${z}`))
+                ? allWaybackPeriods.flatMap((p) => zoomList.map((z) => `wayback-${p.releaseNum}-z${z}`))
                 : zoomList.map((z) => `xyz-tile-z${z}`);
             const confirmLabel = isWayback
-              ? `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${waybackPeriods.length} 期 · ${zoomLabel})`
+              ? `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${allWaybackPeriods.length} 期 · ${zoomLabel})`
               : `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${zoomLabel})`;
             const singleSnapshot: FrozenXyzSnapshot = {
               resourceId: "auxiliary.xyz-tiles.v1",
@@ -7534,12 +7567,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               frozenSelectedScenes: execOpts?.frozenSelectedScenes
                 ? [...execOpts.frozenSelectedScenes]
                 : isWayback
-                  ? filterWaybackScenesForPeriods(
-                      scenesRef.current,
-                      multiSnaps
-                        ? multiSnaps.flatMap((s) => s.waybackPeriods)
-                        : waybackPeriods,
-                    )
+                  ? filterWaybackScenesForPeriods(scenesRef.current, allWaybackPeriods)
                   : [],
               acquisition: {
                 kind: "generic_sar",
@@ -7559,9 +7587,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   output_crs: requestedOutputCrs,
                   overlay_source: requestedOverlaySource,
                   custom_header_names: customHeaderNames.length > 0 ? customHeaderNames : undefined,
-                  estimated_total_bytes: scaledBatch
-                    ? scaledBatch.totalEstimatedOutputBytes
-                    : precheck.totalEstimatedOutputBytes,
+                  estimated_total_bytes: aggregateEstimatedBytes,
                 },
               },
               destinationPrefill: prefillOut,
@@ -9477,6 +9503,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 : undefined,
               onFallbackAction: !isAntimeridianDem
                 ? () => {
+                    if (!isRouteCurrentForModal()) return;
                     setAutoConvertEllipsoid(false);
                     setExportSarscape(false);
                     void handleTriggerSearch({
@@ -9487,6 +9514,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   }
                 : undefined,
               onInstalledContinue: async () => {
+                  if (!isRouteCurrentForModal()) return;
                   await handleTriggerSearch(execOpts);
                 },
             },
@@ -9754,6 +9782,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     : undefined,
                   onFallbackAction: !isAntimeridianDem
                     ? () => {
+                        if (!isRouteCurrentForModal()) return;
                         setAutoConvertEllipsoid(false);
                         setExportSarscape(false);
                         void handleTriggerSearch({
@@ -9764,6 +9793,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       }
                     : undefined,
                   onInstalledContinue: async () => {
+                  if (!isRouteCurrentForModal()) return;
                   await handleTriggerSearch(execOpts);
                 },
                 });
@@ -9780,6 +9810,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               missingComponents: missing,
               reason: isAntimeridianDem ? "dem_antimeridian" : "dem_download_convert",
               onInstalledContinue: async () => {
+                  if (!isRouteCurrentForModal()) return;
                   await handleTriggerSearch(execOpts);
                 },
             });

@@ -428,6 +428,26 @@ export function filterWaybackScenesForPeriods(
 }
 
 /**
+ * Union Wayback release periods across multiple snapshot groups, deduplicating
+ * by `releaseNum` so visible counts and filters reflect all selected releases.
+ */
+export function aggregateWaybackGroupPeriods(
+  groups: readonly { isWayback: boolean; waybackPeriods: readonly WaybackPeriodSelection[] }[],
+): WaybackPeriodSelection[] {
+  const seen = new Set<string>();
+  const out: WaybackPeriodSelection[] = [];
+  for (const g of groups) {
+    if (!g.isWayback) continue;
+    for (const p of g.waybackPeriods) {
+      if (seen.has(p.releaseNum)) continue;
+      seen.add(p.releaseNum);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+/**
  * Return false when a row's frozen XYZ provenance explicitly records an empty
  * zoom selection (`[]`), preventing download submission with zero zooms.
  */

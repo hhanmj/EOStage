@@ -808,6 +808,73 @@ describe("NISAR GSLC gating, workbench execution wiring, and LocalWSL2 settings 
     assert.ok(noticeDetails.textContent?.includes("WSL2_INVALID_INSTALL_DIR"));
   });
 
+  it("RemoteComputeSettingsSection drops late probe errors when switching from distro A to distro B", async () => {
+    const profileA: RemoteSshProfileRecord = {
+      profile_id: "wsl2-alpha",
+      display_name: "Alpha WSL2",
+      target_kind: "local_wsl2",
+      wsl2_target: {
+        id: "local_wsl2:EOStage-Alpha",
+        distro_name: "EOStage-Alpha",
+        install_dir_win: "C:\\EOStage\\alpha",
+        work_root_posix: "/var/eostage",
+        conda_env_dir: "/opt/eostage-env",
+        gpu_enabled: false,
+        network_policy: "deny",
+      },
+      host: "",
+      port: 22,
+      user: "",
+      auth: { mode: "ssh_agent" },
+      host_key_policy: "strict_yes",
+      known_hosts_file: null,
+      proxy_jump: null,
+      default_zone_r_root: "/mnt/c/eostage",
+      default_zone_w_root: "/var/eostage",
+      default_partition: DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
+      default_account: null,
+      connect_timeout_secs: 20,
+    };
+    const profileB: RemoteSshProfileRecord = {
+      ...profileA,
+      profile_id: "wsl2-beta",
+      display_name: "Beta WSL2",
+      wsl2_target: {
+        ...profileA.wsl2_target!,
+        id: "local_wsl2:EOStage-Beta",
+        distro_name: "EOStage-Beta",
+      },
+    };
+
+    let rejectAlpha!: (err: unknown) => void;
+    setRemoteComputeTestAdapterForTests({
+      listProfiles: async () => [profileA, profileB],
+      preflight: async (spec) => {
+        if (spec.target_profile_id === "wsl2-alpha") {
+          return new Promise((_, reject) => {
+            rejectAlpha = reject;
+          });
+        }
+        throw new Error("unexpected beta probe");
+      },
+    });
+
+    const view = render(<RemoteComputeSettingsSection />);
+    await waitFor(() => view.getByTestId("remote-preflight-test-btn"));
+
+    // Start probe on Alpha, then switch to Beta before Alpha rejects
+    fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
+    fireEvent.click(view.getByTestId("remote-profile-item-wsl2-beta"));
+
+    await act(async () => {
+      rejectAlpha({ code: "WSL2_DISTRO_NOT_INSTALLED", context: "EOStage-Alpha missing" });
+      await Promise.resolve();
+    });
+
+    // Late Alpha rejection must NOT appear while Beta is selected
+    assert.equal(view.queryByTestId("remote-probe-error"), null);
+  });
+
   it("InsarStandardWorkbenchView explicitly rejects mixed NISAR HDF5 + Sentinel-1 TIFF/XML SBAS stacks in both preflight and launch", async () => {
     const invoked: string[] = [];
     let recipeUpdates = 0;
