@@ -898,7 +898,7 @@ export function InsarMintpyResultPanel({
   return (
     <section
       data-testid="insar-mintpy-result-panel"
-      className="rounded-sp-md border border-sp-line bg-sp-surface p-3 space-y-3"
+      className="rounded-sp-md border border-sp-line bg-sp-surface p-4 space-y-4"
     >
       {topSlot}
       {/* Header Bar with CRS / Grid / Epochs Telemetry */}
@@ -1181,144 +1181,6 @@ export function InsarMintpyResultPanel({
             )}
           </div>
           )}
-
-          {/* Synced velocity colorbar + Spatial Stats */}
-          <div className="space-y-2">
-            <InsarVelocityColorbar
-              vabs={p98Abs}
-              colormap={activeColormap}
-              stretchMode={activeStretchMode}
-              vmin={velocityVminOverride ?? overview.stats?.display_vmin_mm_yr}
-              vmax={velocityVmaxOverride ?? overview.stats?.display_vmax_mm_yr}
-              data-testid="insar-result-panel-colorbar"
-            />
-
-            {onChangeVelocityDisplay && (
-              <div
-                data-testid="insar-result-display-controls"
-                className="space-y-1.5 pt-1 text-xs"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <ColormapPickerPopover
-                    value={activeColormap}
-                    compact={true}
-                    testIdPrefix="insar-result-cmap"
-                    onChange={(cmap) => onChangeVelocityDisplay({ colormap: cmap })}
-                  />
-                  <div
-                    role="tablist"
-                    aria-label={t("panels.insarWorkbench.denoiseFilterLabel")}
-                    className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
-                  >
-                    {(
-                      [
-                        [0.4, "0.4", "panels.insarWorkbench.denoiseStandard"],
-                        [0.55, "0.55", "panels.insarWorkbench.denoiseStrict"],
-                        [0.0, "0", "panels.insarWorkbench.denoiseRaw"],
-                      ] as const
-                    ).map(([val, slug, labelKey]) => {
-                      const active = Math.abs(velocityMinSpatialCoh - val) < 0.01;
-                      return (
-                        <button
-                          key={slug}
-                          type="button"
-                          role="tab"
-                          data-testid={`insar-result-filter-${slug}`}
-                          aria-selected={active}
-                          onClick={() => onChangeVelocityDisplay({ minSpatialCoh: val })}
-                          className={cn(
-                            "h-6 rounded-sp-sm px-2 cursor-pointer whitespace-nowrap transition-colors",
-                            active
-                              ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
-                              : "text-sp-text-muted hover:text-sp-text",
-                          )}
-                        >
-                          {t(labelKey)}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-                <StretchRangeControl
-                  value={{
-                    mode: activeStretchMode,
-                    vabs: velocityVabsOverride ?? p98Abs,
-                    vmin:
-                      velocityVminOverride ??
-                      overview.stats?.display_vmin_mm_yr ??
-                      -p98Abs,
-                    vmax:
-                      velocityVmaxOverride ??
-                      overview.stats?.display_vmax_mm_yr ??
-                      p98Abs,
-                  }}
-                  autoVabs={p98Abs}
-                  unit={overview.unit || "mm/yr"}
-                  zeroAnchored={activePolarity.zeroAnchored}
-                  testIdPrefix="insar-result-stretch"
-                  onChange={(next) => {
-                    if (next.mode === "auto") {
-                      onChangeVelocityDisplay({
-                        stretchMode: "auto",
-                        vabsOverrideMmYr: null,
-                        vminOverrideMmYr: null,
-                        vmaxOverrideMmYr: null,
-                      });
-                    } else if (next.mode === "symmetric") {
-                      onChangeVelocityDisplay({
-                        stretchMode: "symmetric",
-                        vabsOverrideMmYr: next.vabs ?? null,
-                        vminOverrideMmYr: null,
-                        vmaxOverrideMmYr: null,
-                      });
-                    } else {
-                      onChangeVelocityDisplay({
-                        stretchMode: "asymmetric",
-                        vabsOverrideMmYr: null,
-                        vminOverrideMmYr: next.vmin ?? null,
-                        vmaxOverrideMmYr: next.vmax ?? null,
-                      });
-                    }
-                  }}
-                />
-              </div>
-            )}
-
-            {overview.stats && (
-              <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">
-                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-2">
-                  <div className="text-sp-text-muted">{t("panels.hyp3.kpiMinLos")}</div>
-                  <div className="font-mono font-semibold text-sp-text">
-                    {overview.stats.min_mm_yr != null
-                      ? `${overview.stats.min_mm_yr.toFixed(2)}`
-                      : "--"}
-                  </div>
-                </div>
-                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-2">
-                  <div className="text-sp-text-muted">{t("panels.hyp3.kpiMeanLos")}</div>
-                  <div className="font-mono font-semibold text-sp-text">
-                    {overview.stats.mean_mm_yr != null
-                      ? `${overview.stats.mean_mm_yr.toFixed(2)}`
-                      : "--"}
-                  </div>
-                </div>
-                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-2">
-                  <div className="text-sp-text-muted">{t("panels.hyp3.kpiMaxLos")}</div>
-                  <div className="font-mono font-semibold text-sp-text">
-                    {overview.stats.max_mm_yr != null
-                      ? `${overview.stats.max_mm_yr.toFixed(2)}`
-                      : "--"}
-                  </div>
-                </div>
-                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-2">
-                  <div className="text-sp-text-muted">{t("panels.hyp3.inversionValidPixelsLabel")}</div>
-                  <div className="font-mono font-semibold text-sp-text">
-                    {validPixelCount != null ? validPixelCount.toLocaleString() : "--"}
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
         </div>
 
         {/* Right: Single-Pixel & Multi-Point Time-Series Inspector */}
@@ -1790,6 +1652,148 @@ export function InsarMintpyResultPanel({
             </div>
           )}
         </div>
+        )}
+      </div>
+
+      {/* Full-Width Synced Colorbar, Consolidated Display Controls Toolbar & 4-Column LOS KPI Row */}
+      <div className="space-y-3 w-full">
+        <InsarVelocityColorbar
+          vabs={p98Abs}
+          colormap={activeColormap}
+          stretchMode={activeStretchMode}
+          vmin={velocityVminOverride ?? overview.stats?.display_vmin_mm_yr}
+          vmax={velocityVmaxOverride ?? overview.stats?.display_vmax_mm_yr}
+          data-testid="insar-result-panel-colorbar"
+        />
+
+        {onChangeVelocityDisplay && (
+          <div
+            data-testid="insar-result-display-controls"
+            className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <ColormapPickerPopover
+                value={activeColormap}
+                compact={true}
+                testIdPrefix="insar-result-cmap"
+                onChange={(cmap) => onChangeVelocityDisplay({ colormap: cmap })}
+              />
+              <div
+                role="tablist"
+                aria-label={t("panels.insarWorkbench.denoiseFilterLabel")}
+                className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
+              >
+                {(
+                  [
+                    [0.4, "0.4", "panels.insarWorkbench.denoiseStandard"],
+                    [0.55, "0.55", "panels.insarWorkbench.denoiseStrict"],
+                    [0.0, "0", "panels.insarWorkbench.denoiseRaw"],
+                  ] as const
+                ).map(([val, slug, labelKey]) => {
+                  const active = Math.abs(velocityMinSpatialCoh - val) < 0.01;
+                  return (
+                    <button
+                      key={slug}
+                      type="button"
+                      role="tab"
+                      data-testid={`insar-result-filter-${slug}`}
+                      aria-selected={active}
+                      onClick={() => onChangeVelocityDisplay({ minSpatialCoh: val })}
+                      className={cn(
+                        "h-6 rounded-sp-sm px-2 cursor-pointer whitespace-nowrap transition-colors",
+                        active
+                          ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
+                          : "text-sp-text-muted hover:text-sp-text",
+                      )}
+                    >
+                      {t(labelKey)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <StretchRangeControl
+              compactInline={true}
+              value={{
+                mode: activeStretchMode,
+                vabs: velocityVabsOverride ?? p98Abs,
+                vmin:
+                  velocityVminOverride ??
+                  overview.stats?.display_vmin_mm_yr ??
+                  -p98Abs,
+                vmax:
+                  velocityVmaxOverride ??
+                  overview.stats?.display_vmax_mm_yr ??
+                  p98Abs,
+              }}
+              autoVabs={p98Abs}
+              unit={overview.unit || "mm/yr"}
+              zeroAnchored={activePolarity.zeroAnchored}
+              testIdPrefix="insar-result-stretch"
+              onChange={(next) => {
+                if (next.mode === "auto") {
+                  onChangeVelocityDisplay({
+                    stretchMode: "auto",
+                    vabsOverrideMmYr: null,
+                    vminOverrideMmYr: null,
+                    vmaxOverrideMmYr: null,
+                  });
+                } else if (next.mode === "symmetric") {
+                  onChangeVelocityDisplay({
+                    stretchMode: "symmetric",
+                    vabsOverrideMmYr: next.vabs ?? null,
+                    vminOverrideMmYr: null,
+                    vmaxOverrideMmYr: null,
+                  });
+                } else {
+                  onChangeVelocityDisplay({
+                    stretchMode: "asymmetric",
+                    vabsOverrideMmYr: null,
+                    vminOverrideMmYr: next.vmin ?? null,
+                    vmaxOverrideMmYr: next.vmax ?? null,
+                  });
+                }
+              }}
+            />
+          </div>
+        )}
+
+        {overview.stats && (
+          <div
+            data-testid="insar-result-kpi-grid"
+            className="grid grid-cols-2 lg:grid-cols-4 gap-3 w-full text-xs tabular-nums"
+          >
+            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-3 py-2.5">
+              <div className="text-sp-text-muted">{t("panels.hyp3.kpiMinLos")}</div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-sp-text">
+                {overview.stats.min_mm_yr != null
+                  ? `${overview.stats.min_mm_yr.toFixed(2)}`
+                  : "--"}
+              </div>
+            </div>
+            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-3 py-2.5">
+              <div className="text-sp-text-muted">{t("panels.hyp3.kpiMeanLos")}</div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-sp-text">
+                {overview.stats.mean_mm_yr != null
+                  ? `${overview.stats.mean_mm_yr.toFixed(2)}`
+                  : "--"}
+              </div>
+            </div>
+            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-3 py-2.5">
+              <div className="text-sp-text-muted">{t("panels.hyp3.kpiMaxLos")}</div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-sp-text">
+                {overview.stats.max_mm_yr != null
+                  ? `${overview.stats.max_mm_yr.toFixed(2)}`
+                  : "--"}
+              </div>
+            </div>
+            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-3 py-2.5">
+              <div className="text-sp-text-muted">{t("panels.hyp3.inversionValidPixelsLabel")}</div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-sp-text">
+                {validPixelCount != null ? validPixelCount.toLocaleString() : "--"}
+              </div>
+            </div>
+          </div>
         )}
       </div>
 

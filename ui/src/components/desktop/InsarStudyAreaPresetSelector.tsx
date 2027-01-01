@@ -463,7 +463,7 @@ export function InsarStudyAreaPresetSelector({
   return (
     <section
       data-testid="insar-study-area-preset-section"
-      className="rounded-sp-sm border border-sp-line bg-sp-surface/60 p-2.5 space-y-2.5"
+      className="rounded-sp-sm border border-sp-line bg-sp-surface/60 p-3 space-y-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
@@ -524,7 +524,7 @@ export function InsarStudyAreaPresetSelector({
       <div
         role="group"
         aria-label={t("insarPresets.title")}
-        className="grid grid-cols-2 gap-1.5"
+        className="grid grid-cols-2 sm:grid-cols-3 gap-2"
       >
         {presets.map((preset) => {
           const isSelected = preset.id === selectedPresetId;
@@ -638,7 +638,7 @@ export function InsarStudyAreaPresetSelector({
               <div className="text-xs font-medium text-sp-text-secondary">
                 {t("insarPresets.validity.sectionTitle")}
               </div>
-              <div className="flex flex-col gap-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {dedupedBoundaries.map(({ primary: vb, extras }) => {
                   const limitKeys = BOUNDARY_LIMIT_KEYS[vb.code];
                   const limitText = limitKeys
@@ -771,19 +771,8 @@ export function InsarStudyAreaPresetSelector({
         />
       )}
 
-      <div className="space-y-2 pt-1 border-t border-sp-line">
-        <label className="flex items-center gap-2 cursor-pointer select-none text-xs text-sp-text">
-          <input
-            type="checkbox"
-            data-testid="insar-solid-earth-tides-toggle"
-            checked={solidEarthTides}
-            onChange={(e) => onChangeSolidEarthTides(e.target.checked)}
-            className="h-3.5 w-3.5 accent-sp-accent-fill"
-          />
-          <span>{t("insarPresets.solidEarthTidesLabel")}</span>
-        </label>
-
-        <div className="space-y-1">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start pt-2 border-t border-sp-line">
+        <div className="space-y-1 min-w-0">
           <label className="text-xs font-medium text-sp-text-secondary">
             {t("insarPresets.derampLabel")}
           </label>
@@ -804,19 +793,32 @@ export function InsarStudyAreaPresetSelector({
           />
         </div>
 
-        <label className="flex items-center gap-2 cursor-pointer select-none text-xs text-sp-text">
-          <input
-            type="checkbox"
-            data-testid="insar-topo-residual-toggle"
-            checked={topographicResidual}
-            onChange={(e) => onChangeTopographicResidual(e.target.checked)}
-            className="h-3.5 w-3.5 accent-sp-accent-fill"
-          />
-          <span>{t("insarPresets.topoResidualLabel")}</span>
-        </label>
+        <div className="rounded-sp-sm border border-sp-line bg-sp-card/60 px-2.5 py-2 space-y-1.5 min-w-0">
+          <label className="flex items-center gap-2 cursor-pointer select-none text-xs text-sp-text">
+            <input
+              type="checkbox"
+              data-testid="insar-solid-earth-tides-toggle"
+              checked={solidEarthTides}
+              onChange={(e) => onChangeSolidEarthTides(e.target.checked)}
+              className="h-3.5 w-3.5 accent-sp-accent-fill"
+            />
+            <span>{t("insarPresets.solidEarthTidesLabel")}</span>
+          </label>
+
+          <label className="flex items-center gap-2 cursor-pointer select-none text-xs text-sp-text">
+            <input
+              type="checkbox"
+              data-testid="insar-topo-residual-toggle"
+              checked={topographicResidual}
+              onChange={(e) => onChangeTopographicResidual(e.target.checked)}
+              className="h-3.5 w-3.5 accent-sp-accent-fill"
+            />
+            <span>{t("insarPresets.topoResidualLabel")}</span>
+          </label>
+        </div>
 
         {showStepFuncDate && (
-          <div className="space-y-1">
+          <div className="space-y-1 sm:col-span-2">
             <label
               htmlFor="insar-step-func-date-input"
               className="text-xs font-medium text-sp-text-secondary"

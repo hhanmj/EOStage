@@ -1,0 +1,378 @@
+import "@/test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test from "node:test";
+import React from "react";
+import { cleanup, render, waitFor } from "@testing-library/react";
+import { I18nProvider } from "@/i18n";
+import { INSAR_STUDY_AREA_PRESETS_FALLBACK } from "@/lib/insarEmpiricalPresets";
+import {
+  setIfgManifestTestAdapterForTests,
+  type IfgStackSummary,
+} from "@/shell/api/ifgManifest";
+import {
+  setInsarMintpyTestAdapterForTests,
+  type InsarModeQualityVerdict,
+} from "@/shell/api/insarMintpy";
+import type { Hyp3DinsarPairResult } from "@/shell/api/insarDinsar";
+import { InsarStudyAreaPresetSelector } from "./InsarStudyAreaPresetSelector";
+import { InsarModeQualityCard } from "./InsarModeQualityCard";
+import { InsarMintpyResultPanel, type MintpyOverviewData } from "./InsarMintpyResultPanel";
+import { InsarInversionTab } from "./InsarInversionTab";
+
+test.afterEach(() => {
+  cleanup();
+  setIfgManifestTestAdapterForTests(null);
+  setInsarMintpyTestAdapterForTests(null);
+});
+
+const SAMPLE_OVERVIEW: MintpyOverviewData = {
+  preview_png_data_url: "data:image/png;base64,iVBORw0KGgo=",
+  shape: [120, 160],
+  crs_epsg: 32614,
+  dates: ["20240101", "20240113", "20240125"],
+  unit: "mm/yr",
+  colormap: "roma",
+  reference_date: "20240101",
+  stats: {
+    min_mm_yr: -85.2,
+    max_mm_yr: 18.4,
+    mean_mm_yr: -4.1,
+    p98_abs_mm_yr: 60,
+    display_vabs_mm_yr: 60,
+    stretch_mode: "auto",
+    valid_sampled_pixels: 4200,
+    full_valid_pixels: 123456,
+  },
+};
+
+const SAMPLE_VERDICT: InsarModeQualityVerdict = {
+  schema_version: 1,
+  verdict_id: "verdict-layout-01",
+  mode: "linear+pyaps",
+  base_mode: "no",
+  corrected_mode: "pyaps",
+  status: "PASS",
+  reasons: [],
+  metrics: {
+    stable_rms: {
+      pixel_count: 5000,
+      no_median_mm: 2.1,
+      corrected_median_mm: 1.4,
+      no_p95_mm: 4.5,
+      corrected_p95_mm: 3.1,
+      median_ratio: 0.67,
+      p95_ratio: 0.69,
+    },
+    dem_correlation: {
+      no: 0.312,
+      corrected: 0.084,
+      magnitude_delta: -0.228,
+      corrected_abs: 0.084,
+    },
+    valid_pixels: {
+      no: 123456,
+      corrected: 120000,
+      retention_ratio: 0.972,
+    },
+    high_signal_retention: {
+      verification_status: "VERIFIED",
+      pixel_count: 850,
+      retention_ratio: 0.96,
+      correlation: 0.99,
+    },
+  },
+};
+
+const SAMPLE_DINSAR_PAIR: Hyp3DinsarPairResult = {
+  pair_id: "S1_20250101_20250113",
+  source_path: "/tmp/hyp3/pair",
+  reference_date: "2025-01-01",
+  secondary_date: "2025-01-13",
+  pass_direction: "ASCENDING",
+  baseline_m: 42.5,
+  reference_lat: 19.432,
+  reference_lon: -99.133,
+  bounds_latlon: [19.0, -99.6, 19.9, -98.7],
+  overlay_png_path: "/tmp/hyp3/pair/overlay.png",
+  overlay_data_url: "data:image/png;base64,iVBORw0KGgo=",
+  stats: {
+    min_mm: -45.2,
+    max_mm: 18.7,
+    p98_mm: 32.1,
+    median_coherence: 0.684,
+  },
+} as Hyp3DinsarPairResult;
+
+const SAMPLE_STACK: IfgStackSummary = {
+  stack_id: "stack-layout-01",
+  name: "Mexico-SBAS-Test",
+  source_kind: "hyp3",
+  source_deployment: "basic",
+  root_dir: "/tmp/stacks/mexico",
+  workspace_dir: "/tmp/ws/mexico",
+  product_count: 3,
+  ready_product_count: 3,
+  missing_path_count: 0,
+  incomplete_layer_count: 0,
+  corrupt_count: 0,
+  total_bytes: 1024 * 1024,
+  has_conncomp_all: true,
+  has_lv_phi_any: false,
+  epoch_dates: ["20240101", "20240113", "20240125"],
+  duplicate_pair_warnings: [],
+  job_types: ["INSAR_GAMMA"],
+  geometry_status: "aligned",
+  geometry_detail: null,
+  crs_epsg: 32614,
+  common_bounds: null,
+  needs_clip_align: false,
+  mintpy_ready: true,
+  warnings: [],
+  products: [],
+  created_at: "",
+  updated_at: "",
+};
+
+function hasClasses(el: Element, tokens: readonly string[]): boolean {
+  const cls = el.className.split(/\s+/);
+  return tokens.every((tok) => cls.includes(tok));
+}
+
+test("Step 04 preset selector uses 3-col presets, 2-col validity boundaries, and paired deramp/toggles", () => {
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarStudyAreaPresetSelector
+        presets={INSAR_STUDY_AREA_PRESETS_FALLBACK}
+        selectedPresetId="urban_subsidence"
+        onSelectPreset={() => {}}
+        solidEarthTides={false}
+        onChangeSolidEarthTides={() => {}}
+        deramp="linear"
+        onChangeDeramp={() => {}}
+        topographicResidual={true}
+        onChangeTopographicResidual={() => {}}
+        stepFuncDate=""
+        onChangeStepFuncDate={() => {}}
+        tropoMethod="pyaps"
+        unwrapErrorMethod="no"
+        coherenceThreshold={0.45}
+      />
+    </I18nProvider>,
+  );
+
+  const presetBtn = view.getByTestId("insar-preset-btn-urban_subsidence");
+  const presetGroup = presetBtn.parentElement;
+  assert.ok(presetGroup !== null);
+  assert.ok(
+    hasClasses(presetGroup, ["grid", "grid-cols-2", "sm:grid-cols-3", "gap-2"]),
+    `expected 3-col responsive preset grid, got: ${presetGroup.className}`,
+  );
+
+  const boundariesSection = view.getByTestId("insar-preset-validity-boundaries");
+  const boundaryGrid = boundariesSection.querySelector(".grid");
+  assert.ok(boundaryGrid !== null);
+  assert.ok(
+    hasClasses(boundaryGrid, ["grid", "grid-cols-1", "sm:grid-cols-2", "gap-2"]),
+    `expected 2-col validity boundary grid, got: ${boundaryGrid.className}`,
+  );
+
+  const derampSelect = view.getByTestId("insar-deramp-select");
+  const solidTidesToggle = view.getByTestId("insar-solid-earth-tides-toggle");
+  const topoResToggle = view.getByTestId("insar-topo-residual-toggle");
+  const derampGrid = derampSelect.closest(".grid");
+  assert.ok(derampGrid !== null);
+  assert.ok(
+    hasClasses(derampGrid, ["grid", "grid-cols-1", "sm:grid-cols-2"]),
+    `expected paired deramp/toggles grid, got: ${derampGrid.className}`,
+  );
+  assert.ok(derampGrid.contains(solidTidesToggle));
+  assert.ok(derampGrid.contains(topoResToggle));
+});
+
+test("InsarModeQualityCard uses 2x2/4-col gap-3 grid without forced nowrap overflow", () => {
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarModeQualityCard verdict={SAMPLE_VERDICT} />
+    </I18nProvider>,
+  );
+  const dl = view.getByTestId("insar-mode-quality-card").querySelector("dl");
+  assert.ok(dl !== null);
+  assert.ok(
+    hasClasses(dl, ["grid", "grid-cols-2", "xl:grid-cols-4", "gap-3"]),
+    `expected crisp 4-col quality grid, got: ${dl.className}`,
+  );
+  const dds = Array.from(dl.querySelectorAll("dd"));
+  assert.equal(dds.length, 4);
+  for (const dd of dds) {
+    assert.equal(dd.className.includes("whitespace-nowrap"), false);
+  }
+});
+
+test("Step 05 InsarMintpyResultPanel places 4-col KPI grid and consolidated inline display bar at full width", () => {
+  for (const hideInline of [false, true]) {
+    cleanup();
+    const view = render(
+      <I18nProvider initialLocale="zh-CN">
+        <InsarMintpyResultPanel
+          workspaceDir="/tmp/ws_mexico"
+          overview={SAMPLE_OVERVIEW}
+          pixelData={null}
+          correctionsReport={null}
+          weatherReport={null}
+          queryingPixel={false}
+          applyingCorrections={false}
+          checkingWeather={false}
+          exportingFormat={null}
+          deramp="linear"
+          troposphere="pyaps"
+          topographicResidual={true}
+          tempCohThreshold="0.60"
+          referenceLalo="auto"
+          referenceDate="auto"
+          fitModel="linear"
+          hideInlinePixelTimeSeries={hideInline}
+          onChangeDeramp={() => {}}
+          onChangeTroposphere={() => {}}
+          onChangeTopographicResidual={() => {}}
+          onChangeTempCohThreshold={() => {}}
+          onChangeReferenceLalo={() => {}}
+          onChangeReferenceDate={() => {}}
+          onChangeFitModel={() => {}}
+          onPickPixel={() => {}}
+          onApplyCorrections={() => {}}
+          onCheckWeather={() => {}}
+          onExportFormat={() => {}}
+          onChangeVelocityDisplay={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    const kpiGrid = view.getByTestId("insar-result-kpi-grid");
+    assert.ok(
+      hasClasses(kpiGrid, ["grid", "grid-cols-2", "lg:grid-cols-4", "gap-3", "w-full"]),
+      `expected full-width 4-col KPI grid, got: ${kpiGrid.className}`,
+    );
+    assert.equal(kpiGrid.children.length, 4);
+
+    // KPI grid must sit outside the pixel-timeseries split row so it always spans 100% width.
+    const inlineCard = view.queryByTestId("insar-pixel-timeseries-card");
+    if (inlineCard !== null) {
+      assert.equal(inlineCard.parentElement?.contains(kpiGrid), false);
+    }
+
+    const displayControls = view.getByTestId("insar-result-display-controls");
+    assert.ok(
+      hasClasses(displayControls, ["flex", "flex-wrap", "items-center", "justify-between", "gap-3"]),
+      `expected consolidated horizontal controls bar, got: ${displayControls.className}`,
+    );
+
+    const stretchControl = view.getByTestId("insar-result-stretch-control");
+    assert.ok(
+      hasClasses(stretchControl, ["flex", "flex-wrap", "items-center", "gap-2"]),
+      `expected compact inline stretch control, got: ${stretchControl.className}`,
+    );
+  }
+});
+
+test("Step 04 InsarInversionTab uses centered 50/50 wide-screen split with paired parameter rows", async () => {
+  setIfgManifestTestAdapterForTests({
+    listStacks: async () => ({ stacks: [SAMPLE_STACK] }),
+    importLocalDir: async () => ({ stack: SAMPLE_STACK }),
+    verifyStack: async () => ({ stack: SAMPLE_STACK }),
+    removeStack: async () => ({ removed: true }),
+    prepareWorkspace: async () => ({
+      stack_id: SAMPLE_STACK.stack_id,
+      workspace_dir: "/tmp/ws/mexico",
+      unpacked_pair_count: 3,
+      total_pair_count: 3,
+      valid_bperp_count: 3,
+      generated_files: [],
+      warnings: [],
+    }),
+    openDir: async () => {},
+  });
+
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarInversionTab
+        active={true}
+        activeSubStep="04"
+        jobs={[]}
+        selectedBatchName={SAMPLE_STACK.name}
+        onSelectBatchName={() => {}}
+        inspectExternalGisOverride={async () => null}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => assert.ok(view.queryByTestId("insar-module-04-view") !== null));
+
+  const root = view.getByTestId("insar-module-04-view");
+  assert.ok(hasClasses(root, ["@container"]));
+
+  const layoutGrid = view.getByTestId("insar-step04-layout-grid");
+  assert.ok(
+    hasClasses(layoutGrid, ["max-w-[1560px]", "grid", "grid-cols-1", "@5xl:grid-cols-12", "gap-5"]),
+    `expected balanced Step 04 layout grid, got: ${layoutGrid.className}`,
+  );
+
+  const leftPane = view.getByTestId("insar-step04-left-pane");
+  assert.ok(hasClasses(leftPane, ["@5xl:col-span-6"]));
+  assert.equal(leftPane.className.includes("w-[336px]"), false);
+
+  const rightPane = view.getByTestId("insar-step04-right-pane");
+  assert.ok(hasClasses(rightPane, ["@5xl:col-span-6"]));
+
+  const cohRefGrid = view.getByTestId("insar-step04-paired-coherence-ref");
+  assert.ok(hasClasses(cohRefGrid, ["grid", "grid-cols-1", "sm:grid-cols-2", "gap-3"]));
+  assert.ok(cohRefGrid.contains(view.getByTestId("insar-coherence-thresh-input")));
+  assert.ok(cohRefGrid.contains(view.getByTestId("insar-ref-lalo-input")));
+
+  const tropoUnwrapGrid = view.getByTestId("insar-step04-paired-tropo-unwrap");
+  assert.ok(hasClasses(tropoUnwrapGrid, ["grid", "grid-cols-1", "sm:grid-cols-2", "gap-3"]));
+  assert.ok(tropoUnwrapGrid.contains(view.getByTestId("insar-tropo-method-select")));
+  assert.ok(tropoUnwrapGrid.contains(view.getByTestId("insar-unwrap-method-select")));
+  assert.ok(tropoUnwrapGrid.querySelector(".sm\\:col-span-2") !== null);
+});
+
+test("Step 05 InsarInversionTab renders wide-screen 2-column D-InSAR hero card", async () => {
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarInversionTab
+        active={true}
+        activeSubStep="05"
+        workflowFamily="dinsar"
+        activeDinsarPair={SAMPLE_DINSAR_PAIR}
+        jobs={[]}
+        selectedBatchName={null}
+        onSelectBatchName={() => {}}
+        onReopenActiveDinsarMap={() => {}}
+        onOpenLocalHyp3DinsarPair={() => {}}
+        inspectExternalGisOverride={async () => null}
+      />
+    </I18nProvider>,
+  );
+
+  await waitFor(() => assert.ok(view.queryByTestId("insar-step05-dinsar-summary-card") !== null));
+
+  const viewRoot = view.getByTestId("insar-module-05-view");
+  assert.ok(hasClasses(viewRoot, ["@container"]));
+
+  const card = view.getByTestId("insar-step05-dinsar-summary-card");
+  assert.ok(hasClasses(card, ["mx-auto", "w-full", "max-w-[1280px]"]));
+
+  const heroGrid = view.getByTestId("insar-step05-dinsar-hero-grid");
+  assert.ok(hasClasses(heroGrid, ["grid", "grid-cols-1", "@5xl:grid-cols-12", "gap-6"]));
+
+  const leftCol = heroGrid.children[0];
+  const rightCol = heroGrid.children[1];
+  assert.ok(hasClasses(leftCol, ["@5xl:col-span-7"]));
+  assert.ok(hasClasses(rightCol, ["@5xl:col-span-5"]));
+  assert.ok(leftCol.contains(view.getByTestId("insar-step05-dinsar-preview-img")));
+  assert.ok(rightCol.contains(view.getByTestId("insar-step05-reopen-dinsar-map-btn")));
+
+  const kpiGrid = view.getByTestId("insar-step05-dinsar-kpi-grid");
+  assert.ok(hasClasses(kpiGrid, ["grid", "grid-cols-2", "gap-3"]));
+  assert.ok(rightCol.contains(kpiGrid));
+  assert.ok(rightCol.contains(view.getByTestId("insar-step05-hyp3-pair-bar")));
+});

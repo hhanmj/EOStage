@@ -361,22 +361,22 @@ export function InsarModeQualityCard({
         {t("panels.hyp3.inversionModeQualitySuccessNotice")}
       </p>
 
-      <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs tabular-nums xl:grid-cols-4">
+      <dl className="grid grid-cols-2 xl:grid-cols-4 gap-3 text-xs tabular-nums">
         <div className="min-w-0">
           <dt className="text-sp-text-muted">{t("panels.hyp3.inversionModeQualityStableRms")}</dt>
-          <dd className="whitespace-nowrap font-mono text-sp-text" title={`P95 ${formatNumber(stable?.no_p95_mm)} → ${formatNumber(stable?.corrected_p95_mm)} mm`}>
+          <dd className="font-mono text-sp-text break-words" title={`P95 ${formatNumber(stable?.no_p95_mm)} → ${formatNumber(stable?.corrected_p95_mm)} mm`}>
             {formatNumber(stable?.no_median_mm)} → {formatNumber(stable?.corrected_median_mm)} mm
           </dd>
         </div>
         <div className="min-w-0">
           <dt className="text-sp-text-muted">{t("panels.hyp3.inversionModeQualityDem")}</dt>
-          <dd className="whitespace-nowrap font-mono text-sp-text">
+          <dd className="font-mono text-sp-text break-words">
             {formatNumber(dem?.no, 3)} → {formatNumber(dem?.corrected, 3)}
           </dd>
         </div>
         <div className="min-w-0">
           <dt className="text-sp-text-muted">{t("panels.hyp3.inversionModeQualitySignal")}</dt>
-          <dd className="whitespace-nowrap font-mono text-sp-text">
+          <dd className="font-mono text-sp-text break-words">
             {signal?.verification_status !== "VERIFIED"
               ? t("panels.hyp3.inversionModeQualitySignalUnverified")
               : formatPercent(signal?.retention_ratio)}
@@ -384,7 +384,7 @@ export function InsarModeQualityCard({
         </div>
         <div className="min-w-0">
           <dt className="text-sp-text-muted">{t("panels.hyp3.inversionModeQualityValid")}</dt>
-          <dd className="whitespace-nowrap font-mono text-sp-text">
+          <dd className="font-mono text-sp-text break-words">
             {formatPixelCount(valid?.no)} → {formatPixelCount(valid?.corrected)} ({formatPercent(valid?.retention_ratio)})
           </dd>
         </div>
