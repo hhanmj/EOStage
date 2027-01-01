@@ -15192,6 +15192,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         network_proxy: translate("settings.categories.networkProxy"),
         plugins_skills: translate("settings.categories.pluginsSkills"),
         runtime_tools: translate("settings.categories.runtimeTools"),
+        remote_compute: translate("settings.categories.remoteCompute"),
         web_search: translate("settings.categories.webSearch"),
         network: translate("settings.categories.network"),
         usage_stats: translate("settings.categories.usageStats"),

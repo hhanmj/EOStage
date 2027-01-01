@@ -517,6 +517,35 @@ const NATIVE_REMOTE_SENSING_SKILL_IDS = new Set([
   "gacos-ztd-atmo",
 ]);
 
+export function getResponsiveSkillCardSpanClass(index: number, count: number): string {
+  if (count <= 1) {
+    return "md:col-span-2 xl:col-span-12";
+  }
+  const mdSpan = count % 2 === 1 && index === count - 1 ? "md:col-span-2" : "md:col-span-1";
+  let xlSpan: string;
+  if (count % 4 === 0) {
+    xlSpan = "xl:col-span-3";
+  } else if (count % 3 === 0) {
+    xlSpan = "xl:col-span-4";
+  } else if (count % 4 === 1) {
+    // count >= 5: pack leading rows of 4, then 3, then 2 (e.g. 13 = 4+4+3+2, 5 = 3+2).
+    if (index < count - 5) {
+      xlSpan = "xl:col-span-3";
+    } else if (index < count - 2) {
+      xlSpan = "xl:col-span-4";
+    } else {
+      xlSpan = "xl:col-span-6";
+    }
+  } else if (count % 4 === 2) {
+    // e.g. 14 = 4+4+4+2, 2 = 2
+    xlSpan = index < count - 2 ? "xl:col-span-3" : "xl:col-span-6";
+  } else {
+    // count % 4 === 3: e.g. 7 = 4+3, 3 = 3
+    xlSpan = index < count - 3 ? "xl:col-span-3" : "xl:col-span-4";
+  }
+  return `${mdSpan} ${xlSpan}`;
+}
+
 export function PluginsAndSkillsPage({
   initialTab,
   onNavigate: _onNavigate,
@@ -3948,8 +3977,11 @@ export function PluginsAndSkillsPage({
                 {t("shell.pluginsPage.geoscienceSkillsHeading")}
               </h2>
 
-              <div className="sp-grid-cards-md">
-                {filteredSkills.map((rawSkill) => {
+              <div
+                data-testid="skills-builtin-grid"
+                className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-3.5"
+              >
+                {filteredSkills.map((rawSkill, skillIndex) => {
                   const skill = localizeAgentSkillForDisplay(rawSkill, locale);
                   const isCopied = copiedSkillId === skill.id;
                   const isEnabled = !disabledSkillIds.has(skill.id);
@@ -3962,7 +3994,8 @@ export function PluginsAndSkillsPage({
                       key={skill.id}
                       data-testid={`skill-card-${skill.id}`}
                       className={cn(
-                        "rounded-sp-md border bg-sp-surface p-4 transition-colors flex flex-col justify-between",
+                        getResponsiveSkillCardSpanClass(skillIndex, filteredSkills.length),
+                        "overflow-hidden rounded-sp-md border bg-sp-surface p-3.5 transition-colors flex flex-col justify-between",
                         inspectedSkillId === skill.id
                           ? "border-sp-text-secondary bg-sp-card/40"
                           : "border-sp-line hover:bg-sp-card/30",
@@ -4022,9 +4055,9 @@ export function PluginsAndSkillsPage({
                         </div>
                       </div>
 
-                      {/* 卡片底部操作栏：查看文件 + 复制 与 1-click 启停并排，保证窄屏不折行 */}
+                      {/* 卡片底部操作栏：查看文件 + 复制 与 1-click 启停并排，窄屏或长文案时自动折行避免溢出 */}
                       <div className="mt-3.5 pt-2.5 border-t border-sp-line/60">
-                        <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-2">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <button
                               type="button"

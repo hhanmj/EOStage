@@ -1117,10 +1117,13 @@ export function InsarNodeInspector({
             value={strVal}
             disabled={locked || isPlanned}
             options={[
-              { value: "no", label: "no" },
-              { value: "bridging", label: "bridging" },
-              { value: "phase_closure", label: "phase_closure" },
-              { value: "bridging+phase_closure", label: "bridging+phase_closure" },
+              { value: "no", label: t("panels.hyp3.inversionUnwrapNo") },
+              { value: "bridging", label: t("panels.hyp3.inversionUnwrapBridging") },
+              { value: "phase_closure", label: t("panels.hyp3.inversionUnwrapPhaseClosure") },
+              {
+                value: "bridging+phase_closure",
+                label: t("panels.hyp3.inversionUnwrapBridgingPhaseClosure"),
+              },
             ]}
             onChange={(v) => onUpdateParam(key, v)}
           />

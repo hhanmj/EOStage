@@ -244,7 +244,7 @@ test("DesktopTitlebar enforces narrow-window grid, Project = Workspace SSOT (no 
 
   // Topbar enforces Project = Workspace SSOT (never displays split workspace switcher or workspace name)
   const viewSwitcherBtn = view.getByTestId("titlebar-workspace-switcher");
-  assert.ok(viewSwitcherBtn.className.includes("max-w-[160px]"));
+  assert.ok(viewSwitcherBtn.className.includes("max-w-[200px]"));
   assert.ok(viewSwitcherBtn.className.includes("focus:outline-none"));
   assert.ok(viewSwitcherBtn.className.includes("focus-visible:ring-1"));
   assert.equal(viewSwitcherBtn.textContent?.includes(SAMPLE_WORKSPACES[1].name), false);

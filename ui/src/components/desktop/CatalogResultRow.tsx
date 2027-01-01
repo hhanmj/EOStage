@@ -886,7 +886,7 @@ export const CatalogResultRow = React.memo(function CatalogResultRow({
             }
 
             const line2Items: React.ReactNode[] = [];
-            if (acqDate) {
+            if (acqDate && !isWaybackRow) {
               line2Items.push(<span key="date" className="tabular-nums whitespace-nowrap">{acqDate}</span>);
             }
             if (metaDisplay.category === "optical") {

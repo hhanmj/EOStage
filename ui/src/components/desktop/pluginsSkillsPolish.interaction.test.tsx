@@ -14,6 +14,7 @@ import { render, cleanup, fireEvent } from "../../test-utils/render-harness";
 import {
   PluginsAndSkillsPage,
   MARKETPLACE_PLUGIN_SUITES,
+  getResponsiveSkillCardSpanClass,
 } from "./PluginsAndSkillsPage";
 import {
   splitFilenameMiddle,
@@ -110,6 +111,42 @@ test("4 plugin cards render in a 2x2 symmetric grid with Secondary outlined add 
   assert.ok(grid.className.includes("grid-cols-1"));
   assert.ok(grid.className.includes("md:grid-cols-2"));
   assert.equal(grid.className.includes("sp-grid-cards-md"), false);
+
+  const skillsGrid = view.getByTestId("skills-builtin-grid");
+  assert.ok(skillsGrid.className.includes("xl:grid-cols-12"));
+  assert.equal(skillsGrid.className.includes("sp-grid-cards-md"), false);
+
+  // Verify exact per-row span packing on xl (12-col) and md (2-col): every row sums exactly to 12 / 2
+  const parseSpan = (cls: string, prefix: string) => {
+    const match = cls.match(new RegExp(`${prefix}:col-span-(\\d+)`));
+    return match ? Number(match[1]) : 0;
+  };
+  const assertExactRows = (spans: number[], rowWidth: number, label: string) => {
+    let rowSum = 0;
+    for (let i = 0; i < spans.length; i += 1) {
+      const span = spans[i];
+      assert.ok(span > 0 && span <= rowWidth, `${label} i=${i} invalid span ${span}`);
+      rowSum += span;
+      assert.ok(rowSum <= rowWidth, `${label} i=${i} overflowed row (${rowSum} > ${rowWidth})`);
+      if (rowSum === rowWidth) {
+        rowSum = 0;
+      }
+    }
+    assert.equal(rowSum, 0, `${label} left incomplete trailing row (${rowSum}/${rowWidth})`);
+  };
+  for (const count of [1, 4, 9, 13, 14, 40, 2, 3, 5, 6, 7, 10]) {
+    const xlSpans: number[] = [];
+    const mdSpans: number[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const cls = getResponsiveSkillCardSpanClass(i, count);
+      xlSpans.push(parseSpan(cls, "xl"));
+      mdSpans.push(parseSpan(cls, "md"));
+    }
+    assertExactRows(xlSpans, 12, `count=${count} xl`);
+    assertExactRows(mdSpans, 2, `count=${count} md`);
+  }
+  // Singleton result spans full width on both md and xl
+  assert.equal(getResponsiveSkillCardSpanClass(0, 1), "md:col-span-2 xl:col-span-12");
 
   assert.equal(MARKETPLACE_PLUGIN_SUITES.length, 4);
   for (const suite of MARKETPLACE_PLUGIN_SUITES) {

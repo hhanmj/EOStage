@@ -128,10 +128,15 @@ describe("EgmsCatalogPanel", () => {
     );
 
     assert.ok(view.getByTestId("egms-attribution-footer").textContent?.includes(EGMS_ATTRIBUTION));
-    assert.ok(view.getByTestId("egms-provenance-badge").textContent?.includes("Official Copernicus"));
+    const provBadge = view.getByTestId("egms-provenance-badge");
+    assert.ok(provBadge.textContent?.includes("Official Copernicus"));
+    assert.equal(provBadge.className.includes("bg-sp-accent-strong"), false);
+    assert.ok(view.getByTestId("egms-idle-guidance"));
 
     fireEvent.click(view.getByTestId("egms-ortho-E"));
-    fireEvent.change(view.getByTestId("egms-release-select"), { target: { value: "2019-2023" } });
+    const releaseCombo = view.getByTestId("egms-release-select");
+    fireEvent.click(releaseCombo);
+    fireEvent.click(view.getByRole("option", { name: "2019-2023" }));
     assert.ok(view.getByTestId("egms-archived-release-notice"));
 
     fireEvent.click(view.getByTestId("egms-mirror-toggle"));
@@ -336,7 +341,8 @@ describe("EgmsCatalogPanel", () => {
       MESSAGES["zh-CN"].panels.catalogModal.egmsNav,
       MESSAGES["zh-CN"].panels.catalogModal.egmsNavBadge,
     ].join(" ");
-    assert.equal(/脚印|足迹/.test(zhStrings), false, "zh-CN EGMS strings must use 范围 only");
+    assert.equal(/脚印|足迹|爆发段/.test(zhStrings), false, "zh-CN EGMS strings must use 范围 and Burst only");
+    assert.ok(zhStrings.includes("Burst"));
     assert.ok(zhStrings.includes("范围"));
   });
 

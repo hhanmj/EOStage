@@ -373,6 +373,14 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
         rationale: "High relief (>1000 m) creates strong stratified tropospheric delay that mimics elevation-dependent slope creep."
       },
       {
+        code: "VB_ALPINE_NO_HEIGHT_CORRELATION",
+        metric: "tropo_method",
+        cBandLimit: "gacos | pyaps | opera (never height_correlation)",
+        lBandLimit: "gacos | pyaps | opera (never height_correlation)",
+        action: "use_weather_model_tropo",
+        rationale: "Empirical phase-elevation regression (height_correlation) can absorb elevation-correlated alpine slope creep."
+      },
+      {
         code: "VB_ALPINE_CONNCOMP_AREA",
         metric: "unwrap_conn_comp_min_area",
         cBandLimit: "<= 1000 px (recommended 500 px at 40 m)",
@@ -820,10 +828,10 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       {
         code: "VB_PERMAFROST_MIN_TIME_SPAN",
         metric: "stack_span_years",
-        cBandLimit: ">= 1.5 years (recommended >= 2.0 years)",
+        cBandLimit: ">= 2.0 years",
         lBandLimit: ">= 1.5 years (recommended >= 2.0 years)",
         action: "extend_time_series_span",
-        rationale: "Short spans (<1.5 yr) cannot separate multi-year permafrost degradation from seasonal freeze-thaw oscillation."
+        rationale: "Short spans (C-band < 2.0 yr; L-band < 1.5 yr, >= 2.0 yr recommended) cannot separate multi-year permafrost degradation from seasonal freeze-thaw oscillation."
       },
       {
         code: "VB_PERMAFROST_WINTER_BRIDGE",
@@ -845,9 +853,9 @@ export const INSAR_STUDY_AREA_PRESETS_FALLBACK: readonly InsarEmpiricalPresetSpe
       {
         code: "INSAR_WARN_PERMAFROST_SHORT_TIME_SPAN",
         severity: "warning",
-        triggerCondition: "stack_span_years < 1.5",
-        message: "Time-series span is shorter than 1.5 years, making secular permafrost trend inseparable from seasonal freeze-thaw.",
-        mitigation: "Extend stack to >=2.0 years with annual winter-to-winter bridging pairs and timeFunc.periodic = 1.0,0.5."
+        triggerCondition: "stack_span_years < 2.0 (C-band) or < 1.5 (L-band)",
+        message: "Time-series span is too short for this radar band, making secular permafrost trend inseparable from seasonal freeze-thaw.",
+        mitigation: "Extend stack to >=2.0 years (C-band) or >=1.5 years (L-band) with annual winter-to-winter bridging pairs and timeFunc.periodic = 1.0,0.5."
       }
     ],
     forbiddenConfigs: [

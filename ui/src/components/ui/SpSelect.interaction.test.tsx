@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React, { useState } from "react";
 import { render, cleanup, fireEvent } from "../../test-utils/render-harness";
-import { screen } from "@testing-library/react";
+import { screen, act } from "@testing-library/react";
 import { SpSelect, type SpSelectOption } from "./SpSelect";
 
 test.afterEach(() => {
@@ -159,4 +159,136 @@ test("SpSelect closes portaled listbox when scrolled outside its clipping ancest
   fireEvent.scroll(ancestor);
   assert.strictEqual(trigger.getAttribute("aria-expanded"), "false");
   assert.ok(screen.queryByRole("listbox", { name: "滚动裁剪测试" }) === null);
+});
+
+test("SpSelect never overlaps trigger, flips strictly above when space below is tight, and caps maxHeight to available space", () => {
+  const origInnerHeight = window.innerHeight;
+  Object.defineProperty(window, "innerHeight", { value: 320, configurable: true });
+  try {
+    const richOptions: SpSelectOption[] = Array.from({ length: 8 }, (_, idx) => ({
+      value: `opt-${idx}`,
+      label: `Option ${idx + 1}`,
+      description: `Description line for option ${idx + 1}`,
+    }));
+    render(
+      <SpSelect
+        data-testid="flip-select"
+        value="opt-0"
+        onChange={() => {}}
+        options={richOptions}
+        aria-label="图源选择"
+      />
+    );
+    const trigger = screen.getByTestId("flip-select");
+    const origRect = trigger.getBoundingClientRect.bind(trigger);
+
+    // Case 1: Near bottom (bottom=290 in 320px viewport -> only 18px below, 250px above) -> flips strictly ABOVE trigger
+    trigger.getBoundingClientRect = () =>
+      ({ ...origRect(), top: 262, bottom: 290, left: 20, right: 220, width: 200, height: 28, x: 20, y: 262, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.click(trigger);
+    let listbox = screen.getByRole("listbox", { name: "图源选择" });
+    const bottomOffset = Number.parseFloat(listbox.style.bottom);
+    const topOffset = listbox.style.top ? Number.parseFloat(listbox.style.top) : Number.NaN;
+    assert.ok(Number.isNaN(topOffset), "flipped-up listbox should anchor with bottom, not top");
+    assert.equal(bottomOffset, 320 - 262 + 4);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 250);
+    fireEvent.keyDown(trigger, { key: "Escape" });
+
+    // Case 2: Near top (top=20, bottom=48 -> 260px below, only 8px above) -> stays strictly BELOW trigger
+    trigger.getBoundingClientRect = () =>
+      ({ ...origRect(), top: 20, bottom: 48, left: 20, right: 220, width: 200, height: 28, x: 20, y: 20, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.click(trigger);
+    listbox = screen.getByRole("listbox", { name: "图源选择" });
+    assert.equal(Number.parseFloat(listbox.style.top), 52);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 260);
+    fireEvent.keyDown(trigger, { key: "Escape" });
+
+    // Case 3: Tight space below AND above (120px viewport, trigger top=40 bottom=68 -> spaceAbove=28, spaceBelow=40 < 56px option height)
+    // Falls back to viewport-clamped anchor [margin, vh - margin] so >= 1 complete option is visible and usable.
+    Object.defineProperty(window, "innerHeight", { value: 120, configurable: true });
+    trigger.getBoundingClientRect = () =>
+      ({ ...origRect(), top: 40, bottom: 68, left: 20, right: 220, width: 200, height: 28, x: 20, y: 40, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.click(trigger);
+    listbox = screen.getByRole("listbox", { name: "图源选择" });
+    assert.equal(Number.parseFloat(listbox.style.top), 8);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) >= 56, `expected >= 1 complete option height, got ${listbox.style.maxHeight}`);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 104, `expected maxHeight <= 104, got ${listbox.style.maxHeight}`);
+    fireEvent.keyDown(trigger, { key: "Escape" });
+
+    // Case 4: Zero space below AND above (36px viewport) -> accessible non-zero bounded maxHeight inside viewport, never 0px
+    Object.defineProperty(window, "innerHeight", { value: 36, configurable: true });
+    trigger.getBoundingClientRect = () =>
+      ({ ...origRect(), top: 4, bottom: 32, left: 20, right: 220, width: 200, height: 28, x: 20, y: 4, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.click(trigger);
+    listbox = screen.getByRole("listbox", { name: "图源选择" });
+    assert.equal(Number.parseFloat(listbox.style.top), 8);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) > 0, `open listbox must never render with maxHeight 0, got ${listbox.style.maxHeight}`);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 20, `expected clamped to vh - 2*margin (20), got ${listbox.style.maxHeight}`);
+    assert.equal(listbox.style.overflowY, "auto");
+
+    // Case 5: Keyboard navigation wires aria-activedescendant and calls scrollIntoView
+    const scrolledIds: string[] = [];
+    const options = Array.from(listbox.querySelectorAll('[role="option"]')) as HTMLElement[];
+    for (const opt of options) {
+      opt.scrollIntoView = () => {
+        scrolledIds.push(opt.id);
+      };
+    }
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const activeId = trigger.getAttribute("aria-activedescendant");
+    assert.ok(activeId && activeId.endsWith("-opt-1"), `expected -opt-1 active descendant, got ${activeId}`);
+    assert.ok(scrolledIds.includes(activeId), "expected scrollIntoView on highlighted option");
+  } finally {
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+  }
+});
+
+test("SpSelect re-measures trigger rect on double requestAnimationFrame after first open", () => {
+  const origInnerHeight = window.innerHeight;
+  const origRaf = window.requestAnimationFrame;
+  const origCaf = window.cancelAnimationFrame;
+  Object.defineProperty(window, "innerHeight", { value: 600, configurable: true });
+  const callbacks: FrameRequestCallback[] = [];
+  window.requestAnimationFrame = (cb) => {
+    callbacks.push(cb);
+    return callbacks.length;
+  };
+  window.cancelAnimationFrame = () => {};
+  try {
+    render(
+      <SpSelect
+        data-testid="raf-select"
+        value="sar"
+        onChange={() => {}}
+        options={OPTIONS}
+        aria-label="图源选择"
+      />
+    );
+    const trigger = screen.getByTestId("raf-select");
+    const origRect = trigger.getBoundingClientRect.bind(trigger);
+    let currentTop = 100;
+    trigger.getBoundingClientRect = () =>
+      ({ ...origRect(), top: currentTop, bottom: currentTop + 28, left: 20, right: 220, width: 200, height: 28, x: 20, y: currentTop, toJSON: () => ({}) }) as DOMRect;
+
+    fireEvent.click(trigger);
+    const listbox = screen.getByRole("listbox", { name: "图源选择" });
+    assert.equal(Number.parseFloat(listbox.style.top), 132);
+
+    // Simulate layout shift settling after navigation
+    currentTop = 180;
+    act(() => {
+      const raf1 = callbacks.shift();
+      assert.ok(raf1);
+      raf1!(16);
+      const raf2 = callbacks.shift();
+      assert.ok(raf2);
+      raf2!(32);
+    });
+    assert.equal(Number.parseFloat(listbox.style.top), 212);
+    cleanup();
+  } finally {
+    window.requestAnimationFrame = origRaf;
+    window.cancelAnimationFrame = origCaf;
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+  }
 });

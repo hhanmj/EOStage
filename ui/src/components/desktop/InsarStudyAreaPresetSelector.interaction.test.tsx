@@ -267,6 +267,42 @@ test("displays volcanic height_correlation prohibition guardrail in diff preview
   assert.ok(view.getByTestId("insar-preset-citations"));
   assert.ok(view.getByTestId("insar-preset-failure-warnings"));
   assert.ok(view.getByTestId("insar-preset-warning-INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN"));
+  // Volcano has two tropo_method boundaries in source data; selector must deduplicate to 1 row
+  const boundarySection = view.getByTestId("insar-preset-validity-boundaries");
+  assert.equal((boundarySection.textContent ?? "").split("对流层校正方法").length - 1, 1);
+  assert.equal((boundarySection.textContent ?? "").includes("tropo_method"), false);
+});
+
+test("deduplicates alpine tropo_method warning and localizes all boundary metrics and limits in zh-CN", () => {
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarStudyAreaPresetSelector
+        presets={INSAR_STUDY_AREA_PRESETS_FALLBACK}
+        selectedPresetId="alpine_vegetated_landslide"
+        onSelectPreset={() => {}}
+        solidEarthTides={true}
+        onChangeSolidEarthTides={() => {}}
+        deramp="no"
+        onChangeDeramp={() => {}}
+        topographicResidual={true}
+        onChangeTopographicResidual={() => {}}
+        stepFuncDate=""
+        onChangeStepFuncDate={() => {}}
+        tropoMethod="pyaps"
+        unwrapErrorMethod="bridging"
+        coherenceThreshold={0.45}
+      />
+    </I18nProvider>,
+  );
+  const text = view.getByTestId("insar-preset-validity-boundaries").textContent ?? "";
+  assert.equal(text.split("对流层校正方法").length - 1, 1, "tropo_method must be deduplicated");
+  assert.ok(text.includes("阴影与叠掩掩膜"));
+  assert.ok(text.includes("必须开启"));
+  assert.ok(text.includes("≤ 1000 像素（40 m 分辨率建议 500 像素）"));
+  assert.equal(text.includes("Empirical phase-elevation regression"), false);
+  assert.equal(text.includes("shadow_mask"), false);
+  assert.equal(text.includes("true (mandatory)"), false);
+  assert.equal(text.includes("tropo_method"), false);
 });
 
 test("R1 regressions: legacy payload safety, sourceKind band sync, onSelectPreset band arg, auto-expand guardrail, mitigation, and a11y", () => {
@@ -576,7 +612,7 @@ test("InsarInversionTab honors selected radar band on preset apply, syncs on sta
     }
     const rampRow = view.getByTestId("insar-preset-diff-row-unwrapErrorRamp");
     assert.equal(rampRow.getAttribute("data-changed"), "true");
-    assert.match(rampRow.textContent ?? "", /linear/);
+    assert.match(rampRow.textContent ?? "", /linear/i);
 
     const minAreaRow = view.getByTestId("insar-preset-diff-row-unwrapConnCompMinArea");
     assert.equal(minAreaRow.getAttribute("data-changed"), "true");

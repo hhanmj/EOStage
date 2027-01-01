@@ -314,6 +314,16 @@ describe("ClmsEgmsCredentialCard", () => {
     assert.ok(card, "expected #clms-egms-settings-card mounted in AccountsSettingsTab");
     assert.equal(card.querySelector('[role="alert"]'), null);
     assert.equal(card.getAttribute("data-egms-credential-status"), "none");
+    const portalLink = view.getByTestId("clms-egms-portal-link");
+    assert.ok(!portalLink.className.includes("text-primary"));
+    assert.ok(portalLink.className.includes("text-sp-text"));
+    assert.ok(portalLink.className.includes("underline"));
+    const statusBadge = view.getByTestId("clms-egms-status-badge");
+    const headerRow = statusBadge.parentElement;
+    assert.ok(headerRow !== null);
+    assert.equal(headerRow!.className.includes("flex-wrap"), false);
+    assert.ok(statusBadge.className.includes("shrink-0"));
+    assert.ok(headerRow!.firstElementChild?.className.includes("flex-1"));
   });
 
   it("shows an error instead of cleared-success when clear returns status still set or unavailable", async () => {

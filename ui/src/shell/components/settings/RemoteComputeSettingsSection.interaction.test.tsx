@@ -126,6 +126,8 @@ test("RemoteComputeSettingsSection: empty state shows create form directly, enfo
 
   const form = await waitFor(() => view.getByTestId("remote-profile-form"));
   assert.ok(form);
+  // Empty state already renders the creation form -> redundant "+ 新建集群" header button is hidden
+  assert.equal(view.queryByRole("button", { name: /新建集群|New Cluster/i }), null);
 
   // Zero plaintext password / passphrase / private_key inputs
   assert.equal(form.querySelectorAll('input[type="password"]').length, 0);
@@ -253,6 +255,12 @@ test("RemoteComputeSettingsSection: zero-write preflight updates SSH/SLURM/Engin
 
   const view = render(<RemoteComputeSettingsSection />);
   await waitFor(() => view.getByTestId(`remote-profile-item-${profile.profile_id}`));
+  // Non-empty profile list with selected profile shows "+ 新建集群" button, and clicking it hides the redundant button while blank form is open
+  const newBtn = view.getByRole("button", { name: /新建集群|New Cluster/i });
+  fireEvent.click(newBtn);
+  assert.equal(view.queryByRole("button", { name: /新建集群|New Cluster/i }), null);
+  fireEvent.click(view.getByTestId(`remote-profile-item-${profile.profile_id}`));
+  assert.ok(view.queryByRole("button", { name: /新建集群|New Cluster/i }));
 
   // Engine probe selector shows localized display name rather than raw enum id
   const probeSelect = view.getByTestId("remote-probe-engine-select") as HTMLSelectElement;

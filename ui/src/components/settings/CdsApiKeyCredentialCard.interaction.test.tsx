@@ -224,6 +224,16 @@ describe("CdsApiKeyCredentialCard", () => {
     assert.ok(!portalLink.className.includes("text-primary"));
     assert.ok(portalLink.className.includes("text-sp-text"));
 
+    // Header keeps status badge strictly top-right on the title line without wrapping
+    const statusBadge = view1.getByTestId("cds-api-status-badge");
+    const headerRow = statusBadge.parentElement;
+    assert.ok(headerRow !== null);
+    assert.equal(headerRow!.className.includes("flex-wrap"), false);
+    assert.ok(headerRow!.className.includes("justify-between"));
+    assert.ok(headerRow!.className.includes("items-start"));
+    assert.ok(statusBadge.className.includes("shrink-0"));
+    assert.ok(headerRow!.firstElementChild?.className.includes("flex-1"));
+
     // Start in-flight Save on mount 1, unmount immediately, remount as mount 2 with keychain status,
     // and trigger Clear -> FIFO queue must finish Save BEFORE starting Clear!
     fireEvent.change(input1, { target: { value: SYNTHETIC_CDS_KEY } });
