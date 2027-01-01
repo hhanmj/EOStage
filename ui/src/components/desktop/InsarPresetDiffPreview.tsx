@@ -92,6 +92,17 @@ function formatLocalizedScalar(
     case "no":
     case "none":
       return t("insarPresets.diff.disabledLabel");
+    case "bridging":
+      return t("panels.hyp3.inversionUnwrapBridging");
+    case "phase_closure":
+      return t("panels.hyp3.inversionUnwrapPhaseClosure");
+    case "bridging+phase_closure":
+    case "bridging_phase_closure":
+      return t("panels.hyp3.inversionUnwrapBridgingPhaseClosure");
+    case "linear":
+      return t("insarPresets.diff.linearLabel");
+    case "quadratic":
+      return t("insarPresets.diff.quadraticLabel");
     default:
       return raw;
   }

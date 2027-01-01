@@ -212,6 +212,29 @@ test("SpSelect never overlaps trigger, flips strictly above when space below is 
     listbox = screen.getByRole("listbox", { name: "图源选择" });
     assert.equal(Number.parseFloat(listbox.style.top), 72);
     assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 40, `expected maxHeight <= 40, got ${listbox.style.maxHeight}`);
+    fireEvent.keyDown(trigger, { key: "Escape" });
+
+    // Case 4: Zero available space (36px viewport) -> maxHeight stays bounded numeric "0px", never undefined
+    Object.defineProperty(window, "innerHeight", { value: 36, configurable: true });
+    trigger.getBoundingClientRect = () =>
+      ({ ...origRect(), top: 4, bottom: 32, left: 20, right: 220, width: 200, height: 28, x: 20, y: 4, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.click(trigger);
+    listbox = screen.getByRole("listbox", { name: "图源选择" });
+    assert.equal(listbox.style.maxHeight, "0px");
+    assert.equal(listbox.style.overflowY, "auto");
+
+    // Case 5: Keyboard navigation wires aria-activedescendant and calls scrollIntoView
+    const scrolledIds: string[] = [];
+    const options = Array.from(listbox.querySelectorAll('[role="option"]')) as HTMLElement[];
+    for (const opt of options) {
+      opt.scrollIntoView = () => {
+        scrolledIds.push(opt.id);
+      };
+    }
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const activeId = trigger.getAttribute("aria-activedescendant");
+    assert.ok(activeId && activeId.endsWith("-opt-1"), `expected -opt-1 active descendant, got ${activeId}`);
+    assert.ok(scrolledIds.includes(activeId), "expected scrollIntoView on highlighted option");
   } finally {
     Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
   }

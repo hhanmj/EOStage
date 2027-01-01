@@ -14,6 +14,7 @@ import { render, cleanup, fireEvent } from "../../test-utils/render-harness";
 import {
   PluginsAndSkillsPage,
   MARKETPLACE_PLUGIN_SUITES,
+  getResponsiveSkillCardSpanClass,
 } from "./PluginsAndSkillsPage";
 import {
   splitFilenameMiddle,
@@ -112,8 +113,31 @@ test("4 plugin cards render in a 2x2 symmetric grid with Secondary outlined add 
   assert.equal(grid.className.includes("sp-grid-cards-md"), false);
 
   const skillsGrid = view.getByTestId("skills-builtin-grid");
-  assert.ok(skillsGrid.className.includes("xl:grid-cols-4"));
+  assert.ok(skillsGrid.className.includes("xl:grid-cols-12"));
   assert.equal(skillsGrid.className.includes("sp-grid-cards-md"), false);
+
+  // Verify zero orphan rows on xl (12-col) and md (2-col) for all category counts
+  const parseSpan = (cls: string, prefix: string) => {
+    const match = cls.match(new RegExp(`${prefix}:col-span-(\\d+)`));
+    return match ? Number(match[1]) : 0;
+  };
+  for (const count of [40, 13, 9, 14, 4, 5, 6, 7, 10, 2, 3]) {
+    let xlSum = 0;
+    let mdSum = 0;
+    for (let i = 0; i < count; i += 1) {
+      const cls = getResponsiveSkillCardSpanClass(i, count);
+      const xl = parseSpan(cls, "xl");
+      const md = parseSpan(cls, "md");
+      assert.ok(xl > 0 && xl <= 6, `count=${count} i=${i} invalid xl span ${xl}`);
+      xlSum += xl;
+      mdSum += md;
+      if (xlSum % 12 !== 0 && i < count - 1) {
+        assert.ok(xlSum % 12 < 12, `count=${count} row wrap overflow`);
+      }
+    }
+    assert.equal(xlSum % 12, 0, `count=${count} leaves orphan xl row (sum=${xlSum})`);
+    assert.equal(mdSum % 2, 0, `count=${count} leaves orphan md row (sum=${mdSum})`);
+  }
 
   assert.equal(MARKETPLACE_PLUGIN_SUITES.length, 4);
   for (const suite of MARKETPLACE_PLUGIN_SUITES) {

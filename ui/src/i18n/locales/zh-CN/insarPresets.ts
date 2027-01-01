@@ -52,6 +52,8 @@ export const insarPresets = {
     noneLabel: "关闭",
     enabledLabel: "开启",
     disabledLabel: "关闭",
+    linearLabel: "线性",
+    quadraticLabel: "二次曲面",
     paramLabels: {
       networkMinCoherence: "网络最小相干性",
       networkTempBaseMax: "最大时间基线",
@@ -94,7 +96,7 @@ export const insarPresets = {
       tropoHeightCorrGuard: "平坦盆地或火山体禁止 height_correlation，防止地形回归吞噬真实形变。",
       volcanoTropoWeatherRequired: "高起伏火山体必须启用外部气象模型（PyAPS/GACOS/OPERA）。",
       alpineShadowMaskRequired: "高山峡谷必须开启叠掩阴影掩膜，避免几何畸变污染速率场。",
-      miningPhaseClosureGuard: "低冗余矿区网络应避免盲目使用 phase_closure，优先采用 bridging。",
+      miningPhaseClosureGuard: "低冗余矿区网络应避免盲目使用相位闭合改正，优先采用桥接改正。",
       miningAliasingGuard: "需警惕 λ/4 相位混叠极限（{limit} cm/px）；超限时须升级为 POT。",
       coseismicStepDateRequired: "建议配置主震日期（YYYYMMDD），避免阶跃污染 DEM 残差估计。",
       permafrostWinterBridgeInfo: "保留不限制时间基线以纳入跨冬桥接对，抑制夏季融化衰落偏差。",
@@ -124,7 +126,7 @@ export const insarPresets = {
       VB_VOLCANO_STRATIFIED_TROPO: "陡峻火山锥会产生强分层对流层延迟，易误判为岩浆膨胀。",
       VB_VOLCANO_SHADOW_MASK: "破火山口边缘与陡坡易出现雷达叠掩和阴影畸变。",
       VB_PERMAFROST_NO_DERAMP: "广域冻土融沉跨越整个景幅，去趋势会直接移除区域形变信号。",
-      VB_PERMAFROST_MIN_TIME_SPAN: "短于 1.5 年的时序难以分离多年融沉趋势与季节冻融振幅。",
+      VB_PERMAFROST_MIN_TIME_SPAN: "C 波段短于 2.0 年（L 波段短于 1.5 年，建议 ≥ 2.0 年）的时序难以分离多年融沉趋势与季节冻融振幅。",
       VB_PERMAFROST_WINTER_BRIDGE: "跨冬年度干涉对可缓解夏季土壤含水变化造成的衰落相位偏差。",
       VB_QUAKE_NO_DERAMP: "同震弹性形变覆盖全幅宽，线性或二次去趋势会破坏构造信号。",
       VB_QUAKE_STEP_FUNC_DATE: "未配置阶跃日期时，DEM 残差拟合会吸收同震不连续跳变。",
@@ -157,7 +159,7 @@ export const insarPresets = {
       VB_VOLCANO_STRATIFIED_TROPO: { c: "GACOS / PyAPS / OPERA（不可关闭）", l: "GACOS / PyAPS / OPERA（不可关闭）" },
       VB_VOLCANO_SHADOW_MASK: { c: "开启", l: "开启" },
       VB_PERMAFROST_NO_DERAMP: { c: "关闭", l: "关闭" },
-      VB_PERMAFROST_MIN_TIME_SPAN: { c: "≥ 1.5 年（建议 ≥ 2.0 年）", l: "≥ 1.5 年（建议 ≥ 2.0 年）" },
+      VB_PERMAFROST_MIN_TIME_SPAN: { c: "≥ 2.0 年", l: "≥ 1.5 年（建议 ≥ 2.0 年）" },
       VB_PERMAFROST_WINTER_BRIDGE: { c: "不限制（保留约 365 天跨冬配对）", l: "不限制（保留约 365 天跨冬配对）" },
       VB_QUAKE_NO_DERAMP: { c: "必须关闭", l: "必须关闭" },
       VB_QUAKE_STEP_FUNC_DATE: { c: "主震日期 YYYYMMDD 或 YYYYMMDDTHHMM", l: "主震日期 YYYYMMDD 或 YYYYMMDDTHHMM" },
@@ -189,15 +191,15 @@ export const insarPresets = {
         mitigation: "将最大时间基线限制在 C 波段 ≤24 天、L 波段 ≤48 天，并保持 connNumMax=2。",
       },
       INSAR_WARN_PHASE_CLOSURE_LOW_REDUNDANCY: {
-        message: "在 connNumMax≤2 的低冗余矿区网络中 phase_closure 不可靠。",
-        mitigation: "优先改用 bridging（需连通分量）或在相干允许时提高网络冗余度。",
+        message: "在 connNumMax≤2 的低冗余矿区网络中相位闭合改正不可靠。",
+        mitigation: "优先改用桥接改正（需连通分量）或在相干允许时提高网络冗余度。",
       },
       INSAR_WARN_DERAMP_REMOVES_REGIONAL_SIGNAL: {
         message: "在同震/震后或冻土区域开启去趋势会滤除真实区域或弹性形变场。",
         mitigation: "保持去趋势关闭，并依赖固体潮、电离层与气象模型改正。",
       },
       INSAR_WARN_PERMAFROST_SHORT_TIME_SPAN: {
-        message: "时序跨度不足 1.5 年，难以区分多年融沉趋势与季节性冻融循环。",
+        message: "时序跨度不足推荐值（C 波段 ≥ 2.0 年；L 波段 ≥ 1.5 年，建议 ≥ 2.0 年），难以区分多年融沉趋势与季节性冻融循环。",
         mitigation: "延长至 ≥2.0 年，保留跨冬桥接对并启用 1.0/0.5 年周期项。",
       },
       INSAR_WARN_COSEISMIC_STEP_DATE_MISSING: {
@@ -247,6 +249,6 @@ export const insarPresets = {
     nisar_zero_redundancy_coh: "标准 NISAR GUNW 零冗余链路建议使用 avgSpatialCoh 替代 temporalCoherence。",
     coseismic_missing_step_date: "已开启 DEM 残差改正，建议填写主震/喷发日期以免阶跃污染拟合。",
     invalid_step_func_date: "阶跃事件日期格式无效：请填写 YYYYMMDD 或 YYYY-MM-DD，多个以逗号分隔。",
-    mining_phase_closure_low_redundancy: "矿区大梯度塌陷低冗余网络慎用 phase_closure，建议优先使用 bridging。",
+    mining_phase_closure_low_redundancy: "矿区大梯度塌陷低冗余网络慎用相位闭合改正，建议优先使用桥接改正。",
   },
 } as const;

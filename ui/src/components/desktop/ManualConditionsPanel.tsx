@@ -82,6 +82,7 @@ import {
 } from "@/lib/searchFilterSchema";
 import {
   estimateXyzTilesForBbox,
+  formatCompactZoomRanges,
   formatTileCount,
   formatXyzByteSize,
   getXyzSourceMaxZoom,
@@ -3269,13 +3270,16 @@ export function ManualConditionsPanel({
                       )}
 
                       <div className="flex flex-col gap-2">
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 min-w-0">
                           <span className="text-xs text-sp-text-secondary">
                             {L.xyz.zoomHeading.replace("{maxZoom}", String(xyzSourceMaxZoom))}
                           </span>
-                          <span className="font-mono text-xs text-sp-text-muted whitespace-nowrap shrink-0">
+                          <span
+                            data-testid="xyz-selected-zooms-summary"
+                            className="font-mono text-xs text-sp-text-muted tabular-nums min-w-0 break-words"
+                          >
                             {selectedXyzZooms.length > 0
-                              ? L.xyz.selectedPrefix.replace("{zooms}", selectedXyzZooms.map((z) => `Z${z}`).join(" / "))
+                              ? L.xyz.selectedPrefix.replace("{zooms}", formatCompactZoomRanges(selectedXyzZooms))
                               : L.xyz.noneSelected}
                           </span>
                         </div>

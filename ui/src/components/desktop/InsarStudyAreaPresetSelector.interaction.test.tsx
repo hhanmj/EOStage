@@ -629,7 +629,7 @@ test("InsarInversionTab honors selected radar band on preset apply, syncs on sta
     }
     const rampRow = view.getByTestId("insar-preset-diff-row-unwrapErrorRamp");
     assert.equal(rampRow.getAttribute("data-changed"), "true");
-    assert.match(rampRow.textContent ?? "", /linear/);
+    assert.match(rampRow.textContent ?? "", /linear/i);
 
     const minAreaRow = view.getByTestId("insar-preset-diff-row-unwrapConnCompMinArea");
     assert.equal(minAreaRow.getAttribute("data-changed"), "true");

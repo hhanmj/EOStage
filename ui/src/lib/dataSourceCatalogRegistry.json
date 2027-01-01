@@ -943,7 +943,7 @@
       "auxiliary-geodesy"
     ],
     "defaultStatus": "available",
-    "description": "全球地震模型基金会 (GEM Foundation) 协调发布的全球活动断层数据库（GAF-DB），提供标准化 GeoJSON 断层迹线（LineString）、滑动类型、净滑移速率、平均倾角与编目来源（CC BY-SA 4.0），适合与地震目录、GNSS 及 InSAR 形变足迹联合叠加判读。",
+    "description": "全球地震模型基金会 (GEM Foundation) 协调发布的全球活动断层数据库（GAF-DB），提供标准化 GeoJSON 断层迹线（LineString）、滑动类型、净滑移速率、平均倾角与编目来源（CC BY-SA 4.0），适合与地震目录、GNSS 及 InSAR 形变范围联合叠加判读。",
     "satellites": "GEM GAF-DB Harmonized",
     "timeRange": "静态构造参考层（无时相）",
     "accountRequirement": "free",
@@ -1748,7 +1748,7 @@
       "primary-optical"
     ],
     "defaultStatus": "search_only",
-    "description": "德国国家环境测绘与分析高光谱卫星 (EnMAP) L2A 地表反射率开放目录（30 米分辨率、224 波段）。支持免账号公开 STAC 目录检索、云量与空间足迹核查；原始影像归档受 DLR EOC CAS 网页单点登录保护，需前往 EOWEB 门户下载。",
+    "description": "德国国家环境测绘与分析高光谱卫星 (EnMAP) L2A 地表反射率开放目录（30 米分辨率、224 波段）。支持免账号公开 STAC 目录检索、云量与空间范围核查；原始影像归档受 DLR EOC CAS 网页单点登录保护，需前往 EOWEB 门户下载。",
     "satellites": "EnMAP",
     "timeRange": "2022-04 至今",
     "accountRequirement": "free",
@@ -1760,7 +1760,7 @@
       "时间窗"
     ],
     "usageNotes": [
-      "DLR EOC Geoservice STAC 支持免账号公开目录检索与空间范围足迹核查。",
+      "DLR EOC Geoservice STAC 支持免账号公开目录检索与空间范围核查。",
       "原始 .TIF 高光谱栅格归档链接会跳转至德国宇航中心 CAS 单点登录 (sso.eoc.dlr.de)，请记录检索到的景号后前往 https://eoweb.dlr.de 门户登录获取。"
     ]
   },

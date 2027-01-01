@@ -56,6 +56,8 @@ export const insarPresets: Messages["insarPresets"] = {
     noneLabel: "Off",
     enabledLabel: "On",
     disabledLabel: "Off",
+    linearLabel: "Linear",
+    quadraticLabel: "Quadratic",
     paramLabels: {
       networkMinCoherence: "Min Network Coherence",
       networkTempBaseMax: "Max Temporal Baseline",
@@ -128,7 +130,7 @@ export const insarPresets: Messages["insarPresets"] = {
       VB_VOLCANO_STRATIFIED_TROPO: "Steep volcanic cones generate stratified delays easily mistaken for inflation.",
       VB_VOLCANO_SHADOW_MASK: "Caldera rims and steep flanks experience radar layover and shadow distortion.",
       VB_PERMAFROST_NO_DERAMP: "Regional permafrost thaw spans wide basins and is removed by frame-wide deramping.",
-      VB_PERMAFROST_MIN_TIME_SPAN: "Spans shorter than 1.5 years cannot separate secular thaw trend from seasonal oscillation.",
+      VB_PERMAFROST_MIN_TIME_SPAN: "Short spans (C-band < 2.0 years; L-band < 1.5 years, >= 2.0 recommended) cannot separate secular thaw trend from seasonal oscillation.",
       VB_PERMAFROST_WINTER_BRIDGE: "Annual winter-to-winter pairs mitigate summer soil-moisture fading-signal bias.",
       VB_QUAKE_NO_DERAMP: "Elastic coseismic deformation spans the full swath and is destroyed by deramping.",
       VB_QUAKE_STEP_FUNC_DATE: "Without stepFuncDate, topographic residual inversion absorbs the coseismic jump.",
@@ -161,7 +163,7 @@ export const insarPresets: Messages["insarPresets"] = {
       VB_VOLCANO_STRATIFIED_TROPO: { c: "pyaps | gacos | opera (not no)", l: "pyaps | gacos | opera (not no)" },
       VB_VOLCANO_SHADOW_MASK: { c: "true", l: "true" },
       VB_PERMAFROST_NO_DERAMP: { c: "no", l: "no" },
-      VB_PERMAFROST_MIN_TIME_SPAN: { c: ">= 1.5 years (recommended >= 2.0 years)", l: ">= 1.5 years (recommended >= 2.0 years)" },
+      VB_PERMAFROST_MIN_TIME_SPAN: { c: ">= 2.0 years", l: ">= 1.5 years (recommended >= 2.0 years)" },
       VB_PERMAFROST_WINTER_BRIDGE: { c: "unrestricted (allow ~365 d winter-to-winter pairs)", l: "unrestricted (allow ~365 d winter-to-winter pairs)" },
       VB_QUAKE_NO_DERAMP: { c: "no (mandatory)", l: "no (mandatory)" },
       VB_QUAKE_STEP_FUNC_DATE: { c: "mainshock YYYYMMDD or YYYYMMDDTHHMM", l: "mainshock YYYYMMDD or YYYYMMDDTHHMM" },
@@ -201,7 +203,7 @@ export const insarPresets: Messages["insarPresets"] = {
         mitigation: "Keep deramp off and rely on solid Earth tides, ionosphere, and weather-model corrections.",
       },
       INSAR_WARN_PERMAFROST_SHORT_TIME_SPAN: {
-        message: "Time-series span is shorter than 1.5 years, conflating trend with seasonal freeze-thaw.",
+        message: "Time-series span is shorter than recommended (C-band >= 2.0 years; L-band >= 1.5 years, >= 2.0 recommended), conflating trend with seasonal freeze-thaw.",
         mitigation: "Extend to ≥2.0 years with winter bridge pairs and 1.0/0.5 yr periodic terms.",
       },
       INSAR_WARN_COSEISMIC_STEP_DATE_MISSING: {

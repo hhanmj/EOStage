@@ -1131,3 +1131,26 @@ export function formatXyzByteSize(bytes: number): string {
   const gb = mb / 1024;
   return `${gb >= 10 ? gb.toFixed(1) : gb.toFixed(2)} GB`;
 }
+
+/** Condense sorted unique integer zoom levels into compact ranges (e.g. [10,11,12,14] -> "Z10–12, Z14"). */
+export function formatCompactZoomRanges(zooms: readonly number[]): string {
+  const unique = Array.from(
+    new Set(zooms.filter((z) => Number.isInteger(z) && z >= 0)),
+  ).sort((a, b) => a - b);
+  if (unique.length === 0) return "";
+  const ranges: string[] = [];
+  let start = unique[0];
+  let end = unique[0];
+  for (let i = 1; i < unique.length; i += 1) {
+    const z = unique[i];
+    if (z === end + 1) {
+      end = z;
+    } else {
+      ranges.push(start === end ? `Z${start}` : `Z${start}–${end}`);
+      start = z;
+      end = z;
+    }
+  }
+  ranges.push(start === end ? `Z${start}` : `Z${start}–${end}`);
+  return ranges.join(", ");
+}

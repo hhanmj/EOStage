@@ -491,7 +491,7 @@ export const RemoteComputeSettingsSection: React.FC = () => {
             {t("settings.remoteCompute.subtitle")}
           </p>
         </div>
-        {(profiles.length > 0 || selectedId !== null) && (
+        {selectedId !== null && (
           <button
             type="button"
             onClick={handleNewProfile}

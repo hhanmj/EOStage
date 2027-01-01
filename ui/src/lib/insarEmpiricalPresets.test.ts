@@ -628,3 +628,51 @@ test('insarPresets i18n namespace has 3-locale parity across all scenarios, boun
     assert.ok(!serialized.includes('脚印') && !serialized.includes('足迹'), `${locale} contains banned wording`);
   }
 });
+
+test('all 19 contract validityBoundaries match insarEmpiricalPresets.ts and all 3 locale limits (C/L bands)', () => {
+  const contractPath = path.resolve(__dirname, '../../../contracts/v3/insar-scenario-presets.v1.json');
+  const raw = JSON.parse(fs.readFileSync(contractPath, 'utf8'));
+  const contractPresets: Array<{
+    id: string;
+    validityBoundaries: Array<{
+      code: string;
+      metric: string;
+      cBandLimit: string;
+      lBandLimit: string;
+    }>;
+  }> = Array.isArray(raw) ? raw : raw.presets ?? raw.scenarios ?? [];
+
+  const extractNumbers = (text: string): string[] =>
+    (text.match(/\d+(?:\.\d+)?/g) ?? []).slice().sort();
+
+  let boundaryCount = 0;
+  for (const cp of contractPresets) {
+    const fbPreset = INSAR_STUDY_AREA_PRESETS_FALLBACK.find((p) => p.id === cp.id);
+    assert.ok(fbPreset, `missing fallback preset ${cp.id}`);
+    for (const cvb of cp.validityBoundaries) {
+      boundaryCount += 1;
+      const enLimits = (MESSAGES.en.insarPresets.validity.limits as Record<string, { c: string; l: string }>)[cvb.code];
+      assert.ok(enLimits, `en missing limits for ${cvb.code}`);
+      assert.equal(enLimits.c, cvb.cBandLimit, `en C-band mismatch for ${cvb.code}`);
+      assert.equal(enLimits.l, cvb.lBandLimit, `en L-band mismatch for ${cvb.code}`);
+
+      // Fallback TS copy must match contract whenever the boundary exists in fallback
+      const fbVb = fbPreset.validityBoundaries.find((v) => v.code === cvb.code);
+      if (fbVb) {
+        assert.equal(fbVb.cBandLimit, cvb.cBandLimit, `fallback C-band mismatch for ${cvb.code}`);
+        assert.equal(fbVb.lBandLimit, cvb.lBandLimit, `fallback L-band mismatch for ${cvb.code}`);
+      }
+
+      // Every locale's numeric thresholds for C and L bands must match the contract verbatim
+      const cNums = extractNumbers(cvb.cBandLimit);
+      const lNums = extractNumbers(cvb.lBandLimit);
+      for (const locale of ['zh-CN', 'en', 'ja'] as const) {
+        const locLimits = (MESSAGES[locale].insarPresets.validity.limits as Record<string, { c: string; l: string }>)[cvb.code];
+        assert.ok(locLimits, `${locale} missing limits for ${cvb.code}`);
+        assert.deepEqual(extractNumbers(locLimits.c), cNums, `${locale} C-band numeric mismatch for ${cvb.code}`);
+        assert.deepEqual(extractNumbers(locLimits.l), lNums, `${locale} L-band numeric mismatch for ${cvb.code}`);
+      }
+    }
+  }
+  assert.equal(boundaryCount, 19);
+});

@@ -69,12 +69,12 @@ export function SpSelect({
       rect.top - gap >= margin &&
       spaceBelow < estimatedHeight &&
       spaceAbove > spaceBelow;
-    const availableSpace = flipUp ? spaceAbove : spaceBelow;
-    const maxHeight = Math.min(maxAllowedHeight, Math.max(0, availableSpace));
+    const availableSpace = Math.max(0, flipUp ? spaceAbove : spaceBelow);
+    const maxHeight = Math.min(maxAllowedHeight, availableSpace);
     const left = Math.max(margin, Math.min(rect.left, vw - margin - Math.min(rect.width, vw - margin * 2)));
 
     // Snap height to whole rendered options when the menu overflows so bottom text is never sliced mid-line.
-    let snappedMaxHeight = maxHeight;
+    let snappedMaxHeight = Math.max(0, Math.floor(maxHeight));
     const listEl = listboxRef.current;
     if (listEl && maxHeight > 0 && listEl.children.length > 0) {
       const verticalPadding = 8; // py-1 top + bottom
@@ -103,7 +103,8 @@ export function SpSelect({
             bottom: Math.max(margin, vh - rect.top + gap),
             minWidth: rect.width,
             maxWidth: `min(460px, ${Math.max(120, vw - left - margin)}px)`,
-            maxHeight: snappedMaxHeight > 0 ? snappedMaxHeight : undefined,
+            maxHeight: snappedMaxHeight,
+            overflowY: "auto",
           }
         : {
             position: "fixed",
@@ -111,7 +112,8 @@ export function SpSelect({
             top: Math.max(margin, rect.bottom + gap),
             minWidth: rect.width,
             maxWidth: `min(460px, ${Math.max(120, vw - left - margin)}px)`,
-            maxHeight: snappedMaxHeight > 0 ? snappedMaxHeight : undefined,
+            maxHeight: snappedMaxHeight,
+            overflowY: "auto",
           },
     );
   }, [options]);
@@ -212,6 +214,13 @@ export function SpSelect({
     }
   }, [isOpen, value, options]);
 
+  // Keep keyboard-highlighted option visible inside scrollable listbox.
+  useEffect(() => {
+    if (!isOpen || highlightedIndex < 0) return;
+    const optionEl = listboxRef.current?.children[highlightedIndex] as HTMLElement | undefined;
+    optionEl?.scrollIntoView?.({ block: "nearest" });
+  }, [isOpen, highlightedIndex]);
+
   // 键盘导航
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (disabled) return;
@@ -291,6 +300,11 @@ export function SpSelect({
         aria-expanded={isOpen}
         aria-haspopup="listbox"
         aria-controls={listboxId}
+        aria-activedescendant={
+          isOpen && highlightedIndex >= 0 && options[highlightedIndex]
+            ? `${listboxId}-opt-${highlightedIndex}`
+            : undefined
+        }
         aria-label={ariaLabel}
         data-testid={dataTestId}
         disabled={disabled}
@@ -335,6 +349,7 @@ export function SpSelect({
 
               return (
                 <li
+                  id={`${listboxId}-opt-${idx}`}
                   key={opt.value}
                   role="option"
                   title={opt.description ? `${opt.label} — ${opt.description}` : opt.label}

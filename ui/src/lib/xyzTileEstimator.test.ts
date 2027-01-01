@@ -8,6 +8,7 @@ import {
   XYZ_MAX_TILES_PNG_JPG,
   XYZ_MAX_TILES_SINGLE_ARCHIVE,
   estimateXyzTilesForBbox,
+  formatCompactZoomRanges,
   formatTileCount,
   formatXyzByteSize,
   getXyzMaxTilesLimit,
@@ -443,4 +444,15 @@ test("estimateXyzTilesForBbox accounts for overlay traffic without inflating til
     isGcj02XyzSource("custom", "wgs84", "https://rt0.map.gtimg.com/tile?z={z}&x={x}&y={y}"),
     false,
   );
+});
+
+test("formatCompactZoomRanges condenses contiguous runs and deduplicates unsorted zooms", () => {
+  assert.equal(formatCompactZoomRanges([]), "");
+  assert.equal(formatCompactZoomRanges([12]), "Z12");
+  assert.equal(
+    formatCompactZoomRanges([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]),
+    "Z10–19",
+  );
+  assert.equal(formatCompactZoomRanges([14, 10, 11, 10]), "Z10–11, Z14");
+  assert.equal(formatCompactZoomRanges([10, 12, 14]), "Z10, Z12, Z14");
 });
