@@ -554,9 +554,20 @@ fn validate_filter_pipeline(
     dcpl_id: hid_t,
     datatype_size: usize,
 ) -> Result<(), ArtifactValidationError> {
+    validate_hdf5_filter_pipeline(dcpl_id, datatype_size)
+        .map_err(|_| invalid(ArtifactValidationIssue::DatasetFilter))
+}
+
+/// Validates that an HDF5 dataset creation property list uses at most 3
+/// non-duplicate filters strictly drawn from the built-in SHUFFLE, DEFLATE
+/// (level <= 9), and FLETCHER32 allowlist with exact client-value counts.
+pub(crate) fn validate_hdf5_filter_pipeline(
+    dcpl_id: hid_t,
+    datatype_size: usize,
+) -> Result<(), &'static str> {
     let filter_count = hdf5::sync::sync(|| unsafe { H5Pget_nfilters(dcpl_id) });
     if !(0..=MAX_FILTERS).contains(&filter_count) {
-        return Err(invalid(ArtifactValidationIssue::DatasetFilter));
+        return Err("dataset filter pipeline count is invalid or exceeds limit");
     }
     let mut seen = 0_u8;
     for index in 0..filter_count as u32 {
@@ -574,10 +585,10 @@ fn validate_filter_pipeline(
             )
         });
         let Some((bit, expected_client_value_count)) = filter_contract(filter_id) else {
-            return Err(invalid(ArtifactValidationIssue::DatasetFilter));
+            return Err("dataset uses a disallowed or unknown HDF5 filter");
         };
         if client_value_count != expected_client_value_count || seen & bit != 0 {
-            return Err(invalid(ArtifactValidationIssue::DatasetFilter));
+            return Err("dataset filter pipeline has duplicate filter or invalid client values");
         }
         seen |= bit;
 
@@ -597,7 +608,7 @@ fn validate_filter_pipeline(
                 )
             });
             if confirmed_id != filter_id || returned_count != expected_client_value_count {
-                return Err(invalid(ArtifactValidationIssue::DatasetFilter));
+                return Err("dataset filter parameter query failed");
             }
         }
         if !filter_client_values_are_valid(
@@ -605,7 +616,7 @@ fn validate_filter_pipeline(
             &values[..expected_client_value_count],
             datatype_size,
         ) {
-            return Err(invalid(ArtifactValidationIssue::DatasetFilter));
+            return Err("dataset filter parameters violate allowlist contract");
         }
     }
     Ok(())

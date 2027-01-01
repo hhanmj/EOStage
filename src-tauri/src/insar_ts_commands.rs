@@ -131,7 +131,7 @@ fn is_macos_root_alias(_path: &Path) -> bool {
     false
 }
 
-fn reject_symlink_ancestors(path: &Path) -> Result<(), TsEngineError> {
+pub(crate) fn reject_symlink_ancestors(path: &Path) -> Result<(), TsEngineError> {
     let mut cur = PathBuf::new();
     for comp in path.components() {
         cur.push(comp);

@@ -8621,6 +8621,27 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
         # Note: exact 0.0 is valid finite displacement; reject only non-finite or masked!
         if is_masked or not np.all(np.isfinite(corr_series_m)):
             p_lat, p_lon = row_col_to_lalo(row, col, attrs)
+            early_ref_y = int(attrs["REF_Y"]) if "REF_Y" in attrs else None
+            early_ref_x = int(attrs["REF_X"]) if "REF_X" in attrs else None
+            early_ref_missing_or_oob = (
+                early_ref_y is None
+                or early_ref_x is None
+                or not (0 <= early_ref_y < n_rows and 0 <= early_ref_x < n_cols)
+            )
+            early_ref_masked: bool | None = None
+            if (
+                not early_ref_missing_or_oob
+                and early_ref_y is not None
+                and early_ref_x is not None
+                and msk_path is not None
+                and _safe_confined_file(mintpy_dir, msk_path)
+            ):
+                with h5py.File(msk_path, "r") as fm_early:
+                    msk_key_early = "mask" if "mask" in fm_early else list(fm_early.keys())[0]
+                    _assert_no_hdf5_external_storage(fm_early, msk_key_early)
+                    early_ref_masked = not bool(
+                        fm_early[msk_key_early][early_ref_y, early_ref_x]
+                    )
             return {
                 "ok": True,
                 "status": "masked_nodata",
@@ -8628,6 +8649,9 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
                 "col": col,
                 "lat": round(p_lat, 6),
                 "lon": round(p_lon, 6),
+                "has_mask": has_mask,
+                "ref_masked": early_ref_masked,
+                "ref_missing_or_oob": early_ref_missing_or_oob,
             }
 
         ref_corr_series_m: Any = None
@@ -8810,7 +8834,18 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
     ref_ts_nonfinite = False
     ref_tcoh_nonfinite = False
     ref_dem_nonfinite = False
-    if px_ref_y is not None and px_ref_x is not None and 0 <= px_ref_y < n_rows and 0 <= px_ref_x < n_cols:
+    ref_masked_val: bool | None = None
+    ref_missing_or_oob = (
+        px_ref_y is None
+        or px_ref_x is None
+        or not (0 <= px_ref_y < n_rows and 0 <= px_ref_x < n_cols)
+    )
+    if not ref_missing_or_oob and px_ref_y is not None and px_ref_x is not None:
+        if msk_path is not None and _safe_confined_file(mintpy_dir, msk_path):
+            with h5py.File(msk_path, "r") as fm_ref:
+                msk_key_ref = "mask" if "mask" in fm_ref else list(fm_ref.keys())[0]
+                _assert_no_hdf5_external_storage(fm_ref, msk_key_ref)
+                ref_masked_val = not bool(fm_ref[msk_key_ref][px_ref_y, px_ref_x])
         if compare_ref_y is not None and compare_ref_x is not None:
             ref_ts_val_m = 0.0
         elif ref_date_found:
@@ -8874,6 +8909,8 @@ def mode_query_pixel(cfg: dict[str, Any]) -> dict[str, Any]:
         "ref_tcoh_nonfinite": ref_tcoh_nonfinite,
         "ref_dem_height_m": ref_dem_val,
         "ref_dem_nonfinite": ref_dem_nonfinite,
+        "ref_masked": ref_masked_val,
+        "ref_missing_or_oob": ref_missing_or_oob,
         "reference_date": existing_rd or (dates[0] if dates else None),
         "reference_y": px_ref_y,
         "reference_x": px_ref_x,

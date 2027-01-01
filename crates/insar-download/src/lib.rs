@@ -21,6 +21,7 @@ mod cdse_loopback_transfer;
 mod cdse_network;
 mod cdse_oauth;
 mod cdse_quicklook;
+pub mod cf_grid_reader;
 mod checksum;
 mod credentials;
 mod destination_lease;

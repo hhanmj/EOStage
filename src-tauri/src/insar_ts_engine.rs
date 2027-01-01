@@ -158,7 +158,10 @@ pub enum AliasingRisk {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryPointRequest {
-    pub mintpy_rel_dir: String,
+    #[serde(default)]
+    pub mintpy_rel_dir: Option<String>,
+    #[serde(default)]
+    pub cf_grid_rel_path: Option<String>,
     #[serde(default)]
     pub lat: Option<f64>,
     #[serde(default)]
@@ -214,7 +217,10 @@ pub struct QueryPointResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryProfileRequest {
-    pub mintpy_rel_dir: String,
+    #[serde(default)]
+    pub mintpy_rel_dir: Option<String>,
+    #[serde(default)]
+    pub cf_grid_rel_path: Option<String>,
     pub start_lat: f64,
     pub start_lon: f64,
     pub end_lat: f64,
@@ -267,7 +273,10 @@ pub struct QueryProfileResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSummaryRequest {
-    pub mintpy_rel_dir: String,
+    #[serde(default)]
+    pub mintpy_rel_dir: Option<String>,
+    #[serde(default)]
+    pub cf_grid_rel_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -388,9 +397,14 @@ pub struct WorkspaceSummaryResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditInvariantsRequest {
-    pub mintpy_rel_dir: String,
+    #[serde(default)]
+    pub mintpy_rel_dir: Option<String>,
+    #[serde(default)]
+    pub cf_grid_rel_path: Option<String>,
     #[serde(default)]
     pub compare_mintpy_rel_dir: Option<String>,
+    #[serde(default)]
+    pub compare_cf_grid_rel_path: Option<String>,
     #[serde(default)]
     pub max_adjacent_gradient_mm_per_px: Option<f64>,
 }
@@ -478,6 +492,8 @@ pub struct RawPointPayload {
     pub ref_ts_nonfinite: bool,
     pub ref_tcoh_nonfinite: bool,
     pub ref_dem_nonfinite: bool,
+    pub ref_masked: Option<bool>,
+    pub ref_missing_or_oob: Option<bool>,
     pub has_mask: bool,
     pub compare_reference_applied: bool,
     pub velocity_m_yr: Option<f64>,
@@ -536,27 +552,103 @@ pub struct RawWorkspaceSummary {
     pub temporal_coherence_stats: CoherenceStats,
 }
 
+/// Validated, workspace-confined, symlink-free time-series data source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorizedTsSource {
+    /// Existing MintPy output directory (dispatched to `PythonWorkerTimeSeriesBackend`).
+    MintPyWorkspace(PathBuf),
+    /// Native self-contained CF-1.8 NetCDF-4 `.nc` asset (dispatched to `CfGridBackend`),
+    /// retaining `(workspace_root, rel_path)` and auth-time root `(dev, ino)` on Unix
+    /// for dirfd-bound `openat` traversal.
+    CfGridAsset {
+        workspace_root: PathBuf,
+        rel_path: String,
+        resolved_path: PathBuf,
+        #[cfg(unix)]
+        root_dev_ino: Option<(u64, u64)>,
+    },
+}
+
+impl AuthorizedTsSource {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::MintPyWorkspace(p) => p.as_path(),
+            Self::CfGridAsset { resolved_path, .. } => resolved_path.as_path(),
+        }
+    }
+}
+
 /// Pluggable read-only backend for InSAR time-series cubes.
 ///
-/// Default implementation (`PythonWorkerTimeSeriesBackend`) invokes the isolated
-/// Python worker (`insar_mintpy_worker.py`) under OS process-tree guards with a
-/// 30s timeout and strict stdout cap. Future native HDF5 implementations can
-/// implement this exact trait without changing validation, OLS regression, or
-/// physical-invariant auditing.
+/// Default engine composes `PythonWorkerTimeSeriesBackend` (MintPy directories)
+/// and `CfGridBackend` (native pure-Rust CF-1.8 `.nc` cubes) behind one shared
+/// trait without duplicating validation, OLS regression, or invariant auditing.
 pub trait TimeSeriesBackend: Send + Sync {
     fn fetch_point(
         &self,
-        mintpy_dir: &Path,
+        source: &AuthorizedTsSource,
         req: &ValidatedPointQuery,
     ) -> Result<RawPointPayload, TsEngineError>;
 
     fn fetch_profile(
         &self,
-        mintpy_dir: &Path,
+        source: &AuthorizedTsSource,
         req: &ValidatedProfileQuery,
     ) -> Result<RawProfilePayload, TsEngineError>;
 
-    fn fetch_summary(&self, mintpy_dir: &Path) -> Result<RawWorkspaceSummary, TsEngineError>;
+    fn fetch_summary(
+        &self,
+        source: &AuthorizedTsSource,
+    ) -> Result<RawWorkspaceSummary, TsEngineError>;
+}
+
+/// Routes `AuthorizedTsSource::MintPyWorkspace` to `M` and `CfGridAsset` to `C`.
+#[derive(Debug, Clone)]
+pub struct CompositeTimeSeriesBackend<M: TimeSeriesBackend, C: TimeSeriesBackend> {
+    mintpy: M,
+    cf_grid: C,
+}
+
+impl<M: TimeSeriesBackend, C: TimeSeriesBackend> CompositeTimeSeriesBackend<M, C> {
+    pub fn new(mintpy: M, cf_grid: C) -> Self {
+        Self { mintpy, cf_grid }
+    }
+}
+
+impl<M: TimeSeriesBackend, C: TimeSeriesBackend> TimeSeriesBackend
+    for CompositeTimeSeriesBackend<M, C>
+{
+    fn fetch_point(
+        &self,
+        source: &AuthorizedTsSource,
+        req: &ValidatedPointQuery,
+    ) -> Result<RawPointPayload, TsEngineError> {
+        match source {
+            AuthorizedTsSource::MintPyWorkspace(_) => self.mintpy.fetch_point(source, req),
+            AuthorizedTsSource::CfGridAsset { .. } => self.cf_grid.fetch_point(source, req),
+        }
+    }
+
+    fn fetch_profile(
+        &self,
+        source: &AuthorizedTsSource,
+        req: &ValidatedProfileQuery,
+    ) -> Result<RawProfilePayload, TsEngineError> {
+        match source {
+            AuthorizedTsSource::MintPyWorkspace(_) => self.mintpy.fetch_profile(source, req),
+            AuthorizedTsSource::CfGridAsset { .. } => self.cf_grid.fetch_profile(source, req),
+        }
+    }
+
+    fn fetch_summary(
+        &self,
+        source: &AuthorizedTsSource,
+    ) -> Result<RawWorkspaceSummary, TsEngineError> {
+        match source {
+            AuthorizedTsSource::MintPyWorkspace(_) => self.mintpy.fetch_summary(source),
+            AuthorizedTsSource::CfGridAsset { .. } => self.cf_grid.fetch_summary(source),
+        }
+    }
 }
 
 /// Default Backend A: isolated Python MintPy worker using `ProcessTreeController`
@@ -815,9 +907,15 @@ pub fn scrub_host_paths(raw: &str) -> String {
 impl TimeSeriesBackend for PythonWorkerTimeSeriesBackend {
     fn fetch_point(
         &self,
-        mintpy_dir: &Path,
+        source: &AuthorizedTsSource,
         req: &ValidatedPointQuery,
     ) -> Result<RawPointPayload, TsEngineError> {
+        let AuthorizedTsSource::MintPyWorkspace(mintpy_dir) = source else {
+            return Err(TsEngineError::new(
+                "INVALID_SOURCE_SELECTOR",
+                "PythonWorkerTimeSeriesBackend only accepts MintPyWorkspace sources",
+            ));
+        };
         let compare_ref_lalo = match (req.compare_ref_lat, req.compare_ref_lon) {
             (Some(lat), Some(lon)) => Some(format!("{lat},{lon}")),
             _ => None,
@@ -837,9 +935,15 @@ impl TimeSeriesBackend for PythonWorkerTimeSeriesBackend {
 
     fn fetch_profile(
         &self,
-        mintpy_dir: &Path,
+        source: &AuthorizedTsSource,
         req: &ValidatedProfileQuery,
     ) -> Result<RawProfilePayload, TsEngineError> {
+        let AuthorizedTsSource::MintPyWorkspace(mintpy_dir) = source else {
+            return Err(TsEngineError::new(
+                "INVALID_SOURCE_SELECTOR",
+                "PythonWorkerTimeSeriesBackend only accepts MintPyWorkspace sources",
+            ));
+        };
         let cfg = json!({
             "mintpy_dir": mintpy_dir.to_string_lossy(),
             "start_lat": req.start_lat,
@@ -854,7 +958,16 @@ impl TimeSeriesBackend for PythonWorkerTimeSeriesBackend {
         parse_raw_profile_from_worker_json(&val)
     }
 
-    fn fetch_summary(&self, mintpy_dir: &Path) -> Result<RawWorkspaceSummary, TsEngineError> {
+    fn fetch_summary(
+        &self,
+        source: &AuthorizedTsSource,
+    ) -> Result<RawWorkspaceSummary, TsEngineError> {
+        let AuthorizedTsSource::MintPyWorkspace(mintpy_dir) = source else {
+            return Err(TsEngineError::new(
+                "INVALID_SOURCE_SELECTOR",
+                "PythonWorkerTimeSeriesBackend only accepts MintPyWorkspace sources",
+            ));
+        };
         let cfg = json!({
             "mintpy_dir": mintpy_dir.to_string_lossy(),
         });
@@ -963,6 +1076,8 @@ fn parse_raw_point_from_worker_json(val: &Value) -> Result<RawPointPayload, TsEn
             .get("ref_dem_nonfinite")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        ref_masked: val.get("ref_masked").and_then(Value::as_bool),
+        ref_missing_or_oob: val.get("ref_missing_or_oob").and_then(Value::as_bool),
         has_mask: val.get("has_mask").and_then(Value::as_bool).unwrap_or(true),
         compare_reference_applied: val
             .get("compare_reference_applied")
@@ -2511,6 +2626,114 @@ fn verify_no_mintpy_symlinks(mintpy_dir: &Path) -> Result<(), TsEngineError> {
     Ok(())
 }
 
+/// Validates and confines `cf_grid_rel_path` strictly inside `workspace_root`
+/// (no traversal, no symlink root/ancestors/target, regular `.nc` file only).
+pub fn validate_cf_grid_rel_path(
+    workspace_root: &Path,
+    cf_grid_rel_path: &str,
+) -> Result<PathBuf, TsEngineError> {
+    let resolved = resolve_workspace_relative_path(workspace_root, cf_grid_rel_path)
+        .map_err(|e| TsEngineError::new(INV_BOUNDS_007, e))?;
+    let is_nc = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("nc"));
+    if !is_nc {
+        return Err(TsEngineError::new(
+            "INVALID_CF_GRID_EXT",
+            "cf_grid_rel_path must reference a .nc NetCDF-4 data cube file",
+        ));
+    }
+    let meta = fs::symlink_metadata(&resolved).map_err(|_| {
+        TsEngineError::new(
+            "CF_GRID_NOT_FOUND",
+            format!("CF-1.8 cube '{cf_grid_rel_path}' does not exist inside workspace"),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(TsEngineError::new(
+            INV_BOUNDS_007,
+            "symlinks are forbidden for CF-1.8 data cube files",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(TsEngineError::new(
+            INV_BOUNDS_007,
+            "cf_grid_rel_path must reference a regular file",
+        ));
+    }
+    let ws_canon = fs::canonicalize(workspace_root)
+        .map_err(|_| TsEngineError::new(INV_BOUNDS_007, "failed to canonicalize workspace root"))?;
+    let file_canon = fs::canonicalize(&resolved).map_err(|_| {
+        TsEngineError::new(INV_BOUNDS_007, "failed to canonicalize CF-1.8 cube path")
+    })?;
+    if !file_canon.starts_with(&ws_canon) {
+        return Err(TsEngineError::new(
+            INV_BOUNDS_007,
+            "resolved CF-1.8 cube escapes workspace root",
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Validates the XOR selector `(mintpy_rel_dir, cf_grid_rel_path)` with zero
+/// backend/worker/HDF5 side effects on invalid inputs.
+/// Empty or whitespace-only values are rejected uniformly with `INVALID_SOURCE_SELECTOR`.
+pub fn validate_ts_source(
+    workspace_root: &Path,
+    mintpy_rel_dir: Option<&str>,
+    cf_grid_rel_path: Option<&str>,
+) -> Result<AuthorizedTsSource, TsEngineError> {
+    match (mintpy_rel_dir, cf_grid_rel_path) {
+        (Some(_), Some(_)) => Err(TsEngineError::new(
+            "INVALID_SOURCE_SELECTOR",
+            "provide either mintpy_rel_dir or cf_grid_rel_path, not both simultaneously",
+        )),
+        (None, None) => Err(TsEngineError::new(
+            "INVALID_SOURCE_SELECTOR",
+            "must provide exactly one of mintpy_rel_dir or cf_grid_rel_path",
+        )),
+        (Some(rel), None) if rel.trim().is_empty() => Err(TsEngineError::new(
+            "INVALID_SOURCE_SELECTOR",
+            "mintpy_rel_dir must not be empty or whitespace-only",
+        )),
+        (None, Some(rel)) if rel.trim().is_empty() => Err(TsEngineError::new(
+            "INVALID_SOURCE_SELECTOR",
+            "cf_grid_rel_path must not be empty or whitespace-only",
+        )),
+        (Some(rel), None) => {
+            validate_mintpy_rel_dir(workspace_root, rel).map(AuthorizedTsSource::MintPyWorkspace)
+        }
+        (None, Some(rel)) => {
+            let resolved_path = validate_cf_grid_rel_path(workspace_root, rel)?;
+            #[cfg(unix)]
+            let root_dev_ino = {
+                use std::os::unix::fs::MetadataExt;
+                let meta = std::fs::metadata(workspace_root).map_err(|e| {
+                    TsEngineError::new(
+                        INV_BOUNDS_007,
+                        format!("failed to bind authorized workspace root identity: {e}"),
+                    )
+                })?;
+                if !meta.is_dir() {
+                    return Err(TsEngineError::new(
+                        INV_BOUNDS_007,
+                        "authorized workspace root is not a directory",
+                    ));
+                }
+                Some((meta.dev(), meta.ino()))
+            };
+            Ok(AuthorizedTsSource::CfGridAsset {
+                workspace_root: workspace_root.to_path_buf(),
+                rel_path: rel.to_owned(),
+                resolved_path,
+                #[cfg(unix)]
+                root_dev_ino,
+            })
+        }
+    }
+}
+
 /// Validates and confines `mintpy_rel_dir` strictly inside `workspace_root`
 /// (including intra-workspace subdirs and artifact symlinks) before any worker
 /// materialization or execution.
@@ -2685,6 +2908,149 @@ pub fn validate_profile_request(
     })
 }
 
+fn append_point_reference_invariant_flags(raw: &RawPointPayload, flags: &mut Vec<InvariantFlag>) {
+    if !raw.ref_date_found {
+        flags.push(InvariantFlag {
+            code: INV_REF_004.to_owned(),
+            severity: InvariantSeverity::Fail,
+            message: "REF_DATE attribute is missing from timeseries epochs.".to_owned(),
+            measured_value: Some(json!(false)),
+            threshold: Some(json!("REF_DATE present in timeseries dates")),
+            remediation: Some(
+                "Update REF_DATE to a valid epoch present in timeseries.h5.".to_owned(),
+            ),
+        });
+    }
+    if raw.ref_ts_nonfinite {
+        flags.push(InvariantFlag {
+            code: INV_REF_004.to_owned(),
+            severity: InvariantSeverity::Fail,
+            message: "Reference pixel REF_DATE displacement is non-finite (NaN/Inf).".to_owned(),
+            measured_value: Some(Value::Null),
+            threshold: Some(json!(REF_DATE_ZERO_EPS_M)),
+            remediation: Some(
+                "Relocate reference pixel to a finite coherent scatterer.".to_owned(),
+            ),
+        });
+    }
+    if raw.ref_tcoh_nonfinite {
+        flags.push(InvariantFlag {
+            code: INV_REF_004.to_owned(),
+            severity: InvariantSeverity::Fail,
+            message: "Reference pixel temporal coherence is non-finite (NaN/Inf).".to_owned(),
+            measured_value: Some(Value::Null),
+            threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
+            remediation: Some("Relocate reference pixel to a coherent scatterer.".to_owned()),
+        });
+    }
+    if raw.ref_dem_nonfinite {
+        flags.push(InvariantFlag {
+            code: INV_REF_004.to_owned(),
+            severity: InvariantSeverity::Fail,
+            message: "Reference pixel DEM height is non-finite (NaN/Inf).".to_owned(),
+            measured_value: Some(Value::Null),
+            threshold: Some(json!("finite DEM")),
+            remediation: Some("Relocate reference pixel to valid DEM coverage.".to_owned()),
+        });
+    }
+    if raw.ref_missing_or_oob == Some(true) {
+        flags.push(InvariantFlag {
+            code: INV_REF_004.to_owned(),
+            severity: InvariantSeverity::Fail,
+            message: "Reference pixel is missing or out of grid bounds.".to_owned(),
+            measured_value: Some(json!([raw.reference_y, raw.reference_x])),
+            threshold: Some(json!("in_bounds reference pixel")),
+            remediation: Some(
+                "Select a valid reference pixel strictly inside the raster grid.".to_owned(),
+            ),
+        });
+    }
+    if raw.ref_masked == Some(true) {
+        flags.push(InvariantFlag {
+            code: INV_REF_004.to_owned(),
+            severity: InvariantSeverity::Fail,
+            message: "Reference pixel is masked (valid_mask == 0 or fill).".to_owned(),
+            measured_value: Some(json!(false)),
+            threshold: Some(json!("unmasked reference pixel")),
+            remediation: Some(
+                "Relocate reference pixel to an unmasked, coherent scatterer.".to_owned(),
+            ),
+        });
+    }
+    if raw.has_mask && raw.ref_masked.is_none() && raw.ref_missing_or_oob != Some(true) {
+        flags.push(InvariantFlag {
+            code: INV_REF_004.to_owned(),
+            severity: InvariantSeverity::Info,
+            message: "Reference pixel mask status was not reported by backend.".to_owned(),
+            measured_value: Some(Value::Null),
+            threshold: Some(json!("unmasked reference pixel")),
+            remediation: None,
+        });
+    }
+    if !raw.has_mask {
+        flags.push(InvariantFlag {
+            code: INV_REF_004.to_owned(),
+            severity: InvariantSeverity::Info,
+            message: "Mask file is absent; reference and target masking could not be verified."
+                .to_owned(),
+            measured_value: Some(json!(false)),
+            threshold: Some(json!("maskTempCoh.h5 present")),
+            remediation: None,
+        });
+    }
+    if let Some(ref_val) = raw.ref_ts_value_m {
+        if !ref_val.is_finite() || ref_val.abs() >= REF_DATE_ZERO_EPS_M {
+            flags.push(InvariantFlag {
+                code: INV_REF_004.to_owned(),
+                severity: InvariantSeverity::Fail,
+                message: format!(
+                    "Reference pixel residual |ts[ref_date, ref_y, ref_x]| = {:.3e} m exceeds 1e-6 m tolerance.",
+                    ref_val.abs()
+                ),
+                measured_value: Some(json!(ref_val)),
+                threshold: Some(json!(REF_DATE_ZERO_EPS_M)),
+                remediation: Some(
+                    "Re-reference timeseries.h5 to (REF_DATE, REF_Y, REF_X).".to_owned(),
+                ),
+            });
+        }
+    }
+    if let Some(ref_tc) = raw.ref_temporal_coherence {
+        if !ref_tc.is_finite() || ref_tc < REF_TCOH_MIN_THRESHOLD {
+            flags.push(InvariantFlag {
+                code: INV_REF_004.to_owned(),
+                severity: if ref_tc.is_finite() {
+                    InvariantSeverity::Warn
+                } else {
+                    InvariantSeverity::Fail
+                },
+                message: format!(
+                    "Reference pixel temporal coherence ({ref_tc:.3}) fails >= {REF_TCOH_MIN_THRESHOLD:.2} check."
+                ),
+                measured_value: if ref_tc.is_finite() {
+                    Some(json!(ref_tc))
+                } else {
+                    Some(Value::Null)
+                },
+                threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
+                remediation: Some("Select a coherent reference pixel (>= 0.70).".to_owned()),
+            });
+        }
+    }
+    if let Some(ref_dem) = raw.ref_dem_height_m {
+        if !ref_dem.is_finite() {
+            flags.push(InvariantFlag {
+                code: INV_REF_004.to_owned(),
+                severity: InvariantSeverity::Fail,
+                message: "Reference pixel DEM height is non-finite.".to_owned(),
+                measured_value: Some(Value::Null),
+                threshold: Some(json!("finite DEM")),
+                remediation: Some("Relocate reference pixel to valid DEM coverage.".to_owned()),
+            });
+        }
+    }
+}
+
 /// Co-sourced scientific InSAR time-series query engine parameterized over `TimeSeriesBackend`.
 pub struct TimeSeriesQueryEngine<B: TimeSeriesBackend> {
     backend: B,
@@ -2700,9 +3066,13 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
         workspace_root: &Path,
         req: &QueryPointRequest,
     ) -> Result<QueryPointResponse, TsEngineError> {
-        let mintpy_dir = validate_mintpy_rel_dir(workspace_root, &req.mintpy_rel_dir)?;
+        let source = validate_ts_source(
+            workspace_root,
+            req.mintpy_rel_dir.as_deref(),
+            req.cf_grid_rel_path.as_deref(),
+        )?;
         let validated = validate_point_request(req)?;
-        let raw = self.backend.fetch_point(&mintpy_dir, &validated)?;
+        let raw = self.backend.fetch_point(&source, &validated)?;
 
         let mut flags = Vec::new();
         let los_sign_str = raw
@@ -2773,6 +3143,7 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
             if let Some(f) = check_to_flag(&ep_chk) {
                 flags.push(f);
             }
+            append_point_reference_invariant_flags(&raw, &mut flags);
             return Ok(QueryPointResponse {
                 status: QueryStatus::MaskedNodata,
                 row: raw.row,
@@ -2816,111 +3187,7 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
         if let Some(f) = check_to_flag(&ep_chk) {
             flags.push(f);
         }
-        if !raw.ref_date_found {
-            flags.push(InvariantFlag {
-                code: INV_REF_004.to_owned(),
-                severity: InvariantSeverity::Fail,
-                message: "REF_DATE attribute is missing from timeseries epochs.".to_owned(),
-                measured_value: Some(json!(false)),
-                threshold: Some(json!("REF_DATE present in timeseries dates")),
-                remediation: Some(
-                    "Update REF_DATE to a valid epoch present in timeseries.h5.".to_owned(),
-                ),
-            });
-        }
-        if raw.ref_ts_nonfinite {
-            flags.push(InvariantFlag {
-                code: INV_REF_004.to_owned(),
-                severity: InvariantSeverity::Fail,
-                message: "Reference pixel REF_DATE displacement is non-finite (NaN/Inf)."
-                    .to_owned(),
-                measured_value: Some(Value::Null),
-                threshold: Some(json!(REF_DATE_ZERO_EPS_M)),
-                remediation: Some(
-                    "Relocate reference pixel to a finite coherent scatterer.".to_owned(),
-                ),
-            });
-        }
-        if raw.ref_tcoh_nonfinite {
-            flags.push(InvariantFlag {
-                code: INV_REF_004.to_owned(),
-                severity: InvariantSeverity::Fail,
-                message: "Reference pixel temporal coherence is non-finite (NaN/Inf).".to_owned(),
-                measured_value: Some(Value::Null),
-                threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
-                remediation: Some("Relocate reference pixel to a coherent scatterer.".to_owned()),
-            });
-        }
-        if raw.ref_dem_nonfinite {
-            flags.push(InvariantFlag {
-                code: INV_REF_004.to_owned(),
-                severity: InvariantSeverity::Fail,
-                message: "Reference pixel DEM height is non-finite (NaN/Inf).".to_owned(),
-                measured_value: Some(Value::Null),
-                threshold: Some(json!("finite DEM")),
-                remediation: Some("Relocate reference pixel to valid DEM coverage.".to_owned()),
-            });
-        }
-        if !raw.has_mask {
-            flags.push(InvariantFlag {
-                code: INV_REF_004.to_owned(),
-                severity: InvariantSeverity::Info,
-                message: "Mask file is absent; reference and target masking could not be verified."
-                    .to_owned(),
-                measured_value: Some(json!(false)),
-                threshold: Some(json!("maskTempCoh.h5 present")),
-                remediation: None,
-            });
-        }
-        if let Some(ref_val) = raw.ref_ts_value_m {
-            if !ref_val.is_finite() || ref_val.abs() >= REF_DATE_ZERO_EPS_M {
-                flags.push(InvariantFlag {
-                    code: INV_REF_004.to_owned(),
-                    severity: InvariantSeverity::Fail,
-                    message: format!(
-                        "Reference pixel residual |ts[ref_date, ref_y, ref_x]| = {:.3e} m exceeds 1e-6 m tolerance.",
-                        ref_val.abs()
-                    ),
-                    measured_value: Some(json!(ref_val)),
-                    threshold: Some(json!(REF_DATE_ZERO_EPS_M)),
-                    remediation: Some("Re-reference timeseries.h5 to (REF_DATE, REF_Y, REF_X).".to_owned()),
-                });
-            }
-        }
-        if let Some(ref_tc) = raw.ref_temporal_coherence {
-            if !ref_tc.is_finite() || ref_tc < REF_TCOH_MIN_THRESHOLD {
-                flags.push(InvariantFlag {
-                    code: INV_REF_004.to_owned(),
-                    severity: if ref_tc.is_finite() {
-                        InvariantSeverity::Warn
-                    } else {
-                        InvariantSeverity::Fail
-                    },
-                    message: format!(
-                        "Reference pixel temporal coherence ({ref_tc:.3}) fails >= {REF_TCOH_MIN_THRESHOLD:.2} check."
-                    ),
-                    measured_value: if ref_tc.is_finite() {
-                        Some(json!(ref_tc))
-                    } else {
-                        Some(Value::Null)
-                    },
-                    threshold: Some(json!(REF_TCOH_MIN_THRESHOLD)),
-                    remediation: Some("Select a coherent reference pixel (>= 0.70).".to_owned()),
-                });
-            }
-        }
-        if let Some(ref_dem) = raw.ref_dem_height_m {
-            if !ref_dem.is_finite() {
-                flags.push(InvariantFlag {
-                    code: INV_REF_004.to_owned(),
-                    severity: InvariantSeverity::Fail,
-                    message: "Reference pixel DEM height is non-finite.".to_owned(),
-                    measured_value: Some(Value::Null),
-                    threshold: Some(json!("finite DEM")),
-                    remediation: Some("Relocate reference pixel to valid DEM coverage.".to_owned()),
-                });
-            }
-        }
+        append_point_reference_invariant_flags(&raw, &mut flags);
 
         let raw_mm: Vec<f64> = raw
             .raw_m
@@ -3010,9 +3277,13 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
         workspace_root: &Path,
         req: &QueryProfileRequest,
     ) -> Result<QueryProfileResponse, TsEngineError> {
-        let mintpy_dir = validate_mintpy_rel_dir(workspace_root, &req.mintpy_rel_dir)?;
+        let source = validate_ts_source(
+            workspace_root,
+            req.mintpy_rel_dir.as_deref(),
+            req.cf_grid_rel_path.as_deref(),
+        )?;
         let validated = validate_profile_request(req)?;
-        let raw = self.backend.fetch_profile(&mintpy_dir, &validated)?;
+        let raw = self.backend.fetch_profile(&source, &validated)?;
 
         let total_distance_km = round_decimals(
             wgs84_geodesic_distance_km(
@@ -3177,8 +3448,12 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
         workspace_root: &Path,
         req: &WorkspaceSummaryRequest,
     ) -> Result<WorkspaceSummaryResponse, TsEngineError> {
-        let mintpy_dir = validate_mintpy_rel_dir(workspace_root, &req.mintpy_rel_dir)?;
-        let raw = self.backend.fetch_summary(&mintpy_dir)?;
+        let source = validate_ts_source(
+            workspace_root,
+            req.mintpy_rel_dir.as_deref(),
+            req.cf_grid_rel_path.as_deref(),
+        )?;
+        let raw = self.backend.fetch_summary(&source)?;
 
         let mut flags = Vec::new();
         for chk in [
@@ -3218,22 +3493,30 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
         workspace_root: &Path,
         req: &AuditInvariantsRequest,
     ) -> Result<AuditInvariantsResponse, TsEngineError> {
-        let mintpy_dir = validate_mintpy_rel_dir(workspace_root, &req.mintpy_rel_dir)?;
-        let compare_dir = match req
-            .compare_mintpy_rel_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(rel) => Some(validate_mintpy_rel_dir(workspace_root, rel)?),
+        let source = validate_ts_source(
+            workspace_root,
+            req.mintpy_rel_dir.as_deref(),
+            req.cf_grid_rel_path.as_deref(),
+        )?;
+        let compare_source = match (
+            req.compare_mintpy_rel_dir.as_deref(),
+            req.compare_cf_grid_rel_path.as_deref(),
+        ) {
+            (None, None) => None,
+            (c_mintpy, c_cf) => Some(validate_ts_source(workspace_root, c_mintpy, c_cf)?),
+        };
+
+        let primary = self.backend.fetch_summary(&source)?;
+        let secondary = match compare_source {
+            Some(ref src) => Some(self.backend.fetch_summary(src)?),
             None => None,
         };
 
-        let primary = self.backend.fetch_summary(&mintpy_dir)?;
-        let secondary = match compare_dir {
-            Some(dir) => Some(self.backend.fetch_summary(&dir)?),
-            None => None,
-        };
+        let source_label = req
+            .mintpy_rel_dir
+            .as_deref()
+            .or(req.cf_grid_rel_path.as_deref())
+            .unwrap_or("unknown");
 
         let ref_in_bounds = match (primary.reference_pixel.row, primary.reference_pixel.col) {
             (Some(ry), Some(rx)) => {
@@ -3273,7 +3556,7 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
             ),
             evaluate_bounds_invariant(
                 bounds_status,
-                &format!("mintpy_rel_dir='{}'", req.mintpy_rel_dir),
+                &format!("source='{}'", scrub_host_paths(source_label)),
             ),
         ];
 
@@ -3315,22 +3598,37 @@ impl<B: TimeSeriesBackend> TimeSeriesQueryEngine<B> {
     }
 }
 
-/// Convenience helper using the default Python worker backend.
+/// Convenience helper composing the Python MintPy worker backend and the
+/// native pure-Rust `CfGridBackend` behind one shared engine.
 pub fn default_engine(
     app_data_dir: PathBuf,
-) -> TimeSeriesQueryEngine<PythonWorkerTimeSeriesBackend> {
-    TimeSeriesQueryEngine::new(PythonWorkerTimeSeriesBackend::new(app_data_dir))
+) -> TimeSeriesQueryEngine<
+    CompositeTimeSeriesBackend<
+        PythonWorkerTimeSeriesBackend,
+        crate::insar_ts_cf_grid::CfGridBackend,
+    >,
+> {
+    TimeSeriesQueryEngine::new(CompositeTimeSeriesBackend::new(
+        PythonWorkerTimeSeriesBackend::new(app_data_dir),
+        crate::insar_ts_cf_grid::CfGridBackend::new(),
+    ))
 }
 
 /// Trusted IPC-only helper allowing an optional Conda env override strictly
-/// validated against host-discovered environments. Never exposed to MCP tools.
+/// validated against host-discovered environments (MintPy only; ignored for
+/// native CF-1.8 `.nc` cubes). Never exposed to MCP tools.
 pub fn default_engine_with_trusted_env(
     app_data_dir: PathBuf,
     conda_env_path: Option<String>,
-) -> TimeSeriesQueryEngine<PythonWorkerTimeSeriesBackend> {
-    TimeSeriesQueryEngine::new(PythonWorkerTimeSeriesBackend::with_trusted_conda_env(
-        app_data_dir,
-        conda_env_path,
+) -> TimeSeriesQueryEngine<
+    CompositeTimeSeriesBackend<
+        PythonWorkerTimeSeriesBackend,
+        crate::insar_ts_cf_grid::CfGridBackend,
+    >,
+> {
+    TimeSeriesQueryEngine::new(CompositeTimeSeriesBackend::new(
+        PythonWorkerTimeSeriesBackend::with_trusted_conda_env(app_data_dir, conda_env_path),
+        crate::insar_ts_cf_grid::CfGridBackend::new(),
     ))
 }
 
@@ -3363,7 +3661,7 @@ mod tests {
     impl TimeSeriesBackend for FakeBackend {
         fn fetch_point(
             &self,
-            _mintpy_dir: &Path,
+            _source: &AuthorizedTsSource,
             _req: &ValidatedPointQuery,
         ) -> Result<RawPointPayload, TsEngineError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -3372,16 +3670,19 @@ mod tests {
 
         fn fetch_profile(
             &self,
-            _mintpy_dir: &Path,
+            _source: &AuthorizedTsSource,
             _req: &ValidatedProfileQuery,
         ) -> Result<RawProfilePayload, TsEngineError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.profile_result.clone().expect("profile_result"))
         }
 
-        fn fetch_summary(&self, mintpy_dir: &Path) -> Result<RawWorkspaceSummary, TsEngineError> {
+        fn fetch_summary(
+            &self,
+            source: &AuthorizedTsSource,
+        ) -> Result<RawWorkspaceSummary, TsEngineError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if mintpy_dir.to_string_lossy().contains("mintpy_desc") {
+            if source.path().to_string_lossy().contains("mintpy_desc") {
                 if let Some(sec) = &self.secondary_summary {
                     return Ok(sec.clone());
                 }
@@ -3525,9 +3826,10 @@ mod tests {
         let calls = Arc::clone(&backend.calls);
         let engine = TimeSeriesQueryEngine::new(backend);
 
-        for bad in ["../outside", "/etc", ""] {
+        for bad in ["../outside", "/etc"] {
             let req = QueryPointRequest {
-                mintpy_rel_dir: bad.to_owned(),
+                mintpy_rel_dir: Some(bad.to_owned()),
+                cf_grid_rel_path: None,
                 lat: Some(19.55),
                 lon: Some(-99.45),
                 row: None,
@@ -3540,6 +3842,80 @@ mod tests {
             let err = engine.query_point(ws.path(), &req).unwrap_err();
             assert_eq!(err.code, INV_BOUNDS_007, "expected bounds error for {bad}");
         }
+        let err_empty = engine
+            .query_point(
+                ws.path(),
+                &QueryPointRequest {
+                    mintpy_rel_dir: Some("".to_owned()),
+                    cf_grid_rel_path: None,
+                    lat: Some(19.55),
+                    lon: Some(-99.45),
+                    row: None,
+                    col: None,
+                    fit_model: None,
+                    step_date: None,
+                    compare_ref_lat: None,
+                    compare_ref_lon: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_empty.code, "INVALID_SOURCE_SELECTOR");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn rejects_xor_source_violations_with_zero_backend_calls() {
+        let (ws, _) = make_temp_ws();
+        let backend = FakeBackend::new();
+        let calls = Arc::clone(&backend.calls);
+        let engine = TimeSeriesQueryEngine::new(backend);
+
+        // Both set on query_point
+        let err_both = engine
+            .query_point(
+                ws.path(),
+                &QueryPointRequest {
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: Some("cube.nc".to_owned()),
+                    lat: Some(19.5),
+                    lon: Some(-99.4),
+                    row: None,
+                    col: None,
+                    fit_model: None,
+                    step_date: None,
+                    compare_ref_lat: None,
+                    compare_ref_lon: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_both.code, "INVALID_SOURCE_SELECTOR");
+
+        // Neither set on workspace_summary
+        let err_none = engine
+            .workspace_summary(
+                ws.path(),
+                &WorkspaceSummaryRequest {
+                    mintpy_rel_dir: None,
+                    cf_grid_rel_path: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_none.code, "INVALID_SOURCE_SELECTOR");
+
+        // Both compare fields set on audit_invariants
+        let err_cmp = engine
+            .audit_invariants(
+                ws.path(),
+                &AuditInvariantsRequest {
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
+                    compare_mintpy_rel_dir: Some("mintpy".to_owned()),
+                    compare_cf_grid_rel_path: Some("cube.nc".to_owned()),
+                    max_adjacent_gradient_mm_per_px: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_cmp.code, "INVALID_SOURCE_SELECTOR");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
@@ -3561,7 +3937,8 @@ mod tests {
             .query_point(
                 ws.path(),
                 &QueryPointRequest {
-                    mintpy_rel_dir: "sym_mintpy".to_owned(),
+                    mintpy_rel_dir: Some("sym_mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     lat: Some(19.55),
                     lon: Some(-99.45),
                     row: None,
@@ -3579,7 +3956,8 @@ mod tests {
             .query_point(
                 ws.path(),
                 &QueryPointRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     lat: Some(19.55),
                     lon: Some(-99.45),
                     row: None,
@@ -3629,7 +4007,8 @@ mod tests {
             .query_point(
                 ws.path(),
                 &QueryPointRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     lat: Some(999.0),
                     lon: Some(-99.0),
                     row: Some(1),
@@ -3671,6 +4050,8 @@ mod tests {
             ref_ts_nonfinite: false,
             ref_tcoh_nonfinite: false,
             ref_dem_nonfinite: false,
+            ref_masked: Some(false),
+            ref_missing_or_oob: Some(false),
             has_mask: true,
             compare_reference_applied: false,
             velocity_m_yr: Some(-0.0),
@@ -3692,7 +4073,8 @@ mod tests {
             .query_point(
                 ws.path(),
                 &QueryPointRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     lat: None,
                     lon: None,
                     row: Some(5),
@@ -3732,6 +4114,8 @@ mod tests {
             ref_ts_nonfinite: false,
             ref_tcoh_nonfinite: false,
             ref_dem_nonfinite: false,
+            ref_masked: Some(false),
+            ref_missing_or_oob: Some(false),
             has_mask: true,
             compare_reference_applied: false,
             velocity_m_yr: None,
@@ -3748,7 +4132,8 @@ mod tests {
             .query_point(
                 ws.path(),
                 &QueryPointRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     lat: None,
                     lon: None,
                     row: Some(5),
@@ -3835,6 +4220,8 @@ mod tests {
             ref_ts_nonfinite: false,
             ref_tcoh_nonfinite: false,
             ref_dem_nonfinite: false,
+            ref_masked: Some(false),
+            ref_missing_or_oob: Some(false),
             has_mask: true,
             compare_reference_applied: false,
             velocity_m_yr: Some(-0.01),
@@ -3851,7 +4238,8 @@ mod tests {
             .query_point(
                 ws.path(),
                 &QueryPointRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     lat: None,
                     lon: None,
                     row: Some(1),
@@ -3876,7 +4264,8 @@ mod tests {
             .query_point(
                 ws.path(),
                 &QueryPointRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     lat: None,
                     lon: None,
                     row: Some(1),
@@ -3939,7 +4328,8 @@ mod tests {
             .query_profile(
                 ws.path(),
                 &QueryProfileRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     start_lat: 19.40,
                     start_lon: -99.10,
                     end_lat: 19.40,
@@ -3981,8 +4371,10 @@ mod tests {
             .audit_invariants(
                 ws.path(),
                 &AuditInvariantsRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     compare_mintpy_rel_dir: Some("mintpy_desc".to_owned()),
+                    compare_cf_grid_rel_path: None,
                     max_adjacent_gradient_mm_per_px: Some(12.0), // warn for C-band
                 },
             )
@@ -4099,8 +4491,10 @@ mod tests {
             .audit_invariants(
                 ws.path(),
                 &AuditInvariantsRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     compare_mintpy_rel_dir: Some("mintpy_desc".to_owned()),
+                    compare_cf_grid_rel_path: None,
                     max_adjacent_gradient_mm_per_px: Some(12.0),
                 },
             )
@@ -4144,7 +4538,8 @@ mod tests {
             .query_profile(
                 ws.path(),
                 &QueryProfileRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     start_lat: 19.0,
                     start_lon: -99.0,
                     end_lat: 19.1,
@@ -4161,7 +4556,8 @@ mod tests {
             .query_profile(
                 ws.path(),
                 &QueryProfileRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     start_lat: 19.0,
                     start_lon: -99.0,
                     end_lat: 19.1,
@@ -4273,6 +4669,8 @@ mod tests {
             ref_ts_nonfinite: true,
             ref_tcoh_nonfinite: true,
             ref_dem_nonfinite: true,
+            ref_masked: Some(false),
+            ref_missing_or_oob: Some(false),
             has_mask: false,
             compare_reference_applied: false,
             velocity_m_yr: Some(-0.01),
@@ -4289,7 +4687,8 @@ mod tests {
             .query_point(
                 ws.path(),
                 &QueryPointRequest {
-                    mintpy_rel_dir: "mintpy".to_owned(),
+                    mintpy_rel_dir: Some("mintpy".to_owned()),
+                    cf_grid_rel_path: None,
                     lat: None,
                     lon: None,
                     row: Some(1),
