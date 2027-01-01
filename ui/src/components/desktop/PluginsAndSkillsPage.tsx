@@ -6720,7 +6720,7 @@ export function RuntimeToolsSettingsSection({
 
               {sharedRtk?.executable_path && (
                 <p className="font-mono text-xs text-sp-text-muted break-all">
-                  {sharedRtk.executable_path}
+                  {stripWindowsVerbatimPrefix(sharedRtk.executable_path)}
                 </p>
               )}
 

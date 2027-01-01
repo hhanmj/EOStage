@@ -1,6 +1,11 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { unifiedMapLayerStore } from "../../lib/mapLayers/unifiedMapLayerStore";
 import type { BboxTuple, UnifiedMapLayer } from "../../lib/mapLayers/unifiedTypes";
+import {
+  extractAnyWsl2Code,
+  formatWsl2BlockerMessage,
+  isWsl2DiagnosticCode,
+} from "../../lib/wsl2Localization";
 
 export type RemoteAuthMode =
   | { mode: "ssh_agent" }
@@ -270,7 +275,7 @@ export function extractRemoteComputeError(err: unknown): ParsedRemoteComputeErro
         // Fall through to plain Error.message
       }
     }
-    const codeMatch = raw.match(/\b(ERR_[A-Z0-9_]+)\b/);
+    const codeMatch = raw.match(/\b((?:LOCAL_)?WSL2_[A-Z0-9_]+|ERR_[A-Z0-9_]+)\b/);
     return {
       code: codeMatch ? codeMatch[1] : null,
       message: raw || err.name || "Unknown error",
@@ -289,7 +294,7 @@ export function extractRemoteComputeError(err: unknown): ParsedRemoteComputeErro
         // Fall through to plain string
       }
     }
-    const codeMatch = raw.match(/\b(ERR_[A-Z0-9_]+)\b/);
+    const codeMatch = raw.match(/\b((?:LOCAL_)?WSL2_[A-Z0-9_]+|ERR_[A-Z0-9_]+)\b/);
     return {
       code: codeMatch ? codeMatch[1] : null,
       message: raw || "Unknown error",
@@ -311,6 +316,20 @@ export function formatRemoteComputeError(
   t: (key: string, params?: Record<string, string | number>) => string,
 ): LocalizedRemoteComputeError {
   const parsed = extractRemoteComputeError(err);
+  const embeddedWsl2Code =
+    (isWsl2DiagnosticCode(parsed.code) ? parsed.code : null) ??
+    extractAnyWsl2Code(parsed.message);
+  if (embeddedWsl2Code) {
+    const localizedWsl2 = formatWsl2BlockerMessage(parsed.message || embeddedWsl2Code, t);
+    return {
+      code: embeddedWsl2Code,
+      summary: localizedWsl2.message,
+      detail:
+        parsed.message && parsed.message !== localizedWsl2.message
+          ? parsed.message
+          : embeddedWsl2Code,
+    };
+  }
   if (parsed.code && KNOWN_REMOTE_ERROR_CODES.has(parsed.code)) {
     const key = `panels.insarRemote.errorCodes.${parsed.code}`;
     const summary = t(key);

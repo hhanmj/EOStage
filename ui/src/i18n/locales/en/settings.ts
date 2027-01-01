@@ -914,6 +914,8 @@ export const settings: Messages["settings"] = {
       },
       warnings: {
         wsl2_unconfined_warning: "bubblewrap read-only sandboxing is unavailable; running in unconfined fallback mode. Verify input paths carefully.",
+        gpuFallbackCpu: "No GPU passthrough environment detected; falling back to CPU mode.",
+        wslDefaultVersion1: "Your default WSL version is 1; this runtime requires a dedicated WSL2 distribution. Consider running wsl --set-default-version 2.",
       },
       blockers: {
         WSL2_REQUIRES_WINDOWS_HOST: "Local WSL2 ISCE3 runtime is only supported on Windows 10/11 hosts.",
@@ -934,7 +936,7 @@ export const settings: Messages["settings"] = {
         WSL2_CANCELLED: "The WSL2 operation was cancelled.",
         WSL2_TIMEOUT: "The WSL2 operation timed out. Check system load and network connectivity, then retry.",
         WSL2_DOWNLOAD_FAILED: "Failed to download the rootfs archive. Check your connection or import an offline archive.",
-        WSL2_POST_IMPORT_VERIFY_FAILED: "Post-import verification failed and changes were rolled back. Retry or expand diagnostic details.",
+        WSL2_POST_IMPORT_VERIFY_FAILED: "Post-import verification failed and cleanup rollback was attempted. Retry or expand diagnostic details.",
         WSL2_PACKAGE_MISSING: "Required ISCE3 scientific packages are missing inside the distribution. Reinstall the runtime.",
         WSL2_INVALID_CONTRACT: "The WSL2 runtime manifest contract is invalid. Update the app and retry.",
         WSL2_INVALID_REQUEST: "Invalid WSL2 request parameters. Review paths and settings, then retry.",

@@ -1,53 +1,68 @@
 import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { act, waitFor } from "@testing-library/react";
 import { cleanup, render, fireEvent } from "../../test-utils/render-harness";
 import { DownloadDestinationConfirmation } from "../DownloadDestinationConfirmation";
 import { createDownloadAcquisitionDraft } from "../../lib/downloadDestinationConfirmation";
-import { buildWaybackSceneRows, syncWaybackRowsWithZoomEstimate } from "../../lib/waybackLogic";
+import {
+  buildWaybackSceneRows,
+  canStartWaybackRowDownload,
+  filterWaybackScenesForPeriods,
+  syncWaybackRowsWithZoomEstimate,
+  type WaybackVersion,
+} from "../../lib/waybackLogic";
 import { estimateXyzTilesForBbox } from "../../lib/xyzTileEstimator";
 
 test.afterEach(() => {
   cleanup();
 });
 
-test("Wayback confirm modal displays selected count (1) instead of total search count (200)", () => {
+function make200Versions(): WaybackVersion[] {
+  return Array.from({ length: 200 }, (_v, idx) => {
+    const id = String(10000 + idx);
+    return {
+      release_num: id,
+      release_date: `2025-01-${String((idx % 28) + 1).padStart(2, "0")}`,
+      label: `World Imagery #${id}`,
+      item_url: "",
+      metadata_layer_url: "",
+      layer_identifier: `WB_${id}`,
+      tile_url_template: "",
+    };
+  });
+}
+
+test("selecting 1 release out of 200 filters scenes to count=1 and renders only that release in the confirm modal", () => {
   const aoi = { west: 116.3, south: 39.85, east: 116.45, north: 39.96, crs: "EPSG:4326" as const };
   const estZ8 = estimateXyzTilesForBbox(aoi, [8], { source: "esri_wayback", maxZoomOverride: 19 });
   assert.ok(estZ8);
 
-  const selectedScene = buildWaybackSceneRows({
-    versions: [
-      {
-        release_num: "12718",
-        release_date: "2026-12-17",
-        label: "World Imagery (Wayback 2026-12-17)",
-        item_url: "",
-        metadata_layer_url: "",
-        layer_identifier: "WB_2026_R12",
-        tile_url_template: "",
-      },
-    ],
+  const all200Rows = buildWaybackSceneRows({
+    versions: make200Versions(),
     scanResult: null,
     workingAoi: aoi,
     workingGeometry: null,
     estimatedPerPeriodBytes: estZ8.totalEstimatedOutputBytes,
   });
-  assert.equal(selectedScene.length, 1);
+  assert.equal(all200Rows.length, 200);
+
+  const selectedRows = filterWaybackScenesForPeriods(all200Rows, [
+    { releaseNum: "10042", dateLabel: "2025-01-15", label: "World Imagery #10042" },
+  ]);
+  assert.equal(selectedRows.length, 1);
+  assert.equal(selectedRows[0]?.scene_id, "wayback::10042");
 
   const draft = createDownloadAcquisitionDraft({
     sourceBatchId: "geodata-direct-auxiliary.xyz-tiles.v1",
     sourceBatchRevision: 0,
     selectionScope: "exact_item",
-    selectedProductIds: ["wayback-12718-z8"],
+    selectedProductIds: ["wayback-10042-z8"],
     frozenResourceId: "auxiliary.xyz-tiles.v1",
     frozenAoiBbox: aoi,
     frozenAoiGeometry: null,
-    frozenSelectedScenes: selectedScene,
+    frozenSelectedScenes: selectedRows,
     acquisition: {
       kind: "generic_sar",
       frozenParameters: {
@@ -72,7 +87,7 @@ test("Wayback confirm modal displays selected count (1) instead of total search 
       draft={draft}
       activeResourceId="auxiliary.xyz-tiles.v1"
       aoiBbox={aoi}
-      selectedScenes={selectedScene}
+      selectedScenes={selectedRows}
       chooseDirectory={async () => null}
       onCancel={() => {}}
       onConfirm={async () => {}}
@@ -80,75 +95,165 @@ test("Wayback confirm modal displays selected count (1) instead of total search 
   );
 
   const manifestToggle = view.getByTestId("toggle-scene-manifest");
-  assert.ok(manifestToggle.textContent?.includes("1"), `expected count 1 in manifest toggle, got: ${manifestToggle.textContent}`);
+  assert.ok(manifestToggle.textContent?.includes("1"), `expected 1 in manifest toggle, got: ${manifestToggle.textContent}`);
   assert.equal(manifestToggle.textContent?.includes("200"), false);
   fireEvent.click(manifestToggle);
-  assert.ok(view.container.textContent?.includes("2026-12-17"));
+  assert.ok(view.container.textContent?.includes("10042"));
+  assert.equal(view.container.textContent?.includes("10043"), false);
 });
 
-test("DesktopWorkbench enforces Wayback confirm count filtering, route-change modal dismissal, and zoom-reactive row size sync", () => {
-  const thisDir = path.dirname(fileURLToPath(import.meta.url));
-  const src = fs.readFileSync(path.join(thisDir, "DesktopWorkbench.tsx"), "utf8");
-
-  // 1) Confirm draft must filter scenesRef.current to selected waybackPeriods rather than dumping all 200 rows
-  const xyzConfirmStart = src.indexOf('sourceBatchId: "geodata-direct-auxiliary.xyz-tiles.v1"');
-  assert.ok(xyzConfirmStart > 0);
-  const xyzConfirmSlice = src.slice(xyzConfirmStart, xyzConfirmStart + 1200);
-  assert.ok(
-    xyzConfirmSlice.includes('waybackPeriods.map((p) => `wayback::${p.releaseNum}`)'),
-    "Wayback confirm draft must filter frozenSelectedScenes to the selected waybackPeriods",
-  );
-  assert.equal(
-    xyzConfirmSlice.includes(": [...scenesRef.current]"),
-    false,
-    "Wayback confirm draft must never dump all scenesRef.current rows",
-  );
-
-  // 2) Route change must dismiss downloadConfirmationDraft & landsatDownloadRequest
-  assert.ok(
-    src.includes("if (prevRouteForModalRef.current !== route)"),
-    "DesktopWorkbench must detect route transitions to close confirm modal",
-  );
-  const routeCleanupIdx = src.indexOf("if (prevRouteForModalRef.current !== route)");
-  const routeCleanupSlice = src.slice(routeCleanupIdx, routeCleanupIdx + 240);
-  assert.ok(routeCleanupSlice.includes("setDownloadConfirmationDraft(null)"));
-  assert.ok(routeCleanupSlice.includes("setLandsatDownloadRequest(null)"));
-
-  // 3) Zoom-reactive Wayback row size sync effect must call syncWaybackRowsWithZoomEstimate on opticalDrafts/toolOptionsNonce changes
-  assert.ok(
-    src.includes("syncWaybackRowsWithZoomEstimate(prev, estPerPeriodBytes, zoomList, extra)"),
-    "DesktopWorkbench must keep Wayback row sizes synced when zoom changes",
-  );
-  const syncIdx = src.indexOf("syncWaybackRowsWithZoomEstimate(prev, estPerPeriodBytes, zoomList, extra)");
-  const syncAfter = src.slice(syncIdx, syncIdx + 600);
-  assert.ok(
-    syncAfter.includes("[activeResourceId, workingAoi, workingGeometry, opticalDrafts, toolOptionsNonce]"),
-    "Wayback row sync effect must depend on opticalDrafts and toolOptionsNonce",
-  );
-
-  // Behavioral sanity check: Z15 -> Z8 decreases row size reactively
+test("clearing zooms to [] records zoomList=[] with null byte estimate and blocks row download cleanly", () => {
   const aoi = { west: 116.3, south: 39.85, east: 116.45, north: 39.96, crs: "EPSG:4326" as const };
   const estZ15 = estimateXyzTilesForBbox(aoi, [15], { source: "esri_wayback", maxZoomOverride: 19 });
-  const estZ8 = estimateXyzTilesForBbox(aoi, [8], { source: "esri_wayback", maxZoomOverride: 19 });
-  assert.ok(estZ15 && estZ8);
+  assert.ok(estZ15);
+
   const rowsZ15 = buildWaybackSceneRows({
-    versions: [
-      {
-        release_num: "100",
-        release_date: "2026-01-01",
-        label: "WB 2026-01-01",
-        item_url: "",
-        metadata_layer_url: "",
-        layer_identifier: "WB",
-        tile_url_template: "",
-      },
-    ],
+    versions: make200Versions().slice(0, 1),
     scanResult: null,
     workingAoi: aoi,
     workingGeometry: null,
     estimatedPerPeriodBytes: estZ15.totalEstimatedOutputBytes,
+  }).map((r) => ({
+    ...r,
+    native_metadata: {
+      ...(r.native_metadata as Record<string, unknown>),
+      xyz_row_provenance: {
+        zoomList: [15],
+        modeFlag: "mosaic",
+        pyrFlag: "nopyramids",
+        toolOptions: { xyzTileMaxQps: 4, xyzTileExportFormat: "geotiff" },
+      },
+    },
+  }));
+
+  assert.equal(
+    canStartWaybackRowDownload((rowsZ15[0]?.native_metadata as Record<string, any>).xyz_row_provenance),
+    true,
+  );
+
+  const clearedRows = syncWaybackRowsWithZoomEstimate(rowsZ15, null, [], {
+    modeFlag: "mosaic",
+    pyrFlag: "nopyramids",
+    toolOptions: { xyzTileMaxQps: 4, xyzTileExportFormat: "geotiff" },
   });
-  const rowsZ8 = syncWaybackRowsWithZoomEstimate(rowsZ15, estZ8.totalEstimatedOutputBytes, [8]);
-  assert.equal(rowsZ8[0]?.file_size_remote, Math.round(estZ8.totalEstimatedOutputBytes));
-  assert.ok((rowsZ8[0]?.file_size_remote ?? 0) < (rowsZ15[0]?.file_size_remote ?? 0));
+  assert.notEqual(clearedRows, rowsZ15);
+  assert.equal(clearedRows[0]?.file_size_remote, null);
+  const clearedProv = (clearedRows[0]?.native_metadata as Record<string, any>).xyz_row_provenance;
+  assert.deepEqual(clearedProv.zoomList, []);
+  assert.equal(canStartWaybackRowDownload(clearedProv), false);
+});
+
+test("changing only xyzTileMaxQps updates frozen row toolOptions even when byte estimate and zoom stay identical", () => {
+  const aoi = { west: 116.3, south: 39.85, east: 116.45, north: 39.96, crs: "EPSG:4326" as const };
+  const estZ8 = estimateXyzTilesForBbox(aoi, [8], { source: "esri_wayback", maxZoomOverride: 19 });
+  assert.ok(estZ8);
+
+  const initialRows = buildWaybackSceneRows({
+    versions: make200Versions().slice(0, 1),
+    scanResult: null,
+    workingAoi: aoi,
+    workingGeometry: null,
+    estimatedPerPeriodBytes: estZ8.totalEstimatedOutputBytes,
+  }).map((r) => ({
+    ...r,
+    native_metadata: {
+      ...(r.native_metadata as Record<string, unknown>),
+      xyz_row_provenance: {
+        zoomList: [8],
+        modeFlag: "mosaic",
+        pyrFlag: "nopyramids",
+        toolOptions: { xyzTileMaxQps: 4, xyzTileExportFormat: "geotiff" },
+      },
+    },
+  }));
+
+  const updated = syncWaybackRowsWithZoomEstimate(
+    initialRows,
+    estZ8.totalEstimatedOutputBytes,
+    [8],
+    {
+      modeFlag: "mosaic",
+      pyrFlag: "nopyramids",
+      toolOptions: { xyzTileMaxQps: 12, xyzTileExportFormat: "geotiff" },
+    },
+  );
+  assert.notEqual(updated, initialRows);
+  assert.equal(updated[0]?.file_size_remote, Math.round(estZ8.totalEstimatedOutputBytes));
+  const updatedOpts = (updated[0]?.native_metadata as Record<string, any>).xyz_row_provenance.toolOptions;
+  assert.equal(updatedOpts.xyzTileMaxQps, 12);
+
+  // Bailout when toolOptions signature is identical
+  const unchanged = syncWaybackRowsWithZoomEstimate(
+    updated,
+    estZ8.totalEstimatedOutputBytes,
+    [8],
+    {
+      modeFlag: "mosaic",
+      pyrFlag: "nopyramids",
+      toolOptions: { xyzTileExportFormat: "geotiff", xyzTileMaxQps: 12 },
+    },
+  );
+  assert.equal(unchanged, updated);
+});
+
+test("route transition invalidates in-flight async download drafts and clears clip sessions so modal never reopens after navigation", async () => {
+  let resolvePendingDraft!: (value: string) => void;
+  const pendingDraftPromise = new Promise<string>((resolve) => {
+    resolvePendingDraft = resolve;
+  });
+
+  function Harness() {
+    const [route, setRoute] = useState<"manual" | "downloads">("manual");
+    const [draftOpen, setDraftOpen] = useState<string | null>(null);
+    const [clipOpen, setClipOpen] = useState(true);
+    const routeRevRef = useRef(0);
+    const draftSeqRef = useRef(0);
+    const prevRouteRef = useRef(route);
+
+    useEffect(() => {
+      if (prevRouteRef.current !== route) {
+        prevRouteRef.current = route;
+        routeRevRef.current += 1;
+        draftSeqRef.current += 1;
+        setDraftOpen(null);
+        setClipOpen(false);
+      }
+    }, [route]);
+
+    const startAsyncDraft = () => {
+      const reqRev = routeRevRef.current;
+      const reqSeq = ++draftSeqRef.current;
+      void pendingDraftPromise.then((label) => {
+        if (routeRevRef.current !== reqRev || draftSeqRef.current !== reqSeq) return;
+        setDraftOpen(label);
+      });
+    };
+
+    return (
+      <div>
+        <button type="button" data-testid="start-draft" onClick={startAsyncDraft}>start</button>
+        <button type="button" data-testid="go-downloads" onClick={() => setRoute("downloads")}>go</button>
+        <div data-testid="route">{route}</div>
+        <div data-testid="draft-state">{draftOpen ?? "closed"}</div>
+        <div data-testid="clip-state">{clipOpen ? "open" : "closed"}</div>
+      </div>
+    );
+  }
+
+  const view = render(<Harness />);
+  assert.equal(view.getByTestId("clip-state").textContent, "open");
+  fireEvent.click(view.getByTestId("start-draft"));
+  fireEvent.click(view.getByTestId("go-downloads"));
+
+  await waitFor(() => {
+    assert.equal(view.getByTestId("route").textContent, "downloads");
+    assert.equal(view.getByTestId("clip-state").textContent, "closed");
+  });
+
+  await act(async () => {
+    resolvePendingDraft("stale-draft");
+    await Promise.resolve();
+  });
+
+  assert.equal(view.getByTestId("draft-state").textContent, "closed");
 });

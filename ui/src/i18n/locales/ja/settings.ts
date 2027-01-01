@@ -915,6 +915,8 @@ export const settings: Messages["settings"] = {
       },
       warnings: {
         wsl2_unconfined_warning: "bubblewrap の読み取り専用サンドボックスが利用できないため、制限なしフォールバックモードで動作します。",
+        gpuFallbackCpu: "GPU パススルー環境が検出されないため、CPU モードにフォールバックします。",
+        wslDefaultVersion1: "既定の WSL バージョンが 1 になっています。本ランタイムは専用 WSL2 ディストリビューションを使用するため、wsl --set-default-version 2 の実行を推奨します。",
       },
       blockers: {
         WSL2_REQUIRES_WINDOWS_HOST: "ローカル WSL2 ISCE3 ランタイムは Windows 10/11 ホストのみ対応しています。",
@@ -935,7 +937,7 @@ export const settings: Messages["settings"] = {
         WSL2_CANCELLED: "WSL2 操作はキャンセルされました。",
         WSL2_TIMEOUT: "WSL2 操作がタイムアウトしました。システム負荷やネットワークを確認して再試行してください。",
         WSL2_DOWNLOAD_FAILED: "Rootfs アーカイブのダウンロードに失敗しました。通信環境を確認するかオフラインアーカイブをご利用ください。",
-        WSL2_POST_IMPORT_VERIFY_FAILED: "インポート後の検証に失敗したためロールバックしました。再試行するか診断詳細をご確認ください。",
+        WSL2_POST_IMPORT_VERIFY_FAILED: "インポート後の検証に失敗したためロールバックとクリーンアップを試行しました。再試行するか診断詳細をご確認ください。",
         WSL2_PACKAGE_MISSING: "必須の ISCE3 科学計算パッケージが不足しています。ランタイムを再インストールしてください。",
         WSL2_INVALID_CONTRACT: "WSL2 ランタイムマニフェスト契約が無効です。アプリを更新して再試行してください。",
         WSL2_INVALID_REQUEST: "WSL2 リクエストパラメータが無効です。パスと設定を確認してください。",

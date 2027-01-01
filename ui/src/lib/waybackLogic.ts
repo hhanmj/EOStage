@@ -399,10 +399,50 @@ export function resolveEffectiveXyzZooms(input: {
   return [];
 }
 
+function stableOptionsSignature(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map(stableOptionsSignature).join(",")}]`;
+  }
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableOptionsSignature(rec[k])}`).join(",")}}`;
+}
+
+/**
+ * Filter a scene list down to the rows matching the explicitly selected Wayback
+ * release periods so confirmation dialogs display the selected count rather than
+ * all loaded releases.
+ */
+export function filterWaybackScenesForPeriods(
+  scenes: readonly SceneRow[],
+  periods: readonly WaybackPeriodSelection[],
+): SceneRow[] {
+  const selectedIds = new Set(periods.map((p) => `wayback::${p.releaseNum}`));
+  return scenes.filter(
+    (s) =>
+      selectedIds.has(s.scene_id) ||
+      (s.product_key ? selectedIds.has(s.product_key) : false),
+  );
+}
+
+/**
+ * Return false when a row's frozen XYZ provenance explicitly records an empty
+ * zoom selection (`[]`), preventing download submission with zero zooms.
+ */
+export function canStartWaybackRowDownload(
+  rowProvenance: { zoomList?: readonly number[] } | null | undefined,
+): boolean {
+  if (!rowProvenance || !Array.isArray(rowProvenance.zoomList)) return true;
+  return rowProvenance.zoomList.length > 0;
+}
+
 /**
  * Synchronize existing `wayback::*` result rows with updated per-period byte
- * estimates and zoom provenance when the user changes zoom or export options.
- * Returns the original array reference when no row actually changes.
+ * estimates, zoom provenance (including explicit empty `[]`), and ALL
+ * download-relevant `toolOptions` (e.g. `max_qps`, compression, CRS, format).
+ * Returns the original array reference when nothing actually changed.
  */
 export function syncWaybackRowsWithZoomEstimate(
   rows: readonly SceneRow[],
@@ -428,6 +468,8 @@ export function syncWaybackRowsWithZoomEstimate(
     ),
   ).sort((a, b) => a - b);
   const zoomSig = normalizedZooms.join(",");
+  const nextToolOptsSig =
+    extra?.toolOptions !== undefined ? stableOptionsSignature(extra.toolOptions) : null;
 
   let changed = false;
   const nextRows = rows.map((row) => {
@@ -443,19 +485,23 @@ export function syncWaybackRowsWithZoomEstimate(
     const prevZoomSig = Array.isArray(prevProv?.zoomList)
       ? prevProv.zoomList.join(",")
       : "";
+    const prevToolOptsSig =
+      nextToolOptsSig !== null
+        ? stableOptionsSignature(prevProv?.toolOptions ?? null)
+        : null;
     const sizeChanged = row.file_size_remote !== normalizedEst;
     const provChanged =
       prevProv !== null &&
-      normalizedZooms.length > 0 &&
       (prevZoomSig !== zoomSig ||
         (extra?.modeFlag !== undefined && prevProv.modeFlag !== extra.modeFlag) ||
-        (extra?.pyrFlag !== undefined && prevProv.pyrFlag !== extra.pyrFlag));
+        (extra?.pyrFlag !== undefined && prevProv.pyrFlag !== extra.pyrFlag) ||
+        (nextToolOptsSig !== null && prevToolOptsSig !== nextToolOptsSig));
     if (!sizeChanged && !provChanged) {
       return row;
     }
     changed = true;
     const updatedMeta =
-      prevProv && normalizedZooms.length > 0
+      prevProv !== null
         ? {
             ...prevMeta,
             xyz_row_provenance: {

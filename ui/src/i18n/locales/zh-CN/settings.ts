@@ -1051,6 +1051,8 @@ export const settings = {
       },
       warnings: {
         wsl2_unconfined_warning: "未检测到可用的 bubblewrap 只读沙箱，当前处于未受限回退模式，请谨慎核对输入目录。",
+        gpuFallbackCpu: "未检测到可用的 GPU 直通环境，已自动回退至 CPU 模式运行。",
+        wslDefaultVersion1: "系统默认 WSL 版本为 WSL1；本运行时将使用专用 WSL2 发行版，建议运行 wsl --set-default-version 2。",
       },
       blockers: {
         WSL2_REQUIRES_WINDOWS_HOST: "本地 WSL2 ISCE3 运行时仅支持 Windows 10/11 主机。",
@@ -1071,7 +1073,7 @@ export const settings = {
         WSL2_CANCELLED: "当前 WSL2 操作已取消。",
         WSL2_TIMEOUT: "WSL2 操作超时，请检查系统负载与网络后重试。",
         WSL2_DOWNLOAD_FAILED: "镜像包下载失败，请检查网络连接或改用离线镜像包导入。",
-        WSL2_POST_IMPORT_VERIFY_FAILED: "导入后的发行版自检未通过，已回滚清理，请重试或查看诊断详情。",
+        WSL2_POST_IMPORT_VERIFY_FAILED: "导入后的发行版自检未通过，已尝试回滚清理，请重试或展开诊断详情。",
         WSL2_PACKAGE_MISSING: "发行版内缺少必需的 ISCE3 / 科学计算依赖包，请重新安装运行时。",
         WSL2_INVALID_CONTRACT: "WSL2 运行时清单契约无效，请更新软件后重试。",
         WSL2_INVALID_REQUEST: "WSL2 请求参数无效，请检查路径与配置后重试。",

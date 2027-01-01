@@ -137,20 +137,44 @@ export function formatWsl2BlockerMessage(
   };
 }
 
+export function isWsl2DiagnosticCode(code: string | null | undefined): boolean {
+  return Boolean(code && /^(?:LOCAL_)?WSL2_/.test(code.trim()));
+}
+
 export function formatWsl2WarningMessage(
   rawWarning: string,
   t: TranslateFn,
+  distroName = "EOStage-ISCE3",
 ): LocalizedWsl2Diagnostic {
   const raw = rawWarning.trim();
-  if (raw.toLowerCase().includes("wsl2_unconfined_warning")) {
+  const lower = raw.toLowerCase();
+  if (lower.includes("wsl2_unconfined_warning")) {
     return {
       code: "wsl2_unconfined_warning",
       message: t("settings.remoteCompute.wsl2.warnings.wsl2_unconfined_warning"),
       raw,
     };
   }
+  if (/gpu\s*passthrough|falling\s+back\s+to\s+cpu/i.test(raw)) {
+    return {
+      code: "gpu_fallback_cpu",
+      message: t("settings.remoteCompute.wsl2.warnings.gpuFallbackCpu"),
+      raw,
+    };
+  }
+  if (/wsl\s+default\s+version\s+is\s+1/i.test(raw)) {
+    return {
+      code: "wsl_default_version_1",
+      message: t("settings.remoteCompute.wsl2.warnings.wslDefaultVersion1"),
+      raw,
+    };
+  }
+  const code = extractAnyWsl2Code(raw);
+  if (code) {
+    return formatWsl2BlockerMessage(raw, t, distroName);
+  }
   return {
-    code: extractAnyWsl2Code(raw),
+    code: null,
     message: raw,
     raw,
   };

@@ -698,6 +698,89 @@ describe("NISAR GSLC gating, workbench execution wiring, and LocalWSL2 settings 
     assert.equal(probedSpecs[0].slurm_account, null);
   });
 
+  it("RemoteComputeSettingsSection localizes WSL2_* probe errors and blockers with collapsed diagnostic details", async () => {
+    const localWsl2Profile: RemoteSshProfileRecord = {
+      profile_id: DEFAULT_WSL2_PROFILE_ID,
+      display_name: "Local WSL2 (EOStage-ISCE3)",
+      target_kind: "local_wsl2",
+      wsl2_target: {
+        id: `local_wsl2:${DEFAULT_WSL2_DISTRO_NAME}`,
+        distro_name: DEFAULT_WSL2_DISTRO_NAME,
+        install_dir_win: "C:\\EOStage\\wsl2-isce3",
+        work_root_posix: "/var/eostage",
+        conda_env_dir: "/opt/eostage-env",
+        gpu_enabled: false,
+        network_policy: "deny",
+      },
+      host: "",
+      port: 22,
+      user: "",
+      auth: { mode: "ssh_agent" },
+      host_key_policy: "strict_yes",
+      known_hosts_file: null,
+      proxy_jump: null,
+      default_zone_r_root: "/mnt/c/eostage",
+      default_zone_w_root: "/var/eostage",
+      default_partition: DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
+      default_account: null,
+      connect_timeout_secs: 20,
+    };
+
+    let mode: "error" | "blocked" = "error";
+    setRemoteComputeTestAdapterForTests({
+      listProfiles: async () => [localWsl2Profile],
+      preflight: async (spec) => {
+        if (mode === "error") {
+          throw {
+            code: "WSL2_TRANSPORT_INIT",
+            context: "wsl.exe unavailable",
+          };
+        }
+        return {
+          plan: {
+            plan_digest_sha256: "d2",
+            slurm_job_name: "j2",
+            slurm_submit_argv: ["wsl.exe"],
+            stage_chain_count: 1,
+            zone_w_run_dir: spec.zone_w_run_dir,
+            script_previews: {},
+          },
+          preflight: {
+            passed: false,
+            engine: spec.engine,
+            detected_binaries: {},
+            zone_w_free_gb: 50,
+            gpu_available: false,
+            blockers: ["WSL2_INTEROP_NOT_HARDENED: wsl.conf missing appendWindowsPath=false"],
+            warnings: [],
+          },
+        };
+      },
+    });
+
+    const view = render(<RemoteComputeSettingsSection />);
+    await waitFor(() => view.getByTestId("remote-preflight-test-btn"));
+
+    // 1) probeError with WSL2_TRANSPORT_INIT
+    fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
+    const probeErr = await waitFor(() => view.getByTestId("remote-probe-error"));
+    assert.ok(probeErr.textContent?.includes("传输通道"));
+    const errDetails = probeErr.querySelector("details");
+    assert.ok(errDetails !== null && errDetails.open === false);
+    assert.ok(errDetails.textContent?.includes("WSL2_TRANSPORT_INIT"));
+
+    // 2) probeResult.preflight.blockers with WSL2_INTEROP_NOT_HARDENED
+    mode = "blocked";
+    fireEvent.click(view.getByTestId("remote-preflight-test-btn"));
+    const blockerItem = await waitFor(() => {
+      const el = view.container.querySelector("[data-blocker-code='WSL2_INTEROP_NOT_HARDENED']");
+      assert.ok(el !== null);
+      return el;
+    });
+    assert.ok(blockerItem.textContent?.includes("安全加固"));
+    assert.equal(blockerItem.textContent?.includes("WSL2_INTEROP_NOT_HARDENED"), false);
+  });
+
   it("InsarStandardWorkbenchView explicitly rejects mixed NISAR HDF5 + Sentinel-1 TIFF/XML SBAS stacks in both preflight and launch", async () => {
     const invoked: string[] = [];
     let recipeUpdates = 0;

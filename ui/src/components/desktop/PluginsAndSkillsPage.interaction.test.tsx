@@ -1461,6 +1461,18 @@ test("RuntimeToolsSettingsSection strips Windows verbatim prefixes for display a
         ok: true,
         platform: "windows",
         prefs: { custom_paths: {}, preferred_toolchain: null },
+        log_dehydrator: {
+          mode: "auto",
+          active_backend: "shared_rtk",
+          builtin_ready: true,
+          shared_rtk: {
+            installed: true,
+            version: "0.9.1",
+            executable_path: "\\\\?\\C:\\Tools\\rtk\\rtk.exe",
+            source: "system_path",
+            detail: "ok",
+          },
+        },
         toolchains: [
           {
             id: "qgis",
@@ -1528,6 +1540,7 @@ test("RuntimeToolsSettingsSection strips Windows verbatim prefixes for display a
 
     const panelText = winView.getByTestId("runtime-panel").textContent || "";
     assert.ok(panelText.includes("C:\\Program Files\\EOStage"));
+    assert.ok(panelText.includes("C:\\Tools\\rtk\\rtk.exe"));
     assert.equal(panelText.includes("\\\\?\\C:\\"), false, "must strip verbatim prefix from display text");
     assert.ok(panelText.includes("内置（随主程序）"));
 

@@ -18,6 +18,11 @@ import { Wsl2SetupWizard } from "@/components/settings/Wsl2SetupWizard";
 import type { RemoteComputeProjectBinding } from "@/shell/api/insarProject";
 import { DEFAULT_WSL2_SLURM_PARTITION_SENTINEL } from "@/shell/api/wsl2Runtime";
 import {
+  extractAnyWsl2Code,
+  formatWsl2BlockerMessage,
+  isWsl2DiagnosticCode,
+} from "@/lib/wsl2Localization";
+import {
   DEFAULT_MAX_PULLBACK_BYTES,
   DOLPHIN_BANDWIDTH_OPTIONS,
   DOLPHIN_POLARIZATION_OPTIONS,
@@ -1331,42 +1336,90 @@ export function InsarRemoteComputePanel({
       )}
 
       {/* Error banner */}
-      {resolvedError && (
-        <div
-          role="alert"
-          data-testid="remote-panel-error"
-          title={resolvedError.detail ?? undefined}
-          className="flex items-start gap-2 rounded-sp-sm bg-sp-danger-bg px-2.5 py-2 text-xs text-sp-danger-text"
-        >
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" strokeWidth={1.75} />
-          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-            <span className="break-words">{resolvedError.text}</span>
-            {resolvedError.code && (
-              <code
-                data-testid="remote-panel-error-code"
-                className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-surface/60 px-1.5 py-0.5 font-mono text-xs text-sp-text-muted shrink-0"
-              >
-                {resolvedError.code}
-              </code>
-            )}
+      {resolvedError && (() => {
+        const isWsl2Err = isWsl2DiagnosticCode(resolvedError.code);
+        const rawDiag = resolvedError.detail ?? resolvedError.code ?? undefined;
+        return (
+          <div
+            role="alert"
+            data-testid="remote-panel-error"
+            title={rawDiag}
+            className="flex items-start gap-2 rounded-sp-sm bg-sp-danger-bg px-2.5 py-2 text-xs text-sp-danger-text"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" strokeWidth={1.75} />
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <span className="break-words">{resolvedError.text}</span>
+                {resolvedError.code && !isWsl2Err && (
+                  <code
+                    data-testid="remote-panel-error-code"
+                    className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-surface/60 px-1.5 py-0.5 font-mono text-xs text-sp-text-muted shrink-0"
+                  >
+                    {resolvedError.code}
+                  </code>
+                )}
+              </div>
+              {isWsl2Err && rawDiag && (
+                <details className="text-sp-text-muted">
+                  <summary className="cursor-pointer select-none text-xs hover:text-sp-text-secondary">
+                    {t("settings.remoteCompute.wsl2.diagnosticCodeLabel")}
+                  </summary>
+                  <code
+                    data-testid="remote-panel-error-code"
+                    className="mt-1 block font-mono text-xs break-all"
+                  >
+                    {rawDiag}
+                  </code>
+                </details>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Preflight blocked feedback */}
-      {preflightResult && !preflightResult.preflight.passed && (
-        <div
-          data-testid="remote-preflight-blocked"
-          className="rounded-sp-sm bg-sp-danger-bg px-2.5 py-2 space-y-1 text-xs text-sp-danger-text"
-        >
-          <div className="font-semibold">{t("panels.insarRemote.preflightBlocked")}</div>
-          {preflightResult.preflight.blockers.map((b, i) => (
-            <div key={i} className="break-words">
-              • {b}
-            </div>
-          ))}
-        </div>
-      )}
+      {preflightResult && !preflightResult.preflight.passed && (() => {
+        const translateDynamic = t as (key: string, params?: Record<string, string | number>) => string;
+        const localizedBlockers = preflightResult.preflight.blockers.map((b) => {
+          const wsl2Code = extractAnyWsl2Code(b);
+          return wsl2Code
+            ? formatWsl2BlockerMessage(b, translateDynamic)
+            : { code: null as string | null, message: b, raw: b };
+        });
+        const rawWsl2Diagnostics = localizedBlockers
+          .filter((entry) => Boolean(entry.code))
+          .map((entry) => entry.raw);
+        return (
+          <div
+            data-testid="remote-preflight-blocked"
+            className="rounded-sp-sm bg-sp-danger-bg px-2.5 py-2 space-y-1 text-xs text-sp-danger-text"
+          >
+            <div className="font-semibold">{t("panels.insarRemote.preflightBlocked")}</div>
+            {localizedBlockers.map((entry, i) => (
+              <div
+                key={i}
+                className="break-words"
+                title={entry.code ? entry.raw : undefined}
+                data-blocker-code={entry.code ?? undefined}
+              >
+                • {entry.message}
+              </div>
+            ))}
+            {rawWsl2Diagnostics.length > 0 && (
+              <details className="pt-0.5 text-sp-text-muted">
+                <summary className="cursor-pointer select-none text-xs hover:text-sp-text-secondary">
+                  {t("settings.remoteCompute.wsl2.diagnosticCodeLabel")}
+                </summary>
+                <ul className="mt-1 space-y-0.5 font-mono text-xs break-all">
+                  {rawWsl2Diagnostics.map((raw, i) => (
+                    <li key={i}>{raw}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Inline submit confirmation card (core-hours + pullback volume cap + digest) */}
       {preflightResult && preflightResult.preflight.passed && (

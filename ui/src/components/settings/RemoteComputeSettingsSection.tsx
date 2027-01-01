@@ -37,6 +37,11 @@ import {
   DEFAULT_WSL2_SLURM_PARTITION_SENTINEL,
   DEFAULT_WSL2_WORK_ROOT_POSIX,
 } from "../../shell/api/wsl2Runtime";
+import {
+  extractAnyWsl2Code,
+  formatWsl2BlockerMessage,
+  isWsl2DiagnosticCode,
+} from "../../lib/wsl2Localization";
 import { Wsl2SetupWizard } from "./Wsl2SetupWizard";
 
 interface ProfileDraft {
@@ -1054,26 +1059,45 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                 ))}
               </div>
 
-              {probeError && (
-                <div
-                  role="alert"
-                  data-testid="remote-probe-error"
-                  title={probeError.detail ?? undefined}
-                  className="flex flex-wrap items-center gap-2 rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
-                >
-                  <span className="break-words">
-                    {t("settings.remoteCompute.probeFailed", { error: probeError.summary })}
-                  </span>
-                  {probeError.code && (
-                    <code
-                      data-testid="remote-probe-error-code"
-                      className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-surface/60 px-1.5 py-0.5 font-mono text-xs text-sp-text-muted shrink-0"
-                    >
-                      {probeError.code}
-                    </code>
-                  )}
-                </div>
-              )}
+              {probeError && (() => {
+                const isWsl2Err = isWsl2DiagnosticCode(probeError.code);
+                const rawDiag = probeError.detail ?? probeError.code ?? undefined;
+                return (
+                  <div
+                    role="alert"
+                    data-testid="remote-probe-error"
+                    title={rawDiag}
+                    className="rounded-lg border border-sp-line bg-sp-danger-bg px-3 py-2 space-y-1 text-xs text-sp-danger-text"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="break-words">
+                        {t("settings.remoteCompute.probeFailed", { error: probeError.summary })}
+                      </span>
+                      {probeError.code && !isWsl2Err && (
+                        <code
+                          data-testid="remote-probe-error-code"
+                          className="rounded-sp-sm border border-sp-danger-text/20 bg-sp-surface/60 px-1.5 py-0.5 font-mono text-xs text-sp-text-muted shrink-0"
+                        >
+                          {probeError.code}
+                        </code>
+                      )}
+                    </div>
+                    {isWsl2Err && rawDiag && (
+                      <details className="text-sp-text-muted">
+                        <summary className="cursor-pointer select-none text-xs hover:text-sp-text-secondary">
+                          {t("settings.remoteCompute.wsl2.diagnosticCodeLabel")}
+                        </summary>
+                        <code
+                          data-testid="remote-probe-error-code"
+                          className="mt-1 block font-mono text-xs break-all"
+                        >
+                          {rawDiag}
+                        </code>
+                      </details>
+                    )}
+                  </div>
+                );
+              })()}
 
               {probeResult && (
                 <div className="space-y-2 rounded-lg border border-sp-line bg-sp-card p-3 text-xs">
@@ -1110,13 +1134,45 @@ export const RemoteComputeSettingsSection: React.FC = () => {
                     </span>
                   </div>
 
-                  {probeResult.preflight.blockers.length > 0 && (
-                    <ul className="list-disc pl-4 space-y-0.5 text-sp-danger-text">
-                      {probeResult.preflight.blockers.map((b, i) => (
-                        <li key={i}>{b}</li>
-                      ))}
-                    </ul>
-                  )}
+                  {probeResult.preflight.blockers.length > 0 && (() => {
+                    const translateDynamic = t as (key: string, params?: Record<string, string | number>) => string;
+                    const localizedBlockers = probeResult.preflight.blockers.map((b) => {
+                      const wsl2Code = extractAnyWsl2Code(b);
+                      return wsl2Code
+                        ? formatWsl2BlockerMessage(b, translateDynamic)
+                        : { code: null as string | null, message: b, raw: b };
+                    });
+                    const rawWsl2Diagnostics = localizedBlockers
+                      .filter((entry) => Boolean(entry.code))
+                      .map((entry) => entry.raw);
+                    return (
+                      <div className="space-y-1">
+                        <ul className="list-disc pl-4 space-y-0.5 text-sp-danger-text">
+                          {localizedBlockers.map((entry, i) => (
+                            <li
+                              key={i}
+                              title={entry.code ? entry.raw : undefined}
+                              data-blocker-code={entry.code ?? undefined}
+                            >
+                              {entry.message}
+                            </li>
+                          ))}
+                        </ul>
+                        {rawWsl2Diagnostics.length > 0 && (
+                          <details className="text-sp-text-muted">
+                            <summary className="cursor-pointer select-none text-xs hover:text-sp-text-secondary">
+                              {t("settings.remoteCompute.wsl2.diagnosticCodeLabel")}
+                            </summary>
+                            <ul className="mt-1 space-y-0.5 font-mono text-xs break-all">
+                              {rawWsl2Diagnostics.map((raw, i) => (
+                                <li key={i}>{raw}</li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {probeResult.preflight.warnings.length > 0 && (
                     <ul className="list-disc pl-4 space-y-0.5 text-sp-warning-text">

@@ -89,10 +89,39 @@ describe("wsl2Localization parity and coverage", () => {
       assert.equal(warn.code, "wsl2_unconfined_warning");
       assert.equal(warn.message.includes("wsl2_unconfined_warning"), false);
 
+      const gpuWarn = formatWsl2WarningMessage("GPU passthrough unavailable; falling back to CPU mode.", t);
+      assert.equal(gpuWarn.code, "gpu_fallback_cpu");
+      assert.notEqual(gpuWarn.message, gpuWarn.raw);
+      if (loc.name !== "en") {
+        assert.equal(gpuWarn.message.includes("falling back to CPU mode"), false);
+      }
+      assert.equal(gpuWarn.raw, "GPU passthrough unavailable; falling back to CPU mode.");
+
+      const wsl1Warn = formatWsl2WarningMessage("WSL default version is 1; switch to WSL2.", t);
+      assert.equal(wsl1Warn.code, "wsl_default_version_1");
+      assert.notEqual(wsl1Warn.message, wsl1Warn.raw);
+      if (loc.name !== "en") {
+        assert.equal(wsl1Warn.message.includes("WSL default version is 1"), false);
+      }
+      assert.equal(wsl1Warn.raw, "WSL default version is 1; switch to WSL2.");
+
+      const wsl2CodeWarn = formatWsl2WarningMessage("WSL2_EXT4_LOW_DISK: 1.2GB left", t);
+      assert.equal(wsl2CodeWarn.code, "WSL2_EXT4_LOW_DISK");
+      assert.equal(wsl2CodeWarn.message.includes("WSL2_EXT4_LOW_DISK"), false);
+
       const unknownBlocker = formatWsl2BlockerMessage("WSL2_FUTURE_CODE: boom", t, "EOStage-ISCE3");
       assert.equal(unknownBlocker.code, "WSL2_FUTURE_CODE");
       assert.equal(unknownBlocker.message.includes("WSL2_FUTURE_CODE"), false);
     }
+  });
+
+  it("uses truthful rollback-attempt wording for WSL2_POST_IMPORT_VERIFY_FAILED across all 3 locales", () => {
+    const tZh = makeTranslator(zhSettings);
+    const tEn = makeTranslator(enSettings);
+    const tJa = makeTranslator(jaSettings);
+    assert.ok(tZh("settings.remoteCompute.wsl2.blockers.WSL2_POST_IMPORT_VERIFY_FAILED").includes("尝试回滚"));
+    assert.ok(tEn("settings.remoteCompute.wsl2.blockers.WSL2_POST_IMPORT_VERIFY_FAILED").includes("attempted"));
+    assert.ok(tJa("settings.remoteCompute.wsl2.blockers.WSL2_POST_IMPORT_VERIFY_FAILED").includes("試行"));
   });
 
   it("produces expected zh-CN labels for not_installed, unavailable, and WSL2_DISTRO_NOT_INSTALLED", () => {
