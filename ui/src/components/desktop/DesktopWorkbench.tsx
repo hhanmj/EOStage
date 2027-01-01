@@ -46,6 +46,7 @@ import {
   mergeWaybackPeriodsUnion,
   resolveExplicitXyzZoomList,
   scaleWaybackEstimateForPeriods,
+  summarizeWaybackMultiGroupConfirmation,
   syncWaybackSceneRowsOptions,
   waybackTileUrlTemplate,
 } from "@/lib/waybackClient";
@@ -6037,6 +6038,30 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   Boolean(execOpts?.frozenSelectedScenes),
                 )
               : rawFrozenScenes;
+            const multiSummary = multiSnaps
+              ? summarizeWaybackMultiGroupConfirmation(multiSnaps, (snap) => {
+                  const snapEst = estimateXyzTilesForBbox(snap.aoi, snap.zoomList, {
+                    source: snap.toolOptions.xyzTileSource,
+                    exportFormat: snap.toolOptions.xyzTileExportFormat,
+                    stitchMosaic: snap.toolOptions.xyzTileStitchMosaic,
+                    compression: snap.toolOptions.xyzTileCompression,
+                    includeOverviews: snap.toolOptions.xyzTileBuildPyramids,
+                    maxZoomOverride: snap.isWayback ? snap.toolOptions.xyzWaybackProbedMaxZoom : undefined,
+                    aoiGeometry: snap.aoiGeometry ?? null,
+                    clipToAoi: snap.toolOptions.xyzTileClipToAoi,
+                    coordSys: snap.toolOptions.xyzTileCoordSys,
+                    overlaySource: snap.toolOptions.xyzTileOverlaySource,
+                    customUrl: snap.customUrl,
+                    gridSplitMaxPx: snap.toolOptions.xyzTileGridSplitMaxPx ?? null,
+                  });
+                  if (!snapEst) return null;
+                  if (snap.isWayback && snap.waybackPeriods.length > 0) {
+                    return scaleWaybackEstimateForPeriods(snapEst, snap.waybackPeriods.length)
+                      .totalEstimatedOutputBytes;
+                  }
+                  return snapEst.totalEstimatedOutputBytes;
+                })
+              : null;
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-auxiliary.xyz-tiles.v1",
               sourceBatchRevision: 0,
@@ -6057,16 +6082,34 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   resource_id: "auxiliary.xyz-tiles.v1",
                   tile_source_label: humanXyzSourceLabel(toolOpts.xyzTileSource),
                   zoom_label: zoomLabel,
-                  export_format: toolOpts.xyzTileExportFormat.toUpperCase(),
-                  clip_to_aoi: toolOpts.xyzTileClipToAoi,
-                  max_qps: toolOpts.xyzTileMaxQps > 0 ? toolOpts.xyzTileMaxQps : 0,
+                  export_format: multiSummary
+                    ? (multiSummary.exportFormatMixed
+                        ? undefined
+                        : (multiSummary.sharedExportFormat ?? toolOpts.xyzTileExportFormat.toUpperCase()))
+                    : toolOpts.xyzTileExportFormat.toUpperCase(),
+                  export_format_mixed: multiSummary?.exportFormatMixed || undefined,
+                  clip_to_aoi: multiSummary
+                    ? (multiSummary.clipToAoiMixed
+                        ? undefined
+                        : (multiSummary.sharedClipToAoi ?? toolOpts.xyzTileClipToAoi))
+                    : toolOpts.xyzTileClipToAoi,
+                  clip_to_aoi_mixed: multiSummary?.clipToAoiMixed || undefined,
+                  max_qps: multiSummary
+                    ? (multiSummary.maxQpsMixed
+                        ? undefined
+                        : (multiSummary.sharedMaxQps ?? (toolOpts.xyzTileMaxQps > 0 ? toolOpts.xyzTileMaxQps : 0)))
+                    : (toolOpts.xyzTileMaxQps > 0 ? toolOpts.xyzTileMaxQps : 0),
+                  max_qps_mixed: multiSummary?.maxQpsMixed || undefined,
                   resume: isSingleFileTileArchive ? toolOpts.xyzTileResume : false,
                   output_crs: requestedOutputCrs,
                   overlay_source: requestedOverlaySource,
                   custom_header_names: customHeaderNames.length > 0 ? customHeaderNames : undefined,
-                  estimated_total_bytes: scaledBatch
-                    ? scaledBatch.totalEstimatedOutputBytes
-                    : precheck.totalEstimatedOutputBytes,
+                  estimated_total_bytes: multiSummary
+                    ? (multiSummary.estimatedTotalBytes ?? undefined)
+                    : (scaledBatch
+                        ? scaledBatch.totalEstimatedOutputBytes
+                        : precheck.totalEstimatedOutputBytes),
+                  estimated_size_incomplete: multiSummary?.hasUnknownSize || undefined,
                 },
               },
               destinationPrefill: prefillOut,
@@ -9804,6 +9847,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [batchFor, refreshLoadedRowStates, runCompanionCop30DemWithPrompt, snapshotBaselineTaskIds, taskOverviewSource, translate, aoiLabel, workingGeometry, workingAoi]);
 
   const handleOpenNisarSubsetWorkspace = useCallback(async () => {
+    const startRouteRev = routeRevisionRef.current;
+    const isRouteCurrent = () => isMountedRef.current && routeRevisionRef.current === startRouteRev;
     const resId = activeResourceIdRef.current;
     const activeNisarLevel = isNisarLogicalResourceId(resId)
       ? resolveNisarProductLevel(productType || getWorkbenchToolOptions().nisarProductLevel)
@@ -9842,6 +9887,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         let cap = nisarSubsetCapability;
         if (!cap && isTauriDesktopHost()) {
           const res = await getNisarRemoteSubsetCapability().catch(() => null);
+          if (!isRouteCurrent()) return;
           if (res && res.ok) {
             cap = res.capability;
             setNisarSubsetCapability(cap);
@@ -9851,6 +9897,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         directCommonRslcSelections = commonNisarSubsetSelectionsForSceneRows(cap, targetScenes);
       }
       const freshLastDir = await hydrateLastDownloadDirFromDesktop();
+      if (!isRouteCurrent()) return;
       const initialOut = resolvePreferredDownloadDir({
         lastDir: freshLastDir,
         defaultRoot:
@@ -9883,6 +9930,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       let cap = nisarSubsetCapability;
       if (!cap && isTauriDesktopHost()) {
         const res = await getNisarRemoteSubsetCapability().catch(() => null);
+        if (!isRouteCurrent()) return;
         if (res && res.ok) {
           cap = res.capability;
           setNisarSubsetCapability(cap);
@@ -9891,6 +9939,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       let eff = nisarEffectiveCapability;
       if (!eff && isTauriDesktopHost()) {
         const res = await getApplicationEffectiveCapability("capability.nisar-rslc.remote-subset.v1").catch(() => null);
+        if (!isRouteCurrent()) return;
         if (res && res.ok) {
           eff = res.status;
           setNisarEffectiveCapability(eff);
@@ -9919,6 +9968,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         targetNisarScenes.map((scene) => scene.sar_product),
       );
       const freshLastDir = await hydrateLastDownloadDirFromDesktop();
+      if (!isRouteCurrent()) return;
       const initialOut = resolvePreferredDownloadDir({
         lastDir: freshLastDir,
         defaultRoot:
@@ -10049,9 +10099,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   const handleReviewNisarSubsetDraft = useCallback(async (draft: NisarSubsetWorkspaceDraft, checkedRows: NisarSubsetWorkspaceRow[]) => {
+    const startRouteRev = routeRevisionRef.current;
+    const isRouteCurrent = () => isMountedRef.current && routeRevisionRef.current === startRouteRev;
     const session = nisarSubsetWorkspaceSession;
     if (!session || nisarSubsetPrepareBusy) return;
     const freshLastDir = await hydrateLastDownloadDirFromDesktop();
+    if (!isRouteCurrent()) return;
     const outputRoot = resolvePreferredDownloadDir({
       lastDir: freshLastDir,
       defaultRoot:
@@ -10066,7 +10119,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setNisarSubsetPrepareError("裁剪草稿不完整，请重新检查 AOI、Frequency 和 Polarization。");
       return;
     }
-    const startRouteRev = routeRevisionRef.current;
     setNisarSubsetPrepareBusy(true);
     setNisarSubsetPrepareError(null);
     setNisarSubsetWorkspaceSession({ ...session, rows: structuredClone(checkedRows), draft: structuredClone(draft) });
@@ -10083,7 +10135,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         selected_polarizations: [...draft.selectedPolarizations],
       });
       if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
-      if (routeRevisionRef.current !== startRouteRev) return;
+      if (!isRouteCurrent()) return;
       const taskId = `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
       const taskRequest: DesktopNisarConfirmSubsetBatchTaskV2Request = {
         source_batch_id: preparedResult.prepared.source_batch_id,
@@ -10103,7 +10155,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         taskRequest,
       });
     } catch (prepareError) {
-      setNisarSubsetPrepareError("检查裁剪任务失败：" + formatBridgeError(prepareError));
+      if (isRouteCurrent()) {
+        setNisarSubsetPrepareError("检查裁剪任务失败：" + formatBridgeError(prepareError));
+      }
     } finally {
       setNisarSubsetPrepareBusy(false);
     }

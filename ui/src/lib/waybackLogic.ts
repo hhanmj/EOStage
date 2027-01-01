@@ -620,3 +620,90 @@ export function syncWaybackSceneRowsOptions<TOpts extends WaybackRowToolOptionsL
   });
   return { rows, changed };
 }
+
+export interface WaybackMultiGroupSummary {
+  /** Sum of estimated output bytes across all groups when every group has a positive finite estimate; otherwise null. */
+  estimatedTotalBytes: number | null;
+  /** True when at least one group estimate was missing, non-finite, or <= 0. */
+  hasUnknownSize: boolean;
+  /** Shared uppercase export format across all groups, or null when mixed. */
+  sharedExportFormat: string | null;
+  exportFormatMixed: boolean;
+  /** Shared clip-to-AOI flag across all groups, or null when mixed. */
+  sharedClipToAoi: boolean | null;
+  clipToAoiMixed: boolean;
+  /** Shared normalized max QPS (> 0 or 0 for unlimited) across all groups, or null when mixed. */
+  sharedMaxQps: number | null;
+  maxQpsMixed: boolean;
+}
+
+/**
+ * Aggregate estimated bytes and summarize format / clip-to-AOI / max-QPS settings
+ * across multiple XYZ/Wayback submission snapshots for confirmation UI display.
+ */
+export function summarizeWaybackMultiGroupConfirmation<
+  TSnap extends {
+    isWayback: boolean;
+    waybackPeriods: readonly WaybackPeriodSelection[];
+    zoomList: readonly number[];
+    toolOptions: {
+      xyzTileExportFormat: string;
+      xyzTileClipToAoi: boolean;
+      xyzTileMaxQps: number;
+    };
+  },
+>(
+  snapshots: readonly TSnap[],
+  estimateBytesForSnapshot: (snap: TSnap) => number | null | undefined,
+): WaybackMultiGroupSummary {
+  if (snapshots.length === 0) {
+    return {
+      estimatedTotalBytes: null,
+      hasUnknownSize: false,
+      sharedExportFormat: null,
+      exportFormatMixed: false,
+      sharedClipToAoi: null,
+      clipToAoiMixed: false,
+      sharedMaxQps: null,
+      maxQpsMixed: false,
+    };
+  }
+
+  let knownBytes = 0;
+  let hasUnknownSize = false;
+  let knownCount = 0;
+
+  const formats = new Set<string>();
+  const clips = new Set<boolean>();
+  const qpsValues = new Set<number>();
+
+  for (const snap of snapshots) {
+    const est = estimateBytesForSnapshot(snap);
+    if (typeof est === "number" && Number.isFinite(est) && est > 0) {
+      knownBytes += Math.round(est);
+      knownCount += 1;
+    } else {
+      hasUnknownSize = true;
+    }
+
+    formats.add(String(snap.toolOptions.xyzTileExportFormat ?? "").trim().toUpperCase());
+    clips.add(Boolean(snap.toolOptions.xyzTileClipToAoi));
+    const rawQps = snap.toolOptions.xyzTileMaxQps;
+    qpsValues.add(typeof rawQps === "number" && Number.isFinite(rawQps) && rawQps > 0 ? rawQps : 0);
+  }
+
+  const exportFormatMixed = formats.size > 1;
+  const clipToAoiMixed = clips.size > 1;
+  const maxQpsMixed = qpsValues.size > 1;
+
+  return {
+    estimatedTotalBytes: knownCount > 0 && !hasUnknownSize ? knownBytes : null,
+    hasUnknownSize,
+    sharedExportFormat: exportFormatMixed ? null : (Array.from(formats)[0] ?? null),
+    exportFormatMixed,
+    sharedClipToAoi: clipToAoiMixed ? null : (Array.from(clips)[0] ?? null),
+    clipToAoiMixed,
+    sharedMaxQps: maxQpsMixed ? null : (Array.from(qpsValues)[0] ?? null),
+    maxQpsMixed,
+  };
+}

@@ -12,6 +12,7 @@ import {
   mergeWaybackPeriodsUnion,
   resolveExplicitXyzZoomList,
   scaleWaybackEstimateForPeriods,
+  summarizeWaybackMultiGroupConfirmation,
   syncWaybackSceneRowsOptions,
   waybackTileUrlTemplate,
 } from "./waybackLogic.ts";
@@ -386,4 +387,72 @@ test("mergeWaybackPeriodsUnion and filterWaybackFrozenScenes preserve all groups
     frozen.map((s) => s.scene_id),
     ["wayback::1001", "wayback::2002"],
   );
+});
+
+test("summarizeWaybackMultiGroupConfirmation aggregates bytes and flags mixed settings", () => {
+  const empty = summarizeWaybackMultiGroupConfirmation([], () => 100);
+  assert.deepEqual(empty, {
+    estimatedTotalBytes: null,
+    hasUnknownSize: false,
+    sharedExportFormat: null,
+    exportFormatMixed: false,
+    sharedClipToAoi: null,
+    clipToAoiMixed: false,
+    sharedMaxQps: null,
+    maxQpsMixed: false,
+  });
+
+  const snapA = {
+    isWayback: true,
+    waybackPeriods: [{ releaseNum: "1001", dateLabel: "2025-01-01" }],
+    zoomList: [12],
+    toolOptions: { xyzTileExportFormat: "gtiff", xyzTileClipToAoi: true, xyzTileMaxQps: 10 },
+  };
+  const snapB = {
+    isWayback: true,
+    waybackPeriods: [{ releaseNum: "2002", dateLabel: "2026-01-01" }],
+    zoomList: [14],
+    toolOptions: { xyzTileExportFormat: "GTIFF", xyzTileClipToAoi: true, xyzTileMaxQps: 10 },
+  };
+  const snapC = {
+    isWayback: true,
+    waybackPeriods: [{ releaseNum: "3003", dateLabel: "2026-06-01" }],
+    zoomList: [16],
+    toolOptions: { xyzTileExportFormat: "pmtiles", xyzTileClipToAoi: false, xyzTileMaxQps: 0 },
+  };
+
+  const homo = summarizeWaybackMultiGroupConfirmation([snapA, snapB], (s) =>
+    s === snapA ? 1024 : 2048.4,
+  );
+  assert.deepEqual(homo, {
+    estimatedTotalBytes: 3072,
+    hasUnknownSize: false,
+    sharedExportFormat: "GTIFF",
+    exportFormatMixed: false,
+    sharedClipToAoi: true,
+    clipToAoiMixed: false,
+    sharedMaxQps: 10,
+    maxQpsMixed: false,
+  });
+
+  const hetero = summarizeWaybackMultiGroupConfirmation([snapA, snapC], (s) =>
+    s === snapA ? 1024 : 4096,
+  );
+  assert.deepEqual(hetero, {
+    estimatedTotalBytes: 5120,
+    hasUnknownSize: false,
+    sharedExportFormat: null,
+    exportFormatMixed: true,
+    sharedClipToAoi: null,
+    clipToAoiMixed: true,
+    sharedMaxQps: null,
+    maxQpsMixed: true,
+  });
+
+  const withUnknown = summarizeWaybackMultiGroupConfirmation([snapA, snapC], (s) =>
+    s === snapA ? 1024 : null,
+  );
+  assert.equal(withUnknown.estimatedTotalBytes, null);
+  assert.equal(withUnknown.hasUnknownSize, true);
+  assert.equal(withUnknown.exportFormatMixed, true);
 });

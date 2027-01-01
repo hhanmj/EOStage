@@ -180,13 +180,19 @@ function acquisitionSummary(
         if (typeof parameters.zoom_label === "string" && parameters.zoom_label.trim()) {
           details.push(t("panels.downloadDestination.xyzZoomLevel", { label: parameters.zoom_label }));
         }
-        if (typeof parameters.export_format === "string" && parameters.export_format.trim()) {
+        if (parameters.export_format_mixed === true) {
+          details.push(t("panels.downloadDestination.xyzExportFormatMixed"));
+        } else if (typeof parameters.export_format === "string" && parameters.export_format.trim()) {
           details.push(t("panels.downloadDestination.xyzExportFormat", { format: parameters.export_format }));
         }
-        if (parameters.clip_to_aoi === true) {
+        if (parameters.clip_to_aoi_mixed === true) {
+          details.push(t("panels.downloadDestination.xyzClipToAoiMixed"));
+        } else if (parameters.clip_to_aoi === true) {
           details.push(t("panels.downloadDestination.xyzClipToAoi"));
         }
-        if (typeof parameters.max_qps === "number" && parameters.max_qps > 0) {
+        if (parameters.max_qps_mixed === true) {
+          details.push(t("panels.downloadDestination.xyzMaxQpsMixed"));
+        } else if (typeof parameters.max_qps === "number" && parameters.max_qps > 0) {
           details.push(t("panels.downloadDestination.xyzMaxQps", { qps: parameters.max_qps }));
         }
         if (parameters.resume === true) {

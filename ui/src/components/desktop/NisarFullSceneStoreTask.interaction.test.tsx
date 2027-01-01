@@ -1764,3 +1764,180 @@ for (const terminalStatus of ["completed", "failed"] as const) {
     }
   });
 }
+
+test("route switch during in-flight NISAR directory hydration prevents stale modal reopen", async () => {
+  cleanup();
+  setCurrentLocale("zh-CN");
+  const scopedSource = (url: string): string =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const resourceId = "science.nisar.l.rslc.provisional.v1";
+  const batchId = "nisar-batch-route-race";
+  const source: SourceDescriptor = {
+    resource_id: resourceId,
+    group_id: "nisar",
+    display_name_zh: "NISAR L-Band Validated",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+    result_cap: 50,
+    accounts: [],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+
+  let resolveDirHydration: ((val: string | null) => void) | null = null;
+  let dirHydrationCalls = 0;
+  let blockDirHydration = false;
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      desktopLastDownloadDirGet: () => {
+        if (!blockDirHydration) {
+          return Promise.resolve("/opt/eostage_test/nisar_out");
+        }
+        dirHydrationCalls += 1;
+        return new Promise<string | null>((resolve) => {
+          resolveDirHydration = resolve;
+        });
+      },
+      getWorkingAoi: async () => ({
+        source_kind: "drawn" as const,
+        geometry: {
+          type: "Polygon" as const,
+          coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.9], [117.1, 31.7]]],
+        },
+        bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+        crs: "EPSG:4326",
+        display_name: "Route Race AOI",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "default",
+        default_output_root: "/opt/eostage_test/nisar_out",
+        max_concurrent_items: 2,
+        include_orbit_by_default: false,
+        include_dem_by_default: false,
+        include_gacos_by_default: false,
+      }) as never,
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [source],
+        sourceViews: async () => [
+          {
+            resource_id: resourceId,
+            batch_id: batchId,
+            revision: 2,
+            item_count: 1,
+            searched_at: "2026-12-06T22:57:43Z",
+            pending_request_id: null,
+            last_error: null,
+          },
+        ],
+        batchPage: async (reqBatchId: string, revision: number, page: number, pageSize: number) => ({
+          batch_id: reqBatchId,
+          revision,
+          page,
+          page_size: pageSize,
+          total_count: 1,
+          loaded_count: 1,
+          state: "complete" as const,
+          items: [buildBatchNisarStoreItem()],
+          rows: [],
+        }),
+        taskOverview: async () => ({
+          queue: [],
+          history_page: { items: [], page_size: 20, has_more: false, next_cursor: null },
+        }),
+      },
+    } as unknown as typeof base.application,
+  });
+
+  const restoreScrollIntoView = stubScrollIntoView();
+  let view: ReturnType<typeof render> | null = null;
+  try {
+    updateWorkbenchToolOptions({
+      openGeodataOutputDir: "/opt/eostage_test/nisar_out",
+      nisarProductLevel: "RSLC",
+      nisarReleaseTiers: ["validated"],
+    });
+    window.location.hash = "#/workbench";
+    view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+    const sourceSelect = await waitFor(() => {
+      const select = view!.getByTestId("manual-workbench").querySelector(
+        `select:has(option[value="${resourceId}"])`,
+      ) as HTMLSelectElement | null;
+      assert.ok(select);
+      return select;
+    });
+    await act(async () => fireEvent.change(sourceSelect, { target: { value: resourceId } }));
+    const row = await waitFor(() => {
+      const el = view!.container.querySelector('[data-scene-id="PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G9900000001-ASF"]');
+      assert.ok(el);
+      return el;
+    });
+    await act(async () => fireEvent.click(row.querySelector('button[aria-label="勾选"]')!));
+    const subsetButton = await waitFor(() => {
+      const btn = Array.from(view!.container.querySelectorAll("button")).find((candidate) =>
+        candidate.textContent?.includes("AOI 裁剪下载"),
+      ) as HTMLButtonElement | undefined;
+      assert.ok(btn);
+      assert.equal(btn.disabled, false);
+      return btn;
+    });
+
+    // Click AOI subset while desktopLastDownloadDirGet stays pending
+    blockDirHydration = true;
+    await act(async () => {
+      fireEvent.click(subsetButton);
+    });
+    await waitFor(() => {
+      assert.ok(dirHydrationCalls >= 1);
+      assert.ok(resolveDirHydration !== null);
+    });
+    assert.equal(view!.queryByTestId("nisar-multilevel-subset-modal"), null);
+
+    // Switch route to #/downloads BEFORE directory hydration resolves
+    await act(async () => {
+      fireEvent.click(view!.getByTestId("rail-nav-downloads"));
+    });
+
+    // Now resolve the stale hydration promise
+    await act(async () => {
+      resolveDirHydration!("/opt/eostage_test/nisar_out");
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    // The stale handler must NOT reopen the unconfirmed NISAR modal on the new route
+    assert.equal(view!.queryByTestId("nisar-multilevel-subset-modal"), null);
+  } finally {
+    view?.unmount();
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
+    restoreScrollIntoView();
+  }
+});
