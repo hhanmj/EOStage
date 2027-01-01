@@ -1388,3 +1388,132 @@ test("AgentComposer - 技能与工作流真实注入测试", async (t) => {
     });
   });
 });
+
+test("RuntimeToolsSettingsSection strips Windows verbatim prefixes, localizes bundled root, and uses Windows GIS placeholders", async () => {
+  const origPlatform = Object.getOwnPropertyDescriptor(window.navigator, "platform");
+  const origUaData = Object.getOwnPropertyDescriptor(window.navigator, "userAgentData");
+  Object.defineProperty(window.navigator, "platform", { value: "Win32", configurable: true });
+  Object.defineProperty(window.navigator, "userAgentData", { value: { platform: "Windows" }, configurable: true });
+
+  registerTestDesktopShellBridge({
+    application: {
+      externalGisInspect: async () => ({
+        ok: true,
+        toolchains: [
+          {
+            id: "qgis",
+            display_name: "QGIS",
+            installed: true,
+            source: "system",
+            version: "3.34.8",
+            executable_path: "\\\\?\\C:\\Program Files\\QGIS 3.34\\bin\\qgis-bin.exe",
+            mcp_capable: false,
+          },
+          {
+            id: "rustgis",
+            display_name: "RustGIS",
+            installed: true,
+            source: "system",
+            version: "0.2.0",
+            executable_path: "\\\\?\\UNC\\server\\share\\tools\\rustgis.exe",
+            mcp_capable: true,
+          },
+          {
+            id: "arcgis_pro",
+            display_name: "ArcGIS Pro",
+            installed: false,
+            source: "missing",
+            version: null,
+            executable_path: null,
+            mcp_capable: false,
+          },
+        ],
+        log_dehydrator: {
+          mode: "auto",
+          shared_rtk: {
+            installed: true,
+            version: "0.9.1",
+            executable_path: "\\\\?\\C:\\Tools\\rtk\\rtk.exe",
+          },
+        },
+        conda_environments: [],
+        prefs: { custom_paths: {}, dehydrator_mode: "auto" },
+      }),
+    },
+  } as any);
+
+  try {
+    const view = render(
+      <RuntimeToolsSettingsSection
+        getRuntimeComponentsOverride={async () => ({
+          ok: true,
+          install_root: "\\\\?\\C:\\Program Files\\EOStage",
+          manifest_found: true,
+          app_version: "0.1.5",
+          host_platform: "windows-x86_64",
+          components: [
+            {
+              id: "eostage-core",
+              name: "EOStage Core",
+              kind: "application",
+              version: "0.1.5",
+              install_root: ".",
+              status: "ready",
+              file_count: 1,
+              total_bytes: 31457280,
+              verified: true,
+              detail: "core",
+              capabilities: ["desktop-ui"],
+            },
+            {
+              id: "native-gis-runtime",
+              name: "Native GIS Runtime",
+              kind: "runtime",
+              version: "1.0.0",
+              install_root: "\\\\?\\C:\\Program Files\\EOStage\\runtime\\gis",
+              status: "ready",
+              file_count: 10,
+              total_bytes: 52428800,
+              verified: true,
+              detail: "gis",
+              capabilities: ["gdal"],
+            },
+          ],
+        })}
+      />,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("external-gis-card-qgis"));
+    });
+
+    const bodyText = view.container.textContent || "";
+    assert.equal(bodyText.includes("\\\\?\\"), false, "verbatim Windows prefix must never leak into rendered text");
+    assert.ok(bodyText.includes("C:\\Program Files\\EOStage"));
+    assert.ok(bodyText.includes("C:\\Program Files\\EOStage\\runtime\\gis"));
+    assert.ok(bodyText.includes("C:\\Program Files\\QGIS 3.34\\bin\\qgis-bin.exe"));
+    assert.ok(bodyText.includes("\\\\server\\share\\tools\\rustgis.exe"));
+    assert.ok(bodyText.includes("C:\\Tools\\rtk\\rtk.exe"));
+    assert.ok(bodyText.includes("内置（随主程序）"));
+
+    const qgisInput = view.getByTestId("external-gis-path-input-qgis") as HTMLInputElement;
+    const rustgisInput = view.getByTestId("external-gis-path-input-rustgis") as HTMLInputElement;
+    const arcgisInput = view.getByTestId("external-gis-path-input-arcgis_pro") as HTMLInputElement;
+    assert.ok(qgisInput.placeholder.includes("C:\\Program Files\\QGIS 3.34\\bin\\qgis-bin.exe"));
+    assert.equal(qgisInput.placeholder.includes("/Applications/QGIS.app"), false);
+    assert.ok(rustgisInput.placeholder.includes("C:\\Tools\\rustgis\\rustgis.exe"));
+    assert.ok(arcgisInput.placeholder.includes("C:\\Program Files\\ArcGIS\\Pro\\bin\\Python\\envs\\arcgispro-py3\\python.exe"));
+
+    view.unmount();
+  } finally {
+    if (origPlatform) {
+      Object.defineProperty(window.navigator, "platform", origPlatform);
+    }
+    if (origUaData) {
+      Object.defineProperty(window.navigator, "userAgentData", origUaData);
+    } else {
+      delete (window.navigator as any).userAgentData;
+    }
+    clearTestDesktopShellBridge();
+  }
+});

@@ -39,10 +39,15 @@ import {
   type WaybackSyncedResultsPayload,
   type WaybackVersion,
   buildWaybackSceneRows,
+  filterWaybackFrozenScenes,
   formatWaybackSubfolderName,
   isValidWaybackVersionId,
   joinOutputSubdir,
+  mergeWaybackPeriodsUnion,
+  resolveExplicitXyzZoomList,
   scaleWaybackEstimateForPeriods,
+  summarizeWaybackMultiGroupConfirmation,
+  syncWaybackSceneRowsOptions,
   waybackTileUrlTemplate,
 } from "@/lib/waybackClient";
 
@@ -2187,6 +2192,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const sourceSwitchGenerationRef = useRef(0);
   const modeSwitchGenerationRef = useRef(0);
   const opticalDraftRequestSeqRef = useRef(0);
+  const opticalAoiClipRequestSeqRef = useRef(0);
+  const routeRevisionRef = useRef(0);
   const scientificModeRef = useRef(scientificMode);
   scientificModeRef.current = scientificMode;
   const activeSearchOwnerRef = useRef(0);
@@ -4136,6 +4143,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const prevRouteRef = React.useRef<ShellRoute>(route);
   useEffect(() => {
+    if (prevRouteRef.current !== route) {
+      // Dismiss download confirmation modals and invalidate any in-flight async drafts
+      // so late responses cannot reopen a modal after navigating away (e.g. to #/downloads).
+      routeRevisionRef.current += 1;
+      opticalDraftRequestSeqRef.current += 1;
+      allMatchPreviewSeqRef.current += 1;
+      opticalAoiClipRequestSeqRef.current += 1;
+      setDownloadConfirmationDraft(null);
+      setLandsatDownloadRequest(null);
+      setOpticalAoiClipSession(null);
+      setNisarSubsetConfirmation(null);
+      setNisarSubsetWorkspaceSession(null);
+      if (!nisarMultiLevelSubmittedTaskRef.current) {
+        setNisarMultiLevelModalSession(null);
+      }
+    }
     if (prevRouteRef.current === "settings" && route !== "settings") {
       setSettingsOpen(false);
     }
@@ -5240,6 +5263,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const capturedSourceGen = sourceSwitchGenerationRef.current;
     const capturedModeGen = modeSwitchGenerationRef.current;
     const capturedResultVer = geodataResultVersionRef.current;
+    const startRouteRev = routeRevisionRef.current;
+    const isCurrentRoute = () => isMountedRef.current && routeRevisionRef.current === startRouteRev;
     const hasFrozenDownload = Boolean(
       isExplicitDownload && (frozenSnap || frozenXyz || frozenDem || frozenOrbit),
     );
@@ -5627,6 +5652,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
 
           if (!explicitOverrideOutputDir) {
+            if (!isCurrentRoute()) {
+              finishCurrentSearchBusy();
+              return false;
+            }
             const prefillOrbitDir = resolvePreferredDownloadDir({
               defaultRoot:
                 nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
@@ -5904,7 +5933,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             toolOpts.xyzTileOverlaySource && toolOpts.xyzTileOverlaySource !== "none"
               ? toolOpts.xyzTileOverlaySource
               : undefined;
-          if (!precheck || zoomList.length === 0 || zoomList.some((z) => z < 1 || z > sourceMaxZoom)) {
+          if (zoomList.length === 0) {
+            const emptyZoomMsg = xyzLocaleText.selectZoomFirst.replace(
+              "{maxZoom}",
+              String(sourceMaxZoom),
+            );
+            setSearchError(emptyZoomMsg);
+            setTaskOutcomeNotice({ tone: "danger", text: emptyZoomMsg });
+            finishCurrentSearchBusy();
+            return false;
+          }
+          if (!precheck || zoomList.some((z) => z < 1 || z > sourceMaxZoom)) {
             setSearchError(
               xyzLocaleText.zoomRangeExceededErr
                 .replace("{source}", toolOpts.xyzTileSource)
@@ -5964,8 +6003,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               : isWayback
                 ? waybackPeriods.flatMap((p) => zoomList.map((z) => `wayback-${p.releaseNum}-z${z}`))
                 : zoomList.map((z) => `xyz-tile-z${z}`);
+            const confirmPeriods = multiSnaps
+              ? mergeWaybackPeriodsUnion(multiSnaps.map((snap) => snap.waybackPeriods))
+              : waybackPeriods;
             const confirmLabel = isWayback
-              ? `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${waybackPeriods.length} 期 · ${zoomLabel})`
+              ? `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${confirmPeriods.length} 期 · ${zoomLabel})`
               : `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${zoomLabel})`;
             const singleSnapshot: FrozenXyzSnapshot = {
               resourceId: "auxiliary.xyz-tiles.v1",
@@ -5982,6 +6024,44 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               pyrFlag,
               toolOptions: { ...toolOpts },
             };
+            if (!isCurrentRoute()) {
+              finishCurrentSearchBusy();
+              return false;
+            }
+            const rawFrozenScenes = execOpts?.frozenSelectedScenes
+              ? [...execOpts.frozenSelectedScenes]
+              : [...scenesRef.current];
+            const resolvedFrozenScenes = isWayback
+              ? filterWaybackFrozenScenes(
+                  rawFrozenScenes,
+                  confirmPeriods,
+                  Boolean(execOpts?.frozenSelectedScenes),
+                )
+              : rawFrozenScenes;
+            const multiSummary = multiSnaps
+              ? summarizeWaybackMultiGroupConfirmation(multiSnaps, (snap) => {
+                  const snapEst = estimateXyzTilesForBbox(snap.aoi, snap.zoomList, {
+                    source: snap.toolOptions.xyzTileSource,
+                    exportFormat: snap.toolOptions.xyzTileExportFormat,
+                    stitchMosaic: snap.toolOptions.xyzTileStitchMosaic,
+                    compression: snap.toolOptions.xyzTileCompression,
+                    includeOverviews: snap.toolOptions.xyzTileBuildPyramids,
+                    maxZoomOverride: snap.isWayback ? snap.toolOptions.xyzWaybackProbedMaxZoom : undefined,
+                    aoiGeometry: snap.aoiGeometry ?? null,
+                    clipToAoi: snap.toolOptions.xyzTileClipToAoi,
+                    coordSys: snap.toolOptions.xyzTileCoordSys,
+                    overlaySource: snap.toolOptions.xyzTileOverlaySource,
+                    customUrl: snap.customUrl,
+                    gridSplitMaxPx: snap.toolOptions.xyzTileGridSplitMaxPx ?? null,
+                  });
+                  if (!snapEst) return null;
+                  if (snap.isWayback && snap.waybackPeriods.length > 0) {
+                    return scaleWaybackEstimateForPeriods(snapEst, snap.waybackPeriods.length)
+                      .totalEstimatedOutputBytes;
+                  }
+                  return snapEst.totalEstimatedOutputBytes;
+                })
+              : null;
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-auxiliary.xyz-tiles.v1",
               sourceBatchRevision: 0,
@@ -5990,9 +6070,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               frozenResourceId: effectiveResourceId,
               frozenAoiBbox: { ...xyzAoi },
               frozenAoiGeometry: xyzGeometry ? structuredClone(xyzGeometry) : null,
-              frozenSelectedScenes: execOpts?.frozenSelectedScenes
-                ? [...execOpts.frozenSelectedScenes]
-                : [...scenesRef.current],
+              frozenSelectedScenes: resolvedFrozenScenes,
               acquisition: {
                 kind: "generic_sar",
                 frozenParameters: {
@@ -6004,16 +6082,34 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   resource_id: "auxiliary.xyz-tiles.v1",
                   tile_source_label: humanXyzSourceLabel(toolOpts.xyzTileSource),
                   zoom_label: zoomLabel,
-                  export_format: toolOpts.xyzTileExportFormat.toUpperCase(),
-                  clip_to_aoi: toolOpts.xyzTileClipToAoi,
-                  max_qps: toolOpts.xyzTileMaxQps > 0 ? toolOpts.xyzTileMaxQps : 0,
+                  export_format: multiSummary
+                    ? (multiSummary.exportFormatMixed
+                        ? undefined
+                        : (multiSummary.sharedExportFormat ?? toolOpts.xyzTileExportFormat.toUpperCase()))
+                    : toolOpts.xyzTileExportFormat.toUpperCase(),
+                  export_format_mixed: multiSummary?.exportFormatMixed || undefined,
+                  clip_to_aoi: multiSummary
+                    ? (multiSummary.clipToAoiMixed
+                        ? undefined
+                        : (multiSummary.sharedClipToAoi ?? toolOpts.xyzTileClipToAoi))
+                    : toolOpts.xyzTileClipToAoi,
+                  clip_to_aoi_mixed: multiSummary?.clipToAoiMixed || undefined,
+                  max_qps: multiSummary
+                    ? (multiSummary.maxQpsMixed
+                        ? undefined
+                        : (multiSummary.sharedMaxQps ?? (toolOpts.xyzTileMaxQps > 0 ? toolOpts.xyzTileMaxQps : 0)))
+                    : (toolOpts.xyzTileMaxQps > 0 ? toolOpts.xyzTileMaxQps : 0),
+                  max_qps_mixed: multiSummary?.maxQpsMixed || undefined,
                   resume: isSingleFileTileArchive ? toolOpts.xyzTileResume : false,
                   output_crs: requestedOutputCrs,
                   overlay_source: requestedOverlaySource,
                   custom_header_names: customHeaderNames.length > 0 ? customHeaderNames : undefined,
-                  estimated_total_bytes: scaledBatch
-                    ? scaledBatch.totalEstimatedOutputBytes
-                    : precheck.totalEstimatedOutputBytes,
+                  estimated_total_bytes: multiSummary
+                    ? (multiSummary.estimatedTotalBytes ?? undefined)
+                    : (scaledBatch
+                        ? scaledBatch.totalEstimatedOutputBytes
+                        : precheck.totalEstimatedOutputBytes),
+                  estimated_size_incomplete: multiSummary?.hasUnknownSize || undefined,
                 },
               },
               destinationPrefill: prefillOut,
@@ -7706,6 +7802,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           const toolOpts = getWorkbenchToolOptions();
           if (!explicitOverrideOutputDir) {
+            if (!isCurrentRoute()) {
+              finishSearchBusy();
+              return false;
+            }
             const prefillDemDir = resolvePreferredDownloadDir({
               defaultRoot:
                 nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
@@ -8049,6 +8149,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           });
           setInlineToolResult({ ok: true, message: planMsg });
           if (!explicitOverrideOutputDir) {
+            if (!isCurrentRoute()) {
+              finishSearchBusy();
+              return false;
+            }
             if (!targetDemDir) {
               pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
@@ -8234,6 +8338,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             return;
           }
           if (!explicitOverrideOutputDir) {
+            if (!isCurrentRoute()) {
+              finishCurrentSearchBusy();
+              return false;
+            }
             const prefillOrbitDir = resolvePreferredDownloadDir({
               defaultRoot:
                 nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
@@ -9739,6 +9847,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [batchFor, refreshLoadedRowStates, runCompanionCop30DemWithPrompt, snapshotBaselineTaskIds, taskOverviewSource, translate, aoiLabel, workingGeometry, workingAoi]);
 
   const handleOpenNisarSubsetWorkspace = useCallback(async () => {
+    const startRouteRev = routeRevisionRef.current;
+    const isRouteCurrent = () => isMountedRef.current && routeRevisionRef.current === startRouteRev;
     const resId = activeResourceIdRef.current;
     const activeNisarLevel = isNisarLogicalResourceId(resId)
       ? resolveNisarProductLevel(productType || getWorkbenchToolOptions().nisarProductLevel)
@@ -9777,6 +9887,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         let cap = nisarSubsetCapability;
         if (!cap && isTauriDesktopHost()) {
           const res = await getNisarRemoteSubsetCapability().catch(() => null);
+          if (!isRouteCurrent()) return;
           if (res && res.ok) {
             cap = res.capability;
             setNisarSubsetCapability(cap);
@@ -9786,6 +9897,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         directCommonRslcSelections = commonNisarSubsetSelectionsForSceneRows(cap, targetScenes);
       }
       const freshLastDir = await hydrateLastDownloadDirFromDesktop();
+      if (!isRouteCurrent()) return;
       const initialOut = resolvePreferredDownloadDir({
         lastDir: freshLastDir,
         defaultRoot:
@@ -9818,6 +9930,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       let cap = nisarSubsetCapability;
       if (!cap && isTauriDesktopHost()) {
         const res = await getNisarRemoteSubsetCapability().catch(() => null);
+        if (!isRouteCurrent()) return;
         if (res && res.ok) {
           cap = res.capability;
           setNisarSubsetCapability(cap);
@@ -9826,6 +9939,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       let eff = nisarEffectiveCapability;
       if (!eff && isTauriDesktopHost()) {
         const res = await getApplicationEffectiveCapability("capability.nisar-rslc.remote-subset.v1").catch(() => null);
+        if (!isRouteCurrent()) return;
         if (res && res.ok) {
           eff = res.status;
           setNisarEffectiveCapability(eff);
@@ -9854,6 +9968,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         targetNisarScenes.map((scene) => scene.sar_product),
       );
       const freshLastDir = await hydrateLastDownloadDirFromDesktop();
+      if (!isRouteCurrent()) return;
       const initialOut = resolvePreferredDownloadDir({
         lastDir: freshLastDir,
         defaultRoot:
@@ -9904,6 +10019,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const openOpticalAoiClipModal = useCallback(
     (targetScenes: readonly SceneRow[]) => {
       const startGeneration = sourceSwitchGenerationRef.current;
+      const startRouteRev = routeRevisionRef.current;
+      const reqClipSeq = ++opticalAoiClipRequestSeqRef.current;
       const currentView = batchFor(activeResourceIdRef.current);
       if (!currentView?.batch_id || displayedBatchRef.current !== currentView.batch_id) {
         return;
@@ -9938,13 +10055,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         aoiLabel: aoiLabel || null,
       };
       void ensureRuntimeComponentsReady(["native-gis-runtime"], "optical_aoi_clip", {
-        onInstalledContinue: () => openOpticalAoiClipModal(targetScenes),
+        onInstalledContinue: () => {
+          if (routeRevisionRef.current === startRouteRev) {
+            openOpticalAoiClipModal(targetScenes);
+          }
+        },
       }).then(async (ready) => {
         if (!ready) return;
         const freshLastDir = await hydrateLastDownloadDirFromDesktop();
         const latestView = batchFor(activeResourceIdRef.current);
         if (
-          sourceSwitchGenerationRef.current !== startGeneration
+          routeRevisionRef.current !== startRouteRev
+          || opticalAoiClipRequestSeqRef.current !== reqClipSeq
+          || sourceSwitchGenerationRef.current !== startGeneration
           || !latestView?.batch_id
           || latestView.batch_id !== nextSession.batchId
           || displayedBatchRef.current !== nextSession.batchId
@@ -9976,9 +10099,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   const handleReviewNisarSubsetDraft = useCallback(async (draft: NisarSubsetWorkspaceDraft, checkedRows: NisarSubsetWorkspaceRow[]) => {
+    const startRouteRev = routeRevisionRef.current;
+    const isRouteCurrent = () => isMountedRef.current && routeRevisionRef.current === startRouteRev;
     const session = nisarSubsetWorkspaceSession;
     if (!session || nisarSubsetPrepareBusy) return;
     const freshLastDir = await hydrateLastDownloadDirFromDesktop();
+    if (!isRouteCurrent()) return;
     const outputRoot = resolvePreferredDownloadDir({
       lastDir: freshLastDir,
       defaultRoot:
@@ -10009,6 +10135,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         selected_polarizations: [...draft.selectedPolarizations],
       });
       if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
+      if (!isRouteCurrent()) return;
       const taskId = `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
       const taskRequest: DesktopNisarConfirmSubsetBatchTaskV2Request = {
         source_batch_id: preparedResult.prepared.source_batch_id,
@@ -10028,7 +10155,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         taskRequest,
       });
     } catch (prepareError) {
-      setNisarSubsetPrepareError("检查裁剪任务失败：" + formatBridgeError(prepareError));
+      if (isRouteCurrent()) {
+        setNisarSubsetPrepareError("检查裁剪任务失败：" + formatBridgeError(prepareError));
+      }
     } finally {
       setNisarSubsetPrepareBusy(false);
     }
@@ -10280,34 +10409,36 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       waybackVersionsCacheRef.current = payload.versions;
+      const staticMax = getXyzSourceMaxZoom("esri_wayback");
+      const maxZ =
+        typeof toolOpts.xyzWaybackProbedMaxZoom === "number" &&
+        Number.isFinite(toolOpts.xyzWaybackProbedMaxZoom)
+          ? Math.min(staticMax, Math.max(1, Math.round(toolOpts.xyzWaybackProbedMaxZoom)))
+          : staticMax;
+      const xyzDraft = opticalDrafts["auxiliary.xyz-tiles.v1"] as
+        | (SearchFilterDraft & { xyz_zooms?: unknown })
+        | undefined;
+      const rawZooms = Array.isArray(xyzDraft?.xyz_zooms)
+        ? xyzDraft.xyz_zooms
+        : toolOpts.xyzTileZooms;
+      const wbZoomList = resolveExplicitXyzZoomList(rawZooms, toolOpts.xyzTileZoom, maxZ);
       let estPerPeriodBytes: number | null = null;
-      if (workingAoi) {
-        const staticMax = getXyzSourceMaxZoom("esri_wayback");
-        const maxZ =
-          typeof toolOpts.xyzWaybackProbedMaxZoom === "number" &&
-          Number.isFinite(toolOpts.xyzWaybackProbedMaxZoom)
-            ? Math.min(staticMax, Math.max(1, Math.round(toolOpts.xyzWaybackProbedMaxZoom)))
-            : staticMax;
-        const rawZooms = Array.isArray(toolOpts.xyzTileZooms)
-          ? toolOpts.xyzTileZooms
-          : [toolOpts.xyzTileZoom];
-        const zoomList = normalizeXyzZooms(rawZooms, Math.min(15, maxZ), maxZ);
-        if (zoomList.length > 0) {
-          const est = estimateXyzTilesForBbox(workingAoi, zoomList, {
-            source: "esri_wayback",
-            exportFormat: toolOpts.xyzTileExportFormat,
-            stitchMosaic: toolOpts.xyzTileStitchMosaic,
-            compression: toolOpts.xyzTileCompression,
-            includeOverviews: toolOpts.xyzTileBuildPyramids,
-            maxZoomOverride: toolOpts.xyzWaybackProbedMaxZoom,
-            aoiGeometry: workingGeometry,
-            clipToAoi: toolOpts.xyzTileClipToAoi,
-            coordSys: toolOpts.xyzTileCoordSys,
-            overlaySource: toolOpts.xyzTileOverlaySource,
-          });
-          if (est && est.totalEstimatedOutputBytes > 0) {
-            estPerPeriodBytes = est.totalEstimatedOutputBytes;
-          }
+      if (workingAoi && wbZoomList.length > 0) {
+        const est = estimateXyzTilesForBbox(workingAoi, wbZoomList, {
+          source: "esri_wayback",
+          exportFormat: toolOpts.xyzTileExportFormat,
+          stitchMosaic: toolOpts.xyzTileStitchMosaic,
+          compression: toolOpts.xyzTileCompression,
+          includeOverviews: toolOpts.xyzTileBuildPyramids,
+          maxZoomOverride: toolOpts.xyzWaybackProbedMaxZoom,
+          aoiGeometry: workingGeometry,
+          clipToAoi: toolOpts.xyzTileClipToAoi,
+          coordSys: toolOpts.xyzTileCoordSys,
+          overlaySource: toolOpts.xyzTileOverlaySource,
+          gridSplitMaxPx: toolOpts.xyzTileGridSplitMaxPx ?? null,
+        });
+        if (est && est.totalEstimatedOutputBytes > 0) {
+          estPerPeriodBytes = est.totalEstimatedOutputBytes;
         }
       }
       const wbSingleArchive =
@@ -10315,11 +10446,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         toolOpts.xyzTileExportFormat === "pmtiles";
       const wbModeFlag = wbSingleArchive || !toolOpts.xyzTileStitchMosaic ? "nomosaic" : "mosaic";
       const wbPyrFlag = toolOpts.xyzTileBuildPyramids ? "pyramids" : "nopyramids";
-      const wbZoomList = normalizeXyzZooms(
-        Array.isArray(toolOpts.xyzTileZooms) ? toolOpts.xyzTileZooms : [toolOpts.xyzTileZoom],
-        Math.min(15, getXyzSourceMaxZoom("esri_wayback")),
-        getXyzSourceMaxZoom("esri_wayback"),
-      );
       const rows = buildWaybackSceneRows({
         versions: payload.versions,
         scanResult: payload.scanResult,
@@ -10334,7 +10460,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           aoi: { ...workingAoi },
           aoiGeometry: workingGeometry ? structuredClone(workingGeometry) : null,
           endDate: "",
-          zoomList: wbZoomList.length > 0 ? [...wbZoomList] : [toolOpts.xyzTileZoom],
+          zoomList: [...wbZoomList],
           isWayback: true,
           waybackPeriods: p ? [{ ...p }] : [],
           isCustom: false,
@@ -10380,8 +10506,74 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return rows[0]?.scene_id ?? null;
       });
     },
-    [workingAoi, workingGeometry],
+    [workingAoi, workingGeometry, opticalDrafts, extractWaybackPeriodFromScene],
   );
+
+  // Keep right-hand Wayback list row size estimates and download-relevant toolOptions
+  // (including max_qps and explicitly empty zoomList: []) synchronized with left-panel changes.
+  useEffect(() => {
+    if (activeResourceId !== "auxiliary.xyz-tiles.v1") return;
+    const toolOpts = getWorkbenchToolOptions();
+    if (toolOpts.xyzTileSource !== "esri_wayback") return;
+    const currentScenes = scenesRef.current;
+    if (!currentScenes.some((s) => s.scene_id.startsWith("wayback::"))) return;
+    const staticMax = getXyzSourceMaxZoom("esri_wayback");
+    const maxZ =
+      typeof toolOpts.xyzWaybackProbedMaxZoom === "number" &&
+      Number.isFinite(toolOpts.xyzWaybackProbedMaxZoom)
+        ? Math.min(staticMax, Math.max(1, Math.round(toolOpts.xyzWaybackProbedMaxZoom)))
+        : staticMax;
+    const xyzDraft = opticalDrafts["auxiliary.xyz-tiles.v1"] as
+      | (SearchFilterDraft & { xyz_zooms?: unknown })
+      | undefined;
+    const rawZooms = Array.isArray(xyzDraft?.xyz_zooms)
+      ? xyzDraft.xyz_zooms
+      : toolOpts.xyzTileZooms;
+    const zoomList = resolveExplicitXyzZoomList(rawZooms, toolOpts.xyzTileZoom, maxZ);
+    let estPerPeriodBytes: number | null = null;
+    if (workingAoi && zoomList.length > 0) {
+      const est = estimateXyzTilesForBbox(workingAoi, zoomList, {
+        source: "esri_wayback",
+        exportFormat: toolOpts.xyzTileExportFormat,
+        stitchMosaic: toolOpts.xyzTileStitchMosaic,
+        compression: toolOpts.xyzTileCompression,
+        includeOverviews: toolOpts.xyzTileBuildPyramids,
+        maxZoomOverride: toolOpts.xyzWaybackProbedMaxZoom,
+        aoiGeometry: workingGeometry,
+        clipToAoi: toolOpts.xyzTileClipToAoi,
+        coordSys: toolOpts.xyzTileCoordSys,
+        overlaySource: toolOpts.xyzTileOverlaySource,
+        gridSplitMaxPx: toolOpts.xyzTileGridSplitMaxPx ?? null,
+      });
+      if (est && est.totalEstimatedOutputBytes > 0) {
+        estPerPeriodBytes = est.totalEstimatedOutputBytes;
+      }
+    }
+    const singleArchive =
+      toolOpts.xyzTileExportFormat === "mbtiles" ||
+      toolOpts.xyzTileExportFormat === "pmtiles";
+    const modeFlag = singleArchive || !toolOpts.xyzTileStitchMosaic ? "nomosaic" : "mosaic";
+    const pyrFlag = toolOpts.xyzTileBuildPyramids ? "pyramids" : "nopyramids";
+    const { rows, changed } = syncWaybackSceneRowsOptions(currentScenes, {
+      workingAoi,
+      workingGeometry,
+      estimatedPerPeriodBytes: estPerPeriodBytes,
+      zoomList,
+      modeFlag,
+      pyrFlag,
+      toolOptions: toolOpts,
+      extractPeriod: extractWaybackPeriodFromScene,
+    });
+    if (!changed) return;
+    const updatedById = new Map(rows.map((r) => [r.scene_id, r]));
+    for (const key of Array.from(checkedScenesRef.current.keys())) {
+      const updated = updatedById.get(key);
+      if (updated) {
+        checkedScenesRef.current.set(key, updated);
+      }
+    }
+    setScenes(rows);
+  }, [activeResourceId, toolOptionsNonce, workingAoi, workingGeometry, opticalDrafts, extractWaybackPeriodFromScene]);
 
   const handleSelectManualScene = useCallback((sceneId: string | null) => {
     setSelectedSceneId(sceneId);
@@ -10818,6 +11010,35 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           const frozenPeriod = extractWaybackPeriodFromScene(rowScene);
           const rowProvenance = (rowScene?.native_metadata as Record<string, any> | undefined)
             ?.xyz_row_provenance as FrozenXyzSnapshot | undefined;
+          const liveToolOpts = getWorkbenchToolOptions();
+          const staticMax = getXyzSourceMaxZoom(liveToolOpts.xyzTileSource);
+          const maxZ =
+            liveToolOpts.xyzTileSource === "esri_wayback" &&
+            typeof liveToolOpts.xyzWaybackProbedMaxZoom === "number" &&
+            Number.isFinite(liveToolOpts.xyzWaybackProbedMaxZoom)
+              ? Math.min(staticMax, Math.max(1, Math.round(liveToolOpts.xyzWaybackProbedMaxZoom)))
+              : staticMax;
+          const xyzDraft = opticalDrafts["auxiliary.xyz-tiles.v1"] as
+            | (SearchFilterDraft & { xyz_zooms?: unknown })
+            | undefined;
+          const effectiveRowZooms = rowProvenance
+            ? rowProvenance.zoomList
+            : resolveExplicitXyzZoomList(
+                Array.isArray(xyzDraft?.xyz_zooms)
+                  ? xyzDraft.xyz_zooms
+                  : liveToolOpts.xyzTileZooms,
+                liveToolOpts.xyzTileZoom,
+                maxZ,
+              );
+          if (effectiveRowZooms.length === 0) {
+            const emptyZoomMsg = WORKBENCH_LOCALE_TEXT[locale].xyz.selectZoomFirst.replace(
+              "{maxZoom}",
+              String(maxZ),
+            );
+            setSearchError(emptyZoomMsg);
+            setTaskOutcomeNotice({ tone: "danger", text: emptyZoomMsg });
+            return;
+          }
           setCreatingItemIds((prev) => withCreatePending(prev, itemId));
           try {
             await handleTriggerSearch({
@@ -11206,7 +11427,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setTaskOutcomeNotice({ tone: "danger", text: resolveTaskActionErrorText(err, translate("mapWorkbench.desktop.openOutputFailed")) });
       }
     }
-  }, [sourceViews, activeResourceId, productType, rowStates, storageRootPath, sarDownloadPolicy, c1Tasks, taskActionRunner, taskOverviewSource, handleOpenTaskOutput, handleTriggerSearch, downloadGeeResultRow, scenes, aoiLabel, confirmedDownloadSettings, batchFor, loadingBatch, refreshLoadedRowStates, translate]);
+  }, [sourceViews, activeResourceId, productType, rowStates, storageRootPath, sarDownloadPolicy, c1Tasks, taskActionRunner, taskOverviewSource, handleOpenTaskOutput, handleTriggerSearch, downloadGeeResultRow, scenes, aoiLabel, confirmedDownloadSettings, batchFor, loadingBatch, refreshLoadedRowStates, translate, opticalDrafts, locale, extractWaybackPeriodFromScene]);
 
   // 批量下载勾选场景
   const handleDownloadChecked = useCallback(async (overrideOutputRoot?: unknown) => {
@@ -17563,7 +17784,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             aoiGeometry={session.aoiGeometry}
             aoiBbox={session.aoiBbox}
             aoiLabel={session.aoiLabel}
-            onClose={() => setOpticalAoiClipSession((current) => current === session ? null : current)}
+            onClose={() => {
+              opticalAoiClipRequestSeqRef.current += 1;
+              setOpticalAoiClipSession((current) => current === session ? null : current);
+            }}
             onPrecheck={precheckOpticalAoiCoverage}
             onPickDirectory={async (currentDir) => {
               const picked = await pickDirectory(
@@ -17573,6 +17797,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               return picked && picked.ok && picked.path ? picked.path : null;
             }}
             onSubmit={async (request) => {
+              const submitRouteRev = routeRevisionRef.current;
               const optimisticDirToken = request.output_root?.trim()
                 ? beginOptimisticLastDownloadDir(request.output_root.trim())
                 : null;
@@ -17586,14 +17811,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 const missing = detectMissingComponentsFromError(submitErr);
                 if (missing.length > 0) {
                   setOpticalAoiClipSession((current) => current === session ? null : current);
-                  setRuntimeComponentPrompt({
-                    open: true,
-                    missingComponents: missing,
-                    reason: "optical_aoi_clip",
-                    onInstalledContinue: () => {
-                      setOpticalAoiClipSession(session);
-                    },
-                  });
+                  if (routeRevisionRef.current === submitRouteRev) {
+                    setRuntimeComponentPrompt({
+                      open: true,
+                      missingComponents: missing,
+                      reason: "optical_aoi_clip",
+                      onInstalledContinue: () => {
+                        if (routeRevisionRef.current === submitRouteRev) {
+                          setOpticalAoiClipSession(session);
+                        }
+                      },
+                    });
+                  }
                   return;
                 }
                 throw submitErr;
@@ -17605,14 +17834,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 const missing = detectMissingComponentsFromError(res);
                 if (missing.length > 0) {
                   setOpticalAoiClipSession((current) => current === session ? null : current);
-                  setRuntimeComponentPrompt({
-                    open: true,
-                    missingComponents: missing,
-                    reason: "optical_aoi_clip",
-                    onInstalledContinue: () => {
-                      setOpticalAoiClipSession(session);
-                    },
-                  });
+                  if (routeRevisionRef.current === submitRouteRev) {
+                    setRuntimeComponentPrompt({
+                      open: true,
+                      missingComponents: missing,
+                      reason: "optical_aoi_clip",
+                      onInstalledContinue: () => {
+                        if (routeRevisionRef.current === submitRouteRev) {
+                          setOpticalAoiClipSession(session);
+                        }
+                      },
+                    });
+                  }
                   return;
                 }
                 throw new Error(res.error || translate("mapWorkbench.landsat.createFailed"));

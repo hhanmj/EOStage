@@ -1019,3 +1019,46 @@ test("Sentinel-1 Burst confirmation dialog displays Sentinel-1 SLC-BURST product
   assert.ok(dialog.textContent?.includes("Sentinel-1 SLC-BURST"));
   assert.equal(dialog.textContent?.includes("产品：Sentinel-1 SLC-BURST"), true);
 });
+
+test("multi-group XYZ/Wayback confirmation displays localized mixed labels for heterogeneous settings", () => {
+  const mixedDraft = createDownloadAcquisitionDraft({
+    sourceBatchId: "geodata-direct-auxiliary.xyz-tiles.v1",
+    sourceBatchRevision: 0,
+    selectionScope: "checked",
+    selectedProductIds: ["wayback-1001-z12-0", "wayback-2002-z14-1"],
+    acquisition: {
+      kind: "generic_sar",
+      frozenParameters: {
+        dedicated_geodata: true,
+        dedicated_action: "xyz_tiles",
+        resource_id: "auxiliary.xyz-tiles.v1",
+        tile_source_label: "Esri Wayback",
+        zoom_label: "Z12,Z14",
+        dataset_label: "全球高清卫星与底图瓦片 (XYZ Tiles) (2 期 · Z12,Z14)",
+        export_format_mixed: true,
+        clip_to_aoi_mixed: true,
+        max_qps_mixed: true,
+      },
+    },
+    destinationPrefill: "F:/downloads/wayback",
+    layout: "direct",
+    taskPolicy: "default",
+    concurrency: 2,
+  });
+
+  render(
+    <DownloadDestinationConfirmation
+      draft={mixedDraft}
+      activeResourceId="auxiliary.xyz-tiles.v1"
+      chooseDirectory={async () => null}
+      onCancel={() => undefined}
+      onConfirm={async () => undefined}
+    />,
+  );
+
+  const dialog = screen.getByRole("dialog", { name: "确认下载任务" });
+  const text = dialog.textContent ?? "";
+  assert.ok(text.includes("导出格式：多项不同"), `expected mixed export format label, got: ${text}`);
+  assert.ok(text.includes("裁剪范围：多项不同"), `expected mixed clip label, got: ${text}`);
+  assert.ok(text.includes("请求限速：多项不同"), `expected mixed QPS label, got: ${text}`);
+});

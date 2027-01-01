@@ -1097,6 +1097,83 @@ test("[WAYBACK-FULL] Esri Wayback source selection, AOI maxZoom clipping, previe
   }
 });
 
+test("[ManualConditionsPanel] Wayback async zoom probe never repopulates explicitly cleared zoom list", async () => {
+  updateWorkbenchToolOptions({
+    xyzTileSource: "esri_wayback",
+    xyzTileStitchMosaic: true,
+    xyzTileExportFormat: "gtiff",
+    xyzTileCompression: "DEFLATE",
+    xyzTileZoom: 20,
+    xyzTileZooms: [],
+    xyzWaybackVersionId: "3692",
+    xyzWaybackSelectedPeriods: [
+      { releaseNum: "3692", dateLabel: "2026-11-18", label: "World Imagery (Wayback 2026-11-18)" },
+    ],
+    xyzWaybackProbedMaxZoom: null,
+  });
+
+  let draftState: Record<string, unknown> = { xyz_zooms: [], xyz_zoom: "20" };
+
+  render(
+    <ManualConditionsPanel
+      scientificMode="sar"
+      onScientificModeChange={() => {}}
+      onResetParams={() => {}}
+      availableSources={mockSources}
+      activeResourceId="auxiliary.xyz-tiles.v1"
+      onSelectSource={() => {}}
+      productType="SLC"
+      onProductTypeChange={() => {}}
+      opticalDraft={draftState}
+      onOpticalDraftChange={(next) => {
+        draftState = next as Record<string, unknown>;
+      }}
+      workingAoi={{ west: 117.25, south: 31.82, east: 117.30, north: 31.87 }}
+      workingGeometry={null}
+      aoiLabel="合肥市"
+      onReplaceAoi={async () => {}}
+      onImportVectorSuccess={() => {}}
+      startDate="2025-01-01"
+      endDate="2025-02-01"
+      onStartDateChange={() => {}}
+      onEndDateChange={() => {}}
+      orbitDirection="all"
+      onOrbitDirectionChange={() => {}}
+      relativeOrbit=""
+      onRelativeOrbitChange={() => {}}
+      path=""
+      onPathChange={() => {}}
+      frame=""
+      onFrameChange={() => {}}
+      searching={false}
+      onTriggerSearch={() => {}}
+    />,
+  );
+
+  try {
+    await act(async () => {
+      updateWorkbenchToolOptions({ xyzWaybackProbedMaxZoom: 18 });
+    });
+    assert.deepEqual(getWorkbenchToolOptions().xyzTileZooms, []);
+    assert.deepEqual(draftState.xyz_zooms, []);
+    assert.equal(getWorkbenchToolOptions().xyzTileZoom, 15);
+    assert.equal(draftState.xyz_zoom, "15");
+  } finally {
+    updateWorkbenchToolOptions({
+      xyzTileSource: "arcgis_satellite",
+      xyzTileStitchMosaic: true,
+      xyzTileExportFormat: "gtiff",
+      xyzTileCompression: "DEFLATE",
+      xyzTileZoom: 15,
+      xyzTileZooms: [15],
+      xyzWaybackVersionId: "",
+      xyzWaybackSelectedPeriods: [],
+      xyzWaybackProbedMaxZoom: null,
+    });
+    cleanup();
+  }
+});
+
 test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclusivity", async () => {
   const stackScenes = [
     {

@@ -58,34 +58,147 @@ export function SpSelect({
     const vh = window.innerHeight;
     const margin = 8;
     const gap = 4;
-    const maxAllowedHeight = 256; // matches max-h-64
+    const maxAllowedHeight = 304;
     const spaceBelow = Math.max(0, vh - rect.bottom - margin - gap);
     const spaceAbove = Math.max(0, rect.top - margin - gap);
-    const estimatedHeight = Math.min(maxAllowedHeight, Math.max(44, options.length * 36 + 12));
-    const flipUp = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(88, Math.min(maxAllowedHeight, flipUp ? spaceAbove : spaceBelow));
+    const listEl = listboxRef.current;
+    const measureRowHeight = (el: HTMLElement | undefined): number => {
+      if (!el) return 0;
+      const rectH =
+        typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect().height : 0;
+      return rectH > 0 ? rectH : el.offsetHeight;
+    };
+    const parseCssPx = (val: string | undefined): number => {
+      const n = Number.parseFloat(val ?? "");
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    };
+    const computedChrome =
+      listEl && typeof window.getComputedStyle === "function"
+        ? (() => {
+            const cs = window.getComputedStyle(listEl);
+            return (
+              parseCssPx(cs.paddingTop) +
+              parseCssPx(cs.paddingBottom) +
+              parseCssPx(cs.borderTopWidth) +
+              parseCssPx(cs.borderBottomWidth)
+            );
+          })()
+        : 0;
+    // Measure actual list padding + border (preserving fractional DPI scaling);
+    // fall back to 8px (py-1) before the portal mounts or under CSS-less jsdom.
+    const verticalChrome = computedChrome > 0 ? computedChrome : 8;
+    const firstRenderedHeight =
+      listEl && listEl.children.length > 0
+        ? measureRowHeight(listEl.children[0] as HTMLElement)
+        : 0;
+    const fallbackFirstOptHeight = options[0]?.description ? 48 : 34;
+    const minCompleteOptionHeight =
+      (firstRenderedHeight > 0 ? firstRenderedHeight : fallbackFirstOptHeight) + verticalChrome;
+    const estimatedHeight = Math.min(
+      maxAllowedHeight,
+      Math.max(
+        minCompleteOptionHeight,
+        options.reduce((sum, opt) => sum + (opt.description ? 48 : 34), verticalChrome),
+      ),
+    );
     const left = Math.max(margin, Math.min(rect.left, vw - margin - Math.min(rect.width, vw - margin * 2)));
+    const maxWidth = `min(460px, ${Math.max(120, vw - left - margin)}px)`;
 
-    setPopupStyle(
+    const snapHeight = (limit: number): number => {
+      const capped = Math.max(0, Math.floor(limit));
+      if (!listEl || capped <= 0 || listEl.children.length === 0) return capped;
+      let acc = verticalChrome;
+      let fittedCount = 0;
+      for (let i = 0; i < listEl.children.length; i += 1) {
+        const childHeight = measureRowHeight(listEl.children[i] as HTMLElement);
+        if (childHeight <= 0) break;
+        const nextTotal = acc + childHeight;
+        if (Math.ceil(nextTotal) <= capped) {
+          acc = nextTotal;
+          fittedCount += 1;
+        } else {
+          break;
+        }
+      }
+      if (fittedCount > 0 && fittedCount < listEl.children.length) {
+        return Math.ceil(acc);
+      }
+      return capped;
+    };
+
+    const updateIfChanged = (next: React.CSSProperties) => {
+      setPopupStyle((prev) => {
+        if (
+          prev &&
+          prev.left === next.left &&
+          prev.top === next.top &&
+          prev.bottom === next.bottom &&
+          prev.minWidth === next.minWidth &&
+          prev.maxWidth === next.maxWidth &&
+          prev.maxHeight === next.maxHeight &&
+          prev.overflowY === next.overflowY
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
+    // Ultra-cramped fallback: when neither above nor below can fit a single complete option,
+    // clamp cleanly inside [margin, vh - margin] so the open listbox is always usable and never 0px.
+    if (Math.max(spaceBelow, spaceAbove) < minCompleteOptionHeight) {
+      const usableViewportHeight = Math.max(0, Math.floor(vh - margin * 2));
+      const fallbackMaxHeight = Math.max(
+        1,
+        Math.min(
+          maxAllowedHeight,
+          usableViewportHeight > 0
+            ? Math.min(usableViewportHeight, Math.max(minCompleteOptionHeight, usableViewportHeight))
+            : minCompleteOptionHeight,
+        ),
+      );
+      updateIfChanged({
+        position: "fixed",
+        left,
+        top: margin,
+        minWidth: rect.width,
+        maxWidth,
+        maxHeight: snapHeight(fallbackMaxHeight),
+        overflowY: "auto",
+      });
+      return;
+    }
+
+    const flipUp =
+      rect.top - gap >= margin &&
+      spaceBelow < estimatedHeight &&
+      spaceAbove > spaceBelow;
+    const availableSpace = Math.max(0, flipUp ? spaceAbove : spaceBelow);
+    const maxHeight = Math.min(maxAllowedHeight, availableSpace);
+    const snappedMaxHeight = snapHeight(maxHeight);
+
+    updateIfChanged(
       flipUp
         ? {
             position: "fixed",
             left,
             bottom: Math.max(margin, vh - rect.top + gap),
             minWidth: rect.width,
-            maxWidth: `min(460px, ${Math.max(120, vw - left - margin)}px)`,
-            maxHeight,
+            maxWidth,
+            maxHeight: snappedMaxHeight,
+            overflowY: "auto",
           }
         : {
             position: "fixed",
             left,
             top: Math.max(margin, rect.bottom + gap),
             minWidth: rect.width,
-            maxWidth: `min(460px, ${Math.max(120, vw - left - margin)}px)`,
-            maxHeight,
+            maxWidth,
+            maxHeight: snappedMaxHeight,
+            overflowY: "auto",
           },
     );
-  }, [options.length]);
+  }, [options]);
 
   useLayoutEffect(() => {
     if (!isOpen) {
@@ -93,6 +206,24 @@ export function SpSelect({
       return;
     }
     updatePopupPosition();
+    // Re-measure trigger rect and rendered option heights across two animation frames
+    // so first-open after navigation/layout transitions never anchors against a stale rect.
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      return;
+    }
+    let raf2: number | null = null;
+    const raf1 = window.requestAnimationFrame(() => {
+      updatePopupPosition();
+      raf2 = window.requestAnimationFrame(() => {
+        updatePopupPosition();
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame?.(raf1);
+      if (raf2 !== null) {
+        window.cancelAnimationFrame?.(raf2);
+      }
+    };
   }, [isOpen, updatePopupPosition]);
 
   // Reposition/close on ancestor scroll or window resize
@@ -147,6 +278,13 @@ export function SpSelect({
       setHighlightedIndex(idx >= 0 ? idx : 0);
     }
   }, [isOpen, value, options]);
+
+  // Keep keyboard-highlighted option visible inside scrollable listbox.
+  useEffect(() => {
+    if (!isOpen || highlightedIndex < 0) return;
+    const optionEl = listboxRef.current?.children[highlightedIndex] as HTMLElement | undefined;
+    optionEl?.scrollIntoView?.({ block: "nearest" });
+  }, [isOpen, highlightedIndex]);
 
   // 键盘导航
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -227,6 +365,11 @@ export function SpSelect({
         aria-expanded={isOpen}
         aria-haspopup="listbox"
         aria-controls={listboxId}
+        aria-activedescendant={
+          isOpen && highlightedIndex >= 0 && options[highlightedIndex]
+            ? `${listboxId}-opt-${highlightedIndex}`
+            : undefined
+        }
         aria-label={ariaLabel}
         data-testid={dataTestId}
         disabled={disabled}
@@ -261,7 +404,7 @@ export function SpSelect({
             style={popupStyle ?? { position: "fixed", left: 0, top: 0, minWidth: 160 }}
             className={cn(
               Boolean(triggerRef.current?.closest(".sp-modern")) && "sp-modern",
-              "z-[3000] w-max overflow-y-auto rounded-card border border-sp-line bg-sp-surface py-1 shadow-overlay animate-in fade-in-50 zoom-in-95 duration-fast outline-none",
+              "z-[3000] w-max overflow-y-auto eo-visible-scrollbar scroll-py-1 rounded-card border border-sp-line bg-sp-surface py-1 shadow-overlay animate-in fade-in-50 zoom-in-95 duration-fast outline-none",
               popupClassName
             )}
           >
@@ -271,6 +414,7 @@ export function SpSelect({
 
               return (
                 <li
+                  id={`${listboxId}-opt-${idx}`}
                   key={opt.value}
                   role="option"
                   title={opt.description ? `${opt.label} — ${opt.description}` : opt.label}

@@ -41,6 +41,11 @@ import {
   localizeSkillAuthor,
 } from "@/lib/pluginsLocale";
 import { cn } from "@/lib/utils";
+import {
+  detectIsWindowsPlatform,
+  formatInstallPathForDisplay,
+  stripWindowsVerbatimPrefix,
+} from "@/lib/displayPath";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { EmptyState } from "@/components/ui/EmptyState";
@@ -5406,6 +5411,18 @@ function condaPackageSummary(
   }
 }
 
+function resolveExternalGisPlaceholderExampleWin(toolId: string): string {
+  switch (toolId) {
+    case "rustgis":
+      return "C:\\Tools\\rustgis\\rustgis.exe";
+    case "arcgis_pro":
+      return "C:\\Program Files\\ArcGIS\\Pro\\bin\\Python\\envs\\arcgispro-py3\\python.exe";
+    case "qgis":
+    default:
+      return "C:\\Program Files\\QGIS 3.34\\bin\\qgis-bin.exe";
+  }
+}
+
 function formatPlatformSupportBadge(
   platforms: string[] | null | undefined,
   _componentId: string | undefined,
@@ -6362,7 +6379,9 @@ export function RuntimeToolsSettingsSection({
           </p>
           {runtimeReport && (
             <p className="mt-1 font-mono text-xs text-sp-text-muted break-all">
-              {t("shell.pluginsPage.installPathLine", { path: runtimeReport.install_root })}
+              {t("shell.pluginsPage.installPathLine", {
+                path: stripWindowsVerbatimPrefix(runtimeReport.install_root),
+              })}
             </p>
           )}
         </div>
@@ -6781,7 +6800,10 @@ export function RuntimeToolsSettingsSection({
                           {t("shell.pluginsPage.installPath")}
                         </span>
                         <span className="font-mono text-sp-text truncate block">
-                          {comp.install_root}
+                          {formatInstallPathForDisplay(
+                            comp.install_root,
+                            t("shell.pluginsPage.bundledWithApp"),
+                          )}
                         </span>
                       </div>
                     </div>
@@ -6934,7 +6956,7 @@ export function RuntimeToolsSettingsSection({
 
                 {item.installed && item.executable_path && (
                   <p className="font-mono text-xs text-sp-text-muted break-all">
-                    {item.executable_path}
+                    {stripWindowsVerbatimPrefix(item.executable_path)}
                   </p>
                 )}
 
@@ -6949,9 +6971,13 @@ export function RuntimeToolsSettingsSection({
                           [item.id]: e.target.value,
                         }))
                       }
-                      placeholder={t(
-                        "shell.pluginsPage.externalGisCustomPathPlaceholder",
-                      )}
+                      placeholder={
+                        detectIsWindowsPlatform()
+                          ? t("shell.pluginsPage.externalGisCustomPathPlaceholderWin", {
+                              example: resolveExternalGisPlaceholderExampleWin(item.id),
+                            })
+                          : t("shell.pluginsPage.externalGisCustomPathPlaceholder")
+                      }
                       data-testid={`external-gis-path-input-${item.id}`}
                       className="h-7 flex-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 font-mono text-xs text-sp-text focus:border-sp-text-secondary focus:outline-none"
                     />
@@ -7040,7 +7066,7 @@ export function RuntimeToolsSettingsSection({
 
               {sharedRtk?.executable_path && (
                 <p className="font-mono text-xs text-sp-text-muted break-all">
-                  {sharedRtk.executable_path}
+                  {stripWindowsVerbatimPrefix(sharedRtk.executable_path)}
                 </p>
               )}
 
