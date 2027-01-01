@@ -58,13 +58,42 @@ export function SpSelect({
     const vh = window.innerHeight;
     const margin = 8;
     const gap = 4;
-    const maxAllowedHeight = 256; // matches max-h-64
+    const maxAllowedHeight = 304;
     const spaceBelow = Math.max(0, vh - rect.bottom - margin - gap);
     const spaceAbove = Math.max(0, rect.top - margin - gap);
-    const estimatedHeight = Math.min(maxAllowedHeight, Math.max(44, options.length * 36 + 12));
-    const flipUp = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(88, Math.min(maxAllowedHeight, flipUp ? spaceAbove : spaceBelow));
+    const estimatedHeight = Math.min(
+      maxAllowedHeight,
+      Math.max(44, options.reduce((sum, opt) => sum + (opt.description ? 48 : 34), 8)),
+    );
+    const flipUp =
+      rect.top - gap >= margin &&
+      spaceBelow < estimatedHeight &&
+      spaceAbove > spaceBelow;
+    const availableSpace = flipUp ? spaceAbove : spaceBelow;
+    const maxHeight = Math.min(maxAllowedHeight, Math.max(0, availableSpace));
     const left = Math.max(margin, Math.min(rect.left, vw - margin - Math.min(rect.width, vw - margin * 2)));
+
+    // Snap height to whole rendered options when the menu overflows so bottom text is never sliced mid-line.
+    let snappedMaxHeight = maxHeight;
+    const listEl = listboxRef.current;
+    if (listEl && maxHeight > 0 && listEl.children.length > 0) {
+      const verticalPadding = 8; // py-1 top + bottom
+      let acc = verticalPadding;
+      let fittedCount = 0;
+      for (let i = 0; i < listEl.children.length; i += 1) {
+        const childHeight = (listEl.children[i] as HTMLElement).offsetHeight;
+        if (childHeight <= 0) break;
+        if (acc + childHeight <= maxHeight) {
+          acc += childHeight;
+          fittedCount += 1;
+        } else {
+          break;
+        }
+      }
+      if (fittedCount > 0 && fittedCount < listEl.children.length) {
+        snappedMaxHeight = acc;
+      }
+    }
 
     setPopupStyle(
       flipUp
@@ -74,7 +103,7 @@ export function SpSelect({
             bottom: Math.max(margin, vh - rect.top + gap),
             minWidth: rect.width,
             maxWidth: `min(460px, ${Math.max(120, vw - left - margin)}px)`,
-            maxHeight,
+            maxHeight: snappedMaxHeight > 0 ? snappedMaxHeight : undefined,
           }
         : {
             position: "fixed",
@@ -82,10 +111,10 @@ export function SpSelect({
             top: Math.max(margin, rect.bottom + gap),
             minWidth: rect.width,
             maxWidth: `min(460px, ${Math.max(120, vw - left - margin)}px)`,
-            maxHeight,
+            maxHeight: snappedMaxHeight > 0 ? snappedMaxHeight : undefined,
           },
     );
-  }, [options.length]);
+  }, [options]);
 
   useLayoutEffect(() => {
     if (!isOpen) {
@@ -93,6 +122,16 @@ export function SpSelect({
       return;
     }
     updatePopupPosition();
+    // Second pass after listbox mounts so actual option heights can be snapped cleanly.
+    const rafId =
+      typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame(() => updatePopupPosition())
+        : null;
+    return () => {
+      if (rafId !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
   }, [isOpen, updatePopupPosition]);
 
   // Reposition/close on ancestor scroll or window resize
@@ -286,7 +325,7 @@ export function SpSelect({
             style={popupStyle ?? { position: "fixed", left: 0, top: 0, minWidth: 160 }}
             className={cn(
               Boolean(triggerRef.current?.closest(".sp-modern")) && "sp-modern",
-              "z-[3000] w-max overflow-y-auto rounded-card border border-sp-line bg-sp-surface py-1 shadow-overlay animate-in fade-in-50 zoom-in-95 duration-fast outline-none",
+              "z-[3000] w-max overflow-y-auto scroll-py-1 rounded-card border border-sp-line bg-sp-surface py-1 shadow-overlay animate-in fade-in-50 zoom-in-95 duration-fast outline-none",
               popupClassName
             )}
           >

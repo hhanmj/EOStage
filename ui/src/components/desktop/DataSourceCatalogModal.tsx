@@ -1267,7 +1267,7 @@ export function DataSourceCatalogModal({
               downloadWorkspaceId={workspaceId}
               defaultBbox={egmsDefaultBbox}
               aoiGeojson={workingGeometry ?? null}
-              className="flex-1 min-h-0 overflow-y-auto rounded-none border-0"
+              className="flex-1 min-h-0 overflow-y-auto rounded-none border-0 p-5"
             />
           ) : isCompareOpen && comparedItems.length >= 2 ? (
             <DatasetComparisonDrawer

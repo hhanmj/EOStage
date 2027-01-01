@@ -414,7 +414,7 @@ export function ClmsEgmsCredentialCard({
           rel="noopener noreferrer"
           data-testid="clms-egms-portal-link"
           onClick={(e) => void handleOpenPortal(e)}
-          className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-sp-text underline decoration-sp-text-muted underline-offset-2 hover:text-sp-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>{t("settings.egms.portalLinkLabel")}</span>

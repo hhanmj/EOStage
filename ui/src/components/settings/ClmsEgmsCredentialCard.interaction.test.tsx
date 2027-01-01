@@ -314,6 +314,10 @@ describe("ClmsEgmsCredentialCard", () => {
     assert.ok(card, "expected #clms-egms-settings-card mounted in AccountsSettingsTab");
     assert.equal(card.querySelector('[role="alert"]'), null);
     assert.equal(card.getAttribute("data-egms-credential-status"), "none");
+    const portalLink = view.getByTestId("clms-egms-portal-link");
+    assert.ok(!portalLink.className.includes("text-primary"));
+    assert.ok(portalLink.className.includes("text-sp-text"));
+    assert.ok(portalLink.className.includes("underline"));
   });
 
   it("shows an error instead of cleared-success when clear returns status still set or unavailable", async () => {

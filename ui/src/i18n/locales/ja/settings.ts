@@ -916,7 +916,7 @@ export const settings: Messages["settings"] = {
   },
   egms: {
     title: "Copernicus CLMS EGMS",
-    subtitle: "公式 CLMS API 2.0 サービス鍵（存在状態のみ保持し、秘密鍵は再表示しません）",
+    subtitle: "公式 CLMS API 2.0 サービス鍵",
     statusReady: "設定済み",
     statusNotConfigured: "未設定",
     statusUnavailable: "利用不可",
@@ -955,7 +955,7 @@ export const settings: Messages["settings"] = {
   },
   cds: {
     title: "Copernicus CDS API v2",
-    subtitle: "任意の Tier 2 キー（ARCO-ERA5 と ECMWF Open Data は認証不要で利用可能）",
+    subtitle: "任意の予備キー（通常は認証不要の ARCO-ERA5・ECMWF Open Data に直接接続し、Copernicus CDS アーカイブ利用時のみ使用）",
     statusKeychain: "キーチェーン",
     statusEnv: "環境変数",
     statusRcFile: "RC ファイル",

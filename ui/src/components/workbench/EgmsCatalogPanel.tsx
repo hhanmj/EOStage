@@ -18,6 +18,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { SpSelect } from "@/components/ui/SpSelect";
 import {
   COMMUNITY_MIRROR_PROVENANCE,
   EGMS_ATTRIBUTION,
@@ -443,13 +444,13 @@ export function EgmsCatalogPanel({
         </div>
 
         <Badge
-          variant="neutral"
+          variant="outline"
           data-testid="egms-provenance-badge"
           className={cn(
-            "shrink-0 border-transparent",
+            "shrink-0",
             includeMirror
-              ? "bg-sp-warning-bg text-sp-warning-text"
-              : "bg-sp-accent-strong text-sp-accent-ink",
+              ? "border-transparent bg-sp-warning-bg text-sp-warning-text"
+              : "border-sp-line bg-sp-surface-muted text-sp-text-secondary",
           )}
         >
           {includeMirror ? (
@@ -513,25 +514,20 @@ export function EgmsCatalogPanel({
         )}
 
         <div className="space-y-1.5">
-          <label
-            htmlFor="egms-release-select"
+          <span
+            id="egms-release-label"
             className="block text-xs font-medium text-sp-text-secondary"
           >
             {t("panels.egms.releaseLabel")}
-          </label>
-          <select
-            id="egms-release-select"
+          </span>
+          <SpSelect
             data-testid="egms-release-select"
+            aria-label={t("panels.egms.releaseLabel")}
+            size="md"
             value={release}
-            onChange={(e) => setRelease(e.target.value as EgmsRelease)}
-            className="flex h-9 w-full rounded-sp-md border border-sp-line bg-sp-surface px-2.5 text-sm text-sp-text focus-visible:border-sp-accent focus-visible:outline-none"
-          >
-            {ALL_RELEASES.map((rel) => (
-              <option key={rel} value={rel}>
-                {rel}
-              </option>
-            ))}
-          </select>
+            onChange={(next) => setRelease(next as EgmsRelease)}
+            options={ALL_RELEASES.map((rel) => ({ value: rel, label: rel }))}
+          />
         </div>
       </div>
 
@@ -626,6 +622,7 @@ export function EgmsCatalogPanel({
             checked={includeMirror}
             onChange={(e) => setIncludeMirror(e.target.checked)}
             className="mt-0.5"
+            boxClassName={includeMirror ? undefined : "ring-1 ring-sp-text-muted/70"}
           />
           <div className="min-w-0">
             <span className="block text-xs font-medium text-sp-text">
@@ -695,13 +692,12 @@ export function EgmsCatalogPanel({
               })}
             </span>
             <Badge
-              variant="neutral"
+              variant="outline"
               data-testid="egms-result-provenance"
               className={cn(
-                "border-transparent",
                 resultIsOfficial
-                  ? "bg-sp-accent-strong text-sp-accent-ink"
-                  : "bg-sp-warning-bg text-sp-warning-text",
+                  ? "border-sp-line bg-sp-surface-muted text-sp-text-secondary"
+                  : "border-transparent bg-sp-warning-bg text-sp-warning-text",
               )}
             >
               {resultIsOfficial
@@ -871,10 +867,20 @@ export function EgmsCatalogPanel({
         </div>
       )}
 
+      {!response && !searching && !searchError && (
+        <div
+          data-testid="egms-idle-guidance"
+          className="mt-1 flex items-center gap-2 rounded-lg border border-dashed border-sp-line bg-sp-surface-muted/40 px-3 py-3 text-xs text-sp-text-muted"
+        >
+          <Compass className="h-4 w-4 shrink-0 text-sp-text-muted" aria-hidden="true" />
+          <span>{t("panels.egms.idleGuidance")}</span>
+        </div>
+      )}
+
       {/* Mandatory Copernicus CLMS Attribution Footer */}
       <footer
         data-testid="egms-attribution-footer"
-        className="border-t border-sp-line pt-2.5 text-[11px] leading-relaxed text-sp-text-muted"
+        className="mt-auto border-t border-sp-line pt-2.5 text-[11px] leading-relaxed text-sp-text-muted"
       >
         <span className="font-medium text-sp-text-secondary">
           {t("panels.egms.attributionLabel")}:{" "}

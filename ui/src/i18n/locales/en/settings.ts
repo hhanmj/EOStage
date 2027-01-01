@@ -915,7 +915,7 @@ export const settings: Messages["settings"] = {
   },
   egms: {
     title: "Copernicus CLMS EGMS",
-    subtitle: "Official CLMS API 2.0 service key (presence-only status, private key is never echoed)",
+    subtitle: "Official CLMS API 2.0 service key",
     statusReady: "Ready",
     statusNotConfigured: "Not Configured",
     statusUnavailable: "Unavailable",
@@ -954,7 +954,7 @@ export const settings: Messages["settings"] = {
   },
   cds: {
     title: "Copernicus CDS API v2",
-    subtitle: "Optional Tier 2 key for CDS ERA5 fallback (ARCO-ERA5 and ECMWF Open Data require no key)",
+    subtitle: "Optional fallback key (ARCO-ERA5 and ECMWF Open Data connect directly with no key; used only for Copernicus CDS archive fallback)",
     statusKeychain: "Keychain",
     statusEnv: "Environment",
     statusRcFile: "RC File",

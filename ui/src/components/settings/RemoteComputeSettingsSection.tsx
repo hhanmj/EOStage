@@ -491,14 +491,16 @@ export const RemoteComputeSettingsSection: React.FC = () => {
             {t("settings.remoteCompute.subtitle")}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={handleNewProfile}
-          className="eo-settings-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          <span>{t("settings.remoteCompute.newProfileBtn")}</span>
-        </button>
+        {(profiles.length > 0 || selectedId !== null) && (
+          <button
+            type="button"
+            onClick={handleNewProfile}
+            className="eo-settings-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>{t("settings.remoteCompute.newProfileBtn")}</span>
+          </button>
+        )}
       </div>
 
       <div className="flex items-start gap-2 rounded-lg border border-sp-line bg-sp-success-bg px-3 py-2 text-xs text-sp-success-text">

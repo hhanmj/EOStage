@@ -111,6 +111,10 @@ test("4 plugin cards render in a 2x2 symmetric grid with Secondary outlined add 
   assert.ok(grid.className.includes("md:grid-cols-2"));
   assert.equal(grid.className.includes("sp-grid-cards-md"), false);
 
+  const skillsGrid = view.getByTestId("skills-builtin-grid");
+  assert.ok(skillsGrid.className.includes("xl:grid-cols-4"));
+  assert.equal(skillsGrid.className.includes("sp-grid-cards-md"), false);
+
   assert.equal(MARKETPLACE_PLUGIN_SUITES.length, 4);
   for (const suite of MARKETPLACE_PLUGIN_SUITES) {
     const card = view.getByTestId(`browse-plugin-card-${suite.id}`);

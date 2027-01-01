@@ -1052,7 +1052,7 @@ export const settings = {
   },
   egms: {
     title: "Copernicus CLMS EGMS",
-    subtitle: "欧空局地面形变服务官方 API 2.0 服务密钥（仅保存存在状态，不回显私钥）",
+    subtitle: "欧空局地面形变服务官方 API 2.0 服务密钥",
     statusReady: "已配置",
     statusNotConfigured: "未配置",
     statusUnavailable: "不可用",
@@ -1091,7 +1091,7 @@ export const settings = {
   },
   cds: {
     title: "Copernicus CDS API v2",
-    subtitle: "可选二级后备密钥（Tier 1 ARCO-ERA5 与 ECMWF Open Data 免密钥直连）",
+    subtitle: "可选二级后备密钥（默认优先免密钥直连 ARCO-ERA5 与 ECMWF Open Data；仅按需回退 Copernicus CDS 归档时使用）",
     statusKeychain: "系统钥匙串",
     statusEnv: "环境变量",
     statusRcFile: "RC 文件",

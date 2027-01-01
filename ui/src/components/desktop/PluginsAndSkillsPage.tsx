@@ -3948,7 +3948,23 @@ export function PluginsAndSkillsPage({
                 {t("shell.pluginsPage.geoscienceSkillsHeading")}
               </h2>
 
-              <div className="sp-grid-cards-md">
+              <div
+                data-testid="skills-builtin-grid"
+                className={cn(
+                  "grid grid-cols-1 gap-3.5",
+                  filteredSkills.length <= 1
+                    ? "md:grid-cols-1"
+                    : filteredSkills.length === 2
+                      ? "md:grid-cols-2"
+                      : filteredSkills.length === 3
+                        ? "md:grid-cols-2 xl:grid-cols-3"
+                        : filteredSkills.length % 4 === 1 && filteredSkills.length % 3 !== 1
+                          ? "md:grid-cols-2 xl:grid-cols-3"
+                          : filteredSkills.length % 4 === 1 && filteredSkills.length % 2 === 0
+                            ? "md:grid-cols-2 xl:grid-cols-2"
+                            : "md:grid-cols-2 xl:grid-cols-4",
+                )}
+              >
                 {filteredSkills.map((rawSkill) => {
                   const skill = localizeAgentSkillForDisplay(rawSkill, locale);
                   const isCopied = copiedSkillId === skill.id;
@@ -3962,7 +3978,7 @@ export function PluginsAndSkillsPage({
                       key={skill.id}
                       data-testid={`skill-card-${skill.id}`}
                       className={cn(
-                        "rounded-sp-md border bg-sp-surface p-4 transition-colors flex flex-col justify-between",
+                        "rounded-sp-md border bg-sp-surface p-3.5 transition-colors flex flex-col justify-between",
                         inspectedSkillId === skill.id
                           ? "border-sp-text-secondary bg-sp-card/40"
                           : "border-sp-line hover:bg-sp-card/30",

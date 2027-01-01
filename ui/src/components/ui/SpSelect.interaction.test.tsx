@@ -160,3 +160,59 @@ test("SpSelect closes portaled listbox when scrolled outside its clipping ancest
   assert.strictEqual(trigger.getAttribute("aria-expanded"), "false");
   assert.ok(screen.queryByRole("listbox", { name: "滚动裁剪测试" }) === null);
 });
+
+test("SpSelect never overlaps trigger, flips strictly above when space below is tight, and caps maxHeight to available space", () => {
+  const origInnerHeight = window.innerHeight;
+  Object.defineProperty(window, "innerHeight", { value: 320, configurable: true });
+  try {
+    const richOptions: SpSelectOption[] = Array.from({ length: 8 }, (_, idx) => ({
+      value: `opt-${idx}`,
+      label: `Option ${idx + 1}`,
+      description: `Description line for option ${idx + 1}`,
+    }));
+    render(
+      <SpSelect
+        data-testid="flip-select"
+        value="opt-0"
+        onChange={() => {}}
+        options={richOptions}
+        aria-label="图源选择"
+      />
+    );
+    const trigger = screen.getByTestId("flip-select");
+    const origRect = trigger.getBoundingClientRect.bind(trigger);
+
+    // Case 1: Near bottom (bottom=290 in 320px viewport -> only 18px below, 250px above) -> flips strictly ABOVE trigger
+    trigger.getBoundingClientRect = () =>
+      ({ ...origRect(), top: 262, bottom: 290, left: 20, right: 220, width: 200, height: 28, x: 20, y: 262, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.click(trigger);
+    let listbox = screen.getByRole("listbox", { name: "图源选择" });
+    const bottomOffset = Number.parseFloat(listbox.style.bottom);
+    const topOffset = listbox.style.top ? Number.parseFloat(listbox.style.top) : Number.NaN;
+    assert.ok(Number.isNaN(topOffset), "flipped-up listbox should anchor with bottom, not top");
+    assert.equal(bottomOffset, 320 - 262 + 4);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 250);
+    fireEvent.keyDown(trigger, { key: "Escape" });
+
+    // Case 2: Near top (top=20, bottom=48 -> 260px below, only 8px above) -> stays strictly BELOW trigger
+    trigger.getBoundingClientRect = () =>
+      ({ ...origRect(), top: 20, bottom: 48, left: 20, right: 220, width: 200, height: 28, x: 20, y: 20, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.click(trigger);
+    listbox = screen.getByRole("listbox", { name: "图源选择" });
+    assert.equal(Number.parseFloat(listbox.style.top), 52);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 260);
+    fireEvent.keyDown(trigger, { key: "Escape" });
+
+    // Case 3: Tight space below AND above (120px viewport, trigger top=40 bottom=68 -> spaceAbove=28, spaceBelow=40)
+    // maxHeight MUST NOT inflate past 40px and overlap trigger!
+    Object.defineProperty(window, "innerHeight", { value: 120, configurable: true });
+    trigger.getBoundingClientRect = () =>
+      ({ ...origRect(), top: 40, bottom: 68, left: 20, right: 220, width: 200, height: 28, x: 20, y: 40, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.click(trigger);
+    listbox = screen.getByRole("listbox", { name: "图源选择" });
+    assert.equal(Number.parseFloat(listbox.style.top), 72);
+    assert.ok(Number.parseFloat(listbox.style.maxHeight) <= 40, `expected maxHeight <= 40, got ${listbox.style.maxHeight}`);
+  } finally {
+    Object.defineProperty(window, "innerHeight", { value: origInnerHeight, configurable: true });
+  }
+});

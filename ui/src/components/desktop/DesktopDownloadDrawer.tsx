@@ -1273,7 +1273,7 @@ export function DesktopDownloadDrawer({
           ) : isEmptyCenter ? (
             <div
               data-testid="download-center-empty-state"
-              className="sp-empty-enter flex w-full max-w-md flex-col items-center justify-center px-6 py-10 text-center -mt-6"
+              className="sp-empty-enter flex w-full max-w-md flex-col items-center justify-center rounded-card border border-sp-line bg-sp-card/40 px-8 py-10 text-center"
             >
               <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-card border border-sp-line bg-sp-surface-muted text-sp-text-muted">
                 <Download className="h-5 w-5" aria-hidden="true" />

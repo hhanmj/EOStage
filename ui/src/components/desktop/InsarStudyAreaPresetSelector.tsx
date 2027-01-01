@@ -66,6 +66,7 @@ const BOUNDARY_KEYS: Record<string, MessageKey> = {
   VB_URBAN_LBAND_IONO: "insarPresets.validity.boundaries.VB_URBAN_LBAND_IONO",
   VB_ALPINE_SHADOW_MASK: "insarPresets.validity.boundaries.VB_ALPINE_SHADOW_MASK",
   VB_ALPINE_STRATIFIED_TROPO: "insarPresets.validity.boundaries.VB_ALPINE_STRATIFIED_TROPO",
+  VB_ALPINE_NO_HEIGHT_CORRELATION: "insarPresets.validity.boundaries.VB_ALPINE_NO_HEIGHT_CORRELATION",
   VB_ALPINE_CONNCOMP_AREA: "insarPresets.validity.boundaries.VB_ALPINE_CONNCOMP_AREA",
   VB_MINING_FRINGE_ALIASING: "insarPresets.validity.boundaries.VB_MINING_FRINGE_ALIASING",
   VB_MINING_TEMP_BASELINE: "insarPresets.validity.boundaries.VB_MINING_TEMP_BASELINE",
@@ -81,6 +82,99 @@ const BOUNDARY_KEYS: Record<string, MessageKey> = {
   VB_QUAKE_NO_DERAMP: "insarPresets.validity.boundaries.VB_QUAKE_NO_DERAMP",
   VB_QUAKE_STEP_FUNC_DATE: "insarPresets.validity.boundaries.VB_QUAKE_STEP_FUNC_DATE",
   VB_QUAKE_NEAR_FIELD_ALIASING: "insarPresets.validity.boundaries.VB_QUAKE_NEAR_FIELD_ALIASING",
+};
+
+const BOUNDARY_METRIC_KEYS: Record<string, MessageKey> = {
+  max_phase_gradient_cm_per_px: "insarPresets.validity.metrics.max_phase_gradient_cm_per_px",
+  tropo_method: "insarPresets.validity.metrics.tropo_method",
+  ionospheric_delay_method: "insarPresets.validity.metrics.ionospheric_delay_method",
+  shadow_mask: "insarPresets.validity.metrics.shadow_mask",
+  unwrap_conn_comp_min_area: "insarPresets.validity.metrics.unwrap_conn_comp_min_area",
+  network_temp_base_max_days: "insarPresets.validity.metrics.network_temp_base_max_days",
+  unwrap_error_method: "insarPresets.validity.metrics.unwrap_error_method",
+  deramp: "insarPresets.validity.metrics.deramp",
+  stack_span_years: "insarPresets.validity.metrics.stack_span_years",
+  topographic_residual_step_func_date:
+    "insarPresets.validity.metrics.topographic_residual_step_func_date",
+};
+
+const BOUNDARY_LIMIT_KEYS: Record<string, { c: MessageKey; l: MessageKey }> = {
+  VB_URBAN_GRADIENT_LIMIT: {
+    c: "insarPresets.validity.limits.VB_URBAN_GRADIENT_LIMIT.c",
+    l: "insarPresets.validity.limits.VB_URBAN_GRADIENT_LIMIT.l",
+  },
+  VB_URBAN_NO_HEIGHT_CORRELATION: {
+    c: "insarPresets.validity.limits.VB_URBAN_NO_HEIGHT_CORRELATION.c",
+    l: "insarPresets.validity.limits.VB_URBAN_NO_HEIGHT_CORRELATION.l",
+  },
+  VB_URBAN_LBAND_IONO: {
+    c: "insarPresets.validity.limits.VB_URBAN_LBAND_IONO.c",
+    l: "insarPresets.validity.limits.VB_URBAN_LBAND_IONO.l",
+  },
+  VB_ALPINE_SHADOW_MASK: {
+    c: "insarPresets.validity.limits.VB_ALPINE_SHADOW_MASK.c",
+    l: "insarPresets.validity.limits.VB_ALPINE_SHADOW_MASK.l",
+  },
+  VB_ALPINE_STRATIFIED_TROPO: {
+    c: "insarPresets.validity.limits.VB_ALPINE_STRATIFIED_TROPO.c",
+    l: "insarPresets.validity.limits.VB_ALPINE_STRATIFIED_TROPO.l",
+  },
+  VB_ALPINE_NO_HEIGHT_CORRELATION: {
+    c: "insarPresets.validity.limits.VB_ALPINE_NO_HEIGHT_CORRELATION.c",
+    l: "insarPresets.validity.limits.VB_ALPINE_NO_HEIGHT_CORRELATION.l",
+  },
+  VB_ALPINE_CONNCOMP_AREA: {
+    c: "insarPresets.validity.limits.VB_ALPINE_CONNCOMP_AREA.c",
+    l: "insarPresets.validity.limits.VB_ALPINE_CONNCOMP_AREA.l",
+  },
+  VB_MINING_FRINGE_ALIASING: {
+    c: "insarPresets.validity.limits.VB_MINING_FRINGE_ALIASING.c",
+    l: "insarPresets.validity.limits.VB_MINING_FRINGE_ALIASING.l",
+  },
+  VB_MINING_TEMP_BASELINE: {
+    c: "insarPresets.validity.limits.VB_MINING_TEMP_BASELINE.c",
+    l: "insarPresets.validity.limits.VB_MINING_TEMP_BASELINE.l",
+  },
+  VB_MINING_LOW_REDUNDANCY_CLOSURE: {
+    c: "insarPresets.validity.limits.VB_MINING_LOW_REDUNDANCY_CLOSURE.c",
+    l: "insarPresets.validity.limits.VB_MINING_LOW_REDUNDANCY_CLOSURE.l",
+  },
+  VB_VOLCANO_NO_HEIGHT_CORRELATION: {
+    c: "insarPresets.validity.limits.VB_VOLCANO_NO_HEIGHT_CORRELATION.c",
+    l: "insarPresets.validity.limits.VB_VOLCANO_NO_HEIGHT_CORRELATION.l",
+  },
+  VB_VOLCANO_STRATIFIED_TROPO: {
+    c: "insarPresets.validity.limits.VB_VOLCANO_STRATIFIED_TROPO.c",
+    l: "insarPresets.validity.limits.VB_VOLCANO_STRATIFIED_TROPO.l",
+  },
+  VB_VOLCANO_SHADOW_MASK: {
+    c: "insarPresets.validity.limits.VB_VOLCANO_SHADOW_MASK.c",
+    l: "insarPresets.validity.limits.VB_VOLCANO_SHADOW_MASK.l",
+  },
+  VB_PERMAFROST_NO_DERAMP: {
+    c: "insarPresets.validity.limits.VB_PERMAFROST_NO_DERAMP.c",
+    l: "insarPresets.validity.limits.VB_PERMAFROST_NO_DERAMP.l",
+  },
+  VB_PERMAFROST_MIN_TIME_SPAN: {
+    c: "insarPresets.validity.limits.VB_PERMAFROST_MIN_TIME_SPAN.c",
+    l: "insarPresets.validity.limits.VB_PERMAFROST_MIN_TIME_SPAN.l",
+  },
+  VB_PERMAFROST_WINTER_BRIDGE: {
+    c: "insarPresets.validity.limits.VB_PERMAFROST_WINTER_BRIDGE.c",
+    l: "insarPresets.validity.limits.VB_PERMAFROST_WINTER_BRIDGE.l",
+  },
+  VB_QUAKE_NO_DERAMP: {
+    c: "insarPresets.validity.limits.VB_QUAKE_NO_DERAMP.c",
+    l: "insarPresets.validity.limits.VB_QUAKE_NO_DERAMP.l",
+  },
+  VB_QUAKE_STEP_FUNC_DATE: {
+    c: "insarPresets.validity.limits.VB_QUAKE_STEP_FUNC_DATE.c",
+    l: "insarPresets.validity.limits.VB_QUAKE_STEP_FUNC_DATE.l",
+  },
+  VB_QUAKE_NEAR_FIELD_ALIASING: {
+    c: "insarPresets.validity.limits.VB_QUAKE_NEAR_FIELD_ALIASING.c",
+    l: "insarPresets.validity.limits.VB_QUAKE_NEAR_FIELD_ALIASING.l",
+  },
 };
 
 const WARNING_KEYS: Record<string, { message: MessageKey; mitigation: MessageKey }> = {
@@ -510,7 +604,33 @@ export function InsarStudyAreaPresetSelector({
             </div>
           )}
 
-          {(previewPreset.validityBoundaries?.length ?? 0) > 0 && (
+          {(previewPreset.validityBoundaries?.length ?? 0) > 0 && (() => {
+            // Deduplicate boundaries sharing the same metric (e.g. alpine/volcano tropo_method),
+            // preferring the stricter prohibition rule while combining rationales so no context is lost.
+            const grouped = new Map<
+              string,
+              { primary: NonNullable<InsarEmpiricalPresetSpec["validityBoundaries"]>[number]; extras: NonNullable<InsarEmpiricalPresetSpec["validityBoundaries"]> }
+            >();
+            for (const vb of previewPreset.validityBoundaries ?? []) {
+              const existing = grouped.get(vb.metric);
+              if (!existing) {
+                grouped.set(vb.metric, { primary: vb, extras: [] });
+              } else {
+                const vbIsStricter =
+                  vb.code.includes("NO_HEIGHT_CORRELATION") &&
+                  !existing.primary.code.includes("NO_HEIGHT_CORRELATION");
+                if (vbIsStricter) {
+                  grouped.set(vb.metric, {
+                    primary: vb,
+                    extras: [existing.primary, ...existing.extras],
+                  });
+                } else {
+                  existing.extras.push(vb);
+                }
+              }
+            }
+            const dedupedBoundaries = Array.from(grouped.values());
+            return (
             <div
               data-testid="insar-preset-validity-boundaries"
               className="space-y-1 border-t border-sp-line pt-1.5"
@@ -519,10 +639,19 @@ export function InsarStudyAreaPresetSelector({
                 {t("insarPresets.validity.sectionTitle")}
               </div>
               <div className="flex flex-col gap-1">
-                {(previewPreset.validityBoundaries ?? []).map((vb) => {
-                  const limitText =
-                    activeBand === "l_band" ? vb.lBandLimit : vb.cBandLimit;
-                  const summaryKey = BOUNDARY_KEYS[vb.code];
+                {dedupedBoundaries.map(({ primary: vb, extras }) => {
+                  const limitKeys = BOUNDARY_LIMIT_KEYS[vb.code];
+                  const limitText = limitKeys
+                    ? t(activeBand === "l_band" ? limitKeys.l : limitKeys.c)
+                    : activeBand === "l_band"
+                      ? vb.lBandLimit
+                      : vb.cBandLimit;
+                  const metricKey = BOUNDARY_METRIC_KEYS[vb.metric];
+                  const metricText = metricKey ? t(metricKey) : vb.metric;
+                  const summaryTexts = [vb, ...extras].map((entry) => {
+                    const key = BOUNDARY_KEYS[entry.code];
+                    return key ? t(key) : entry.rationale;
+                  });
                   return (
                     <div
                       key={vb.code}
@@ -530,22 +659,23 @@ export function InsarStudyAreaPresetSelector({
                       className="rounded-sp-sm border border-sp-line bg-sp-surface/70 px-2 py-1 text-xs leading-snug"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-1">
-                        <span className="font-mono text-xs font-semibold text-sp-text">
-                          {vb.metric}
+                        <span className="text-xs font-semibold text-sp-text">
+                          {metricText}
                         </span>
-                        <span className="break-words max-w-full rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.25 font-mono text-xs text-sp-text-secondary tabular-nums">
+                        <span className="break-words max-w-full rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.25 text-xs text-sp-text-secondary tabular-nums">
                           {limitText}
                         </span>
                       </div>
                       <div className="mt-0.5 text-sp-text-muted">
-                        {summaryKey ? t(summaryKey) : vb.rationale}
+                        {summaryTexts.join(" ")}
                       </div>
                     </div>
                   );
                 })}
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {(previewPreset.failureWarnings?.length ?? 0) > 0 && (
             <div
