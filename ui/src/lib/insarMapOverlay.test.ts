@@ -7,6 +7,7 @@ import {
   getInsarOverlayCapabilities,
   normalizeExecutedTroposphere,
   parseBoundsLatLonToBbox,
+  resolveExecutedTroposphere,
   type InsarMapOverlayLayer,
 } from "./insarMapOverlay.ts";
 
@@ -203,4 +204,68 @@ test("normalizeExecutedTroposphere and buildInsarMapOverlayFromResult never leak
   });
   assert.ok(normalizedOverlay !== null);
   assert.equal(normalizedOverlay.provenance.troposphere, "pyaps");
+});
+
+test("resolveExecutedTroposphere and buildInsarMapOverlayFromResult agree when corrected_mode overrides custom_cfg_tropo and when unknown", () => {
+  const status = {
+    run_id: "r1",
+    workspace_dir: "/tmp/ws_tropo_parity",
+    mintpy_dir: "/tmp/ws_tropo_parity/mintpy",
+    state: "completed",
+    current_step: null,
+    stages: [],
+    cfg_path: "",
+    updated_at: "2026-01-01T00:00:00Z",
+    logs_tail: [],
+    custom_cfg_tropo: "no",
+    mode_quality: {
+      mode: "no",
+      corrected_mode: "height_correlation",
+      status: "RISK",
+      reasons: [],
+      verdict_id: "v1",
+      computed_at: "2026-01-01T00:00:00Z",
+    },
+  } as unknown as Parameters<typeof resolveExecutedTroposphere>[1];
+
+  const step05Resolved = resolveExecutedTroposphere(undefined, status);
+  const overlay = buildInsarMapOverlayFromResult({
+    overview: {
+      map_overlay_png_data_url: "data:image/png;base64,AAAA",
+      map_overlay_bounds_latlon: [31.5, 117.0, 32.0, 117.5],
+      provenance: {},
+    },
+    workspaceDir: "/tmp/ws_tropo_parity",
+    pipelineStatus: status,
+  });
+  assert.equal(step05Resolved, "height_correlation");
+  assert.ok(overlay !== null);
+  assert.equal(overlay.provenance.troposphere, "height_correlation");
+
+  // Explicit unknown case: both Step 05 and overlay must resolve to null.
+  const emptyStatus = {
+    run_id: "r2",
+    workspace_dir: "/tmp/ws_tropo_none",
+    mintpy_dir: "/tmp/ws_tropo_none/mintpy",
+    state: "completed",
+    current_step: null,
+    stages: [],
+    cfg_path: "",
+    updated_at: "2026-01-01T00:00:00Z",
+    logs_tail: [],
+  } as unknown as Parameters<typeof resolveExecutedTroposphere>[1];
+
+  const unknownStep05 = resolveExecutedTroposphere(undefined, emptyStatus);
+  const unknownOverlay = buildInsarMapOverlayFromResult({
+    overview: {
+      map_overlay_png_data_url: "data:image/png;base64,AAAA",
+      map_overlay_bounds_latlon: [31.5, 117.0, 32.0, 117.5],
+      provenance: {},
+    },
+    workspaceDir: "/tmp/ws_tropo_none",
+    pipelineStatus: emptyStatus,
+  });
+  assert.equal(unknownStep05, null);
+  assert.ok(unknownOverlay !== null);
+  assert.equal(unknownOverlay.provenance.troposphere, null);
 });

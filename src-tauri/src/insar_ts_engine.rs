@@ -2591,43 +2591,93 @@ const CONFINED_MINTPY_FILES: &[&str] = &[
     "inputs/geometryRadar.h5",
 ];
 
-/// Verifies no candidate MintPy subdirectory or HDF5/marker file is a symlink
-/// escaping confinement BEFORE spawning any subprocess or writing any temp file.
+/// Verifies no candidate MintPy subdirectory or HDF5/marker file is a symlink,
+/// wrong file type, unreadable, or escaping confinement BEFORE spawning any
+/// subprocess or writing any temp file. Distinguishes genuinely absent entries
+/// (`io::ErrorKind::NotFound`) from invalid artifacts (fail-closed `Err`).
 pub(crate) fn verify_no_mintpy_symlinks(mintpy_dir: &Path) -> Result<(), TsEngineError> {
-    let root_canon = fs::canonicalize(mintpy_dir).map_err(|_| {
-        TsEngineError::new(
-            INV_BOUNDS_007,
-            "failed to canonicalize MintPy workspace directory",
-        )
-    })?;
+    let root_canon = crate::acp_host::strip_windows_verbatim_prefix(
+        &fs::canonicalize(mintpy_dir).map_err(|_| {
+            TsEngineError::new(
+                INV_BOUNDS_007,
+                "failed to canonicalize MintPy workspace directory",
+            )
+        })?,
+    );
     for sub in CONFINED_MINTPY_SUBDIRS {
         let p = mintpy_dir.join(sub);
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_symlink() {
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
                 return Err(TsEngineError::new(
                     INV_BOUNDS_007,
-                    format!("symlinks are forbidden for MintPy subdirectory '{sub}'"),
+                    format!("failed to inspect MintPy subdirectory '{sub}': {e}"),
                 ));
             }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("symlinks are forbidden for MintPy subdirectory '{sub}'"),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("MintPy subdirectory '{sub}' must be a regular directory"),
+            ));
+        }
+        let canon =
+            crate::acp_host::strip_windows_verbatim_prefix(&fs::canonicalize(&p).map_err(|e| {
+                TsEngineError::new(
+                    INV_BOUNDS_007,
+                    format!("failed to canonicalize MintPy subdirectory '{sub}': {e}"),
+                )
+            })?);
+        if !canon.starts_with(&root_canon) {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("MintPy subdirectory '{sub}' escapes confined directory"),
+            ));
         }
     }
     for rel in CONFINED_MINTPY_FILES {
         let p = mintpy_dir.join(rel);
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_symlink() {
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
                 return Err(TsEngineError::new(
                     INV_BOUNDS_007,
-                    format!("symlinks are forbidden for MintPy artifact '{rel}'"),
+                    format!("failed to inspect MintPy artifact '{rel}': {e}"),
                 ));
             }
-            if let Ok(canon) = fs::canonicalize(&p) {
-                if !canon.starts_with(&root_canon) {
-                    return Err(TsEngineError::new(
-                        INV_BOUNDS_007,
-                        format!("MintPy artifact '{rel}' escapes confined directory"),
-                    ));
-                }
-            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("symlinks are forbidden for MintPy artifact '{rel}'"),
+            ));
+        }
+        if !meta.is_file() {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("MintPy artifact '{rel}' must be a regular file"),
+            ));
+        }
+        let canon =
+            crate::acp_host::strip_windows_verbatim_prefix(&fs::canonicalize(&p).map_err(|e| {
+                TsEngineError::new(
+                    INV_BOUNDS_007,
+                    format!("failed to canonicalize MintPy artifact '{rel}': {e}"),
+                )
+            })?);
+        if !canon.starts_with(&root_canon) {
+            return Err(TsEngineError::new(
+                INV_BOUNDS_007,
+                format!("MintPy artifact '{rel}' escapes confined directory"),
+            ));
         }
     }
     Ok(())
@@ -4729,5 +4779,48 @@ mod tests {
         assert!(!scrubbed.contains("/home/"));
         assert!(!scrubbed.contains("C:\\Users\\"));
         assert_eq!(scrubbed.matches("<path>").count(), 3);
+    }
+
+    #[test]
+    fn verify_no_mintpy_symlinks_allows_absent_optional_and_rejects_invalid_entries() {
+        let base =
+            std::env::temp_dir().join(format!("eostage_ts_opt_artifact_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws_clean = base.join("ws_clean");
+        fs::create_dir_all(&ws_clean).unwrap();
+        fs::write(ws_clean.join("velocity.h5"), b"stub").unwrap();
+        // Absent optional artifacts (maskTempCoh.h5, temporalCoherence.h5, derived/...) are allowed.
+        verify_no_mintpy_symlinks(&ws_clean).unwrap();
+
+        // Directory placed at optional artifact filename must fail closed.
+        let ws_dir_art = base.join("ws_dir_art");
+        fs::create_dir_all(ws_dir_art.join("maskTempCoh.h5")).unwrap();
+        let err_dir_art = verify_no_mintpy_symlinks(&ws_dir_art).unwrap_err();
+        assert_eq!(err_dir_art.code, INV_BOUNDS_007);
+        assert!(err_dir_art.message.contains("regular file"));
+
+        // Regular file placed at confined subdirectory name must fail closed.
+        let ws_file_sub = base.join("ws_file_sub");
+        fs::create_dir_all(&ws_file_sub).unwrap();
+        fs::write(ws_file_sub.join("derived"), b"not_a_dir").unwrap();
+        let err_file_sub = verify_no_mintpy_symlinks(&ws_file_sub).unwrap_err();
+        assert_eq!(err_file_sub.code, INV_BOUNDS_007);
+        assert!(err_file_sub.message.contains("regular directory"));
+
+        #[cfg(unix)]
+        {
+            let ext = base.join("ext");
+            fs::create_dir_all(&ext).unwrap();
+            let ext_mask = ext.join("maskTempCoh.h5");
+            fs::write(&ext_mask, b"ext").unwrap();
+            let ws_sym = base.join("ws_sym");
+            fs::create_dir_all(&ws_sym).unwrap();
+            std::os::unix::fs::symlink(&ext_mask, ws_sym.join("maskTempCoh.h5")).unwrap();
+            let err_sym = verify_no_mintpy_symlinks(&ws_sym).unwrap_err();
+            assert_eq!(err_sym.code, INV_BOUNDS_007);
+            assert!(err_sym.message.contains("symlink"));
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

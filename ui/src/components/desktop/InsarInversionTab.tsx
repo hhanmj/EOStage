@@ -100,7 +100,7 @@ import { emitTopToast } from "@/components/ui/TopCenterToast";
 import {
   buildInsarMapOverlayFromResult,
   createInsarMapGenerationTracker,
-  normalizeExecutedTroposphere,
+  resolveExecutedTroposphere,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
 import type { Hyp3DinsarPairResult } from "@/shell/api/insarDinsar";
@@ -977,22 +977,18 @@ export function InsarInversionTab({
       ? overviewMeta.data
       : null;
 
-  const normalizePersistedTropo = normalizeExecutedTroposphere;
-
   const executedTropo = useMemo<Hyp3MintpyTropoMethod | null>(
     () =>
-      normalizePersistedTropo(overviewData?.provenance?.troposphere) ??
-      normalizePersistedTropo(correctionsReport?.troposphere) ??
-      normalizePersistedTropo(pipelineStatus?.custom_cfg_tropo) ??
-      normalizePersistedTropo(pipelineStatus?.mode_quality?.corrected_mode) ??
-      normalizePersistedTropo(pipelineStatus?.mode_quality?.mode),
+      resolveExecutedTroposphere(
+        overviewData?.provenance?.troposphere,
+        pipelineStatus,
+        undefined,
+        correctionsReport?.troposphere,
+      ),
     [
       correctionsReport?.troposphere,
-      normalizePersistedTropo,
       overviewData?.provenance?.troposphere,
-      pipelineStatus?.custom_cfg_tropo,
-      pipelineStatus?.mode_quality?.corrected_mode,
-      pipelineStatus?.mode_quality?.mode,
+      pipelineStatus,
     ],
   );
   const step05TropoUnknown = Boolean(pipelineStatus && !executedTropo);
@@ -2872,11 +2868,10 @@ export function InsarInversionTab({
           preferredTitle?.trim() && (!rawStackName || rawStackName.toLowerCase() === "interferograms")
             ? preferredTitle.trim()
             : rawStackName || preferredTitle?.trim() || null;
-        const freshExecutedTropo =
-          normalizePersistedTropo(freshOverview.provenance?.troposphere) ??
-          normalizePersistedTropo(freshStatus?.custom_cfg_tropo) ??
-          normalizePersistedTropo(freshStatus?.mode_quality?.corrected_mode) ??
-          normalizePersistedTropo(freshStatus?.mode_quality?.mode);
+        const freshExecutedTropo = resolveExecutedTroposphere(
+          freshOverview.provenance?.troposphere,
+          freshStatus,
+        );
         const overlay = buildInsarMapOverlayFromResult({
           overview: freshOverview,
           workspaceDir: trimmed,

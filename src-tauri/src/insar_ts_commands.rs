@@ -30,7 +30,7 @@ type Res<T> = Result<T, ShellError>;
 
 const IFG_MANIFEST_FILE: &str = "ifg_product_manifest.v1.json";
 const MAX_AUTH_JSON_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_RUN_STATUS_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_RUN_STATUS_BYTES: u64 = 2 * 1024 * 1024;
 const RUN_STATUS_REL_PATHS: [&str; 2] = [
     "mintpy/.eostage/run_status.json",
     ".eostage/run_status.json",
@@ -167,24 +167,81 @@ pub(crate) fn reject_symlink_ancestors(path: &Path) -> Result<(), TsEngineError>
     Ok(())
 }
 
-fn read_non_symlink_json_file_bounded<T: serde::de::DeserializeOwned>(
+/// Reads a regular, non-symlink JSON file with a strict byte cap.
+/// Returns `Ok(None)` ONLY when the file is genuinely absent (`ErrorKind::NotFound`).
+/// Returns `Err(...)` for symlinked ancestors/target, non-regular entries,
+/// oversized payloads, I/O errors, or invalid JSON.
+pub(crate) fn read_non_symlink_json_file_bounded_checked<T: serde::de::DeserializeOwned>(
     path: &Path,
     max_bytes: u64,
-) -> Option<T> {
+) -> Result<Option<T>, TsEngineError> {
     use std::io::Read;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
-        return None;
+    reject_symlink_ancestors(path)?;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(TsEngineError::new(
+                "INV-BOUNDS-007",
+                format!("failed to inspect metadata file: {e}"),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "symlinks are forbidden for metadata file",
+        ));
     }
-    let file = std::fs::File::open(path).ok()?;
+    if !meta.is_file() {
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "metadata file must be a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            format!("metadata file exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| {
+        TsEngineError::new(
+            "INV-BOUNDS-007",
+            format!("failed to open metadata file: {e}"),
+        )
+    })?;
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .ok()?;
+        .map_err(|e| {
+            TsEngineError::new(
+                "INV-BOUNDS-007",
+                format!("failed to read metadata file: {e}"),
+            )
+        })?;
     if (buf.len() as u64) > max_bytes {
-        return None;
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            format!("metadata file exceeds maximum size ({max_bytes} bytes)"),
+        ));
     }
-    serde_json::from_slice(&buf).ok()
+    let parsed = serde_json::from_slice(&buf).map_err(|e| {
+        TsEngineError::new(
+            "INSAR_SERDE_ERROR",
+            format!("failed to parse metadata JSON: {e}"),
+        )
+    })?;
+    Ok(Some(parsed))
+}
+
+pub(crate) fn read_non_symlink_json_file_bounded<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+) -> Option<T> {
+    read_non_symlink_json_file_bounded_checked(path, max_bytes)
+        .ok()
+        .flatten()
 }
 
 fn read_non_symlink_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -435,22 +492,67 @@ pub(crate) fn has_confined_mintpy_output(candidate_dir: &Path, ws_root_canon: &P
     })
 }
 
-/// Shared confined MintPy directory resolver used by both `insar_ts_commands` and
-/// `insar_mintpy`: checks `<ws>/mintpy` first, then flat `<ws>` ONLY when it
-/// contains confined non-symlink MintPy HDF5 outputs, and never climbs above `<ws>`.
+/// Single authoritative confined MintPy target resolver shared by `status`,
+/// `overview`, `query_pixel`, and co-sourced TS recovery.
+///
+/// Priority order (never climbs above `ws_root_canon`):
+/// 1. `<ws>/mintpy` if it exists:
+///    - symlink / non-directory / metadata error -> `Err(...)` (fail closed, never falls back)
+///    - directory with confined MintPy outputs -> `Ok(Some(canon_nested))`
+///    - directory without outputs -> `Ok(None)` (never crosses into flat `<ws>`)
+/// 2. Flat `<ws>` ONLY when `<ws>/mintpy` is genuinely absent (`NotFound`) and
+///    `<ws>` itself contains confined non-symlink MintPy outputs -> `Ok(Some(ws_canon))`.
+pub(crate) fn resolve_authoritative_mintpy_target(
+    ws_root_canon: &Path,
+) -> Result<Option<PathBuf>, TsEngineError> {
+    let ws_canon = crate::acp_host::strip_windows_verbatim_prefix(ws_root_canon);
+    let nested_mintpy = ws_canon.join("mintpy");
+    match std::fs::symlink_metadata(&nested_mintpy) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "symlinks are forbidden for MintPy output directory",
+        )),
+        Ok(meta) if !meta.is_dir() => Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "MintPy output path must be a regular directory",
+        )),
+        Ok(_) => {
+            if !has_confined_mintpy_output(&nested_mintpy, &ws_canon) {
+                return Ok(None);
+            }
+            let canon = crate::acp_host::strip_windows_verbatim_prefix(
+                &std::fs::canonicalize(&nested_mintpy).map_err(|e| {
+                    TsEngineError::new(
+                        "INV-BOUNDS-007",
+                        format!("failed to canonicalize MintPy output directory: {e}"),
+                    )
+                })?,
+            );
+            if !canon.starts_with(&ws_canon) {
+                return Err(TsEngineError::new(
+                    "INV-BOUNDS-007",
+                    "MintPy output directory escapes authorized workspace root",
+                ));
+            }
+            Ok(Some(canon))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(has_confined_mintpy_output(&ws_canon, &ws_canon).then_some(ws_canon))
+        }
+        Err(e) => Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            format!("failed to inspect MintPy output directory: {e}"),
+        )),
+    }
+}
+
+/// Shared confined MintPy directory resolver delegating to
+/// [`resolve_authoritative_mintpy_target`]. Returns `None` on symlinked/invalid
+/// nested `<ws>/mintpy` so callers never fall back to flat `<ws>`.
 pub(crate) fn resolve_confined_mintpy_dir(ws_root_canon: &Path) -> Option<PathBuf> {
-    let nested_mintpy = ws_root_canon.join("mintpy");
-    if has_confined_mintpy_output(&nested_mintpy, ws_root_canon) {
-        return Some(crate::acp_host::strip_windows_verbatim_prefix(
-            &std::fs::canonicalize(nested_mintpy).ok()?,
-        ));
-    }
-    if has_confined_mintpy_output(ws_root_canon, ws_root_canon) {
-        return Some(crate::acp_host::strip_windows_verbatim_prefix(
-            ws_root_canon,
-        ));
-    }
-    None
+    resolve_authoritative_mintpy_target(ws_root_canon)
+        .ok()
+        .flatten()
 }
 
 /// Validates that `mintpy_dir` is a non-symlink canonical directory strictly

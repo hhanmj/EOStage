@@ -56,8 +56,8 @@ import { InsarModeQualityCard } from "./InsarModeQualityCard";
 import { InsarMapPreview } from "./InsarMapPreview";
 import {
   buildInsarMapOverlayFromResult,
-  normalizeExecutedTroposphere,
   parseBoundsLatLonToBbox,
+  resolveExecutedTroposphere,
 } from "@/lib/insarMapOverlay";
 import {
   canExportInsarQgisBundle,
@@ -807,8 +807,11 @@ export function InsarMintpyResultPanel({
         deramp: overview.provenance?.deramp ?? deramp,
         troposphere: troposphereUnknown
           ? null
-          : (normalizeExecutedTroposphere(overview.provenance?.troposphere) ??
-            normalizeExecutedTroposphere(troposphere)),
+          : resolveExecutedTroposphere(
+              overview.provenance?.troposphere,
+              undefined,
+              troposphere,
+            ),
         topographicResidual:
           overview.provenance?.topographic_residual ?? String(topographicResidual),
         activeVelocityFile: overview.provenance?.active_velocity_file ?? null,

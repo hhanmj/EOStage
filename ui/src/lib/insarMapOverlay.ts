@@ -256,12 +256,14 @@ export function resolveExecutedTroposphere(
   provenanceTropo: string | null | undefined,
   pipelineStatus: InsarPipelineRunStatus | null | undefined,
   fallbackTropo?: string | null | undefined,
+  correctionsTropo?: string | null | undefined,
 ): NormalizedTropoMethod | null {
   return (
     normalizeExecutedTroposphere(provenanceTropo) ??
-    normalizeExecutedTroposphere(pipelineStatus?.custom_cfg_tropo) ??
+    normalizeExecutedTroposphere(correctionsTropo) ??
     normalizeExecutedTroposphere(pipelineStatus?.mode_quality?.corrected_mode) ??
     normalizeExecutedTroposphere(pipelineStatus?.mode_quality?.mode) ??
+    normalizeExecutedTroposphere(pipelineStatus?.custom_cfg_tropo) ??
     normalizeExecutedTroposphere(fallbackTropo)
   );
 }
