@@ -5662,4 +5662,92 @@ pub mod test_support {
         write_vlen(&cum, "units", "mm");
         write_vlen(&cum, "grid_mapping", "crs");
     }
+
+    /// Writes a 2x2 cube whose original reference pixel (0, 0) has low temporal
+    /// coherence (0.30), pixel (0, 1) has high temporal coherence (0.95), and
+    /// pixel (1, 0) has low temporal coherence (0.40) for compare-reference
+    /// invariant audit testing.
+    pub fn write_compare_ref_audit_cube(path: &Path) {
+        let file = File::create(path).expect("create compare_ref cube");
+        write_vlen(&file, "Conventions", "CF-1.8");
+        write_vlen(&file, "schema_version", "insarcube-cf18-1.0");
+        write_vlen(&file, "los_sign", "positive_toward_satellite");
+        file.new_attr::<f64>()
+            .create("wavelength_m")
+            .expect("create wavelength")
+            .write_scalar(&0.055_465_76_f64)
+            .expect("write wavelength");
+        write_vlen(&file, "orbit_direction", "ascending");
+        write_vlen(&file, "look_direction", "right");
+        write_vlen(&file, "reference_date", "2024-01-01");
+        write_vlen(&file, "reference_method", "single_pixel");
+        file.new_attr::<i64>()
+            .create("reference_row")
+            .expect("create ref row")
+            .write_scalar(&0_i64)
+            .expect("write ref row");
+        file.new_attr::<i64>()
+            .create("reference_col")
+            .expect("create ref col")
+            .write_scalar(&0_i64)
+            .expect("write ref col");
+        let t = file
+            .new_dataset_builder()
+            .with_data(&Array1::from_vec(vec![
+                19723.0_f64,
+                19735.0_f64,
+                19747.0_f64,
+                19759.0_f64,
+            ]))
+            .create("time")
+            .expect("create time");
+        write_vlen(&t, "units", CF_GRID_TIME_UNITS);
+        write_vlen(&t, "calendar", "standard");
+        let lat = file
+            .new_dataset_builder()
+            .with_data(&Array1::from_vec(vec![31.0_f64, 30.999_f64]))
+            .create("lat")
+            .expect("create lat");
+        write_vlen(&lat, "units", "degrees_north");
+        let lon = file
+            .new_dataset_builder()
+            .with_data(&Array1::from_vec(vec![109.0_f64, 109.001_f64]))
+            .create("lon")
+            .expect("create lon");
+        write_vlen(&lon, "units", "degrees_east");
+        let crs = file
+            .new_dataset::<i32>()
+            .shape(())
+            .create("crs")
+            .expect("create crs");
+        crs.write_scalar(&0_i32).expect("write crs");
+        crs.new_attr::<i32>()
+            .create("epsg_code")
+            .expect("create epsg")
+            .write_scalar(&4326_i32)
+            .expect("write epsg");
+        write_vlen(&crs, "grid_mapping_name", "latitude_longitude");
+        let wkt = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+        write_vlen(&crs, "crs_wkt", wkt);
+        write_vlen(&crs, "spatial_ref", wkt);
+        write_vlen(&crs, "GeoTransform", "108.9995 0.001 0 31.0005 0 -0.001");
+        let cum_data = vec![5_i16, 0, 0, 10, 5, 1, 2, 12, 5, 2, 4, 14, 5, 3, 6, 16];
+        let cum = file
+            .new_dataset_builder()
+            .with_data(&Array3::from_shape_vec((4, 2, 2), cum_data).expect("cum shape"))
+            .create("cum_disp")
+            .expect("create cum_disp");
+        write_vlen(&cum, "units", "mm");
+        write_vlen(&cum, "grid_mapping", "crs");
+        let tc = file
+            .new_dataset_builder()
+            .with_data(
+                &ndarray::Array2::from_shape_vec((2, 2), vec![0.30_f32, 0.95, 0.40, 0.92])
+                    .expect("tc shape"),
+            )
+            .create("temp_coh")
+            .expect("create temp_coh");
+        write_vlen(&tc, "units", "1");
+        write_vlen(&tc, "grid_mapping", "crs");
+    }
 }

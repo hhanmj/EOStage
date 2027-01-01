@@ -551,32 +551,87 @@ fn resolve_target_row_col(
     }
 }
 
-fn bresenham_line(r0: i64, c0: i64, r1: i64, c1: i64) -> Vec<(i64, i64)> {
-    let mut out = Vec::new();
+const MAX_BRESENHAM_STEPS: usize = 4_096;
+
+fn bresenham_line_bounded(r0: i64, c0: i64, r1: i64, c1: i64) -> Option<Vec<(i64, i64)>> {
+    let dr_abs = (r1 - r0).abs();
+    let dc_abs = (c1 - c0).abs();
+    let exact_span = dr_abs.max(dc_abs).checked_add(1)?;
+    if (exact_span as usize) > MAX_BRESENHAM_STEPS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(exact_span as usize);
     let mut r = r0;
     let mut c = c0;
-    let dr = (r1 - r0).abs();
-    let dc = -(c1 - c0).abs();
+    let dc = -dc_abs;
     let sr = if r0 < r1 { 1 } else { -1 };
     let sc = if c0 < c1 { 1 } else { -1 };
-    let mut err = dr + dc;
-    let max_steps = (dr.max(-dc) * 2 + 4).min(4096) as usize;
+    let mut err = dr_abs + dc;
+    let max_steps = exact_span.saturating_mul(2).saturating_add(4) as usize;
     for _ in 0..max_steps {
         out.push((r, c));
         if r == r1 && c == c1 {
-            break;
+            return Some(out);
         }
         let e2 = 2 * err;
         if e2 >= dc {
             err += dc;
             r += sr;
         }
-        if e2 <= dr {
-            err += dr;
+        if e2 <= dr_abs {
+            err += dr_abs;
             c += sc;
         }
     }
-    out
+    None
+}
+
+fn recompute_ols_linear_velocity_m_yr(
+    time_days: &[f64],
+    values_m: &[f64],
+) -> (Option<f64>, Option<f64>) {
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(time_days.len().min(values_m.len()));
+    for (&td, &vm) in time_days.iter().zip(values_m.iter()) {
+        let ty = td / 365.25;
+        if ty.is_finite() && vm.is_finite() {
+            pts.push((ty, vm));
+        }
+    }
+    let n = pts.len();
+    if n < 2 {
+        return (None, None);
+    }
+    let t_mean = pts.iter().map(|p| p.0).sum::<f64>() / (n as f64);
+    let y_mean = pts.iter().map(|p| p.1).sum::<f64>() / (n as f64);
+    let mut t_denom = 0.0;
+    let mut num = 0.0;
+    for &(t, y) in &pts {
+        let dt = t - t_mean;
+        t_denom += dt * dt;
+        num += dt * (y - y_mean);
+    }
+    if !t_denom.is_finite() || t_denom <= 0.0 {
+        return (None, None);
+    }
+    let slope = num / t_denom;
+    let vel = slope
+        .is_finite()
+        .then_some(if slope == 0.0 { 0.0 } else { slope });
+    let vstd = if n >= 3 {
+        let rss: f64 = pts
+            .iter()
+            .map(|&(t, y)| {
+                let r = y - (y_mean + (t - t_mean) * slope);
+                r * r
+            })
+            .sum();
+        let dof = (n - 2) as f64;
+        let se = (rss / (dof * t_denom)).max(0.0).sqrt();
+        se.is_finite().then_some(if se == 0.0 { 0.0 } else { se })
+    } else {
+        None
+    };
+    (vel, vstd)
 }
 
 fn estimate_pixel_size_m(axes: &CfGridAxisMeta) -> f64 {
@@ -676,6 +731,16 @@ impl TimeSeriesBackend for CfGridBackend {
         let mut eff_ref_x = series.ref_col;
         let mut eff_ref_lat = ref_lat;
         let mut eff_ref_lon = ref_lon;
+        let mut eff_ref_ts_value_m = series.ref_ts_value_m;
+        let mut eff_ref_temporal_coherence = series.ref_temporal_coherence;
+        let mut eff_ref_dem_height_m = series.ref_dem_height_m;
+        let mut eff_ref_ts_nonfinite = series.ref_ts_nonfinite;
+        let mut eff_ref_tcoh_nonfinite = series.ref_tcoh_nonfinite;
+        let mut eff_ref_dem_nonfinite = series.ref_dem_nonfinite;
+        let mut eff_ref_masked = series.ref_masked;
+        let mut eff_ref_missing_or_oob = series.ref_missing_or_oob;
+        let mut eff_velocity_m_yr = series.velocity_m_yr;
+        let mut eff_velocity_std_m_yr = series.velocity_std_m_yr;
 
         if let (Some(clat), Some(clon)) = (req.compare_ref_lat, req.compare_ref_lon) {
             let Some((cx, cy)) = wgs84_to_native(axes, clat, clon)? else {
@@ -702,12 +767,25 @@ impl TimeSeriesBackend for CfGridBackend {
             for (v, r) in corrected_m.iter_mut().zip(ref_series.values_m.iter()) {
                 *v -= *r;
             }
+            let (recomp_vel, recomp_std) =
+                recompute_ols_linear_velocity_m_yr(&axes.time_days, &corrected_m);
+            eff_velocity_m_yr = recomp_vel;
+            eff_velocity_std_m_yr = recomp_std;
             compare_applied = true;
             eff_ref_y = Some(cr as i64);
             eff_ref_x = Some(cc as i64);
             let (rla, rlo) = native_to_wgs84(axes, axes.x_centers[cc], axes.y_centers[cr])?;
             eff_ref_lat = Some(rla);
             eff_ref_lon = Some(rlo);
+            eff_ref_ts_value_m = series.ref_date_found.then_some(0.0);
+            eff_ref_ts_nonfinite = false;
+            eff_ref_temporal_coherence = ref_series.temporal_coherence;
+            eff_ref_tcoh_nonfinite =
+                meta.layers.temp_coh && ref_series.temporal_coherence.is_none();
+            eff_ref_dem_height_m = ref_series.dem_height_m;
+            eff_ref_dem_nonfinite = meta.layers.dem_height && ref_series.dem_height_m.is_none();
+            eff_ref_masked = ref_series.masked;
+            eff_ref_missing_or_oob = false;
         }
 
         let status = if series.valid {
@@ -731,19 +809,19 @@ impl TimeSeriesBackend for CfGridBackend {
             reference_x: eff_ref_x,
             reference_lat: eff_ref_lat,
             reference_lon: eff_ref_lon,
-            ref_ts_value_m: series.ref_ts_value_m,
-            ref_temporal_coherence: series.ref_temporal_coherence,
-            ref_dem_height_m: series.ref_dem_height_m,
+            ref_ts_value_m: eff_ref_ts_value_m,
+            ref_temporal_coherence: eff_ref_temporal_coherence,
+            ref_dem_height_m: eff_ref_dem_height_m,
             ref_date_found: series.ref_date_found,
-            ref_ts_nonfinite: series.ref_ts_nonfinite,
-            ref_tcoh_nonfinite: series.ref_tcoh_nonfinite,
-            ref_dem_nonfinite: series.ref_dem_nonfinite,
-            ref_masked: Some(series.ref_masked),
-            ref_missing_or_oob: Some(series.ref_missing_or_oob),
+            ref_ts_nonfinite: eff_ref_ts_nonfinite,
+            ref_tcoh_nonfinite: eff_ref_tcoh_nonfinite,
+            ref_dem_nonfinite: eff_ref_dem_nonfinite,
+            ref_masked: Some(eff_ref_masked),
+            ref_missing_or_oob: Some(eff_ref_missing_or_oob),
             has_mask: meta.layers.valid_mask,
             compare_reference_applied: compare_applied,
-            velocity_m_yr: series.velocity_m_yr,
-            velocity_std_m_yr: series.velocity_std_m_yr,
+            velocity_m_yr: eff_velocity_m_yr,
+            velocity_std_m_yr: eff_velocity_std_m_yr,
             temporal_coherence: series.temporal_coherence,
             dem_height_m: series.dem_height_m,
             dates: series.dates_yyyymmdd,
@@ -883,17 +961,23 @@ impl TimeSeriesBackend for CfGridBackend {
             sample_coords.first().filter(|s| s.3 >= 0),
             sample_coords.last().filter(|s| s.3 >= 0),
         ) {
-            bresenham_line(first.3, first.4, last.3, last.4)
-                .into_iter()
-                .filter(|&(r, c)| {
-                    r >= 0 && c >= 0 && (r as usize) < axes.n_rows && (c as usize) < axes.n_cols
+            bresenham_line_bounded(first.3, first.4, last.3, last.4)
+                .map(|line| {
+                    line.into_iter()
+                        .filter(|&(r, c)| {
+                            r >= 0
+                                && c >= 0
+                                && (r as usize) < axes.n_rows
+                                && (c as usize) < axes.n_cols
+                        })
+                        .map(|(r, c)| {
+                            let ru = r as usize;
+                            let cu = c as usize;
+                            (ru, cu, intern((ru, cu)))
+                        })
+                        .collect()
                 })
-                .map(|(r, c)| {
-                    let ru = r as usize;
-                    let cu = c as usize;
-                    (ru, cu, intern((ru, cu)))
-                })
-                .collect()
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -2134,5 +2218,129 @@ mod tests {
                 .code,
             "CF_GRID_CRS_CONFLICT"
         );
+    }
+
+    #[test]
+    fn compare_ref_recomputes_velocity_and_std_and_self_ref_is_zero() {
+        let _guard = insar_download::HDF5_TEST_LOCK.lock().unwrap();
+        insar_download::establish_hdf5_plugin_isolation().unwrap();
+
+        let ws = make_temp_ws("compare_ref_self_zero");
+        copy_golden_to_ws(&ws, "golden_wgs84_i16.nc");
+        let engine = TimeSeriesQueryEngine::new(CfGridBackend::new());
+
+        // Target pixel (2, 4) -> lat=30.998, lon=109.004; select itself as compare_ref.
+        let pt = engine
+            .query_point(
+                &ws,
+                &QueryPointRequest {
+                    mintpy_rel_dir: None,
+                    cf_grid_rel_path: Some("golden_wgs84_i16.nc".to_owned()),
+                    lat: Some(30.998),
+                    lon: Some(109.004),
+                    row: None,
+                    col: None,
+                    fit_model: Some(FitModel::Linear),
+                    step_date: None,
+                    compare_ref_lat: Some(30.998),
+                    compare_ref_lon: Some(109.004),
+                },
+            )
+            .unwrap();
+        assert_eq!(pt.status, QueryStatus::Ok);
+        assert!(pt.compare_reference_applied);
+        assert!(pt.corrected_mm.iter().all(|&v| v == 0.0));
+        assert!(pt.velocity_mm_yr.is_some_and(|v| v.abs() < 1e-9));
+        assert!(pt.velocity_std_mm_yr.is_none_or(|v| v.abs() < 1e-9));
+    }
+
+    #[test]
+    fn compare_ref_audits_effective_reference_instead_of_original() {
+        let _guard = insar_download::HDF5_TEST_LOCK.lock().unwrap();
+        insar_download::establish_hdf5_plugin_isolation().unwrap();
+
+        let ws = make_temp_ws("compare_ref_effective_audit");
+        insar_download::cf_grid_reader::test_support::write_compare_ref_audit_cube(
+            &ws.join("cmp_audit.nc"),
+        );
+        let engine = TimeSeriesQueryEngine::new(CfGridBackend::new());
+
+        // Original reference (0, 0) has temp_coh=0.30 (< 0.70) and residual 5mm.
+        // Selecting healthy compare_ref (0, 1) (lat=31.0, lon=109.001, temp_coh=0.95)
+        // MUST clear the stale INV-REF-004 warnings/failures from (0, 0).
+        let healthy = engine
+            .query_point(
+                &ws,
+                &QueryPointRequest {
+                    mintpy_rel_dir: None,
+                    cf_grid_rel_path: Some("cmp_audit.nc".to_owned()),
+                    lat: None,
+                    lon: None,
+                    row: Some(1),
+                    col: Some(1),
+                    fit_model: Some(FitModel::Linear),
+                    step_date: None,
+                    compare_ref_lat: Some(31.0),
+                    compare_ref_lon: Some(109.001),
+                },
+            )
+            .unwrap();
+        assert_eq!(healthy.status, QueryStatus::Ok);
+        assert!(healthy.compare_reference_applied);
+        assert_eq!(
+            (healthy.reference_y, healthy.reference_x),
+            (Some(0), Some(1))
+        );
+        assert!(
+            !healthy
+                .invariant_flags
+                .iter()
+                .any(|f| f.code == INV_REF_004 && f.severity != InvariantSeverity::Info),
+            "unexpected INV-REF-004 flag: {:?}",
+            healthy.invariant_flags
+        );
+
+        // Selecting low-coherence compare_ref (1, 0) (lat=30.999, lon=109.0, temp_coh=0.40)
+        // MUST emit INV-REF-004 Warn referencing the effective pixel's coherence.
+        let low_coh = engine
+            .query_point(
+                &ws,
+                &QueryPointRequest {
+                    mintpy_rel_dir: None,
+                    cf_grid_rel_path: Some("cmp_audit.nc".to_owned()),
+                    lat: None,
+                    lon: None,
+                    row: Some(1),
+                    col: Some(1),
+                    fit_model: Some(FitModel::Linear),
+                    step_date: None,
+                    compare_ref_lat: Some(30.999),
+                    compare_ref_lon: Some(109.0),
+                },
+            )
+            .unwrap();
+        assert_eq!(low_coh.status, QueryStatus::Ok);
+        assert_eq!(
+            (low_coh.reference_y, low_coh.reference_x),
+            (Some(1), Some(0))
+        );
+        assert!(low_coh.invariant_flags.iter().any(|f| {
+            f.code == INV_REF_004
+                && f.severity == InvariantSeverity::Warn
+                && f.message.contains("0.400")
+        }));
+    }
+
+    #[test]
+    fn bresenham_line_bounded_returns_none_instead_of_truncating_long_transects() {
+        assert!(bresenham_line_bounded(0, 0, 0, MAX_BRESENHAM_STEPS as i64 - 1).is_some());
+        assert_eq!(
+            bresenham_line_bounded(0, 0, 0, MAX_BRESENHAM_STEPS as i64 - 1)
+                .unwrap()
+                .len(),
+            MAX_BRESENHAM_STEPS
+        );
+        assert!(bresenham_line_bounded(0, 0, 0, MAX_BRESENHAM_STEPS as i64).is_none());
+        assert!(bresenham_line_bounded(0, 0, 5_000, 3_000).is_none());
     }
 }
