@@ -25,6 +25,7 @@ import {
   normalizeProfileResponse,
   normalizeYyyyMmDd,
   resolveAuthorizedTsTarget,
+  resolveAuthorizedTsTargetWithMovedFallback,
   resolveMintpyRelDir,
   sanitizeProfileCsvFilename,
   setInsarTsTestAdapterForTests,
@@ -140,6 +141,64 @@ test("resolveMintpyRelDir and resolveAuthorizedTsTarget fail closed without subs
       [],
     ),
     null,
+  );
+});
+
+test("resolveAuthorizedTsTargetWithMovedFallback recovers stale absolute mintpy_dir only when opted in", () => {
+  // Without opt-in, stays strictly fail-closed.
+  assert.equal(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/new/copied_ws",
+      "/old/machine_ws/mintpy",
+      [],
+    ),
+    null,
+  );
+  // With opt-in (Step 05 verified overview loaded), recovers strictly inside workspace.
+  assert.deepEqual(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/new/copied_ws",
+      "/old/machine_ws/mintpy",
+      [],
+      { allowMovedAbsoluteFallback: true },
+    ),
+    {
+      workspace_dir: "/new/copied_ws",
+      mintpy_rel_dir: "mintpy",
+    },
+  );
+  // Relative parent traversal is NEVER recovered even when opted in.
+  assert.equal(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/new/copied_ws",
+      "../escape/mintpy",
+      [],
+      { allowMovedAbsoluteFallback: true },
+    ),
+    null,
+  );
+  // Absolute path containing '..' segment is NEVER recovered.
+  assert.equal(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/new/copied_ws",
+      "/old/../escape/mintpy",
+      [],
+      { allowMovedAbsoluteFallback: true },
+    ),
+    null,
+  );
+  // Nested inside a registered V2 root anchors back to that root.
+  assert.deepEqual(
+    resolveAuthorizedTsTargetWithMovedFallback(
+      "/v2/proj/04_Inversion_Runs/run1",
+      "/old/machine_ws/mintpy",
+      ["/v2/proj"],
+      { allowMovedAbsoluteFallback: true },
+    ),
+    {
+      workspace_dir: "/v2/proj",
+      mintpy_rel_dir: "04_Inversion_Runs/run1/mintpy",
+    },
   );
 });
 
@@ -607,6 +666,15 @@ test("Slice 3b i18n keys exist across zh-CN, en, and ja with zero banned words",
     "invEpoch005Title",
     "invOrbit006Title",
     "invBounds007Title",
+    "invValAssumedPositiveToward",
+    "invValPositiveToward",
+    "invMsgAliasNoPairs",
+    "invMsgSignDefault",
+    "invMsgCrsNoCompanions",
+    "weatherEra5AttributionArco",
+    "weatherEra5AttributionEcmwf",
+    "dinsarCoherenceThresholdLabel",
+    "dinsarCoherenceThresholdTooltip",
   ] as const;
 
   for (const locale of ["zh-CN", "en", "ja"] as const) {

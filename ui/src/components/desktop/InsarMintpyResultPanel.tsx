@@ -1166,9 +1166,6 @@ export function InsarMintpyResultPanel({
 
           {/* Synced velocity colorbar + Spatial Stats */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs text-sp-text-muted">
-              <span>{t("panels.hyp3.kpiLosVelocity")}</span>
-            </div>
             <InsarVelocityColorbar
               vabs={p98Abs}
               colormap={activeColormap}

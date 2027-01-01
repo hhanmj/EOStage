@@ -5,7 +5,7 @@
 //! live exclusively in `insar_ts_engine.rs` so desktop UI and MCP agent tools
 //! never diverge.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use insar_agent::session::StoreAccess;
 use serde::Deserialize;
@@ -29,6 +29,24 @@ use crate::ShellError;
 type Res<T> = Result<T, ShellError>;
 
 const IFG_MANIFEST_FILE: &str = "ifg_product_manifest.v1.json";
+const RUN_STATUS_REL_PATHS: [&str; 2] = [
+    "mintpy/.eostage/run_status.json",
+    ".eostage/run_status.json",
+];
+const MINTPY_OUTPUT_MARKERS: [&str; 6] = [
+    "velocity.h5",
+    "geo_velocity.h5",
+    "timeseries.h5",
+    "timeseries_base.h5",
+    "derived/velocity_corrected.h5",
+    "geo/geo_velocity.h5",
+];
+
+#[derive(Debug, Default, Deserialize)]
+struct RunStatusMintpyDirView {
+    #[serde(default)]
+    mintpy_dir: Option<String>,
+}
 
 #[derive(Debug, Default, Deserialize)]
 struct IfgManifestAuthView {
@@ -365,6 +383,137 @@ fn authorize_workspace_root(
     authorize_workspace_root_from_sources(raw_workspace_dir, &v2_roots, &materialized)
 }
 
+fn has_confined_mintpy_output(candidate_dir: &Path, ws_root_canon: &Path) -> bool {
+    let Ok(dir_meta) = std::fs::symlink_metadata(candidate_dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return false;
+    }
+    if reject_symlink_ancestors(candidate_dir).is_err() {
+        return false;
+    }
+    let Ok(cand_canon) = std::fs::canonicalize(candidate_dir) else {
+        return false;
+    };
+    let cand_canon = crate::acp_host::strip_windows_verbatim_prefix(&cand_canon);
+    if !cand_canon.is_dir() || !cand_canon.starts_with(ws_root_canon) {
+        return false;
+    }
+    MINTPY_OUTPUT_MARKERS.iter().any(|marker| {
+        let marker_path = cand_canon.join(marker);
+        let Ok(meta) = std::fs::symlink_metadata(&marker_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        if reject_symlink_ancestors(&marker_path).is_err() {
+            return false;
+        }
+        std::fs::canonicalize(&marker_path)
+            .ok()
+            .map(|c| crate::acp_host::strip_windows_verbatim_prefix(&c))
+            .is_some_and(|c| c.starts_with(&cand_canon) && c.starts_with(ws_root_canon))
+    })
+}
+
+fn read_persisted_run_status_mintpy_dirs(ws_root_canon: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for rel in RUN_STATUS_REL_PATHS {
+        let status_path = ws_root_canon.join(rel);
+        if reject_symlink_ancestors(&status_path).is_err() {
+            continue;
+        }
+        let Some(parsed) = read_non_symlink_json_file::<RunStatusMintpyDirView>(&status_path)
+        else {
+            continue;
+        };
+        if let Some(dir) = parsed.mintpy_dir {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() && !trimmed.contains('\0') {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Safely recovers a copied/moved MintPy workspace when `.eostage/run_status.json`
+/// still records an old absolute `mintpy_dir` (or when a flat workspace omits the
+/// `mintpy/` subdirectory). Never recovers from `..` traversal, symlinks, XOR
+/// `cf_grid_rel_path` requests, or arbitrary external paths not recorded in the
+/// workspace's own non-symlink `run_status.json`.
+fn resolve_moved_workspace_mintpy_rel_dir(
+    ws_root: &Path,
+    requested: Option<&str>,
+    cf_grid_rel_path: Option<&str>,
+) -> Option<String> {
+    if cf_grid_rel_path.is_some() {
+        return None;
+    }
+    let raw = requested.map(str::trim).filter(|s| !s.is_empty())?;
+    if raw.contains('\0') {
+        return None;
+    }
+    let raw_path = Path::new(raw);
+    if raw_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let ws_root_canon = canonicalize_authorized_entry(ws_root)?;
+
+    let should_recover = if raw_path.is_absolute() {
+        let normalized_raw = raw.replace('\\', "/").trim_end_matches('/').to_owned();
+        let is_stale_from_status = read_persisted_run_status_mintpy_dirs(&ws_root_canon)
+            .into_iter()
+            .any(|recorded| recorded.replace('\\', "/").trim_end_matches('/') == normalized_raw);
+        if !is_stale_from_status {
+            return None;
+        }
+        match std::fs::symlink_metadata(raw_path) {
+            Err(_) => true,
+            Ok(meta) if meta.file_type().is_symlink() => true,
+            Ok(_) => std::fs::canonicalize(raw_path)
+                .ok()
+                .map(|c| crate::acp_host::strip_windows_verbatim_prefix(&c))
+                .is_none_or(|c| !c.starts_with(&ws_root_canon)),
+        }
+    } else {
+        let joined = ws_root_canon.join(raw_path);
+        match std::fs::symlink_metadata(&joined) {
+            Ok(_) => return None,
+            Err(_) => raw == "mintpy",
+        }
+    };
+
+    if !should_recover {
+        return None;
+    }
+    let nested_mintpy = ws_root_canon.join("mintpy");
+    if has_confined_mintpy_output(&nested_mintpy, &ws_root_canon) {
+        return Some("mintpy".to_owned());
+    }
+    if has_confined_mintpy_output(&ws_root_canon, &ws_root_canon) {
+        return Some(".".to_owned());
+    }
+    None
+}
+
+fn maybe_recover_moved_mintpy_rel_dir(
+    ws_root: &Path,
+    mintpy_rel_dir: &mut Option<String>,
+    cf_grid_rel_path: Option<&str>,
+) {
+    if let Some(recovered) =
+        resolve_moved_workspace_mintpy_rel_dir(ws_root, mintpy_rel_dir.as_deref(), cf_grid_rel_path)
+    {
+        *mintpy_rel_dir = Some(recovered);
+    }
+}
+
 async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
     tauri::async_runtime::spawn_blocking(f)
         .await
@@ -381,10 +530,16 @@ pub async fn insar_ts_query_point(
     run_blocking(move || {
         let ws_root =
             authorize_workspace_root(&app, &request.workspace_dir).map_err(map_ts_error)?;
+        let mut query = request.query;
+        maybe_recover_moved_mintpy_rel_dir(
+            &ws_root,
+            &mut query.mintpy_rel_dir,
+            query.cf_grid_rel_path.as_deref(),
+        );
         let data_dir =
             crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
         default_engine_with_trusted_env(data_dir, request.conda_env_path)
-            .query_point(&ws_root, &request.query)
+            .query_point(&ws_root, &query)
             .map_err(map_ts_error)
     })
     .await
@@ -400,10 +555,16 @@ pub async fn insar_ts_query_profile(
     run_blocking(move || {
         let ws_root =
             authorize_workspace_root(&app, &request.workspace_dir).map_err(map_ts_error)?;
+        let mut query = request.query;
+        maybe_recover_moved_mintpy_rel_dir(
+            &ws_root,
+            &mut query.mintpy_rel_dir,
+            query.cf_grid_rel_path.as_deref(),
+        );
         let data_dir =
             crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
         default_engine_with_trusted_env(data_dir, request.conda_env_path)
-            .query_profile(&ws_root, &request.query)
+            .query_profile(&ws_root, &query)
             .map_err(map_ts_error)
     })
     .await
@@ -419,10 +580,16 @@ pub async fn insar_ts_workspace_summary(
     run_blocking(move || {
         let ws_root =
             authorize_workspace_root(&app, &request.workspace_dir).map_err(map_ts_error)?;
+        let mut query = request.query;
+        maybe_recover_moved_mintpy_rel_dir(
+            &ws_root,
+            &mut query.mintpy_rel_dir,
+            query.cf_grid_rel_path.as_deref(),
+        );
         let data_dir =
             crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
         default_engine_with_trusted_env(data_dir, request.conda_env_path)
-            .workspace_summary(&ws_root, &request.query)
+            .workspace_summary(&ws_root, &query)
             .map_err(map_ts_error)
     })
     .await
@@ -438,10 +605,16 @@ pub async fn insar_ts_audit_invariants(
     run_blocking(move || {
         let ws_root =
             authorize_workspace_root(&app, &request.workspace_dir).map_err(map_ts_error)?;
+        let mut query = request.query;
+        maybe_recover_moved_mintpy_rel_dir(
+            &ws_root,
+            &mut query.mintpy_rel_dir,
+            query.cf_grid_rel_path.as_deref(),
+        );
         let data_dir =
             crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
         default_engine_with_trusted_env(data_dir, request.conda_env_path)
-            .audit_invariants(&ws_root, &request.query)
+            .audit_invariants(&ws_root, &query)
             .map_err(map_ts_error)
     })
     .await
@@ -713,6 +886,133 @@ mod tests {
         assert!(is_macos_root_alias(Path::new("/var")));
         assert!(!is_macos_root_alias(&fake));
         assert!(reject_symlink_ancestors(&fake).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moved_workspace_recovers_stale_run_status_mintpy_dir_and_rejects_escapes() {
+        let root = make_temp_dir("moved_ws_recovery");
+        let copied_ws = root.join("copied_ws");
+        let mintpy_dir = copied_ws.join("mintpy");
+        let meta_dir = mintpy_dir.join(".eostage");
+        let old_abs_mintpy = root.join("old_machine_ws").join("mintpy");
+        let arbitrary_outside = root.join("arbitrary_outside");
+        fs::create_dir_all(&meta_dir).expect("create meta dir");
+        fs::create_dir_all(&arbitrary_outside).expect("create outside dir");
+        fs::write(mintpy_dir.join("velocity.h5"), b"stub").expect("write velocity");
+        fs::write(
+            meta_dir.join("run_status.json"),
+            serde_json::to_string(&serde_json::json!({
+                "mintpy_dir": old_abs_mintpy
+            }))
+            .expect("serialize run_status"),
+        )
+        .expect("write run_status");
+
+        // Stale absolute mintpy_dir matching run_status.json recovers strictly to "mintpy".
+        assert_eq!(
+            resolve_moved_workspace_mintpy_rel_dir(
+                &copied_ws,
+                Some(old_abs_mintpy.to_str().expect("utf8")),
+                None,
+            ),
+            Some("mintpy".to_owned())
+        );
+
+        // Arbitrary outside path NOT matching run_status.json is NEVER recovered.
+        assert_eq!(
+            resolve_moved_workspace_mintpy_rel_dir(
+                &copied_ws,
+                Some(arbitrary_outside.to_str().expect("utf8")),
+                None,
+            ),
+            None
+        );
+
+        // Traversal and XOR cf_grid_rel_path are NEVER recovered.
+        assert_eq!(
+            resolve_moved_workspace_mintpy_rel_dir(&copied_ws, Some("../escape"), None),
+            None
+        );
+        assert_eq!(
+            resolve_moved_workspace_mintpy_rel_dir(&copied_ws, Some("sub/../mintpy"), None,),
+            None
+        );
+        assert_eq!(
+            resolve_moved_workspace_mintpy_rel_dir(
+                &copied_ws,
+                Some(old_abs_mintpy.to_str().expect("utf8")),
+                Some("cube.nc"),
+            ),
+            None
+        );
+
+        // Flat workspace fallback ("mintpy" missing, velocity.h5 directly at ws root -> ".").
+        let flat_ws = root.join("flat_ws");
+        fs::create_dir_all(&flat_ws).expect("create flat ws");
+        fs::write(flat_ws.join("timeseries.h5"), b"stub").expect("write ts");
+        assert_eq!(
+            resolve_moved_workspace_mintpy_rel_dir(&flat_ws, Some("mintpy"), None),
+            Some(".".to_owned())
+        );
+
+        // Empty workspace without any MintPy HDF5 outputs does NOT recover.
+        let empty_ws = root.join("empty_ws");
+        fs::create_dir_all(&empty_ws).expect("create empty ws");
+        assert_eq!(
+            resolve_moved_workspace_mintpy_rel_dir(&empty_ws, Some("mintpy"), None),
+            None
+        );
+
+        // Symlinked mintpy directory and symlinked HDF5 marker are rejected fail-closed.
+        #[cfg(unix)]
+        {
+            let sym_ws = root.join("sym_ws");
+            fs::create_dir_all(&sym_ws).expect("create sym ws");
+            let ext_mintpy = root.join("ext_mintpy");
+            fs::create_dir_all(&ext_mintpy).expect("create ext mintpy");
+            fs::write(ext_mintpy.join("velocity.h5"), b"stub").expect("write ext vel");
+            std::os::unix::fs::symlink(&ext_mintpy, sym_ws.join("mintpy")).expect("symlink dir");
+            assert_eq!(
+                resolve_moved_workspace_mintpy_rel_dir(&sym_ws, Some("mintpy"), None),
+                None
+            );
+
+            let sym_file_ws = root.join("sym_file_ws");
+            let sym_file_mintpy = sym_file_ws.join("mintpy");
+            fs::create_dir_all(&sym_file_mintpy).expect("create sym file mintpy");
+            std::os::unix::fs::symlink(
+                ext_mintpy.join("velocity.h5"),
+                sym_file_mintpy.join("velocity.h5"),
+            )
+            .expect("symlink marker");
+            assert!(!has_confined_mintpy_output(&sym_file_mintpy, &sym_file_ws));
+
+            // Symlinked run_status.json must not authorize stale path recovery.
+            let sym_status_ws = root.join("sym_status_ws");
+            let sym_status_meta = sym_status_ws.join("mintpy").join(".eostage");
+            fs::create_dir_all(&sym_status_meta).expect("create sym status meta");
+            fs::write(sym_status_ws.join("mintpy").join("velocity.h5"), b"stub")
+                .expect("write vel");
+            let ext_status = root.join("ext_run_status.json");
+            fs::write(
+                &ext_status,
+                serde_json::to_string(&serde_json::json!({ "mintpy_dir": old_abs_mintpy }))
+                    .expect("serialize ext status"),
+            )
+            .expect("write ext status");
+            std::os::unix::fs::symlink(&ext_status, sym_status_meta.join("run_status.json"))
+                .expect("symlink status");
+            assert_eq!(
+                resolve_moved_workspace_mintpy_rel_dir(
+                    &sym_status_ws,
+                    Some(old_abs_mintpy.to_str().expect("utf8")),
+                    None,
+                ),
+                None
+            );
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -387,6 +387,33 @@ export function resolveAuthorizedTsTarget(
   return { workspace_dir: pipelineWs.trim(), mintpy_rel_dir: rel };
 }
 
+/**
+ * Same as `resolveAuthorizedTsTarget`, plus safe recovery for a copied/moved
+ * MintPy workspace whose `.eostage/run_status.json` still records an old
+ * absolute `mintpy_dir`. Strictly refuses relative `..` traversal attempts and
+ * only falls back to `<workspace>/mintpy` inside the authorized workspace when
+ * the caller confirms the workspace already rendered valid Step 05 outputs.
+ */
+export function resolveAuthorizedTsTargetWithMovedFallback(
+  pipelineWs: string,
+  mintpyDir?: string | null,
+  registeredWorkspaceRoots?: readonly string[],
+  options?: { allowMovedAbsoluteFallback?: boolean },
+): { workspace_dir: string; mintpy_rel_dir: string } | null {
+  const direct = resolveAuthorizedTsTarget(pipelineWs, mintpyDir, registeredWorkspaceRoots);
+  if (direct) return direct;
+  if (!options?.allowMovedAbsoluteFallback) return null;
+
+  const rawMintpy = (mintpyDir ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!rawMintpy || rawMintpy.includes("\0")) return null;
+  // Never recover from relative parent-traversal attempts.
+  const isAbsolute = rawMintpy.startsWith("/") || /^[A-Za-z]:\//.test(rawMintpy);
+  if (!isAbsolute) return null;
+  if (rawMintpy.split("/").some((seg) => seg === "..")) return null;
+
+  return resolveAuthorizedTsTarget(pipelineWs, "mintpy", registeredWorkspaceRoots);
+}
+
 /** Extracts readable diagnostic text from strings, Errors, or structured Tauri ShellErrors. */
 export function extractShellErrorText(err: unknown, fallback = "Operation failed"): string {
   if (typeof err === "string" && err.trim()) return err.trim();

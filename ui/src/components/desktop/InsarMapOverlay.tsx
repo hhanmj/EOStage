@@ -669,24 +669,26 @@ export function InsarMapHudAndInspector({
                 {formatInsarMetricNumber(dinsarPixelData.coherence, 3)}
               </div>
             </div>
-            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
-              <div className="text-xs text-sp-text-muted">{t("panels.hyp3.dinsarPixelDem")}</div>
+            <div className="col-span-2 flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+              <div className="text-xs text-sp-text-muted shrink-0">
+                {t("panels.hyp3.dinsarPixelDem")}
+              </div>
               <div
                 data-testid="insar-dinsar-pixel-dem"
-                className="font-mono font-semibold text-sp-text"
+                className="font-mono font-semibold text-sp-text whitespace-nowrap"
               >
                 {dinsarPixelData.dem_m != null && Number.isFinite(dinsarPixelData.dem_m)
                   ? `${formatInsarMetricNumber(dinsarPixelData.dem_m, 1)} m`
                   : "—"}
               </div>
             </div>
-            <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
+            <div className="col-span-2 rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 space-y-0.5">
               <div className="text-xs text-sp-text-muted">
                 {t("panels.hyp3.dinsarPixelLatLon")}
               </div>
               <div
                 data-testid="insar-dinsar-pixel-latlon"
-                className="font-mono font-semibold text-sp-text truncate"
+                className="font-mono font-semibold text-sp-text break-words leading-snug"
               >
                 {dinsarPixelData.lat.toFixed(4)}, {dinsarPixelData.lon.toFixed(4)}
                 {dinsarPixelData.row != null && dinsarPixelData.col != null
@@ -1070,17 +1072,22 @@ export function InsarMapHudAndInspector({
     >
       <div className="p-3 space-y-2 overflow-y-auto">
         <div className="flex flex-wrap items-center gap-1 text-xs text-sp-text-secondary">
-          <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 whitespace-nowrap shrink-0">
-            {sourceDisplayLabel(prov.sourceKind, t)}
-          </span>
+          {!isHyp3Dinsar && (
+            <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 whitespace-nowrap shrink-0">
+              {sourceDisplayLabel(prov.sourceKind, t)}
+            </span>
+          )}
           <span
             data-testid="insar-map-engine-badge"
             className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono whitespace-nowrap truncate max-w-full"
-            title={
+            title={[
               isLocalBurst || isHyp3Dinsar
-                ? `${prov.engine} · ${prov.algorithm}`
-                : `${prov.engine}${prov.engineVersion ? ` ${prov.engineVersion}` : ""} · ${prov.algorithm}`
-            }
+                ? `${sourceDisplayLabel(prov.sourceKind, t)} · ${prov.engine} · ${prov.algorithm}`
+                : `${prov.engine}${prov.engineVersion ? ` ${prov.engineVersion}` : ""} · ${prov.algorithm}`,
+              prov.timeseriesBaseSha8 ? `base ${prov.timeseriesBaseSha8}` : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           >
             {isLocalBurst
               ? "Rust L2 · TOPS D-InSAR"
@@ -1088,27 +1095,33 @@ export function InsarMapHudAndInspector({
                 ? "HyP3 · D-InSAR"
                 : `${prov.engine}${prov.engineVersion ? ` ${prov.engineVersion}` : ""} · ${prov.algorithm}`}
           </span>
-          {prov.timeseriesBaseSha8 && (
-            <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono whitespace-nowrap shrink-0">
-              base {prov.timeseriesBaseSha8}
-            </span>
-          )}
         </div>
 
         {/* Alignment & GCJ-02 Diagnostic */}
-        {layer.alignmentError && (
-          <div
-            data-testid="insar-map-alignment-badge"
-            className="text-xs font-mono tabular-nums leading-relaxed text-sp-text-secondary"
-          >
-            {t("panels.hyp3.mapAlignmentBadge", {
-              src: srcCrsLabel,
-              dst: dstCrsLabel,
-              rms: formatInsarMetricNumber(layer.alignmentError.rms_m, 2),
-              max: formatInsarMetricNumber(layer.alignmentError.max_m, 2),
-            })}
-          </div>
-        )}
+        {layer.alignmentError && (() => {
+          const alignText = t("panels.hyp3.mapAlignmentBadge", {
+            src: srcCrsLabel,
+            dst: dstCrsLabel,
+            rms: formatInsarMetricNumber(layer.alignmentError.rms_m, 2),
+            max: formatInsarMetricNumber(layer.alignmentError.max_m, 2),
+          });
+          const parenIdx = alignText.search(/[（(]/);
+          return (
+            <div
+              data-testid="insar-map-alignment-badge"
+              className="text-xs font-mono tabular-nums leading-relaxed text-sp-text-secondary"
+            >
+              {parenIdx >= 0 ? (
+                <>
+                  <span>{alignText.slice(0, parenIdx)}</span>
+                  <span className="whitespace-nowrap">{alignText.slice(parenIdx)}</span>
+                </>
+              ) : (
+                alignText
+              )}
+            </div>
+          );
+        })()}
 
         {providerCrs === "GCJ-02" && (
           <div
@@ -1310,37 +1323,45 @@ export function InsarMapHudAndInspector({
                   />
                 </div>
                 <div
-                  role="tablist"
-                  aria-label={t("panels.hyp3.dinsarCoherenceMaskLabel")}
-                  className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
+                  className="flex items-center gap-1 shrink-0"
+                  title={t("panels.hyp3.dinsarCoherenceThresholdTooltip")}
                 >
-                  {(
-                    [
-                      [0.0, "0", "0.0"],
-                      [0.25, "0.25", "0.25"],
-                      [0.4, "0.4", "0.40"],
-                    ] as const
-                  ).map(([val, slug, label]) => {
-                    const active = Math.abs(dinsarMinCoh - val) < 0.01;
-                    return (
-                      <button
-                        key={slug}
-                        type="button"
-                        role="tab"
-                        data-testid={`insar-dinsar-coh-${slug}`}
-                        aria-selected={active}
-                        onClick={() => onChangeDisplayOptions({ minSpatialCoh: val })}
-                        className={cn(
-                          "h-6 rounded-sp-sm px-1.5 font-mono tabular-nums cursor-pointer whitespace-nowrap",
-                          active
-                            ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
-                            : "text-sp-text-muted hover:text-sp-text",
-                        )}
-                      >
-                        {label}
-                      </button>
-                    );
-                  })}
+                  <span className="text-xs text-sp-text-muted whitespace-nowrap">
+                    {t("panels.hyp3.dinsarCoherenceThresholdLabel")}
+                  </span>
+                  <div
+                    role="tablist"
+                    aria-label={t("panels.hyp3.dinsarCoherenceMaskLabel")}
+                    className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
+                  >
+                    {(
+                      [
+                        [0.0, "0", "0.0"],
+                        [0.25, "0.25", "0.25"],
+                        [0.4, "0.4", "0.40"],
+                      ] as const
+                    ).map(([val, slug, label]) => {
+                      const active = Math.abs(dinsarMinCoh - val) < 0.01;
+                      return (
+                        <button
+                          key={slug}
+                          type="button"
+                          role="tab"
+                          data-testid={`insar-dinsar-coh-${slug}`}
+                          aria-selected={active}
+                          onClick={() => onChangeDisplayOptions({ minSpatialCoh: val })}
+                          className={cn(
+                            "h-6 rounded-sp-sm px-1.5 font-mono tabular-nums cursor-pointer whitespace-nowrap",
+                            active
+                              ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
+                              : "text-sp-text-muted hover:text-sp-text",
+                          )}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -1357,44 +1378,46 @@ export function InsarMapHudAndInspector({
                   <span>{t("panels.hyp3.dinsarWaterMaskLabel")}</span>
                 </label>
 
-                <div className="flex items-center gap-1">
-                  <span className="text-xs text-sp-text-muted whitespace-nowrap">
-                    {t("panels.hyp3.dinsarFringeScaleLabel")}
-                  </span>
-                  <div
-                    role="tablist"
-                    aria-label={t("panels.hyp3.dinsarFringeScaleLabel")}
-                    className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
-                  >
-                    {(
-                      [
-                        [1.0, "1", "1×"],
-                        [0.5, "0.5", "0.5×"],
-                        [0.25, "0.25", "0.25×"],
-                      ] as const
-                    ).map(([val, slug, label]) => {
-                      const active = Math.abs(dinsarFringeScale - val) < 0.01;
-                      return (
-                        <button
-                          key={slug}
-                          type="button"
-                          role="tab"
-                          data-testid={`insar-dinsar-fringe-scale-${slug}`}
-                          aria-selected={active}
-                          onClick={() => onChangeDisplayOptions({ fringeScale: val })}
-                          className={cn(
-                            "h-6 rounded-sp-sm px-1.5 font-mono tabular-nums cursor-pointer whitespace-nowrap",
-                            active
-                              ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
-                              : "text-sp-text-muted hover:text-sp-text",
-                          )}
-                        >
-                          {label}
-                        </button>
-                      );
-                    })}
+                {activeDinsarLayerKind === "wrapped_phase" && (
+                  <div className="flex items-center gap-1">
+                    <span className="text-xs text-sp-text-muted whitespace-nowrap">
+                      {t("panels.hyp3.dinsarFringeScaleLabel")}
+                    </span>
+                    <div
+                      role="tablist"
+                      aria-label={t("panels.hyp3.dinsarFringeScaleLabel")}
+                      className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-card p-0.5 gap-0.5"
+                    >
+                      {(
+                        [
+                          [1.0, "1", "1×"],
+                          [0.5, "0.5", "0.5×"],
+                          [0.25, "0.25", "0.25×"],
+                        ] as const
+                      ).map(([val, slug, label]) => {
+                        const active = Math.abs(dinsarFringeScale - val) < 0.01;
+                        return (
+                          <button
+                            key={slug}
+                            type="button"
+                            role="tab"
+                            data-testid={`insar-dinsar-fringe-scale-${slug}`}
+                            aria-selected={active}
+                            onClick={() => onChangeDisplayOptions({ fringeScale: val })}
+                            className={cn(
+                              "h-6 rounded-sp-sm px-1.5 font-mono tabular-nums cursor-pointer whitespace-nowrap",
+                              active
+                                ? "bg-sp-surface font-medium text-sp-text border border-sp-line"
+                                : "text-sp-text-muted hover:text-sp-text",
+                            )}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
 
               {activeDinsarLayerKind === "los_displacement" && (

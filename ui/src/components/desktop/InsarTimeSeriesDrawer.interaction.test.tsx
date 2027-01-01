@@ -868,6 +868,67 @@ test("InsarTimeSeriesDrawer Profile Transect tab queries backend, breaks NaN SVG
   assert.ok(view.getByTestId("insar-audit-check-INV-REF-004"));
 });
 
+test("InsarInvariantBadges localizes INV-* messages/values and renders mm/px unit on INV-ALIAS-002", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  const view = render(
+    <I18nProvider initialLocale="zh-CN">
+      <InsarTimeSeriesDrawer
+        pixelData={{
+          status: "ok",
+          row: 1,
+          col: 2,
+          lat: 39.9,
+          lon: 116.4,
+          los_sign: "positive_toward_satellite",
+          dates: ["20240101", "20240701", "20250101"],
+          corrected_mm: [0, -10, -20],
+          fitted_mm: [0, -10, -20],
+          fit_rms_mm: 0.1,
+          velocity_mm_yr: -20,
+          fitted_velocity_mm_yr: -20,
+          invariant_flags: [
+            {
+              code: "INV-SIGN-001",
+              severity: "info",
+              message:
+                "LOS displacement sign convention uses default MintPy positive_toward_satellite (not explicitly declared in HDF5 attributes).",
+              measured_value: "assumed_positive_toward_satellite",
+              threshold: "positive_toward_satellite",
+              remediation:
+                "Record explicit LOS sign metadata in HDF5 attributes when exchanging products across processors.",
+            },
+            {
+              code: "INV-ALIAS-002",
+              severity: "info",
+              message:
+                "Unevaluated: no valid adjacent-pixel gradient pairs supplied (heuristic proxy for per-interferogram lambda/4 aliasing).",
+              measured_value: null,
+              threshold: 13.866,
+              remediation: null,
+            },
+          ],
+        }}
+        referencePixel={null}
+        onSetReferencePixel={() => {}}
+        onResetReferencePixel={() => {}}
+        workspaceDir="/tmp/ws"
+      />
+    </I18nProvider>,
+  );
+  try {
+    fireEvent.click(view.getByTestId("insar-invariant-toggle-details-btn"));
+    const signDetail = view.getByTestId("insar-invariant-detail-INV-SIGN-001").textContent ?? "";
+    assert.ok(signDetail.includes("默认正值朝向卫星"), signDetail);
+    assert.ok(!signDetail.includes("assumed_positive_toward_satellite"), signDetail);
+    const aliasDetail = view.getByTestId("insar-invariant-detail-INV-ALIAS-002").textContent ?? "";
+    assert.ok(aliasDetail.includes("13.866 mm/px"), aliasDetail);
+    assert.ok(!aliasDetail.includes("Unevaluated:"), aliasDetail);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
 test("InsarTimeSeriesDrawer enforces unknown los_sign warning, empty fitted_mm honesty, and collapsible fail audit", async () => {
   window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
 

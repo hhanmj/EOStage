@@ -1338,9 +1338,15 @@ test("hyp3_dinsar overlay renders HyP3 D-InSAR badge, layer switcher, display co
   );
 
   try {
-    // Badge must say "HyP3 · D-InSAR" (never "Rust L2 · TOPS D-InSAR")
+    // Badge must show a single "HyP3 · D-InSAR" pill (never duplicate source badge or Rust L2)
     const badge = view.getByTestId("insar-map-engine-badge");
     assert.equal(badge.textContent?.trim(), "HyP3 · D-InSAR");
+    const layerCardText = view.getByTestId("insar-map-layer-card").textContent ?? "";
+    assert.ok(!layerCardText.includes("base "), "base SHA pill must stay tucked in hover title");
+    assert.ok(
+      layerCardText.includes("Coherence") || layerCardText.includes("相干阈值") || layerCardText.includes("コヒーレンス閾値"),
+      "coherence threshold pills must include a label",
+    );
 
     // Layer switcher (LOS / Fringes / Coherence)
     assert.ok(view.queryByTestId("insar-dinsar-layer-switcher") !== null);
@@ -1352,27 +1358,26 @@ test("hyp3_dinsar overlay renders HyP3 D-InSAR badge, layer switcher, display co
       ["wrapped_phase", "coherence", "los_displacement"],
     );
 
-    // Coherence mask, water mask, and fringe scale controls
+    // Fringe scale control must be hidden in unwrapped LOS displacement mode
+    assert.equal(view.queryByTestId("insar-dinsar-fringe-scale-0.5"), null);
+
+    // Coherence mask & water mask controls remain accessible
     fireEvent.click(view.getByTestId("insar-dinsar-coh-0.4"));
     assert.equal(displayPatches[displayPatches.length - 1].minSpatialCoh, 0.4);
 
     fireEvent.click(view.getByTestId("insar-dinsar-water-mask-toggle"));
     assert.equal(displayPatches[displayPatches.length - 1].applyWaterMask, false);
 
-    fireEvent.click(view.getByTestId("insar-dinsar-fringe-scale-0.25"));
-    assert.equal(displayPatches[displayPatches.length - 1].fringeScale, 0.25);
-
-    fireEvent.click(view.getByTestId("insar-dinsar-fringe-scale-0.5"));
-    assert.equal(displayPatches[displayPatches.length - 1].fringeScale, 0.5);
-
-    // Single-Pair Pixel Readout Card shows all 6 metrics and honestly hides MintPy SVG chart
+    // Single-Pair Pixel Readout Card shows all 6 metrics without truncating lat/lon + row/col
     assert.ok(view.queryByTestId("insar-dinsar-pixel-card") !== null);
     assert.ok(view.getByTestId("insar-dinsar-pixel-los").textContent?.includes("-842.35"));
     assert.ok(view.getByTestId("insar-dinsar-pixel-unw").textContent?.includes("190.84"));
     assert.ok(view.getByTestId("insar-dinsar-pixel-wrap").textContent?.includes("2.34"));
     assert.ok(view.getByTestId("insar-dinsar-pixel-coh").textContent?.includes("0.812"));
     assert.ok(view.getByTestId("insar-dinsar-pixel-dem").textContent?.includes("4312.5"));
-    assert.ok(view.getByTestId("insar-dinsar-pixel-latlon").textContent?.includes("28.6012"));
+    const latLonEl = view.getByTestId("insar-dinsar-pixel-latlon");
+    assert.ok(latLonEl.textContent?.includes("28.6012"));
+    assert.ok(!latLonEl.className.includes("truncate"), "lat/lon row/col must not truncate");
     assert.ok(
       view.getByTestId("insar-dinsar-pixel-latlon").textContent?.includes("341,512"),
       "P2-3: D-InSAR pixel readout must include row,col",
@@ -1396,6 +1401,44 @@ test("hyp3_dinsar overlay renders HyP3 D-InSAR badge, layer switcher, display co
     assert.deepEqual(
       markers.features.map((f) => f.properties.kind),
       ["insar_reference", "insar_pixel"],
+    );
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("D-InSAR fringe scale control is shown only in wrapped_phase mode", () => {
+  const patches: Array<Record<string, unknown>> = [];
+  const wrappedLayer = buildHyp3DinsarOverlayLayer({
+    ...SAMPLE_HYP3_DINSAR_RESULT,
+    active_layer_kind: "wrapped_phase",
+    colormap: "romaO",
+    unit: "rad",
+  });
+  const view = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: wrappedLayer,
+      providerCrs: "WGS84",
+      inspectMode: "query",
+      pixelData: null,
+      dinsarPixelData: null,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+      onChangeDisplayOptions: (patch) => {
+        patches.push(patch as Record<string, unknown>);
+      },
+    }),
+  );
+  try {
+    fireEvent.click(view.getByTestId("insar-dinsar-fringe-scale-0.25"));
+    fireEvent.click(view.getByTestId("insar-dinsar-fringe-scale-0.5"));
+    assert.deepEqual(
+      patches.map((p) => p.fringeScale),
+      [0.25, 0.5],
     );
   } finally {
     view.unmount();

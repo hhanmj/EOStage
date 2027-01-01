@@ -11,8 +11,9 @@
 //!   strings are scrubbed via `SecretScrubber` / `scrub_cds_text`.
 //! - Workspace reads (GACOS `.ztd`/`.ztd.rsc`, staged ERA5 JSON) and writes
 //!   (`<workspace>/weather/ERA5/`) authorize strictly against registered V2
-//!   workspaces or recorded materialized InSAR workspaces (`IfgManifestRuntimeState` /
-//!   `Hyp3RuntimeState`), reject symlink and Windows reparse-point ancestors,
+//!   workspaces, recorded materialized InSAR workspaces (`IfgManifestRuntimeState` /
+//!   `Hyp3RuntimeState`), or indexed InSAR project roots/descendants
+//!   (`InsarProjectRuntimeState`), reject symlink and Windows reparse-point ancestors,
 //!   enforce magic bytes and metadata identity binding, and publish atomically
 //!   without clobbering existing files.
 
@@ -67,6 +68,9 @@ use crate::egms_commands::resolve_explicit_or_active_workspace_for_egms;
 use crate::error::ShellError;
 use crate::hyp3::Hyp3RuntimeState;
 use crate::ifg_manifest::IfgManifestRuntimeState;
+use crate::insar_project::{
+    InsarProjectRuntimeState, INSAR_PROJECTS_INDEX_FILENAME, INSAR_PROJECT_MANIFEST_FILENAME,
+};
 use crate::local_file_actions::{windows_display_path, VerifiedLocalOutputDirectories};
 
 const MAX_REDIRECT_HOPS: usize = 3;
@@ -3554,6 +3558,111 @@ fn plan_atmospheric_query_with_cds_status(
     })
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct WeatherProjectIndexAuthView {
+    #[serde(default)]
+    entries: Vec<WeatherProjectIndexEntryAuthView>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WeatherProjectIndexEntryAuthView {
+    #[serde(default)]
+    root_dir: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WeatherProjectManifestAuthView {
+    #[serde(default)]
+    linked_mintpy_workspace_dir: Option<String>,
+    #[serde(default)]
+    runs: Vec<WeatherProjectRunAuthView>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WeatherProjectRunAuthView {
+    #[serde(default)]
+    workspace_dir: Option<String>,
+}
+
+fn read_non_symlink_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() || meta.len() > MAX_SIDECAR_JSON_BYTES
+    {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn canonicalize_project_auth_entry(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return None;
+    }
+    if crate::local_file_actions::sensitive_reason(path) {
+        return None;
+    }
+    verify_ancestors_non_symlink(path).ok()?;
+    let canon = fs::canonicalize(path).ok()?;
+    if !canon.is_dir() || crate::local_file_actions::sensitive_reason(&canon) {
+        return None;
+    }
+    Some(crate::acp_host::strip_windows_verbatim_prefix(&canon))
+}
+
+fn collect_project_authorized_workspaces(data_dir: &Path) -> Vec<PathBuf> {
+    let index_path = data_dir.join(INSAR_PROJECTS_INDEX_FILENAME);
+    let Some(index) = read_non_symlink_json_file::<WeatherProjectIndexAuthView>(&index_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in index.entries {
+        let root_trimmed = entry.root_dir.trim();
+        if root_trimmed.is_empty() || root_trimmed.contains('\0') {
+            continue;
+        }
+        let Some(indexed_root_canon) = canonicalize_project_auth_entry(Path::new(root_trimmed))
+        else {
+            continue;
+        };
+        out.push(indexed_root_canon.clone());
+        let manifest_path = indexed_root_canon.join(INSAR_PROJECT_MANIFEST_FILENAME);
+        let Some(manifest) =
+            read_non_symlink_json_file::<WeatherProjectManifestAuthView>(&manifest_path)
+        else {
+            continue;
+        };
+        // Never trust sidecar `root_dir` or paths escaping the indexed canonical project root.
+        let mut push_if_descendant = |raw: Option<String>| {
+            let Some(val) = raw else { return };
+            let trimmed = val.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return;
+            }
+            if let Some(cand_canon) = canonicalize_project_auth_entry(Path::new(trimmed)) {
+                if cand_canon != indexed_root_canon && cand_canon.starts_with(&indexed_root_canon) {
+                    out.push(cand_canon);
+                }
+            }
+        };
+        push_if_descendant(manifest.linked_mintpy_workspace_dir);
+        for run in manifest.runs {
+            push_if_descendant(run.workspace_dir);
+        }
+    }
+    out
+}
+
+fn is_authorized_project_workspace(data_dir: &Path, candidate_canon: &Path) -> bool {
+    let normalized_candidate = crate::acp_host::strip_windows_verbatim_prefix(candidate_canon);
+    collect_project_authorized_workspaces(data_dir)
+        .into_iter()
+        .any(|allowed| allowed == normalized_candidate)
+}
+
 fn resolve_authorized_workspace(
     app: &tauri::AppHandle,
     default_export_root: Option<&str>,
@@ -3563,8 +3672,9 @@ fn resolve_authorized_workspace(
     let agent_state = app.state::<AgentHostState>();
 
     // When an explicit workspace_dir is supplied, authorize ONLY exact canonical
-    // matches against registered non-archived V2 workspaces OR recorded
-    // materialized InSAR workspaces (IfgManifestRuntimeState / Hyp3RuntimeState).
+    // matches against registered non-archived V2 workspaces, recorded
+    // materialized InSAR workspaces (IfgManifestRuntimeState / Hyp3RuntimeState),
+    // or indexed InSAR project roots / strict descendants (InsarProjectRuntimeState).
     // Never trust InsarMintpyRuntimeState.latest_status.workspace_dir cache.
     if let Some(raw_dir) = explicit_ws_dir.map(str::trim).filter(|s| !s.is_empty()) {
         let candidate_canon = canonicalize_confined_workspace_root(Path::new(raw_dir))?;
@@ -3605,6 +3715,12 @@ fn resolve_authorized_workspace(
         });
         if hyp3_ok {
             return Ok(("insar_hyp3_materialized".to_owned(), candidate_canon));
+        }
+
+        let project_ok = app.try_state::<InsarProjectRuntimeState>().is_some()
+            && is_authorized_project_workspace(&app_data_dir, &candidate_canon);
+        if project_ok {
+            return Ok(("insar_project_materialized".to_owned(), candidate_canon));
         }
 
         return Err(weather_err(
@@ -4787,5 +4903,157 @@ mod tests {
         );
         let err_nosp = resolve_staged_era5_for_epoch(t13, &good_spec, &staged).unwrap_err();
         assert_eq!(err_nosp.code, "WEATHER_SPATIAL_MISMATCH");
+    }
+
+    #[test]
+    fn project_index_authorizes_adopted_root_and_descendants_and_rejects_forged_paths() {
+        let data_dir = temp_workspace("proj_auth_data");
+        let proj_root = data_dir.join("adopted_proj");
+        let linked_inside = proj_root.join("linked_mintpy");
+        let run_inside = proj_root.join("04_Inversion_Runs").join("run_01");
+        let forged_root = data_dir.join("forged_root");
+        let forged_linked = data_dir.join("forged_linked_outside");
+        let forged_run = data_dir.join("forged_run_outside");
+        let unregistered = data_dir.join("unregistered_dir");
+        for dir in [
+            &proj_root,
+            &linked_inside,
+            &run_inside,
+            &forged_root,
+            &forged_linked,
+            &forged_run,
+            &unregistered,
+        ] {
+            fs::create_dir_all(dir).expect("create test dir");
+        }
+
+        let index = serde_json::json!({
+            "schema_version": 1,
+            "entries": [
+                {
+                    "project_id": "adopted-1",
+                    "name": "Adopted MintPy",
+                    "root_dir": proj_root,
+                    "updated_at": "2026-12-31T00:00:00Z"
+                }
+            ]
+        });
+        fs::write(
+            data_dir.join(INSAR_PROJECTS_INDEX_FILENAME),
+            serde_json::to_string(&index).expect("serialize index"),
+        )
+        .expect("write index");
+
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "project_id": "adopted-1",
+            "name": "Adopted MintPy",
+            "root_dir": forged_root,
+            "linked_mintpy_workspace_dir": linked_inside,
+            "runs": [
+                { "workspace_dir": run_inside },
+                { "workspace_dir": forged_run },
+                { "workspace_dir": null }
+            ]
+        });
+        fs::write(
+            proj_root.join(INSAR_PROJECT_MANIFEST_FILENAME),
+            serde_json::to_string(&manifest).expect("serialize manifest"),
+        )
+        .expect("write manifest");
+
+        // Adopted root and strict descendants pass authorization and weather_list_staged_era5 core.
+        for allowed in [&proj_root, &linked_inside, &run_inside] {
+            let canon = canonicalize_confined_workspace_root(allowed).expect("canon allowed");
+            assert!(
+                is_authorized_project_workspace(&data_dir, &canon),
+                "expected allowed path to pass: {}",
+                allowed.display()
+            );
+            let listed = list_staged_era5_core("insar_project_materialized", &canon)
+                .expect("list staged era5 should succeed for authorized project root");
+            assert!(listed.ok);
+        }
+
+        // Forged sidecar root_dir, outside linked/run dirs, and unregistered paths must fail closed.
+        for denied in [&forged_root, &forged_linked, &forged_run, &unregistered] {
+            let canon = canonicalize_confined_workspace_root(denied).expect("canon denied");
+            assert!(
+                !is_authorized_project_workspace(&data_dir, &canon),
+                "expected denied path to be rejected: {}",
+                denied.display()
+            );
+        }
+
+        // Symlinked project root or symlinked manifest must be rejected fail-closed.
+        #[cfg(unix)]
+        {
+            let link_root = data_dir.join("symlink_proj");
+            std::os::unix::fs::symlink(&forged_root, &link_root).expect("create symlink root");
+            let sym_index = serde_json::json!({
+                "schema_version": 1,
+                "entries": [{ "project_id": "sym-1", "root_dir": link_root }]
+            });
+            fs::write(
+                data_dir.join(INSAR_PROJECTS_INDEX_FILENAME),
+                serde_json::to_string(&sym_index).expect("serialize sym index"),
+            )
+            .expect("write sym index");
+            let forged_canon = canonicalize_confined_workspace_root(&forged_root).expect("canon");
+            assert!(!is_authorized_project_workspace(&data_dir, &forged_canon));
+
+            // Symlinked manifest inside a real indexed root is ignored (no outside descendants).
+            let real_index = serde_json::json!({
+                "schema_version": 1,
+                "entries": [{ "project_id": "real-1", "root_dir": proj_root }]
+            });
+            fs::write(
+                data_dir.join(INSAR_PROJECTS_INDEX_FILENAME),
+                serde_json::to_string(&real_index).expect("serialize real index"),
+            )
+            .expect("write real index");
+            let _ = fs::remove_file(proj_root.join(INSAR_PROJECT_MANIFEST_FILENAME));
+            let ext_manifest = data_dir.join("ext_manifest.json");
+            fs::write(
+                &ext_manifest,
+                serde_json::to_string(&serde_json::json!({
+                    "linked_mintpy_workspace_dir": linked_inside
+                }))
+                .expect("serialize ext manifest"),
+            )
+            .expect("write ext manifest");
+            std::os::unix::fs::symlink(
+                &ext_manifest,
+                proj_root.join(INSAR_PROJECT_MANIFEST_FILENAME),
+            )
+            .expect("create symlink manifest");
+            let linked_canon = canonicalize_confined_workspace_root(&linked_inside).expect("canon");
+            assert!(!is_authorized_project_workspace(&data_dir, &linked_canon));
+            assert!(is_authorized_project_workspace(
+                &data_dir,
+                &canonicalize_confined_workspace_root(&proj_root).expect("canon")
+            ));
+        }
+
+        // Forged manifest with outside linked_mintpy_workspace_dir never leaks outside authorization.
+        let _ = fs::remove_file(proj_root.join(INSAR_PROJECT_MANIFEST_FILENAME));
+        let manifest_outside_linked = serde_json::json!({
+            "schema_version": 1,
+            "linked_mintpy_workspace_dir": forged_linked,
+            "runs": []
+        });
+        fs::write(
+            proj_root.join(INSAR_PROJECT_MANIFEST_FILENAME),
+            serde_json::to_string(&manifest_outside_linked).expect("serialize forged linked"),
+        )
+        .expect("write forged linked");
+        let forged_linked_canon =
+            canonicalize_confined_workspace_root(&forged_linked).expect("canon");
+        assert!(!is_authorized_project_workspace(
+            &data_dir,
+            &forged_linked_canon
+        ));
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

@@ -377,6 +377,8 @@ export interface InsarPipelineRunStatus {
   timeseries_base_sha256?: string | null;
   peak_memory_bytes?: number | null;
   mode_quality?: InsarModeQualityVerdict | null;
+  custom_cfg_hash?: string | null;
+  custom_cfg_tropo?: string | null;
   updated_at: string;
   error?: InsarErrorPrescription | null;
   logs_tail: string[];

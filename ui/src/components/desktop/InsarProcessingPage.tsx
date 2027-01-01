@@ -2149,7 +2149,11 @@ export function InsarProcessingPage({
         : null,
       resultMetrics,
       modeQuality: inversionRuntime?.modeQuality ?? null,
-      recentErrors: insarErrorLog,
+      recentErrors:
+        activeModule === "05" &&
+        Boolean(inversionRuntime?.hasResults || activeDinsarPair)
+          ? insarErrorLog.filter((item) => item.module === "05")
+          : insarErrorLog,
     });
   };
   const assistantInsarContext = computeAssistantInsarContext();
@@ -2465,7 +2469,7 @@ export function InsarProcessingPage({
           stackCount={effectiveStackCount}
           pipelineState={inversionRuntime?.pipelineState ?? null}
           hasResults={Boolean(inversionRuntime?.hasResults || activeDinsarPair)}
-          dinsarSinglePairMode={workflowFamily === "dinsar" || Boolean(activeDinsarPair)}
+          dinsarSinglePairMode={workflowFamily === "dinsar"}
         />
 
         <header className="h-10 shrink-0 border-b border-sp-line bg-sp-canvas/70 px-3 flex items-center justify-between gap-2">
@@ -2725,6 +2729,7 @@ export function InsarProcessingPage({
             onOpenLocalHyp3DinsarPair={(inputPath) => void handleOpenHyp3DinsarPair(inputPath)}
             openingLocalHyp3Pair={openingLocalHyp3Pair}
             activeDinsarPair={activeDinsarPair}
+            workflowFamily={workflowFamily}
             registeredWorkspaceRoots={registeredWorkspaceRoots}
             onReopenActiveDinsarMap={
               activeDinsarPair && onPushToMap ? handleReopenActiveDinsarMap : undefined

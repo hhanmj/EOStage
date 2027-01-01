@@ -95,7 +95,7 @@ export const insarPresets: Messages["insarPresets"] = {
       coseismicDerampGuard: "地震時・余効変動では遠方弾性成分を保持するため deramp を禁止します。",
       volcanoDerampGuard: "火山変動では長波長のマグマ溜まり信号を守るため deramp を避けます。",
       permafrostDerampGuard: "凍土領域では広域の融解沈下勾配を保つため deramp をオフにします。",
-      tropoHeightCorrGuard: "平坦盆地・火山では height_correlation が変動成分を吸収するため禁止します。",
+      tropoHeightCorrGuard: "平坦盆地・火山では標高相関経験補正が変動成分を吸収するため禁止します。",
       volcanoTropoWeatherRequired: "高起伏の火山体では外部気象モデル（PyAPS/GACOS/OPERA）が必須です。",
       alpineShadowMaskRequired: "急峻な渓谷では幾何歪みを除くためシャドウマスクが必須です。",
       miningPhaseClosureGuard: "低冗長の鉱山ネットワークでは位相閉包補正を避け、ブリッジング補正を優先します。",
@@ -119,7 +119,7 @@ export const insarPresets: Messages["insarPresets"] = {
       VB_URBAN_LBAND_IONO: "L バンド電離層遅延は波長の二乗に比例し、C バンドの約 18.5 倍になります。",
       VB_ALPINE_SHADOW_MASK: "急峻な渓谷壁のレイオーバー・シャドウは斜面速度場を汚染します。",
       VB_ALPINE_STRATIFIED_TROPO: "標高差 1000 m 超では層状対流圏遅延が斜面クリープと類似します。",
-      VB_ALPINE_NO_HEIGHT_CORRELATION: "経験的な標高相関回帰（height_correlation）は標高依存の高山斜面クリープを吸収する可能性があります。",
+      VB_ALPINE_NO_HEIGHT_CORRELATION: "経験的な標高相関回帰（標高相関経験補正）は標高依存の高山斜面クリープを吸収する可能性があります。",
       VB_ALPINE_CONNCOMP_AREA: "過大な連結成分面積しきい値は局所的な地すべりブロックを除外します。",
       VB_MINING_FRINGE_ALIASING: "λ/4 を超える急勾配崩落では位相のみのアンラップが破綻します。",
       VB_MINING_TEMP_BASELINE: "長い時間基線は採掘面内部に解けない縞を蓄積させます。",
@@ -169,7 +169,7 @@ export const insarPresets: Messages["insarPresets"] = {
     },
     warnings: {
       INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN: {
-        message: "平坦盆地や火山体で height_correlation は不適切であり、真の変動を損ないます。",
+        message: "平坦盆地や火山体で標高相関経験補正は不適切であり、真の変動を損ないます。",
         mitigation: "対流圏補正を pyaps（ERA5）、gacos、または opera に切り替えてください。",
       },
       INSAR_WARN_FRINGE_ALIASING_POT_REQUIRED: {
@@ -214,7 +214,7 @@ export const insarPresets: Messages["insarPresets"] = {
     urban_subsidence: {
       label: "都市・沖積平野の地盤沈下",
       summary: "地下水揚水による沈下と季節的な帯水層回復を示す高コヒーレンス都市盆地・平野。",
-      rationale: "平坦な都市盆地は標高差が乏しく height_correlation が沈下信号と混同します。ERA5/PyAPS と年周項（1.0 yr）による分離を推奨します。",
+      rationale: "平坦な都市盆地は標高差が乏しく標高相関経験補正が沈下信号と混同します。ERA5/PyAPS と年周項（1.0 yr）による分離を推奨します。",
     },
     alpine_vegetated_landslide: {
       label: "高山渓谷・植生域の地すべり",
@@ -229,7 +229,7 @@ export const insarPresets: Messages["insarPresets"] = {
     volcanic_deformation: {
       label: "火山の膨張・収縮および噴火",
       summary: "山頂の膨張・収縮が標高と相関し、噴火による段差を伴いうる高起伏火山体。",
-      rationale: "火山体の膨張・収縮は標高と強く相関するため height_correlation は厳禁です。PyAPS/GACOS と噴火日の stepFuncDate を用います。",
+      rationale: "火山体の膨張・収縮は標高と強く相関するため標高相関経験補正は厳禁です。PyAPS/GACOS と噴火日の stepFuncDate を用います。",
     },
     permafrost_seasonal_freeze_thaw: {
       label: "高山・極域永久凍土の季節凍融",
@@ -246,7 +246,7 @@ export const insarPresets: Messages["insarPresets"] = {
     coseismic_deramp: "地震時・余効変動では deramp を禁止します。遠方弾性変動成分が除去されます。",
     volcano_deramp: "火山変動では deramp に注意してください。長波長のマグマ溜まり信号が減衰します。",
     permafrost_deramp: "凍土領域では deramp をオフにしてください。広域の融解沈下・凍上勾配が失われます。",
-    tropo_height_correlation_bias: "都市沈下・火山では height_correlation を避けてください。変動と標高相関が混同します。",
+    tropo_height_correlation_bias: "都市沈下・火山では標高相関経験補正を避けてください。変動と標高相関が混同します。",
     l_band_ionosphere_off: "L バンド NISAR では電離層補正を有効にしてください。オフでは長波長誤差が残存します。",
     nisar_zero_redundancy_coh: "標準 NISAR GUNW の非冗長連鎖では temporalCoherence の代わりに avgSpatialCoh を推奨します。",
     coseismic_missing_step_date: "DEM 誤差補正が有効です。本震や噴火の日付の指定を推奨します。",

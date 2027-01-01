@@ -93,7 +93,7 @@ export const insarPresets = {
       coseismicDerampGuard: "同震/震后严禁开启去趋势，否则将抹除远场弹性形变信号。",
       volcanoDerampGuard: "火山形变慎用去趋势，避免滤除长波长岩浆房充排信号。",
       permafrostDerampGuard: "冻土区域应关闭去趋势，以保留广域冻胀与融沉梯度。",
-      tropoHeightCorrGuard: "平坦盆地或火山体禁止 height_correlation，防止地形回归吞噬真实形变。",
+      tropoHeightCorrGuard: "平坦盆地或火山体禁止高程相关经验改正，防止地形回归吞噬真实形变。",
       volcanoTropoWeatherRequired: "高起伏火山体必须启用外部气象模型（PyAPS/GACOS/OPERA）。",
       alpineShadowMaskRequired: "高山峡谷必须开启叠掩阴影掩膜，避免几何畸变污染速率场。",
       miningPhaseClosureGuard: "低冗余矿区网络应避免盲目使用相位闭合改正，优先采用桥接改正。",
@@ -117,7 +117,7 @@ export const insarPresets = {
       VB_URBAN_LBAND_IONO: "L 波段电离层延迟按波长平方放大（约为 C 波段的 18.5 倍）。",
       VB_ALPINE_SHADOW_MASK: "陡峭峡谷壁存在严重叠掩与阴影，未掩膜将污染坡面速率。",
       VB_ALPINE_STRATIFIED_TROPO: "高差超过 1000 m 时分层对流层延迟显著，易与坡面蠕滑混淆。",
-      VB_ALPINE_NO_HEIGHT_CORRELATION: "经验相位-高程回归（height_correlation）可能吞噬与高程相关的高山坡体蠕滑信号。",
+      VB_ALPINE_NO_HEIGHT_CORRELATION: "经验相位-高程回归（高程相关经验改正）可能吞噬与高程相关的高山坡体蠕滑信号。",
       VB_ALPINE_CONNCOMP_AREA: "过大的连通分量面积阈值会丢弃局部有效滑坡块体。",
       VB_MINING_FRINGE_ALIASING: "矿区高速塌陷超过 λ/4 像元梯度后，纯相位解缠将物理失真。",
       VB_MINING_TEMP_BASELINE: "过长时间基线会在活跃工作面内部积累多周期不可解缠条纹。",
@@ -167,7 +167,7 @@ export const insarPresets = {
     },
     warnings: {
       INSAR_WARN_HEIGHT_CORRELATION_FORBIDDEN: {
-        message: "平坦盆地或火山体上 height_correlation 条件病态，会吞噬真实形变信号。",
+        message: "平坦盆地或火山体上高程相关经验改正条件病态，会吞噬真实形变信号。",
         mitigation: "将对流层延迟改正切换为 pyaps（ERA5）、gacos 或 opera。",
       },
       INSAR_WARN_FRINGE_ALIASING_POT_REQUIRED: {
@@ -212,7 +212,7 @@ export const insarPresets = {
     urban_subsidence: {
       label: "城市/平原地面沉降",
       summary: "高相干城市盆地与冲积平原，受地下水开采驱动并伴随季节性含水层回弹。",
-      rationale: "平坦盆地缺乏高程动态范围，height_correlation 易将真实沉降混入地形回归；建议采用 ERA5/PyAPS 与年周项（1.0 yr）分离季节性回弹。",
+      rationale: "平坦盆地缺乏高程动态范围，高程相关经验改正易将真实沉降混入地形回归；建议采用 ERA5/PyAPS 与年周项（1.0 yr）分离季节性回弹。",
     },
     alpine_vegetated_landslide: {
       label: "高山峡谷/植被滑坡",
@@ -227,7 +227,7 @@ export const insarPresets = {
     volcanic_deformation: {
       label: "火山充排形变与喷发",
       summary: "高起伏火山体，山顶充排形变与高程高度共线并可能伴随喷发阶跃。",
-      rationale: "火山充排形变与高程强共线，严禁使用 height_correlation 吞噬信号；应采用 PyAPS/GACOS 并为喷发或岩墙侵入配置阶跃日期。",
+      rationale: "火山充排形变与高程强共线，严禁使用高程相关经验改正吞噬信号；应采用 PyAPS/GACOS 并为喷发或岩墙侵入配置阶跃日期。",
     },
     permafrost_seasonal_freeze_thaw: {
       label: "高寒冻土季节冻融",
@@ -244,7 +244,7 @@ export const insarPresets = {
     coseismic_deramp: "同震/震后严禁开启去趋势：线性/二次去趋势会抹除真实远场弹性形变信号。",
     volcano_deramp: "火山形变慎用去趋势：可能滤除长波长深部岩浆房膨胀或收缩信号。",
     permafrost_deramp: "高寒冻土不宜开启去趋势：会削弱大范围区域冻胀与融沉梯度。",
-    tropo_height_correlation_bias: "城市沉降/火山场景避免 height_correlation：高程相关拟合易与形变信号混淆。",
+    tropo_height_correlation_bias: "城市沉降/火山场景避免高程相关经验改正：高程相关拟合易与形变信号混淆。",
     l_band_ionosphere_off: "L 波段 NISAR 建议开启电离层校正：关闭后会残留显著长波长电离层相位误差。",
     nisar_zero_redundancy_coh: "标准 NISAR GUNW 零冗余链路建议使用 avgSpatialCoh 替代 temporalCoherence。",
     coseismic_missing_step_date: "已开启 DEM 残差改正，建议填写主震/喷发日期以免阶跃污染拟合。",
