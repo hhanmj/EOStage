@@ -175,9 +175,11 @@ export function buildContinuousLegendVisual(entry: {
     (entry.zeroAnchored === true ||
       (entry.zeroAnchored !== false && hasCrameri && isCrameriZeroAnchored(entry.colormapId!)));
   const zeroPct = isZeroAnchored ? ((-entry.min) / (entry.max - entry.min)) * 100 : null;
-  const gradientCss = hasCrameri
-    ? getCrameriLegendGradient(entry.colormapId!, zeroPct)
-    : `linear-gradient(90deg, ${entry.palette.map(normalizePaletteColor).join(", ")})`;
+  const useExactPaletteStops = entry.palette.length >= 32;
+  const gradientCss =
+    !useExactPaletteStops && hasCrameri
+      ? getCrameriLegendGradient(entry.colormapId!, zeroPct)
+      : `linear-gradient(90deg, ${entry.palette.map(normalizePaletteColor).join(", ")})`;
   return { gradientCss, zeroPct, isZeroAnchored };
 }
 

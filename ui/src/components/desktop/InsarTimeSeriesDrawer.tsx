@@ -28,10 +28,12 @@ import {
   insarTsWorkspaceSummary,
   isFiniteNumber,
   normalizeYyyyMmDd,
+  resolveTsSourcePayloadArgs,
   type InsarTsAuditInvariantsResponse,
   type InsarTsFitModel,
   type InsarTsInvariantFlag,
   type InsarTsQueryProfileResponse,
+  type InsarTsSource,
   type InsarTsWorkspaceSummaryResponse,
 } from "@/lib/insarTsBridge";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
@@ -170,6 +172,7 @@ export interface InsarTimeSeriesDrawerProps {
   onChangePinnedPoints?: Dispatch<SetStateAction<PinnedPixelSeriesInput[]>>;
   workspaceDir?: string | null;
   mintpyRelDir?: string | null;
+  source?: InsarTsSource | null;
   condaEnvPath?: string | null;
   activeTab?: "point" | "profile";
   onChangeActiveTab?: (tab: "point" | "profile") => void;
@@ -182,6 +185,10 @@ export interface InsarTimeSeriesDrawerProps {
   onExportProfileCsvOverride?: (csv: string, filename: string) => void;
   /** Verified per-epoch atmospheric sounding points for optional ERA5 Wet Delay overlay. */
   atmosphericSeries?: readonly InsarAtmosphericEpochPoint[] | null;
+  /** Compact layout for the Map Workbench bottom dock so curve + KPIs + actions fit without scroll. */
+  compact?: boolean;
+  /** Custom empty-state hint (used in Module 05 where no map canvas is directly visible). */
+  emptyHint?: string;
   svgTestId?: string;
   onClose?: () => void;
   className?: string;
@@ -228,6 +235,7 @@ export function InsarTimeSeriesDrawer({
   onChangePinnedPoints,
   workspaceDir = null,
   mintpyRelDir = "mintpy",
+  source = null,
   condaEnvPath = null,
   activeTab: controlledTab,
   onChangeActiveTab,
@@ -239,11 +247,14 @@ export function InsarTimeSeriesDrawer({
   onRequestPickTransectEndpoint,
   onExportProfileCsvOverride,
   atmosphericSeries = null,
+  compact = false,
+  emptyHint,
   svgTestId = "insar-pixel-timeseries-svg",
   onClose,
   className,
 }: InsarTimeSeriesDrawerProps) {
   const { t } = useI18n();
+  const chartH = compact ? 156 : CHART_H;
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [chartWidth, setChartWidth] = useState<number>(DEFAULT_CHART_W);
   const [showDataTable, setShowDataTable] = useState(false);
@@ -285,6 +296,10 @@ export function InsarTimeSeriesDrawer({
     pixelData.dates.length > 0;
 
   const resolvedMintpyRelDir = (mintpyRelDir ?? "").trim() || "mintpy";
+  const resolvedSourceKey =
+    source?.kind === "cf_grid"
+      ? `cf:${source.cfGridRelPath.trim()}`
+      : `mp:${source?.mintpyRelDir.trim() || resolvedMintpyRelDir}`;
 
   // Never double-subtract when the backend already applied compare_reference.
   const effectiveLocalRef =
@@ -334,7 +349,7 @@ export function InsarTimeSeriesDrawer({
     setProfileFlags([]);
     setActiveProfileResult(null);
     setShowEra5Overlay(false);
-  }, [condaEnvPath, workspaceDir, resolvedMintpyRelDir]);
+  }, [condaEnvPath, workspaceDir, resolvedSourceKey]);
 
   const series = useMemo(
     () =>
@@ -439,7 +454,7 @@ export function InsarTimeSeriesDrawer({
     const maxY = niceAxis.max;
     const midY = (minY + maxY) / 2;
     const innerW = chartWidth - PAD_L - PAD_R;
-    const innerH = CHART_H - PAD_T - PAD_B;
+    const innerH = chartH - PAD_T - PAD_B;
     const n = series.valuesMm.length;
     const xs = series.dates.map((d, idx) => parseEpochYearFraction(d) ?? idx / 12);
     const xSpan = n > 1 ? xs[n - 1] - xs[0] : 0;
@@ -518,7 +533,7 @@ export function InsarTimeSeriesDrawer({
       midYCoord: mapY(midY),
       zeroY: mapY(0),
     };
-  }, [chartWidth, fittedSeries, pinnedPoints, rawByDate, series]);
+  }, [chartH, chartWidth, fittedSeries, pinnedPoints, rawByDate, series]);
 
   const era5Overlay = useMemo(() => {
     if (!geometry || !atmosphericSeries || atmosphericSeries.length === 0) {
@@ -652,7 +667,7 @@ export function InsarTimeSeriesDrawer({
     const span = rawMax - rawMin;
     const minV = span > 1e-9 ? rawMin : rawMin - 1;
     const maxV = span > 1e-9 ? rawMax : rawMax + 1;
-    const innerH = CHART_H - PAD_T - PAD_B;
+    const innerH = chartH - PAD_T - PAD_B;
     const mapEra5Y = (v: number) => PAD_T + ((maxV - v) / (maxV - minV)) * innerH;
 
     let segOpen = false;
@@ -678,7 +693,7 @@ export function InsarTimeSeriesDrawer({
       sourceLabel: formatSource(usedSources),
       ambiguousDayCount,
     };
-  }, [atmosphericSeries, geometry, pixelData?.dates]);
+  }, [atmosphericSeries, chartH, geometry, pixelData?.dates]);
 
   const combinedFlags = useMemo(
     () =>
@@ -786,7 +801,7 @@ export function InsarTimeSeriesDrawer({
       const baseReq = {
         workspace_dir: workspaceDir.trim(),
         conda_env_path: condaEnvPath,
-        mintpy_rel_dir: resolvedMintpyRelDir,
+        ...resolveTsSourcePayloadArgs(source, resolvedMintpyRelDir),
       };
       const auditReq = {
         ...baseReq,
@@ -840,7 +855,11 @@ export function InsarTimeSeriesDrawer({
     <section
       data-testid="insar-timeseries-drawer"
       aria-label={t("panels.hyp3.tsDrawerTitle")}
-      className={cn("rounded-sp-md border border-sp-line bg-sp-card p-3.5 space-y-2.5", className)}
+      className={cn(
+        "rounded-sp-md border border-sp-line bg-sp-card",
+        compact ? "p-2.5 space-y-1.5" : "p-3.5 space-y-2.5",
+        className,
+      )}
     >
       {/* Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1096,11 +1115,14 @@ export function InsarTimeSeriesDrawer({
           ) : isValidPixel && pixelData && series ? (
             <div
               data-testid="insar-ts-drawer-layout"
-              className="grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] gap-4 items-stretch"
+              className={cn(
+                "grid grid-cols-1 items-stretch",
+                compact ? "lg:grid-cols-[276px_minmax(0,1fr)] gap-3" : "lg:grid-cols-[260px_minmax(0,1fr)] gap-4",
+              )}
             >
-              <div className="flex flex-col justify-between gap-2.5">
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
+              <div className={cn("flex flex-col justify-between", compact ? "gap-1.5" : "gap-2.5")}>
+                <div className={compact ? "space-y-1" : "space-y-1.5"}>
+                  <div className={cn("flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5", compact ? "py-1" : "py-1.5")}>
                     <span className="text-xs text-sp-text-muted whitespace-nowrap">
                       {t("panels.hyp3.kpiLosVelocity")}
                     </span>
@@ -1184,7 +1206,7 @@ export function InsarTimeSeriesDrawer({
                   </div>
 
                   {isFiniteNumber(pixelData.dem_height_m) && (
-                    <div className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5">
+                    <div className={cn("flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5", compact ? "py-1" : "py-1.5")}>
                       <span className="text-xs text-sp-text-muted">
                         {t("panels.hyp3.tsDemHeightLabel")}
                       </span>
@@ -1198,7 +1220,7 @@ export function InsarTimeSeriesDrawer({
                   )}
 
                   {(isFiniteNumber(pixelData.wavelength_m) || pixelData.orbit_direction) && (
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1.5 text-xs font-mono tabular-nums text-sp-text-secondary">
+                    <div className={cn("flex flex-wrap items-center justify-between gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-mono tabular-nums text-sp-text-secondary", compact ? "py-1" : "py-1.5")}>
                       {isFiniteNumber(pixelData.wavelength_m) && (
                         <span data-testid="insar-ts-drawer-wavelength">
                           λ {(pixelData.wavelength_m * 100).toFixed(2)} cm
@@ -1213,7 +1235,7 @@ export function InsarTimeSeriesDrawer({
                   )}
                 </div>
 
-                <div className="space-y-1.5 rounded-sp-sm border border-sp-line bg-sp-surface p-2">
+                <div className={cn("space-y-1.5 rounded-sp-sm border border-sp-line bg-sp-surface", compact ? "p-1.5" : "p-2")}>
                   {referencePixel && (
                     <div
                       data-testid="insar-ts-active-ref-pill"
@@ -1383,8 +1405,8 @@ export function InsarTimeSeriesDrawer({
                     <div ref={chartContainerRef} className="w-full min-w-0">
                       <svg
                         data-testid={svgTestId}
-                        viewBox={`0 0 ${chartWidth} ${CHART_H}`}
-                        className="block w-full h-[220px] select-none"
+                        viewBox={`0 0 ${chartWidth} ${chartH}`}
+                        className={cn("block w-full", compact ? "h-[156px]" : "h-[220px]", "select-none")}
                         role="img"
                         aria-label={t("panels.hyp3.tsDrawerChartAria")}
                         onMouseLeave={() => setHoverIdx(null)}
@@ -1392,7 +1414,7 @@ export function InsarTimeSeriesDrawer({
                         {geometry.yTicks.map((tick) => {
                           const isZero = Math.abs(tick.valueMm) < 1e-9;
                           const isEdge =
-                            Math.abs(tick.y - PAD_T) < 1 || Math.abs(tick.y - (CHART_H - PAD_B)) < 1;
+                            Math.abs(tick.y - PAD_T) < 1 || Math.abs(tick.y - (chartH - PAD_B)) < 1;
                           return (
                             <g key={`ytick-${tick.valueMm}`}>
                               <line
@@ -1473,7 +1495,7 @@ export function InsarTimeSeriesDrawer({
                             x1={activeHover.x}
                             x2={activeHover.x}
                             y1={PAD_T}
-                            y2={CHART_H - PAD_B}
+                            y2={chartH - PAD_B}
                             stroke="var(--sp-text-muted)"
                             strokeDasharray="2,2"
                             strokeWidth={1}
@@ -1484,7 +1506,7 @@ export function InsarTimeSeriesDrawer({
                             {geometry.xLabelIndexes.has(idx) && (
                               <text
                                 x={pt.x}
-                                y={CHART_H - 10}
+                                y={chartH - 10}
                                 textAnchor={
                                   idx === 0
                                     ? "start"
@@ -1583,7 +1605,7 @@ export function InsarTimeSeriesDrawer({
               data-testid="insar-ts-drawer-empty-prompt"
               className="rounded-sp-sm border border-dashed border-sp-line bg-sp-surface/50 px-3 py-4 text-center text-xs text-sp-text-muted"
             >
-              {t("panels.hyp3.inversionPixelSelectPrompt")}
+              {emptyHint ?? t("panels.hyp3.inversionPixelSelectPrompt")}
             </div>
           )}
         </>
@@ -1594,6 +1616,7 @@ export function InsarTimeSeriesDrawer({
         <InsarProfileTransectPanel
           workspaceDir={workspaceDir}
           mintpyRelDir={resolvedMintpyRelDir}
+          source={source}
           condaEnvPath={condaEnvPath}
           startPoint={transectStart}
           endPoint={transectEnd}
@@ -1604,6 +1627,7 @@ export function InsarTimeSeriesDrawer({
           onInvariantFlagsChange={setProfileFlags}
           onProfileResult={setActiveProfileResult}
           onExportCsvOverride={onExportProfileCsvOverride}
+          compact={compact}
         />
       )}
 

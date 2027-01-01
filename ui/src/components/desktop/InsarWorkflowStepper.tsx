@@ -144,12 +144,12 @@ export function InsarWorkflowStepper({
     <nav
       data-testid="insar-workflow-stepper"
       aria-label={t("shell.titlebar.routes.insar")}
-      className="h-11 shrink-0 border-b border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 overflow-x-auto select-none"
+      className="h-11 shrink-0 border-b border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-2 overflow-hidden select-none"
     >
       {/* Left: Compact Horizontal Steps 01 -> 02 -> 03 -> 04 -> 05 */}
       <div
         data-testid="insar-compose-subview-track"
-        className="flex items-center gap-1 min-w-0 shrink-0"
+        className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto no-scrollbar"
       >
         {steps.map((step, idx) => {
           const isActive = activeModule === step.key;
@@ -199,7 +199,7 @@ export function InsarWorkflowStepper({
                 >
                   {step.key}
                 </span>
-                <span className="hidden lg:inline">{t(step.labelKey)}</span>
+                <span className="hidden xl:inline">{t(step.labelKey)}</span>
                 {step.done && !isActive && (
                   <Check
                     aria-hidden="true"
@@ -255,18 +255,18 @@ export function InsarWorkflowStepper({
             type="button"
             data-testid="insar-env-setup-earthdata-btn"
             onClick={onOpenAccountSettings}
-            className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-warning-text/35 bg-sp-warning-bg/70 px-2.5 text-xs font-medium text-sp-warning-text hover:bg-sp-warning-bg whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex h-7 max-w-[180px] items-center gap-1.5 rounded-sp-sm border border-sp-warning-text/35 bg-sp-warning-bg/70 px-2.5 text-xs font-medium text-sp-warning-text hover:bg-sp-warning-bg whitespace-nowrap shrink-0 cursor-pointer"
             title={`${t("panels.hyp3.envEarthdataLabel")} · ${creditsSummary}`}
           >
             <span
               aria-hidden="true"
               className="h-2 w-2 rounded-full shrink-0 bg-sp-warning-text"
             />
-            <span>Earthdata</span>
-            <span data-testid="hyp3-credits-badge" className="font-semibold">
+            <span className="shrink-0">Earthdata</span>
+            <span data-testid="hyp3-credits-badge" className="min-w-0 truncate font-semibold">
               {creditsSummary}
             </span>
-            <span className="hidden xl:inline font-semibold">
+            <span className="hidden xl:inline shrink-0 font-semibold">
               {t("panels.hyp3.envConfigureAction")} →
             </span>
           </button>

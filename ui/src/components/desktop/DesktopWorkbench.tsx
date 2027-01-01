@@ -771,8 +771,13 @@ import { Loader2, KeyRound,
   Download as DownloadIcon,
   Settings as SettingsIcon,
   Blocks,
+  Box,
   Layers,
 } from "lucide-react";
+import { InsarCfGridMountPanel } from "./InsarCfGridMountPanel";
+import { InsarTimeSeriesDrawer } from "./InsarTimeSeriesDrawer";
+import { useCfGridInspection } from "@/lib/useCfGridInspection";
+import { listInsarProjects } from "@/shell/api/insarProject";
 import { InsarFringesIcon } from "@/components/icons/InsarIcons";
 import {
   buildUnifiedSearchRequest,
@@ -2163,6 +2168,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [insarMapApplyingRef, setInsarMapApplyingRef] = useState<boolean>(false);
   const [insarMapFocusRequest, setInsarMapFocusRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const [insarMapStageNonce, setInsarMapStageNonce] = useState(0);
+  const [cfGridPanelOpen, setCfGridPanelOpen] = useState(false);
   const insarMapGenTrackerRef = useRef(createInsarMapGenerationTracker());
   const insarMapDisplayGenRef = useRef(0);
   const insarMapOverlayActiveIdRef = useRef<string | null>(null);
@@ -5316,6 +5322,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         managedByInsarMapBinding: true,
       });
       setInsarMapInspectMode(caps.supportsPixelQuery ? "query" : "off");
+      if (caps.supportsPixelQuery) {
+        cfGridInspection.setPickingTransectEndpoint(null);
+        cfGridInspection.setInspectActive(false);
+      }
       setInsarMapPixelData(null);
       setInsarMapDinsarPixelData(null);
       setInsarMapInspectError(null);
@@ -5419,7 +5429,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               managedByInsarMapBinding: true,
             });
           }
-          setInsarMapInspectMode("query");
+          if (!cfGridTakesMapClicksRef.current) {
+            setInsarMapInspectMode("query");
+          }
           await queryInsarMapPixel(mergedRefOverlay, lat, lon);
           return;
         }
@@ -5555,7 +5567,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         );
         if (px && px.status === "ok") {
           setInsarMapCompareRefLalo(candRef);
-          setInsarMapInspectMode("query");
+          if (!cfGridTakesMapClicksRef.current) {
+            setInsarMapInspectMode("query");
+          }
         }
         return;
       }
@@ -5951,7 +5965,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           unifiedMapLayerStore.setLayerOpacity("manual", insarMapOverlay.id, opacity);
         }
       },
-      onChangeInspectMode: setInsarMapInspectMode,
+      onChangeInspectMode: (mode) => {
+        if (mode !== "off") {
+          cfGridInspection.setPickingTransectEndpoint(null);
+          cfGridInspection.setInspectActive(false);
+        }
+        setInsarMapInspectMode(mode);
+      },
       onLocateLayer: () => {
         setInsarMapFocusRequest((prev) => ({
           bbox: insarMapOverlay.boundsWgs84,
@@ -17338,6 +17358,171 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return null;
   }, [activeAgentSessionId, activeWorkspaceV2Id, agentOpenSessionId, paletteSessions, paletteWorkspaces]);
 
+  const [insarReportedRoots, setInsarReportedRoots] = useState<readonly string[]>([]);
+  const [preloadedProjectRoots, setPreloadedProjectRoots] = useState<readonly string[]>([]);
+  const [activeInsarWorkspaceDir, setActiveInsarWorkspaceDir] = useState<string | null>(null);
+
+  // Cold map-route preload of persisted InSAR project roots so project-only
+  // pending_reattach CF-grid layers restore before visiting the InSAR page.
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const list = await listInsarProjects();
+        if (!active || !Array.isArray(list)) return;
+        const roots = list
+          .map((item) => item?.root_dir?.trim())
+          .filter((dir): dir is string => Boolean(dir));
+        setPreloadedProjectRoots((prev) => {
+          if (prev.length === roots.length && prev.every((v, i) => v === roots[i])) {
+            return prev;
+          }
+          return roots;
+        });
+      } catch {
+        // Non-fatal in non-Tauri or unit-test environments without project registry.
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+  const handleInsarWorkspaceRootsChange = useCallback(
+    (roots: readonly string[], activeWsDir: string | null) => {
+      setInsarReportedRoots((prev) => {
+        if (prev.length === roots.length && prev.every((v, i) => v === roots[i])) {
+          return prev;
+        }
+        return roots;
+      });
+      setActiveInsarWorkspaceDir((prev) => (prev === activeWsDir ? prev : activeWsDir));
+    },
+    [],
+  );
+
+  const cfGridAuthorizedWorkspaceDirs = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const push = (raw: string | null | undefined) => {
+      const trimmed = raw?.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      out.push(trimmed);
+    };
+    push(activeWorkspace?.folder);
+    push(insarMapOverlay?.workspaceDir);
+    push(activeInsarWorkspaceDir);
+    for (const r of insarReportedRoots) {
+      push(r);
+    }
+    for (const r of preloadedProjectRoots) {
+      push(r);
+    }
+    for (const ws of paletteWorkspaces) {
+      push(ws.folder);
+    }
+    return out;
+  }, [
+    activeInsarWorkspaceDir,
+    activeWorkspace?.folder,
+    insarMapOverlay?.workspaceDir,
+    insarReportedRoots,
+    paletteWorkspaces,
+    preloadedProjectRoots,
+  ]);
+
+  const cfGridMapWorkspaceDir = useMemo(() => {
+    const ws = activeWorkspace?.folder?.trim();
+    if (ws) return ws;
+    const legacy = insarMapOverlay?.workspaceDir?.trim();
+    if (legacy) return legacy;
+    for (const w of paletteWorkspaces) {
+      const f = w.folder?.trim();
+      if (f) return f;
+    }
+    for (const r of preloadedProjectRoots) {
+      const f = r.trim();
+      if (f) return f;
+    }
+    return null;
+  }, [activeWorkspace?.folder, insarMapOverlay?.workspaceDir, paletteWorkspaces, preloadedProjectRoots]);
+
+  const cfGridWorkspaceDir = cfGridMapWorkspaceDir;
+
+  const cfGridInspection = useCfGridInspection({
+    mapWorkspaceId: "manual",
+    currentMapWorkspaceDir: cfGridMapWorkspaceDir,
+    currentInsarWorkspaceDir: activeInsarWorkspaceDir,
+    authorizedWorkspaceDirs: cfGridAuthorizedWorkspaceDirs,
+  });
+
+  const cfGridTakesMapClicksRef = useRef(false);
+  cfGridTakesMapClicksRef.current =
+    cfGridInspection.inspectActive || cfGridInspection.pickingTransectEndpoint !== null;
+
+  const cfDrawerVisible = Boolean(
+    cfGridInspection.drawerOpen &&
+      cfGridInspection.activeTarget &&
+      cfGridInspection.activeSource,
+  );
+  const cfDrawerBoxRef = useRef<HTMLDivElement | null>(null);
+  const [cfDrawerSafeBottomPx, setCfDrawerSafeBottomPx] = useState(0);
+
+  useEffect(() => {
+    if (!cfDrawerVisible) {
+      setCfDrawerSafeBottomPx(0);
+      return;
+    }
+    const el = cfDrawerBoxRef.current;
+    if (!el) return;
+    const update = () => {
+      const h = el.getBoundingClientRect().height;
+      setCfDrawerSafeBottomPx(h > 0 ? Math.ceil(h) + 16 : 0);
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [cfDrawerVisible]);
+
+  // Centrally enforce mutual exclusion: whenever CF inspection or transect picking
+  // becomes active from either Map Workbench or Module 05, release legacy inspection.
+  useEffect(() => {
+    if (cfGridInspection.inspectActive || cfGridInspection.pickingTransectEndpoint !== null) {
+      setInsarMapInspectMode("off");
+    }
+  }, [cfGridInspection.inspectActive, cfGridInspection.pickingTransectEndpoint]);
+
+  const handleSelectCfGridInspectSource = useCallback(
+    (sel: Parameters<NonNullable<React.ComponentProps<typeof InsarCfGridMountPanel>["onSelectInspectSource"]>>[0]) => {
+      if (sel && sel.source.kind === "cf_grid") {
+        setInsarMapInspectMode("off");
+        cfGridInspection.selectTarget({
+          workspaceDir: sel.workspaceDir,
+          cfGridRelPath: sel.source.cfGridRelPath,
+          layerId: sel.layerId,
+          ownerContext: "map",
+          displayName: sel.entry?.display_name,
+          entry: sel.entry,
+          overlay: sel.overlay,
+        });
+      } else {
+        cfGridInspection.selectTarget(null);
+      }
+    },
+    [cfGridInspection.selectTarget],
+  );
+
+  const handleNavigateToMapFromInsar = useCallback(() => {
+    setDownloadDrawerOpen(false);
+    navigate("workbench");
+  }, [navigate]);
+
+  const handleCfGridFocusBounds = useCallback((bbox: Bbox) => {
+    setInsarMapFocusRequest((prev) => ({ bbox, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
+
   const catalogWorkspaceId = useMemo(() => {
     if (effectivePageRoute === "agent") {
       const sessId = agentOpenSessionId ?? activeAgentSessionId;
@@ -17904,7 +18089,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           {workbenchMountReady && (
             <div
               data-testid="map-workbench-page"
-              className={cn("flex flex-1 min-w-0 h-full overflow-hidden flex-col", (route === "settings" || effectivePageRoute !== "workbench") && "hidden")}
+              className={cn("relative flex flex-1 min-w-0 h-full overflow-hidden flex-col", (route === "settings" || effectivePageRoute !== "workbench") && "hidden")}
             >
               {/* Failover Banner */}
               {failoverBanner && (
@@ -18240,6 +18425,63 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onPreviewWaybackOverlay={setWaybackPreviewOverlay}
               insarMapStageNonce={insarMapStageNonce}
               insarMapBinding={insarMapBinding}
+              cfGridInspectActive={Boolean(
+                cfGridInspection.activeTarget &&
+                  (cfGridInspection.pickingTransectEndpoint !== null ||
+                    (cfGridInspection.inspectActive && cfGridInspection.activeLayerVisible)),
+              )}
+              cfGridPickingTransect={cfGridInspection.pickingTransectEndpoint !== null}
+              onCfGridMapClick={(lat, lon) => {
+                void cfGridInspection.handleMapClick(lat, lon);
+              }}
+              cfGridTransectGeoJson={cfGridInspection.transectGeoJson}
+              layerManagerExtraHeaderActions={
+                <button
+                  type="button"
+                  data-testid="map-cf-grid-toggle-btn"
+                  aria-pressed={cfGridPanelOpen}
+                  title={translate("panels.cfGrid.triggerTitle")}
+                  aria-label={translate("panels.cfGrid.triggerTitle")}
+                  onClick={() => setCfGridPanelOpen((prev) => !prev)}
+                  className={cn(
+                    "inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-sp-sm border px-1.5 text-xs transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-text-secondary",
+                    cfGridPanelOpen
+                      ? "border-sp-accent bg-sp-accent/15 text-sp-accent font-medium"
+                      : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+                  )}
+                >
+                  <Box className="h-3 w-3 shrink-0" />
+                  <span>{translate("panels.cfGrid.triggerButton")}</span>
+                </button>
+              }
+              extraMapOverlays={
+                cfGridPanelOpen ? (
+                  <div
+                    data-testid="cf-grid-safe-bounds"
+                    className="pointer-events-none absolute inset-x-0 z-[795]"
+                    style={{
+                      top: "var(--eo-map-overlay-safe-top, 0px)",
+                      bottom: cfDrawerSafeBottomPx,
+                    }}
+                  >
+                    <InsarCfGridMountPanel
+                      workspaceDir={cfGridWorkspaceDir}
+                      mapWorkspaceId="manual"
+                      ownerContext="map"
+                      floating={true}
+                      insets={{ top: 12, right: 12, bottom: 12, left: 12 }}
+                      onFocusBounds={handleCfGridFocusBounds}
+                      activeTarget={cfGridInspection.activeTarget}
+                      getSelectionIntentRev={cfGridInspection.getSelectionIntentRev}
+                      onSelectInspectSource={handleSelectCfGridInspectSource}
+                      onClearInspectSourceIfMatches={cfGridInspection.clearTargetIfMatches}
+                      onOpenDrawer={cfGridInspection.openDrawer}
+                      onClose={() => setCfGridPanelOpen(false)}
+                      className="pointer-events-auto"
+                    />
+                  </div>
+                ) : null
+              }
               localPmTiles={activeLocalPmTiles}
               onLocalPmTilesChange={applyActiveLocalPmTiles}
               inlineLoginError={inlineLoginError}
@@ -18309,6 +18551,60 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 });
               }}
             />
+            {cfDrawerVisible &&
+              cfGridInspection.activeTarget &&
+              cfGridInspection.activeSource && (
+                <div className="pointer-events-none absolute inset-0 z-[805]">
+                  <div
+                    ref={cfDrawerBoxRef}
+                    data-testid="cf-grid-drawer-dock"
+                    className="pointer-events-auto absolute bottom-3 left-3 right-3 max-h-[46vh] overflow-y-auto shadow-overlay rounded-sp-md space-y-1.5 bg-sp-card/95 backdrop-blur-md"
+                  >
+                    {cfGridInspection.pointLoading && (
+                      <div
+                        data-testid="cf-grid-point-loading"
+                        className="rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 text-xs text-sp-text-secondary"
+                      >
+                        {translate("panels.cfGrid.queryLoading")}
+                      </div>
+                    )}
+                    {cfGridInspection.pointError && (
+                      <div
+                        role="alert"
+                        data-testid="cf-grid-point-error"
+                        className="rounded-sp-sm border border-sp-danger-strong/40 bg-sp-danger-bg px-3 py-1.5 text-xs text-sp-danger-text"
+                      >
+                        {translate("panels.cfGrid.queryErrorPrefix", {
+                          message: cfGridInspection.pointError,
+                        })}
+                      </div>
+                    )}
+                    <InsarTimeSeriesDrawer
+                      compact
+                      workspaceDir={cfGridInspection.activeTarget.workspaceDir}
+                      source={cfGridInspection.activeSource}
+                      pixelData={cfGridInspection.pixelData}
+                      referencePixel={cfGridInspection.referencePixel}
+                      onSetReferencePixel={cfGridInspection.handleSetReferencePixel}
+                      onResetReferencePixel={cfGridInspection.handleResetReferencePixel}
+                      fitModel={cfGridInspection.fitModel}
+                      onChangeFitModel={cfGridInspection.handleChangeFitModel}
+                      stepDate={cfGridInspection.stepDate}
+                      appliedStepDate={cfGridInspection.appliedStepDate}
+                      onChangeStepDate={cfGridInspection.handleChangeStepDate}
+                      pinnedPoints={cfGridInspection.pinnedPoints}
+                      onChangePinnedPoints={cfGridInspection.setPinnedPoints}
+                      transectStart={cfGridInspection.transectStart}
+                      transectEnd={cfGridInspection.transectEnd}
+                      onChangeTransectStart={cfGridInspection.setTransectStart}
+                      onChangeTransectEnd={cfGridInspection.setTransectEnd}
+                      pickingTransectEndpoint={cfGridInspection.pickingTransectEndpoint}
+                      onRequestPickTransectEndpoint={cfGridInspection.setPickingTransectEndpoint}
+                      onClose={cfGridInspection.closeInspection}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -18368,6 +18664,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }}
                 onPushToMap={handlePushInsarToMap}
                 onPreviewExportOnMap={handlePreviewInsarExportOnMap}
+                cfGridInspection={cfGridInspection}
+                onNavigateToMap={handleNavigateToMapFromInsar}
+                onInsarWorkspaceRootsChange={handleInsarWorkspaceRootsChange}
+                preloadedWorkspaceRoots={preloadedProjectRoots}
                 onSubmitted={() => void taskOverviewSource.refreshNow()}
                 onDownloadCompleted={() => void taskOverviewSource.refreshNow()}
               />

@@ -19,6 +19,11 @@ use crate::ifg_manifest::IfgManifestRuntimeState;
 use crate::insar_project::{
     InsarProjectRuntimeState, INSAR_PROJECTS_INDEX_FILENAME, INSAR_PROJECT_MANIFEST_FILENAME,
 };
+use crate::insar_ts_cf_overlay::{
+    list_cf_grids_in_workspace, render_cf_grid_overlay_in_workspace, AuthorizedWorkspaceRoot,
+    ListCfGridsRequest, ListCfGridsResponse, RenderCfGridOverlayRequest,
+    RenderCfGridOverlayResponse,
+};
 use crate::insar_ts_engine::{
     default_engine_with_trusted_env, AuditInvariantsRequest, AuditInvariantsResponse,
     QueryPointRequest, QueryPointResponse, QueryProfileRequest, QueryProfileResponse,
@@ -96,6 +101,20 @@ pub struct InsarTsAuditInvariantsIpcRequest {
     pub conda_env_path: Option<String>,
     #[serde(flatten)]
     pub query: AuditInvariantsRequest,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InsarTsListCfGridsIpcRequest {
+    pub workspace_dir: String,
+    #[serde(flatten)]
+    pub query: ListCfGridsRequest,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InsarTsRenderCfGridOverlayIpcRequest {
+    pub workspace_dir: String,
+    #[serde(flatten)]
+    pub query: RenderCfGridOverlayRequest,
 }
 
 fn map_ts_error(err: TsEngineError) -> ShellError {
@@ -443,6 +462,214 @@ pub async fn insar_ts_audit_invariants(
         default_engine_with_trusted_env(data_dir, request.conda_env_path)
             .audit_invariants(&ws_root, &request.query)
             .map_err(map_ts_error)
+    })
+    .await
+}
+
+#[cfg(unix)]
+fn open_dir_identity_nofollow(path: &Path) -> Result<(u64, u64), TsEngineError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        TsEngineError::new(
+            "INV-BOUNDS-007",
+            "authorized workspace root contains invalid NUL byte",
+        )
+    })?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "authorized workspace root could not be pinned without following symlinks",
+        ));
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let fstat_rc = unsafe { libc::fstat(fd, &mut st) };
+    unsafe {
+        libc::close(fd);
+    }
+    if fstat_rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "authorized workspace root must be a non-symlink directory",
+        ));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
+fn collect_authorized_workspace_sources(
+    app: &tauri::AppHandle,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), TsEngineError> {
+    let data_dir = app
+        .try_state::<ApplicationServiceState>()
+        .map(|s| crate::application::resolve_app_data_dir(&s));
+    let mut v2_roots: Vec<PathBuf> = Vec::new();
+    let mut materialized: Vec<PathBuf> = Vec::new();
+    let mut any_registry = false;
+
+    if let Some(host) = app.try_state::<AgentHostState>() {
+        any_registry = true;
+        if let Ok(Ok(roots)) = host.application().with_store(|s| {
+            let workspaces = s.list_workspaces(false).map_err(|e| e.to_string())?;
+            let collected = workspaces
+                .into_iter()
+                .map(|ws| {
+                    ws.root_dir
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| {
+                            let sr = Path::new(&ws.scratch_root);
+                            sr.parent().unwrap_or(sr).to_path_buf()
+                        })
+                })
+                .collect::<Vec<_>>();
+            Ok::<Vec<PathBuf>, String>(collected)
+        }) {
+            v2_roots.extend(roots);
+        }
+    }
+
+    if let Some(data_dir_path) = data_dir.as_deref() {
+        if app.try_state::<IfgManifestRuntimeState>().is_some() {
+            any_registry = true;
+            materialized.extend(collect_manifest_authorized_workspaces(data_dir_path));
+        }
+
+        if app.try_state::<Hyp3RuntimeState>().is_some() {
+            any_registry = true;
+            materialized.extend(collect_hyp3_authorized_workspaces(data_dir_path));
+        }
+
+        if app.try_state::<InsarProjectRuntimeState>().is_some() {
+            any_registry = true;
+            materialized.extend(collect_project_authorized_workspaces(data_dir_path));
+        }
+    }
+
+    if !any_registry {
+        return Err(TsEngineError::new(
+            "INSAR_TS_HOST_UNAVAILABLE",
+            "workspace authorization registry is unavailable",
+        ));
+    }
+
+    Ok((v2_roots, materialized))
+}
+
+fn authorize_workspace_root_bound_from_sources(
+    raw_workspace_dir: &str,
+    v2_roots: &[PathBuf],
+    materialized_workspaces: &[PathBuf],
+) -> Result<AuthorizedWorkspaceRoot, TsEngineError> {
+    let trimmed = raw_workspace_dir.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "workspace_dir must be a non-empty authorized workspace path",
+        ));
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute() {
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "workspace_dir must be an absolute authorized workspace path",
+        ));
+    }
+    reject_symlink_ancestors(&candidate)?;
+    let cand_canon = crate::acp_host::strip_windows_verbatim_prefix(
+        &std::fs::canonicalize(&candidate).map_err(|_| {
+            TsEngineError::new(
+                "INV-BOUNDS-007",
+                "authorized workspace directory does not exist or is inaccessible",
+            )
+        })?,
+    );
+    if !cand_canon.is_dir() {
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "workspace_dir must point to an existing directory",
+        ));
+    }
+
+    #[cfg(unix)]
+    let cand_identity = open_dir_identity_nofollow(&cand_canon)?;
+
+    let matched = v2_roots
+        .iter()
+        .chain(materialized_workspaces.iter())
+        .any(|allowed| {
+            let Some(allowed_canon) = canonicalize_authorized_entry(allowed) else {
+                return false;
+            };
+            if allowed_canon != cand_canon {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                // Verify the kernel directory object identity directly against
+                // the registered root entry during authorization itself.
+                matches!(open_dir_identity_nofollow(&allowed_canon), Ok(id) if id == cand_identity)
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        });
+
+    if !matched {
+        return Err(TsEngineError::new(
+            "INV-BOUNDS-007",
+            "requested workspace_dir is not an authorized registered workspace",
+        ));
+    }
+
+    Ok(AuthorizedWorkspaceRoot {
+        path: cand_canon,
+        #[cfg(unix)]
+        unix_identity: Some(cand_identity),
+    })
+}
+
+fn authorize_workspace_root_bound(
+    app: &tauri::AppHandle,
+    raw_workspace_dir: &str,
+) -> Result<AuthorizedWorkspaceRoot, TsEngineError> {
+    let (v2_roots, materialized) = collect_authorized_workspace_sources(app)?;
+    authorize_workspace_root_bound_from_sources(raw_workspace_dir, &v2_roots, &materialized)
+}
+
+#[tauri::command]
+pub async fn insar_ts_list_cf_grids(
+    window: tauri::WebviewWindow,
+    request: InsarTsListCfGridsIpcRequest,
+) -> Res<ListCfGridsResponse> {
+    crate::commands::validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    run_blocking(move || {
+        let ws_root =
+            authorize_workspace_root_bound(&app, &request.workspace_dir).map_err(map_ts_error)?;
+        list_cf_grids_in_workspace(&ws_root, &request.query).map_err(map_ts_error)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn insar_ts_render_cf_grid_overlay(
+    window: tauri::WebviewWindow,
+    request: InsarTsRenderCfGridOverlayIpcRequest,
+) -> Res<RenderCfGridOverlayResponse> {
+    crate::commands::validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    run_blocking(move || {
+        let ws_root =
+            authorize_workspace_root_bound(&app, &request.workspace_dir).map_err(map_ts_error)?;
+        render_cf_grid_overlay_in_workspace(&ws_root, &request.query).map_err(map_ts_error)
     })
     .await
 }

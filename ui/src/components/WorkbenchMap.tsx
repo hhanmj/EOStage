@@ -176,6 +176,7 @@ import {
 } from "./map/MapSwipeCompareHud";
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
+import { resolveMapInspectClickRoute } from "@/lib/insarCfGridLayer";
 import {
   buildInsarOverlayMarkerGeoJson,
   INSAR_MARKER_LABEL_STYLE,
@@ -2046,6 +2047,18 @@ export interface WorkbenchMapProps {
   multiSourceActiveLegend?: MultiSourceActiveLegendSpec | null;
   /** Declarative InSAR velocity raster overlay & interactive pixel/reference binding. */
   insarMapBinding?: InsarMapOverlayBinding | null;
+  /** True when a mounted CF-1.8 `.nc` cube accepts pixel-click or transect-endpoint clicks. */
+  cfGridInspectActive?: boolean;
+  /** True when CF-1.8 transect endpoint picking owns map clicks unconditionally. */
+  cfGridPickingTransect?: boolean;
+  /** Callback fired on map click when CF-1.8 inspection or transect picking is active. */
+  onCfGridMapClick?: (lat: number, lon: number) => void;
+  /** Optional transient WGS84 GeoJSON displaying the active CF-1.8 transect A->B line & endpoints. */
+  cfGridTransectGeoJson?: Record<string, unknown> | null;
+  /** Optional extra action buttons injected into the layer manager header. */
+  layerManagerExtraHeaderActions?: ReactNode;
+  /** Optional floating overlays anchored strictly inside the map canvas viewport. */
+  extraMapOverlays?: ReactNode;
   /** Unified layer-store workspace id; strict isolation between manual and agent workbenches. */
   mapWorkspaceId?: MapWorkspaceId;
   /** Optional key that resets ephemeral map state and camera fit lock on Agent session switch. */
@@ -2267,6 +2280,12 @@ function WorkbenchMapComponent({
   multiSourceOverlayLayers = EMPTY_MULTISOURCE_OVERLAY_LAYERS,
   multiSourceActiveLegend = null,
   insarMapBinding = null,
+  cfGridInspectActive = false,
+  cfGridPickingTransect = false,
+  onCfGridMapClick,
+  cfGridTransectGeoJson = null,
+  layerManagerExtraHeaderActions,
+  extraMapOverlays,
   mapWorkspaceId = "manual",
   sessionResetKey,
   onToggleAgentLayer,
@@ -6426,6 +6445,86 @@ function WorkbenchMapComponent({
     };
   }, [mapWorkspaceId]);
 
+  // Sync optional CF-1.8 transect A->B endpoints & line as a transient MapLibre vector layer.
+  useEffect(() => {
+    const id = "transient:cf-grid-transect";
+    if (!cfGridTransectGeoJson) {
+      const cur = unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById[id];
+      if (cur && cur.metadata?.derivedByWorkbenchMap === true) {
+        if (!cur.removable) unifiedMapLayerStore.updateLayerMeta(mapWorkspaceId, id, { removable: true });
+        unifiedMapLayerStore.removeLayer(mapWorkspaceId, id);
+      }
+      return;
+    }
+    unifiedMapLayerStore.upsertLayer(
+      mapWorkspaceId,
+      {
+        id,
+        origin: "insar_product",
+        renderKind: "geojson_vector",
+        groupId: "vectors_top",
+        zSlot: "eostage-anchor-vector-top",
+        title: "cf-grid-transect",
+        pinned: true,
+        removable: false,
+        reorderable: false,
+        swipeEligible: false,
+        style: {
+          visible: true,
+          opacity: 1,
+          blendMode: "normal",
+          strokeColor: "#0f766e",
+          strokeWidth: 2.5,
+          fillColor: "#0f766e",
+        },
+        metadata: {
+          panelHidden: true,
+          derivedByWorkbenchMap: true,
+          ephemeral: true,
+          pointStyles: [
+            {
+              kind: "transect_start",
+              color: "#0284c7",
+              radius: 6,
+              strokeColor: "#ffffff",
+              strokeWidth: 2,
+            },
+            {
+              kind: "transect_end",
+              color: "#ea580c",
+              radius: 6,
+              strokeColor: "#ffffff",
+              strokeWidth: 2,
+            },
+          ],
+          labelStyle: {
+            field: "label",
+            color: "#0f172a",
+            haloColor: "#ffffff",
+            kinds: ["transect_start", "transect_end"],
+            size: 12,
+            offset: [0, -1.4],
+          },
+        },
+        payload: {
+          renderKind: "geojson_vector",
+          data: cfGridTransectGeoJson,
+          featureCount: Array.isArray((cfGridTransectGeoJson as { features?: unknown[] }).features)
+            ? (cfGridTransectGeoJson as { features: unknown[] }).features.length
+            : 0,
+        },
+      },
+      { autoZoom: false, placeOnTop: false, preserveExistingStyle: true },
+    );
+    return () => {
+      const cur = unifiedMapLayerStore.getWorkspaceSnapshot(mapWorkspaceId).layersById[id];
+      if (cur && cur.metadata?.derivedByWorkbenchMap === true) {
+        if (!cur.removable) unifiedMapLayerStore.updateLayerMeta(mapWorkspaceId, id, { removable: true });
+        unifiedMapLayerStore.removeLayer(mapWorkspaceId, id);
+      }
+    };
+  }, [cfGridTransectGeoJson, mapWorkspaceId]);
+
   // Forward controlled `swipeLeftLayer` / `swipeRightLayer` props into the unified
   // snapshot handed to `WorkbenchGlobeMap` so controlled swipe mounts identically.
   const unifiedWorkspaceForGlobe = useMemo(() => {
@@ -6601,14 +6700,20 @@ function WorkbenchMapComponent({
         hoverStore={hoverStore}
         swipePosition={unifiedSwipeState.positionPct}
         onSceneSelect={handleSceneSelect}
-        onMapClick={
-          insarMapBinding &&
-          insarMapBinding.inspectMode !== "off" &&
-          !drawActive &&
-          insarMapBinding.onMapInspectClick
-            ? insarMapBinding.onMapInspectClick
-            : undefined
-        }
+        onMapClick={(() => {
+          const route = resolveMapInspectClickRoute({
+            drawActive,
+            cfGridInspectActive,
+            cfGridPickingTransect,
+            legacyOverlayVisible: Boolean(insarMapBinding?.layer.visible),
+            legacyInspectMode: insarMapBinding?.inspectMode ?? "off",
+          });
+          if (route === "cf_grid" && onCfGridMapClick) return onCfGridMapClick;
+          if (route === "legacy_insar" && insarMapBinding?.onMapInspectClick) {
+            return insarMapBinding.onMapInspectClick;
+          }
+          return undefined;
+        })()}
         onSceneDoubleClick={handleSceneDoubleClick}
         onSceneHover={(sceneId, point) => {
           setLocalHoveredSceneId(sceneId);
@@ -7560,6 +7665,7 @@ function WorkbenchMapComponent({
         >
           <GisLayerManagerPanel
             workspaceId={mapWorkspaceId}
+            extraHeaderActions={layerManagerExtraHeaderActions}
             swipeSupported={true}
             hasColorbarLegend={rasterLegendEntries.length > 0}
             canEditAoi={canEditAoi && !drawDisabled}
@@ -7918,6 +8024,8 @@ function WorkbenchMapComponent({
           </button>
         </div>
       )}
+
+      {extraMapOverlays}
 
       <VectorFeaturePickerModal
         open={Boolean(pendingVectorPreview)}
