@@ -2630,6 +2630,7 @@ const KNOWN_INSAR_QC_METRICS: &[(&str, QcMetricValueKind)] = &[
     ("product_type", QcMetricValueKind::String),
     ("radar_wavelength_m", QcMetricValueKind::Number),
     ("reasons", QcMetricValueKind::Array),
+    ("residual_px", QcMetricValueKind::Number),
     ("resolution_m", QcMetricValueKind::Number),
     ("run_error_summary", QcMetricValueKind::String),
     ("run_id", QcMetricValueKind::String),
@@ -2718,6 +2719,7 @@ const KNOWN_OFFICIAL_QC_REPORT_FIELDS: &[(&str, QcMetricValueKind)] = &[
     ("pairs", QcMetricValueKind::Array),
     ("parallel_baseline_m", QcMetricValueKind::Number),
     ("pass_direction", QcMetricValueKind::String),
+    ("peak_rss_mb", QcMetricValueKind::Number),
     ("perp_baseline_m", QcMetricValueKind::Number),
     ("pixel_scale_m", QcMetricValueKind::Array),
     ("platform", QcMetricValueKind::String),
@@ -2726,12 +2728,23 @@ const KNOWN_OFFICIAL_QC_REPORT_FIELDS: &[(&str, QcMetricValueKind)] = &[
     ("pullback_manifest", QcMetricValueKind::String),
     ("qc_metrics", QcMetricValueKind::Object),
     ("qc_warnings", QcMetricValueKind::Array),
+    ("reference_yx", QcMetricValueKind::Array),
     ("resumed_pairs", QcMetricValueKind::NonNegativeInt),
     ("schema_version", QcMetricValueKind::NonNegativeInt),
+    (
+        "seam_closure_loops_checked",
+        QcMetricValueKind::NonNegativeInt,
+    ),
+    ("seam_closure_residuals", QcMetricValueKind::NonNegativeInt),
+    ("seam_max_phase_jump_rad", QcMetricValueKind::Number),
     ("secondary_burst_id", QcMetricValueKind::String),
     ("secondary_date", QcMetricValueKind::String),
     ("secondary_orbit_source", QcMetricValueKind::String),
+    ("skip_code", QcMetricValueKind::String),
+    ("skip_reason", QcMetricValueKind::String),
+    ("skipped", QcMetricValueKind::Bool),
     ("slurm_job_id", QcMetricValueKind::String),
+    ("spatial_stride", QcMetricValueKind::NonNegativeInt),
     ("streaming_mode", QcMetricValueKind::Bool),
     ("subswath", QcMetricValueKind::String),
     ("subswaths", QcMetricValueKind::Array),
@@ -2741,6 +2754,7 @@ const KNOWN_OFFICIAL_QC_REPORT_FIELDS: &[(&str, QcMetricValueKind)] = &[
     ("tile_grid", QcMetricValueKind::Array),
     ("tile_overlap", QcMetricValueKind::NonNegativeInt),
     ("tile_size", QcMetricValueKind::NonNegativeInt),
+    ("tiles_resumed", QcMetricValueKind::NonNegativeInt),
     ("total_bytes", QcMetricValueKind::NonNegativeInt),
     ("total_elapsed_ms", QcMetricValueKind::NonNegativeInt),
     ("triplets_found", QcMetricValueKind::NonNegativeInt),
@@ -2748,6 +2762,7 @@ const KNOWN_OFFICIAL_QC_REPORT_FIELDS: &[(&str, QcMetricValueKind)] = &[
         "triplets_skipped_low_pixels",
         QcMetricValueKind::NonNegativeInt,
     ),
+    ("unwrap_dataset", QcMetricValueKind::String),
     (
         "unwrapped_2pi_anomaly_triplets",
         QcMetricValueKind::NonNegativeInt,
@@ -2809,50 +2824,130 @@ const KNOWN_SUBSWATH_MERGE_QC_FIELDS: &[(&str, QcMetricValueKind)] = &[
 ];
 
 const KNOWN_PHASE_CLOSURE_QC_FIELDS: &[(&str, QcMetricValueKind)] = &[
+    ("avg_phase_bias_rad", QcMetricValueKind::Number),
     ("bad_pair_rankings", QcMetricValueKind::Array),
     ("closure_threshold_rad", QcMetricValueKind::Number),
     ("coherence_threshold", QcMetricValueKind::Number),
     ("exceeds_threshold", QcMetricValueKind::Bool),
     ("max_triplet_closure_median_rad", QcMetricValueKind::Number),
     ("min_valid_pixels", QcMetricValueKind::NonNegativeInt),
+    ("phase_closure_bias_rad", QcMetricValueKind::Number),
     ("phase_closure_median_rad", QcMetricValueKind::Number),
     (
         "phase_closure_valid_pixels",
         QcMetricValueKind::NonNegativeInt,
     ),
+    ("reference_yx", QcMetricValueKind::Array),
+    ("skip_code", QcMetricValueKind::String),
+    ("skip_reason", QcMetricValueKind::String),
+    ("skipped", QcMetricValueKind::Bool),
+    ("spatial_stride", QcMetricValueKind::NonNegativeInt),
     ("triplets_evaluated", QcMetricValueKind::NonNegativeInt),
     ("triplets_found", QcMetricValueKind::NonNegativeInt),
     (
         "triplets_skipped_low_pixels",
         QcMetricValueKind::NonNegativeInt,
     ),
+    ("unwrap_dataset", QcMetricValueKind::String),
     (
         "unwrapped_2pi_anomaly_triplets",
         QcMetricValueKind::NonNegativeInt,
     ),
+    ("unwrapped_2pi_error_ratio", QcMetricValueKind::Number),
     ("worst_triplets", QcMetricValueKind::Array),
 ];
 
 const KNOWN_S1_STACK_PREFLIGHT_FIELDS: &[(&str, QcMetricValueKind)] = &[
     ("burst_start_delta_ms", QcMetricValueKind::Number),
+    ("burst_sync_assessments", QcMetricValueKind::Array),
+    ("burst_sync_warnings", QcMetricValueKind::Array),
+    ("eligible", QcMetricValueKind::Bool),
+    (
+        "estimated_download_bytes",
+        QcMetricValueKind::NonNegativeInt,
+    ),
     ("max_burst_start_delta_ms", QcMetricValueKind::Number),
+    ("physics_guard_report", QcMetricValueKind::Object),
+    ("selected_track", QcMetricValueKind::NonNegativeInt),
+    ("track_rankings", QcMetricValueKind::Array),
+    ("unique_dates_count", QcMetricValueKind::NonNegativeInt),
     ("warnings", QcMetricValueKind::Array),
 ];
 
 const KNOWN_DEM_CORRELATION_FIELDS: &[(&str, QcMetricValueKind)] = &[
+    ("absolute_change", QcMetricValueKind::Number),
     ("corrected", QcMetricValueKind::Number),
+    ("magnitude_delta", QcMetricValueKind::Number),
+    ("method", QcMetricValueKind::String),
     ("no", QcMetricValueKind::Number),
+    ("pixel_count", QcMetricValueKind::NonNegativeInt),
+    ("signed_delta", QcMetricValueKind::Number),
 ];
 
 const KNOWN_MODE_QUALITY_METRICS_FIELDS: &[(&str, QcMetricValueKind)] = &[
     ("dem_corr_corrected", QcMetricValueKind::Number),
     ("dem_corr_no", QcMetricValueKind::Number),
     ("dem_correlation", QcMetricValueKind::NumberOrObject),
+    ("high_signal_retention", QcMetricValueKind::Object),
     ("residual_std", QcMetricValueKind::Number),
     ("stable_rms", QcMetricValueKind::Object),
+    ("temporal_coherence", QcMetricValueKind::Object),
     ("valid_pixel_ratio", QcMetricValueKind::Number),
+    ("valid_pixels", QcMetricValueKind::Object),
     ("vel_rms_mm_yr", QcMetricValueKind::Number),
+    ("velocity", QcMetricValueKind::Object),
 ];
+
+/// Sorted allowlist of remote `qc_summary.json` -> `qc_metrics` fields produced by
+/// `insar_engine_adapter.rs` and `remote_pullback_bridge.rs`.
+const KNOWN_REMOTE_QC_METRICS_FIELDS: &[(&str, QcMetricValueKind)] = &[
+    ("acquisition_geometry", QcMetricValueKind::Object),
+    ("cor_count", QcMetricValueKind::NonNegativeInt),
+    ("dem_export_mode", QcMetricValueKind::String),
+    (
+        "earthscope_iono_uncertainty_warning",
+        QcMetricValueKind::Bool,
+    ),
+    ("engine", QcMetricValueKind::String),
+    ("failure_reason", QcMetricValueKind::String),
+    (
+        "median_ionosphere_uncertainty_rad",
+        QcMetricValueKind::Number,
+    ),
+    ("mintpy_velocity_present", QcMetricValueKind::Bool),
+    ("nisar_frequency", QcMetricValueKind::String),
+    ("nisar_gunw_h5_count", QcMetricValueKind::NonNegativeInt),
+    ("nisar_gunw_layers_present", QcMetricValueKind::Object),
+    ("nisar_h5py_available", QcMetricValueKind::Bool),
+    ("paired_hyp3_count", QcMetricValueKind::NonNegativeInt),
+    ("range_banding_detected", QcMetricValueKind::Bool),
+    ("range_banding_score", QcMetricValueKind::Number),
+    ("schema_version", QcMetricValueKind::NonNegativeInt),
+    ("similarity_count", QcMetricValueKind::NonNegativeInt),
+    ("similarity_files", QcMetricValueKind::Array),
+    ("skipped_oversized_pngs", QcMetricValueKind::Array),
+    ("unw_count", QcMetricValueKind::NonNegativeInt),
+];
+
+fn validate_worst_triplets_array(
+    arr: &[Value],
+    path_label: &str,
+    source_label: &str,
+) -> Result<(), String> {
+    for (idx, elem) in arr.iter().enumerate() {
+        let obj = elem.as_object().ok_or_else(|| {
+            format!("invalid element in '{path_label}[{idx}]' from {source_label}: expected object")
+        })?;
+        if let Some(vp) = obj.get("valid_pixels") {
+            if !QcMetricValueKind::NonNegativeInt.matches(vp) {
+                return Err(format!(
+                    "invalid type for InSAR QC metric '{path_label}[{idx}].valid_pixels' in {source_label}: expected non-negative integer"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 fn validate_qc_subobject(
     obj: &Map<String, Value>,
@@ -2880,6 +2975,14 @@ fn validate_qc_subobject(
                             source_label,
                         )?;
                     }
+                } else if path_label == "phase_closure_qc" && key == "worst_triplets" {
+                    if let Some(arr) = field_val.as_array() {
+                        validate_worst_triplets_array(
+                            arr,
+                            "phase_closure_qc.worst_triplets",
+                            source_label,
+                        )?;
+                    }
                 }
             }
             Err(_) => unknown_keys.push(key.as_str()),
@@ -2888,6 +2991,52 @@ fn validate_qc_subobject(
     if !unknown_keys.is_empty() {
         return Err(format!(
             "unknown InSAR QC key(s) in '{path_label}' from {source_label}: {}",
+            unknown_keys.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn validate_remote_qc_metrics_object(
+    obj: &Map<String, Value>,
+    source_label: &str,
+) -> Result<(), String> {
+    let mut unknown_keys: Vec<&str> = Vec::new();
+    for (key, field_val) in obj {
+        let expected_kind = KNOWN_REMOTE_QC_METRICS_FIELDS
+            .binary_search_by_key(&key.as_str(), |(k, _)| *k)
+            .ok()
+            .map(|idx| KNOWN_REMOTE_QC_METRICS_FIELDS[idx].1)
+            .or_else(|| {
+                KNOWN_INSAR_QC_METRICS
+                    .binary_search_by_key(&key.as_str(), |(k, _)| *k)
+                    .ok()
+                    .map(|idx| KNOWN_INSAR_QC_METRICS[idx].1)
+            });
+        match expected_kind {
+            Some(kind) => {
+                if !kind.matches(field_val) {
+                    return Err(format!(
+                        "invalid type for InSAR QC metric 'qc_metrics.{key}' in {source_label}: expected {}",
+                        kind.label()
+                    ));
+                }
+                if key == "worst_triplets" {
+                    if let Some(arr) = field_val.as_array() {
+                        validate_worst_triplets_array(
+                            arr,
+                            "qc_metrics.worst_triplets",
+                            source_label,
+                        )?;
+                    }
+                }
+            }
+            None => unknown_keys.push(key.as_str()),
+        }
+    }
+    if !unknown_keys.is_empty() {
+        return Err(format!(
+            "unknown InSAR QC key(s) in 'qc_metrics' from {source_label}: {}",
             unknown_keys.join(", ")
         ));
     }
@@ -3017,12 +3166,12 @@ fn validate_insar_qc_metrics_value(
                             key.as_str(),
                             source_label,
                         )?,
-                        "qc_metrics" => validate_insar_qc_metrics_value(
-                            field_val,
-                            &format!("{source_label} (qc_metrics)"),
-                            false,
-                        )?,
+                        "qc_metrics" => validate_remote_qc_metrics_object(sub_obj, source_label)?,
                         _ => {}
+                    }
+                } else if key == "worst_triplets" {
+                    if let Some(arr) = field_val.as_array() {
+                        validate_worst_triplets_array(arr, "worst_triplets", source_label)?;
                     }
                 }
             }
@@ -3036,6 +3185,112 @@ fn validate_insar_qc_metrics_value(
         ));
     }
     Ok(())
+}
+
+/// Normalizes official persisted QC envelope reports (`mode_quality.json` and remote
+/// `qc_summary.json`) into the flat keys expected by `diagnose_insar_qc_metrics`, mirroring
+/// `insar_assistant_tools.rs` envelope folding.
+fn normalize_persisted_qc_report_for_diagnosis(parsed: Value) -> Value {
+    let Some(orig) = parsed.as_object() else {
+        return parsed;
+    };
+    let mut folded = orig.clone();
+
+    // 1. Fold `mode_quality.json` (`status` + `metrics`/`reasons`).
+    let has_status = orig
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_mq_body = orig.get("metrics").is_some_and(Value::is_object)
+        || orig.get("reasons").is_some_and(Value::is_array);
+    if let (Some(status), true) = (has_status, has_mq_body) {
+        folded
+            .entry("mode_quality_status".to_owned())
+            .or_insert_with(|| json!(status));
+        if let Some(metrics_obj) = orig.get("metrics").and_then(Value::as_object) {
+            let mut numeric_metrics = Map::new();
+            for (k, v) in metrics_obj {
+                if let Some(n) = v.as_f64() {
+                    if n.is_finite() {
+                        numeric_metrics.insert(k.clone(), json!(n));
+                        folded.entry(k.clone()).or_insert_with(|| json!(n));
+                    }
+                } else if let Some(b) = v.as_bool() {
+                    numeric_metrics.insert(k.clone(), json!(b));
+                    folded.entry(k.clone()).or_insert_with(|| json!(b));
+                }
+            }
+            if let Some(dem_corr) = metrics_obj.get("dem_correlation") {
+                folded
+                    .entry("dem_correlation".to_owned())
+                    .or_insert_with(|| dem_corr.clone());
+            }
+            if !numeric_metrics.is_empty() {
+                folded
+                    .entry("mode_quality_metrics".to_owned())
+                    .or_insert_with(|| Value::Object(numeric_metrics));
+            } else {
+                folded
+                    .entry("mode_quality_metrics".to_owned())
+                    .or_insert_with(|| Value::Object(metrics_obj.clone()));
+            }
+        }
+        if let Some(reasons_arr) = orig.get("reasons").and_then(Value::as_array) {
+            let mut compact_reasons = Vec::new();
+            for reason in reasons_arr.iter().take(12) {
+                let code = reason
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let severity = reason
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let message = reason
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if code.is_empty() && message.is_empty() {
+                    continue;
+                }
+                compact_reasons.push(json!({
+                    "code": code,
+                    "severity": severity,
+                    "message": message,
+                }));
+            }
+            if !compact_reasons.is_empty() {
+                folded
+                    .entry("mode_quality_reasons".to_owned())
+                    .or_insert_with(|| Value::Array(compact_reasons));
+            }
+        }
+    }
+
+    // 2. Fold remote `qc_summary.json` (`qc_metrics` + `qc_warnings`).
+    if let Some(qc_metrics) = orig.get("qc_metrics").and_then(Value::as_object) {
+        for (k, v) in qc_metrics {
+            folded.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    if let Some(qc_warnings) = orig.get("qc_warnings").and_then(Value::as_array) {
+        let warnings_entry = folded
+            .entry("warnings".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = warnings_entry.as_array_mut() {
+            for w in qc_warnings {
+                if !arr.contains(w) {
+                    arr.push(w.clone());
+                }
+            }
+        }
+    }
+
+    Value::Object(folded)
 }
 
 /// Pure helper implementing `eostage_insar_qc_diagnose` without Tauri dependencies.
@@ -3056,7 +3311,7 @@ pub fn execute_insar_qc_diagnose(
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|e| format!("invalid QC JSON in '{rel}': {e}"))?;
         validate_insar_qc_metrics_value(&parsed, &format!("QC file '{rel}'"), true)?;
-        parsed
+        normalize_persisted_qc_report_for_diagnosis(parsed)
     } else {
         return Err("provide either 'metrics' object or 'qc_file_rel_path'".to_string());
     };
@@ -6709,6 +6964,10 @@ mod tests {
                 "KNOWN_MODE_QUALITY_METRICS_FIELDS",
                 KNOWN_MODE_QUALITY_METRICS_FIELDS,
             ),
+            (
+                "KNOWN_REMOTE_QC_METRICS_FIELDS",
+                KNOWN_REMOTE_QC_METRICS_FIELDS,
+            ),
         ] {
             for pair in table.windows(2) {
                 assert!(
@@ -6958,7 +7217,172 @@ mod tests {
             &serde_json::from_value(json!({ "qc_file_rel_path": "mode_quality.json" })).unwrap(),
         )
         .unwrap();
-        assert!(mq_diag["findings"].is_array(), "{mq_diag}");
+        assert!(
+            mq_diag["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "INSAR_MODE_QUALITY_VERDICT"),
+            "expected INSAR_MODE_QUALITY_VERDICT from folded mode_quality.json: {mq_diag}"
+        );
+
+        // Real repo fixture `src-tauri/tests/fixtures/insar_mode_quality_pass.json` via qc_file_rel_path.
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fixture_diag = execute_insar_qc_diagnose(
+            &manifest_dir,
+            &serde_json::from_value(
+                json!({ "qc_file_rel_path": "tests/fixtures/insar_mode_quality_pass.json" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(fixture_diag["findings"].is_array(), "{fixture_diag}");
+
+        // Real NisarGslcQcReport with streaming/seam/RSS fields.
+        std::fs::write(
+            tmp.join("gslc_ifg_qc.json"),
+            serde_json::to_string(&json!({
+                "epsg": 32610,
+                "origin_m": [500000.0, 4100000.0],
+                "pixel_scale_m": [10.0, -10.0],
+                "overlap_ratio": 0.94,
+                "wavelength_m": 0.2384,
+                "frequency": "A",
+                "wgs84_bbox": [-122.5, 37.5, -122.0, 38.0],
+                "mintpy_pair_stem": "20250101_20250113",
+                "streaming_mode": true,
+                "tile_grid": [2, 2],
+                "tile_size": 2048,
+                "tile_overlap": 128,
+                "unwrapper_backend": "snaphu",
+                "seam_closure_loops_checked": 4,
+                "seam_closure_residuals": 0,
+                "seam_max_phase_jump_rad": 0.08,
+                "tiles_resumed": 1,
+                "peak_rss_mb": null,
+                "warnings": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(execute_insar_qc_diagnose(
+            &tmp,
+            &serde_json::from_value(json!({ "qc_file_rel_path": "gslc_ifg_qc.json" })).unwrap(),
+        )
+        .is_ok());
+
+        // Real MintPy `.eostage/phase_closure_qc.json` (normal + skipped variants).
+        std::fs::write(
+            tmp.join("mintpy_phase_closure.json"),
+            serde_json::to_string(&json!({
+                "triplets_found": 6,
+                "triplets_evaluated": 5,
+                "phase_closure_median_rad": 0.12,
+                "max_triplet_closure_median_rad": 0.24,
+                "phase_closure_valid_pixels": 320,
+                "unwrapped_2pi_anomaly_triplets": 0,
+                "exceeds_threshold": false,
+                "worst_triplets": [
+                    { "epochs": ["20250101", "20250113", "20250125"], "valid_pixels": 250, "median_abs_closure_rad": 0.24 }
+                ],
+                "bad_pair_rankings": [],
+                "unwrap_dataset": "unwrapPhase",
+                "spatial_stride": 4,
+                "reference_yx": [128, 256]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(execute_insar_qc_diagnose(
+            &tmp,
+            &serde_json::from_value(json!({ "qc_file_rel_path": "mintpy_phase_closure.json" }))
+                .unwrap(),
+        )
+        .is_ok());
+
+        std::fs::write(
+            tmp.join("mintpy_phase_closure_skipped.json"),
+            serde_json::to_string(&json!({
+                "skipped": true,
+                "skip_code": "NO_TRIPLETS",
+                "skip_reason": "fewer than 3 connected epochs",
+                "triplets_found": 0,
+                "triplets_evaluated": 0,
+                "phase_closure_median_rad": null,
+                "max_triplet_closure_median_rad": null,
+                "phase_closure_valid_pixels": 0,
+                "exceeds_threshold": false,
+                "worst_triplets": [],
+                "bad_pair_rankings": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(execute_insar_qc_diagnose(
+            &tmp,
+            &serde_json::from_value(
+                json!({ "qc_file_rel_path": "mintpy_phase_closure_skipped.json" })
+            )
+            .unwrap(),
+        )
+        .is_ok());
+
+        // Real remote `qc_summary.json` with full adapter `qc_metrics` keys + folding.
+        std::fs::write(
+            tmp.join("qc_summary.json"),
+            serde_json::to_string(&json!({
+                "schema_version": 1,
+                "engine": "nisar_gunw",
+                "run_id": "run-001",
+                "slurm_job_id": "12345",
+                "total_bytes": 1048576,
+                "verified_files": ["velocity.h5"],
+                "pullback_manifest": "qc/pullback_manifest.json",
+                "mintpy_load_processor": "aria",
+                "qc_metrics": {
+                    "schema_version": 1,
+                    "run_id": "run-001",
+                    "engine": "nisar_gunw",
+                    "sensor": "NISAR",
+                    "unw_count": 12,
+                    "cor_count": 12,
+                    "paired_hyp3_count": 0,
+                    "dem_export_mode": "not_applicable",
+                    "similarity_count": 0,
+                    "similarity_files": [],
+                    "mintpy_velocity_present": true,
+                    "skipped_oversized_pngs": [],
+                    "acquisition_geometry": { "pass": "ASCENDING" },
+                    "failure_reason": null,
+                    "nisar_gunw_h5_count": 12,
+                    "nisar_h5py_available": true,
+                    "nisar_frequency": "A",
+                    "nisar_gunw_layers_present": { "unwrappedPhase": true },
+                    "median_ionosphere_uncertainty_rad": 0.14,
+                    "earthscope_iono_uncertainty_warning": false,
+                    "range_banding_score": 1.1,
+                    "range_banding_detected": false,
+                    "dem_coverage_ratio": 0.65,
+                    "status": "ok"
+                },
+                "qc_warnings": ["iono check ok"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let qcs_diag = execute_insar_qc_diagnose(
+            &tmp,
+            &serde_json::from_value(json!({ "qc_file_rel_path": "qc_summary.json" })).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            qcs_diag["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "INSAR_DEM_LOW_COVERAGE"),
+            "expected folded qc_summary.json qc_metrics to trigger INSAR_DEM_LOW_COVERAGE: {qcs_diag}"
+        );
 
         // And flattened mode_quality_* payload (as produced by inspect_qc) triggers INSAR_MODE_QUALITY_VERDICT.
         let mq_flat_diag = execute_insar_qc_diagnose(
@@ -7056,8 +7480,13 @@ mod tests {
         let err = execute_insar_qc_diagnose(&tmp, &esd_bad_subtype).unwrap_err();
         assert!(err.contains("esd_qc.converged"), "{err}");
 
-        // Pure sub-object-only keys must be rejected at top-level.
-        for removed_key in ["residual_px", "pair_id", "no", "corrected"] {
+        // P2: Legacy top-level numeric alias `residual_px` must remain accepted, while pure sub-object-only keys are rejected.
+        let top_residual_px = serde_json::from_value::<Map<String, Value>>(json!({
+            "metrics": { "residual_px": 0.08 }
+        }))
+        .unwrap();
+        assert!(execute_insar_qc_diagnose(&tmp, &top_residual_px).is_ok());
+        for removed_key in ["pair_id", "no", "corrected"] {
             let bad_top = serde_json::from_value::<Map<String, Value>>(json!({
                 "metrics": { removed_key: 1.0 }
             }))
@@ -7067,6 +7496,52 @@ mod tests {
                 "top-level '{removed_key}' should be rejected"
             );
         }
+
+        // P1-2 (R4): worst_triplets element validation (both top-level and nested in phase_closure_qc).
+        for bad_elem in [
+            json!("not_an_object"),
+            json!({ "valid_pixels": -5 }),
+            json!({ "valid_pixels": 12.5 }),
+            json!({ "valid_pixels": "200" }),
+        ] {
+            let bad_top_wt = serde_json::from_value::<Map<String, Value>>(json!({
+                "metrics": { "worst_triplets": [bad_elem.clone()] }
+            }))
+            .unwrap();
+            assert!(
+                execute_insar_qc_diagnose(&tmp, &bad_top_wt).is_err(),
+                "top-level worst_triplets element {bad_elem} should be rejected"
+            );
+            let bad_nested_wt = serde_json::from_value::<Map<String, Value>>(json!({
+                "metrics": { "phase_closure_qc": { "worst_triplets": [bad_elem.clone()] } }
+            }))
+            .unwrap();
+            assert!(
+                execute_insar_qc_diagnose(&tmp, &bad_nested_wt).is_err(),
+                "nested worst_triplets element {bad_elem} should be rejected"
+            );
+        }
+        let valid_high_wt = serde_json::from_value::<Map<String, Value>>(json!({
+            "metrics": {
+                "worst_triplets": [
+                    {
+                        "epochs": ["20250101", "20250113", "20250125"],
+                        "valid_pixels": 300,
+                        "median_abs_closure_rad": 1.25
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let wt_diag = execute_insar_qc_diagnose(&tmp, &valid_high_wt).unwrap();
+        assert!(
+            wt_diag["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "INSAR_PHASE_TRIPLET_CLOSURE_ANOMALY"),
+            "expected INSAR_PHASE_TRIPLET_CLOSURE_ANOMALY from valid high worst_triplets: {wt_diag}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
