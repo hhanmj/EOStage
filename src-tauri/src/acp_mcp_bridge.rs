@@ -2939,7 +2939,7 @@ fn validate_worst_triplets_array(
             format!("invalid element in '{path_label}[{idx}]' from {source_label}: expected object")
         })?;
         if let Some(vp) = obj.get("valid_pixels") {
-            if !QcMetricValueKind::NonNegativeInt.matches(vp) {
+            if !vp.is_u64() {
                 return Err(format!(
                     "invalid type for InSAR QC metric '{path_label}[{idx}].valid_pixels' in {source_label}: expected non-negative integer"
                 ));
@@ -2966,20 +2966,20 @@ fn validate_qc_subobject(
                         expected_kind.label()
                     ));
                 }
-                if path_label == "subswath_merge_qc" && key == "esd_qc" {
+                if path_label.ends_with("subswath_merge_qc") && key == "esd_qc" {
                     if let Some(esd_obj) = field_val.as_object() {
                         validate_qc_subobject(
                             esd_obj,
                             KNOWN_ESD_QC_FIELDS,
-                            "subswath_merge_qc.esd_qc",
+                            &format!("{path_label}.esd_qc"),
                             source_label,
                         )?;
                     }
-                } else if path_label == "phase_closure_qc" && key == "worst_triplets" {
+                } else if path_label.ends_with("phase_closure_qc") && key == "worst_triplets" {
                     if let Some(arr) = field_val.as_array() {
                         validate_worst_triplets_array(
                             arr,
-                            "phase_closure_qc.worst_triplets",
+                            &format!("{path_label}.worst_triplets"),
                             source_label,
                         )?;
                     }
@@ -2993,6 +2993,62 @@ fn validate_qc_subobject(
             "unknown InSAR QC key(s) in '{path_label}' from {source_label}: {}",
             unknown_keys.join(", ")
         ));
+    }
+    Ok(())
+}
+
+fn validate_known_diagnostic_field_children(
+    key: &str,
+    field_val: &Value,
+    path_prefix: &str,
+    source_label: &str,
+) -> Result<(), String> {
+    let full_path = if path_prefix.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{path_prefix}.{key}")
+    };
+    if let Some(sub_obj) = field_val.as_object() {
+        match key {
+            "esd_qc" => {
+                validate_qc_subobject(sub_obj, KNOWN_ESD_QC_FIELDS, &full_path, source_label)?
+            }
+            "unwrap_qc" => {
+                validate_qc_subobject(sub_obj, KNOWN_UNWRAP_QC_FIELDS, &full_path, source_label)?
+            }
+            "subswath_merge_qc" => validate_qc_subobject(
+                sub_obj,
+                KNOWN_SUBSWATH_MERGE_QC_FIELDS,
+                &full_path,
+                source_label,
+            )?,
+            "phase_closure_qc" => validate_qc_subobject(
+                sub_obj,
+                KNOWN_PHASE_CLOSURE_QC_FIELDS,
+                &full_path,
+                source_label,
+            )?,
+            "s1_stack_preflight" => validate_qc_subobject(
+                sub_obj,
+                KNOWN_S1_STACK_PREFLIGHT_FIELDS,
+                &full_path,
+                source_label,
+            )?,
+            "dem_correlation" => validate_qc_subobject(
+                sub_obj,
+                KNOWN_DEM_CORRELATION_FIELDS,
+                &full_path,
+                source_label,
+            )?,
+            "metrics" | "mode_quality_metrics" => {
+                validate_mode_quality_metrics_object(sub_obj, &full_path, source_label)?
+            }
+            _ => {}
+        }
+    } else if key == "worst_triplets" {
+        if let Some(arr) = field_val.as_array() {
+            validate_worst_triplets_array(arr, &full_path, source_label)?;
+        }
     }
     Ok(())
 }
@@ -3021,15 +3077,12 @@ fn validate_remote_qc_metrics_object(
                         kind.label()
                     ));
                 }
-                if key == "worst_triplets" {
-                    if let Some(arr) = field_val.as_array() {
-                        validate_worst_triplets_array(
-                            arr,
-                            "qc_metrics.worst_triplets",
-                            source_label,
-                        )?;
-                    }
-                }
+                validate_known_diagnostic_field_children(
+                    key.as_str(),
+                    field_val,
+                    "qc_metrics",
+                    source_label,
+                )?;
             }
             None => unknown_keys.push(key.as_str()),
         }
@@ -3123,56 +3176,17 @@ fn validate_insar_qc_metrics_value(
                         kind.label()
                     ));
                 }
-                if let Some(sub_obj) = field_val.as_object() {
-                    match key.as_str() {
-                        "esd_qc" => validate_qc_subobject(
-                            sub_obj,
-                            KNOWN_ESD_QC_FIELDS,
-                            "esd_qc",
-                            source_label,
-                        )?,
-                        "unwrap_qc" => validate_qc_subobject(
-                            sub_obj,
-                            KNOWN_UNWRAP_QC_FIELDS,
-                            "unwrap_qc",
-                            source_label,
-                        )?,
-                        "subswath_merge_qc" => validate_qc_subobject(
-                            sub_obj,
-                            KNOWN_SUBSWATH_MERGE_QC_FIELDS,
-                            "subswath_merge_qc",
-                            source_label,
-                        )?,
-                        "phase_closure_qc" => validate_qc_subobject(
-                            sub_obj,
-                            KNOWN_PHASE_CLOSURE_QC_FIELDS,
-                            "phase_closure_qc",
-                            source_label,
-                        )?,
-                        "s1_stack_preflight" => validate_qc_subobject(
-                            sub_obj,
-                            KNOWN_S1_STACK_PREFLIGHT_FIELDS,
-                            "s1_stack_preflight",
-                            source_label,
-                        )?,
-                        "dem_correlation" => validate_qc_subobject(
-                            sub_obj,
-                            KNOWN_DEM_CORRELATION_FIELDS,
-                            "dem_correlation",
-                            source_label,
-                        )?,
-                        "metrics" | "mode_quality_metrics" => validate_mode_quality_metrics_object(
-                            sub_obj,
-                            key.as_str(),
-                            source_label,
-                        )?,
-                        "qc_metrics" => validate_remote_qc_metrics_object(sub_obj, source_label)?,
-                        _ => {}
+                if key == "qc_metrics" {
+                    if let Some(sub_obj) = field_val.as_object() {
+                        validate_remote_qc_metrics_object(sub_obj, source_label)?;
                     }
-                } else if key == "worst_triplets" {
-                    if let Some(arr) = field_val.as_array() {
-                        validate_worst_triplets_array(arr, "worst_triplets", source_label)?;
-                    }
+                } else {
+                    validate_known_diagnostic_field_children(
+                        key.as_str(),
+                        field_val,
+                        "",
+                        source_label,
+                    )?;
                 }
             }
             None => unknown_keys.push(key.as_str()),
@@ -7497,9 +7511,10 @@ mod tests {
             );
         }
 
-        // P1-2 (R4): worst_triplets element validation (both top-level and nested in phase_closure_qc).
+        // P1-2 (R4/R5): worst_triplets element validation (top-level, nested phase_closure_qc, and qc_summary.json qc_metrics).
         for bad_elem in [
             json!("not_an_object"),
+            json!({ "valid_pixels": null }),
             json!({ "valid_pixels": -5 }),
             json!({ "valid_pixels": 12.5 }),
             json!({ "valid_pixels": "200" }),
@@ -7519,6 +7534,35 @@ mod tests {
             assert!(
                 execute_insar_qc_diagnose(&tmp, &bad_nested_wt).is_err(),
                 "nested worst_triplets element {bad_elem} should be rejected"
+            );
+        }
+        // R5 P1: qc_summary.json -> qc_metrics.phase_closure_qc.worst_triplets must enforce identical recursive validation.
+        for (fname, bad_vp) in [
+            ("qc_summary_bad_wt_neg.json", json!(-5)),
+            ("qc_summary_bad_wt_str.json", json!("bad")),
+        ] {
+            std::fs::write(
+                tmp.join(fname),
+                serde_json::to_string(&json!({
+                    "schema_version": 1,
+                    "engine": "remote_slurm",
+                    "qc_metrics": {
+                        "phase_closure_qc": {
+                            "worst_triplets": [{ "valid_pixels": bad_vp }]
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let err = execute_insar_qc_diagnose(
+                &tmp,
+                &serde_json::from_value(json!({ "qc_file_rel_path": fname })).unwrap(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("qc_metrics.phase_closure_qc.worst_triplets[0].valid_pixels"),
+                "{fname}: {err}"
             );
         }
         let valid_high_wt = serde_json::from_value::<Map<String, Value>>(json!({
