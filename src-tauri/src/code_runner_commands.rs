@@ -1864,8 +1864,20 @@ fn run_in_background(
                     let duration_ms = out.duration_ms.max(t0.elapsed().as_millis() as u64);
                     let status = out.status;
                     if out.lineage_entry_id.is_empty() {
-                        if !out.logs.stderr.trim().is_empty() {
-                            sink("stderr", &out.logs.stderr);
+                        let is_physics_blocked = out
+                            .physics_guard
+                            .as_ref()
+                            .is_some_and(|pg| pg.has_blocking());
+                        let already_emitted = emitted_stderr
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(tail) = select_unemitted_stderr_tail(
+                            &out.logs.stderr,
+                            &already_emitted,
+                            is_physics_blocked,
+                        ) {
+                            sink("stderr", &tail);
                         }
                         if should_backfill_local_lineage(&out) {
                             let _ = append_lineage_entry(
@@ -2137,6 +2149,33 @@ fn should_backfill_local_lineage(out: &GeoComputeOutput) -> bool {
 /// failures must not emit duplicate or conflicting lineage records.
 fn should_backfill_local_error_lineage(err: &str) -> bool {
     !err.contains("GEO_COMPUTE_LINEAGE_FAILED") && !err.contains("GEO_COMPUTE_MANIFEST_FAILED")
+}
+
+/// Deduplicates final `stderr` emission when the worker already streamed
+/// stderr chunks and post-flight physics guard appended a `GEO_COMPUTE_PHYSICS_BLOCKED`
+/// tail line.
+fn select_unemitted_stderr_tail(
+    full_stderr: &str,
+    already_emitted: &str,
+    is_physics_blocked: bool,
+) -> Option<String> {
+    let trimmed = full_stderr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_physics_blocked && !already_emitted.trim().is_empty() {
+        let tail_lines: Vec<&str> = full_stderr
+            .lines()
+            .filter(|line| {
+                line.contains("GEO_COMPUTE_PHYSICS_BLOCKED") && !already_emitted.contains(line)
+            })
+            .collect();
+        if tail_lines.is_empty() {
+            return None;
+        }
+        return Some(tail_lines.join("\n"));
+    }
+    Some(full_stderr.to_owned())
 }
 
 #[cfg(test)]
@@ -3409,5 +3448,17 @@ mod tests {
         assert!(should_backfill_local_error_lineage(
             "GEO_COMPUTE_EXEC_FAILED: process crashed"
         ));
+
+        // Post-flight block with already-streamed stderr emits only the unemitted block line.
+        let full = "worker warning line\nGEO_COMPUTE_PHYSICS_BLOCKED (PHY-CRS-003): [PHY-CRS-003] missing CRS";
+        assert_eq!(
+            select_unemitted_stderr_tail(full, "worker warning line\n", true).as_deref(),
+            Some("GEO_COMPUTE_PHYSICS_BLOCKED (PHY-CRS-003): [PHY-CRS-003] missing CRS")
+        );
+        assert_eq!(select_unemitted_stderr_tail(full, full, true), None);
+        assert_eq!(
+            select_unemitted_stderr_tail(full, "", true).as_deref(),
+            Some(full)
+        );
     }
 }

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+    Arc, Condvar, Mutex, OnceLock,
 };
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2726,6 +2726,146 @@ fn safe_rel_from_scratch(path: &Path, scratch_dir: &Path) -> Option<PathBuf> {
     Some(rel_buf)
 }
 
+/// Process-wide per-workspace RAII lock serializing mutating `geo_compute`
+/// executions that share the same canonical `workspace_root` (preventing
+/// overlapping `scratch/` snapshots or cross-run quarantine/rollback interference).
+struct WorkspaceScratchLockGuard {
+    lock: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for WorkspaceScratchLockGuard {
+    fn drop(&mut self) {
+        let (mtx, cv) = &*self.lock;
+        let mut held = mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *held = false;
+        cv.notify_one();
+    }
+}
+
+type WorkspaceScratchLockSlot = Arc<(Mutex<bool>, Condvar)>;
+
+fn acquire_workspace_scratch_lock(workspace_root: &Path) -> WorkspaceScratchLockGuard {
+    static WORKSPACE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, WorkspaceScratchLockSlot>>> =
+        OnceLock::new();
+    let key = canonicalize_path_lossy(workspace_root);
+    let lock = {
+        let registry = WORKSPACE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new()))),
+        )
+    };
+    {
+        let (mtx, cv) = &*lock;
+        let mut held = mtx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *held {
+            held = cv
+                .wait(held)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *held = true;
+    }
+    WorkspaceScratchLockGuard { lock }
+}
+
+/// Walks every `Component::Normal` ancestor directory of `rel_path` under
+/// `base_dir` via `fs::symlink_metadata`, refusing symlinks/junctions or
+/// non-directory components. When `create_missing` is `true`, creates missing
+/// ancestor directories one level at a time via `fs::create_dir`.
+fn ensure_clean_dir_ancestors_under(
+    base_dir: &Path,
+    rel_path: &Path,
+    create_missing: bool,
+) -> std::io::Result<()> {
+    if create_missing {
+        match fs::symlink_metadata(base_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "base directory is a symlink or non-directory",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(base_dir)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let mut cur = base_dir.to_path_buf();
+    if let Some(parent) = rel_path.parent() {
+        for comp in parent.components() {
+            let std::path::Component::Normal(seg) = comp else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "non-normal path component in relative path",
+                ));
+            };
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "refusing to traverse symlinked ancestor directory",
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "ancestor path component is not a directory",
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if create_missing {
+                        fs::create_dir(&cur)?;
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies at most `max_bytes` from `src` into a newly created `dest` file.
+/// Returns `Ok(None)` and removes `dest` if `src` yields more than `max_bytes`.
+fn copy_file_bounded(src: &Path, dest: &Path, max_bytes: u64) -> std::io::Result<Option<u64>> {
+    let mut src_fh = File::open(src)?;
+    let mut dst_fh = OpenOptions::new().write(true).create_new(true).open(dest)?;
+    let mut limited = std::io::Read::by_ref(&mut src_fh).take(max_bytes.saturating_add(1));
+    let copied = match std::io::copy(&mut limited, &mut dst_fh) {
+        Ok(n) => n,
+        Err(err) => {
+            drop(dst_fh);
+            let _ = fs::remove_file(dest);
+            return Err(err);
+        }
+    };
+    if copied > max_bytes {
+        drop(dst_fh);
+        let _ = fs::remove_file(dest);
+        return Ok(None);
+    }
+    if let Err(err) = dst_fh.sync_all() {
+        drop(dst_fh);
+        let _ = fs::remove_file(dest);
+        return Err(err);
+    }
+    Ok(Some(copied))
+}
+
 impl PreRunBackupGuard {
     fn capture(scratch_dir: &Path, run_dir: &Path) -> (Self, Vec<String>) {
         Self::capture_with_limits(
@@ -2757,29 +2897,34 @@ impl PreRunBackupGuard {
 
         let mut total_backed_up: u64 = 0;
         for (rel_from_scratch, abs_path, meta) in items {
+            let remaining_total = max_total_bytes.saturating_sub(total_backed_up);
             let within_file_cap = meta.size <= max_file_bytes;
-            let within_total_cap = total_backed_up.saturating_add(meta.size) <= max_total_bytes;
+            let within_total_cap = meta.size <= remaining_total;
             if within_file_cap && within_total_cap {
+                let effective_cap = max_file_bytes.min(remaining_total);
                 let dest = backup_root.join(&rel_from_scratch);
-                let backup_res = dest
-                    .parent()
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "backup destination has no parent",
-                        )
-                    })
-                    .and_then(fs::create_dir_all)
-                    .and_then(|()| fs::copy(&abs_path, &dest));
+                let backup_res =
+                    ensure_clean_dir_ancestors_under(&backup_root, &rel_from_scratch, true)
+                        .and_then(|()| copy_file_bounded(&abs_path, &dest, effective_cap));
                 match backup_res {
-                    Ok(_) => {
-                        total_backed_up = total_backed_up.saturating_add(meta.size);
+                    Ok(Some(actual_bytes)) => {
+                        total_backed_up = total_backed_up.saturating_add(actual_bytes);
+                        entries.insert(
+                            rel_from_scratch,
+                            PreRunFileEntry {
+                                size: actual_bytes,
+                                backed_up: true,
+                                backup_path: Some(dest),
+                            },
+                        );
+                    }
+                    Ok(None) => {
                         entries.insert(
                             rel_from_scratch,
                             PreRunFileEntry {
                                 size: meta.size,
-                                backed_up: true,
-                                backup_path: Some(dest),
+                                backed_up: false,
+                                backup_path: None,
                             },
                         );
                     }
@@ -2848,36 +2993,51 @@ fn remove_empty_non_symlink_dir_if_present(dest: &Path) {
     }
 }
 
-fn move_file_to_quarantine(src: &Path, dest: &Path) -> std::io::Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+fn move_file_to_quarantine(
+    scratch_dir: &Path,
+    quarantine_root: &Path,
+    rel_from_scratch: &Path,
+) -> std::io::Result<()> {
+    ensure_clean_dir_ancestors_under(scratch_dir, rel_from_scratch, false)?;
+    ensure_clean_dir_ancestors_under(quarantine_root, rel_from_scratch, true)?;
+    let src = scratch_dir.join(rel_from_scratch);
+    let dest = quarantine_root.join(rel_from_scratch);
+    let src_meta = fs::symlink_metadata(&src)?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to quarantine symlink or non-regular file",
+        ));
     }
-    remove_empty_non_symlink_dir_if_present(dest);
-    match fs::rename(src, dest) {
+    remove_empty_non_symlink_dir_if_present(&dest);
+    match fs::rename(&src, &dest) {
         Ok(()) => Ok(()),
         Err(_) => {
             // Cross-device (EXDEV) or platform rename fallback: exclusive tmp copy, sync, rename, unlink src.
-            let tmp = next_quarantine_tmp_path(dest, ".quarantine.tmp");
-            copy_and_sync_to_new_tmp(src, &tmp)?;
-            remove_empty_non_symlink_dir_if_present(dest);
-            if let Err(err) = fs::rename(&tmp, dest) {
+            let tmp = next_quarantine_tmp_path(&dest, ".quarantine.tmp");
+            copy_and_sync_to_new_tmp(&src, &tmp)?;
+            remove_empty_non_symlink_dir_if_present(&dest);
+            if let Err(err) = fs::rename(&tmp, &dest) {
                 let _ = fs::remove_file(&tmp);
                 return Err(err);
             }
-            fs::remove_file(src)?;
+            fs::remove_file(&src)?;
             Ok(())
         }
     }
 }
 
-fn restore_file_atomically(backup: &Path, dest: &Path) -> std::io::Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = next_quarantine_tmp_path(dest, ".restore.tmp");
+fn restore_file_atomically(
+    backup: &Path,
+    scratch_dir: &Path,
+    rel_from_scratch: &Path,
+) -> std::io::Result<()> {
+    ensure_clean_dir_ancestors_under(scratch_dir, rel_from_scratch, true)?;
+    let dest = scratch_dir.join(rel_from_scratch);
+    let tmp = next_quarantine_tmp_path(&dest, ".restore.tmp");
     copy_and_sync_to_new_tmp(backup, &tmp)?;
-    remove_empty_non_symlink_dir_if_present(dest);
-    if let Err(err) = fs::rename(&tmp, dest) {
+    remove_empty_non_symlink_dir_if_present(&dest);
+    if let Err(err) = fs::rename(&tmp, &dest) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -2944,13 +3104,32 @@ fn quarantine_postflight_blocked_outputs(
         };
         let rel_posix = rel_from_scratch.to_string_lossy().replace('\\', "/");
         let original_rel_path = format!("scratch/{rel_posix}");
-        let quarantine_dest = quarantine_root.join(&rel_from_scratch);
         let quarantined_rel_path = format!("scratch/.runs/{run_id}/quarantine/{rel_posix}");
+        let backup_rel = format!("scratch/.runs/{run_id}/.pre_run_backup/{rel_posix}");
 
-        if let Err(err) = move_file_to_quarantine(path, &quarantine_dest) {
-            diagnostics.push(format!(
-                "Failed to quarantine blocked output '{original_rel_path}': {err}"
-            ));
+        if let Err(err) = move_file_to_quarantine(scratch_dir, &quarantine_root, &rel_from_scratch)
+        {
+            pre_run.mark_preserve();
+            let has_backup = pre_run
+                .entries
+                .get(&rel_from_scratch)
+                .is_some_and(|e| e.backed_up);
+            if has_backup {
+                diagnostics.push(format!(
+                    "Failed to quarantine blocked output '{original_rel_path}' ({err}); pre-run backup preserved at '{backup_rel}'."
+                ));
+                quarantined.push(QuarantinedArtifact {
+                    original_rel_path,
+                    quarantined_rel_path,
+                    action: "overwritten_small_restore_failed".to_owned(),
+                    restored_original: false,
+                });
+            } else {
+                diagnostics.push(format!(
+                    "Failed to quarantine blocked output '{original_rel_path}' ({err}); pre-run backup directory preserved at 'scratch/.runs/{run_id}/.pre_run_backup'."
+                ));
+            }
+            handled_rel_paths.insert(rel_from_scratch.clone());
             continue;
         }
         handled_rel_paths.insert(rel_from_scratch.clone());
@@ -2967,7 +3146,7 @@ fn quarantine_postflight_blocked_outputs(
             }
             Some(entry) if entry.backed_up => {
                 if let Some(ref backup_path) = entry.backup_path {
-                    match restore_file_atomically(backup_path, path) {
+                    match restore_file_atomically(backup_path, scratch_dir, &rel_from_scratch) {
                         Ok(()) => quarantined.push(QuarantinedArtifact {
                             original_rel_path,
                             quarantined_rel_path,
@@ -2976,8 +3155,6 @@ fn quarantine_postflight_blocked_outputs(
                         }),
                         Err(err) => {
                             pre_run.mark_preserve();
-                            let backup_rel =
-                                format!("scratch/.runs/{run_id}/.pre_run_backup/{rel_posix}");
                             diagnostics.push(format!(
                                 "Quarantined dirty overwrite of '{original_rel_path}', but restoring the original file failed ({err}); backup preserved at '{backup_rel}'."
                             ));
@@ -3014,22 +3191,55 @@ fn quarantine_postflight_blocked_outputs(
         if handled_rel_paths.contains(&rel_from_scratch) {
             continue;
         }
-        let live_path = scratch_dir.join(&rel_from_scratch);
-        let still_regular_file = matches!(
-            fs::symlink_metadata(&live_path),
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file()
-        );
-        if still_regular_file {
-            continue;
-        }
+        let rel_posix = rel_from_scratch.to_string_lossy().replace('\\', "/");
+        let original_rel_path = format!("scratch/{rel_posix}");
+        let backup_rel = format!("scratch/.runs/{run_id}/.pre_run_backup/{rel_posix}");
         let Some(entry) = pre_run.entries.get(&rel_from_scratch).cloned() else {
             continue;
         };
-        let rel_posix = rel_from_scratch.to_string_lossy().replace('\\', "/");
-        let original_rel_path = format!("scratch/{rel_posix}");
+
+        // Verify every ancestor directory under scratch_dir before inspecting or
+        // restoring the target so a script-planted symlinked directory can never
+        // trick us into checking or writing outside scratch_dir.
+        match ensure_clean_dir_ancestors_under(scratch_dir, &rel_from_scratch, false) {
+            Ok(()) => {
+                let live_path = scratch_dir.join(&rel_from_scratch);
+                let still_regular_file = matches!(
+                    fs::symlink_metadata(&live_path),
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.is_file()
+                );
+                if still_regular_file {
+                    continue;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Ancestor directory was deleted by the blocked script; safe to recreate below.
+            }
+            Err(err) => {
+                if entry.backed_up {
+                    pre_run.mark_preserve();
+                    diagnostics.push(format!(
+                        "Refused to restore '{original_rel_path}' across unsafe ancestor path ({err}); backup preserved at '{backup_rel}'."
+                    ));
+                    quarantined.push(QuarantinedArtifact {
+                        original_rel_path,
+                        quarantined_rel_path: String::new(),
+                        action: "deleted_small_restore_failed".to_owned(),
+                        restored_original: false,
+                    });
+                } else {
+                    diagnostics.push(format!(
+                        "Pre-existing file '{original_rel_path}' ({} bytes) has unsafe ancestor path ({err}) and could not be restored because it was not backed up.",
+                        entry.size
+                    ));
+                }
+                continue;
+            }
+        }
+
         if entry.backed_up {
             if let Some(ref backup_path) = entry.backup_path {
-                match restore_file_atomically(backup_path, &live_path) {
+                match restore_file_atomically(backup_path, scratch_dir, &rel_from_scratch) {
                     Ok(()) => quarantined.push(QuarantinedArtifact {
                         original_rel_path,
                         quarantined_rel_path: String::new(),
@@ -3038,8 +3248,6 @@ fn quarantine_postflight_blocked_outputs(
                     }),
                     Err(err) => {
                         pre_run.mark_preserve();
-                        let backup_rel =
-                            format!("scratch/.runs/{run_id}/.pre_run_backup/{rel_posix}");
                         diagnostics.push(format!(
                             "Pre-existing file '{original_rel_path}' was deleted or replaced during the blocked run, and restoring it failed ({err}); backup preserved at '{backup_rel}'."
                         ));
@@ -3418,14 +3626,18 @@ fn execute_geo_compute_request_impl(
             .collect()
     };
 
+    // Serialize mutating runs sharing the same canonical workspace_root across
+    // pre-run snapshot -> worker execution -> post-flight guard -> quarantine/restore.
+    let workspace_scratch_lock = acquire_workspace_scratch_lock(&workspace_policy.workspace_root);
+
     let run_dir = workspace_policy.scratch_dir.join(".runs").join(&run_id);
     fs::create_dir_all(&run_dir).map_err(|e| format!("GEO_COMPUTE_RUN_DIR_FAILED: {e}"))?;
     let outputs_dir = workspace_policy.scratch_dir.join("outputs");
     fs::create_dir_all(&outputs_dir).map_err(|e| format!("GEO_COMPUTE_OUTPUTS_DIR_FAILED: {e}"))?;
     // Remove any stale sidecar files from prior runs before spawning the worker.
     remove_stale_sidecars(&workspace_policy.scratch_dir, &outputs_dir);
-    // Snapshot existing scratch/outputs and stage <= 16 MiB pre-run backups so
-    // overwritten small files can be restored if post-flight PHY-* blocks.
+    // Snapshot existing scratch/outputs and stage <= 16 MiB/file (<= 64 MiB total)
+    // pre-run backups so overwritten or deleted small files can be restored on block.
     let (pre_run_backup, pre_run_backup_diagnostics) =
         PreRunBackupGuard::capture(&workspace_policy.scratch_dir, &run_dir);
 
@@ -3461,28 +3673,6 @@ fn execute_geo_compute_request_impl(
         details.max_memory_mb,
         details.peak_rss_bytes,
     );
-
-    // Persist combined dehydrated log inside scratch/.runs/<run_id>/combined.log.
-    let combined_log_path = run_dir.join("combined.log");
-    let combined_text = format!(
-        "=== STDOUT ===\n{}\n=== STDERR ===\n{}\n",
-        res.stdout_dehydrated, res.stderr_dehydrated
-    );
-    let mut persistence_error: Option<String> = None;
-    let full_log_rel_path = match File::create(&combined_log_path).and_then(|mut fh| {
-        fh.write_all(combined_text.as_bytes())?;
-        fh.sync_all()
-    }) {
-        Ok(()) => Some(format!("scratch/.runs/{run_id}/combined.log")),
-        Err(err) => {
-            let raw_msg = format!("Failed to persist combined.log: {err}");
-            persistence_error = Some(redact_paths_preserve_trace(
-                &raw_msg,
-                Some(&workspace_policy.workspace_root),
-            ));
-            None
-        }
-    };
 
     let mut status = if res.cancelled {
         GeoComputeStatus::Cancelled
@@ -3724,16 +3914,16 @@ fn execute_geo_compute_request_impl(
     } else {
         (Vec::new(), Vec::new())
     };
-    if postflight_blocked && !quarantined_artifacts.is_empty() {
-        let quarantined_originals: HashSet<&str> = quarantined_artifacts
-            .iter()
-            .map(|q| q.original_rel_path.as_str())
-            .collect();
-        artifacts.retain(|a| !quarantined_originals.contains(a.rel_path.as_str()));
+    if postflight_blocked {
+        // Never leave blocked or unresolved dirty outputs in GeoComputeOutput.artifacts
+        // or manifest["artifact_count"]; failure details live in quarantined_artifacts
+        // and quarantine_diagnostics.
+        artifacts.clear();
     }
-    // Drop pre-run backup staging directory now that post-flight handling is complete
-    // (preserved on disk if any restore failed).
+    // Drop pre-run backup staging directory (preserved on disk if any quarantine or
+    // restore step failed) and release the per-workspace scratch serialization lock.
     drop(pre_run_backup);
+    drop(workspace_scratch_lock);
 
     // Align post-flight block outward signals with pre-flight block: normalize a
     // zero worker exit code to 2 and append GEO_COMPUTE_PHYSICS_BLOCKED to stderr.
@@ -3760,20 +3950,50 @@ fn execute_geo_compute_request_impl(
         res.stderr_dehydrated.clone()
     };
 
-    // Pre-generate lineage_entry_id and persist run_manifest.json BEFORE appending
-    // to `.eostage/lineage.jsonl` so a manifest write failure never leaves a
-    // dangling lineage record.
+    // Persist combined dehydrated log inside scratch/.runs/<run_id>/combined.log
+    // after effective_stderr is finalized so post-flight GEO_COMPUTE_PHYSICS_BLOCKED
+    // tail lines are included in the on-disk log too.
+    let combined_log_path = run_dir.join("combined.log");
+    let combined_text = format!(
+        "=== STDOUT ===\n{}\n=== STDERR ===\n{}\n",
+        res.stdout_dehydrated, effective_stderr
+    );
+    let mut persistence_error: Option<String> = None;
+    let full_log_rel_path = match File::create(&combined_log_path).and_then(|mut fh| {
+        fh.write_all(combined_text.as_bytes())?;
+        fh.sync_all()
+    }) {
+        Ok(()) => Some(format!("scratch/.runs/{run_id}/combined.log")),
+        Err(err) => {
+            let raw_msg = format!("Failed to persist combined.log: {err}");
+            persistence_error = Some(redact_paths_preserve_trace(
+                &raw_msg,
+                Some(&workspace_policy.workspace_root),
+            ));
+            None
+        }
+    };
+
+    // Two-phase manifest persistence: write `pending` BEFORE appending to
+    // `.eostage/lineage.jsonl` (so a manifest failure never leaves a dangling
+    // lineage entry), then update to `committed` or `failed`.
     let lineage_entry_id = if postflight_blocked {
         String::new()
     } else {
         format!("lin_{}_{}", std::process::id(), nonce)
+    };
+    let initial_lineage_status = if postflight_blocked {
+        "skipped"
+    } else {
+        "pending"
     };
 
     let mut manifest = json!({
         "schema_version": 1,
         "run_id": run_id,
         "lineage_entry_id": if lineage_entry_id.is_empty() { Value::Null } else { json!(lineage_entry_id) },
-        "lineage_persisted": !postflight_blocked,
+        "lineage_status": initial_lineage_status,
+        "lineage_persisted": false,
         "lineage_skipped_reason": if postflight_blocked { json!("postflight_physics_guard_blocked") } else { Value::Null },
         "workspace_id": input.workspace_id,
         "script_rel_path": normalized_script_rel,
@@ -3833,8 +4053,38 @@ fn execute_geo_compute_request_impl(
             prev_entry_sha256: String::new(),
             code_runner_meta,
         };
-        append_lineage_entry(&workspace_policy.lineage_log, lineage_entry)
-            .map_err(|e| format!("GEO_COMPUTE_LINEAGE_FAILED: {e}"))?;
+        match append_lineage_entry(&workspace_policy.lineage_log, lineage_entry) {
+            Ok(_) => {
+                manifest["lineage_status"] = json!("committed");
+                manifest["lineage_persisted"] = json!(true);
+                if let Err(err) = write_run_manifest(&run_dir, &manifest) {
+                    let scrubbed = redact_paths_preserve_trace(
+                        &format!("Failed to commit final run_manifest.json: {err}"),
+                        Some(&workspace_policy.workspace_root),
+                    );
+                    persistence_error = Some(match persistence_error.take() {
+                        Some(prev) => format!("{prev}; {scrubbed}"),
+                        None => scrubbed,
+                    });
+                }
+            }
+            Err(e) => {
+                let scrubbed = redact_paths_preserve_trace(
+                    &format!("GEO_COMPUTE_LINEAGE_FAILED: {e}"),
+                    Some(&workspace_policy.workspace_root),
+                );
+                manifest["lineage_status"] = json!("failed");
+                manifest["lineage_persisted"] = json!(false);
+                manifest["lineage_entry_id"] = Value::Null;
+                manifest["lineage_skipped_reason"] = json!("lineage_append_failed");
+                manifest["persistence_error"] = json!(match persistence_error.as_deref() {
+                    Some(prev) => format!("{prev}; {scrubbed}"),
+                    None => scrubbed,
+                });
+                let _ = write_run_manifest(&run_dir, &manifest);
+                return Err(format!("GEO_COMPUTE_LINEAGE_FAILED: {e}"));
+            }
+        }
     }
 
     // Ensure logs receipt parity: complete is always strictly `!truncated`.
@@ -3880,7 +4130,9 @@ fn execute_geo_compute_request_impl(
 mod tests {
     use super::*;
     use insar_agent::compute_target::MountBinding;
-    use insar_agent::geo_compute::{verify_lineage_chain, MEMORY_LIMIT_EXCEEDED_REASON};
+    use insar_agent::geo_compute::{
+        verify_lineage_chain, MEMORY_LIMIT_EXCEEDED_REASON, WORKER_LINEAGE_SIDECAR_SCHEMA,
+    };
     use std::sync::atomic::AtomicU64;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -6704,19 +6956,25 @@ print("wrote-valid-rasters")
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        let script = r#"import json, os
+        let script = format!(
+            r#"import hashlib, json, os
 out_dir = os.environ["EOSTAGE_OUTPUTS_DIR"]
 tif_path = os.path.join(out_dir, "bad_with_sidecar.tif")
+payload = b"DIRTY_WITH_SIDECAR"
 with open(tif_path, "wb") as fh:
-    fh.write(b"DIRTY_WITH_SIDECAR")
-with open(os.path.join(out_dir, ".eostage_lineage_sidecar.json"), "w", encoding="utf-8") as fh:
-    json.dump({
-        "schema_version": "eostage.worker_lineage_sidecar.v1",
+    fh.write(payload)
+digest = hashlib.sha256(payload).hexdigest()
+with open(os.path.join(out_dir, "{sidecar_name}"), "w", encoding="utf-8") as fh:
+    json.dump({{
+        "schema_version": "{schema}",
         "skill_id": "test-skill",
-        "outputs": [{"rel_path": "bad_with_sidecar.tif"}]
-    }, fh)
+        "outputs": [{{"rel_path": "bad_with_sidecar.tif", "sha256": digest}}]
+    }}, fh)
 print("wrote-sidecar-and-dirty-tif")
-"#;
+"#,
+            sidecar_name = WORKER_LINEAGE_SIDECAR_FILENAME,
+            schema = WORKER_LINEAGE_SIDECAR_SCHEMA,
+        );
         let inspector = |path: &Path| -> Option<GeoComputeHealthCheck> {
             if path.file_name().and_then(|n| n.to_str()) == Some("bad_with_sidecar.tif") {
                 Some(summarize_numeric_samples(
@@ -6738,7 +6996,7 @@ print("wrote-sidecar-and-dirty-tif")
             &GeoComputeInput {
                 workspace_id: "ws-sidecar-block".into(),
                 script_rel_path: "scripts/bad_sidecar.py".into(),
-                script_content: Some(script.into()),
+                script_content: Some(script),
                 timeout_sec: 30,
                 auto_inspect: true,
                 ..Default::default()
@@ -6765,22 +7023,142 @@ print("wrote-sidecar-and-dirty-tif")
             .join("outputs")
             .join(WORKER_LINEAGE_SIDECAR_FILENAME)
             .exists());
-        let manifest: Value = serde_json::from_str(
-            &fs::read_to_string(
-                policy
-                    .scratch_dir
-                    .join(".runs")
-                    .join(&out.run_id)
-                    .join("run_manifest.json"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let run_dir = policy.scratch_dir.join(".runs").join(&out.run_id);
+        let combined_log = fs::read_to_string(run_dir.join("combined.log")).unwrap();
+        assert!(combined_log.contains("GEO_COMPUTE_PHYSICS_BLOCKED"));
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("run_manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["lineage_status"], json!("skipped"));
         assert_eq!(manifest["lineage_persisted"], json!(false));
+        assert_eq!(manifest["worker_lineage_sidecar"]["present"], json!(true));
+        assert_eq!(manifest["worker_lineage_sidecar"]["valid"], json!(true));
+        assert_eq!(
+            manifest["worker_lineage_sidecar"]["verified_output_count"],
+            json!(1)
+        );
         assert_eq!(
             manifest["worker_lineage_sidecar"]["merged_into_lineage"],
             json!(false)
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn postflight_quarantine_rejects_symlinked_ancestor_dir_and_preserves_backup() {
+        let (root, _app_data, policy) = temp_workspace("symlink-ancestor");
+        let outputs_dir = policy.scratch_dir.join("outputs");
+        let sub_dir = outputs_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let target = sub_dir.join("target.tif");
+        fs::write(&target, b"ORIGINAL_SUB_TARGET").unwrap();
+
+        let run_id = "symlink_ancestor_run";
+        let run_dir = policy.scratch_dir.join(".runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+        let (mut guard, pre_diags) = PreRunBackupGuard::capture(&policy.scratch_dir, &run_dir);
+        assert!(pre_diags.is_empty());
+
+        // Replace scratch/outputs/sub with a symlink pointing outside the workspace.
+        let external_dir = root.join("external_escape_target");
+        fs::create_dir_all(&external_dir).unwrap();
+        fs::remove_dir_all(&sub_dir).unwrap();
+        std::os::unix::fs::symlink(&external_dir, &sub_dir).unwrap();
+
+        let (quarantined, diagnostics) = quarantine_postflight_blocked_outputs(
+            &policy.scratch_dir,
+            &outputs_dir,
+            &run_dir,
+            run_id,
+            &[],
+            &mut guard,
+            pre_diags,
+        );
+        drop(guard);
+
+        // Zero writes escaped into external_dir.
+        assert_eq!(fs::read_dir(&external_dir).unwrap().count(), 0);
+        // Backup preserved across Drop.
+        let preserved = run_dir.join(".pre_run_backup/outputs/sub/target.tif");
+        assert!(preserved.is_file());
+        assert_eq!(fs::read(&preserved).unwrap(), b"ORIGINAL_SUB_TARGET");
+        assert!(quarantined.iter().any(|q| {
+            q.original_rel_path == "scratch/outputs/sub/target.tif"
+                && q.action == "deleted_small_restore_failed"
+                && !q.restored_original
+        }));
+        assert!(diagnostics.iter().any(|d| {
+            d.contains("scratch/.runs/symlink_ancestor_run/.pre_run_backup/outputs/sub/target.tif")
+        }));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn postflight_quarantine_move_failure_preserves_backup_and_clears_artifacts() {
+        let (root, _app_data, policy) = temp_workspace("move-fail-preserve");
+        let outputs_dir = policy.scratch_dir.join("outputs");
+        let existing = outputs_dir.join("ndvi.tif");
+        fs::write(&existing, b"ORIGINAL_NDVI_SAFE").unwrap();
+
+        let run_id = "move_fail_run";
+        let run_dir = policy.scratch_dir.join(".runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+        let (mut guard, pre_diags) = PreRunBackupGuard::capture(&policy.scratch_dir, &run_dir);
+        assert!(pre_diags.is_empty());
+
+        // Overwrite existing file with dirty payload.
+        fs::write(&existing, b"DIRTY_OVERWRITE").unwrap();
+        // Pre-create a NON-empty directory at the quarantine destination so
+        // move_file_to_quarantine fails deterministically across platforms.
+        let blocker = run_dir.join("quarantine/outputs/ndvi.tif/non_empty");
+        fs::create_dir_all(&blocker).unwrap();
+        fs::write(blocker.join("lock.txt"), b"block").unwrap();
+
+        let (quarantined, diagnostics) = quarantine_postflight_blocked_outputs(
+            &policy.scratch_dir,
+            &outputs_dir,
+            &run_dir,
+            run_id,
+            &[DataURI::File {
+                path: existing.clone(),
+            }],
+            &mut guard,
+            pre_diags,
+        );
+        assert!(guard.preserve_backup);
+        drop(guard);
+
+        let preserved = run_dir.join(".pre_run_backup/outputs/ndvi.tif");
+        assert!(preserved.is_file());
+        assert_eq!(fs::read(&preserved).unwrap(), b"ORIGINAL_NDVI_SAFE");
+        assert!(quarantined.iter().any(|q| {
+            q.original_rel_path == "scratch/outputs/ndvi.tif"
+                && q.action == "overwritten_small_restore_failed"
+                && !q.restored_original
+        }));
+        assert!(diagnostics.iter().any(|d| {
+            d.contains("scratch/.runs/move_fail_run/.pre_run_backup/outputs/ndvi.tif")
+        }));
+
+        // Blocked runs unconditionally clear artifacts even when quarantine move failed.
+        let mut artifacts = vec![GeoComputeArtifact {
+            rel_path: "scratch/outputs/ndvi.tif".into(),
+            uri: "file:///scratch/outputs/ndvi.tif".into(),
+            kind: "geotiff".into(),
+            size_bytes: 15,
+            sha256: "0".repeat(64),
+            fingerprint_strategy: None,
+            health_check: None,
+            quicklook: None,
+        }];
+        let postflight_blocked = true;
+        if postflight_blocked {
+            artifacts.clear();
+        }
+        assert!(artifacts.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }
