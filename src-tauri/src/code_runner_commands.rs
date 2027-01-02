@@ -2145,10 +2145,13 @@ fn should_backfill_local_lineage(out: &GeoComputeOutput) -> bool {
 }
 
 /// Returns `true` only when a local `geo_compute` error may append a fallback
-/// failure entry to `.eostage/lineage.jsonl`. Manifest or lineage persistence
-/// failures must not emit duplicate or conflicting lineage records.
+/// failure entry to `.eostage/lineage.jsonl`. Manifest, lineage persistence,
+/// or post-flight quarantine directory failures must not emit duplicate or
+/// conflicting lineage records.
 fn should_backfill_local_error_lineage(err: &str) -> bool {
-    !err.contains("GEO_COMPUTE_LINEAGE_FAILED") && !err.contains("GEO_COMPUTE_MANIFEST_FAILED")
+    !err.contains("GEO_COMPUTE_LINEAGE_FAILED")
+        && !err.contains("GEO_COMPUTE_MANIFEST_FAILED")
+        && !err.contains("GEO_COMPUTE_QUARANTINE_DIR_FAILED")
 }
 
 /// Deduplicates final `stderr` emission when the worker already streamed
@@ -3444,6 +3447,9 @@ mod tests {
         ));
         assert!(!should_backfill_local_error_lineage(
             "GEO_COMPUTE_LINEAGE_FAILED: permission denied"
+        ));
+        assert!(!should_backfill_local_error_lineage(
+            "GEO_COMPUTE_QUARANTINE_DIR_FAILED: symlinked ancestor"
         ));
         assert!(should_backfill_local_error_lineage(
             "GEO_COMPUTE_EXEC_FAILED: process crashed"
