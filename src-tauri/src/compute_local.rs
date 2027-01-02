@@ -3124,9 +3124,13 @@ fn quarantine_postflight_blocked_outputs(
                     action: "overwritten_small_restore_failed".to_owned(),
                     restored_original: false,
                 });
-            } else {
+            } else if pre_run.backup_root.exists() {
                 diagnostics.push(format!(
                     "Failed to quarantine blocked output '{original_rel_path}' ({err}); pre-run backup directory preserved at 'scratch/.runs/{run_id}/.pre_run_backup'."
+                ));
+            } else {
+                diagnostics.push(format!(
+                    "Failed to quarantine blocked output '{original_rel_path}' ({err}); no pre-run backup existed."
                 ));
             }
             handled_rel_paths.insert(rel_from_scratch.clone());
@@ -3540,6 +3544,11 @@ fn execute_geo_compute_request_impl(
         });
     }
 
+    // Serialize mutating runs sharing the same canonical workspace_root across
+    // preflight/script write/SHA -> pre-run snapshot -> worker execution ->
+    // post-flight guard -> quarantine/restore (readonly_verify stays lock-free).
+    let workspace_scratch_lock = acquire_workspace_scratch_lock(&workspace_policy.workspace_root);
+
     // Evaluate preflight physics guard BEFORE writing script_content to disk so
     // a blocked draft never overwrites an existing valid script on disk.
     let preflight_script = input
@@ -3626,14 +3635,26 @@ fn execute_geo_compute_request_impl(
             .collect()
     };
 
-    // Serialize mutating runs sharing the same canonical workspace_root across
-    // pre-run snapshot -> worker execution -> post-flight guard -> quarantine/restore.
-    let workspace_scratch_lock = acquire_workspace_scratch_lock(&workspace_policy.workspace_root);
-
+    // Anchor scratch/.runs/<run_id> and scratch/outputs ancestor validation from
+    // trusted workspace_root so no symlinked scratch/.runs/outputs can be traversed.
+    let scratch_rel = workspace_policy
+        .scratch_dir
+        .strip_prefix(&workspace_policy.workspace_root)
+        .unwrap_or_else(|_| Path::new("scratch"));
+    ensure_clean_dir_ancestors_under(
+        &workspace_policy.workspace_root,
+        &scratch_rel.join(".runs").join(&run_id).join("manifest"),
+        true,
+    )
+    .map_err(|e| format!("GEO_COMPUTE_RUN_DIR_FAILED: {e}"))?;
     let run_dir = workspace_policy.scratch_dir.join(".runs").join(&run_id);
-    fs::create_dir_all(&run_dir).map_err(|e| format!("GEO_COMPUTE_RUN_DIR_FAILED: {e}"))?;
+    ensure_clean_dir_ancestors_under(
+        &workspace_policy.workspace_root,
+        &scratch_rel.join("outputs").join("probe"),
+        true,
+    )
+    .map_err(|e| format!("GEO_COMPUTE_OUTPUTS_DIR_FAILED: {e}"))?;
     let outputs_dir = workspace_policy.scratch_dir.join("outputs");
-    fs::create_dir_all(&outputs_dir).map_err(|e| format!("GEO_COMPUTE_OUTPUTS_DIR_FAILED: {e}"))?;
     // Remove any stale sidecar files from prior runs before spawning the worker.
     remove_stale_sidecars(&workspace_policy.scratch_dir, &outputs_dir);
     // Snapshot existing scratch/outputs and stage <= 16 MiB/file (<= 64 MiB total)
@@ -3902,6 +3923,20 @@ fn execute_geo_compute_request_impl(
 
     let mut pre_run_backup = pre_run_backup;
     let (quarantined_artifacts, quarantine_diagnostics) = if postflight_blocked {
+        // Re-verify trusted workspace_root -> scratch/.runs/<run_id>/quarantine
+        // ancestors before moving/restoring blocked outputs.
+        if let Err(err) = ensure_clean_dir_ancestors_under(
+            &workspace_policy.workspace_root,
+            &scratch_rel
+                .join(".runs")
+                .join(&run_id)
+                .join("quarantine")
+                .join("probe"),
+            true,
+        ) {
+            pre_run_backup.mark_preserve();
+            return Err(format!("GEO_COMPUTE_QUARANTINE_DIR_FAILED: {err}"));
+        }
         quarantine_postflight_blocked_outputs(
             &workspace_policy.scratch_dir,
             &outputs_dir,
@@ -4073,15 +4108,18 @@ fn execute_geo_compute_request_impl(
                     &format!("GEO_COMPUTE_LINEAGE_FAILED: {e}"),
                     Some(&workspace_policy.workspace_root),
                 );
-                manifest["lineage_status"] = json!("failed");
+                manifest["lineage_status"] = json!("uncertain");
                 manifest["lineage_persisted"] = json!(false);
-                manifest["lineage_entry_id"] = Value::Null;
-                manifest["lineage_skipped_reason"] = json!("lineage_append_failed");
+                manifest["lineage_skipped_reason"] = json!("lineage_append_uncertain");
                 manifest["persistence_error"] = json!(match persistence_error.as_deref() {
                     Some(prev) => format!("{prev}; {scrubbed}"),
                     None => scrubbed,
                 });
-                let _ = write_run_manifest(&run_dir, &manifest);
+                if let Err(manifest_err) = write_run_manifest(&run_dir, &manifest) {
+                    return Err(format!(
+                        "GEO_COMPUTE_LINEAGE_FAILED: {e}; manifest update failed: {manifest_err}"
+                    ));
+                }
                 return Err(format!("GEO_COMPUTE_LINEAGE_FAILED: {e}"));
             }
         }

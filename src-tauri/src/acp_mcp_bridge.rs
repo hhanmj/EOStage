@@ -3128,6 +3128,12 @@ impl McpHostBackend for TauriMcpHostBackend {
         let stdout_clean = redact_code_runner_log(&out.logs.stdout, Some(&self.workspace_root));
         let stderr_clean = redact_code_runner_log(&out.logs.stderr, Some(&self.workspace_root));
 
+        let quarantine_diagnostics_clean: Vec<String> = out
+            .quarantine_diagnostics
+            .iter()
+            .map(|d| redact_code_runner_log(d, Some(&self.workspace_root)))
+            .collect();
+
         let mut resp = json!({
             "ok": out.status == GeoComputeStatus::Succeeded,
             "status": out.status,
@@ -3141,7 +3147,7 @@ impl McpHostBackend for TauriMcpHostBackend {
             "artifacts": out.artifacts,
             "physics_guard": out.physics_guard,
             "quarantined_artifacts": out.quarantined_artifacts,
-            "quarantine_diagnostics": out.quarantine_diagnostics,
+            "quarantine_diagnostics": quarantine_diagnostics_clean,
             "stdout": stdout_clean,
             "stderr": stderr_clean
         });
