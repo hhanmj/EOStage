@@ -3635,21 +3635,23 @@ fn execute_geo_compute_request_impl(
             .collect()
     };
 
-    // Anchor scratch/.runs/<run_id> and scratch/outputs ancestor validation from
-    // trusted workspace_root so no symlinked scratch/.runs/outputs can be traversed.
+    // Canonicalize the workspace root first (the workspace root itself may be a
+    // legitimate symlink such as macOS /var -> /private/var or a symlinked
+    // workspace), then validate every child component under it via symlink_metadata.
+    let canon_workspace_root = canonicalize_path_lossy(&workspace_policy.workspace_root);
     let scratch_rel = workspace_policy
         .scratch_dir
         .strip_prefix(&workspace_policy.workspace_root)
         .unwrap_or_else(|_| Path::new("scratch"));
     ensure_clean_dir_ancestors_under(
-        &workspace_policy.workspace_root,
+        &canon_workspace_root,
         &scratch_rel.join(".runs").join(&run_id).join("manifest"),
         true,
     )
     .map_err(|e| format!("GEO_COMPUTE_RUN_DIR_FAILED: {e}"))?;
     let run_dir = workspace_policy.scratch_dir.join(".runs").join(&run_id);
     ensure_clean_dir_ancestors_under(
-        &workspace_policy.workspace_root,
+        &canon_workspace_root,
         &scratch_rel.join("outputs").join("probe"),
         true,
     )
@@ -3926,7 +3928,7 @@ fn execute_geo_compute_request_impl(
         // Re-verify trusted workspace_root -> scratch/.runs/<run_id>/quarantine
         // ancestors before moving/restoring blocked outputs.
         if let Err(err) = ensure_clean_dir_ancestors_under(
-            &workspace_policy.workspace_root,
+            &canon_workspace_root,
             &scratch_rel
                 .join(".runs")
                 .join(&run_id)
