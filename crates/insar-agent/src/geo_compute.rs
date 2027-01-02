@@ -25,9 +25,11 @@ pub const MAX_GEO_COMPUTE_ARGS: usize = 32;
 pub const MAX_GEO_COMPUTE_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_SCRATCH_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_MAX_SCRATCH_FILES: usize = 512;
-/// Maximum size of a pre-existing output file backed up before execution so it
-/// can be restored if post-flight physics guard blocks an overwrite (16 MiB).
+/// Maximum size of a single pre-existing output file backed up before execution
+/// so it can be restored if post-flight physics guard blocks an overwrite (16 MiB).
 pub const MAX_QUARANTINE_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum cumulative bytes backed up in `.pre_run_backup` across a single run (64 MiB).
+pub const MAX_QUARANTINE_BACKUP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Safe default worker memory limit in MiB (`4096 MiB`).
 pub const DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB: u64 = 4_096;
@@ -254,8 +256,9 @@ pub struct GeoComputeArtifact {
 pub struct QuarantinedArtifact {
     pub original_rel_path: String,
     pub quarantined_rel_path: String,
-    /// One of `"moved_new_output"`, `"overwritten_small_restored"`, or
-    /// `"overwritten_large_unrestorable"`.
+    /// One of `"moved_new_output"`, `"overwritten_small_restored"`,
+    /// `"overwritten_small_restore_failed"`, `"overwritten_large_unrestorable"`,
+    /// `"deleted_small_restored"`, or `"deleted_small_restore_failed"`.
     pub action: String,
     #[serde(default)]
     pub restored_original: bool,

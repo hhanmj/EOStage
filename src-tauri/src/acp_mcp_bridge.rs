@@ -3128,7 +3128,9 @@ impl McpHostBackend for TauriMcpHostBackend {
         let stdout_clean = redact_code_runner_log(&out.logs.stdout, Some(&self.workspace_root));
         let stderr_clean = redact_code_runner_log(&out.logs.stderr, Some(&self.workspace_root));
 
-        Ok(json!({
+        let mut resp = json!({
+            "ok": out.status == GeoComputeStatus::Succeeded,
+            "status": out.status,
             "run_id": out.run_id,
             "script_id": script_id,
             "version": snap.version,
@@ -3137,9 +3139,24 @@ impl McpHostBackend for TauriMcpHostBackend {
             "duration_ms": out.duration_ms,
             "lineage_entry_id": out.lineage_entry_id,
             "artifacts": out.artifacts,
+            "physics_guard": out.physics_guard,
+            "quarantined_artifacts": out.quarantined_artifacts,
+            "quarantine_diagnostics": out.quarantine_diagnostics,
             "stdout": stdout_clean,
             "stderr": stderr_clean
-        }))
+        });
+        if let Some(ref persistence_error) = out.persistence_error {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert(
+                    "persistence_error".to_owned(),
+                    json!(redact_code_runner_log(
+                        persistence_error,
+                        Some(&self.workspace_root)
+                    )),
+                );
+            }
+        }
+        Ok(resp)
     }
 
     fn insar_preset_plan(&self, args: &Map<String, Value>) -> Result<Value, String> {
