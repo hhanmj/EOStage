@@ -20050,6 +20050,9 @@ data: [DONE]
             artifacts: Vec::new(),
             lineage_entry_id: "lin_fail_1".to_owned(),
             physics_guard: None,
+            quarantined_artifacts: Vec::new(),
+            quarantine_diagnostics: Vec::new(),
+            persistence_error: None,
         };
         let art_fail = upsert_geo_compute_script_in_code_runner(
             &ws_root,

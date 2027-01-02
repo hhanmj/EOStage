@@ -25,6 +25,9 @@ pub const MAX_GEO_COMPUTE_ARGS: usize = 32;
 pub const MAX_GEO_COMPUTE_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_SCRATCH_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DEFAULT_MAX_SCRATCH_FILES: usize = 512;
+/// Maximum size of a pre-existing output file backed up before execution so it
+/// can be restored if post-flight physics guard blocks an overwrite (16 MiB).
+pub const MAX_QUARANTINE_BACKUP_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Safe default worker memory limit in MiB (`4096 MiB`).
 pub const DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB: u64 = 4_096;
@@ -245,6 +248,19 @@ pub struct GeoComputeArtifact {
     pub quicklook: Option<GeoComputeQuicklook>,
 }
 
+/// Record of a dirty or associated output quarantined when post-flight physics
+/// guard blocks a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinedArtifact {
+    pub original_rel_path: String,
+    pub quarantined_rel_path: String,
+    /// One of `"moved_new_output"`, `"overwritten_small_restored"`, or
+    /// `"overwritten_large_unrestorable"`.
+    pub action: String,
+    #[serde(default)]
+    pub restored_original: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeoComputeOutput {
     pub run_id: String,
@@ -260,6 +276,84 @@ pub struct GeoComputeOutput {
     pub lineage_entry_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics_guard: Option<crate::physics_guard::PhysicsGuardReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantined_artifacts: Vec<QuarantinedArtifact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quarantine_diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence_error: Option<String>,
+}
+
+impl GeoComputeOutput {
+    /// Formats a compact observation summary for agent consumption.
+    /// When `physics_guard` passed with zero findings, omits the physics-guard
+    /// warning block completely to avoid noisy empty sections.
+    pub fn compact_observation_summary(&self) -> String {
+        let status_label = match self.status {
+            GeoComputeStatus::Succeeded => "succeeded",
+            GeoComputeStatus::Failed => "failed",
+            GeoComputeStatus::TimedOut => "timed_out",
+            GeoComputeStatus::Cancelled => "cancelled",
+        };
+        let mut lines = vec![format!(
+            "geo_compute run={} status={} exit_code={} duration_ms={} artifacts={}",
+            self.run_id,
+            status_label,
+            self.exit_code,
+            self.duration_ms,
+            self.artifacts.len()
+        )];
+
+        if let Some(pg) = &self.physics_guard {
+            if !pg.passed || !pg.findings.is_empty() {
+                let state = if pg.has_blocking() {
+                    "blocked"
+                } else if !pg.passed {
+                    "failed"
+                } else {
+                    "warnings"
+                };
+                let rules = pg.rule_ids().join(", ");
+                lines.push(format!(
+                    "physics_guard: {} ({} findings: {})",
+                    state,
+                    pg.findings.len(),
+                    rules
+                ));
+            }
+        }
+
+        if !self.quarantined_artifacts.is_empty() {
+            let items: Vec<String> = self
+                .quarantined_artifacts
+                .iter()
+                .map(|q| {
+                    if q.restored_original {
+                        format!(
+                            "{} -> {} [restored]",
+                            q.original_rel_path, q.quarantined_rel_path
+                        )
+                    } else {
+                        format!("{} -> {}", q.original_rel_path, q.quarantined_rel_path)
+                    }
+                })
+                .collect();
+            lines.push(format!("quarantined: {}", items.join("; ")));
+        }
+
+        if !self.quarantine_diagnostics.is_empty() {
+            lines.push(format!(
+                "quarantine_diagnostics: {}",
+                self.quarantine_diagnostics.join("; ")
+            ));
+        }
+
+        if let Some(err) = &self.persistence_error {
+            lines.push(format!("persistence_error: {err}"));
+        }
+
+        lines.join("\n")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2726,5 +2820,86 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geo_compute_output_backward_compat_and_compact_observation_summary() {
+        // Legacy JSON without quarantined_artifacts / quarantine_diagnostics / persistence_error
+        // must deserialize cleanly with default empty values.
+        let legacy_val = json!({
+            "run_id": "gc_legacy_1",
+            "workspace_id": "ws-1",
+            "target_id": "local",
+            "status": "succeeded",
+            "exit_code": 0,
+            "duration_ms": 55,
+            "script": { "rel_path": "scripts/ok.py", "sha256": "a".repeat(64) },
+            "env_fingerprint": EnvFingerprint::default(),
+            "logs": {
+                "stdout": "done\n",
+                "stderr": "",
+                "truncated": false,
+                "complete": true
+            },
+            "artifacts": [],
+            "lineage_entry_id": "lin_1",
+            "physics_guard": {
+                "passed": true,
+                "highest_severity": null,
+                "findings": []
+            }
+        });
+        let parsed: GeoComputeOutput =
+            serde_json::from_value(legacy_val).expect("legacy GeoComputeOutput deserializes");
+        assert!(parsed.quarantined_artifacts.is_empty());
+        assert!(parsed.quarantine_diagnostics.is_empty());
+        assert!(parsed.persistence_error.is_none());
+
+        // Re-serialization skips empty optional fields to keep JSON backward-compatible.
+        let encoded = serde_json::to_value(&parsed).unwrap();
+        assert!(encoded.get("quarantined_artifacts").is_none());
+        assert!(encoded.get("quarantine_diagnostics").is_none());
+        assert!(encoded.get("persistence_error").is_none());
+
+        // Passing physics_guard with 0 findings produces a compact single-line summary
+        // without an empty physics_guard warning block.
+        let compact_ok = parsed.compact_observation_summary();
+        assert_eq!(compact_ok.lines().count(), 1);
+        assert!(compact_ok.contains("status=succeeded"));
+        assert!(!compact_ok.contains("physics_guard"));
+        assert!(!compact_ok.contains("quarantined"));
+
+        // Blocked run with findings + quarantined artifacts + diagnostics surfaces them concisely.
+        let mut blocked = parsed;
+        blocked.status = GeoComputeStatus::Failed;
+        blocked.lineage_entry_id.clear();
+        blocked.physics_guard = Some(postflight_geo_compute(&[GeoComputeArtifact {
+            rel_path: "scratch/outputs/bad.tif".into(),
+            uri: "file:///ws/scratch/outputs/bad.tif".into(),
+            kind: "geotiff".into(),
+            size_bytes: 64,
+            sha256: "b".repeat(64),
+            fingerprint_strategy: None,
+            health_check: Some(summarize_numeric_samples(
+                &[1.0, 2.0],
+                None,
+                None,
+                vec![1, 1, 2],
+                Some("float32".into()),
+            )),
+            quicklook: None,
+        }]));
+        blocked.quarantined_artifacts.push(QuarantinedArtifact {
+            original_rel_path: "scratch/outputs/bad.tif".into(),
+            quarantined_rel_path: "scratch/.runs/gc_legacy_1/quarantine/outputs/bad.tif".into(),
+            action: "moved_new_output".into(),
+            restored_original: false,
+        });
+        let compact_blocked = blocked.compact_observation_summary();
+        assert!(compact_blocked.contains("physics_guard: blocked"));
+        assert!(compact_blocked.contains("PHY-CRS-003"));
+        assert!(compact_blocked.contains(
+            "scratch/outputs/bad.tif -> scratch/.runs/gc_legacy_1/quarantine/outputs/bad.tif"
+        ));
     }
 }

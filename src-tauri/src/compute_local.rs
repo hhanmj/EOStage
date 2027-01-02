@@ -47,9 +47,9 @@ use insar_agent::geo_compute::{
     sha256_hex, summarize_numeric_samples, validate_geo_compute_input, validate_max_memory_mb,
     write_run_manifest, GeoComputeArtifact, GeoComputeHealthCheck, GeoComputeInput, GeoComputeLogs,
     GeoComputeOutput, GeoComputeScriptInfo, GeoComputeStatus, GeoComputeTerminationMeta,
-    LineageEntry, LineageInput, LineageOutput, DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB,
-    DEFAULT_MAX_SCRATCH_BYTES, DEFAULT_MAX_SCRATCH_FILES, MAX_WORKER_LINEAGE_SIDECAR_BYTES,
-    WORKER_LINEAGE_SIDECAR_FILENAME,
+    LineageEntry, LineageInput, LineageOutput, QuarantinedArtifact,
+    DEFAULT_GEO_COMPUTE_MAX_MEMORY_MB, DEFAULT_MAX_SCRATCH_BYTES, DEFAULT_MAX_SCRATCH_FILES,
+    MAX_QUARANTINE_BACKUP_BYTES, MAX_WORKER_LINEAGE_SIDECAR_BYTES, WORKER_LINEAGE_SIDECAR_FILENAME,
 };
 use insar_agent::lineage_fingerprint::fingerprint_artifact_cancellable;
 use insar_agent::local_files::{
@@ -2645,6 +2645,310 @@ fn merge_verified_sidecar_output(
     }
 }
 
+struct PreRunFileEntry {
+    size: u64,
+    backed_up: bool,
+    backup_path: Option<PathBuf>,
+}
+
+/// Captures pre-run metadata for existing files in `scratch/` and stages safe
+/// backups of small files (`<= MAX_QUARANTINE_BACKUP_BYTES`, 16 MiB) inside
+/// `run_dir/.pre_run_backup/` so overwritten originals can be restored if
+/// post-flight physics guard blocks the run. Always cleaned up on drop.
+struct PreRunBackupGuard {
+    backup_root: PathBuf,
+    entries: HashMap<PathBuf, PreRunFileEntry>,
+}
+
+impl Drop for PreRunBackupGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.backup_root);
+    }
+}
+
+fn safe_rel_from_scratch(path: &Path, scratch_dir: &Path) -> Option<PathBuf> {
+    let rel = path.strip_prefix(scratch_dir).ok().or_else(|| {
+        let canon_scratch = canonicalize_path_lossy(scratch_dir);
+        let canon_path = canonicalize_path_lossy(path);
+        canon_path
+            .strip_prefix(&canon_scratch)
+            .ok()
+            .map(Path::to_path_buf)
+            .as_deref()
+            .and(None)
+    });
+    let rel_buf = match rel {
+        Some(r) => r.to_path_buf(),
+        None => {
+            let canon_scratch = canonicalize_path_lossy(scratch_dir);
+            let canon_path = canonicalize_path_lossy(path);
+            canon_path.strip_prefix(&canon_scratch).ok()?.to_path_buf()
+        }
+    };
+    if rel_buf.as_os_str().is_empty() {
+        return None;
+    }
+    let mut first = true;
+    for comp in rel_buf.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty()
+                    || (first
+                        && (s.eq_ignore_ascii_case(".runs") || s.eq_ignore_ascii_case(".eostage")))
+                {
+                    return None;
+                }
+                first = false;
+            }
+            _ => return None,
+        }
+    }
+    Some(rel_buf)
+}
+
+impl PreRunBackupGuard {
+    fn capture(scratch_dir: &Path, run_dir: &Path) -> (Self, Vec<String>) {
+        let backup_root = run_dir.join(".pre_run_backup");
+        let mut entries = HashMap::new();
+        let mut diagnostics = Vec::new();
+        let snapshot = snapshot_scratch_files(scratch_dir);
+        for (abs_path, meta) in snapshot {
+            let Some(rel_from_scratch) = safe_rel_from_scratch(&abs_path, scratch_dir) else {
+                continue;
+            };
+            if meta.size <= MAX_QUARANTINE_BACKUP_BYTES {
+                let dest = backup_root.join(&rel_from_scratch);
+                let backup_res = dest
+                    .parent()
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "backup destination has no parent",
+                        )
+                    })
+                    .and_then(fs::create_dir_all)
+                    .and_then(|()| fs::copy(&abs_path, &dest));
+                match backup_res {
+                    Ok(_) => {
+                        entries.insert(
+                            rel_from_scratch,
+                            PreRunFileEntry {
+                                size: meta.size,
+                                backed_up: true,
+                                backup_path: Some(dest),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        let rel_posix = rel_from_scratch.to_string_lossy().replace('\\', "/");
+                        diagnostics.push(format!(
+                            "Pre-run backup failed for 'scratch/{rel_posix}': {err}"
+                        ));
+                        entries.insert(
+                            rel_from_scratch,
+                            PreRunFileEntry {
+                                size: meta.size,
+                                backed_up: false,
+                                backup_path: None,
+                            },
+                        );
+                    }
+                }
+            } else {
+                entries.insert(
+                    rel_from_scratch,
+                    PreRunFileEntry {
+                        size: meta.size,
+                        backed_up: false,
+                        backup_path: None,
+                    },
+                );
+            }
+        }
+        (
+            Self {
+                backup_root,
+                entries,
+            },
+            diagnostics,
+        )
+    }
+}
+
+fn move_file_to_quarantine(src: &Path, dest: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Cross-device (EXDEV) or platform rename fallback: copy to sibling tmp, sync, rename, unlink src.
+            let tmp = dest.with_file_name(format!(
+                ".quarantine.tmp-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            fs::copy(src, &tmp)?;
+            if let Ok(fh) = File::open(&tmp) {
+                let _ = fh.sync_all();
+            }
+            if let Err(err) = fs::rename(&tmp, dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            fs::remove_file(src)?;
+            Ok(())
+        }
+    }
+}
+
+fn restore_file_atomically(backup: &Path, dest: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_file_name(format!(
+        ".restore.tmp-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::copy(backup, &tmp)?;
+    if let Ok(fh) = File::open(&tmp) {
+        let _ = fh.sync_all();
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn clean_empty_parent_dirs_under(stop_root: &Path, removed_file: &Path) {
+    let mut cur = removed_file.parent();
+    while let Some(dir) = cur {
+        if dir == stop_root || !dir.starts_with(stop_root) {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                break;
+            }
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+fn quarantine_postflight_blocked_outputs(
+    scratch_dir: &Path,
+    outputs_dir: &Path,
+    run_dir: &Path,
+    run_id: &str,
+    produced_artifacts: &[DataURI],
+    pre_run: &PreRunBackupGuard,
+    pre_run_diagnostics: Vec<String>,
+) -> (Vec<QuarantinedArtifact>, Vec<String>) {
+    let quarantine_root = run_dir.join("quarantine");
+    let mut quarantined = Vec::new();
+    let mut diagnostics = pre_run_diagnostics;
+
+    for uri in produced_artifacts {
+        let DataURI::File { path } = uri else {
+            continue;
+        };
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) => {
+                diagnostics.push(format!(
+                    "Failed to inspect produced output for quarantine: {err}"
+                ));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            diagnostics.push(
+                "Skipped non-regular or symlinked path during post-flight quarantine".to_owned(),
+            );
+            continue;
+        }
+        let Some(rel_from_scratch) = safe_rel_from_scratch(path, scratch_dir) else {
+            diagnostics.push(
+                "Rejected unsafe or out-of-scratch output path during post-flight quarantine"
+                    .to_owned(),
+            );
+            continue;
+        };
+        let rel_posix = rel_from_scratch.to_string_lossy().replace('\\', "/");
+        let original_rel_path = format!("scratch/{rel_posix}");
+        let quarantine_dest = quarantine_root.join(&rel_from_scratch);
+        let quarantined_rel_path = format!("scratch/.runs/{run_id}/quarantine/{rel_posix}");
+
+        if let Err(err) = move_file_to_quarantine(path, &quarantine_dest) {
+            diagnostics.push(format!(
+                "Failed to quarantine blocked output '{original_rel_path}': {err}"
+            ));
+            continue;
+        }
+
+        match pre_run.entries.get(&rel_from_scratch) {
+            None => {
+                clean_empty_parent_dirs_under(outputs_dir, path);
+                quarantined.push(QuarantinedArtifact {
+                    original_rel_path,
+                    quarantined_rel_path,
+                    action: "moved_new_output".to_owned(),
+                    restored_original: false,
+                });
+            }
+            Some(entry) if entry.backed_up => {
+                if let Some(ref backup_path) = entry.backup_path {
+                    match restore_file_atomically(backup_path, path) {
+                        Ok(()) => quarantined.push(QuarantinedArtifact {
+                            original_rel_path,
+                            quarantined_rel_path,
+                            action: "overwritten_small_restored".to_owned(),
+                            restored_original: true,
+                        }),
+                        Err(err) => {
+                            diagnostics.push(format!(
+                                "Quarantined dirty overwrite of '{original_rel_path}', but restoring the original file failed: {err}"
+                            ));
+                            quarantined.push(QuarantinedArtifact {
+                                original_rel_path,
+                                quarantined_rel_path,
+                                action: "overwritten_small_restore_failed".to_owned(),
+                                restored_original: false,
+                            });
+                        }
+                    }
+                }
+            }
+            Some(entry) => {
+                diagnostics.push(format!(
+                    "Original file '{original_rel_path}' ({} bytes) exceeded the {} byte backup limit (or backup failed) and could not be restored after quarantining the blocked overwrite.",
+                    entry.size, MAX_QUARANTINE_BACKUP_BYTES
+                ));
+                quarantined.push(QuarantinedArtifact {
+                    original_rel_path,
+                    quarantined_rel_path,
+                    action: "overwritten_large_unrestorable".to_owned(),
+                    restored_original: false,
+                });
+            }
+        }
+    }
+
+    (quarantined, diagnostics)
+}
+
 fn finalize_postflight_guard(
     script_rel_path: &str,
     artifacts: &[GeoComputeArtifact],
@@ -2652,7 +2956,7 @@ fn finalize_postflight_guard(
     physics_report: &mut insar_agent::physics_guard::PhysicsGuardReport,
     status: &mut GeoComputeStatus,
     circuit_breaker: Option<&mut insar_agent::physics_guard::PhysicsRepairCircuitBreaker>,
-) {
+) -> bool {
     let postflight_report = postflight_geo_compute_with_options(artifacts, allow_constant_mask);
     let postflight_blocking = postflight_report.has_blocking();
     physics_report.merge(postflight_report);
@@ -2664,6 +2968,7 @@ fn finalize_postflight_guard(
             *status = GeoComputeStatus::Failed;
         }
     }
+    postflight_blocking
 }
 
 /// Executes a validated `geo_compute` tool call against a local workspace,
@@ -2741,8 +3046,42 @@ fn validate_run_id_override(raw: &str) -> Result<String, String> {
 /// Streaming-enabled `geo_compute` entrypoint that forwards real-time stdout/stderr
 /// lines to an optional `log_sink`, records optional `CodeRunnerLineageMeta`, and
 /// optionally preserves a caller-supplied `run_id_override`.
+#[cfg(test)]
+type TestRasterInspector<'a> = &'a dyn Fn(&Path) -> Option<GeoComputeHealthCheck>;
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_geo_compute_request_with_stream(
+    app_data_dir: &Path,
+    workspace_policy: &WorkspacePathPolicy,
+    mount_bindings: &[insar_agent::compute_target::MountBinding],
+    input: &GeoComputeInput,
+    session_id: Option<&str>,
+    cancel_flag: &Arc<AtomicBool>,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    circuit_breaker: Option<&mut insar_agent::physics_guard::PhysicsRepairCircuitBreaker>,
+    log_sink: Option<StreamLogSink>,
+    code_runner_meta: Option<insar_agent::script_artifact::CodeRunnerLineageMeta>,
+    run_id_override: Option<&str>,
+) -> Result<GeoComputeOutput, String> {
+    execute_geo_compute_request_impl(
+        app_data_dir,
+        workspace_policy,
+        mount_bindings,
+        input,
+        session_id,
+        cancel_flag,
+        aoi_bbox_wgs84,
+        circuit_breaker,
+        log_sink,
+        code_runner_meta,
+        run_id_override,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_geo_compute_request_impl(
     app_data_dir: &Path,
     workspace_policy: &WorkspacePathPolicy,
     mount_bindings: &[insar_agent::compute_target::MountBinding],
@@ -2754,6 +3093,7 @@ pub fn execute_geo_compute_request_with_stream(
     log_sink: Option<StreamLogSink>,
     code_runner_meta: Option<insar_agent::script_artifact::CodeRunnerLineageMeta>,
     run_id_override: Option<&str>,
+    #[cfg(test)] test_raster_inspector: Option<TestRasterInspector<'_>>,
 ) -> Result<GeoComputeOutput, String> {
     let normalized_script_rel =
         validate_geo_compute_input(input).map_err(|e| format!("GEO_COMPUTE_INVALID: {e}"))?;
@@ -2872,6 +3212,9 @@ pub fn execute_geo_compute_request_with_stream(
             artifacts: Vec::new(),
             lineage_entry_id: String::new(),
             physics_guard: None,
+            quarantined_artifacts: Vec::new(),
+            quarantine_diagnostics: Vec::new(),
+            persistence_error: None,
         });
     }
 
@@ -2931,6 +3274,9 @@ pub fn execute_geo_compute_request_with_stream(
             artifacts: Vec::new(),
             lineage_entry_id: String::new(),
             physics_guard: Some(physics_report),
+            quarantined_artifacts: Vec::new(),
+            quarantine_diagnostics: Vec::new(),
+            persistence_error: None,
         });
     }
     if let Some(content) = input.script_content.as_deref() {
@@ -2964,6 +3310,10 @@ pub fn execute_geo_compute_request_with_stream(
     fs::create_dir_all(&outputs_dir).map_err(|e| format!("GEO_COMPUTE_OUTPUTS_DIR_FAILED: {e}"))?;
     // Remove any stale sidecar files from prior runs before spawning the worker.
     remove_stale_sidecars(&workspace_policy.scratch_dir, &outputs_dir);
+    // Snapshot existing scratch/outputs and stage <= 16 MiB pre-run backups so
+    // overwritten small files can be restored if post-flight PHY-* blocks.
+    let (pre_run_backup, pre_run_backup_diagnostics) =
+        PreRunBackupGuard::capture(&workspace_policy.scratch_dir, &run_dir);
 
     let req = ComputeExecutionRequest {
         run_id: run_id.clone(),
@@ -3004,10 +3354,12 @@ pub fn execute_geo_compute_request_with_stream(
         "=== STDOUT ===\n{}\n=== STDERR ===\n{}\n",
         res.stdout_dehydrated, res.stderr_dehydrated
     );
-    if let Ok(mut fh) = File::create(&combined_log_path) {
-        let _ = fh.write_all(combined_text.as_bytes());
-    }
-    let full_log_rel_path = format!("scratch/.runs/{run_id}/combined.log");
+    let full_log_rel_path = match File::create(&combined_log_path)
+        .and_then(|mut fh| fh.write_all(combined_text.as_bytes()))
+    {
+        Ok(()) => Some(format!("scratch/.runs/{run_id}/combined.log")),
+        Err(_) => None,
+    };
 
     let mut status = if res.cancelled {
         GeoComputeStatus::Cancelled
@@ -3074,9 +3426,13 @@ pub fn execute_geo_compute_request_with_stream(
         {
             if inspected_artifacts_count < MAX_INSPECTED_ARTIFACTS {
                 inspected_artifacts_count += 1;
-                inspect_env.and_then(|env| {
+                let inspected = inspect_env.and_then(|env| {
                     run_raster_health_check(env, path, &workspace_policy.scratch_dir, cancel_flag)
-                })
+                });
+                #[cfg(test)]
+                let inspected =
+                    inspected.or_else(|| test_raster_inspector.and_then(|hook| hook(path)));
+                inspected
             } else {
                 inspection_capped = true;
                 None
@@ -3096,7 +3452,18 @@ pub fn execute_geo_compute_request_with_stream(
         });
     }
 
-    let lineage_entry_id = format!("lin_{}_{}", std::process::id(), nonce);
+    // Evaluate post-flight physics guard strictly BEFORE appending to
+    // `.eostage/lineage.jsonl` or merging worker sidecar provenance, so a
+    // blocked run never pollutes the scientific lineage ledger or scratch/outputs.
+    let postflight_blocked = finalize_postflight_guard(
+        &normalized_script_rel,
+        &artifacts,
+        input.allow_constant_mask,
+        &mut physics_report,
+        &mut status,
+        circuit_breaker,
+    );
+
     let lineage_inputs: Vec<LineageInput> = selected_mounts
         .iter()
         .map(|m| LineageInput {
@@ -3125,10 +3492,13 @@ pub fn execute_geo_compute_request_with_stream(
     // across Zone-W (`scratch/` and `scratch/outputs/` subdirectories), archive into
     // `scratch/.runs/<run_id>/`, unlink from Zone-W so subsequent runs never re-ingest
     // stale sidecars, and ONLY merge verified host-rehashed outputs into
-    // `.eostage/lineage.jsonl` on clean zero exit.
+    // `.eostage/lineage.jsonl` on clean zero exit without post-flight blocks.
     let discovered_sidecars = discover_run_sidecars(&workspace_policy.scratch_dir, &outputs_dir);
-    let can_merge_into_lineage =
-        res.exit_code == 0 && !res.cancelled && !res.timed_out && termination_meta.is_none();
+    let can_merge_into_lineage = res.exit_code == 0
+        && !res.cancelled
+        && !res.timed_out
+        && termination_meta.is_none()
+        && !postflight_blocked;
     let sidecar_manifest_json =
         if !res.cancelled && !res.timed_out && !discovered_sidecars.is_empty() {
             let mut parsed_entries = Vec::new();
@@ -3214,43 +3584,58 @@ pub fn execute_geo_compute_request_with_stream(
         }
     }
 
-    let lineage_entry = LineageEntry {
-        schema_version: 1,
-        lineage_entry_id: lineage_entry_id.clone(),
-        run_id: run_id.clone(),
-        workspace_id: input.workspace_id.clone(),
-        session_id: session_id.map(str::to_owned),
-        timestamp_utc: rfc3339_utc_now(),
-        target_id: res.target_id.clone(),
-        inputs: lineage_inputs,
-        script: GeoComputeScriptInfo {
-            rel_path: normalized_script_rel.clone(),
-            sha256: script_sha256.clone(),
-        },
-        args: input.args.clone(),
-        env_fingerprint: res.env_fingerprint.clone(),
-        exit_code: res.exit_code,
-        duration_ms: res.duration_ms,
-        outputs: lineage_outputs,
-        prev_entry_sha256: String::new(),
-        code_runner_meta,
+    let (quarantined_artifacts, quarantine_diagnostics) = if postflight_blocked {
+        quarantine_postflight_blocked_outputs(
+            &workspace_policy.scratch_dir,
+            &outputs_dir,
+            &run_dir,
+            &run_id,
+            &res.produced_artifacts,
+            &pre_run_backup,
+            pre_run_backup_diagnostics,
+        )
+    } else {
+        (Vec::new(), Vec::new())
     };
-    append_lineage_entry(&workspace_policy.lineage_log, lineage_entry)
-        .map_err(|e| format!("GEO_COMPUTE_LINEAGE_FAILED: {e}"))?;
+    // Drop pre-run backup staging directory now that post-flight handling is complete.
+    drop(pre_run_backup);
 
-    finalize_postflight_guard(
-        &normalized_script_rel,
-        &artifacts,
-        input.allow_constant_mask,
-        &mut physics_report,
-        &mut status,
-        circuit_breaker,
-    );
+    let lineage_entry_id = if postflight_blocked {
+        String::new()
+    } else {
+        let entry_id = format!("lin_{}_{}", std::process::id(), nonce);
+        let lineage_entry = LineageEntry {
+            schema_version: 1,
+            lineage_entry_id: entry_id.clone(),
+            run_id: run_id.clone(),
+            workspace_id: input.workspace_id.clone(),
+            session_id: session_id.map(str::to_owned),
+            timestamp_utc: rfc3339_utc_now(),
+            target_id: res.target_id.clone(),
+            inputs: lineage_inputs,
+            script: GeoComputeScriptInfo {
+                rel_path: normalized_script_rel.clone(),
+                sha256: script_sha256.clone(),
+            },
+            args: input.args.clone(),
+            env_fingerprint: res.env_fingerprint.clone(),
+            exit_code: res.exit_code,
+            duration_ms: res.duration_ms,
+            outputs: lineage_outputs,
+            prev_entry_sha256: String::new(),
+            code_runner_meta,
+        };
+        append_lineage_entry(&workspace_policy.lineage_log, lineage_entry)
+            .map_err(|e| format!("GEO_COMPUTE_LINEAGE_FAILED: {e}"))?;
+        entry_id
+    };
 
     let mut manifest = json!({
         "schema_version": 1,
         "run_id": run_id,
-        "lineage_entry_id": lineage_entry_id,
+        "lineage_entry_id": if lineage_entry_id.is_empty() { Value::Null } else { json!(lineage_entry_id) },
+        "lineage_persisted": !postflight_blocked,
+        "lineage_skipped_reason": if postflight_blocked { json!("postflight_physics_guard_blocked") } else { Value::Null },
         "workspace_id": input.workspace_id,
         "script_rel_path": normalized_script_rel,
         "script_sha256": script_sha256,
@@ -3269,6 +3654,8 @@ pub fn execute_geo_compute_request_with_stream(
         "inspected_artifacts_count": inspected_artifacts_count,
         "inspection_capped": inspection_capped,
         "worker_lineage_sidecar": sidecar_manifest_json,
+        "quarantined_artifacts": quarantined_artifacts,
+        "quarantine_diagnostics": quarantine_diagnostics,
         "physics_guard": {
             "passed": physics_report.passed,
             "highest_severity": physics_report.highest_severity,
@@ -3279,7 +3666,8 @@ pub fn execute_geo_compute_request_with_stream(
         },
     });
     enforce_truncation_receipt_parity(&mut manifest, truncated);
-    let _ = write_run_manifest(&run_dir, &manifest);
+    write_run_manifest(&run_dir, &manifest)
+        .map_err(|e| format!("GEO_COMPUTE_MANIFEST_FAILED: {e}"))?;
 
     // Ensure logs receipt parity: complete is always strictly `!truncated`.
     let mut logs_json = json!({
@@ -3295,7 +3683,7 @@ pub fn execute_geo_compute_request_with_stream(
         stderr: res.stderr_dehydrated,
         truncated,
         complete: !truncated,
-        full_log_rel_path: Some(full_log_rel_path),
+        full_log_rel_path,
     });
 
     Ok(GeoComputeOutput {
@@ -3314,6 +3702,9 @@ pub fn execute_geo_compute_request_with_stream(
         artifacts,
         lineage_entry_id,
         physics_guard: Some(physics_report),
+        quarantined_artifacts,
+        quarantine_diagnostics,
+        persistence_error: None,
     })
 }
 
@@ -5402,5 +5793,507 @@ with open(os.path.join(sub_dir, ".eostage_lineage_sidecar.json"), "w", encoding=
         );
         assert_eq!(merged.valid_fraction, Some(0.95));
         assert_eq!(merged.crs.as_deref(), Some("EPSG:32650"));
+    }
+
+    #[test]
+    fn postflight_phy_crs_003_blocks_lineage_and_quarantines_dirty_new_raster() {
+        let (root, app_data, policy) = temp_workspace("postflight-crs-003");
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let script = r#"import os
+out_dir = os.environ["EOSTAGE_OUTPUTS_DIR"]
+with open(os.path.join(out_dir, "missing_crs.tif"), "wb") as fh:
+    fh.write(b"DIRTY_NO_CRS_RASTER_PAYLOAD")
+print("wrote-missing-crs")
+"#;
+        let inspector = |path: &Path| -> Option<GeoComputeHealthCheck> {
+            if path.file_name().and_then(|n| n.to_str()) == Some("missing_crs.tif") {
+                Some(summarize_numeric_samples(
+                    &[0.1, 0.4, 0.7, 0.9],
+                    Some(-9999.0),
+                    None,
+                    vec![1, 2, 2],
+                    Some("float32".into()),
+                ))
+            } else {
+                None
+            }
+        };
+
+        let out = execute_geo_compute_request_impl(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-crs-003".into(),
+                script_rel_path: "scripts/emit_no_crs.py".into(),
+                script_content: Some(script.into()),
+                timeout_sec: 30,
+                auto_inspect: true,
+                ..Default::default()
+            },
+            Some("sess-crs-003"),
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&inspector),
+        )
+        .expect("blocked postflight returns structured GeoComputeOutput");
+
+        assert_eq!(out.status, GeoComputeStatus::Failed);
+        assert_eq!(out.exit_code, 0);
+        assert!(out.lineage_entry_id.is_empty());
+        assert!(
+            !policy.lineage_log.exists(),
+            "postflight Block must never append pseudo-success entry to lineage.jsonl"
+        );
+        let pg = out.physics_guard.as_ref().expect("physics_guard present");
+        assert!(pg.has_blocking());
+        assert!(pg.rule_ids().contains(&"PHY-CRS-003".to_owned()));
+
+        // Zero dirty residue left in scratch/outputs/.
+        let dirty_live = policy.scratch_dir.join("outputs/missing_crs.tif");
+        assert!(!dirty_live.exists());
+
+        // Dirty raster intact inside scratch/.runs/<run_id>/quarantine/.
+        let expected_q_rel = format!(
+            "scratch/.runs/{}/quarantine/outputs/missing_crs.tif",
+            out.run_id
+        );
+        let expected_q_abs = policy.workspace_root.join(&expected_q_rel);
+        assert!(expected_q_abs.is_file());
+        assert_eq!(
+            fs::read(&expected_q_abs).unwrap(),
+            b"DIRTY_NO_CRS_RASTER_PAYLOAD"
+        );
+        assert_eq!(out.quarantined_artifacts.len(), 1);
+        assert_eq!(
+            out.quarantined_artifacts[0].original_rel_path,
+            "scratch/outputs/missing_crs.tif"
+        );
+        assert_eq!(
+            out.quarantined_artifacts[0].quarantined_rel_path,
+            expected_q_rel
+        );
+        assert_eq!(out.quarantined_artifacts[0].action, "moved_new_output");
+        assert!(!out.quarantined_artifacts[0].restored_original);
+
+        // Pre-run backup staging directory cleaned up; audit manifest preserved.
+        let run_dir = policy.scratch_dir.join(".runs").join(&out.run_id);
+        assert!(!run_dir.join(".pre_run_backup").exists());
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("run_manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["lineage_persisted"], json!(false));
+        assert_eq!(manifest["physics_guard"]["passed"], json!(false));
+        assert_eq!(
+            manifest["quarantined_artifacts"].as_array().unwrap().len(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn postflight_phy_opt_003_restores_overwritten_small_file_and_reports_unrestorable_large() {
+        let (root, app_data, policy) = temp_workspace("postflight-opt-003");
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let existing_path = policy.scratch_dir.join("outputs/ndvi.tif");
+        let original_bytes = b"VALID_EXISTING_NDVI_RASTER_V1";
+        fs::write(&existing_path, original_bytes).unwrap();
+
+        let script = r#"import os
+out_dir = os.environ["EOSTAGE_OUTPUTS_DIR"]
+with open(os.path.join(out_dir, "ndvi.tif"), "wb") as fh:
+    fh.write(b"DIRTY_CONSTANT_OVERWRITE_V2_LONGER_PAYLOAD")
+print("overwrote-ndvi")
+"#;
+        let inspector = |path: &Path| -> Option<GeoComputeHealthCheck> {
+            if path.file_name().and_then(|n| n.to_str()) == Some("ndvi.tif") {
+                Some(summarize_numeric_samples(
+                    &[0.5, 0.5, 0.5, 0.5],
+                    Some(-9999.0),
+                    Some("EPSG:32650".into()),
+                    vec![1, 2, 2],
+                    Some("float32".into()),
+                ))
+            } else {
+                None
+            }
+        };
+
+        let out = execute_geo_compute_request_impl(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-opt-003".into(),
+                script_rel_path: "scripts/overwrite_const.py".into(),
+                script_content: Some(script.into()),
+                timeout_sec: 30,
+                auto_inspect: true,
+                ..Default::default()
+            },
+            Some("sess-opt-003"),
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&inspector),
+        )
+        .expect("blocked overwrite returns structured GeoComputeOutput");
+
+        assert_eq!(out.status, GeoComputeStatus::Failed);
+        assert!(out.lineage_entry_id.is_empty());
+        assert!(!policy.lineage_log.exists());
+        let pg = out.physics_guard.as_ref().expect("physics_guard present");
+        assert!(pg.has_blocking());
+        assert!(pg.rule_ids().contains(&"PHY-OPT-003".to_owned()));
+
+        // Original small file 100% restored in scratch/outputs/.
+        assert_eq!(fs::read(&existing_path).unwrap(), original_bytes);
+
+        // Dirty overwritten copy quarantined cleanly.
+        let q_rel = format!("scratch/.runs/{}/quarantine/outputs/ndvi.tif", out.run_id);
+        let q_abs = policy.workspace_root.join(&q_rel);
+        assert_eq!(
+            fs::read(&q_abs).unwrap(),
+            b"DIRTY_CONSTANT_OVERWRITE_V2_LONGER_PAYLOAD"
+        );
+        assert_eq!(out.quarantined_artifacts.len(), 1);
+        assert_eq!(
+            out.quarantined_artifacts[0].action,
+            "overwritten_small_restored"
+        );
+        assert!(out.quarantined_artifacts[0].restored_original);
+
+        // Honest reporting when a pre-existing file exceeded the 16 MiB backup cap.
+        let large_dirty = policy.scratch_dir.join("outputs/huge.tif");
+        fs::write(&large_dirty, b"dirty-large-overwrite").unwrap();
+        let run_dir = policy.scratch_dir.join(".runs/synthetic_large_run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let mut entries = HashMap::new();
+        entries.insert(
+            PathBuf::from("outputs/huge.tif"),
+            PreRunFileEntry {
+                size: MAX_QUARANTINE_BACKUP_BYTES + 1024,
+                backed_up: false,
+                backup_path: None,
+            },
+        );
+        let synthetic_guard = PreRunBackupGuard {
+            backup_root: run_dir.join(".pre_run_backup"),
+            entries,
+        };
+        let (q_items, q_diags) = quarantine_postflight_blocked_outputs(
+            &policy.scratch_dir,
+            &policy.scratch_dir.join("outputs"),
+            &run_dir,
+            "synthetic_large_run",
+            &[DataURI::File {
+                path: large_dirty.clone(),
+            }],
+            &synthetic_guard,
+            Vec::new(),
+        );
+        assert!(!large_dirty.exists());
+        assert_eq!(q_items.len(), 1);
+        assert_eq!(q_items[0].action, "overwritten_large_unrestorable");
+        assert!(!q_items[0].restored_original);
+        assert!(
+            q_diags
+                .iter()
+                .any(|d| d.contains("could not be restored")
+                    && d.contains("scratch/outputs/huge.tif"))
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_persistence_failure_is_explicitly_surfaced_not_silently_ignored() {
+        let (root, app_data, policy) = temp_workspace("manifest-fail");
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run_id = "manifest_blocked_run";
+        // Pre-create a directory at the exact `run_manifest.json` target path so
+        // atomic rename into `run_manifest.json` fails deterministically.
+        let blocking_dir = policy
+            .scratch_dir
+            .join(".runs")
+            .join(run_id)
+            .join("run_manifest.json");
+        fs::create_dir_all(&blocking_dir).unwrap();
+
+        let err = execute_geo_compute_request_with_stream(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-manifest-fail".into(),
+                script_rel_path: "scripts/ok.py".into(),
+                script_content: Some("print('hello-manifest-fail')\n".into()),
+                timeout_sec: 30,
+                auto_inspect: false,
+                ..Default::default()
+            },
+            Some("sess-manifest-fail"),
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            Some(run_id),
+        )
+        .expect_err("manifest write failure must never silently return Ok");
+
+        assert!(
+            err.contains("GEO_COMPUTE_MANIFEST_FAILED"),
+            "expected GEO_COMPUTE_MANIFEST_FAILED, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn postflight_valid_raster_and_cloud_mask_stay_in_outputs_without_quarantine_and_record_lineage(
+    ) {
+        let (root, app_data, policy) = temp_workspace("postflight-positive");
+        let envs = discover_python_environments(&app_data, Some(&policy.workspace_root));
+        if envs.is_empty() {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let script = r#"import os
+out_dir = os.environ["EOSTAGE_OUTPUTS_DIR"]
+with open(os.path.join(out_dir, "ndvi_valid.tif"), "wb") as fh:
+    fh.write(b"VALID_NDVI_DYNAMIC_RANGE")
+with open(os.path.join(out_dir, "cloud_mask.tif"), "wb") as fh:
+    fh.write(b"VALID_UNIFORM_CLOUD_MASK")
+print("wrote-valid-rasters")
+"#;
+        let inspector = |path: &Path| -> Option<GeoComputeHealthCheck> {
+            match path.file_name().and_then(|n| n.to_str()) {
+                Some("ndvi_valid.tif") => Some(summarize_numeric_samples(
+                    &[0.12, 0.35, 0.68, 0.84],
+                    Some(-9999.0),
+                    Some("EPSG:32650".into()),
+                    vec![1, 2, 2],
+                    Some("float32".into()),
+                )),
+                Some("cloud_mask.tif") => Some(summarize_numeric_samples(
+                    &[0.0, 0.0, 0.0, 0.0],
+                    Some(255.0),
+                    Some("EPSG:32650".into()),
+                    vec![1, 2, 2],
+                    Some("uint8".into()),
+                )),
+                _ => None,
+            }
+        };
+
+        let out = execute_geo_compute_request_impl(
+            &app_data,
+            &policy,
+            &[],
+            &GeoComputeInput {
+                workspace_id: "ws-positive".into(),
+                script_rel_path: "scripts/emit_valid.py".into(),
+                script_content: Some(script.into()),
+                timeout_sec: 30,
+                auto_inspect: true,
+                ..Default::default()
+            },
+            Some("sess-positive"),
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&inspector),
+        )
+        .expect("valid rasters succeed");
+
+        assert_eq!(out.status, GeoComputeStatus::Succeeded);
+        let pg = out.physics_guard.as_ref().expect("physics_guard present");
+        assert!(pg.passed);
+        assert!(pg.findings.is_empty());
+
+        // Compact observation summary omits verbose empty physics_guard warning block.
+        let summary = out.compact_observation_summary();
+        assert_eq!(summary.lines().count(), 1);
+        assert!(!summary.contains("physics_guard"));
+
+        // Artifacts stay in scratch/outputs/, zero false quarantine.
+        assert!(policy.scratch_dir.join("outputs/ndvi_valid.tif").is_file());
+        assert!(policy.scratch_dir.join("outputs/cloud_mask.tif").is_file());
+        assert!(out.quarantined_artifacts.is_empty());
+        assert!(out.quarantine_diagnostics.is_empty());
+        assert!(!policy
+            .scratch_dir
+            .join(".runs")
+            .join(&out.run_id)
+            .join("quarantine")
+            .exists());
+
+        // Lineage recorded normally with valid hash chain.
+        assert!(!out.lineage_entry_id.is_empty());
+        assert_eq!(verify_lineage_chain(&policy.lineage_log).unwrap(), 1);
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(
+                policy
+                    .scratch_dir
+                    .join(".runs")
+                    .join(&out.run_id)
+                    .join("run_manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["lineage_persisted"], json!(true));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn postflight_quarantine_and_restore_helpers_enforce_zero_pollution_invariants() {
+        let (root, _app_data, policy) = temp_workspace("quarantine-helpers");
+        let outputs_dir = policy.scratch_dir.join("outputs");
+        let run_id = "unit_quarantine_run";
+        let run_dir = policy.scratch_dir.join(".runs").join(run_id);
+        fs::create_dir_all(&run_dir).unwrap();
+
+        // Pre-existing small file in outputs/ that will be overwritten.
+        let existing_small = outputs_dir.join("ndvi.tif");
+        let original_bytes = b"ORIGINAL_VALID_NDVI_V1";
+        fs::write(&existing_small, original_bytes).unwrap();
+
+        // Capture pre-run backup snapshot before simulated worker writes.
+        let (mut pre_run_guard, pre_diags) =
+            PreRunBackupGuard::capture(&policy.scratch_dir, &run_dir);
+        assert!(pre_diags.is_empty());
+        assert!(run_dir.join(".pre_run_backup/outputs/ndvi.tif").is_file());
+
+        // Simulate a large (> 16 MiB) pre-existing file entry that could not be backed up.
+        let existing_large = outputs_dir.join("huge_mosaic.tif");
+        fs::write(&existing_large, b"DIRTY_OVERWRITE_OF_LARGE_FILE").unwrap();
+        pre_run_guard.entries.insert(
+            PathBuf::from("outputs/huge_mosaic.tif"),
+            PreRunFileEntry {
+                size: MAX_QUARANTINE_BACKUP_BYTES + 4096,
+                backed_up: false,
+                backup_path: None,
+            },
+        );
+
+        // Simulate worker overwriting small file and creating a brand-new dirty raster in a nested subdir.
+        fs::write(&existing_small, b"DIRTY_CONSTANT_NDVI_OVERWRITE").unwrap();
+        let nested_dirty = outputs_dir.join("nested_tmp/missing_crs.tif");
+        fs::create_dir_all(nested_dirty.parent().unwrap()).unwrap();
+        fs::write(&nested_dirty, b"DIRTY_NO_CRS_RASTER").unwrap();
+
+        let produced = vec![
+            DataURI::File {
+                path: existing_small.clone(),
+            },
+            DataURI::File {
+                path: nested_dirty.clone(),
+            },
+            DataURI::File {
+                path: existing_large.clone(),
+            },
+            // Out-of-scratch path must be rejected safely.
+            DataURI::File {
+                path: root.join("outside_file.tif"),
+            },
+        ];
+        fs::write(root.join("outside_file.tif"), b"DO_NOT_TOUCH").unwrap();
+
+        let (quarantined, diagnostics) = quarantine_postflight_blocked_outputs(
+            &policy.scratch_dir,
+            &outputs_dir,
+            &run_dir,
+            run_id,
+            &produced,
+            &pre_run_guard,
+            pre_diags,
+        );
+        drop(pre_run_guard);
+
+        // Pre-run backup staging directory is cleaned up on drop.
+        assert!(!run_dir.join(".pre_run_backup").exists());
+
+        // 1. Small overwritten file restored byte-for-byte; dirty overwrite moved to quarantine.
+        assert_eq!(fs::read(&existing_small).unwrap(), original_bytes);
+        assert_eq!(
+            fs::read(run_dir.join("quarantine/outputs/ndvi.tif")).unwrap(),
+            b"DIRTY_CONSTANT_NDVI_OVERWRITE"
+        );
+
+        // 2. Brand-new dirty raster moved out of outputs/ and empty nested dir cleaned up.
+        assert!(!nested_dirty.exists());
+        assert!(!outputs_dir.join("nested_tmp").exists());
+        assert_eq!(
+            fs::read(run_dir.join("quarantine/outputs/nested_tmp/missing_crs.tif")).unwrap(),
+            b"DIRTY_NO_CRS_RASTER"
+        );
+
+        // 3. Large overwritten file quarantined and honestly reported as unrestorable.
+        assert!(!existing_large.exists());
+        assert_eq!(
+            fs::read(run_dir.join("quarantine/outputs/huge_mosaic.tif")).unwrap(),
+            b"DIRTY_OVERWRITE_OF_LARGE_FILE"
+        );
+
+        // 4. Out-of-scratch path untouched and rejected with diagnostic.
+        assert_eq!(
+            fs::read(root.join("outside_file.tif")).unwrap(),
+            b"DO_NOT_TOUCH"
+        );
+
+        assert_eq!(quarantined.len(), 3);
+        assert!(quarantined.iter().any(|q| {
+            q.original_rel_path == "scratch/outputs/ndvi.tif"
+                && q.action == "overwritten_small_restored"
+                && q.restored_original
+        }));
+        assert!(quarantined.iter().any(|q| {
+            q.original_rel_path == "scratch/outputs/nested_tmp/missing_crs.tif"
+                && q.action == "moved_new_output"
+                && !q.restored_original
+        }));
+        assert!(quarantined.iter().any(|q| {
+            q.original_rel_path == "scratch/outputs/huge_mosaic.tif"
+                && q.action == "overwritten_large_unrestorable"
+                && !q.restored_original
+        }));
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.contains("could not be restored") && d.contains("huge_mosaic.tif")));
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.contains("Rejected unsafe or out-of-scratch")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
