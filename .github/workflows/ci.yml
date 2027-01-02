@@ -153,6 +153,10 @@ jobs:
         run: |
           python3 scripts/check_geodata_tools_freeze.py
           python3 -m unittest scripts/tests/test_check_geodata_tools_freeze.py
+      - name: Check MCP schema budgets and strict parameter contracts
+        run: |
+          python3 scripts/check_mcp_budgets.py --self-test
+          python3 scripts/check_mcp_budgets.py
 
       - name: Set up Node
         if: needs.changes.outputs.docs_only != 'true'

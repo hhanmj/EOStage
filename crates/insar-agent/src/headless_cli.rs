@@ -2360,6 +2360,7 @@ fn mcp_tool_definitions() -> Value {
                 "description": "Evaluates EOStage deterministic 4-domain scientific physics guardrails (vertical datum, CRS, SAR/InSAR coherence/orbit/dB, optical radiometry and unsafe serialization).",
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": false,
                     "properties": {
                         "preflight": { "type": "object" },
                         "postflight": { "type": "array", "items": { "type": "object" } },
@@ -2376,6 +2377,7 @@ fn mcp_tool_definitions() -> Value {
                 "description": "Validates ComputeJobSpec and targets, runs TB-scale data-gravity routing, and emits a dry-run ComputeExecutionPlan without side effects.",
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["targets", "spec"],
                     "properties": {
                         "targets": { "type": "array", "items": { "type": "object" } },
@@ -2390,6 +2392,7 @@ fn mcp_tool_definitions() -> Value {
                 "description": "Verifies a workspace's .eostage/lineage.jsonl SHA-256 hash chain offline, failing closed on tampering or symlinks.",
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["workspace"],
                     "properties": {
                         "workspace": { "type": "string" }
@@ -2401,6 +2404,7 @@ fn mcp_tool_definitions() -> Value {
                 "description": "Runs the deterministic offline EOStage-Bench Pilot 20 scientific guardrail benchmark suite.",
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": false,
                     "properties": {}
                 }
             }
@@ -2460,6 +2464,23 @@ fn execute_mcp_tool(
     } else {
         arguments
     };
+
+    let tool_defs = mcp_tool_definitions();
+    let Some(tool_def) = tool_defs["tools"].as_array().and_then(|tools| {
+        tools
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+    }) else {
+        return Err(JsonRpcError::new(
+            JSON_RPC_INVALID_PARAMS,
+            format!("unknown tool: {name}"),
+        ));
+    };
+    if let Err(err) =
+        insar_agent_mcp::validate_params_against_schema(&tool_def["inputSchema"], &args_obj)
+    {
+        return Err(JsonRpcError::new(JSON_RPC_INVALID_PARAMS, err.message));
+    }
 
     match name {
         "eo_physics_guard_check" => {
@@ -4540,6 +4561,80 @@ mod tests {
         .unwrap();
         assert_eq!(
             unknown.error.as_ref().unwrap().code,
+            JSON_RPC_INVALID_PARAMS
+        );
+    }
+
+    #[test]
+    fn mcp_stdio_enforces_strict_schema_validation_and_byte_budget() {
+        let defs = mcp_tool_definitions();
+        let tools = defs["tools"].as_array().expect("tools array");
+        assert!(
+            tools.len() <= 5,
+            "headless mcp-stdio tool count {} exceeds ceiling 5",
+            tools.len()
+        );
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap_or("<unnamed>");
+            assert_eq!(
+                tool["inputSchema"]["additionalProperties"],
+                json!(false),
+                "headless MCP tool '{name}' must set additionalProperties: false"
+            );
+        }
+        let compact_bytes = serde_json::to_vec(&defs["tools"]).unwrap().len();
+        assert!(
+            compact_bytes <= 2200,
+            "headless mcp-stdio compact tools schema {compact_bytes} B exceeds 2200 B ceiling"
+        );
+
+        // Unknown field on eo_physics_guard_check -> -32602 naming unknown & sorted allowed fields.
+        let unknown_field = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"bogus_flag":true}}}"#,
+        )
+        .unwrap();
+        let err = unknown_field
+            .error
+            .as_ref()
+            .expect("must reject unknown field");
+        assert_eq!(err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(err.message.contains("bogus_flag"), "{}", err.message);
+        assert!(
+            err.message.contains("input_crs, postflight, preflight, sar_mean_coherence, sar_scenes, script_content, script_rel_path"),
+            "{}",
+            err.message
+        );
+
+        // Type mismatch (string instead of number) -> -32602.
+        let bad_type = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"sar_mean_coherence":"0.5"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bad_type.error.as_ref().expect("must reject bad type").code,
+            JSON_RPC_INVALID_PARAMS
+        );
+
+        // Unknown field on zero-arg tool eo_bench_pilot20 -> -32602.
+        let bench_extra = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"eo_bench_pilot20","arguments":{"extra":1}}}"#,
+        )
+        .unwrap();
+        let bench_err = bench_extra.error.as_ref().expect("must reject extra arg");
+        assert_eq!(bench_err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(bench_err.message.contains("extra"), "{}", bench_err.message);
+
+        // Non-object arguments -> -32602.
+        let bad_args = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"eo_lineage_verify","arguments":"not-an-object"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bad_args
+                .error
+                .as_ref()
+                .expect("must reject non-object args")
+                .code,
             JSON_RPC_INVALID_PARAMS
         );
     }

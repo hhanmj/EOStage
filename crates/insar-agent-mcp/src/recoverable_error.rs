@@ -210,6 +210,29 @@ impl StructuredMcpError {
         .with_suggested_tool("schema")
     }
 
+    pub fn unknown_param_with_allowed(field: &str, allowed: &[String]) -> Self {
+        let safe_field = sanitize_error_token(field);
+        let mut sorted: Vec<&str> = allowed.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let allowed_list = if sorted.is_empty() {
+            "(none)".to_owned()
+        } else {
+            sorted.join(", ")
+        };
+        Self::new(
+            McpErrorCode::UnknownParam,
+            format!(
+                "Unknown parameter '{safe_field}' is not accepted by this tool. Allowed fields: [{allowed_list}]."
+            ),
+        )
+        .with_field(field)
+        .with_hint(format!(
+            "Remove unrecognized field '{safe_field}' and use only allowed fields: [{allowed_list}]."
+        ))
+        .with_suggested_tool("schema")
+    }
+
     pub fn invalid_output_name(detail: impl Into<String>) -> Self {
         Self::new(McpErrorCode::InvalidOutputName, detail)
             .with_field("output_name")

@@ -1264,6 +1264,10 @@ fn validate_value_against_schema(
             == Some(false);
 
         if deny_unknown {
+            let mut allowed_keys: Vec<String> = properties
+                .map(|props| props.keys().cloned().collect())
+                .unwrap_or_default();
+            allowed_keys.sort();
             for key in obj.keys() {
                 let known = properties.is_some_and(|props| props.contains_key(key));
                 if !known {
@@ -1272,7 +1276,10 @@ fn validate_value_against_schema(
                     } else {
                         format!("{path}.{key}")
                     };
-                    return Err(StructuredMcpError::unknown_param(&field_name));
+                    return Err(StructuredMcpError::unknown_param_with_allowed(
+                        &field_name,
+                        &allowed_keys,
+                    ));
                 }
             }
         }
@@ -1484,12 +1491,24 @@ fn parse_catalog_request(raw: &Value) -> Result<CatalogRequest, StructuredMcpErr
             "JSON object",
         ));
     };
+    const ALLOWED_CATALOG_FIELDS: &[&str] = &[
+        "category",
+        "cursor",
+        "execution_mode",
+        "group",
+        "limit",
+        "pack_id",
+        "query",
+    ];
     for key in obj.keys() {
-        if !matches!(
-            key.as_str(),
-            "query" | "group" | "category" | "pack_id" | "execution_mode" | "cursor" | "limit"
-        ) {
-            return Err(StructuredMcpError::unknown_param(key));
+        if !ALLOWED_CATALOG_FIELDS.contains(&key.as_str()) {
+            let allowed: Vec<String> = ALLOWED_CATALOG_FIELDS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            return Err(StructuredMcpError::unknown_param_with_allowed(
+                key, &allowed,
+            ));
         }
     }
 
@@ -1580,7 +1599,10 @@ fn parse_schema_request(raw: &Value) -> Result<SchemaRequest, StructuredMcpError
     };
     for key in obj.keys() {
         if key != "tool_id" {
-            return Err(StructuredMcpError::unknown_param(key));
+            return Err(StructuredMcpError::unknown_param_with_allowed(
+                key,
+                &["tool_id".to_owned()],
+            ));
         }
     }
     let Some(tool_id) = obj.get("tool_id") else {
@@ -1604,9 +1626,16 @@ fn parse_execute_request(raw: &Value) -> Result<ExecuteRequest, StructuredMcpErr
             "JSON object",
         ));
     };
+    const ALLOWED_EXECUTE_FIELDS: &[&str] = &["idempotency_key", "params", "tool_id"];
     for key in obj.keys() {
-        if !matches!(key.as_str(), "tool_id" | "params" | "idempotency_key") {
-            return Err(StructuredMcpError::unknown_param(key));
+        if !ALLOWED_EXECUTE_FIELDS.contains(&key.as_str()) {
+            let allowed: Vec<String> = ALLOWED_EXECUTE_FIELDS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            return Err(StructuredMcpError::unknown_param_with_allowed(
+                key, &allowed,
+            ));
         }
     }
     let tool_id = match obj.get("tool_id") {
@@ -1655,9 +1684,13 @@ fn parse_job_request(raw: &Value) -> Result<JobRequest, StructuredMcpError> {
             "JSON object",
         ));
     };
+    const ALLOWED_JOB_FIELDS: &[&str] = &["action", "job_id"];
     for key in obj.keys() {
-        if !matches!(key.as_str(), "job_id" | "action") {
-            return Err(StructuredMcpError::unknown_param(key));
+        if !ALLOWED_JOB_FIELDS.contains(&key.as_str()) {
+            let allowed: Vec<String> = ALLOWED_JOB_FIELDS.iter().map(|s| (*s).to_owned()).collect();
+            return Err(StructuredMcpError::unknown_param_with_allowed(
+                key, &allowed,
+            ));
         }
     }
     let job_id = match obj.get("job_id") {
@@ -3268,5 +3301,40 @@ mod tests {
             file_read["metadata"]["summary"][&sensitive_key],
             json!("[redacted]")
         );
+    }
+
+    #[test]
+    fn unknown_param_errors_list_sorted_allowed_fields() {
+        let schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "zeta": { "type": "string" },
+                "alpha": { "type": "integer" },
+                "middle": { "type": "boolean" }
+            }
+        });
+        let err = validate_params_against_schema(&schema, &json!({"bogus": 1}))
+            .expect_err("unknown param must fail");
+        assert_eq!(err.code, McpErrorCode::UnknownParam);
+        assert_eq!(err.field.as_deref(), Some("bogus"));
+        assert!(
+            err.message.contains("bogus"),
+            "message must name unknown field: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("alpha, middle, zeta"),
+            "message must list sorted allowed fields: {}",
+            err.message
+        );
+
+        let cat_err = parse_catalog_request(&json!({"bogus_cat": true}))
+            .expect_err("catalog unknown param must fail");
+        assert_eq!(cat_err.code, McpErrorCode::UnknownParam);
+        assert!(cat_err.message.contains("bogus_cat"));
+        assert!(cat_err
+            .message
+            .contains("category, cursor, execution_mode, group, limit, pack_id, query"));
     }
 }

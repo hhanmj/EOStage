@@ -212,6 +212,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Disclose,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "display_name": { "type": "string", "description": "Human-readable AOI name" },
                     "bbox": {
@@ -244,6 +245,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Read,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "logical_dataset": { "type": "string", "description": "Logical dataset identifier (e.g. sentinel1_slc, nisar_gslc, sentinel2_l2a)" },
                     "provider_id": { "type": "string", "description": "Catalog provider identifier (e.g. asf, cdse, cmr)" },
@@ -262,6 +264,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Disclose,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "layer_id": { "type": "string", "description": "Stable identifier for the map layer" },
                     "title": { "type": "string", "description": "Display title in the layer tree" },
@@ -285,6 +288,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Disclose,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "script_id": { "type": "string", "description": "Alphanumeric/dash/underscore script identifier" },
                     "title": { "type": "string", "description": "Human-readable script title" },
@@ -302,6 +306,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Confirm,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "script_id": { "type": "string", "description": "Script identifier previously saved via eostage_code_runner_write" },
                     "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 300, "default": 120 }
@@ -315,12 +320,14 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Read,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "preset_id": { "type": "string", "description": "Optional preset ID; omit to list all available presets" },
                     "sensor_band": { "type": "string", "enum": ["C", "L"], "default": "C" },
                     "scene_count": { "type": "integer", "minimum": 2, "maximum": 500, "default": 20 },
                     "overrides": {
                         "type": "object",
+                        "additionalProperties": false,
                         "properties": {
                             "deramp": { "type": "string" },
                             "unwrap_error_ramp": { "type": "string" },
@@ -339,6 +346,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Read,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "metrics": { "type": "object", "description": "Inline InSAR QC metrics JSON object" },
                     "qc_file_rel_path": { "type": "string", "description": "Workspace-relative path to a QC JSON file" }
@@ -445,6 +453,7 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             tier: McpToolTier::Confirm,
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "batch_id": { "type": "string", "description": "Frozen search batch ID" },
                     "selected_item_ids": {
@@ -500,7 +509,7 @@ pub fn catalog_meta_tool_specs() -> Vec<McpToolSpec> {
         McpToolSpec {
             name: "eostage_execute",
             description: "Validate parameters and invoke a catalog tool (honoring confirmation gates, 20 GB safety rail, and output confinement).",
-            tier: McpToolTier::Read,
+            tier: McpToolTier::Confirm,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -515,7 +524,7 @@ pub fn catalog_meta_tool_specs() -> Vec<McpToolSpec> {
         McpToolSpec {
             name: "eostage_job",
             description: "Inspect status, terminal result metadata, or cancel a session-owned async job.",
-            tier: McpToolTier::Read,
+            tier: McpToolTier::Disclose,
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -1186,7 +1195,11 @@ impl<'a> McpClient for HostBackendMcpClient<'a> {
                 arg_map,
             ) {
                 Ok(safe_payload) => Ok(safe_payload),
-                Err((code, msg)) => {
+                Err(HostToolExecError::Structured(err)) => {
+                    self.record_error(err);
+                    Err(ModelError::new(ErrorKind::Parameter, None))
+                }
+                Err(HostToolExecError::Code(code, msg)) => {
                     let mcp_code = match code {
                         "USER_REJECTED" | "DOWNLOAD_SIZE_EXCEEDS_LIMIT" => {
                             McpErrorCode::PermissionDenied
@@ -1208,16 +1221,28 @@ impl<'a> McpClient for HostBackendMcpClient<'a> {
     }
 }
 
+enum HostToolExecError {
+    Structured(StructuredMcpError),
+    Code(&'static str, String),
+}
+
 fn execute_host_tool_checked(
     session_id: &str,
     raw_token_for_redaction: &str,
     backend: &dyn McpHostBackend,
     spec: &McpToolSpec,
     arguments: &Map<String, Value>,
-) -> Result<Value, (&'static str, String)> {
+) -> Result<Value, HostToolExecError> {
+    // Enforce strict JSON Schema validation before any preflight, confirmation, or side effect.
+    insar_agent_mcp::validate_params_against_schema(
+        &spec.input_schema,
+        &Value::Object(arguments.clone()),
+    )
+    .map_err(HostToolExecError::Structured)?;
+
     let tool_name = spec.name;
     let mut exec_arguments = arguments.clone();
-    // Strip internal server-pinned keys so callers can never spoof revision pins.
+    // Strip internal server-pinned keys as defense-in-depth after schema validation.
     exec_arguments.remove("__pinned_version");
     exec_arguments.remove("__pinned_code_sha256");
 
@@ -1229,7 +1254,7 @@ fn execute_host_tool_checked(
         if tool_name == "eostage_code_runner_run" {
             let pinned = backend
                 .pin_script_revision_for_run(&exec_arguments)
-                .map_err(|msg| ("SCRIPT_PREFLIGHT_FAILED", msg))?;
+                .map_err(|msg| HostToolExecError::Code("SCRIPT_PREFLIGHT_FAILED", msg))?;
             if let Some((ver, code_sha256)) = pinned {
                 exec_arguments.insert("__pinned_version".to_string(), json!(ver));
                 exec_arguments.insert("__pinned_code_sha256".to_string(), json!(code_sha256));
@@ -1246,7 +1271,7 @@ fn execute_host_tool_checked(
         let effective_bytes = if tool_name == "eostage_create_download_task" {
             let server_bytes = backend
                 .estimate_download_bytes(&exec_arguments)
-                .map_err(|msg| ("DOWNLOAD_PREFLIGHT_FAILED", msg))?;
+                .map_err(|msg| HostToolExecError::Code("DOWNLOAD_PREFLIGHT_FAILED", msg))?;
             let combined = match (server_bytes, client_estimated_bytes) {
                 (Some(s), Some(c)) => Some(s.max(c)),
                 (Some(s), None) => Some(s),
@@ -1255,7 +1280,7 @@ fn execute_host_tool_checked(
             };
             if let Some(bytes) = combined {
                 if bytes > MCP_DOWNLOAD_MAX_BYTES {
-                    return Err((
+                    return Err(HostToolExecError::Code(
                         "DOWNLOAD_SIZE_EXCEEDS_LIMIT",
                         format!(
                             "Requested download size ({bytes} bytes) exceeds EOStage 20 GB safety rail ({MCP_DOWNLOAD_MAX_BYTES} bytes)."
@@ -1285,7 +1310,7 @@ fn execute_host_tool_checked(
         match backend.request_confirmation(confirm_req) {
             McpConfirmOutcome::Approved => {}
             McpConfirmOutcome::Rejected { reason } => {
-                return Err(("USER_REJECTED", reason));
+                return Err(HostToolExecError::Code("USER_REJECTED", reason));
             }
         }
     }
@@ -1320,7 +1345,7 @@ fn execute_host_tool_checked(
         Err(err_msg) => {
             let safe_err =
                 redact_sensitive_string(&err_msg, Some(raw_token_for_redaction), Some(&ws_root));
-            Err(("TOOL_EXECUTION_FAILED", safe_err))
+            Err(HostToolExecError::Code("TOOL_EXECUTION_FAILED", safe_err))
         }
     }
 }
@@ -1498,6 +1523,7 @@ pub fn dispatch_mcp_jsonrpc_with_registry(
                         "annotations": {
                             "readOnlyHint": spec.tier == McpToolTier::Read,
                             "destructiveHint": spec.tier == McpToolTier::Confirm,
+                            "idempotentHint": spec.tier == McpToolTier::Read || spec.name == "eostage_job",
                             "eostageTier": spec.tier
                         }
                     })
@@ -1531,10 +1557,17 @@ pub fn dispatch_mcp_jsonrpc_with_registry(
                 }
             };
             let empty_map = Map::new();
-            let arguments = params
-                .get("arguments")
-                .and_then(Value::as_object)
-                .unwrap_or(&empty_map);
+            let arguments = match params.get("arguments") {
+                None | Some(Value::Null) => &empty_map,
+                Some(Value::Object(map)) => map,
+                Some(_) => {
+                    return Some(json_rpc_error(
+                        req_id,
+                        JSON_RPC_INVALID_PARAMS,
+                        "tools/call params.arguments must be a JSON object",
+                    ));
+                }
+            };
 
             if let Some(meta_tool) = normalize_meta_tool_name(tool_name) {
                 return Some(dispatch_catalog_meta_tool(
@@ -1582,7 +1615,12 @@ pub fn dispatch_mcp_jsonrpc_with_registry(
                         }
                     }))
                 }
-                Err((code, msg)) => Some(mcp_tool_error_result(req_id, code, &msg)),
+                Err(HostToolExecError::Structured(err)) => {
+                    Some(mcp_structured_error_result(req_id, &err))
+                }
+                Err(HostToolExecError::Code(code, msg)) => {
+                    Some(mcp_tool_error_result(req_id, code, &msg))
+                }
             }
         }
         other => Some(json_rpc_error(
@@ -1977,6 +2015,55 @@ pub fn validate_map_layer_source(
 /// Pure helper implementing `eostage_code_runner_write` directly against `CodeRunnerStore`,
 /// aligning `script_rel_path` (`scripts/<script_id>.py`), `output_rel_dir`
 /// (`outputs/code_runs/<script_id>`), and real `workspace_id` with `validate_script_artifact`.
+fn opt_str_arg<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("invalid type for '{key}': expected string")),
+    }
+}
+
+fn opt_u64_arg(args: &Map<String, Value>, key: &str) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) => Ok(Some(n)),
+            None => Err(format!(
+                "invalid type for '{key}': expected non-negative integer"
+            )),
+        },
+    }
+}
+
+fn opt_f64_arg(args: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
+            Some(n) => Ok(Some(n)),
+            None => Err(format!("invalid type for '{key}': expected finite number")),
+        },
+    }
+}
+
+fn opt_bool_arg(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("invalid type for '{key}': expected boolean")),
+    }
+}
+
+fn opt_obj_arg<'a>(
+    args: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a Map<String, Value>>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(obj)) => Ok(Some(obj)),
+        Some(_) => Err(format!("invalid type for '{key}': expected object")),
+    }
+}
+
 pub fn write_code_runner_script_to_store(
     workspace_root: &Path,
     workspace_id: &str,
@@ -2001,15 +2088,11 @@ pub fn write_code_runner_script_to_store(
         .get("code")
         .and_then(Value::as_str)
         .ok_or_else(|| "missing required 'code'".to_string())?;
-    let script_rel_path = args
-        .get("script_rel_path")
-        .and_then(Value::as_str)
+    let script_rel_path = opt_str_arg(args, "script_rel_path")?
         .filter(|s| !s.trim().is_empty())
         .map(String::from)
         .unwrap_or_else(|| format!("scripts/{script_id}.py"));
-    let explicit_env = args
-        .get("env_name")
-        .and_then(Value::as_str)
+    let explicit_env = opt_str_arg(args, "env_name")?
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let env_name = match explicit_env {
@@ -2017,9 +2100,7 @@ pub fn write_code_runner_script_to_store(
         _ => crate::compute_local::resolve_workspace_conda_env(workspace_root)
             .unwrap_or_else(|| "auto".to_string()),
     };
-    let timeout_sec = args
-        .get("timeout_sec")
-        .and_then(Value::as_u64)
+    let timeout_sec = opt_u64_arg(args, "timeout_sec")?
         .unwrap_or(MCP_TOOL_RUN_DEFAULT_TIMEOUT_SEC)
         .clamp(5, MCP_TOOL_RUN_MAX_TIMEOUT_SEC);
 
@@ -2139,9 +2220,7 @@ pub fn run_command_with_concurrent_pipe_drain(
 
 /// Pure helper implementing `eostage_insar_preset_plan` without Tauri dependencies.
 pub fn execute_insar_preset_plan(args: &Map<String, Value>) -> Result<Value, String> {
-    let band = args
-        .get("sensor_band")
-        .and_then(Value::as_str)
+    let band = opt_str_arg(args, "sensor_band")?
         .unwrap_or("C")
         .to_ascii_uppercase();
     if band != "C" && band != "L" {
@@ -2149,13 +2228,11 @@ pub fn execute_insar_preset_plan(args: &Map<String, Value>) -> Result<Value, Str
             "unsupported sensor_band '{band}'; expected 'C' or 'L'"
         ));
     }
-    let scene_count = args
-        .get("scene_count")
-        .and_then(Value::as_u64)
+    let scene_count = opt_u64_arg(args, "scene_count")?
         .unwrap_or(20)
         .clamp(2, 500);
 
-    let Some(preset_id_raw) = args.get("preset_id").and_then(Value::as_str) else {
+    let Some(preset_id_raw) = opt_str_arg(args, "preset_id")? else {
         let presets: Vec<Value> = all_insar_study_area_presets()
             .into_iter()
             .map(|p| {
@@ -2180,40 +2257,24 @@ pub fn execute_insar_preset_plan(args: &Map<String, Value>) -> Result<Value, Str
         .ok_or_else(|| format!("unknown InSAR study-area preset '{preset_id_raw}'"))?;
     let preset = get_insar_study_area_preset(preset_id);
 
-    let overrides_input = args
-        .get("overrides")
-        .and_then(Value::as_object)
-        .map(|o| PresetConfigWhitelistInput {
-            deramp: o.get("deramp").and_then(Value::as_str).map(String::from),
-            unwrap_error_ramp: o
-                .get("unwrap_error_ramp")
-                .and_then(Value::as_str)
-                .map(String::from),
-            unwrap_error_method: o
-                .get("unwrap_error_method")
-                .and_then(Value::as_str)
-                .map(String::from),
-            tropo_method: o
-                .get("tropo_method")
-                .and_then(Value::as_str)
-                .map(String::from),
-            step_func_date: o
-                .get("step_func_date")
-                .and_then(Value::as_str)
-                .map(String::from),
-            time_func_periodic: o
-                .get("time_func_periodic")
-                .and_then(Value::as_str)
-                .map(String::from),
-        })
-        .unwrap_or(PresetConfigWhitelistInput {
+    let overrides_input = match opt_obj_arg(args, "overrides")? {
+        Some(o) => PresetConfigWhitelistInput {
+            deramp: opt_str_arg(o, "deramp")?.map(String::from),
+            unwrap_error_ramp: opt_str_arg(o, "unwrap_error_ramp")?.map(String::from),
+            unwrap_error_method: opt_str_arg(o, "unwrap_error_method")?.map(String::from),
+            tropo_method: opt_str_arg(o, "tropo_method")?.map(String::from),
+            step_func_date: opt_str_arg(o, "step_func_date")?.map(String::from),
+            time_func_periodic: opt_str_arg(o, "time_func_periodic")?.map(String::from),
+        },
+        None => PresetConfigWhitelistInput {
             deramp: None,
             unwrap_error_ramp: None,
             unwrap_error_method: None,
             tropo_method: None,
             step_func_date: None,
             time_func_periodic: None,
-        });
+        },
+    };
 
     let whitelist_ok = validate_preset_config_whitelist(&overrides_input);
 
@@ -2603,7 +2664,7 @@ where
         return Err("bbox coordinates are out of range or inverted".to_string());
     }
 
-    let geometry: Map<String, Value> = match args.get("geometry").and_then(Value::as_object) {
+    let geometry: Map<String, Value> = match opt_obj_arg(args, "geometry")? {
         Some(g) => {
             validate_geojson_aoi_geometry(g)?;
             g.clone()
@@ -2623,20 +2684,12 @@ where
         }
     };
 
-    let display_name = args
-        .get("display_name")
-        .and_then(Value::as_str)
+    let display_name = opt_str_arg(args, "display_name")?
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("ACP Working AOI")
         .to_string();
-    let crs = args
-        .get("crs")
-        .and_then(Value::as_str)
-        .unwrap_or("EPSG:4326")
-        .to_string();
-    let source_kind = args
-        .get("source_kind")
-        .and_then(Value::as_str)
+    let crs = opt_str_arg(args, "crs")?.unwrap_or("EPSG:4326").to_string();
+    let source_kind = opt_str_arg(args, "source_kind")?
         .unwrap_or("agent_mcp")
         .to_string();
 
@@ -2702,16 +2755,10 @@ where
         .and_then(Value::as_str)
         .ok_or_else(|| "missing required 'native_collection_id'".to_string())?
         .to_string();
-    let result_limit = args
-        .get("result_limit")
-        .and_then(Value::as_u64)
+    let result_limit = opt_u64_arg(args, "result_limit")?
         .unwrap_or(25)
         .clamp(1, 200);
-    let filters = args
-        .get("filters")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let filters = opt_obj_arg(args, "filters")?.cloned().unwrap_or_default();
 
     // Prefer session-private AOI; fall back read-only to global AOI without writing back.
     let session_aoi = session_working_aoi
@@ -2719,14 +2766,10 @@ where
         .map_err(|_| "session_working_aoi mutex poisoned".to_string())?
         .clone();
     let working_aoi = session_aoi.or_else(|| svc.working_aoi().ok().flatten());
-    let aoi_geojson = args
-        .get("aoi_geojson")
-        .and_then(Value::as_object)
+    let aoi_geojson = opt_obj_arg(args, "aoi_geojson")?
         .cloned()
         .or_else(|| working_aoi.as_ref().map(|a| a.geometry.clone()));
-    let aoi_name = args
-        .get("aoi_name")
-        .and_then(Value::as_str)
+    let aoi_name = opt_str_arg(args, "aoi_name")?
         .map(String::from)
         .or_else(|| working_aoi.as_ref().map(|a| a.display_name.clone()))
         .unwrap_or_else(|| "ACP Search AOI".to_string());
@@ -2920,22 +2963,16 @@ impl McpHostBackend for TauriMcpHostBackend {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| "missing required 'source_path'".to_string())?;
         let resolved = validate_map_layer_source(&self.workspace_root, source_path_raw)?;
-        let layer_id = args
-            .get("layer_id")
-            .and_then(Value::as_str)
+        let layer_id = opt_str_arg(args, "layer_id")?
             .map(String::from)
             .unwrap_or_else(|| format!("acp-layer-{}", unix_now_ms()));
-        let layer_kind = args
-            .get("layer_kind")
-            .and_then(Value::as_str)
+        let layer_kind = opt_str_arg(args, "layer_kind")?
             .unwrap_or("raster")
             .to_string();
-        let opacity = args
-            .get("opacity")
-            .and_then(Value::as_f64)
+        let opacity = opt_f64_arg(args, "opacity")?
             .unwrap_or(0.85)
             .clamp(0.0, 1.0);
-        let fly_to = args.get("fly_to").and_then(Value::as_bool).unwrap_or(true);
+        let fly_to = opt_bool_arg(args, "fly_to")?.unwrap_or(true);
         let bbox = args.get("bbox").cloned();
         let map_scope = format!("agent:{session_id}");
 
@@ -3003,9 +3040,7 @@ impl McpHostBackend for TauriMcpHostBackend {
             .and_then(Value::as_str)
             .ok_or_else(|| "missing required 'script_id'".to_string())?;
         validate_script_id(script_id)?;
-        let timeout_sec = args
-            .get("timeout_sec")
-            .and_then(Value::as_u64)
+        let timeout_sec = opt_u64_arg(args, "timeout_sec")?
             .unwrap_or(MCP_TOOL_RUN_DEFAULT_TIMEOUT_SEC)
             .clamp(5, MCP_TOOL_RUN_MAX_TIMEOUT_SEC);
 
@@ -3202,27 +3237,16 @@ impl McpHostBackend for TauriMcpHostBackend {
         if selected_item_ids.is_empty() {
             return Err("selected_item_ids must contain at least one scene ID".to_string());
         }
-        let output_rel_dir = args
-            .get("output_rel_dir")
-            .and_then(Value::as_str)
-            .unwrap_or("downloads");
+        let output_rel_dir = opt_str_arg(args, "output_rel_dir")?.unwrap_or("downloads");
         let output_root = resolve_workspace_relative_path(&self.workspace_root, output_rel_dir)?;
-        let layout = match args
-            .get("layout")
-            .and_then(Value::as_str)
-            .unwrap_or("direct")
-        {
+        let layout = match opt_str_arg(args, "layout")?.unwrap_or("direct") {
             "direct" => DownloadLayout::Direct,
             "sentinel1_slc" => DownloadLayout::Sentinel1Slc,
             "sentinel_orbit_aux_poeorb" => DownloadLayout::SentinelOrbitAuxPoeorb,
             "sar_dataset_processing" => DownloadLayout::SarDatasetProcessing,
             other => return Err(format!("unsupported download layout '{other}'")),
         };
-        let concurrency = args
-            .get("concurrency")
-            .and_then(Value::as_u64)
-            .unwrap_or(3)
-            .clamp(1, 8);
+        let concurrency = opt_u64_arg(args, "concurrency")?.unwrap_or(3).clamp(1, 8);
 
         let task_id = format!("acp-dl-{}", unix_now_ms());
         let req = StoreCreateTaskRequest {
@@ -4286,7 +4310,35 @@ mod tests {
             cancelled: AtomicBool::new(false),
         });
 
-        // Attempt to spoof __pinned_version=99 from client — server must strip and pin v1.
+        // Attempt to spoof __pinned_version=99 from client — strict schema validation must reject
+        // unknown field before confirmation or execution.
+        let spoof_resp = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_code_runner_run",
+                    "arguments": {
+                        "script_id": "pin_test_script",
+                        "__pinned_version": 99
+                    }
+                }
+            }),
+            "sess-pin",
+            "tok",
+            backend.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(spoof_resp["result"]["isError"], json!(true));
+        assert_eq!(
+            spoof_resp["result"]["structuredContent"]["code"],
+            json!("unknown_param")
+        );
+        assert!(backend.captured_confirm.lock().unwrap().is_none());
+        assert!(backend.executed_code.lock().unwrap().is_none());
+
+        // Valid call without unknown fields must pin v1 against concurrent v2 write.
         let resp = dispatch_mcp_jsonrpc(
             &json!({
                 "jsonrpc": "2.0",
@@ -4295,8 +4347,7 @@ mod tests {
                 "params": {
                     "name": "eostage_code_runner_run",
                     "arguments": {
-                        "script_id": "pin_test_script",
-                        "__pinned_version": 99
+                        "script_id": "pin_test_script"
                     }
                 }
             }),
@@ -5246,5 +5297,265 @@ mod tests {
 
         assert_eq!(backend.confirm_calls.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&ws_path);
+    }
+
+    #[test]
+    fn all_mcp_tools_enforce_strict_schema_annotations_and_byte_budget() {
+        struct StrictContractBackend {
+            ws_root: PathBuf,
+            confirm_calls: AtomicUsize,
+            side_effect_calls: AtomicUsize,
+        }
+
+        impl McpHostBackend for StrictContractBackend {
+            fn workspace_root(&self) -> PathBuf {
+                self.ws_root.clone()
+            }
+            fn get_workspace_state(&self) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn set_working_aoi(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn list_satellite_sources(&self) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn search_satellite_scenes(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+            ) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn load_map_layer(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn code_runner_write(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn code_runner_run(&self, _: &str, _: &Map<String, Value>) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn insar_preset_plan(&self, args: &Map<String, Value>) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                execute_insar_preset_plan(args)
+            }
+            fn insar_qc_diagnose(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn insar_ts_query_point(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn insar_ts_query_profile(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn insar_ts_workspace_summary(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn insar_ts_audit_invariants(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn create_download_task(&self, _: &Map<String, Value>) -> Result<Value, String> {
+                self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+            fn request_confirmation(&self, _: McpConfirmRequest) -> McpConfirmOutcome {
+                self.confirm_calls.fetch_add(1, Ordering::SeqCst);
+                McpConfirmOutcome::Approved
+            }
+        }
+
+        fn assert_strict_object_schemas(schema: &Value, path: &str) {
+            let Some(obj) = schema.as_object() else {
+                return;
+            };
+            if obj.get("type").and_then(Value::as_str) == Some("object")
+                && obj.get("properties").is_some()
+            {
+                assert_eq!(
+                    obj.get("additionalProperties"),
+                    Some(&json!(false)),
+                    "missing additionalProperties: false at {path}"
+                );
+            }
+            if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+                for (k, v) in props {
+                    assert_strict_object_schemas(v, &format!("{path}.properties.{k}"));
+                }
+            }
+        }
+
+        let backend = StrictContractBackend {
+            ws_root: std::env::temp_dir(),
+            confirm_calls: AtomicUsize::new(0),
+            side_effect_calls: AtomicUsize::new(0),
+        };
+
+        let list_resp = dispatch_mcp_jsonrpc(
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            "sess-strict",
+            "tok",
+            &backend,
+        )
+        .unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 19);
+
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            assert_strict_object_schemas(&tool["inputSchema"], name);
+            assert!(tool["annotations"]["idempotentHint"].is_boolean(), "{name}");
+            match name {
+                "eostage_execute" => {
+                    assert_eq!(tool["annotations"]["readOnlyHint"], json!(false));
+                    assert_eq!(tool["annotations"]["destructiveHint"], json!(true));
+                    assert_eq!(tool["annotations"]["idempotentHint"], json!(false));
+                    assert_eq!(tool["annotations"]["eostageTier"], json!("confirm"));
+                }
+                "eostage_job" => {
+                    assert_eq!(tool["annotations"]["readOnlyHint"], json!(false));
+                    assert_eq!(tool["annotations"]["destructiveHint"], json!(false));
+                    assert_eq!(tool["annotations"]["idempotentHint"], json!(true));
+                    assert_eq!(tool["annotations"]["eostageTier"], json!("disclose"));
+                }
+                _ => {}
+            }
+        }
+
+        // Measure compact UTF-8 byte budgets for 5 catalog meta-tools and all 19 tools.
+        let meta_names = [
+            "eostage_catalog",
+            "eostage_schema",
+            "eostage_execute",
+            "eostage_job",
+            "eostage_read_result",
+        ];
+        let meta_tools: Vec<&Value> = tools
+            .iter()
+            .filter(|t| meta_names.contains(&t["name"].as_str().unwrap_or("")))
+            .collect();
+        assert_eq!(meta_tools.len(), 5);
+        let meta_bytes = serde_json::to_vec(&meta_tools).unwrap().len();
+        let all_bytes = serde_json::to_vec(tools).unwrap().len();
+        eprintln!("[mcp-budget] acp_mcp_bridge meta_5={meta_bytes}B all_19={all_bytes}B");
+        assert!(
+            meta_bytes <= 3_800,
+            "5 catalog meta-tools compact JSON {meta_bytes}B exceeded 3800B budget"
+        );
+        assert!(
+            all_bytes <= 15_250,
+            "19 acp_mcp_bridge tools compact JSON {all_bytes}B exceeded 15250B budget"
+        );
+
+        // Non-object params.arguments must return JSON-RPC -32602 with zero side effects.
+        let bad_args = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "eostage_get_workspace_state", "arguments": "not-an-object" }
+            }),
+            "sess-strict",
+            "tok",
+            &backend,
+        )
+        .unwrap();
+        assert_eq!(bad_args["error"]["code"], json!(JSON_RPC_INVALID_PARAMS));
+
+        // Unknown param on legacy Confirm tool must be rejected before confirm/execution and list sorted allowed fields.
+        let unknown_run = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_code_runner_run",
+                    "arguments": { "script_id": "demo", "bogus_flag": true }
+                }
+            }),
+            "sess-strict",
+            "tok",
+            &backend,
+        )
+        .unwrap();
+        assert_eq!(unknown_run["result"]["isError"], json!(true));
+        assert_eq!(
+            unknown_run["result"]["structuredContent"]["code"],
+            json!("unknown_param")
+        );
+        let unknown_msg = unknown_run["result"]["structuredContent"]["message"]
+            .as_str()
+            .unwrap();
+        assert!(unknown_msg.contains("bogus_flag"), "{unknown_msg}");
+        assert!(
+            unknown_msg.contains("script_id, timeout_sec"),
+            "{unknown_msg}"
+        );
+
+        // Unknown nested override field must be rejected before execution.
+        let unknown_override = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_insar_preset_plan",
+                    "arguments": { "overrides": { "not_a_real_key": "x" } }
+                }
+            }),
+            "sess-strict",
+            "tok",
+            &backend,
+        )
+        .unwrap();
+        assert_eq!(unknown_override["result"]["isError"], json!(true));
+        assert_eq!(
+            unknown_override["result"]["structuredContent"]["code"],
+            json!("unknown_param")
+        );
+
+        // Type mismatch must fail instead of silently falling back to default.
+        let bad_type = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_code_runner_run",
+                    "arguments": { "script_id": "demo", "timeout_sec": "60" }
+                }
+            }),
+            "sess-strict",
+            "tok",
+            &backend,
+        )
+        .unwrap();
+        assert_eq!(bad_type["result"]["isError"], json!(true));
+        assert_eq!(
+            bad_type["result"]["structuredContent"]["code"],
+            json!("invalid_param_type")
+        );
+
+        // Direct helper calls must also reject mismatched optional parameter types instead of falling back.
+        let direct_bad = serde_json::from_value::<Map<String, Value>>(json!({
+            "scene_count": "20"
+        }))
+        .unwrap();
+        assert!(execute_insar_preset_plan(&direct_bad).is_err());
+
+        assert_eq!(backend.confirm_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.side_effect_calls.load(Ordering::SeqCst), 0);
     }
 }
