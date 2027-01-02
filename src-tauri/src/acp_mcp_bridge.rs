@@ -105,12 +105,22 @@ pub enum McpToolTier {
     Confirm,
 }
 
+/// Explicit MCP tool behavioral annotations decoupled from confirmation tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpToolAnnotations {
+    pub read_only_hint: bool,
+    pub destructive_hint: bool,
+    pub idempotent_hint: bool,
+    pub open_world_hint: bool,
+}
+
 /// Static descriptor for a built-in EOStage MCP tool.
 #[derive(Debug, Clone)]
 pub struct McpToolSpec {
     pub name: &'static str,
     pub description: &'static str,
     pub tier: McpToolTier,
+    pub annotations: McpToolAnnotations,
     pub input_schema: Value,
 }
 
@@ -200,6 +210,12 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_get_workspace_state",
             description: "Read current EOStage workspace state: working AOI, frozen search batches, download task overview, and workspace root.",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -210,6 +226,12 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_set_working_aoi",
             description: "Update the EOStage working Area of Interest (AOI) using GeoJSON Polygon/MultiPolygon or [west, south, east, north] bbox, and sync the map canvas.",
             tier: McpToolTier::Disclose,
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -222,7 +244,17 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
                         "maxItems": 4,
                         "description": "[west, south, east, north] in EPSG:4326"
                     },
-                    "geometry": { "type": "object", "description": "Optional GeoJSON Polygon/MultiPolygon geometry" },
+                    "geometry": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "coordinates"],
+                        "properties": {
+                            "type": { "type": "string", "enum": ["Polygon", "MultiPolygon"] },
+                            "coordinates": { "type": "array" },
+                            "bbox": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+                        },
+                        "description": "Optional GeoJSON Polygon/MultiPolygon geometry"
+                    },
                     "crs": { "type": "string", "default": "EPSG:4326" },
                     "source_kind": { "type": "string", "default": "agent_mcp" }
                 },
@@ -233,6 +265,12 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_list_satellite_sources",
             description: "List available EOStage satellite data sources (Sentinel-1, Sentinel-2, NISAR, ALOS-2, DEM, etc.) and provider capabilities.",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -243,15 +281,31 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_search_satellite_scenes",
             description: "Search multi-source satellite catalog scenes and freeze a search batch in EOStage workbench.",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: false,
+                open_world_hint: true,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "logical_dataset": { "type": "string", "description": "Logical dataset identifier (e.g. sentinel1_slc, nisar_gslc, sentinel2_l2a)" },
-                    "provider_id": { "type": "string", "description": "Catalog provider identifier (e.g. asf, cdse, cmr)" },
-                    "native_collection_id": { "type": "string", "description": "Provider-native collection identifier" },
+                    "logical_dataset": { "type": "string", "minLength": 1, "description": "Logical dataset identifier (e.g. sentinel1_slc, nisar_gslc, sentinel2_l2a)" },
+                    "provider_id": { "type": "string", "minLength": 1, "description": "Catalog provider identifier (e.g. asf, cdse, cmr)" },
+                    "native_collection_id": { "type": "string", "minLength": 1, "description": "Provider-native collection identifier" },
                     "aoi_name": { "type": "string", "description": "Display name for the search AOI" },
-                    "aoi_geojson": { "type": "object", "description": "Optional GeoJSON geometry; falls back to current working AOI" },
+                    "aoi_geojson": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "coordinates"],
+                        "properties": {
+                            "type": { "type": "string", "enum": ["Polygon", "MultiPolygon"] },
+                            "coordinates": { "type": "array" },
+                            "bbox": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+                        },
+                        "description": "Optional GeoJSON geometry; falls back to current working AOI"
+                    },
                     "result_limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 25 },
                     "filters": { "type": "object", "description": "Provider query filters (date range, polarization, orbit, etc.)" }
                 },
@@ -262,13 +316,19 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_load_map_layer",
             description: "Load a local GeoTIFF/GeoJSON/Vector layer onto the EOStage session map canvas and optionally fly to its bounds.",
             tier: McpToolTier::Disclose,
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "layer_id": { "type": "string", "description": "Stable identifier for the map layer" },
-                    "title": { "type": "string", "description": "Display title in the layer tree" },
-                    "source_path": { "type": "string", "description": "Workspace-relative path to an existing local raster/vector file" },
+                    "title": { "type": "string", "minLength": 1, "description": "Display title in the layer tree" },
+                    "source_path": { "type": "string", "minLength": 1, "description": "Workspace-relative path to an existing local raster/vector file" },
                     "layer_kind": { "type": "string", "enum": ["raster", "vector", "geojson", "cog", "insar_phase", "insar_coherence", "insar_velocity"], "default": "raster" },
                     "bbox": {
                         "type": "array",
@@ -286,12 +346,18 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_code_runner_write",
             description: "Write or update an executable Python/GEE script revision in the EOStage Code Runner Panel and notify the UI.",
             tier: McpToolTier::Disclose,
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: false,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "script_id": { "type": "string", "description": "Alphanumeric/dash/underscore script identifier" },
-                    "title": { "type": "string", "description": "Human-readable script title" },
+                    "script_id": { "type": "string", "minLength": 1, "description": "Alphanumeric/dash/underscore script identifier" },
+                    "title": { "type": "string", "minLength": 1, "description": "Human-readable script title" },
                     "code": { "type": "string", "description": "Complete script source code" },
                     "script_rel_path": { "type": "string", "description": "Relative path under scripts/ or scratch/ (e.g. scripts/analysis.py)" },
                     "env_name": { "type": "string", "description": "Optional Python environment name (defaults to workspace conda_env or auto)" },
@@ -304,11 +370,17 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_code_runner_run",
             description: "Execute a staged Code Runner script inside EOStage's sandboxed workspace (Zone-W). Requires explicit user confirmation in EOStage.",
             tier: McpToolTier::Confirm,
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: false,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "script_id": { "type": "string", "description": "Script identifier previously saved via eostage_code_runner_write" },
+                    "script_id": { "type": "string", "minLength": 1, "description": "Script identifier previously saved via eostage_code_runner_write" },
                     "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 300, "default": 120 }
                 },
                 "required": ["script_id"]
@@ -318,6 +390,12 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_insar_preset_plan",
             description: "Retrieve an empirical InSAR study-area preset (or list all 6 presets), apply C/L-band parameter adaptation, validate whitelist guards, and estimate disk/memory footprint.",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -344,19 +422,35 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_insar_qc_diagnose",
             description: "Run EOStage InSAR quality-control diagnostics and parameter suggestions on provided QC metrics JSON or a workspace QC summary file.",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "metrics": { "type": "object", "description": "Inline InSAR QC metrics JSON object" },
-                    "qc_file_rel_path": { "type": "string", "description": "Workspace-relative path to a QC JSON file" }
-                }
+                    "qc_file_rel_path": { "type": "string", "minLength": 1, "description": "Workspace-relative path to a QC JSON file" }
+                },
+                "anyOf": [
+                    { "required": ["metrics"] },
+                    { "required": ["qc_file_rel_path"] }
+                ]
             }),
         },
         McpToolSpec {
             name: "eostage_insar_ts_query_point",
             description: "Query a single MintPy or CF-1.8 insarcube InSAR time-series pixel by (lat, lon) or (row, col) with shared Rust OLS regression (linear, linear_seasonal, linear_step) and deterministic physical-invariant flags.",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -382,6 +476,12 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_insar_ts_query_profile",
             description: "Extract a read-only spatial InSAR transect between two WGS84 endpoints with geodesic distance, optional swath averaging, and Nyquist lambda/4 aliasing checks for a MintPy workspace or CF-1.8 insarcube (.nc) asset.",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -407,6 +507,12 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_insar_ts_workspace_summary",
             description: "Return compact scientific metadata, grid/CRS, sensor, temporal span, reference pixel, and velocity/coherence percentiles for a MintPy workspace or CF-1.8 insarcube (.nc) asset without dumping raster arrays.",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -424,6 +530,12 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_insar_ts_audit_invariants",
             description: "Run deterministic physical-invariant checks (INV-SIGN-001 through INV-BOUNDS-007) against a MintPy workspace or CF-1.8 insarcube (.nc) asset, or a pair of ascending/descending sources.",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -451,14 +563,20 @@ pub fn builtin_mcp_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_create_download_task",
             description: "Create a satellite data download task from a frozen search batch in EOStage. Enforces 20 GB safety rail and requires explicit user confirmation.",
             tier: McpToolTier::Confirm,
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: false,
+                open_world_hint: true,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "batch_id": { "type": "string", "description": "Frozen search batch ID" },
+                    "batch_id": { "type": "string", "minLength": 1, "description": "Frozen search batch ID" },
                     "selected_item_ids": {
                         "type": "array",
-                        "items": { "type": "string" },
+                        "items": { "type": "string", "minLength": 1 },
                         "minItems": 1
                     },
                     "output_rel_dir": { "type": "string", "default": "downloads", "description": "Workspace-relative destination directory" },
@@ -480,11 +598,18 @@ pub fn catalog_meta_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_catalog",
             description: "List compact paginated summaries of available EOStage MCP tools without full JSON schemas.",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "query": { "type": "string", "description": "Optional substring filter over tool_id, title, and summary" },
+                    "category": { "type": "string", "description": "Optional tool category filter" },
                     "group": { "type": "string", "description": "Optional tool group filter" },
                     "pack_id": { "type": "string", "description": "Optional skill pack identifier filter" },
                     "execution_mode": { "type": "string", "enum": ["sync_read", "async_job"] },
@@ -497,6 +622,12 @@ pub fn catalog_meta_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_schema",
             description: "Fetch the full parameter JSON Schema, execution mode, tier, and result-handle metadata for one tool_id.",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -510,6 +641,12 @@ pub fn catalog_meta_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_execute",
             description: "Validate parameters and invoke a catalog tool (honoring confirmation gates, 20 GB safety rail, and output confinement).",
             tier: McpToolTier::Confirm,
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: false,
+                open_world_hint: true,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -525,6 +662,12 @@ pub fn catalog_meta_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_job",
             description: "Inspect status, terminal result metadata, or cancel a session-owned async job.",
             tier: McpToolTier::Disclose,
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -539,6 +682,12 @@ pub fn catalog_meta_tool_specs() -> Vec<McpToolSpec> {
             name: "eostage_read_result",
             description: "Read bounded redacted output strictly by session-scoped result_id handle (never accepts arbitrary filesystem paths).",
             tier: McpToolTier::Read,
+            annotations: McpToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -1521,9 +1670,10 @@ pub fn dispatch_mcp_jsonrpc_with_registry(
                         "description": spec.description,
                         "inputSchema": spec.input_schema,
                         "annotations": {
-                            "readOnlyHint": spec.tier == McpToolTier::Read,
-                            "destructiveHint": spec.tier == McpToolTier::Confirm,
-                            "idempotentHint": spec.tier == McpToolTier::Read || spec.name == "eostage_job",
+                            "readOnlyHint": spec.annotations.read_only_hint,
+                            "destructiveHint": spec.annotations.destructive_hint,
+                            "idempotentHint": spec.annotations.idempotent_hint,
+                            "openWorldHint": spec.annotations.open_world_hint,
                             "eostageTier": spec.tier
                         }
                     })
@@ -2305,14 +2455,146 @@ pub fn execute_insar_preset_plan(args: &Map<String, Value>) -> Result<Value, Str
     }))
 }
 
+/// Sorted exhaustive allowlist of top-level keys consumed by `diagnose_insar_qc_metrics`
+/// (prevents typos such as `dem_cov_ratio` from silently being treated as healthy).
+const KNOWN_INSAR_QC_METRIC_KEYS: &[&str] = &[
+    "avg_phase_bias_rad",
+    "bad_pair_rankings",
+    "band",
+    "base_mode",
+    "burst_start_delta_ms",
+    "cause",
+    "closed_loop_count",
+    "code",
+    "coherence_threshold",
+    "conn_comp_min_area",
+    "connected_components",
+    "converged",
+    "corrected",
+    "corrected_mode",
+    "current_step",
+    "dem_corr_corrected",
+    "dem_corr_no",
+    "dem_correlation",
+    "dem_coverage_ratio",
+    "deramp",
+    "derampMethod",
+    "deramp_method",
+    "epochs",
+    "error",
+    "error_message",
+    "esd_applied",
+    "esd_azimuth_offset_px",
+    "esd_coherence",
+    "esd_qc",
+    "esd_residual",
+    "exceeds_threshold",
+    "geocode_resolution_deg",
+    "gradient_cm_per_px",
+    "k_nearest",
+    "low_overlap_warning_pairs",
+    "max_burst_start_delta_ms",
+    "max_deformation_gradient_cm_per_px",
+    "max_perp_baseline_m",
+    "max_phase_gradient_cm_per_px",
+    "max_post_merge_rewrap_rmse_rad",
+    "max_seam_residual_rad",
+    "max_temporal_baseline_days",
+    "max_triplet_closure_median_rad",
+    "median_abs_closure_rad",
+    "median_temporal_coherence",
+    "message",
+    "metrics",
+    "mode_quality_metrics",
+    "mode_quality_reasons",
+    "mode_quality_status",
+    "multilook_azimuth",
+    "multilook_range",
+    "nearest_neighbor_only",
+    "network_zero_redundancy",
+    "no",
+    "num_closed_loops",
+    "num_components",
+    "num_ifgs",
+    "num_pairs",
+    "pair_count",
+    "pair_id",
+    "phase_closure_bias_rad",
+    "phase_closure_median_rad",
+    "phase_closure_qc",
+    "phase_closure_valid_pixels",
+    "pipeline_state",
+    "pixel_spacing_m",
+    "post_merge_rewrapped_rmse_rad",
+    "postingM",
+    "posting_m",
+    "preset_id",
+    "productType",
+    "product_type",
+    "radar_wavelength_m",
+    "reasons",
+    "residual_px",
+    "resolution_m",
+    "run_error_summary",
+    "run_id",
+    "s1_stack_preflight",
+    "seams",
+    "sensor",
+    "sensorBand",
+    "sensor_band",
+    "severity",
+    "source_kind",
+    "source_product",
+    "stages",
+    "state",
+    "status",
+    "step",
+    "studyAreaPresetId",
+    "study_area_preset_id",
+    "subswath_merge_qc",
+    "summary",
+    "temporal_coherence_all_ones",
+    "temporal_coherence_median",
+    "title",
+    "triangle_closure_count",
+    "triplets_evaluated",
+    "tropoMethod",
+    "tropo_elev_corr",
+    "tropo_elev_corr_after",
+    "tropo_elev_corr_before",
+    "tropo_method",
+    "unwrapConnCompMinArea",
+    "unwrap_conn_comp_min_area",
+    "unwrap_method",
+    "unwrap_qc",
+    "unwrapped_2pi_error_ratio",
+    "valid_pixels",
+    "warnings",
+    "wavelength_m",
+    "worst_triplets",
+];
+
 /// Pure helper implementing `eostage_insar_qc_diagnose` without Tauri dependencies.
 pub fn execute_insar_qc_diagnose(
     workspace_root: &Path,
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
-    let metrics_val: Value = if let Some(inline) = args.get("metrics") {
-        inline.clone()
-    } else if let Some(rel) = args.get("qc_file_rel_path").and_then(Value::as_str) {
+    let inline_metrics = opt_obj_arg(args, "metrics")?;
+    let qc_file_rel_path = opt_str_arg(args, "qc_file_rel_path")?;
+    let metrics_val: Value = if let Some(inline) = inline_metrics {
+        let unknown_keys: Vec<&str> = inline
+            .keys()
+            .map(String::as_str)
+            .filter(|k| KNOWN_INSAR_QC_METRIC_KEYS.binary_search(k).is_err())
+            .collect();
+        if !unknown_keys.is_empty() {
+            return Err(format!(
+                "unknown InSAR QC metric key(s) in 'metrics': {} (check field spelling against supported InSAR QC keys such as dem_coverage_ratio, median_temporal_coherence, unwrapped_2pi_error_ratio)",
+                unknown_keys.join(", ")
+            ));
+        }
+        Value::Object(inline.clone())
+    } else if let Some(rel) = qc_file_rel_path {
         let full = resolve_workspace_relative_path(workspace_root, rel)?;
         let raw = std::fs::read_to_string(&full)
             .map_err(|e| format!("failed to read QC file '{rel}': {e}"))?;
@@ -2766,9 +3048,12 @@ where
         .map_err(|_| "session_working_aoi mutex poisoned".to_string())?
         .clone();
     let working_aoi = session_aoi.or_else(|| svc.working_aoi().ok().flatten());
-    let aoi_geojson = opt_obj_arg(args, "aoi_geojson")?
-        .cloned()
-        .or_else(|| working_aoi.as_ref().map(|a| a.geometry.clone()));
+    let aoi_geojson = if let Some(g) = opt_obj_arg(args, "aoi_geojson")? {
+        validate_geojson_aoi_geometry(g)?;
+        Some(g.clone())
+    } else {
+        working_aoi.as_ref().map(|a| a.geometry.clone())
+    };
     let aoi_name = opt_str_arg(args, "aoi_name")?
         .map(String::from)
         .or_else(|| working_aoi.as_ref().map(|a| a.display_name.clone()))
@@ -5304,6 +5589,7 @@ mod tests {
         struct StrictContractBackend {
             ws_root: PathBuf,
             confirm_calls: AtomicUsize,
+            preflight_calls: AtomicUsize,
             side_effect_calls: AtomicUsize,
         }
 
@@ -5371,6 +5657,20 @@ mod tests {
                 self.side_effect_calls.fetch_add(1, Ordering::SeqCst);
                 Ok(json!({ "ok": true }))
             }
+            fn estimate_download_bytes(
+                &self,
+                _args: &Map<String, Value>,
+            ) -> Result<Option<u64>, String> {
+                self.preflight_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(1024))
+            }
+            fn pin_script_revision_for_run(
+                &self,
+                _args: &Map<String, Value>,
+            ) -> Result<Option<(u32, String)>, String> {
+                self.preflight_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some((1, "deadbeef".to_string())))
+            }
             fn request_confirmation(&self, _: McpConfirmRequest) -> McpConfirmOutcome {
                 self.confirm_calls.fetch_add(1, Ordering::SeqCst);
                 McpConfirmOutcome::Approved
@@ -5400,6 +5700,7 @@ mod tests {
         let backend = StrictContractBackend {
             ws_root: std::env::temp_dir(),
             confirm_calls: AtomicUsize::new(0),
+            preflight_calls: AtomicUsize::new(0),
             side_effect_calls: AtomicUsize::new(0),
         };
 
@@ -5413,25 +5714,105 @@ mod tests {
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 19);
 
+        // Exhaustive annotation verification for all 19 tools: (readOnly, destructive, idempotent, openWorld, tier).
+        let expected_annotations: std::collections::HashMap<&str, (bool, bool, bool, bool, &str)> =
+            std::collections::HashMap::from([
+                (
+                    "eostage_get_workspace_state",
+                    (true, false, true, false, "read"),
+                ),
+                (
+                    "eostage_list_satellite_sources",
+                    (true, false, true, false, "read"),
+                ),
+                (
+                    "eostage_search_satellite_scenes",
+                    (false, false, false, true, "read"),
+                ),
+                (
+                    "eostage_set_working_aoi",
+                    (false, false, true, false, "disclose"),
+                ),
+                (
+                    "eostage_load_map_layer",
+                    (false, false, true, false, "disclose"),
+                ),
+                (
+                    "eostage_code_runner_write",
+                    (false, false, false, false, "disclose"),
+                ),
+                (
+                    "eostage_code_runner_run",
+                    (false, true, false, false, "confirm"),
+                ),
+                (
+                    "eostage_create_download_task",
+                    (false, true, false, true, "confirm"),
+                ),
+                (
+                    "eostage_insar_preset_plan",
+                    (true, false, true, false, "read"),
+                ),
+                (
+                    "eostage_insar_qc_diagnose",
+                    (true, false, true, false, "read"),
+                ),
+                (
+                    "eostage_insar_ts_query_point",
+                    (true, false, true, false, "read"),
+                ),
+                (
+                    "eostage_insar_ts_query_profile",
+                    (true, false, true, false, "read"),
+                ),
+                (
+                    "eostage_insar_ts_workspace_summary",
+                    (true, false, true, false, "read"),
+                ),
+                (
+                    "eostage_insar_ts_audit_invariants",
+                    (true, false, true, false, "read"),
+                ),
+                ("eostage_catalog", (true, false, true, false, "read")),
+                ("eostage_schema", (true, false, true, false, "read")),
+                ("eostage_execute", (false, true, false, true, "confirm")),
+                ("eostage_job", (false, false, true, false, "disclose")),
+                ("eostage_read_result", (true, false, true, false, "read")),
+            ]);
+        assert_eq!(expected_annotations.len(), 19);
+
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             assert_strict_object_schemas(&tool["inputSchema"], name);
-            assert!(tool["annotations"]["idempotentHint"].is_boolean(), "{name}");
-            match name {
-                "eostage_execute" => {
-                    assert_eq!(tool["annotations"]["readOnlyHint"], json!(false));
-                    assert_eq!(tool["annotations"]["destructiveHint"], json!(true));
-                    assert_eq!(tool["annotations"]["idempotentHint"], json!(false));
-                    assert_eq!(tool["annotations"]["eostageTier"], json!("confirm"));
-                }
-                "eostage_job" => {
-                    assert_eq!(tool["annotations"]["readOnlyHint"], json!(false));
-                    assert_eq!(tool["annotations"]["destructiveHint"], json!(false));
-                    assert_eq!(tool["annotations"]["idempotentHint"], json!(true));
-                    assert_eq!(tool["annotations"]["eostageTier"], json!("disclose"));
-                }
-                _ => {}
-            }
+            let (ro, dest, idem, open, tier) = expected_annotations
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| panic!("unexpected tool in tools/list: {name}"));
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"],
+                json!(ro),
+                "{name}.readOnlyHint"
+            );
+            assert_eq!(
+                tool["annotations"]["destructiveHint"],
+                json!(dest),
+                "{name}.destructiveHint"
+            );
+            assert_eq!(
+                tool["annotations"]["idempotentHint"],
+                json!(idem),
+                "{name}.idempotentHint"
+            );
+            assert_eq!(
+                tool["annotations"]["openWorldHint"],
+                json!(open),
+                "{name}.openWorldHint"
+            );
+            assert_eq!(
+                tool["annotations"]["eostageTier"],
+                json!(tier),
+                "{name}.eostageTier"
+            );
         }
 
         // Measure compact UTF-8 byte budgets for 5 catalog meta-tools and all 19 tools.
@@ -5455,8 +5836,8 @@ mod tests {
             "5 catalog meta-tools compact JSON {meta_bytes}B exceeded 3800B budget"
         );
         assert!(
-            all_bytes <= 15_250,
-            "19 acp_mcp_bridge tools compact JSON {all_bytes}B exceeded 15250B budget"
+            all_bytes <= 16_500,
+            "19 acp_mcp_bridge tools compact JSON {all_bytes}B exceeded 16500B budget"
         );
 
         // Non-object params.arguments must return JSON-RPC -32602 with zero side effects.
@@ -5474,7 +5855,7 @@ mod tests {
         .unwrap();
         assert_eq!(bad_args["error"]["code"], json!(JSON_RPC_INVALID_PARAMS));
 
-        // Unknown param on legacy Confirm tool must be rejected before confirm/execution and list sorted allowed fields.
+        // Unknown param on legacy Confirm tool must be rejected before preflight/confirm/execution.
         let unknown_run = dispatch_mcp_jsonrpc(
             &json!({
                 "jsonrpc": "2.0",
@@ -5526,35 +5907,164 @@ mod tests {
             json!("unknown_param")
         );
 
-        // Type mismatch must fail instead of silently falling back to default.
-        let bad_type = dispatch_mcp_jsonrpc(
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": {
-                    "name": "eostage_code_runner_run",
-                    "arguments": { "script_id": "demo", "timeout_sec": "60" }
-                }
-            }),
-            "sess-strict",
-            "tok",
-            &backend,
-        )
-        .unwrap();
-        assert_eq!(bad_type["result"]["isError"], json!(true));
-        assert_eq!(
-            bad_type["result"]["structuredContent"]["code"],
-            json!("invalid_param_type")
-        );
+        // Type mismatches: string->int, string->bool ("false"), float->int (1.5), negative->uint (-1), array element wrong type.
+        for (id, tool_name, arguments, expected_code) in [
+            (
+                5,
+                "eostage_code_runner_run",
+                json!({ "script_id": "demo", "timeout_sec": "60" }),
+                "invalid_param_type",
+            ),
+            (
+                6,
+                "eostage_load_map_layer",
+                json!({ "title": "dem", "source_path": "dem.tif", "fly_to": "false" }),
+                "invalid_param_type",
+            ),
+            (
+                7,
+                "eostage_code_runner_run",
+                json!({ "script_id": "demo", "timeout_sec": 1.5 }),
+                "invalid_param_type",
+            ),
+            (
+                8,
+                "eostage_insar_ts_query_point",
+                json!({ "mintpy_rel_dir": "ws", "row": -1, "col": 0 }),
+                "invalid_param_range",
+            ),
+            (
+                9,
+                "eostage_create_download_task",
+                json!({ "batch_id": "b1", "selected_item_ids": [123] }),
+                "invalid_param_type",
+            ),
+            // oneOf violation (neither mintpy_rel_dir nor cf_grid_rel_path)
+            (
+                10,
+                "eostage_insar_ts_workspace_summary",
+                json!({}),
+                "invalid_param_range",
+            ),
+            // pattern violation (YYYYMMDD required)
+            (
+                11,
+                "eostage_insar_ts_query_point",
+                json!({ "mintpy_rel_dir": "ws", "row": 0, "col": 0, "step_date": "2024-01-01" }),
+                "invalid_param_range",
+            ),
+            // minLength: 1 violation
+            (
+                12,
+                "eostage_code_runner_run",
+                json!({ "script_id": "" }),
+                "invalid_param_range",
+            ),
+            // nested unknown field on GeoJSON geometry
+            (
+                13,
+                "eostage_set_working_aoi",
+                json!({ "bbox": [0.0, 0.0, 1.0, 1.0], "geometry": { "type": "Polygon", "coordinates": [[[0,0],[1,0],[1,1],[0,0]]], "extra_geo": 1 } }),
+                "unknown_param",
+            ),
+        ] {
+            let resp = dispatch_mcp_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": arguments }
+                }),
+                "sess-strict",
+                "tok",
+                &backend,
+            )
+            .unwrap();
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(true),
+                "case {id} ({tool_name})"
+            );
+            assert_eq!(
+                resp["result"]["structuredContent"]["code"],
+                json!(expected_code),
+                "case {id} ({tool_name}): {resp}"
+            );
+            assert_eq!(
+                resp["result"]["structuredContent"]["recoverable"],
+                json!(true),
+                "case {id} ({tool_name}) must be recoverable"
+            );
+        }
 
-        // Direct helper calls must also reject mismatched optional parameter types instead of falling back.
+        // All 5 catalog meta-tools must reject unknown params with unknown_param + allowed list.
+        for (id, meta_name, args, expected_allowed_hint) in [
+            (20, "eostage_catalog", json!({ "bogus": 1 }), "category"),
+            (
+                21,
+                "eostage_schema",
+                json!({ "tool_id": "x", "bogus": 1 }),
+                "tool_id",
+            ),
+            (
+                22,
+                "eostage_execute",
+                json!({ "tool_id": "x", "bogus": 1 }),
+                "params",
+            ),
+            (
+                23,
+                "eostage_job",
+                json!({ "job_id": "job_0123456789abcdef0123456789abcdef", "bogus": 1 }),
+                "action",
+            ),
+            (
+                24,
+                "eostage_read_result",
+                json!({ "result_id": "res_0123456789abcdef0123456789abcdef", "bogus": 1 }),
+                "offset",
+            ),
+        ] {
+            let resp = dispatch_mcp_jsonrpc(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": meta_name, "arguments": args }
+                }),
+                "sess-strict",
+                "tok",
+                &backend,
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], json!(true), "meta {meta_name}");
+            assert_eq!(
+                resp["result"]["structuredContent"]["code"],
+                json!("unknown_param"),
+                "meta {meta_name}: {resp}"
+            );
+            let msg = resp["result"]["structuredContent"]["message"]
+                .as_str()
+                .unwrap();
+            assert!(msg.contains("bogus"), "{meta_name}: {msg}");
+            assert!(msg.contains(expected_allowed_hint), "{meta_name}: {msg}");
+        }
+
+        // Direct helper calls must also reject mismatched optional parameter types and unknown QC metric typos.
         let direct_bad = serde_json::from_value::<Map<String, Value>>(json!({
             "scene_count": "20"
         }))
         .unwrap();
         assert!(execute_insar_preset_plan(&direct_bad).is_err());
 
+        let bad_qc = serde_json::from_value::<Map<String, Value>>(json!({
+            "metrics": { "dem_cov_ratio": 0.5 }
+        }))
+        .unwrap();
+        let qc_err = execute_insar_qc_diagnose(&backend.ws_root, &bad_qc).unwrap_err();
+        assert!(qc_err.contains("dem_cov_ratio"), "{qc_err}");
+
+        assert_eq!(backend.preflight_calls.load(Ordering::SeqCst), 0);
         assert_eq!(backend.confirm_calls.load(Ordering::SeqCst), 0);
         assert_eq!(backend.side_effect_calls.load(Ordering::SeqCst), 0);
     }

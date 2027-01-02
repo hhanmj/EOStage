@@ -2358,6 +2358,12 @@ fn mcp_tool_definitions() -> Value {
             {
                 "name": "eo_physics_guard_check",
                 "description": "Evaluates EOStage deterministic 4-domain scientific physics guardrails (vertical datum, CRS, SAR/InSAR coherence/orbit/dB, optical radiometry and unsafe serialization).",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -2375,6 +2381,12 @@ fn mcp_tool_definitions() -> Value {
             {
                 "name": "eo_compute_plan",
                 "description": "Validates ComputeJobSpec and targets, runs TB-scale data-gravity routing, and emits a dry-run ComputeExecutionPlan without side effects.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -2390,18 +2402,30 @@ fn mcp_tool_definitions() -> Value {
             {
                 "name": "eo_lineage_verify",
                 "description": "Verifies a workspace's .eostage/lineage.jsonl SHA-256 hash chain offline, failing closed on tampering or symlinks.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["workspace"],
                     "properties": {
-                        "workspace": { "type": "string" }
+                        "workspace": { "type": "string", "minLength": 1 }
                     }
                 }
             },
             {
                 "name": "eo_bench_pilot20",
                 "description": "Runs the deterministic offline EOStage-Bench Pilot 20 scientific guardrail benchmark suite.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
@@ -4581,6 +4605,14 @@ mod tests {
                 json!(false),
                 "headless MCP tool '{name}' must set additionalProperties: false"
             );
+            assert_eq!(tool["annotations"]["readOnlyHint"], json!(true), "{name}");
+            assert_eq!(
+                tool["annotations"]["destructiveHint"],
+                json!(false),
+                "{name}"
+            );
+            assert_eq!(tool["annotations"]["idempotentHint"], json!(true), "{name}");
+            assert_eq!(tool["annotations"]["openWorldHint"], json!(false), "{name}");
         }
         let compact_bytes = serde_json::to_vec(&defs["tools"]).unwrap().len();
         assert!(
@@ -4636,6 +4668,53 @@ mod tests {
                 .expect("must reject non-object args")
                 .code,
             JSON_RPC_INVALID_PARAMS
+        );
+
+        // Nested unknown fields in physics_guard preflight and sar_scenes -> -32602.
+        let bad_nested_sar = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"sar_scenes":[{"scene_id":"s1","mean_coherense":0.3}]}}}"#,
+        )
+        .unwrap();
+        let sar_err = bad_nested_sar
+            .error
+            .as_ref()
+            .expect("must reject typo in sar_scenes");
+        assert_eq!(sar_err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(
+            sar_err.message.contains("mean_coherense"),
+            "{}",
+            sar_err.message
+        );
+
+        let bad_nested_preflight = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"preflight":{"dem_vertical_datum_typo":"egm2008"}}}}"#,
+        )
+        .unwrap();
+        let pre_err = bad_nested_preflight
+            .error
+            .as_ref()
+            .expect("must reject typo in preflight");
+        assert_eq!(pre_err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(
+            pre_err.message.contains("dem_vertical_datum_typo"),
+            "{}",
+            pre_err.message
+        );
+
+        // Nested unknown field inside eo_compute_plan targets -> -32602.
+        let bad_target = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"eo_compute_plan","arguments":{"targets":[{"type":"local_host","target_id":"local-1","workspace_root":"/tmp","python_bin":"/usr/bin/python3","max_concurrency":1,"supports_gpu":false,"max_walltime_sec":60,"bogus_target_field":true}],"spec":{"job_id":"j1","workspace_id":"w1","job_name":"n1","script_uri":{"scheme":"local","path":"/tmp/s.py"},"working_dir_uri":{"scheme":"local","path":"/tmp"},"output_dir_uri":{"scheme":"local","path":"/tmp/out"},"walltime_sec":60}}}}"#,
+        )
+        .unwrap();
+        let tgt_err = bad_target
+            .error
+            .as_ref()
+            .expect("must reject unknown target field");
+        assert_eq!(tgt_err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(
+            tgt_err.message.contains("bogus_target_field"),
+            "{}",
+            tgt_err.message
         );
     }
 

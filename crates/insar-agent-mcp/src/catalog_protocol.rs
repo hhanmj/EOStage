@@ -1146,7 +1146,7 @@ fn validate_value_against_schema(
         }
     }
 
-    // 3. String length bounds.
+    // 3. String length bounds and pattern matching.
     if let Some(text) = value.as_str() {
         let char_len = text.chars().count();
         if let Some(min_len) = schema_obj.get("minLength").and_then(Value::as_u64) {
@@ -1162,6 +1162,14 @@ fn validate_value_against_schema(
                 return Err(StructuredMcpError::invalid_param_range(
                     path,
                     &format!("length must be at most {max_len}"),
+                ));
+            }
+        }
+        if let Some(pattern) = schema_obj.get("pattern").and_then(Value::as_str) {
+            if !matches_schema_pattern(pattern, text) {
+                return Err(StructuredMcpError::invalid_param_range(
+                    path,
+                    &format!("value does not match required pattern '{pattern}'"),
                 ));
             }
         }
@@ -1298,7 +1306,264 @@ fn validate_value_against_schema(
         }
     }
 
+    // 7. Composition combinators: allOf, anyOf, oneOf, not.
+    if let Some(all_of) = schema_obj.get("allOf").and_then(Value::as_array) {
+        for sub in all_of {
+            validate_value_against_schema(sub, value, path, depth + 1)?;
+        }
+    }
+    if let Some(any_of) = schema_obj.get("anyOf").and_then(Value::as_array) {
+        if !any_of.is_empty() {
+            let mut matched = false;
+            for sub in any_of {
+                if validate_value_against_schema(sub, value, path, depth + 1).is_ok() {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                let req_branches: Vec<String> = any_of
+                    .iter()
+                    .filter_map(|sub| {
+                        let obj = sub.as_object()?;
+                        if obj.len() == 1 {
+                            let reqs = obj.get("required")?.as_array()?;
+                            let keys: Vec<&str> = reqs.iter().filter_map(Value::as_str).collect();
+                            if !keys.is_empty() {
+                                return Some(keys.join("+"));
+                            }
+                        }
+                        None
+                    })
+                    .collect();
+                if req_branches.len() == any_of.len() {
+                    return Err(StructuredMcpError::missing_required_param(&format!(
+                        "one of ({})",
+                        req_branches.join(" | ")
+                    )));
+                }
+                return Err(StructuredMcpError::invalid_param_range(
+                    path,
+                    "value did not satisfy any allowed schema alternative (anyOf)",
+                ));
+            }
+        }
+    }
+    if let Some(one_of) = schema_obj.get("oneOf").and_then(Value::as_array) {
+        if !one_of.is_empty() {
+            let mut match_count = 0usize;
+            for sub in one_of {
+                if validate_value_against_schema(sub, value, path, depth + 1).is_ok() {
+                    match_count += 1;
+                }
+            }
+            if match_count == 0 {
+                return Err(StructuredMcpError::invalid_param_range(
+                    path,
+                    "value did not satisfy any allowed schema alternative (oneOf)",
+                ));
+            }
+            if match_count > 1 {
+                return Err(StructuredMcpError::invalid_param_range(
+                    path,
+                    "value satisfied multiple mutually exclusive schema alternatives (oneOf)",
+                ));
+            }
+        }
+    }
+    if let Some(not_schema) = schema_obj.get("not") {
+        if validate_value_against_schema(not_schema, value, path, depth + 1).is_ok() {
+            return Err(StructuredMcpError::invalid_param_range(
+                path,
+                "value matched forbidden 'not' schema constraint",
+            ));
+        }
+    }
+
     Ok(())
+}
+
+/// Pure-stdlib anchored pattern matcher covering the JSON Schema regex patterns
+/// declared across EOStage MCP tool contracts (`^[0-9]{8}$`, `^job_[a-f0-9]{32}$`,
+/// `^res_[a-f0-9]{32}$`, and general anchored literal/character-class/quantifier patterns).
+fn matches_schema_pattern(pattern: &str, text: &str) -> bool {
+    match pattern {
+        "^[0-9]{8}$" => text.len() == 8 && text.bytes().all(|b| b.is_ascii_digit()),
+        "^job_[a-f0-9]{32}$" => text
+            .strip_prefix("job_")
+            .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(is_lower_hex)),
+        "^res_[a-f0-9]{32}$" => text
+            .strip_prefix("res_")
+            .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(is_lower_hex)),
+        _ => {
+            let anchored_start = pattern.starts_with('^');
+            let anchored_end = pattern.ends_with('$');
+            let inner = pattern
+                .strip_prefix('^')
+                .unwrap_or(pattern)
+                .strip_suffix('$')
+                .unwrap_or_else(|| pattern.strip_prefix('^').unwrap_or(pattern));
+            let Some(tokens) = parse_simple_regex(inner) else {
+                return true;
+            };
+            let chars: Vec<char> = text.chars().collect();
+            if anchored_start && anchored_end {
+                match_regex_tokens(&tokens, &chars, 0, true)
+            } else if anchored_start {
+                match_regex_tokens(&tokens, &chars, 0, false)
+            } else {
+                (0..=chars.len())
+                    .any(|start| match_regex_tokens(&tokens, &chars, start, anchored_end))
+            }
+        }
+    }
+}
+
+fn is_lower_hex(b: u8) -> bool {
+    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+}
+
+#[derive(Clone)]
+enum RegexAtom {
+    Literal(char),
+    AnyChar,
+    Class(Vec<(char, char)>),
+}
+
+impl RegexAtom {
+    fn matches(&self, ch: char) -> bool {
+        match self {
+            Self::Literal(c) => *c == ch,
+            Self::AnyChar => true,
+            Self::Class(ranges) => ranges.iter().any(|(lo, hi)| ch >= *lo && ch <= *hi),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RegexToken {
+    atom: RegexAtom,
+    min: usize,
+    max: Option<usize>,
+}
+
+fn parse_simple_regex(pattern: &str) -> Option<Vec<RegexToken>> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < chars.len() {
+        let atom = match chars[i] {
+            '\\' => {
+                i += 1;
+                let escaped = *chars.get(i)?;
+                i += 1;
+                match escaped {
+                    'd' => RegexAtom::Class(vec![('0', '9')]),
+                    other => RegexAtom::Literal(other),
+                }
+            }
+            '.' => {
+                i += 1;
+                RegexAtom::AnyChar
+            }
+            '[' => {
+                i += 1;
+                let mut ranges = Vec::new();
+                while i < chars.len() && chars[i] != ']' {
+                    let start = chars[i];
+                    if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
+                        ranges.push((start, chars[i + 2]));
+                        i += 3;
+                    } else {
+                        ranges.push((start, start));
+                        i += 1;
+                    }
+                }
+                if i >= chars.len() || chars[i] != ']' {
+                    return None;
+                }
+                i += 1;
+                RegexAtom::Class(ranges)
+            }
+            '(' | ')' | '|' => return None,
+            ch => {
+                i += 1;
+                RegexAtom::Literal(ch)
+            }
+        };
+        let (min, max) = if i < chars.len() {
+            match chars[i] {
+                '?' => {
+                    i += 1;
+                    (0, Some(1))
+                }
+                '*' => {
+                    i += 1;
+                    (0, None)
+                }
+                '+' => {
+                    i += 1;
+                    (1, None)
+                }
+                '{' => {
+                    i += 1;
+                    let start = i;
+                    while i < chars.len() && chars[i] != '}' {
+                        i += 1;
+                    }
+                    if i >= chars.len() {
+                        return None;
+                    }
+                    let spec: String = chars[start..i].iter().collect();
+                    i += 1;
+                    if let Some((a, b)) = spec.split_once(',') {
+                        let lo = a.parse::<usize>().ok()?;
+                        let hi = if b.is_empty() {
+                            None
+                        } else {
+                            Some(b.parse::<usize>().ok()?)
+                        };
+                        (lo, hi)
+                    } else {
+                        let exact = spec.parse::<usize>().ok()?;
+                        (exact, Some(exact))
+                    }
+                }
+                _ => (1, Some(1)),
+            }
+        } else {
+            (1, Some(1))
+        };
+        out.push(RegexToken { atom, min, max });
+    }
+    Some(out)
+}
+
+fn match_regex_tokens(
+    tokens: &[RegexToken],
+    chars: &[char],
+    pos: usize,
+    must_reach_end: bool,
+) -> bool {
+    let Some((first, rest)) = tokens.split_first() else {
+        return !must_reach_end || pos == chars.len();
+    };
+    let max_possible = first
+        .max
+        .map_or(chars.len() - pos, |m| m.min(chars.len() - pos));
+    let mut matched = 0usize;
+    while matched < max_possible && first.atom.matches(chars[pos + matched]) {
+        matched += 1;
+    }
+    if matched < first.min {
+        return false;
+    }
+    for take in (first.min..=matched).rev() {
+        if match_regex_tokens(rest, chars, pos + take, must_reach_end) {
+            return true;
+        }
+    }
+    false
 }
 
 fn matches_schema_type(expected: &Value, value: &Value) -> bool {
@@ -3336,5 +3601,100 @@ mod tests {
         assert!(cat_err
             .message
             .contains("category, cursor, execution_mode, group, limit, pack_id, query"));
+    }
+
+    #[test]
+    fn schema_validation_enforces_combinators_and_patterns_as_recoverable() {
+        let pattern_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "date": { "type": "string", "pattern": "^[0-9]{8}$" },
+                "job_id": { "type": "string", "pattern": "^job_[a-f0-9]{32}$" },
+                "result_id": { "type": "string", "pattern": "^res_[a-f0-9]{32}$" }
+            }
+        });
+        assert!(validate_params_against_schema(
+            &pattern_schema,
+            &json!({
+                "date": "20260115",
+                "job_id": "job_0123456789abcdef0123456789abcdef",
+                "result_id": "res_abcdef0123456789abcdef0123456789"
+            })
+        )
+        .is_ok());
+        for bad in [
+            json!({ "date": "2026-01-15" }),
+            json!({ "job_id": "job_SHORT" }),
+            json!({ "result_id": "res_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" }),
+        ] {
+            let err = validate_params_against_schema(&pattern_schema, &bad)
+                .expect_err("pattern mismatch must fail");
+            assert_eq!(err.code, McpErrorCode::InvalidParamRange);
+            assert!(err.recoverable);
+            assert_eq!(err.suggested_tool.as_deref(), Some("schema"));
+        }
+
+        // oneOf: exactly one coordinate pair must be provided
+        let one_of_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "lat": { "type": "number" },
+                "lon": { "type": "number" },
+                "row": { "type": "integer" },
+                "col": { "type": "integer" }
+            },
+            "oneOf": [
+                { "required": ["lat", "lon"] },
+                { "required": ["row", "col"] }
+            ]
+        });
+        assert!(
+            validate_params_against_schema(&one_of_schema, &json!({"lat": 1.0, "lon": 2.0}))
+                .is_ok()
+        );
+        let neither = validate_params_against_schema(&one_of_schema, &json!({}))
+            .expect_err("oneOf neither must fail");
+        assert!(neither.recoverable);
+        assert_eq!(neither.suggested_tool.as_deref(), Some("schema"));
+        let both = validate_params_against_schema(
+            &one_of_schema,
+            &json!({"lat": 1.0, "lon": 2.0, "row": 3, "col": 4}),
+        )
+        .expect_err("oneOf both must fail");
+        assert!(both.recoverable);
+
+        // anyOf required-only branches -> MissingRequiredParam (recoverable)
+        let any_of_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "metrics": { "type": "object" },
+                "qc_file_rel_path": { "type": "string", "minLength": 1 }
+            },
+            "anyOf": [
+                { "required": ["metrics"] },
+                { "required": ["qc_file_rel_path"] }
+            ]
+        });
+        let any_err = validate_params_against_schema(&any_of_schema, &json!({}))
+            .expect_err("anyOf empty must fail");
+        assert_eq!(any_err.code, McpErrorCode::MissingRequiredParam);
+        assert!(any_err.recoverable);
+        assert!(validate_params_against_schema(&any_of_schema, &json!({"metrics": {}})).is_ok());
+
+        // allOf & not
+        let combo_schema = json!({
+            "type": "object",
+            "properties": { "mode": { "type": "string" } },
+            "allOf": [{ "required": ["mode"] }],
+            "not": { "properties": { "mode": { "enum": ["forbidden"] } }, "required": ["mode"] }
+        });
+        assert!(validate_params_against_schema(&combo_schema, &json!({"mode": "safe"})).is_ok());
+        assert!(validate_params_against_schema(&combo_schema, &json!({})).is_err());
+        let not_err = validate_params_against_schema(&combo_schema, &json!({"mode": "forbidden"}))
+            .expect_err("not schema must fail");
+        assert!(not_err.recoverable);
     }
 }
