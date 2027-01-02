@@ -153,6 +153,10 @@ jobs:
         run: |
           python3 scripts/check_geodata_tools_freeze.py
           python3 -m unittest scripts/tests/test_check_geodata_tools_freeze.py
+      - name: Check MCP schema budgets and strict parameter contracts
+        run: |
+          python3 scripts/check_mcp_budgets.py --self-test
+          python3 scripts/check_mcp_budgets.py
 
       - name: Set up Node
         if: needs.changes.outputs.docs_only != 'true'
@@ -285,6 +289,12 @@ jobs:
         run: |
           . scripts/initialize_linux_native_build.sh
           cargo build --locked -p insar-agent --bin eval_replay
+
+      - name: Build eostage-cli and run live MCP schema budget parity gate
+        run: |
+          . scripts/initialize_linux_native_build.sh
+          cargo build --locked -p insar-agent --bin eostage-cli
+          python3 scripts/check_mcp_budgets.py --headless-bin "${CARGO_TARGET_DIR:-target}/debug/eostage-cli"
 
       - name: Run GeoAgent replay evaluation suite
         run: |

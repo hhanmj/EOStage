@@ -1446,6 +1446,7 @@ fn validate_common_job_spec(spec: &ComputeJobSpec) -> Result<(), ComputeTargetEr
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LocalHostTarget {
     pub target_id: String,
     pub workspace_root: String,
@@ -1951,6 +1952,7 @@ impl LocalWsl2Target {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoteSshTarget {
     pub target_id: String,
     pub host: String,
@@ -2299,6 +2301,7 @@ pub struct SlurmJobOverrides {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SlurmTarget {
     pub target_id: String,
     pub cluster_name: String,
@@ -2866,6 +2869,7 @@ pub fn parse_sacct_output(stdout: &str) -> Vec<SlurmJobStatusRecord> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CloudGeeTarget {
     pub target_id: String,
     pub project_id: String,

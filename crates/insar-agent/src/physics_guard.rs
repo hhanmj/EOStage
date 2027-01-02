@@ -460,6 +460,7 @@ pub enum PassDirection {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SarSceneMeta {
     pub scene_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -481,6 +482,7 @@ pub struct SarSceneMeta {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpticalInputMeta {
     pub sensor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -498,6 +500,7 @@ pub struct OpticalInputMeta {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PhysicsPreflightContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_rel_path: Option<String>,
@@ -532,6 +535,7 @@ pub struct PhysicsPreflightContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PostflightArtifactContext {
     pub rel_path: String,
     pub health_check: GeoComputeHealthCheck,

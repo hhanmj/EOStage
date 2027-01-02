@@ -12,6 +12,7 @@ path = "src/bin/eostage_cli.rs"
 
 [dependencies]
 insar-store = { path = "../insar-store" }
+insar-agent-mcp = { path = "../insar-agent-mcp" }
 insar-agent-model = { path = "../insar-agent-model" }
 insar-core = { path = "../insar-core" }
 base64 = "0.22"

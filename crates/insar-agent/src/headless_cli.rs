@@ -2333,13 +2333,111 @@ struct McpToolCallParams {
     arguments: Value,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpGeoComputeStatsDto {
+    #[serde(default)]
+    min: Option<f64>,
+    #[serde(default)]
+    p2: Option<f64>,
+    #[serde(default)]
+    p50: Option<f64>,
+    #[serde(default)]
+    p98: Option<f64>,
+    #[serde(default)]
+    max: Option<f64>,
+}
+
+impl From<McpGeoComputeStatsDto> for crate::geo_compute::GeoComputeStats {
+    fn from(dto: McpGeoComputeStatsDto) -> Self {
+        Self {
+            min: dto.min,
+            p2: dto.p2,
+            p50: dto.p50,
+            p98: dto.p98,
+            max: dto.max,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpGeoComputeHealthCheckDto {
+    #[serde(default)]
+    crs: Option<String>,
+    #[serde(default)]
+    shape: Vec<usize>,
+    #[serde(default)]
+    dtype: Option<String>,
+    #[serde(default)]
+    nodata: Option<f64>,
+    valid_fraction: f64,
+    nan_fraction: f64,
+    #[serde(default)]
+    stats: Option<McpGeoComputeStatsDto>,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+impl From<McpGeoComputeHealthCheckDto> for crate::geo_compute::GeoComputeHealthCheck {
+    fn from(dto: McpGeoComputeHealthCheckDto) -> Self {
+        Self {
+            crs: dto.crs,
+            shape: dto.shape,
+            dtype: dto.dtype,
+            nodata: dto.nodata,
+            valid_fraction: dto.valid_fraction,
+            nan_fraction: dto.nan_fraction,
+            stats: dto.stats.map(Into::into),
+            warnings: dto.warnings,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPostflightArtifactDto {
+    rel_path: String,
+    health_check: McpGeoComputeHealthCheckDto,
+    #[serde(default)]
+    vertical_datum: Option<crate::physics_guard::VerticalDatumKind>,
+    #[serde(default)]
+    is_cross_source_dem_diff: bool,
+    #[serde(default)]
+    is_constant_mask_expected: bool,
+    #[serde(default)]
+    physical_quantity: Option<String>,
+    #[serde(default)]
+    sar_mean_coherence: Option<f64>,
+    #[serde(default)]
+    sar_phase_closure_median_rad: Option<f64>,
+    #[serde(default)]
+    sar_phase_closure_valid_pixels: Option<usize>,
+}
+
+impl From<McpPostflightArtifactDto> for PostflightArtifactContext {
+    fn from(dto: McpPostflightArtifactDto) -> Self {
+        Self {
+            rel_path: dto.rel_path,
+            health_check: dto.health_check.into(),
+            vertical_datum: dto.vertical_datum,
+            is_cross_source_dem_diff: dto.is_cross_source_dem_diff,
+            is_constant_mask_expected: dto.is_constant_mask_expected,
+            physical_quantity: dto.physical_quantity,
+            sar_mean_coherence: dto.sar_mean_coherence,
+            sar_phase_closure_median_rad: dto.sar_phase_closure_median_rad,
+            sar_phase_closure_valid_pixels: dto.sar_phase_closure_valid_pixels,
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct McpPhysicsGuardArgs {
     #[serde(default)]
     preflight: Option<PhysicsPreflightContext>,
     #[serde(default)]
-    postflight: Vec<PostflightArtifactContext>,
+    postflight: Vec<McpPostflightArtifactDto>,
     #[serde(default)]
     script_rel_path: Option<String>,
     #[serde(default)]
@@ -2358,8 +2456,15 @@ fn mcp_tool_definitions() -> Value {
             {
                 "name": "eo_physics_guard_check",
                 "description": "Evaluates EOStage deterministic 4-domain scientific physics guardrails (vertical datum, CRS, SAR/InSAR coherence/orbit/dB, optical radiometry and unsafe serialization).",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": false,
                     "properties": {
                         "preflight": { "type": "object" },
                         "postflight": { "type": "array", "items": { "type": "object" } },
@@ -2374,8 +2479,15 @@ fn mcp_tool_definitions() -> Value {
             {
                 "name": "eo_compute_plan",
                 "description": "Validates ComputeJobSpec and targets, runs TB-scale data-gravity routing, and emits a dry-run ComputeExecutionPlan without side effects.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["targets", "spec"],
                     "properties": {
                         "targets": { "type": "array", "items": { "type": "object" } },
@@ -2388,19 +2500,33 @@ fn mcp_tool_definitions() -> Value {
             {
                 "name": "eo_lineage_verify",
                 "description": "Verifies a workspace's .eostage/lineage.jsonl SHA-256 hash chain offline, failing closed on tampering or symlinks.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["workspace"],
                     "properties": {
-                        "workspace": { "type": "string" }
+                        "workspace": { "type": "string", "minLength": 1 }
                     }
                 }
             },
             {
                 "name": "eo_bench_pilot20",
                 "description": "Runs the deterministic offline EOStage-Bench Pilot 20 scientific guardrail benchmark suite.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
                 "inputSchema": {
                     "type": "object",
+                    "additionalProperties": false,
                     "properties": {}
                 }
             }
@@ -2460,6 +2586,23 @@ fn execute_mcp_tool(
     } else {
         arguments
     };
+
+    let tool_defs = mcp_tool_definitions();
+    let Some(tool_def) = tool_defs["tools"].as_array().and_then(|tools| {
+        tools
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+    }) else {
+        return Err(JsonRpcError::new(
+            JSON_RPC_INVALID_PARAMS,
+            format!("unknown tool: {name}"),
+        ));
+    };
+    if let Err(err) =
+        insar_agent_mcp::validate_params_against_schema(&tool_def["inputSchema"], &args_obj)
+    {
+        return Err(JsonRpcError::new(JSON_RPC_INVALID_PARAMS, err.message));
+    }
 
     match name {
         "eo_physics_guard_check" => {
@@ -2531,7 +2674,9 @@ fn execute_mcp_tool(
             }
 
             if !parsed.postflight.is_empty() {
-                combined.merge(physics_guard::evaluate_postflight(&parsed.postflight));
+                let postflight: Vec<PostflightArtifactContext> =
+                    parsed.postflight.into_iter().map(Into::into).collect();
+                combined.merge(physics_guard::evaluate_postflight(&postflight));
             }
 
             mcp_tool_result_with_error(&combined, false)
@@ -4541,6 +4686,173 @@ mod tests {
         assert_eq!(
             unknown.error.as_ref().unwrap().code,
             JSON_RPC_INVALID_PARAMS
+        );
+    }
+
+    #[test]
+    fn mcp_stdio_enforces_strict_schema_validation_and_byte_budget() {
+        let defs = mcp_tool_definitions();
+        let tools = defs["tools"].as_array().expect("tools array");
+        assert!(
+            tools.len() <= 5,
+            "headless mcp-stdio tool count {} exceeds ceiling 5",
+            tools.len()
+        );
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap_or("<unnamed>");
+            assert_eq!(
+                tool["inputSchema"]["additionalProperties"],
+                json!(false),
+                "headless MCP tool '{name}' must set additionalProperties: false"
+            );
+            assert_eq!(tool["annotations"]["readOnlyHint"], json!(true), "{name}");
+            assert_eq!(
+                tool["annotations"]["destructiveHint"],
+                json!(false),
+                "{name}"
+            );
+            assert_eq!(tool["annotations"]["idempotentHint"], json!(true), "{name}");
+            assert_eq!(tool["annotations"]["openWorldHint"], json!(false), "{name}");
+        }
+        let compact_bytes = serde_json::to_vec(&defs["tools"]).unwrap().len();
+        assert!(
+            compact_bytes <= 2200,
+            "headless mcp-stdio compact tools schema {compact_bytes} B exceeds 2200 B ceiling"
+        );
+
+        // Unknown field on eo_physics_guard_check -> -32602 naming unknown & sorted allowed fields.
+        let unknown_field = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"bogus_flag":true}}}"#,
+        )
+        .unwrap();
+        let err = unknown_field
+            .error
+            .as_ref()
+            .expect("must reject unknown field");
+        assert_eq!(err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(err.message.contains("bogus_flag"), "{}", err.message);
+        assert!(
+            err.message.contains("input_crs, postflight, preflight, sar_mean_coherence, sar_scenes, script_content, script_rel_path"),
+            "{}",
+            err.message
+        );
+
+        // Type mismatch (string instead of number) -> -32602.
+        let bad_type = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"sar_mean_coherence":"0.5"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bad_type.error.as_ref().expect("must reject bad type").code,
+            JSON_RPC_INVALID_PARAMS
+        );
+
+        // Unknown field on zero-arg tool eo_bench_pilot20 -> -32602.
+        let bench_extra = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"eo_bench_pilot20","arguments":{"extra":1}}}"#,
+        )
+        .unwrap();
+        let bench_err = bench_extra.error.as_ref().expect("must reject extra arg");
+        assert_eq!(bench_err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(bench_err.message.contains("extra"), "{}", bench_err.message);
+
+        // Non-object arguments -> -32602.
+        let bad_args = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"eo_lineage_verify","arguments":"not-an-object"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bad_args
+                .error
+                .as_ref()
+                .expect("must reject non-object args")
+                .code,
+            JSON_RPC_INVALID_PARAMS
+        );
+
+        // Nested unknown fields in physics_guard preflight and sar_scenes -> -32602.
+        let bad_nested_sar = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"sar_scenes":[{"scene_id":"s1","mean_coherense":0.3}]}}}"#,
+        )
+        .unwrap();
+        let sar_err = bad_nested_sar
+            .error
+            .as_ref()
+            .expect("must reject typo in sar_scenes");
+        assert_eq!(sar_err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(
+            sar_err.message.contains("mean_coherense"),
+            "{}",
+            sar_err.message
+        );
+
+        let bad_nested_preflight = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"preflight":{"dem_vertical_datum_typo":"egm2008"}}}}"#,
+        )
+        .unwrap();
+        let pre_err = bad_nested_preflight
+            .error
+            .as_ref()
+            .expect("must reject typo in preflight");
+        assert_eq!(pre_err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(
+            pre_err.message.contains("dem_vertical_datum_typo"),
+            "{}",
+            pre_err.message
+        );
+
+        // Nested unknown field inside eo_compute_plan targets -> -32602.
+        let bad_target = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"eo_compute_plan","arguments":{"targets":[{"type":"local_host","target_id":"local-1","workspace_root":"/tmp","python_bin":"/usr/bin/python3","max_concurrency":1,"supports_gpu":false,"max_walltime_sec":60,"bogus_target_field":true}],"spec":{"job_id":"j1","workspace_id":"w1","job_name":"n1","script_uri":{"scheme":"local","path":"/tmp/s.py"},"working_dir_uri":{"scheme":"local","path":"/tmp"},"output_dir_uri":{"scheme":"local","path":"/tmp/out"},"walltime_sec":60}}}}"#,
+        )
+        .unwrap();
+        let tgt_err = bad_target
+            .error
+            .as_ref()
+            .expect("must reject unknown target field");
+        assert_eq!(tgt_err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(
+            tgt_err.message.contains("bogus_target_field"),
+            "{}",
+            tgt_err.message
+        );
+
+        // Postflight strict MCP boundary DTO: valid full health_check + stats succeeds.
+        let valid_postflight_full = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"postflight":[{"rel_path":"out/vel.tif","health_check":{"crs":"EPSG:4326","shape":[128,128],"dtype":"float32","nodata":-9999.0,"valid_fraction":0.95,"nan_fraction":0.05,"stats":{"min":-10.0,"p2":-5.0,"p50":0.1,"p98":5.0,"max":10.0},"warnings":[]}}]}}}"#,
+        )
+        .unwrap();
+        assert!(
+            valid_postflight_full.error.is_none(),
+            "valid postflight full failed: {:?}",
+            valid_postflight_full.error
+        );
+
+        // Postflight strict MCP boundary DTO: optional health_check fields omitted succeeds.
+        let valid_postflight_min = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"postflight":[{"rel_path":"out/vel.tif","health_check":{"valid_fraction":0.95,"nan_fraction":0.05}}]}}}"#,
+        )
+        .unwrap();
+        assert!(
+            valid_postflight_min.error.is_none(),
+            "valid postflight minimal failed: {:?}",
+            valid_postflight_min.error
+        );
+
+        // Postflight strict MCP boundary DTO: typo in stats must reject with -32602.
+        let bad_stats_typo = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"postflight":[{"rel_path":"out/vel.tif","health_check":{"valid_fraction":0.95,"nan_fraction":0.05,"stats":{"min_val_typo":0.0}}}]}}}"#,
+        )
+        .unwrap();
+        let stats_err = bad_stats_typo
+            .error
+            .as_ref()
+            .expect("must reject min_val_typo in postflight health_check.stats");
+        assert_eq!(stats_err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(
+            stats_err.message.contains("min_val_typo"),
+            "{}",
+            stats_err.message
         );
     }
 

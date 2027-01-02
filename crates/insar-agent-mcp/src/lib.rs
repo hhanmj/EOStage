@@ -8,7 +8,9 @@ pub mod replay;
 pub mod rmcp_client;
 pub mod session_jobs;
 
-pub use catalog_protocol::{CatalogMcpClient, LegacyMcpCatalogAdapter};
+pub use catalog_protocol::{
+    validate_params_against_schema, CatalogMcpClient, LegacyMcpCatalogAdapter,
+};
 
 use insar_agent_model::{privacy, ErrorKind, ModelError};
 use serde_json::Value;

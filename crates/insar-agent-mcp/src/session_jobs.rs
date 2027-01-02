@@ -1160,9 +1160,16 @@ pub fn parse_read_result_request(raw: &Value) -> Result<ReadResultRequest, Struc
         ));
     };
 
+    const ALLOWED_READ_RESULT_FIELDS: &[&str] = &["max_bytes", "offset_bytes", "result_id"];
     for key in obj.keys() {
-        if !matches!(key.as_str(), "result_id" | "offset_bytes" | "max_bytes") {
-            return Err(StructuredMcpError::unknown_param(key));
+        if !ALLOWED_READ_RESULT_FIELDS.contains(&key.as_str()) {
+            let allowed: Vec<String> = ALLOWED_READ_RESULT_FIELDS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            return Err(StructuredMcpError::unknown_param_with_allowed(
+                key, &allowed,
+            ));
         }
     }
 
