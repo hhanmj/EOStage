@@ -125,9 +125,36 @@ def check_strict_object_schema(
     failures: list[CheckFailure],
     *,
     allowed_open_paths: frozenset[str] = ALLOWED_OPEN_OBJECT_PATHS,
+    defs: dict[str, dict[str, Any]] | None = None,
+    visited_refs: set[str] | None = None,
 ) -> None:
     if not isinstance(schema, dict):
         return
+
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.strip() and defs is not None:
+        target = ref.split("#/$defs/", 1)[1] if "#/$defs/" in ref else ref.strip()
+        if visited_refs is None:
+            visited_refs = set()
+        if target not in defs:
+            failures.append(
+                CheckFailure(
+                    surface,
+                    f"{path}: unresolved transitive $ref '{ref}' (target '{target}' not found in $defs)",
+                )
+            )
+        elif target not in visited_refs:
+            visited_refs.add(target)
+            check_strict_object_schema(
+                defs[target],
+                f"$defs.{target}",
+                surface,
+                failures,
+                allowed_open_paths=allowed_open_paths,
+                defs=defs,
+                visited_refs=visited_refs,
+            )
+
     if _schema_includes_object_type(schema):
         if "properties" in schema:
             if schema.get("additionalProperties") is not False:
@@ -155,6 +182,8 @@ def check_strict_object_schema(
                 surface,
                 failures,
                 allowed_open_paths=allowed_open_paths,
+                defs=defs,
+                visited_refs=visited_refs,
             )
 
     items = schema.get("items")
@@ -165,6 +194,8 @@ def check_strict_object_schema(
             surface,
             failures,
             allowed_open_paths=allowed_open_paths,
+            defs=defs,
+            visited_refs=visited_refs,
         )
     elif isinstance(items, list):
         for idx, sub in enumerate(items):
@@ -174,6 +205,8 @@ def check_strict_object_schema(
                 surface,
                 failures,
                 allowed_open_paths=allowed_open_paths,
+                defs=defs,
+                visited_refs=visited_refs,
             )
 
     for comb in ("oneOf", "anyOf", "allOf"):
@@ -186,6 +219,8 @@ def check_strict_object_schema(
                     surface,
                     failures,
                     allowed_open_paths=allowed_open_paths,
+                    defs=defs,
+                    visited_refs=visited_refs,
                 )
 
 
@@ -363,6 +398,7 @@ def check_catalog_surface(
     max_observed_name = ""
     checked_catalog_schemas = 0
     rust_only_ref_count = 0
+    visited_refs: set[str] = set()
 
     for entry in tools + runtime_tools:
         name = entry.get("tool_id") or entry.get("name") or entry.get("id") or "<unnamed>"
@@ -386,18 +422,23 @@ def check_catalog_surface(
                 surface,
                 failures,
                 allowed_open_paths=allowed_open_paths,
+                defs=defs,
+                visited_refs=visited_refs,
             )
         input_ref = entry.get("input_ref")
         if isinstance(input_ref, str) and input_ref.strip():
             def_name = input_ref.split("#/$defs/", 1)[1] if "#/$defs/" in input_ref else input_ref.strip()
             if def_name in defs:
                 checked_catalog_schemas += 1
+                visited_refs.add(def_name)
                 check_strict_object_schema(
                     defs[def_name],
                     f"$defs.{def_name}",
                     surface,
                     failures,
                     allowed_open_paths=allowed_open_paths,
+                    defs=defs,
+                    visited_refs=visited_refs,
                 )
             elif def_name in known_rust_only_refs:
                 rust_only_ref_count += 1
@@ -493,6 +534,58 @@ def check_tool_list_budget(
     return report, failures
 
 
+def find_first_json_diff(left: Any, right: Any, path: str = "$") -> str | None:
+    if type(left) is not type(right):
+        return f"{path}: type mismatch ({type(left).__name__} vs {type(right).__name__})"
+    if isinstance(left, dict):
+        left_keys = set(left.keys())
+        right_keys = set(right.keys())
+        if left_keys != right_keys:
+            only_left = sorted(left_keys - right_keys)
+            only_right = sorted(right_keys - left_keys)
+            return f"{path}: key mismatch (only_static={only_left}, only_live={only_right})"
+        for k in sorted(left_keys):
+            diff = find_first_json_diff(left[k], right[k], f"{path}.{k}")
+            if diff is not None:
+                return diff
+        return None
+    if isinstance(left, list):
+        if len(left) != len(right):
+            return f"{path}: list length mismatch ({len(left)} vs {len(right)})"
+        for idx, (a, b) in enumerate(zip(left, right)):
+            diff = find_first_json_diff(a, b, f"{path}[{idx}]")
+            if diff is not None:
+                return diff
+        return None
+    if left != right:
+        return f"{path}: value mismatch ({left!r} vs {right!r})"
+    return None
+
+
+def check_tool_list_parity(
+    static_tools: list[dict[str, Any]],
+    live_tools: list[dict[str, Any]],
+    surface: str = "headless_cli (drift)",
+) -> tuple[list[str], list[CheckFailure]]:
+    report: list[str] = []
+    failures: list[CheckFailure] = []
+    live_bytes = compact_json_bytes(live_tools)
+    if static_tools != live_tools:
+        first_diff = find_first_json_diff(static_tools, live_tools) or "structural mismatch"
+        failures.append(
+            CheckFailure(
+                surface,
+                f"static vs live mcp-stdio structural mismatch: {first_diff}",
+            )
+        )
+    else:
+        report.append(
+            f"  [parity] headless_cli static == live mcp-stdio "
+            f"({len(live_tools)} tools, {live_bytes} B exact JSON structural match)"
+        )
+    return report, failures
+
+
 def probe_headless_binary(headless_bin: Path) -> list[dict[str, Any]]:
     payload = (
         json.dumps(
@@ -502,6 +595,11 @@ def probe_headless_binary(headless_bin: Path) -> list[dict[str, Any]]:
                 "method": "initialize",
                 "params": {"protocolVersion": "2024-11-05", "capabilities": {}},
             },
+            separators=(",", ":"),
+        )
+        + "\n"
+        + json.dumps(
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
             separators=(",", ":"),
         )
         + "\n"
@@ -852,7 +950,71 @@ def run_self_test() -> int:
         assert parsed["pattern"] == "a, } b, ] /* not a comment */ // still string"
         assert parsed["arr"] == [1, 2]
 
-    print("check_mcp_budgets.py --self-test: PASS (positive + 6 negative/parser cases verified)")
+        # 8. Negative: transitive $ref pointing to a leaky $def (and missing $ref) must be caught
+        ref_schema = tmp_dir / "transitive.schema.json"
+        ref_schema.write_text(
+            json.dumps(
+                {
+                    "$defs": {
+                        "OuterWithLeakyRef": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "range": {"$ref": "#/$defs/LeakyNestedTarget"},
+                            },
+                        },
+                        "LeakyNestedTarget": {
+                            "type": "object",
+                            "properties": {"start": {"type": "string"}},
+                        },
+                        "OuterWithMissingRef": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "ghost": {"$ref": "#/$defs/NoSuchTarget"},
+                            },
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        for def_name, expected_substr in [
+            ("OuterWithLeakyRef", "additionalProperties=false"),
+            ("OuterWithMissingRef", "unresolved transitive $ref"),
+        ]:
+            ref_cat = tmp_dir / f"{def_name}.json"
+            ref_cat.write_text(
+                json.dumps(
+                    {
+                        "tools": [{"name": "t", "description": "d", "input_ref": def_name}],
+                        "runtime_tools": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _, failures = check_catalog_surface(
+                ref_cat,
+                tmp_dir,
+                max_total_tools=5,
+                max_desc_bytes=120,
+                max_compact_bytes=2000,
+                known_rust_only_refs=frozenset(),
+            )
+            assert any(expected_substr in f.message for f in failures), (
+                f"expected '{expected_substr}' for {def_name}: {failures}"
+            )
+
+        # 9. Negative: equal-byte but different-content structural drift must be caught
+        static_sample = [{"name": "t", "description": "aaa", "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}}}]
+        live_sample = [{"name": "t", "description": "bbb", "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}}}]
+        assert compact_json_bytes(static_sample) == compact_json_bytes(live_sample)
+        _, drift_failures = check_tool_list_parity(static_sample, live_sample)
+        assert any("value mismatch" in f.message for f in drift_failures), (
+            f"expected equal-byte structural drift failure: {drift_failures}"
+        )
+
+    print("check_mcp_budgets.py --self-test: PASS (positive + 8 negative/parser/parity cases verified)")
     return 0
 
 
@@ -908,22 +1070,9 @@ def main() -> int:
         all_reports.extend(rep)
         all_failures.extend(fails)
 
-        static_names = [t.get("name") for t in headless_tools]
-        live_names = [t.get("name") for t in live_tools]
-        static_bytes = compact_json_bytes(headless_tools)
-        live_bytes = compact_json_bytes(live_tools)
-        if static_names != live_names or static_bytes != live_bytes:
-            all_failures.append(
-                CheckFailure(
-                    "headless_cli (drift)",
-                    f"static vs live mcp-stdio mismatch: names {static_names} vs {live_names}, "
-                    f"bytes {static_bytes} B vs {live_bytes} B",
-                )
-            )
-        else:
-            all_reports.append(
-                f"  [parity] headless_cli static == live mcp-stdio ({len(live_names)} tools, {live_bytes} B exact match)"
-            )
+        rep, fails = check_tool_list_parity(headless_tools, live_tools)
+        all_reports.extend(rep)
+        all_failures.extend(fails)
 
     rep, fails = check_bridge_surface(bridge_rs)
     all_reports.extend(rep)

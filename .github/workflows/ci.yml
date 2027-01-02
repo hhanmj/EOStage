@@ -290,6 +290,12 @@ jobs:
           . scripts/initialize_linux_native_build.sh
           cargo build --locked -p insar-agent --bin eval_replay
 
+      - name: Build eostage-cli and run live MCP schema budget parity gate
+        run: |
+          . scripts/initialize_linux_native_build.sh
+          cargo build --locked -p insar-agent --bin eostage-cli
+          python3 scripts/check_mcp_budgets.py --headless-bin "${CARGO_TARGET_DIR:-target}/debug/eostage-cli"
+
       - name: Run GeoAgent replay evaluation suite
         run: |
           . scripts/initialize_linux_native_build.sh

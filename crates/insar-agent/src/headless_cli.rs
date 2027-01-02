@@ -2333,13 +2333,111 @@ struct McpToolCallParams {
     arguments: Value,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpGeoComputeStatsDto {
+    #[serde(default)]
+    min: Option<f64>,
+    #[serde(default)]
+    p2: Option<f64>,
+    #[serde(default)]
+    p50: Option<f64>,
+    #[serde(default)]
+    p98: Option<f64>,
+    #[serde(default)]
+    max: Option<f64>,
+}
+
+impl From<McpGeoComputeStatsDto> for crate::geo_compute::GeoComputeStats {
+    fn from(dto: McpGeoComputeStatsDto) -> Self {
+        Self {
+            min: dto.min,
+            p2: dto.p2,
+            p50: dto.p50,
+            p98: dto.p98,
+            max: dto.max,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpGeoComputeHealthCheckDto {
+    #[serde(default)]
+    crs: Option<String>,
+    #[serde(default)]
+    shape: Vec<usize>,
+    #[serde(default)]
+    dtype: Option<String>,
+    #[serde(default)]
+    nodata: Option<f64>,
+    valid_fraction: f64,
+    nan_fraction: f64,
+    #[serde(default)]
+    stats: Option<McpGeoComputeStatsDto>,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+impl From<McpGeoComputeHealthCheckDto> for crate::geo_compute::GeoComputeHealthCheck {
+    fn from(dto: McpGeoComputeHealthCheckDto) -> Self {
+        Self {
+            crs: dto.crs,
+            shape: dto.shape,
+            dtype: dto.dtype,
+            nodata: dto.nodata,
+            valid_fraction: dto.valid_fraction,
+            nan_fraction: dto.nan_fraction,
+            stats: dto.stats.map(Into::into),
+            warnings: dto.warnings,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpPostflightArtifactDto {
+    rel_path: String,
+    health_check: McpGeoComputeHealthCheckDto,
+    #[serde(default)]
+    vertical_datum: Option<crate::physics_guard::VerticalDatumKind>,
+    #[serde(default)]
+    is_cross_source_dem_diff: bool,
+    #[serde(default)]
+    is_constant_mask_expected: bool,
+    #[serde(default)]
+    physical_quantity: Option<String>,
+    #[serde(default)]
+    sar_mean_coherence: Option<f64>,
+    #[serde(default)]
+    sar_phase_closure_median_rad: Option<f64>,
+    #[serde(default)]
+    sar_phase_closure_valid_pixels: Option<usize>,
+}
+
+impl From<McpPostflightArtifactDto> for PostflightArtifactContext {
+    fn from(dto: McpPostflightArtifactDto) -> Self {
+        Self {
+            rel_path: dto.rel_path,
+            health_check: dto.health_check.into(),
+            vertical_datum: dto.vertical_datum,
+            is_cross_source_dem_diff: dto.is_cross_source_dem_diff,
+            is_constant_mask_expected: dto.is_constant_mask_expected,
+            physical_quantity: dto.physical_quantity,
+            sar_mean_coherence: dto.sar_mean_coherence,
+            sar_phase_closure_median_rad: dto.sar_phase_closure_median_rad,
+            sar_phase_closure_valid_pixels: dto.sar_phase_closure_valid_pixels,
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct McpPhysicsGuardArgs {
     #[serde(default)]
     preflight: Option<PhysicsPreflightContext>,
     #[serde(default)]
-    postflight: Vec<PostflightArtifactContext>,
+    postflight: Vec<McpPostflightArtifactDto>,
     #[serde(default)]
     script_rel_path: Option<String>,
     #[serde(default)]
@@ -2576,7 +2674,9 @@ fn execute_mcp_tool(
             }
 
             if !parsed.postflight.is_empty() {
-                combined.merge(physics_guard::evaluate_postflight(&parsed.postflight));
+                let postflight: Vec<PostflightArtifactContext> =
+                    parsed.postflight.into_iter().map(Into::into).collect();
+                combined.merge(physics_guard::evaluate_postflight(&postflight));
             }
 
             mcp_tool_result_with_error(&combined, false)
@@ -4715,6 +4815,44 @@ mod tests {
             tgt_err.message.contains("bogus_target_field"),
             "{}",
             tgt_err.message
+        );
+
+        // Postflight strict MCP boundary DTO: valid full health_check + stats succeeds.
+        let valid_postflight_full = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"postflight":[{"rel_path":"out/vel.tif","health_check":{"crs":"EPSG:4326","shape":[128,128],"dtype":"float32","nodata":-9999.0,"valid_fraction":0.95,"nan_fraction":0.05,"stats":{"min":-10.0,"p2":-5.0,"p50":0.1,"p98":5.0,"max":10.0},"warnings":[]}}]}}}"#,
+        )
+        .unwrap();
+        assert!(
+            valid_postflight_full.error.is_none(),
+            "valid postflight full failed: {:?}",
+            valid_postflight_full.error
+        );
+
+        // Postflight strict MCP boundary DTO: optional health_check fields omitted succeeds.
+        let valid_postflight_min = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"postflight":[{"rel_path":"out/vel.tif","health_check":{"valid_fraction":0.95,"nan_fraction":0.05}}]}}}"#,
+        )
+        .unwrap();
+        assert!(
+            valid_postflight_min.error.is_none(),
+            "valid postflight minimal failed: {:?}",
+            valid_postflight_min.error
+        );
+
+        // Postflight strict MCP boundary DTO: typo in stats must reject with -32602.
+        let bad_stats_typo = dispatch_mcp_line(
+            r#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"eo_physics_guard_check","arguments":{"postflight":[{"rel_path":"out/vel.tif","health_check":{"valid_fraction":0.95,"nan_fraction":0.05,"stats":{"min_val_typo":0.0}}}]}}}"#,
+        )
+        .unwrap();
+        let stats_err = bad_stats_typo
+            .error
+            .as_ref()
+            .expect("must reject min_val_typo in postflight health_check.stats");
+        assert_eq!(stats_err.code, JSON_RPC_INVALID_PARAMS);
+        assert!(
+            stats_err.message.contains("min_val_typo"),
+            "{}",
+            stats_err.message
         );
     }
 

@@ -1383,6 +1383,16 @@ fn validate_value_against_schema(
     Ok(())
 }
 
+const MAX_REGEX_STEPS: usize = 10_000;
+
+fn has_unescaped_trailing_dollar(pattern: &str) -> bool {
+    let Some(prefix) = pattern.strip_suffix('$') else {
+        return false;
+    };
+    let trailing_backslashes = prefix.chars().rev().take_while(|&c| c == '\\').count();
+    trailing_backslashes % 2 == 0
+}
+
 /// Pure-stdlib anchored pattern matcher covering the JSON Schema regex patterns
 /// declared across EOStage MCP tool contracts (`^[0-9]{8}$`, `^job_[a-f0-9]{32}$`,
 /// `^res_[a-f0-9]{32}$`, and general anchored literal/character-class/quantifier patterns).
@@ -1397,23 +1407,31 @@ fn matches_schema_pattern(pattern: &str, text: &str) -> bool {
             .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(is_lower_hex)),
         _ => {
             let anchored_start = pattern.starts_with('^');
-            let anchored_end = pattern.ends_with('$');
-            let inner = pattern
-                .strip_prefix('^')
-                .unwrap_or(pattern)
-                .strip_suffix('$')
-                .unwrap_or_else(|| pattern.strip_prefix('^').unwrap_or(pattern));
+            let after_start = pattern.strip_prefix('^').unwrap_or(pattern);
+            let anchored_end = has_unescaped_trailing_dollar(after_start);
+            let inner = if anchored_end {
+                after_start.strip_suffix('$').unwrap_or(after_start)
+            } else {
+                after_start
+            };
             let Some(tokens) = parse_simple_regex(inner) else {
                 return true;
             };
             let chars: Vec<char> = text.chars().collect();
+            let mut steps = 0usize;
             if anchored_start && anchored_end {
-                match_regex_tokens(&tokens, &chars, 0, true)
+                match_regex_tokens(&tokens, &chars, 0, true, &mut steps).unwrap_or(false)
             } else if anchored_start {
-                match_regex_tokens(&tokens, &chars, 0, false)
+                match_regex_tokens(&tokens, &chars, 0, false, &mut steps).unwrap_or(false)
             } else {
-                (0..=chars.len())
-                    .any(|start| match_regex_tokens(&tokens, &chars, start, anchored_end))
+                for start in 0..=chars.len() {
+                    match match_regex_tokens(&tokens, &chars, start, anchored_end, &mut steps) {
+                        Some(true) => return true,
+                        Some(false) => continue,
+                        None => return false,
+                    }
+                }
+                false
             }
         }
     }
@@ -1424,10 +1442,38 @@ fn is_lower_hex(b: u8) -> bool {
 }
 
 #[derive(Clone)]
+enum ClassItem {
+    Range(char, char),
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+}
+
+impl ClassItem {
+    fn matches(&self, ch: char) -> bool {
+        match self {
+            Self::Range(lo, hi) => ch >= *lo && ch <= *hi,
+            Self::Digit => ch.is_ascii_digit(),
+            Self::NonDigit => !ch.is_ascii_digit(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::NonWord => !(ch.is_ascii_alphanumeric() || ch == '_'),
+            Self::Space => ch.is_whitespace(),
+            Self::NonSpace => !ch.is_whitespace(),
+        }
+    }
+}
+
+#[derive(Clone)]
 enum RegexAtom {
     Literal(char),
     AnyChar,
-    Class(Vec<(char, char)>),
+    Class {
+        items: Vec<ClassItem>,
+        negated: bool,
+    },
 }
 
 impl RegexAtom {
@@ -1435,7 +1481,14 @@ impl RegexAtom {
         match self {
             Self::Literal(c) => *c == ch,
             Self::AnyChar => true,
-            Self::Class(ranges) => ranges.iter().any(|(lo, hi)| ch >= *lo && ch <= *hi),
+            Self::Class { items, negated } => {
+                let matched = items.iter().any(|item| item.matches(ch));
+                if *negated {
+                    !matched
+                } else {
+                    matched
+                }
+            }
         }
     }
 }
@@ -1445,6 +1498,22 @@ struct RegexToken {
     atom: RegexAtom,
     min: usize,
     max: Option<usize>,
+}
+
+fn parse_class_escape(escaped: char) -> Option<ClassItem> {
+    match escaped {
+        'd' => Some(ClassItem::Digit),
+        'D' => Some(ClassItem::NonDigit),
+        'w' => Some(ClassItem::Word),
+        'W' => Some(ClassItem::NonWord),
+        's' => Some(ClassItem::Space),
+        'S' => Some(ClassItem::NonSpace),
+        't' => Some(ClassItem::Range('\t', '\t')),
+        'n' => Some(ClassItem::Range('\n', '\n')),
+        'r' => Some(ClassItem::Range('\r', '\r')),
+        other if other.is_ascii_alphanumeric() => None,
+        other => Some(ClassItem::Range(other, other)),
+    }
 }
 
 fn parse_simple_regex(pattern: &str) -> Option<Vec<RegexToken>> {
@@ -1458,7 +1527,34 @@ fn parse_simple_regex(pattern: &str) -> Option<Vec<RegexToken>> {
                 let escaped = *chars.get(i)?;
                 i += 1;
                 match escaped {
-                    'd' => RegexAtom::Class(vec![('0', '9')]),
+                    'd' => RegexAtom::Class {
+                        items: vec![ClassItem::Digit],
+                        negated: false,
+                    },
+                    'D' => RegexAtom::Class {
+                        items: vec![ClassItem::NonDigit],
+                        negated: false,
+                    },
+                    'w' => RegexAtom::Class {
+                        items: vec![ClassItem::Word],
+                        negated: false,
+                    },
+                    'W' => RegexAtom::Class {
+                        items: vec![ClassItem::NonWord],
+                        negated: false,
+                    },
+                    's' => RegexAtom::Class {
+                        items: vec![ClassItem::Space],
+                        negated: false,
+                    },
+                    'S' => RegexAtom::Class {
+                        items: vec![ClassItem::NonSpace],
+                        negated: false,
+                    },
+                    't' => RegexAtom::Literal('\t'),
+                    'n' => RegexAtom::Literal('\n'),
+                    'r' => RegexAtom::Literal('\r'),
+                    other if other.is_ascii_alphanumeric() => return None,
                     other => RegexAtom::Literal(other),
                 }
             }
@@ -1468,22 +1564,55 @@ fn parse_simple_regex(pattern: &str) -> Option<Vec<RegexToken>> {
             }
             '[' => {
                 i += 1;
-                let mut ranges = Vec::new();
+                let negated = if i < chars.len() && chars[i] == '^' {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                let mut items = Vec::new();
                 while i < chars.len() && chars[i] != ']' {
-                    let start = chars[i];
-                    if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
-                        ranges.push((start, chars[i + 2]));
-                        i += 3;
-                    } else {
-                        ranges.push((start, start));
+                    let first_item = if chars[i] == '\\' {
                         i += 1;
+                        let escaped = *chars.get(i)?;
+                        i += 1;
+                        parse_class_escape(escaped)?
+                    } else {
+                        let ch = chars[i];
+                        i += 1;
+                        ClassItem::Range(ch, ch)
+                    };
+                    if let ClassItem::Range(start, end_eq) = first_item {
+                        if start == end_eq
+                            && i + 1 < chars.len()
+                            && chars[i] == '-'
+                            && chars[i + 1] != ']'
+                        {
+                            i += 1; // skip '-'
+                            let end_char = if chars[i] == '\\' {
+                                i += 1;
+                                let escaped = *chars.get(i)?;
+                                i += 1;
+                                match parse_class_escape(escaped)? {
+                                    ClassItem::Range(c, c2) if c == c2 => c,
+                                    _ => return None,
+                                }
+                            } else {
+                                let c = chars[i];
+                                i += 1;
+                                c
+                            };
+                            items.push(ClassItem::Range(start, end_char));
+                            continue;
+                        }
                     }
+                    items.push(first_item);
                 }
-                if i >= chars.len() || chars[i] != ']' {
+                if items.is_empty() || i >= chars.len() || chars[i] != ']' {
                     return None;
                 }
                 i += 1;
-                RegexAtom::Class(ranges)
+                RegexAtom::Class { items, negated }
             }
             '(' | ')' | '|' => return None,
             ch => {
@@ -1544,9 +1673,14 @@ fn match_regex_tokens(
     chars: &[char],
     pos: usize,
     must_reach_end: bool,
-) -> bool {
+    steps: &mut usize,
+) -> Option<bool> {
+    *steps += 1;
+    if *steps > MAX_REGEX_STEPS {
+        return None;
+    }
     let Some((first, rest)) = tokens.split_first() else {
-        return !must_reach_end || pos == chars.len();
+        return Some(!must_reach_end || pos == chars.len());
     };
     let max_possible = first
         .max
@@ -1556,14 +1690,15 @@ fn match_regex_tokens(
         matched += 1;
     }
     if matched < first.min {
-        return false;
+        return Some(false);
     }
     for take in (first.min..=matched).rev() {
-        if match_regex_tokens(rest, chars, pos + take, must_reach_end) {
-            return true;
+        match match_regex_tokens(rest, chars, pos + take, must_reach_end, steps)? {
+            true => return Some(true),
+            false => continue,
         }
     }
-    false
+    Some(false)
 }
 
 fn matches_schema_type(expected: &Value, value: &Value) -> bool {
@@ -3611,7 +3746,11 @@ mod tests {
             "properties": {
                 "date": { "type": "string", "pattern": "^[0-9]{8}$" },
                 "job_id": { "type": "string", "pattern": "^job_[a-f0-9]{32}$" },
-                "result_id": { "type": "string", "pattern": "^res_[a-f0-9]{32}$" }
+                "result_id": { "type": "string", "pattern": "^res_[a-f0-9]{32}$" },
+                "segment": { "type": "string", "pattern": "^[^/]+$" },
+                "ident": { "type": "string", "pattern": "^\\w+$" },
+                "filename": { "type": "string", "pattern": "^[\\w.-]+$" },
+                "price_tag": { "type": "string", "pattern": "^price\\$" }
             }
         });
         assert!(validate_params_against_schema(
@@ -3619,7 +3758,11 @@ mod tests {
             &json!({
                 "date": "20260115",
                 "job_id": "job_0123456789abcdef0123456789abcdef",
-                "result_id": "res_abcdef0123456789abcdef0123456789"
+                "result_id": "res_abcdef0123456789abcdef0123456789",
+                "segment": "scene_01.tif",
+                "ident": "alpha_123",
+                "filename": "dem_v1.2-final.tif",
+                "price_tag": "price$99"
             })
         )
         .is_ok());
@@ -3627,6 +3770,10 @@ mod tests {
             json!({ "date": "2026-01-15" }),
             json!({ "job_id": "job_SHORT" }),
             json!({ "result_id": "res_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ" }),
+            json!({ "segment": "a/b" }),
+            json!({ "ident": "bad-ident" }),
+            json!({ "filename": "bad name!" }),
+            json!({ "price_tag": "price99" }),
         ] {
             let err = validate_params_against_schema(&pattern_schema, &bad)
                 .expect_err("pattern mismatch must fail");
@@ -3634,6 +3781,14 @@ mod tests {
             assert!(err.recoverable);
             assert_eq!(err.suggested_tool.as_deref(), Some("schema"));
         }
+
+        // Unsupported letter escape (\b) must return None from parse_simple_regex rather than matching literal 'b'.
+        assert!(parse_simple_regex(r"\bfoo").is_none());
+        assert!(parse_simple_regex(r"[\b]").is_none());
+
+        // Pathological ReDoS backtracking must terminate cleanly under the 10,000-step budget.
+        let evil = "a".repeat(32) + "c";
+        assert!(!matches_schema_pattern("^a*a*a*a*a*a*a*a*b$", &evil));
 
         // oneOf: exactly one coordinate pair must be provided
         let one_of_schema = json!({
