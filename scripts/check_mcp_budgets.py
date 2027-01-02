@@ -570,8 +570,8 @@ def check_tool_list_parity(
     report: list[str] = []
     failures: list[CheckFailure] = []
     live_bytes = compact_json_bytes(live_tools)
-    if static_tools != live_tools:
-        first_diff = find_first_json_diff(static_tools, live_tools) or "structural mismatch"
+    first_diff = find_first_json_diff(static_tools, live_tools)
+    if first_diff is not None:
         failures.append(
             CheckFailure(
                 surface,
@@ -1014,7 +1014,16 @@ def run_self_test() -> int:
             f"expected equal-byte structural drift failure: {drift_failures}"
         )
 
-    print("check_mcp_budgets.py --self-test: PASS (positive + 8 negative/parser/parity cases verified)")
+        # 10. Negative: Python True == 1 must not bypass JSON structural parity
+        bool_sample = [{"name": "t", "description": "d", "annotations": {"readOnlyHint": True}}]
+        int_sample = [{"name": "t", "description": "d", "annotations": {"readOnlyHint": 1}}]
+        assert bool_sample == int_sample  # Python bool/int equality quirk
+        _, bool_int_failures = check_tool_list_parity(bool_sample, int_sample)
+        assert any("type mismatch" in f.message for f in bool_int_failures), (
+            f"expected True vs 1 type mismatch failure: {bool_int_failures}"
+        )
+
+    print("check_mcp_budgets.py --self-test: PASS (positive + 9 negative/parser/parity cases verified)")
     return 0
 
 

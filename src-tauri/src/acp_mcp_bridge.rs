@@ -1356,6 +1356,7 @@ impl<'a> McpClient for HostBackendMcpClient<'a> {
                         "SCRIPT_PREFLIGHT_FAILED" | "DOWNLOAD_PREFLIGHT_FAILED" => {
                             McpErrorCode::InvalidParamRange
                         }
+                        "INVALID_OUTPUT_REL_DIR" => McpErrorCode::OutputPathConfined,
                         _ => McpErrorCode::InternalExecutionError,
                     };
                     self.record_error(StructuredMcpError::new(mcp_code, msg));
@@ -2081,7 +2082,22 @@ pub fn validate_download_output_rel_dir(
                 .to_string(),
         );
     }
-    resolve_workspace_relative_path(workspace_root, rel_path)
+    let resolved = resolve_workspace_relative_path(workspace_root, rel_path)?;
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "output_rel_dir '{rel_path}' already exists and is not a directory"
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect output_rel_dir '{rel_path}': {e}"
+            ));
+        }
+    }
+    Ok(resolved)
 }
 
 /// Validates a GeoJSON `Polygon` or `MultiPolygon` geometry with finite WGS84 rings.
@@ -2487,11 +2503,11 @@ pub fn execute_insar_preset_plan(args: &Map<String, Value>) -> Result<Value, Str
 #[derive(Debug, Clone, Copy)]
 enum QcMetricValueKind {
     Number,
+    NonNegativeInt,
     Bool,
     String,
     Array,
     Object,
-    BoolOrString,
     NumberOrObject,
     StringOrObject,
 }
@@ -2505,11 +2521,11 @@ impl QcMetricValueKind {
             Self::Number => {
                 val.is_i64() || val.is_u64() || val.as_f64().is_some_and(f64::is_finite)
             }
+            Self::NonNegativeInt => val.is_u64(),
             Self::Bool => val.is_boolean(),
             Self::String => val.is_string(),
             Self::Array => val.is_array(),
             Self::Object => val.is_object(),
-            Self::BoolOrString => val.is_boolean() || val.is_string(),
             Self::NumberOrObject => {
                 val.is_i64()
                     || val.is_u64()
@@ -2523,40 +2539,37 @@ impl QcMetricValueKind {
     fn label(self) -> &'static str {
         match self {
             Self::Number => "number",
+            Self::NonNegativeInt => "non-negative integer",
             Self::Bool => "boolean",
             Self::String => "string",
             Self::Array => "array",
             Self::Object => "object",
-            Self::BoolOrString => "boolean or string",
             Self::NumberOrObject => "number or object",
             Self::StringOrObject => "string or object",
         }
     }
 }
 
-/// Sorted exhaustive allowlist of top-level keys and expected JSON value types consumed by
-/// `diagnose_insar_qc_metrics` (shared across inline `metrics` and `qc_file_rel_path`).
+/// Sorted exhaustive allowlist of top-level diagnostic metric keys and expected JSON value types
+/// consumed by `diagnose_insar_qc_metrics`.
 const KNOWN_INSAR_QC_METRICS: &[(&str, QcMetricValueKind)] = &[
     ("avg_phase_bias_rad", QcMetricValueKind::Number),
     ("bad_pair_rankings", QcMetricValueKind::Array),
     ("band", QcMetricValueKind::String),
     ("base_mode", QcMetricValueKind::String),
     ("burst_start_delta_ms", QcMetricValueKind::Number),
-    ("cause", QcMetricValueKind::String),
-    ("closed_loop_count", QcMetricValueKind::Number),
-    ("code", QcMetricValueKind::String),
+    ("closed_loop_count", QcMetricValueKind::NonNegativeInt),
     ("coherence_threshold", QcMetricValueKind::Number),
-    ("conn_comp_min_area", QcMetricValueKind::Number),
-    ("connected_components", QcMetricValueKind::Number),
+    ("conn_comp_min_area", QcMetricValueKind::NonNegativeInt),
+    ("connected_components", QcMetricValueKind::NonNegativeInt),
     ("converged", QcMetricValueKind::Bool),
-    ("corrected", QcMetricValueKind::Number),
     ("corrected_mode", QcMetricValueKind::String),
     ("current_step", QcMetricValueKind::String),
     ("dem_corr_corrected", QcMetricValueKind::Number),
     ("dem_corr_no", QcMetricValueKind::Number),
     ("dem_correlation", QcMetricValueKind::NumberOrObject),
     ("dem_coverage_ratio", QcMetricValueKind::Number),
-    ("deramp", QcMetricValueKind::BoolOrString),
+    ("deramp", QcMetricValueKind::String),
     ("derampMethod", QcMetricValueKind::String),
     ("deramp_method", QcMetricValueKind::String),
     ("epochs", QcMetricValueKind::Array),
@@ -2570,8 +2583,11 @@ const KNOWN_INSAR_QC_METRICS: &[(&str, QcMetricValueKind)] = &[
     ("exceeds_threshold", QcMetricValueKind::Bool),
     ("geocode_resolution_deg", QcMetricValueKind::Number),
     ("gradient_cm_per_px", QcMetricValueKind::Number),
-    ("k_nearest", QcMetricValueKind::Number),
-    ("low_overlap_warning_pairs", QcMetricValueKind::Number),
+    ("k_nearest", QcMetricValueKind::NonNegativeInt),
+    (
+        "low_overlap_warning_pairs",
+        QcMetricValueKind::NonNegativeInt,
+    ),
     ("max_burst_start_delta_ms", QcMetricValueKind::Number),
     (
         "max_deformation_gradient_cm_per_px",
@@ -2583,28 +2599,27 @@ const KNOWN_INSAR_QC_METRICS: &[(&str, QcMetricValueKind)] = &[
     ("max_seam_residual_rad", QcMetricValueKind::Number),
     ("max_temporal_baseline_days", QcMetricValueKind::Number),
     ("max_triplet_closure_median_rad", QcMetricValueKind::Number),
-    ("median_abs_closure_rad", QcMetricValueKind::Number),
     ("median_temporal_coherence", QcMetricValueKind::Number),
-    ("message", QcMetricValueKind::String),
     ("metrics", QcMetricValueKind::Object),
     ("mode_quality_metrics", QcMetricValueKind::Object),
     ("mode_quality_reasons", QcMetricValueKind::Array),
     ("mode_quality_status", QcMetricValueKind::String),
-    ("multilook_azimuth", QcMetricValueKind::Number),
-    ("multilook_range", QcMetricValueKind::Number),
+    ("multilook_azimuth", QcMetricValueKind::NonNegativeInt),
+    ("multilook_range", QcMetricValueKind::NonNegativeInt),
     ("nearest_neighbor_only", QcMetricValueKind::Bool),
     ("network_zero_redundancy", QcMetricValueKind::Bool),
-    ("no", QcMetricValueKind::Number),
-    ("num_closed_loops", QcMetricValueKind::Number),
-    ("num_components", QcMetricValueKind::Number),
-    ("num_ifgs", QcMetricValueKind::Number),
-    ("num_pairs", QcMetricValueKind::Number),
-    ("pair_count", QcMetricValueKind::Number),
-    ("pair_id", QcMetricValueKind::String),
+    ("num_closed_loops", QcMetricValueKind::NonNegativeInt),
+    ("num_components", QcMetricValueKind::NonNegativeInt),
+    ("num_ifgs", QcMetricValueKind::NonNegativeInt),
+    ("num_pairs", QcMetricValueKind::NonNegativeInt),
+    ("pair_count", QcMetricValueKind::NonNegativeInt),
     ("phase_closure_bias_rad", QcMetricValueKind::Number),
     ("phase_closure_median_rad", QcMetricValueKind::Number),
     ("phase_closure_qc", QcMetricValueKind::Object),
-    ("phase_closure_valid_pixels", QcMetricValueKind::Number),
+    (
+        "phase_closure_valid_pixels",
+        QcMetricValueKind::NonNegativeInt,
+    ),
     ("pipeline_state", QcMetricValueKind::String),
     ("pixel_spacing_m", QcMetricValueKind::Number),
     ("post_merge_rewrapped_rmse_rad", QcMetricValueKind::Number),
@@ -2615,64 +2630,403 @@ const KNOWN_INSAR_QC_METRICS: &[(&str, QcMetricValueKind)] = &[
     ("product_type", QcMetricValueKind::String),
     ("radar_wavelength_m", QcMetricValueKind::Number),
     ("reasons", QcMetricValueKind::Array),
-    ("residual_px", QcMetricValueKind::Number),
     ("resolution_m", QcMetricValueKind::Number),
-    ("run_error_summary", QcMetricValueKind::Object),
+    ("run_error_summary", QcMetricValueKind::String),
     ("run_id", QcMetricValueKind::String),
     ("s1_stack_preflight", QcMetricValueKind::Object),
-    ("seams", QcMetricValueKind::Array),
     ("sensor", QcMetricValueKind::String),
     ("sensorBand", QcMetricValueKind::String),
     ("sensor_band", QcMetricValueKind::String),
-    ("severity", QcMetricValueKind::String),
     ("source_kind", QcMetricValueKind::String),
     ("source_product", QcMetricValueKind::String),
     ("stages", QcMetricValueKind::Array),
     ("state", QcMetricValueKind::String),
     ("status", QcMetricValueKind::String),
-    ("step", QcMetricValueKind::String),
     ("studyAreaPresetId", QcMetricValueKind::String),
     ("study_area_preset_id", QcMetricValueKind::String),
     ("subswath_merge_qc", QcMetricValueKind::Object),
-    ("summary", QcMetricValueKind::String),
     ("temporal_coherence_all_ones", QcMetricValueKind::Bool),
     ("temporal_coherence_median", QcMetricValueKind::Number),
-    ("title", QcMetricValueKind::String),
-    ("triangle_closure_count", QcMetricValueKind::Number),
-    ("triplets_evaluated", QcMetricValueKind::Number),
+    ("triangle_closure_count", QcMetricValueKind::NonNegativeInt),
+    ("triplets_evaluated", QcMetricValueKind::NonNegativeInt),
     ("tropoMethod", QcMetricValueKind::String),
     ("tropo_elev_corr", QcMetricValueKind::Number),
     ("tropo_elev_corr_after", QcMetricValueKind::Number),
     ("tropo_elev_corr_before", QcMetricValueKind::Number),
     ("tropo_method", QcMetricValueKind::String),
-    ("unwrapConnCompMinArea", QcMetricValueKind::Number),
-    ("unwrap_conn_comp_min_area", QcMetricValueKind::Number),
+    ("unwrapConnCompMinArea", QcMetricValueKind::NonNegativeInt),
+    (
+        "unwrap_conn_comp_min_area",
+        QcMetricValueKind::NonNegativeInt,
+    ),
     ("unwrap_method", QcMetricValueKind::String),
     ("unwrap_qc", QcMetricValueKind::Object),
     ("unwrapped_2pi_error_ratio", QcMetricValueKind::Number),
-    ("valid_pixels", QcMetricValueKind::Number),
     ("warnings", QcMetricValueKind::Array),
     ("wavelength_m", QcMetricValueKind::Number),
     ("worst_triplets", QcMetricValueKind::Array),
 ];
 
-fn validate_insar_qc_metrics_value(val: &Value, source_label: &str) -> Result<(), String> {
+/// Sorted allowlist of standard top-level envelope/metadata fields present in official EOStage
+/// persisted QC JSON reports (`burst_ifg_qc.json`, `gslc_ifg_qc.json`, `nisar_sbas_qc.json`,
+/// `sbas_stack_qc.json`, `phase_closure_qc.json`, `mode_quality.json`, and remote `qc_summary.json`).
+const KNOWN_OFFICIAL_QC_REPORT_FIELDS: &[(&str, QcMetricValueKind)] = &[
+    ("artifacts", QcMetricValueKind::Array),
+    ("cancelled", QcMetricValueKind::Bool),
+    ("closure_threshold_rad", QcMetricValueKind::Number),
+    ("coherence_window", QcMetricValueKind::Array),
+    ("comparison_scope", QcMetricValueKind::String),
+    ("completed_pairs", QcMetricValueKind::NonNegativeInt),
+    ("contract_version", QcMetricValueKind::NonNegativeInt),
+    ("coreg_lut_max_residual_px", QcMetricValueKind::Number),
+    ("dem_source", QcMetricValueKind::String),
+    ("elapsed_ms_by_stage", QcMetricValueKind::Object),
+    ("engine", QcMetricValueKind::String),
+    ("epoch_count", QcMetricValueKind::NonNegativeInt),
+    ("epsg", QcMetricValueKind::NonNegativeInt),
+    ("esd_applied_pairs", QcMetricValueKind::NonNegativeInt),
+    ("esd_eligible", QcMetricValueKind::Bool),
+    ("esd_enabled", QcMetricValueKind::Bool),
+    ("esd_median_coherence", QcMetricValueKind::Number),
+    ("esd_median_offset_px", QcMetricValueKind::Number),
+    ("esd_metadata_present", QcMetricValueKind::Bool),
+    ("footprint_wgs84_bbox", QcMetricValueKind::Array),
+    ("frequency", QcMetricValueKind::String),
+    ("geocode_qc", QcMetricValueKind::Object),
+    ("goldstein_enabled", QcMetricValueKind::Bool),
+    ("goldstein_mean_alpha", QcMetricValueKind::Number),
+    ("inputs", QcMetricValueKind::Object),
+    ("master_burst_id", QcMetricValueKind::String),
+    ("master_date", QcMetricValueKind::String),
+    ("master_orbit_source", QcMetricValueKind::String),
+    ("mean_azimuth_offset_px", QcMetricValueKind::Number),
+    ("mean_coherence", QcMetricValueKind::Number),
+    ("mean_range_offset_px", QcMetricValueKind::Number),
+    ("median_coherence", QcMetricValueKind::Number),
+    ("min_valid_pixels", QcMetricValueKind::NonNegativeInt),
+    ("mintpy_load_processor", QcMetricValueKind::String),
+    ("mintpy_pair_stem", QcMetricValueKind::String),
+    ("mintpy_ready_dir", QcMetricValueKind::String),
+    ("mode", QcMetricValueKind::String),
+    ("multilook", QcMetricValueKind::Array),
+    ("network", QcMetricValueKind::Object),
+    ("origin_m", QcMetricValueKind::Array),
+    ("output_dir", QcMetricValueKind::String),
+    ("output_shape", QcMetricValueKind::Array),
+    ("overlap_ratio", QcMetricValueKind::Number),
+    ("p90_coherence", QcMetricValueKind::Number),
+    ("pairs", QcMetricValueKind::Array),
+    ("parallel_baseline_m", QcMetricValueKind::Number),
+    ("pass_direction", QcMetricValueKind::String),
+    ("perp_baseline_m", QcMetricValueKind::Number),
+    ("pixel_scale_m", QcMetricValueKind::Array),
+    ("platform", QcMetricValueKind::String),
+    ("polarization", QcMetricValueKind::String),
+    ("provenance", QcMetricValueKind::Object),
+    ("pullback_manifest", QcMetricValueKind::String),
+    ("qc_metrics", QcMetricValueKind::Object),
+    ("qc_warnings", QcMetricValueKind::Array),
+    ("resumed_pairs", QcMetricValueKind::NonNegativeInt),
+    ("schema_version", QcMetricValueKind::NonNegativeInt),
+    ("secondary_burst_id", QcMetricValueKind::String),
+    ("secondary_date", QcMetricValueKind::String),
+    ("secondary_orbit_source", QcMetricValueKind::String),
+    ("slurm_job_id", QcMetricValueKind::String),
+    ("streaming_mode", QcMetricValueKind::Bool),
+    ("subswath", QcMetricValueKind::String),
+    ("subswaths", QcMetricValueKind::Array),
+    ("target_grid", QcMetricValueKind::Object),
+    ("temporal_baseline_days", QcMetricValueKind::Number),
+    ("thresholds", QcMetricValueKind::Object),
+    ("tile_grid", QcMetricValueKind::Array),
+    ("tile_overlap", QcMetricValueKind::NonNegativeInt),
+    ("tile_size", QcMetricValueKind::NonNegativeInt),
+    ("total_bytes", QcMetricValueKind::NonNegativeInt),
+    ("total_elapsed_ms", QcMetricValueKind::NonNegativeInt),
+    ("triplets_found", QcMetricValueKind::NonNegativeInt),
+    (
+        "triplets_skipped_low_pixels",
+        QcMetricValueKind::NonNegativeInt,
+    ),
+    (
+        "unwrapped_2pi_anomaly_triplets",
+        QcMetricValueKind::NonNegativeInt,
+    ),
+    ("unwrapper_backend", QcMetricValueKind::String),
+    ("valid_pixel_ratio", QcMetricValueKind::Number),
+    ("verdict_id", QcMetricValueKind::String),
+    ("verified_files", QcMetricValueKind::Array),
+    ("wgs84_bbox", QcMetricValueKind::Array),
+];
+
+const KNOWN_ESD_QC_FIELDS: &[(&str, QcMetricValueKind)] = &[
+    ("burst_count", QcMetricValueKind::NonNegativeInt),
+    ("converged", QcMetricValueKind::Bool),
+    ("esd_applied", QcMetricValueKind::Bool),
+    ("esd_azimuth_offset_px", QcMetricValueKind::Number),
+    ("esd_coherence", QcMetricValueKind::Number),
+    ("esd_iterations", QcMetricValueKind::NonNegativeInt),
+    ("esd_overlap_pixels", QcMetricValueKind::NonNegativeInt),
+    ("esd_residual", QcMetricValueKind::Number),
+    ("residual_px", QcMetricValueKind::Number),
+    ("warnings", QcMetricValueKind::Array),
+];
+
+const KNOWN_UNWRAP_QC_FIELDS: &[(&str, QcMetricValueKind)] = &[
+    ("connected_components", QcMetricValueKind::NonNegativeInt),
+    ("los_max_mm", QcMetricValueKind::Number),
+    ("los_mean_mm", QcMetricValueKind::Number),
+    ("los_min_mm", QcMetricValueKind::Number),
+    ("los_p98_abs_mm", QcMetricValueKind::Number),
+    ("los_robust_clip_abs_mm", QcMetricValueKind::Number),
+    ("main_component_ratio", QcMetricValueKind::Number),
+    ("num_components", QcMetricValueKind::NonNegativeInt),
+    ("re_wrapped_rmse_rad", QcMetricValueKind::Number),
+    ("reference_latlon", QcMetricValueKind::Array),
+    ("reference_pixel", QcMetricValueKind::Array),
+    ("reference_wrapped_phase_rad", QcMetricValueKind::Number),
+    ("residue_count", QcMetricValueKind::NonNegativeInt),
+    ("residue_density", QcMetricValueKind::Number),
+    ("unwrap_method", QcMetricValueKind::String),
+    ("unwrapped_valid_ratio", QcMetricValueKind::Number),
+    ("unwrapper", QcMetricValueKind::String),
+];
+
+const KNOWN_SUBSWATH_MERGE_QC_FIELDS: &[(&str, QcMetricValueKind)] = &[
+    ("allow_subcycle_bias", QcMetricValueKind::Bool),
+    ("anchor_subswath", QcMetricValueKind::String),
+    ("blend_mode", QcMetricValueKind::String),
+    ("esd_eligible", QcMetricValueKind::Bool),
+    ("esd_enabled", QcMetricValueKind::Bool),
+    ("esd_metadata_present", QcMetricValueKind::Bool),
+    ("esd_qc", QcMetricValueKind::Object),
+    ("merged_valid_pixel_ratio", QcMetricValueKind::Number),
+    ("post_merge_rewrapped_rmse_rad", QcMetricValueKind::Number),
+    ("seams", QcMetricValueKind::Array),
+    ("subswaths", QcMetricValueKind::Array),
+    ("total_burst_count", QcMetricValueKind::NonNegativeInt),
+    ("warnings", QcMetricValueKind::Array),
+];
+
+const KNOWN_PHASE_CLOSURE_QC_FIELDS: &[(&str, QcMetricValueKind)] = &[
+    ("bad_pair_rankings", QcMetricValueKind::Array),
+    ("closure_threshold_rad", QcMetricValueKind::Number),
+    ("coherence_threshold", QcMetricValueKind::Number),
+    ("exceeds_threshold", QcMetricValueKind::Bool),
+    ("max_triplet_closure_median_rad", QcMetricValueKind::Number),
+    ("min_valid_pixels", QcMetricValueKind::NonNegativeInt),
+    ("phase_closure_median_rad", QcMetricValueKind::Number),
+    (
+        "phase_closure_valid_pixels",
+        QcMetricValueKind::NonNegativeInt,
+    ),
+    ("triplets_evaluated", QcMetricValueKind::NonNegativeInt),
+    ("triplets_found", QcMetricValueKind::NonNegativeInt),
+    (
+        "triplets_skipped_low_pixels",
+        QcMetricValueKind::NonNegativeInt,
+    ),
+    (
+        "unwrapped_2pi_anomaly_triplets",
+        QcMetricValueKind::NonNegativeInt,
+    ),
+    ("worst_triplets", QcMetricValueKind::Array),
+];
+
+const KNOWN_S1_STACK_PREFLIGHT_FIELDS: &[(&str, QcMetricValueKind)] = &[
+    ("burst_start_delta_ms", QcMetricValueKind::Number),
+    ("max_burst_start_delta_ms", QcMetricValueKind::Number),
+    ("warnings", QcMetricValueKind::Array),
+];
+
+const KNOWN_DEM_CORRELATION_FIELDS: &[(&str, QcMetricValueKind)] = &[
+    ("corrected", QcMetricValueKind::Number),
+    ("no", QcMetricValueKind::Number),
+];
+
+const KNOWN_MODE_QUALITY_METRICS_FIELDS: &[(&str, QcMetricValueKind)] = &[
+    ("dem_corr_corrected", QcMetricValueKind::Number),
+    ("dem_corr_no", QcMetricValueKind::Number),
+    ("dem_correlation", QcMetricValueKind::NumberOrObject),
+    ("residual_std", QcMetricValueKind::Number),
+    ("stable_rms", QcMetricValueKind::Object),
+    ("valid_pixel_ratio", QcMetricValueKind::Number),
+    ("vel_rms_mm_yr", QcMetricValueKind::Number),
+];
+
+fn validate_qc_subobject(
+    obj: &Map<String, Value>,
+    allowlist: &[(&str, QcMetricValueKind)],
+    path_label: &str,
+    source_label: &str,
+) -> Result<(), String> {
+    let mut unknown_keys: Vec<&str> = Vec::new();
+    for (key, field_val) in obj {
+        match allowlist.binary_search_by_key(&key.as_str(), |(k, _)| *k) {
+            Ok(idx) => {
+                let expected_kind = allowlist[idx].1;
+                if !expected_kind.matches(field_val) {
+                    return Err(format!(
+                        "invalid type for InSAR QC metric '{path_label}.{key}' in {source_label}: expected {}",
+                        expected_kind.label()
+                    ));
+                }
+                if path_label == "subswath_merge_qc" && key == "esd_qc" {
+                    if let Some(esd_obj) = field_val.as_object() {
+                        validate_qc_subobject(
+                            esd_obj,
+                            KNOWN_ESD_QC_FIELDS,
+                            "subswath_merge_qc.esd_qc",
+                            source_label,
+                        )?;
+                    }
+                }
+            }
+            Err(_) => unknown_keys.push(key.as_str()),
+        }
+    }
+    if !unknown_keys.is_empty() {
+        return Err(format!(
+            "unknown InSAR QC key(s) in '{path_label}' from {source_label}: {}",
+            unknown_keys.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mode_quality_metrics_object(
+    obj: &Map<String, Value>,
+    path_label: &str,
+    source_label: &str,
+) -> Result<(), String> {
+    let mut unknown_keys: Vec<&str> = Vec::new();
+    for (key, field_val) in obj {
+        let expected_kind = KNOWN_MODE_QUALITY_METRICS_FIELDS
+            .binary_search_by_key(&key.as_str(), |(k, _)| *k)
+            .ok()
+            .map(|idx| KNOWN_MODE_QUALITY_METRICS_FIELDS[idx].1)
+            .or_else(|| {
+                KNOWN_INSAR_QC_METRICS
+                    .binary_search_by_key(&key.as_str(), |(k, _)| *k)
+                    .ok()
+                    .map(|idx| KNOWN_INSAR_QC_METRICS[idx].1)
+            });
+        match expected_kind {
+            Some(kind) => {
+                if !kind.matches(field_val) {
+                    return Err(format!(
+                        "invalid type for InSAR QC metric '{path_label}.{key}' in {source_label}: expected {}",
+                        kind.label()
+                    ));
+                }
+                if key == "dem_correlation" {
+                    if let Some(dem_obj) = field_val.as_object() {
+                        validate_qc_subobject(
+                            dem_obj,
+                            KNOWN_DEM_CORRELATION_FIELDS,
+                            &format!("{path_label}.dem_correlation"),
+                            source_label,
+                        )?;
+                    }
+                }
+            }
+            None => unknown_keys.push(key.as_str()),
+        }
+    }
+    if !unknown_keys.is_empty() {
+        return Err(format!(
+            "unknown InSAR QC key(s) in '{path_label}' from {source_label}: {}",
+            unknown_keys.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn validate_insar_qc_metrics_value(
+    val: &Value,
+    source_label: &str,
+    allow_official_report_fields: bool,
+) -> Result<(), String> {
     let obj = val
         .as_object()
         .ok_or_else(|| format!("InSAR QC payload from {source_label} must be a JSON object"))?;
     let mut unknown_keys: Vec<&str> = Vec::new();
     for (key, field_val) in obj {
-        match KNOWN_INSAR_QC_METRICS.binary_search_by_key(&key.as_str(), |(k, _)| *k) {
-            Ok(idx) => {
-                let expected_kind = KNOWN_INSAR_QC_METRICS[idx].1;
-                if !expected_kind.matches(field_val) {
+        let expected_kind = KNOWN_INSAR_QC_METRICS
+            .binary_search_by_key(&key.as_str(), |(k, _)| *k)
+            .ok()
+            .map(|idx| KNOWN_INSAR_QC_METRICS[idx].1)
+            .or_else(|| {
+                if allow_official_report_fields {
+                    KNOWN_OFFICIAL_QC_REPORT_FIELDS
+                        .binary_search_by_key(&key.as_str(), |(k, _)| *k)
+                        .ok()
+                        .map(|idx| KNOWN_OFFICIAL_QC_REPORT_FIELDS[idx].1)
+                } else {
+                    None
+                }
+            });
+        match expected_kind {
+            Some(kind) => {
+                if !kind.matches(field_val) {
                     return Err(format!(
                         "invalid type for InSAR QC metric '{key}' in {source_label}: expected {}",
-                        expected_kind.label()
+                        kind.label()
                     ));
                 }
+                if let Some(sub_obj) = field_val.as_object() {
+                    match key.as_str() {
+                        "esd_qc" => validate_qc_subobject(
+                            sub_obj,
+                            KNOWN_ESD_QC_FIELDS,
+                            "esd_qc",
+                            source_label,
+                        )?,
+                        "unwrap_qc" => validate_qc_subobject(
+                            sub_obj,
+                            KNOWN_UNWRAP_QC_FIELDS,
+                            "unwrap_qc",
+                            source_label,
+                        )?,
+                        "subswath_merge_qc" => validate_qc_subobject(
+                            sub_obj,
+                            KNOWN_SUBSWATH_MERGE_QC_FIELDS,
+                            "subswath_merge_qc",
+                            source_label,
+                        )?,
+                        "phase_closure_qc" => validate_qc_subobject(
+                            sub_obj,
+                            KNOWN_PHASE_CLOSURE_QC_FIELDS,
+                            "phase_closure_qc",
+                            source_label,
+                        )?,
+                        "s1_stack_preflight" => validate_qc_subobject(
+                            sub_obj,
+                            KNOWN_S1_STACK_PREFLIGHT_FIELDS,
+                            "s1_stack_preflight",
+                            source_label,
+                        )?,
+                        "dem_correlation" => validate_qc_subobject(
+                            sub_obj,
+                            KNOWN_DEM_CORRELATION_FIELDS,
+                            "dem_correlation",
+                            source_label,
+                        )?,
+                        "metrics" | "mode_quality_metrics" => validate_mode_quality_metrics_object(
+                            sub_obj,
+                            key.as_str(),
+                            source_label,
+                        )?,
+                        "qc_metrics" => validate_insar_qc_metrics_value(
+                            field_val,
+                            &format!("{source_label} (qc_metrics)"),
+                            false,
+                        )?,
+                        _ => {}
+                    }
+                }
             }
-            Err(_) => unknown_keys.push(key.as_str()),
+            None => unknown_keys.push(key.as_str()),
         }
     }
     if !unknown_keys.is_empty() {
@@ -2693,7 +3047,7 @@ pub fn execute_insar_qc_diagnose(
     let qc_file_rel_path = opt_str_arg(args, "qc_file_rel_path")?;
     let metrics_val: Value = if let Some(inline) = inline_metrics {
         let val = Value::Object(inline.clone());
-        validate_insar_qc_metrics_value(&val, "'metrics'")?;
+        validate_insar_qc_metrics_value(&val, "'metrics'", false)?;
         val
     } else if let Some(rel) = qc_file_rel_path {
         let full = resolve_workspace_relative_path(workspace_root, rel)?;
@@ -2701,7 +3055,7 @@ pub fn execute_insar_qc_diagnose(
             .map_err(|e| format!("failed to read QC file '{rel}': {e}"))?;
         let parsed: Value =
             serde_json::from_str(&raw).map_err(|e| format!("invalid QC JSON in '{rel}': {e}"))?;
-        validate_insar_qc_metrics_value(&parsed, &format!("QC file '{rel}'"))?;
+        validate_insar_qc_metrics_value(&parsed, &format!("QC file '{rel}'"), true)?;
         parsed
     } else {
         return Err("provide either 'metrics' object or 'qc_file_rel_path'".to_string());
@@ -6258,8 +6612,462 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&qc_tmp);
 
+        // P2-2: Existing regular file as output_rel_dir must be rejected before preflight/confirm.
+        let existing_file = backend.workspace_root().join("not_a_dir.txt");
+        std::fs::write(&existing_file, b"occupied").unwrap();
+        let file_dir_resp = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 34,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_create_download_task",
+                    "arguments": {
+                        "batch_id": "b1",
+                        "selected_item_ids": ["s1"],
+                        "output_rel_dir": "not_a_dir.txt"
+                    }
+                }
+            }),
+            "sess-strict",
+            "tok",
+            &backend,
+        )
+        .unwrap();
+        assert_eq!(file_dir_resp["result"]["isError"], json!(true));
+        assert_eq!(
+            file_dir_resp["result"]["structuredContent"]["errorCode"],
+            json!("INVALID_OUTPUT_REL_DIR"),
+            "{file_dir_resp}"
+        );
+        // P2-1: Via eostage_execute catalog path, INVALID_OUTPUT_REL_DIR must map to OutputPathConfined (recoverable).
+        let exec_file_dir_resp = dispatch_mcp_jsonrpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 35,
+                "method": "tools/call",
+                "params": {
+                    "name": "eostage_execute",
+                    "arguments": {
+                        "tool_id": "eostage_create_download_task",
+                        "params": {
+                            "batch_id": "b1",
+                            "selected_item_ids": ["s1"],
+                            "output_rel_dir": "not_a_dir.txt"
+                        }
+                    }
+                }
+            }),
+            "sess-strict",
+            "tok",
+            &backend,
+        )
+        .unwrap();
+        assert_eq!(exec_file_dir_resp["result"]["isError"], json!(true));
+        assert_eq!(
+            exec_file_dir_resp["result"]["structuredContent"]["code"],
+            json!("output_path_confined"),
+            "{exec_file_dir_resp}"
+        );
+        assert_eq!(
+            exec_file_dir_resp["result"]["structuredContent"]["recoverable"],
+            json!(true),
+            "{exec_file_dir_resp}"
+        );
+        let _ = std::fs::remove_file(&existing_file);
+
         assert_eq!(backend.preflight_calls.load(Ordering::SeqCst), 0);
         assert_eq!(backend.confirm_calls.load(Ordering::SeqCst), 0);
         assert_eq!(backend.side_effect_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn insar_qc_diagnose_contract_strict_types_nested_objects_and_official_reports() {
+        // Verify every binary-searched allowlist table is strictly sorted.
+        for (table_name, table) in [
+            ("KNOWN_INSAR_QC_METRICS", KNOWN_INSAR_QC_METRICS),
+            (
+                "KNOWN_OFFICIAL_QC_REPORT_FIELDS",
+                KNOWN_OFFICIAL_QC_REPORT_FIELDS,
+            ),
+            ("KNOWN_ESD_QC_FIELDS", KNOWN_ESD_QC_FIELDS),
+            ("KNOWN_UNWRAP_QC_FIELDS", KNOWN_UNWRAP_QC_FIELDS),
+            (
+                "KNOWN_SUBSWATH_MERGE_QC_FIELDS",
+                KNOWN_SUBSWATH_MERGE_QC_FIELDS,
+            ),
+            (
+                "KNOWN_PHASE_CLOSURE_QC_FIELDS",
+                KNOWN_PHASE_CLOSURE_QC_FIELDS,
+            ),
+            (
+                "KNOWN_S1_STACK_PREFLIGHT_FIELDS",
+                KNOWN_S1_STACK_PREFLIGHT_FIELDS,
+            ),
+            ("KNOWN_DEM_CORRELATION_FIELDS", KNOWN_DEM_CORRELATION_FIELDS),
+            (
+                "KNOWN_MODE_QUALITY_METRICS_FIELDS",
+                KNOWN_MODE_QUALITY_METRICS_FIELDS,
+            ),
+        ] {
+            for pair in table.windows(2) {
+                assert!(
+                    pair[0].0 < pair[1].0,
+                    "{table_name} not strictly sorted: '{}' >= '{}'",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("eostage-qc-r3-contract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // P1-1: run_error_summary must accept String (both inline and qc_file_rel_path) and emit INSAR_PIPELINE_RUN_ERROR.
+        let inline_run_err = serde_json::from_value::<Map<String, Value>>(json!({
+            "metrics": {
+                "run_error_summary": "MintPy step invert_network failed: singular matrix",
+                "pipeline_state": "failed",
+                "deramp": "linear"
+            }
+        }))
+        .unwrap();
+        let diag_inline = execute_insar_qc_diagnose(&tmp, &inline_run_err).unwrap();
+        assert!(
+            diag_inline["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "INSAR_PIPELINE_RUN_ERROR"),
+            "expected INSAR_PIPELINE_RUN_ERROR in inline diag: {diag_inline}"
+        );
+
+        std::fs::write(
+            tmp.join("run_err.json"),
+            serde_json::to_string(&json!({
+                "run_error_summary": "HDF5 read error in velocity.h5",
+                "pipeline_state": "failed"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let file_run_err = serde_json::from_value::<Map<String, Value>>(json!({
+            "qc_file_rel_path": "run_err.json"
+        }))
+        .unwrap();
+        let diag_file = execute_insar_qc_diagnose(&tmp, &file_run_err).unwrap();
+        assert!(
+            diag_file["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "INSAR_PIPELINE_RUN_ERROR"),
+            "expected INSAR_PIPELINE_RUN_ERROR in file diag: {diag_file}"
+        );
+
+        // P1-1 negative: object run_error_summary and bool deramp must be rejected.
+        let bad_run_err_obj = serde_json::from_value::<Map<String, Value>>(json!({
+            "metrics": { "run_error_summary": { "msg": "boom" } }
+        }))
+        .unwrap();
+        assert!(execute_insar_qc_diagnose(&tmp, &bad_run_err_obj).is_err());
+        let bad_deramp_bool = serde_json::from_value::<Map<String, Value>>(json!({
+            "metrics": { "deramp": true }
+        }))
+        .unwrap();
+        assert!(execute_insar_qc_diagnose(&tmp, &bad_deramp_bool).is_err());
+
+        // P1-2: Official persisted QC reports via qc_file_rel_path (positive cases).
+        std::fs::write(
+            tmp.join("burst_ifg_qc.json"),
+            serde_json::to_string(&json!({
+                "schema_version": 1,
+                "master_burst_id": "B1",
+                "secondary_burst_id": "B2",
+                "platform": "S1A",
+                "subswath": "IW1",
+                "polarization": "VV",
+                "pass_direction": "DESCENDING",
+                "master_date": "20250101",
+                "secondary_date": "20250113",
+                "radar_wavelength_m": 0.05546576,
+                "multilook": [4, 1],
+                "coherence_window": [5, 5],
+                "output_shape": [512, 512],
+                "footprint_wgs84_bbox": [-122.5, 37.5, -122.0, 38.0],
+                "temporal_baseline_days": 12.0,
+                "perp_baseline_m": 45.2,
+                "parallel_baseline_m": 12.0,
+                "master_orbit_source": "POEORB",
+                "secondary_orbit_source": "POEORB",
+                "dem_source": "Copernicus",
+                "dem_coverage_ratio": 0.65,
+                "mean_range_offset_px": 0.1,
+                "mean_azimuth_offset_px": -0.05,
+                "coreg_lut_max_residual_px": 0.02,
+                "warnings": [],
+                "valid_pixel_ratio": 0.91,
+                "mean_coherence": 0.72,
+                "median_coherence": 0.75,
+                "p90_coherence": 0.89,
+                "goldstein_enabled": true,
+                "goldstein_mean_alpha": 0.5,
+                "unwrap_qc": {
+                    "connected_components": 5,
+                    "unwrapped_valid_ratio": 0.9,
+                    "residue_count": 12,
+                    "unwrap_method": "snaphu"
+                },
+                "esd_qc": {
+                    "esd_applied": true,
+                    "converged": false,
+                    "esd_azimuth_offset_px": 0.02,
+                    "esd_coherence": 0.85,
+                    "esd_residual": 0.08,
+                    "burst_count": 3
+                },
+                "total_elapsed_ms": 4200,
+                "artifacts": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let burst_diag = execute_insar_qc_diagnose(
+            &tmp,
+            &serde_json::from_value(json!({ "qc_file_rel_path": "burst_ifg_qc.json" })).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            burst_diag["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "INSAR_ESD_CONVERGENCE_WARN"),
+            "expected INSAR_ESD_CONVERGENCE_WARN from burst_ifg_qc.json: {burst_diag}"
+        );
+        assert!(
+            burst_diag["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "INSAR_UNWRAP_DISCONNECTED"),
+            "expected INSAR_UNWRAP_DISCONNECTED from burst_ifg_qc.json: {burst_diag}"
+        );
+
+        std::fs::write(
+            tmp.join("sbas_stack_qc.json"),
+            serde_json::to_string(&json!({
+                "schema_version": 1,
+                "epoch_count": 8,
+                "pair_count": 14,
+                "completed_pairs": 14,
+                "resumed_pairs": 0,
+                "target_grid": {},
+                "subswaths": ["IW1", "IW2"],
+                "max_seam_residual_rad": 0.95,
+                "low_overlap_warning_pairs": 2,
+                "max_post_merge_rewrap_rmse_rad": 0.4,
+                "esd_eligible": true,
+                "esd_enabled": true,
+                "esd_metadata_present": true,
+                "esd_applied_pairs": 14,
+                "esd_median_offset_px": 0.004,
+                "esd_median_coherence": 0.81,
+                "pairs": [],
+                "network": {},
+                "cancelled": false,
+                "warnings": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sbas_diag = execute_insar_qc_diagnose(
+            &tmp,
+            &serde_json::from_value(json!({ "qc_file_rel_path": "sbas_stack_qc.json" })).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            sbas_diag["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "INSAR_SBAS_STACK_SEAM_RESIDUAL_HIGH"),
+            "expected INSAR_SBAS_STACK_SEAM_RESIDUAL_HIGH from sbas_stack_qc.json: {sbas_diag}"
+        );
+
+        std::fs::write(
+            tmp.join("phase_closure_qc.json"),
+            serde_json::to_string(&json!({
+                "coherence_threshold": 0.5,
+                "min_valid_pixels": 100,
+                "closure_threshold_rad": 0.5,
+                "triplets_found": 10,
+                "triplets_evaluated": 8,
+                "triplets_skipped_low_pixels": 2,
+                "phase_closure_median_rad": 0.82,
+                "max_triplet_closure_median_rad": 1.15,
+                "phase_closure_valid_pixels": 500,
+                "unwrapped_2pi_anomaly_triplets": 3,
+                "exceeds_threshold": true,
+                "worst_triplets": [],
+                "bad_pair_rankings": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let closure_diag = execute_insar_qc_diagnose(
+            &tmp,
+            &serde_json::from_value(json!({ "qc_file_rel_path": "phase_closure_qc.json" }))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            closure_diag["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "INSAR_PHASE_TRIPLET_CLOSURE_ANOMALY"),
+            "expected INSAR_PHASE_TRIPLET_CLOSURE_ANOMALY from phase_closure_qc.json: {closure_diag}"
+        );
+
+        std::fs::write(
+            tmp.join("mode_quality.json"),
+            serde_json::to_string(&json!({
+                "contract_version": 1,
+                "verdict_id": "mq-1",
+                "base_mode": "no_tropo",
+                "corrected_mode": "era5",
+                "comparison_scope": "full",
+                "status": "WARN",
+                "reasons": [{"code": "DEM_CORR_UP", "message": "DEM correlation increased"}],
+                "provenance": {},
+                "metrics": {
+                    "dem_correlation": { "no": 0.25, "corrected": 0.61 },
+                    "stable_rms": { "no": 4.2, "corrected": 5.1 }
+                },
+                "thresholds": {},
+                "inputs": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mq_diag = execute_insar_qc_diagnose(
+            &tmp,
+            &serde_json::from_value(json!({ "qc_file_rel_path": "mode_quality.json" })).unwrap(),
+        )
+        .unwrap();
+        assert!(mq_diag["findings"].is_array(), "{mq_diag}");
+
+        // And flattened mode_quality_* payload (as produced by inspect_qc) triggers INSAR_MODE_QUALITY_VERDICT.
+        let mq_flat_diag = execute_insar_qc_diagnose(
+            &tmp,
+            &serde_json::from_value(json!({
+                "metrics": {
+                    "mode_quality_status": "WARN",
+                    "corrected_mode": "era5",
+                    "mode_quality_metrics": {
+                        "dem_correlation": { "no": 0.25, "corrected": 0.61 }
+                    },
+                    "mode_quality_reasons": [
+                        { "code": "DEM_CORR_UP", "message": "DEM correlation increased" }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            mq_flat_diag["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "INSAR_MODE_QUALITY_VERDICT"),
+            "expected INSAR_MODE_QUALITY_VERDICT from flattened mode_quality payload: {mq_flat_diag}"
+        );
+
+        // P1-2 negative: typo inside mode_quality.json metrics or qc_summary.json qc_metrics must be rejected.
+        std::fs::write(
+            tmp.join("mode_quality_typo.json"),
+            serde_json::to_string(&json!({
+                "contract_version": 1,
+                "status": "ok",
+                "metrics": { "dem_cov_ratio": 0.5 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mq_typo_err = execute_insar_qc_diagnose(
+            &tmp,
+            &serde_json::from_value(json!({ "qc_file_rel_path": "mode_quality_typo.json" }))
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(mq_typo_err.contains("dem_cov_ratio"), "{mq_typo_err}");
+
+        std::fs::write(
+            tmp.join("qc_summary_typo.json"),
+            serde_json::to_string(&json!({
+                "schema_version": 1,
+                "engine": "remote_slurm",
+                "qc_metrics": { "dem_cov_ratio": 0.5 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let qcs_typo_err = execute_insar_qc_diagnose(
+            &tmp,
+            &serde_json::from_value(json!({ "qc_file_rel_path": "qc_summary_typo.json" })).unwrap(),
+        )
+        .unwrap_err();
+        assert!(qcs_typo_err.contains("dem_cov_ratio"), "{qcs_typo_err}");
+
+        // P1-3: NonNegativeInt count fields must reject negatives and floats.
+        for (field, bad_val) in [
+            ("num_components", json!(-1)),
+            ("num_components", json!(1.5)),
+            ("pair_count", json!(-2)),
+            ("k_nearest", json!(2.5)),
+            ("triplets_evaluated", json!(-1)),
+            ("multilook_range", json!(4.5)),
+        ] {
+            let bad_count = serde_json::from_value::<Map<String, Value>>(json!({
+                "metrics": { field: bad_val }
+            }))
+            .unwrap();
+            let err = execute_insar_qc_diagnose(&tmp, &bad_count).unwrap_err();
+            assert!(err.contains(field), "field={field}: {err}");
+            assert!(err.contains("non-negative integer"), "field={field}: {err}");
+        }
+
+        // P1-3: Nested sub-objects must reject unknown sub-keys and wrong sub-value types.
+        let esd_unknown_subkey = serde_json::from_value::<Map<String, Value>>(json!({
+            "metrics": { "esd_qc": { "bogus_field": 1 } }
+        }))
+        .unwrap();
+        let err = execute_insar_qc_diagnose(&tmp, &esd_unknown_subkey).unwrap_err();
+        assert!(err.contains("bogus_field"), "{err}");
+
+        let esd_bad_subtype = serde_json::from_value::<Map<String, Value>>(json!({
+            "metrics": { "esd_qc": { "converged": "yes" } }
+        }))
+        .unwrap();
+        let err = execute_insar_qc_diagnose(&tmp, &esd_bad_subtype).unwrap_err();
+        assert!(err.contains("esd_qc.converged"), "{err}");
+
+        // Pure sub-object-only keys must be rejected at top-level.
+        for removed_key in ["residual_px", "pair_id", "no", "corrected"] {
+            let bad_top = serde_json::from_value::<Map<String, Value>>(json!({
+                "metrics": { removed_key: 1.0 }
+            }))
+            .unwrap();
+            assert!(
+                execute_insar_qc_diagnose(&tmp, &bad_top).is_err(),
+                "top-level '{removed_key}' should be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
