@@ -95,6 +95,7 @@ import {
 } from "@/lib/insarBaselinePlot";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon } from "@/components/ui/EmptyStateVisuals";
+import { MiddleTruncateText } from "@/components/ui/MiddleTruncateText";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import {
@@ -480,6 +481,13 @@ export function InsarInversionTab({
   const [importingLocal, setImportingLocal] = useState<boolean>(false);
   const [dinsarQuickImportOpen, setDinsarQuickImportOpen] = useState<boolean>(false);
   const [dinsarQuickPathText, setDinsarQuickPathText] = useState<string>("");
+  const [dinsarQuickPathFocused, setDinsarQuickPathFocused] = useState<boolean>(false);
+  const activeDinsarPairKey = activeDinsarPair
+    ? `${activeDinsarPair.pair_id}:${activeDinsarPair.workspace_dir}`
+    : "";
+  useEffect(() => {
+    setDinsarQuickPathFocused(false);
+  }, [activeDinsarPairKey, currentStep, workflowFamily]);
   const [cfGridPanelOpen, setCfGridPanelOpen] = useState<boolean>(false);
   const [verifyingStackId, setVerifyingStackId] = useState<string | null>(null);
   const [removingStackId, setRemovingStackId] = useState<string | null>(null);
@@ -4803,15 +4811,23 @@ export function InsarInversionTab({
       {currentStep === "04" && (
         <div
           data-testid="insar-module-04-view"
-          className="flex-1 min-h-0 flex overflow-hidden"
+          className="flex-1 min-h-0 flex flex-col overflow-hidden bg-sp-surface @container"
         >
+          <div
+            data-testid="insar-step04-scroll-shell"
+            className="flex-1 min-h-0 flex flex-col overflow-y-auto @5xl:overflow-hidden"
+          >
+          <div
+            data-testid="insar-step04-layout-grid"
+            className="mx-auto w-full max-w-[1560px] @5xl:flex-1 @5xl:min-h-0 px-4 py-4 @5xl:px-5 grid grid-cols-1 @5xl:grid-cols-12 gap-5 items-start @5xl:items-stretch"
+          >
           {/* Left Parameter & Runtime Control Column */}
           {step04LeftPaneOpen && (
           <aside
             data-testid="insar-step04-left-pane"
-            className="w-[336px] xl:w-[368px] shrink-0 border-r border-sp-line bg-sp-canvas flex flex-col min-h-0"
+            className="@5xl:col-span-6 flex flex-col min-h-0 @5xl:h-full rounded-sp-md border border-sp-line bg-sp-canvas overflow-hidden"
           >
-            <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3">
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3.5">
               <div
                 data-testid="insar-step04-batch-status"
                 className={cn(
@@ -4875,24 +4891,49 @@ export function InsarInversionTab({
                 </div>
               )}
 
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="insar-coherence-thresh-input"
-                    className="text-[12px] font-medium text-sp-text-secondary"
-                  >
-                    {t("panels.hyp3.inversionCoherenceThreshLabel")}
-                  </label>
+              <div
+                data-testid="insar-step04-paired-coherence-ref"
+                className="grid grid-cols-1 sm:grid-cols-2 gap-3"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="insar-coherence-thresh-input"
+                      className="text-[12px] font-medium text-sp-text-secondary"
+                    >
+                      {t("panels.hyp3.inversionCoherenceThreshLabel")}
+                    </label>
+                  </div>
+                  <input
+                    id="insar-coherence-thresh-input"
+                    data-testid="insar-coherence-thresh-input"
+                    type="text"
+                    value={coherenceThresholdText}
+                    onChange={(e) => setCoherenceThresholdText(e.target.value)}
+                    placeholder="0.4"
+                    className="eo-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
+                  />
                 </div>
-                <input
-                  id="insar-coherence-thresh-input"
-                  data-testid="insar-coherence-thresh-input"
-                  type="text"
-                  value={coherenceThresholdText}
-                  onChange={(e) => setCoherenceThresholdText(e.target.value)}
-                  placeholder="0.4"
-                  className="eo-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
-                />
+
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="insar-ref-lalo-input"
+                      className="text-[12px] font-medium text-sp-text-secondary"
+                    >
+                      {t("panels.hyp3.inversionRefLaloLabel")}
+                    </label>
+                  </div>
+                  <input
+                    id="insar-ref-lalo-input"
+                    data-testid="insar-ref-lalo-input"
+                    type="text"
+                    value={referenceLalo}
+                    onChange={(e) => setReferenceLalo(e.target.value)}
+                    placeholder="auto / 19.43, -99.13"
+                    className="eo-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
+                  />
+                </div>
               </div>
 
               {activeStack?.source_kind === "nisar_gunw" && (
@@ -4961,252 +5002,240 @@ export function InsarInversionTab({
                 </section>
               )}
 
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="insar-ref-lalo-input"
-                    className="text-[12px] font-medium text-sp-text-secondary"
-                  >
-                    {t("panels.hyp3.inversionRefLaloLabel")}
-                  </label>
+              <div
+                data-testid="insar-step04-paired-tropo-unwrap"
+                className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex min-h-[26px] flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <label className="text-[12px] font-medium text-sp-text-secondary">
+                        {t("panels.hyp3.inversionTropoMethodLabel")}
+                      </label>
+                    </div>
+                    {onRecommendTropoMode && (
+                      <InsarAssistantTrigger
+                        scenario="tropo_mode"
+                        onTrigger={onRecommendTropoMode}
+                      />
+                    )}
+                  </div>
+                  <SpSelect
+                    data-testid="insar-tropo-method-select"
+                    value={tropoMethod}
+                    onChange={(value) => setTropoMethod(value as Hyp3MintpyTropoMethod)}
+                    options={[
+                      { value: "pyaps", label: t("panels.hyp3.inversionTropoPyaps") },
+                      { value: "opera", label: t("panels.hyp3.inversionTropoOpera") },
+                      { value: "gacos", label: t("panels.hyp3.inversionTropoGacos") },
+                      { value: "height_correlation", label: t("panels.hyp3.inversionTropoHeightCorrelation") },
+                      { value: "no", label: t("panels.hyp3.inversionTropoNo") },
+                    ]}
+                  />
                 </div>
-                <input
-                  id="insar-ref-lalo-input"
-                  data-testid="insar-ref-lalo-input"
-                  type="text"
-                  value={referenceLalo}
-                  onChange={(e) => setReferenceLalo(e.target.value)}
-                  placeholder="auto / 19.43, -99.13"
-                  className="eo-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
-                />
-              </div>
 
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex min-h-[26px] items-center justify-between gap-2">
                     <label className="text-[12px] font-medium text-sp-text-secondary">
-                      {t("panels.hyp3.inversionTropoMethodLabel")}
+                      {t("panels.hyp3.inversionUnwrapMethodLabel")}
                     </label>
                   </div>
-                  {onRecommendTropoMode && (
-                    <InsarAssistantTrigger
-                      scenario="tropo_mode"
-                      onTrigger={onRecommendTropoMode}
-                    />
-                  )}
+                  <SpSelect
+                    data-testid="insar-unwrap-method-select"
+                    value={
+                      unwrapErrorMethod === "bridging_phase_closure"
+                        ? "bridging+phase_closure"
+                        : unwrapErrorMethod
+                    }
+                    onChange={(value) =>
+                      setUnwrapErrorMethod(
+                        value as Hyp3MintpyUnwrapErrorMethod | "bridging+phase_closure",
+                      )
+                    }
+                    options={[
+                      { value: "no", label: t("panels.hyp3.inversionUnwrapNo") },
+                      { value: "bridging", label: t("panels.hyp3.inversionUnwrapBridging") },
+                      { value: "phase_closure", label: t("panels.hyp3.inversionUnwrapPhaseClosure") },
+                      { value: "bridging+phase_closure", label: t("panels.hyp3.inversionUnwrapBridgingPhaseClosure") },
+                    ]}
+                  />
                 </div>
-                <SpSelect
-                  data-testid="insar-tropo-method-select"
-                  value={tropoMethod}
-                  onChange={(value) => setTropoMethod(value as Hyp3MintpyTropoMethod)}
-                  options={[
-                    { value: "pyaps", label: t("panels.hyp3.inversionTropoPyaps") },
-                    { value: "opera", label: t("panels.hyp3.inversionTropoOpera") },
-                    { value: "gacos", label: t("panels.hyp3.inversionTropoGacos") },
-                    { value: "height_correlation", label: t("panels.hyp3.inversionTropoHeightCorrelation") },
-                    { value: "no", label: t("panels.hyp3.inversionTropoNo") },
-                  ]}
-                />
-                <p className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs leading-relaxed text-sp-text-secondary">
-                  {tropoMethod === "pyaps" && t("panels.hyp3.inversionTropoPyapsHint")}
-                  {tropoMethod === "opera" && t("panels.hyp3.inversionTropoOperaHint")}
-                  {tropoMethod === "gacos" && t("panels.hyp3.inversionTropoGacosHint")}
-                  {tropoMethod === "height_correlation" && t("panels.hyp3.inversionTropoHeightHint")}
-                  {tropoMethod === "no" && t("panels.hyp3.inversionTropoNoHint")}
-                </p>
-                {tropoMethod === "pyaps" && (
-                  <div className="space-y-1.5" data-testid="insar-era5-stage-panel">
-                    <button
-                      type="button"
-                      data-testid="insar-stage-era5-btn"
-                      disabled={stagingEra5}
-                      onClick={() => void handleStageEra5ViaArco()}
-                      className="eo-settings-btn-secondary h-7 w-full px-2 text-xs whitespace-nowrap disabled:opacity-45"
-                    >
-                      {stagingEra5 ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" strokeWidth={1.75} />
-                      ) : (
-                        <Download className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                      )}
-                      <span className="truncate">
-                        {stagingEra5
-                          ? t("panels.hyp3.weatherEra5StagingBtn")
-                          : t("panels.hyp3.weatherEra5StageBtn")}
-                      </span>
-                    </button>
-                    {era5StageError && (
-                      <div
-                        role="alert"
-                        data-testid="insar-era5-stage-error"
-                        className="rounded-sp-sm bg-sp-danger-bg px-2 py-1.5 text-xs text-sp-danger-text"
+
+                <div className="sm:col-span-2 space-y-2 min-w-0">
+                  <p className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs leading-relaxed text-sp-text-secondary">
+                    {tropoMethod === "pyaps" && t("panels.hyp3.inversionTropoPyapsHint")}
+                    {tropoMethod === "opera" && t("panels.hyp3.inversionTropoOperaHint")}
+                    {tropoMethod === "gacos" && t("panels.hyp3.inversionTropoGacosHint")}
+                    {tropoMethod === "height_correlation" && t("panels.hyp3.inversionTropoHeightHint")}
+                    {tropoMethod === "no" && t("panels.hyp3.inversionTropoNoHint")}
+                  </p>
+                  {tropoMethod === "pyaps" && (
+                    <div className="space-y-1.5" data-testid="insar-era5-stage-panel">
+                      <button
+                        type="button"
+                        data-testid="insar-stage-era5-btn"
+                        disabled={stagingEra5}
+                        onClick={() => void handleStageEra5ViaArco()}
+                        className="eo-settings-btn-secondary h-7 w-full px-2 text-xs whitespace-nowrap disabled:opacity-45"
                       >
-                        {era5StageError}
-                      </div>
-                    )}
-                    {(() => {
-                      const liveResolved = resolveWeatherQueryInputs();
-                      const activePlan =
-                        era5PlanState &&
-                        liveResolved.ok &&
-                        era5PlanState.snapshotKey === liveResolved.snapshotKey
-                          ? era5PlanState
-                          : null;
-                      if (!activePlan) return null;
-                        const planStatsText = t("panels.hyp3.weatherEra5PlanStats", {
-                          arco: activePlan.plan.arco_epoch_count,
-                          ecmwf: activePlan.plan.ecmwf_epoch_count,
-                          cds: activePlan.plan.cds_epoch_count,
-                          size: formatBytes(activePlan.plan.estimated_total_bytes),
-                        });
-                        const lastDotIdx = planStatsText.lastIndexOf(" · ");
-                        const rawAttr = activePlan.plan.attribution || "";
-                        const localizedAttr = /ARCO-ERA5/i.test(rawAttr)
-                          ? t("panels.hyp3.weatherEra5AttributionArco")
-                          : /ECMWF/i.test(rawAttr) && /CC-BY-4\.0/i.test(rawAttr)
-                            ? t("panels.hyp3.weatherEra5AttributionEcmwf")
-                            : rawAttr;
-                        return (
+                        {stagingEra5 ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" strokeWidth={1.75} />
+                        ) : (
+                          <Download className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                        )}
+                        <span className="truncate">
+                          {stagingEra5
+                            ? t("panels.hyp3.weatherEra5StagingBtn")
+                            : t("panels.hyp3.weatherEra5StageBtn")}
+                        </span>
+                      </button>
+                      {era5StageError && (
                         <div
-                          data-testid="insar-era5-stage-summary"
-                          className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 space-y-1 text-xs text-sp-text-secondary"
+                          role="alert"
+                          data-testid="insar-era5-stage-error"
+                          className="rounded-sp-sm bg-sp-danger-bg px-2 py-1.5 text-xs text-sp-danger-text"
                         >
-                          <div className="font-mono tabular-nums text-sp-text">
-                            {lastDotIdx >= 0 ? (
-                              <>
-                                <span>{planStatsText.slice(0, lastDotIdx + 3)}</span>
-                                <span className="whitespace-nowrap">
-                                  {planStatsText.slice(lastDotIdx + 3)}
-                                </span>
-                              </>
-                            ) : (
-                              planStatsText
+                          {era5StageError}
+                        </div>
+                      )}
+                      {(() => {
+                        const liveResolved = resolveWeatherQueryInputs();
+                        const activePlan =
+                          era5PlanState &&
+                          liveResolved.ok &&
+                          era5PlanState.snapshotKey === liveResolved.snapshotKey
+                            ? era5PlanState
+                            : null;
+                        if (!activePlan) return null;
+                          const planStatsText = t("panels.hyp3.weatherEra5PlanStats", {
+                            arco: activePlan.plan.arco_epoch_count,
+                            ecmwf: activePlan.plan.ecmwf_epoch_count,
+                            cds: activePlan.plan.cds_epoch_count,
+                            size: formatBytes(activePlan.plan.estimated_total_bytes),
+                          });
+                          const lastDotIdx = planStatsText.lastIndexOf(" · ");
+                          const rawAttr = activePlan.plan.attribution || "";
+                          const localizedAttr = /ARCO-ERA5/i.test(rawAttr)
+                            ? t("panels.hyp3.weatherEra5AttributionArco")
+                            : /ECMWF/i.test(rawAttr) && /CC-BY-4\.0/i.test(rawAttr)
+                              ? t("panels.hyp3.weatherEra5AttributionEcmwf")
+                              : rawAttr;
+                          return (
+                          <div
+                            data-testid="insar-era5-stage-summary"
+                            className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 space-y-1 text-xs text-sp-text-secondary"
+                          >
+                            <div className="font-mono tabular-nums text-sp-text">
+                              {lastDotIdx >= 0 ? (
+                                <>
+                                  <span>{planStatsText.slice(0, lastDotIdx + 3)}</span>
+                                  <span className="whitespace-nowrap">
+                                    {planStatsText.slice(lastDotIdx + 3)}
+                                  </span>
+                                </>
+                              ) : (
+                                planStatsText
+                              )}
+                            </div>
+                            {activePlan.isDateEstimate && (
+                              <div
+                                data-testid="insar-era5-date-estimate-warning"
+                                className="flex items-start gap-1 rounded-sp-sm bg-sp-warning-bg px-1.5 py-1 text-xs text-sp-warning-text"
+                              >
+                                <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>{t("panels.hyp3.weatherEra5DateEstimateWarning")}</span>
+                              </div>
+                            )}
+                            <div className="text-xs text-sp-text-muted" title={rawAttr || undefined}>
+                              {localizedAttr}
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  )}
+                  {tropoMethod === "gacos" && (() => {
+                    const baseDir = (
+                      workspaceResult?.workspace_dir ||
+                      activePipelineWs ||
+                      workspaceDir
+                    ).trim();
+                    const sep = baseDir && baseDir.includes("\\") ? "\\" : "/";
+                    const expectedGacosPath = baseDir
+                      ? `${baseDir.replace(/[\\/]+$/, "")}${sep}GACOS`
+                      : "<workspace>/GACOS";
+                    return (
+                      <div className="space-y-1.5" data-testid="insar-gacos-actions">
+                        <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 space-y-1">
+                          <div className="text-xs text-sp-text-muted">
+                            {t("panels.hyp3.inversionGacosDirLabel")}
+                          </div>
+                          <div className="flex items-center justify-between gap-1.5">
+                            <code
+                              data-testid="insar-gacos-expected-path"
+                              title={expectedGacosPath}
+                              className="font-mono text-xs text-sp-text truncate"
+                            >
+                              {expectedGacosPath}
+                            </code>
+                            {baseDir && (
+                              <button
+                                type="button"
+                                data-testid="insar-copy-gacos-path-btn"
+                                onClick={() => void handleCopyGacosPath()}
+                                title={t("panels.hyp3.inversionGacosCopyPathBtn")}
+                                aria-label={t("panels.hyp3.inversionGacosCopyPathBtn")}
+                                className="eo-settings-btn-secondary h-6 px-1.5 text-xs shrink-0"
+                              >
+                                <Copy className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                              </button>
                             )}
                           </div>
-                          {activePlan.isDateEstimate && (
-                            <div
-                              data-testid="insar-era5-date-estimate-warning"
-                              className="flex items-start gap-1 rounded-sp-sm bg-sp-warning-bg px-1.5 py-1 text-xs text-sp-warning-text"
-                            >
-                              <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
-                              <span>{t("panels.hyp3.weatherEra5DateEstimateWarning")}</span>
-                            </div>
-                          )}
-                          <div className="text-xs text-sp-text-muted" title={rawAttr || undefined}>
-                            {localizedAttr}
-                          </div>
                         </div>
-                      );
-                    })()}
-                  </div>
-                )}
-                {tropoMethod === "gacos" && (() => {
-                  const baseDir = (
-                    workspaceResult?.workspace_dir ||
-                    activePipelineWs ||
-                    workspaceDir
-                  ).trim();
-                  const sep = baseDir && baseDir.includes("\\") ? "\\" : "/";
-                  const expectedGacosPath = baseDir
-                    ? `${baseDir.replace(/[\\/]+$/, "")}${sep}GACOS`
-                    : "<workspace>/GACOS";
-                  return (
-                    <div className="space-y-1.5" data-testid="insar-gacos-actions">
-                      <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 space-y-1">
-                        <div className="text-xs text-sp-text-muted">
-                          {t("panels.hyp3.inversionGacosDirLabel")}
-                        </div>
-                        <div className="flex items-center justify-between gap-1.5">
-                          <code
-                            data-testid="insar-gacos-expected-path"
-                            title={expectedGacosPath}
-                            className="font-mono text-xs text-sp-text truncate"
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            data-testid="insar-open-gacos-dir-btn"
+                            disabled={!baseDir}
+                            title={
+                              baseDir
+                                ? t("panels.hyp3.inversionOpenGacosDir")
+                                : t("panels.hyp3.inversionGacosOpenDisabledTooltip")
+                            }
+                            onClick={() => void handleOpenGacosDir()}
+                            className="eo-settings-btn-secondary h-7 flex-1 px-2 text-xs whitespace-nowrap disabled:opacity-45"
                           >
-                            {expectedGacosPath}
-                          </code>
-                          {baseDir && (
+                            <FolderOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                            <span className="truncate">{t("panels.hyp3.inversionOpenGacosDir")}</span>
+                          </button>
+                          {onOpenGacosRequest && (
                             <button
                               type="button"
-                              data-testid="insar-copy-gacos-path-btn"
-                              onClick={() => void handleCopyGacosPath()}
-                              title={t("panels.hyp3.inversionGacosCopyPathBtn")}
-                              aria-label={t("panels.hyp3.inversionGacosCopyPathBtn")}
-                              className="eo-settings-btn-secondary h-6 px-1.5 text-xs shrink-0"
+                              data-testid="insar-open-gacos-request-btn"
+                              onClick={onOpenGacosRequest}
+                              className="eo-settings-btn-secondary h-7 flex-1 px-2 text-xs whitespace-nowrap"
                             >
-                              <Copy className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                              <FolderOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                              <span className="truncate">{t("panels.hyp3.inversionOpenGacosRequest")}</span>
                             </button>
                           )}
                         </div>
                       </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        <button
-                          type="button"
-                          data-testid="insar-open-gacos-dir-btn"
-                          disabled={!baseDir}
-                          title={
-                            baseDir
-                              ? t("panels.hyp3.inversionOpenGacosDir")
-                              : t("panels.hyp3.inversionGacosOpenDisabledTooltip")
-                          }
-                          onClick={() => void handleOpenGacosDir()}
-                          className="eo-settings-btn-secondary h-7 flex-1 px-2 text-xs whitespace-nowrap disabled:opacity-45"
-                        >
-                          <FolderOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                          <span className="truncate">{t("panels.hyp3.inversionOpenGacosDir")}</span>
-                        </button>
-                        {onOpenGacosRequest && (
-                          <button
-                            type="button"
-                            data-testid="insar-open-gacos-request-btn"
-                            onClick={onOpenGacosRequest}
-                            className="eo-settings-btn-secondary h-7 flex-1 px-2 text-xs whitespace-nowrap"
-                          >
-                            <FolderOpen className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                            <span className="truncate">{t("panels.hyp3.inversionOpenGacosRequest")}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-[12px] font-medium text-sp-text-secondary">
-                    {t("panels.hyp3.inversionUnwrapMethodLabel")}
-                  </label>
+                    );
+                  })()}
+                  {(unwrapErrorMethod === "bridging" ||
+                    unwrapErrorMethod === "bridging_phase_closure" ||
+                    unwrapErrorMethod === "bridging+phase_closure") && (
+                    <p className="rounded-sp-sm border border-sp-status-warning/30 bg-sp-warning-bg px-2.5 py-2 text-xs leading-relaxed text-sp-warning-text">
+                      {t("panels.hyp3.inversionUnwrapCaution")}
+                    </p>
+                  )}
                 </div>
-                <SpSelect
-                  data-testid="insar-unwrap-method-select"
-                  value={
-                    unwrapErrorMethod === "bridging_phase_closure"
-                      ? "bridging+phase_closure"
-                      : unwrapErrorMethod
-                  }
-                  onChange={(value) =>
-                    setUnwrapErrorMethod(
-                      value as Hyp3MintpyUnwrapErrorMethod | "bridging+phase_closure",
-                    )
-                  }
-                  options={[
-                    { value: "no", label: t("panels.hyp3.inversionUnwrapNo") },
-                    { value: "bridging", label: t("panels.hyp3.inversionUnwrapBridging") },
-                    { value: "phase_closure", label: t("panels.hyp3.inversionUnwrapPhaseClosure") },
-                    { value: "bridging+phase_closure", label: t("panels.hyp3.inversionUnwrapBridgingPhaseClosure") },
-                  ]}
-                />
-                {(unwrapErrorMethod === "bridging" ||
-                  unwrapErrorMethod === "bridging_phase_closure" ||
-                  unwrapErrorMethod === "bridging+phase_closure") && (
-                  <p className="rounded-sp-sm border border-sp-status-warning/30 bg-sp-warning-bg px-2.5 py-2 text-xs leading-relaxed text-sp-warning-text">
-                    {t("panels.hyp3.inversionUnwrapCaution")}
-                  </p>
-                )}
               </div>
             </div>
 
             {/* Single Unambiguous Primary Execution Footer */}
-            <div className="shrink-0 border-t border-sp-line bg-sp-surface p-3 space-y-2">
+            <div className="shrink-0 border-t border-sp-line bg-sp-surface px-4 py-3 space-y-2">
               {!probingEnv && !hasMintpy && (
                 <div
                   data-testid="insar-mintpy-blocking-hint"
@@ -5296,7 +5325,15 @@ export function InsarInversionTab({
           )}
 
           {/* Right Spacious Column: Authoritative Vertical 7-Stage MintPy Execution Timeline */}
-          <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-3.5 bg-sp-surface">
+          <div
+            data-testid="insar-step04-right-pane"
+            className={cn(
+              "min-w-0 @5xl:h-full @5xl:min-h-0 @5xl:overflow-y-auto space-y-3.5",
+              step04LeftPaneOpen
+                ? "@5xl:col-span-6"
+                : "@5xl:col-span-12 mx-auto w-full max-w-[1080px]",
+            )}
+          >
             {(pipelineError || pipelinePrescription) && (
               <div
                 role="alert"
@@ -5541,6 +5578,8 @@ export function InsarInversionTab({
               />
             </section>
           </div>
+          </div>
+          </div>
         </div>
       )}
 
@@ -5553,9 +5592,13 @@ export function InsarInversionTab({
         return (
         <div
           data-testid="insar-module-05-view"
-          className="flex-1 min-h-0 overflow-y-auto p-4 pb-6 bg-sp-surface"
+          className="flex-1 min-h-0 overflow-y-auto p-4 lg:p-5 pb-6 bg-sp-surface @container"
         >
           {showSbasResult && overviewData ? (
+            <div
+              data-testid="insar-step05-sbas-container"
+              className="mx-auto w-full max-w-[1440px]"
+            >
             <InsarMintpyResultPanel
               bottomSlot={
                 <InsarTimeSeriesDrawer
@@ -5767,160 +5810,203 @@ export function InsarInversionTab({
                   : undefined
               }
             />
+            </div>
           ) : showDinsarResult && activeDinsarPair ? (
             <div
               data-testid="insar-step05-dinsar-summary-card"
-              className="mx-auto max-w-3xl space-y-4 rounded-sp-md border border-sp-line bg-sp-card p-5"
+              className="mx-auto w-full max-w-[1280px] rounded-sp-md border border-sp-line bg-sp-card p-5 lg:p-6"
             >
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-sp-line pb-3">
-                <div className="space-y-0.5 min-w-0">
-                  <h2 className="text-sm font-semibold text-sp-text">
-                    {t("panels.hyp3.dinsarSummaryCardTitle")}
-                  </h2>
-                  <p className="font-mono text-xs text-sp-text-muted tabular-nums truncate">
-                    {activeDinsarPair.reference_date && activeDinsarPair.secondary_date
-                      ? `${activeDinsarPair.reference_date} → ${activeDinsarPair.secondary_date}`
-                      : activeDinsarPair.pair_id}
-                    {activeDinsarPair.pass_direction ? ` · ${activeDinsarPair.pass_direction}` : ""}
-                  </p>
-                </div>
-                {onReopenActiveDinsarMap && (
-                  <button
-                    type="button"
-                    data-testid="insar-step05-reopen-dinsar-map-btn"
-                    onClick={onReopenActiveDinsarMap}
-                    className="eo-settings-btn-primary h-8 px-3 text-xs whitespace-nowrap inline-flex items-center gap-1.5"
-                  >
-                    <MapIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                    <span>{t("panels.hyp3.dinsarReopenOnMapBtn")}</span>
-                  </button>
-                )}
-              </div>
-
-              {typeof activeDinsarPair.overlay_data_url === "string" &&
-                /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(
-                  activeDinsarPair.overlay_data_url.trim(),
-                ) && (
-                  <img
-                    src={activeDinsarPair.overlay_data_url}
-                    alt={activeDinsarPair.pair_id}
-                    data-testid="insar-step05-dinsar-preview-img"
-                    className="w-full max-h-[360px] object-contain rounded-sp-sm border border-sp-line bg-sp-canvas"
-                  />
-                )}
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs tabular-nums">
-                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2">
-                  <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricRange")}</div>
-                  <div className="font-mono font-semibold text-sp-text">
-                    {typeof activeDinsarPair.stats?.min_mm === "number"
-                      ? activeDinsarPair.stats.min_mm.toFixed(1)
-                      : "—"}{" "}
-                    ..{" "}
-                    {typeof activeDinsarPair.stats?.max_mm === "number"
-                      ? activeDinsarPair.stats.max_mm.toFixed(1)
-                      : "—"}
+              <div
+                data-testid="insar-step05-dinsar-hero-grid"
+                className="grid grid-cols-1 @5xl:grid-cols-12 gap-6 items-start"
+              >
+                {/* Left Column: Header metadata + Large crisp D-InSAR preview image */}
+                <div className="@5xl:col-span-7 space-y-3 min-w-0">
+                  <div className="space-y-0.5 min-w-0">
+                    <h2 className="text-sm font-semibold text-sp-text">
+                      {t("panels.hyp3.dinsarSummaryCardTitle")}
+                    </h2>
+                    <p className="font-mono text-xs text-sp-text-muted tabular-nums truncate">
+                      {activeDinsarPair.reference_date && activeDinsarPair.secondary_date
+                        ? `${activeDinsarPair.reference_date} → ${activeDinsarPair.secondary_date}`
+                        : activeDinsarPair.pair_id}
+                      {activeDinsarPair.pass_direction ? ` · ${activeDinsarPair.pass_direction}` : ""}
+                    </p>
                   </div>
-                  {typeof activeDinsarPair.stats?.p98_mm === "number" && (
-                    <div className="font-mono text-sp-text-muted">
-                      p98: {activeDinsarPair.stats.p98_mm.toFixed(1)} mm
+
+                  {typeof activeDinsarPair.overlay_data_url === "string" &&
+                    /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(
+                      activeDinsarPair.overlay_data_url.trim(),
+                    ) && (
+                      <img
+                        src={activeDinsarPair.overlay_data_url}
+                        alt={activeDinsarPair.pair_id}
+                        data-testid="insar-step05-dinsar-preview-img"
+                        className="w-full max-h-[460px] object-contain rounded-sp-sm border border-sp-line bg-sp-canvas"
+                      />
+                    )}
+                </div>
+
+                {/* Right Column: Prominent CTA + 2x2 KPI metrics + compact HyP3 loader */}
+                <div className="@5xl:col-span-5 space-y-4 min-w-0 flex flex-col">
+                  {onReopenActiveDinsarMap && (
+                    <button
+                      type="button"
+                      data-testid="insar-step05-reopen-dinsar-map-btn"
+                      onClick={onReopenActiveDinsarMap}
+                      className="eo-settings-btn-primary h-9 w-full px-4 text-xs font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5"
+                    >
+                      <MapIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                      <span>{t("panels.hyp3.dinsarReopenOnMapBtn")}</span>
+                    </button>
+                  )}
+
+                  <div
+                    data-testid="insar-step05-dinsar-kpi-grid"
+                    className="grid grid-cols-2 gap-3 text-xs tabular-nums"
+                  >
+                    <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-2.5">
+                      <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricRange")}</div>
+                      <div className="mt-0.5 font-mono font-semibold text-sp-text">
+                        {typeof activeDinsarPair.stats?.min_mm === "number"
+                          ? activeDinsarPair.stats.min_mm.toFixed(1)
+                          : "—"}{" "}
+                        ..{" "}
+                        {typeof activeDinsarPair.stats?.max_mm === "number"
+                          ? activeDinsarPair.stats.max_mm.toFixed(1)
+                          : "—"}
+                      </div>
+                      {typeof activeDinsarPair.stats?.p98_mm === "number" && (
+                        <div className="font-mono text-sp-text-muted">
+                          p98: {activeDinsarPair.stats.p98_mm.toFixed(1)} mm
+                        </div>
+                      )}
+                    </div>
+                    <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-2.5">
+                      <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricMedianCoh")}</div>
+                      <div className="mt-0.5 font-mono font-semibold text-sp-text">
+                        {typeof activeDinsarPair.stats?.median_coherence === "number"
+                          ? activeDinsarPair.stats.median_coherence.toFixed(3)
+                          : "—"}
+                      </div>
+                    </div>
+                    <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-2.5">
+                      <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricBaseline")}</div>
+                      <div className="mt-0.5 font-mono font-semibold text-sp-text truncate">
+                        {typeof activeDinsarPair.baseline_m === "number"
+                          ? `${activeDinsarPair.baseline_m.toFixed(1)} m`
+                          : "—"}
+                        {activeDinsarPair.pass_direction ? ` · ${activeDinsarPair.pass_direction}` : ""}
+                      </div>
+                    </div>
+                    <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-2.5">
+                      <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricRefPoint")}</div>
+                      <div className="mt-0.5 font-mono font-semibold text-sp-text truncate">
+                        {activeDinsarPair.reference_lat != null && activeDinsarPair.reference_lon != null
+                          ? `${activeDinsarPair.reference_lat.toFixed(3)}, ${activeDinsarPair.reference_lon.toFixed(3)}`
+                          : "—"}
+                      </div>
+                    </div>
+                  </div>
+
+                  {onOpenLocalHyp3DinsarPair && (
+                    <div
+                      data-testid="insar-step05-hyp3-pair-bar"
+                      className="rounded-sp-md border border-sp-line bg-sp-canvas p-3 space-y-2"
+                    >
+                      <div className="text-xs font-medium text-sp-text">
+                        {t("panels.hyp3.openLocalHyp3PairBtn")}
+                      </div>
+                      <div className="relative">
+                        <input
+                          type="text"
+                          data-testid="insar-step05-hyp3-pair-input"
+                          value={dinsarQuickPathText}
+                          onChange={(e) => setDinsarQuickPathText(e.target.value)}
+                          onFocus={() => setDinsarQuickPathFocused(true)}
+                          onBlur={() => setDinsarQuickPathFocused(false)}
+                          placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
+                          title={dinsarQuickPathText || undefined}
+                          className={cn(
+                            "eo-settings-input h-8 w-full px-2.5 font-mono text-xs",
+                            !dinsarQuickPathFocused &&
+                              dinsarQuickPathText.trim() &&
+                              "text-transparent caret-transparent",
+                          )}
+                        />
+                        {!dinsarQuickPathFocused && dinsarQuickPathText.trim() && (
+                          <div
+                            data-testid="insar-step05-hyp3-pair-path-display"
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-0 flex items-center px-2.5 font-mono text-xs text-sp-text"
+                          >
+                            <MiddleTruncateText
+                              text={dinsarQuickPathText}
+                              suffixLength={28}
+                              title={dinsarQuickPathText}
+                              className="w-full"
+                            />
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid="insar-step05-hyp3-pair-browse-folder-btn"
+                            disabled={openingLocalHyp3Pair}
+                            onClick={async () => {
+                              if (!isTauriDesktopHost()) return;
+                              const picked = await pickDirectory(t("panels.hyp3.openLocalHyp3PairBtn"));
+                              if (picked?.ok && picked.path) {
+                                setDinsarQuickPathText(picked.path);
+                                setDinsarQuickPathFocused(false);
+                                void onOpenLocalHyp3DinsarPair(picked.path);
+                              }
+                            }}
+                            className="eo-settings-btn-secondary h-7 px-2 text-xs"
+                          >
+                            {t("panels.hyp3.openLocalHyp3PairBrowseFolder")}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="insar-step05-hyp3-pair-browse-zip-btn"
+                            disabled={openingLocalHyp3Pair}
+                            onClick={async () => {
+                              if (!isTauriDesktopHost()) return;
+                              const picked = await pickOpenFile(
+                                t("panels.hyp3.openLocalHyp3PairBtn"),
+                                ["zip"],
+                              );
+                              if (picked?.ok && picked.path) {
+                                setDinsarQuickPathText(picked.path);
+                                setDinsarQuickPathFocused(false);
+                                void onOpenLocalHyp3DinsarPair(picked.path);
+                              }
+                            }}
+                            className="eo-settings-btn-secondary h-7 px-2 text-xs"
+                          >
+                            {t("panels.hyp3.openLocalHyp3PairBrowseZip")}
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="insar-step05-hyp3-pair-submit-btn"
+                          disabled={openingLocalHyp3Pair || !dinsarQuickPathText.trim()}
+                          onClick={() => {
+                            setDinsarQuickPathFocused(false);
+                            void onOpenLocalHyp3DinsarPair(dinsarQuickPathText.trim());
+                          }}
+                          className="eo-settings-btn-secondary h-7 px-3 text-xs disabled:opacity-45"
+                        >
+                          {openingLocalHyp3Pair && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                          <span>{t("panels.hyp3.openLocalHyp3PairSubmit")}</span>
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
-                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2">
-                  <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricMedianCoh")}</div>
-                  <div className="font-mono font-semibold text-sp-text">
-                    {typeof activeDinsarPair.stats?.median_coherence === "number"
-                      ? activeDinsarPair.stats.median_coherence.toFixed(3)
-                      : "—"}
-                  </div>
-                </div>
-                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2">
-                  <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricBaseline")}</div>
-                  <div className="font-mono font-semibold text-sp-text truncate">
-                    {typeof activeDinsarPair.baseline_m === "number"
-                      ? `${activeDinsarPair.baseline_m.toFixed(1)} m`
-                      : "—"}
-                    {activeDinsarPair.pass_direction ? ` · ${activeDinsarPair.pass_direction}` : ""}
-                  </div>
-                </div>
-                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2">
-                  <div className="text-sp-text-muted">{t("panels.hyp3.dinsarMetricRefPoint")}</div>
-                  <div className="font-mono font-semibold text-sp-text truncate">
-                    {activeDinsarPair.reference_lat != null && activeDinsarPair.reference_lon != null
-                      ? `${activeDinsarPair.reference_lat.toFixed(3)}, ${activeDinsarPair.reference_lon.toFixed(3)}`
-                      : "—"}
-                  </div>
-                </div>
               </div>
-
-              {onOpenLocalHyp3DinsarPair && (
-                <div
-                  data-testid="insar-step05-hyp3-pair-bar"
-                  className="rounded-sp-md border border-sp-line bg-sp-canvas p-2.5 space-y-2"
-                >
-                  <div className="text-xs font-medium text-sp-text">
-                    {t("panels.hyp3.openLocalHyp3PairBtn")}
-                  </div>
-                  <input
-                    type="text"
-                    data-testid="insar-step05-hyp3-pair-input"
-                    value={dinsarQuickPathText}
-                    onChange={(e) => setDinsarQuickPathText(e.target.value)}
-                    placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
-                    className="eo-settings-input h-8 w-full px-2.5 font-mono text-xs"
-                  />
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        data-testid="insar-step05-hyp3-pair-browse-folder-btn"
-                        disabled={openingLocalHyp3Pair}
-                        onClick={async () => {
-                          if (!isTauriDesktopHost()) return;
-                          const picked = await pickDirectory(t("panels.hyp3.openLocalHyp3PairBtn"));
-                          if (picked?.ok && picked.path) {
-                            setDinsarQuickPathText(picked.path);
-                            void onOpenLocalHyp3DinsarPair(picked.path);
-                          }
-                        }}
-                        className="eo-settings-btn-secondary h-7 px-2 text-xs"
-                      >
-                        {t("panels.hyp3.openLocalHyp3PairBrowseFolder")}
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="insar-step05-hyp3-pair-browse-zip-btn"
-                        disabled={openingLocalHyp3Pair}
-                        onClick={async () => {
-                          if (!isTauriDesktopHost()) return;
-                          const picked = await pickOpenFile(
-                            t("panels.hyp3.openLocalHyp3PairBtn"),
-                            ["zip"],
-                          );
-                          if (picked?.ok && picked.path) {
-                            setDinsarQuickPathText(picked.path);
-                            void onOpenLocalHyp3DinsarPair(picked.path);
-                          }
-                        }}
-                        className="eo-settings-btn-secondary h-7 px-2 text-xs"
-                      >
-                        {t("panels.hyp3.openLocalHyp3PairBrowseZip")}
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      data-testid="insar-step05-hyp3-pair-submit-btn"
-                      disabled={openingLocalHyp3Pair || !dinsarQuickPathText.trim()}
-                      onClick={() => void onOpenLocalHyp3DinsarPair(dinsarQuickPathText.trim())}
-                      className="eo-settings-btn-primary h-7 px-3 text-xs disabled:opacity-45"
-                    >
-                      {openingLocalHyp3Pair && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                      <span>{t("panels.hyp3.openLocalHyp3PairSubmit")}</span>
-                    </button>
-                  </div>
-                </div>
-              )}
             </div>
           ) : (
             <div className="h-full flex flex-col items-center justify-center py-12 gap-3">
@@ -5972,14 +6058,38 @@ export function InsarInversionTab({
                       data-testid="insar-step05-hyp3-pair-bar"
                       className="w-full rounded-sp-md border border-sp-line bg-sp-canvas p-2.5 space-y-2"
                     >
-                      <input
-                        type="text"
-                        data-testid="insar-step05-hyp3-pair-input"
-                        value={dinsarQuickPathText}
-                        onChange={(e) => setDinsarQuickPathText(e.target.value)}
-                        placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
-                        className="eo-settings-input h-8 w-full px-2.5 font-mono text-xs"
-                      />
+                      <div className="relative">
+                        <input
+                          type="text"
+                          data-testid="insar-step05-hyp3-pair-input"
+                          value={dinsarQuickPathText}
+                          onChange={(e) => setDinsarQuickPathText(e.target.value)}
+                          onFocus={() => setDinsarQuickPathFocused(true)}
+                          onBlur={() => setDinsarQuickPathFocused(false)}
+                          placeholder={t("panels.hyp3.openLocalHyp3PairPlaceholder")}
+                          title={dinsarQuickPathText || undefined}
+                          className={cn(
+                            "eo-settings-input h-8 w-full px-2.5 font-mono text-xs",
+                            !dinsarQuickPathFocused &&
+                              dinsarQuickPathText.trim() &&
+                              "text-transparent caret-transparent",
+                          )}
+                        />
+                        {!dinsarQuickPathFocused && dinsarQuickPathText.trim() && (
+                          <div
+                            data-testid="insar-step05-hyp3-pair-path-display"
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-0 flex items-center px-2.5 font-mono text-xs text-sp-text"
+                          >
+                            <MiddleTruncateText
+                              text={dinsarQuickPathText}
+                              suffixLength={28}
+                              title={dinsarQuickPathText}
+                              className="w-full"
+                            />
+                          </div>
+                        )}
+                      </div>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
                           <button
@@ -5993,6 +6103,7 @@ export function InsarInversionTab({
                               );
                               if (picked?.ok && picked.path) {
                                 setDinsarQuickPathText(picked.path);
+                                setDinsarQuickPathFocused(false);
                                 void onOpenLocalHyp3DinsarPair(picked.path);
                               }
                             }}
@@ -6012,6 +6123,7 @@ export function InsarInversionTab({
                               );
                               if (picked?.ok && picked.path) {
                                 setDinsarQuickPathText(picked.path);
+                                setDinsarQuickPathFocused(false);
                                 void onOpenLocalHyp3DinsarPair(picked.path);
                               }
                             }}
@@ -6024,7 +6136,10 @@ export function InsarInversionTab({
                           type="button"
                           data-testid="insar-step05-hyp3-pair-submit-btn"
                           disabled={openingLocalHyp3Pair || !dinsarQuickPathText.trim()}
-                          onClick={() => void onOpenLocalHyp3DinsarPair(dinsarQuickPathText.trim())}
+                          onClick={() => {
+                            setDinsarQuickPathFocused(false);
+                            void onOpenLocalHyp3DinsarPair(dinsarQuickPathText.trim());
+                          }}
                           className="eo-settings-btn-primary h-7 px-3 text-xs disabled:opacity-45"
                         >
                           {openingLocalHyp3Pair && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -6040,7 +6155,13 @@ export function InsarInversionTab({
 
           {/* CF-1.8 Data Cube launcher reachable in BOTH empty AND populated Module 05 */}
           {cfGridInspection && (
-            <div className="mt-4 flex flex-col items-start gap-2 w-full">
+            <div
+              data-testid="insar-step05-cf-grid-container"
+              className={cn(
+                "mx-auto mt-4 flex w-full flex-col items-start gap-2",
+                showDinsarResult ? "max-w-[1280px]" : "max-w-[1440px]",
+              )}
+            >
               {!cfGridPanelOpen && (
                 <button
                   type="button"
@@ -6130,37 +6251,68 @@ export function InsarInversionTab({
         className="h-7 shrink-0 border-t border-sp-line bg-sp-canvas px-3 flex items-center justify-between gap-3 text-xs text-sp-text-secondary"
       >
         <div className="flex items-center gap-3 min-w-0 truncate">
-          {(effectiveStack?.name || linkedWorkspaceName) && (
-            <span className="truncate text-sp-text-secondary">
-              {effectiveStack ? effectiveStack.name : linkedWorkspaceName}
-            </span>
-          )}
-          {(overviewData?.crs_epsg ?? effectiveStack?.crs_epsg) && (
-            <span>EPSG:{overviewData?.crs_epsg ?? effectiveStack?.crs_epsg}</span>
-          )}
-          {overviewData?.shape && overviewData.shape.length >= 2 && (
-            <span>
-              {overviewData.shape[1]}×{overviewData.shape[0]}
-            </span>
-          )}
-          {overviewData?.dates && overviewData.dates.length > 0 && (
-            <span>
-              {t("panels.hyp3.inversionEpochsBadge", {
-                count: String(overviewData.dates.length),
-              })}
-            </span>
-          )}
-          {overviewData?.reference_date && (
-            <span>
-              {t("panels.hyp3.inversionReferenceBadge", {
-                date: overviewData.reference_date,
-              })}
-            </span>
-          )}
-          {pipelineStatus?.timeseries_base_sha256 && (
-            <span title={`timeseries_base.h5 SHA-256: ${pipelineStatus.timeseries_base_sha256}`}>
-              base {pipelineStatus.timeseries_base_sha256.slice(0, 8)}
-            </span>
+          {workflowFamily === "dinsar" ? (
+            activeDinsarPair ? (
+              <>
+                <span className="truncate font-mono text-sp-text-secondary tabular-nums">
+                  {activeDinsarPair.reference_date && activeDinsarPair.secondary_date
+                    ? `${activeDinsarPair.reference_date} → ${activeDinsarPair.secondary_date}`
+                    : activeDinsarPair.pair_id}
+                </span>
+                {activeDinsarPair.pass_direction && (
+                  <span>{activeDinsarPair.pass_direction}</span>
+                )}
+                {typeof activeDinsarPair.baseline_m === "number" && (
+                  <span className="font-mono tabular-nums">
+                    {activeDinsarPair.baseline_m.toFixed(1)} m
+                  </span>
+                )}
+                {typeof activeDinsarPair.stats?.median_coherence === "number" && (
+                  <span className="font-mono tabular-nums">
+                    γ {activeDinsarPair.stats.median_coherence.toFixed(3)}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="truncate text-sp-text-secondary">
+                {t("panels.hyp3.statusBarDinsarIdle")}
+              </span>
+            )
+          ) : (
+            <>
+              {(effectiveStack?.name || linkedWorkspaceName) && (
+                <span className="truncate text-sp-text-secondary">
+                  {effectiveStack ? effectiveStack.name : linkedWorkspaceName}
+                </span>
+              )}
+              {(overviewData?.crs_epsg ?? effectiveStack?.crs_epsg) && (
+                <span>EPSG:{overviewData?.crs_epsg ?? effectiveStack?.crs_epsg}</span>
+              )}
+              {overviewData?.shape && overviewData.shape.length >= 2 && (
+                <span>
+                  {overviewData.shape[1]}×{overviewData.shape[0]}
+                </span>
+              )}
+              {overviewData?.dates && overviewData.dates.length > 0 && (
+                <span>
+                  {t("panels.hyp3.inversionEpochsBadge", {
+                    count: String(overviewData.dates.length),
+                  })}
+                </span>
+              )}
+              {overviewData?.reference_date && (
+                <span>
+                  {t("panels.hyp3.inversionReferenceBadge", {
+                    date: overviewData.reference_date,
+                  })}
+                </span>
+              )}
+              {pipelineStatus?.timeseries_base_sha256 && (
+                <span title={`timeseries_base.h5 SHA-256: ${pipelineStatus.timeseries_base_sha256}`}>
+                  base {pipelineStatus.timeseries_base_sha256.slice(0, 8)}
+                </span>
+              )}
+            </>
           )}
         </div>
         {diagnosticCount > 0 ? (

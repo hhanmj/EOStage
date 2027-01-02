@@ -18,6 +18,7 @@ export interface StretchRangeControlProps {
   zeroAnchored?: boolean;
   onChange: (next: InsarStretchSpec) => void;
   disabled?: boolean;
+  compactInline?: boolean;
   testIdPrefix?: string;
   className?: string;
 }
@@ -41,6 +42,7 @@ export function StretchRangeControl({
   zeroAnchored = true,
   onChange,
   disabled = false,
+  compactInline = false,
   testIdPrefix = "stretch-range",
   className,
 }: StretchRangeControlProps) {
@@ -173,7 +175,10 @@ export function StretchRangeControl({
     <div
       data-testid={`${testIdPrefix}-control`}
       data-mode={value.mode}
-      className={cn("space-y-1.5 text-xs", className)}
+      className={cn(
+        compactInline ? "flex flex-wrap items-center gap-2 text-xs" : "space-y-1.5 text-xs",
+        className,
+      )}
     >
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div
@@ -225,7 +230,7 @@ export function StretchRangeControl({
       {value.mode === "auto" && autoVabs != null && Number.isFinite(autoVabs) && autoVabs > 0 && (
         <div
           data-testid={`${testIdPrefix}-auto-hint`}
-          className="text-xs font-mono tabular-nums text-sp-text-muted"
+          className="text-xs font-mono tabular-nums text-sp-text-muted whitespace-nowrap"
         >
           {t("panels.insarWorkbench.stretchAutoHint", {
             vabs: formatInputNum(autoVabs, "20"),

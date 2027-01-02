@@ -255,7 +255,7 @@ export function InsarWorkflowStepper({
             type="button"
             data-testid="insar-env-setup-earthdata-btn"
             onClick={onOpenAccountSettings}
-            className="inline-flex h-7 max-w-[180px] items-center gap-1.5 rounded-sp-sm border border-sp-warning-text/35 bg-sp-warning-bg/70 px-2.5 text-xs font-medium text-sp-warning-text hover:bg-sp-warning-bg whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex h-7 max-w-[260px] lg:max-w-none items-center gap-1.5 rounded-sp-sm border border-sp-warning-text/35 bg-sp-warning-bg/70 px-2.5 text-xs font-medium text-sp-warning-text hover:bg-sp-warning-bg whitespace-nowrap shrink-0 cursor-pointer"
             title={`${t("panels.hyp3.envEarthdataLabel")} · ${creditsSummary}`}
           >
             <span
