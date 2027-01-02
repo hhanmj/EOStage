@@ -1864,32 +1864,46 @@ fn run_in_background(
                     let duration_ms = out.duration_ms.max(t0.elapsed().as_millis() as u64);
                     let status = out.status;
                     if out.lineage_entry_id.is_empty() {
-                        if !out.logs.stderr.trim().is_empty() {
-                            sink("stderr", &out.logs.stderr);
+                        let is_physics_blocked = out
+                            .physics_guard
+                            .as_ref()
+                            .is_some_and(|pg| pg.has_blocking());
+                        let already_emitted = emitted_stderr
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(tail) = select_unemitted_stderr_tail(
+                            &out.logs.stderr,
+                            &already_emitted,
+                            is_physics_blocked,
+                        ) {
+                            sink("stderr", &tail);
                         }
-                        let _ = append_lineage_entry(
-                            &pol.lineage_log,
-                            LineageEntry {
-                                schema_version: 1,
-                                lineage_entry_id: format!("le-{run_id}"),
-                                run_id: run_id.clone(),
-                                workspace_id: workspace_id.clone(),
-                                session_id: (!art.session_id.trim().is_empty())
-                                    .then(|| art.session_id.clone()),
-                                target_id: "local".into(),
-                                timestamp_utc: chrono::Utc::now()
-                                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                                script: GeoComputeScriptInfo {
-                                    rel_path: art.script_rel_path.clone(),
-                                    sha256: snap.script_sha256.clone(),
+                        if should_backfill_local_lineage(&out) {
+                            let _ = append_lineage_entry(
+                                &pol.lineage_log,
+                                LineageEntry {
+                                    schema_version: 1,
+                                    lineage_entry_id: format!("le-{run_id}"),
+                                    run_id: run_id.clone(),
+                                    workspace_id: workspace_id.clone(),
+                                    session_id: (!art.session_id.trim().is_empty())
+                                        .then(|| art.session_id.clone()),
+                                    target_id: "local".into(),
+                                    timestamp_utc: chrono::Utc::now()
+                                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                                    script: GeoComputeScriptInfo {
+                                        rel_path: art.script_rel_path.clone(),
+                                        sha256: snap.script_sha256.clone(),
+                                    },
+                                    args: cli_args.clone(),
+                                    exit_code: out.exit_code,
+                                    duration_ms,
+                                    code_runner_meta: Some(meta.clone()),
+                                    ..Default::default()
                                 },
-                                args: cli_args.clone(),
-                                exit_code: out.exit_code,
-                                duration_ms,
-                                code_runner_meta: Some(meta.clone()),
-                                ..Default::default()
-                            },
-                        );
+                            );
+                        }
                     }
                     let (error_line, error_summary) = if status == GeoComputeStatus::Succeeded {
                         (None, None)
@@ -1951,29 +1965,31 @@ fn run_in_background(
                     let red_err = redact_code_runner_log(&e, Some(&ctx.root));
                     emit_redacted_error_to_sink_dedup(&sink, &emitted_stderr, &red_err);
                     persist_error_run_log(&ctx.root, &pol, &run_id, &red_err);
-                    let _ = append_lineage_entry(
-                        &pol.lineage_log,
-                        LineageEntry {
-                            schema_version: 1,
-                            lineage_entry_id: format!("le-{run_id}"),
-                            run_id: run_id.clone(),
-                            workspace_id,
-                            session_id: (!art.session_id.trim().is_empty())
-                                .then(|| art.session_id.clone()),
-                            target_id: "local".into(),
-                            timestamp_utc: chrono::Utc::now()
-                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                            script: GeoComputeScriptInfo {
-                                rel_path: art.script_rel_path.clone(),
-                                sha256: snap.script_sha256.clone(),
+                    if should_backfill_local_error_lineage(&e) {
+                        let _ = append_lineage_entry(
+                            &pol.lineage_log,
+                            LineageEntry {
+                                schema_version: 1,
+                                lineage_entry_id: format!("le-{run_id}"),
+                                run_id: run_id.clone(),
+                                workspace_id,
+                                session_id: (!art.session_id.trim().is_empty())
+                                    .then(|| art.session_id.clone()),
+                                target_id: "local".into(),
+                                timestamp_utc: chrono::Utc::now()
+                                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                                script: GeoComputeScriptInfo {
+                                    rel_path: art.script_rel_path.clone(),
+                                    sha256: snap.script_sha256.clone(),
+                                },
+                                args: cli_args,
+                                exit_code: -1,
+                                duration_ms,
+                                code_runner_meta: Some(meta),
+                                ..Default::default()
                             },
-                            args: cli_args,
-                            exit_code: -1,
-                            duration_ms,
-                            code_runner_meta: Some(meta),
-                            ..Default::default()
-                        },
-                    );
+                        );
+                    }
                     let _ = st.record_run_result(
                         &art.script_id,
                         snap.version,
@@ -2117,6 +2133,52 @@ fn run_in_background(
         }
         ScriptComputeTarget::CloudOpeneo { .. } => {}
     }
+}
+
+/// Returns `true` only when a local `geo_compute` output with an empty
+/// `lineage_entry_id` may be backfilled into `.eostage/lineage.jsonl`.
+/// Runs blocked by the physics guard must never pollute the lineage ledger.
+fn should_backfill_local_lineage(out: &GeoComputeOutput) -> bool {
+    !out.physics_guard
+        .as_ref()
+        .is_some_and(|pg| pg.has_blocking())
+}
+
+/// Returns `true` only when a local `geo_compute` error may append a fallback
+/// failure entry to `.eostage/lineage.jsonl`. Manifest, lineage persistence,
+/// or post-flight quarantine directory failures must not emit duplicate or
+/// conflicting lineage records.
+fn should_backfill_local_error_lineage(err: &str) -> bool {
+    !err.contains("GEO_COMPUTE_LINEAGE_FAILED")
+        && !err.contains("GEO_COMPUTE_MANIFEST_FAILED")
+        && !err.contains("GEO_COMPUTE_QUARANTINE_DIR_FAILED")
+}
+
+/// Deduplicates final `stderr` emission when the worker already streamed
+/// stderr chunks and post-flight physics guard appended a `GEO_COMPUTE_PHYSICS_BLOCKED`
+/// tail line.
+fn select_unemitted_stderr_tail(
+    full_stderr: &str,
+    already_emitted: &str,
+    is_physics_blocked: bool,
+) -> Option<String> {
+    let trimmed = full_stderr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_physics_blocked && !already_emitted.trim().is_empty() {
+        let tail_lines: Vec<&str> = full_stderr
+            .lines()
+            .filter(|line| {
+                line.contains("GEO_COMPUTE_PHYSICS_BLOCKED") && !already_emitted.contains(line)
+            })
+            .collect();
+        if tail_lines.is_empty() {
+            return None;
+        }
+        return Some(tail_lines.join("\n"));
+    }
+    Some(full_stderr.to_owned())
 }
 
 #[cfg(test)]
@@ -3316,5 +3378,93 @@ mod tests {
         // Unquoted mid-sentence prose after non-spaced Windows user must not be over-redacted.
         let prose = scrub_home_prefixes(r"failed at C:\Users\Bob and quit");
         assert_eq!(prose, "failed at <drive>:/Users/<user> and quit");
+    }
+
+    #[test]
+    fn local_lineage_backfill_guards_block_physics_and_persistence_failures() {
+        use insar_agent::geo_compute::GeoComputeLogs;
+        use insar_agent::physics_guard::{
+            GuardrailSeverity, PhysicsDomain, PhysicsFinding, PhysicsGuardReport, PhysicsStage,
+        };
+
+        let mut blocked_out = GeoComputeOutput {
+            run_id: "r-blocked".into(),
+            workspace_id: "ws".into(),
+            target_id: "local".into(),
+            status: GeoComputeStatus::Failed,
+            exit_code: 2,
+            duration_ms: 10,
+            script: GeoComputeScriptInfo {
+                rel_path: "scripts/demo.py".into(),
+                sha256: "0".repeat(64),
+            },
+            env_fingerprint: Default::default(),
+            logs: GeoComputeLogs {
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+                complete: true,
+                full_log_rel_path: None,
+            },
+            artifacts: Vec::new(),
+            lineage_entry_id: String::new(),
+            physics_guard: Some(PhysicsGuardReport::from_findings(vec![PhysicsFinding {
+                rule_id: "PHY-CRS-003".into(),
+                domain: PhysicsDomain::Crs,
+                stage: PhysicsStage::PostProbe,
+                severity: GuardrailSeverity::Block,
+                artifact_rel_path: Some("scratch/outputs/a.tif".into()),
+                observed: serde_json::json!({"crs": null}),
+                message: "Missing CRS".into(),
+                repair_hint: None,
+            }])),
+            quarantined_artifacts: Vec::new(),
+            quarantine_diagnostics: Vec::new(),
+            persistence_error: None,
+        };
+        assert!(
+            !should_backfill_local_lineage(&blocked_out),
+            "blocking physics_guard must never be backfilled into lineage.jsonl"
+        );
+
+        blocked_out.physics_guard = Some(PhysicsGuardReport::from_findings(vec![PhysicsFinding {
+            rule_id: "PHY-WARN-001".into(),
+            domain: PhysicsDomain::Opt,
+            stage: PhysicsStage::PostProbe,
+            severity: GuardrailSeverity::Warn,
+            artifact_rel_path: None,
+            observed: serde_json::json!({}),
+            message: "Advisory".into(),
+            repair_hint: None,
+        }]));
+        assert!(should_backfill_local_lineage(&blocked_out));
+
+        blocked_out.physics_guard = None;
+        assert!(should_backfill_local_lineage(&blocked_out));
+
+        assert!(!should_backfill_local_error_lineage(
+            "GEO_COMPUTE_MANIFEST_FAILED: disk full"
+        ));
+        assert!(!should_backfill_local_error_lineage(
+            "GEO_COMPUTE_LINEAGE_FAILED: permission denied"
+        ));
+        assert!(!should_backfill_local_error_lineage(
+            "GEO_COMPUTE_QUARANTINE_DIR_FAILED: symlinked ancestor"
+        ));
+        assert!(should_backfill_local_error_lineage(
+            "GEO_COMPUTE_EXEC_FAILED: process crashed"
+        ));
+
+        // Post-flight block with already-streamed stderr emits only the unemitted block line.
+        let full = "worker warning line\nGEO_COMPUTE_PHYSICS_BLOCKED (PHY-CRS-003): [PHY-CRS-003] missing CRS";
+        assert_eq!(
+            select_unemitted_stderr_tail(full, "worker warning line\n", true).as_deref(),
+            Some("GEO_COMPUTE_PHYSICS_BLOCKED (PHY-CRS-003): [PHY-CRS-003] missing CRS")
+        );
+        assert_eq!(select_unemitted_stderr_tail(full, full, true), None);
+        assert_eq!(
+            select_unemitted_stderr_tail(full, "", true).as_deref(),
+            Some(full)
+        );
     }
 }

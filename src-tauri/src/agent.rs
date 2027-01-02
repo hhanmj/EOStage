@@ -5573,6 +5573,33 @@ impl DesktopGeeAgentService {
                         }
                     }
                 }
+                if let Some(diags) = val
+                    .get_mut("quarantine_diagnostics")
+                    .and_then(Value::as_array_mut)
+                {
+                    for item in diags.iter_mut() {
+                        if let Some(s) = item.as_str() {
+                            let scrubbed = crate::compute_local::redact_paths_preserve_trace(
+                                s,
+                                Some(&ws_root_for_scrub),
+                            );
+                            *item = json!(scrubbed);
+                        }
+                    }
+                }
+                if let Some(perr) = val
+                    .get("persistence_error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    let scrubbed = crate::compute_local::redact_paths_preserve_trace(
+                        &perr,
+                        Some(&ws_root_for_scrub),
+                    );
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("persistence_error".to_owned(), json!(scrubbed));
+                    }
+                }
                 if let Some(artifacts) = val.get_mut("artifacts").and_then(Value::as_array_mut) {
                     for art in artifacts {
                         if let Some(obj) = art.as_object_mut() {
@@ -20050,6 +20077,9 @@ data: [DONE]
             artifacts: Vec::new(),
             lineage_entry_id: "lin_fail_1".to_owned(),
             physics_guard: None,
+            quarantined_artifacts: Vec::new(),
+            quarantine_diagnostics: Vec::new(),
+            persistence_error: None,
         };
         let art_fail = upsert_geo_compute_script_in_code_runner(
             &ws_root,
